@@ -1,0 +1,33 @@
+[package]
+name = "cca-app-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Auditable open-source Tauri v2 manager for Codex, Claude, and Antigravity desktop apps."
+
+[lib]
+name = "cca_app_manager_lib"
+crate-type = ["rlib"]
+doctest = false
+
+[[bin]]
+name = "cca-app-manager"
+path = "src/main.rs"
+test = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+app-antigravity = { path = "../crates/app-antigravity" }
+app-claude = { path = "../crates/app-claude" }
+app-codex = { path = "../crates/app-codex" }
+asar-core = { path = "../crates/asar-core" }
+chrono.workspace = true
+model-verifier = { path = "../crates/model-verifier" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "app-claude"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Claude Desktop & Claude Code detector, structural JS literal guard, and settings patch planner."
+
+[dependencies]
+asar-core = { path = "../asar-core" }
+directories.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
