@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export interface CodexInstallation {
   detected: boolean;
@@ -441,4 +442,25 @@ export async function planCodexPortableLaunch(
   installRoot: string,
 ): Promise<CodexPortableLaunchSpec> {
   return invoke<CodexPortableLaunchSpec>("plan_codex_portable_launch", { installRoot });
+}
+
+export async function launchCodexPortable(
+  installRoot: string,
+): Promise<CodexPortableLaunchSpec> {
+  return invoke<CodexPortableLaunchSpec>("launch_codex_portable", { installRoot });
+}
+
+export type BlockedQuitPolicy = Extract<QuitPolicy, { decision: "block" }>;
+
+export async function listenQuitBlocked(
+  onBlocked: (policy: BlockedQuitPolicy) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<BlockedQuitPolicy>("cca://quit-blocked", (event) => {
+    if (event.payload && event.payload.decision === "block") {
+      onBlocked(event.payload);
+    }
+  });
 }

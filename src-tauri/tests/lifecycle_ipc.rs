@@ -1281,5 +1281,112 @@ fn desktop_ipc_quit_policy_operation_snapshot_and_codex_portable_launch_plan() {
         bundled_cli.canonicalize().unwrap()
     );
 
+    // 4. `launch_codex_portable` rejects any unauthorized path via `PathGuard` before spawning!
+    let unauth_err = invoke(
+        "launch_codex_portable",
+        serde_json::json!({ "installRoot": base.join("unscanned-dir").display().to_string() }),
+    );
+    assert!(
+        unauth_err.is_err(),
+        "launch_codex_portable must reject unscanned paths via PathGuard"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn desktop_ipc_production_signature_verifier_routes_codex_safely_for_unsigned_fixture() {
+    let base = fresh_base("m2_2h_prod_sig");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+
+    let dest = apps_dir.join("codex-unsigned");
+    fs::create_dir_all(dest.join("resources")).unwrap();
+    let mut builder = AsarFixtureBuilder::new();
+    builder
+        .with_package_version("codex-desktop", "1.9.0")
+        .add_text("dist/main.js", CODEX_JS);
+    let asar_path = dest.join("resources").join("app.asar");
+    let header_sha = builder.write_to_disk(&asar_path).unwrap();
+    let exe_path = dest.join("Codex.exe");
+    fs::write(
+        &exe_path,
+        build_synthetic_electron_exe(&[("app.asar", &header_sha)]),
+    )
+    .unwrap();
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&apps_dir).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+    guard
+        .register_writable_installation(cca_app_manager_lib::InstallTargetFiles {
+            app: "codex".into(),
+            install_root: dest.clone(),
+            primary_asar: asar_path.clone(),
+            secondary_asar: None,
+            exe_path: Some(exe_path),
+            explicit_app_version: None,
+        })
+        .unwrap();
+
+    // Wire PRODUCTION `SignatureVerifierRegistry` into `OperationCoordinator` (same as `AppState::production()`).
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path)
+    .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
+
+    let state = AppState {
+        coordinator,
+        process_probe: Box::new(StaticProbe(vec![])),
+    };
+    let app = configure(mock_builder(), state)
+        .build(mock_context(noop_assets()))
+        .expect("build mock Tauri app");
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("build mock webview");
+
+    let backup_rec: workbench::AuditRecord = get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: "create_asar_backup".into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
+            body: InvokeBody::Json(serde_json::json!({
+                "app": "codex",
+                "asarPath": asar_path.display().to_string(),
+            })),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        },
+    )
+    .unwrap()
+    .deserialize()
+    .unwrap();
+
+    // Real Authenticode verifier on Windows inspects the unsigned synthetic EXE and MUST classify
+    // it conservatively as `RecordedLocalInitialBaseline` (NEVER falsely `VerifiedOfficialBaseline`).
+    assert_eq!(backup_rec.action, "backup");
+    assert!(
+        backup_rec.note.contains("RecordedLocalInitialBaseline"),
+        "unsigned fixture under production verifier must not claim official provenance: {}",
+        backup_rec.note
+    );
+
     let _ = fs::remove_dir_all(&base);
 }

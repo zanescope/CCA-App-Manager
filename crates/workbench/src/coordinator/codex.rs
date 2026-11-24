@@ -695,6 +695,9 @@ impl OperationCoordinator {
         self.validate_target_paths(target)?;
         self.ensure_writable_installation(target)?;
 
+        let phase_guard =
+            self.operation_tracker
+                .enter("codex-restore", tx_id, OperationPhase::Preparing);
         let locks =
             self.acquire_install_and_shared_locks("codex", &target.install_root, tx_id, "restore")?;
         let lock = &locks.install;
@@ -808,6 +811,7 @@ impl OperationCoordinator {
             )
         };
 
+        phase_guard.transition(OperationPhase::Committing);
         if !extra_writes.is_empty() {
             self.record_shared_codex_claim(&locks, tx_id, "restore")?;
         }
@@ -825,6 +829,7 @@ impl OperationCoordinator {
         )
         .map_err(|e| self.baseline_error(lock, target, e));
 
+        phase_guard.transition(OperationPhase::Finishing);
         if !extra_writes.is_empty() {
             self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         }
@@ -959,6 +964,11 @@ impl OperationCoordinator {
             target_path: patch_path.clone(),
             new_bytes: None,
         }];
+        let phase_guard = self.operation_tracker.enter(
+            "codex-locale-conflict-resolve",
+            tx_id,
+            OperationPhase::Committing,
+        );
         self.record_shared_codex_claim(&locks, tx_id, "resolve-codex-locale-conflict")?;
         let tx_res = tx_engine::execute_journaled_file_transaction(
             lock,
@@ -972,6 +982,7 @@ impl OperationCoordinator {
             crash_point,
         )
         .map_err(|e| e.to_string());
+        phase_guard.transition(OperationPhase::Finishing);
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         let (journal, _) = tx_res?;
 

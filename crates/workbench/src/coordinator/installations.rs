@@ -147,6 +147,11 @@ impl OperationCoordinator {
             let _ = self.path_guard.validate_allowed(&w.target_path)?;
         }
 
+        let phase_guard = self.operation_tracker.enter(
+            format!("{}-restore", target.app),
+            tx_id,
+            OperationPhase::Preparing,
+        );
         let locks = self.acquire_install_and_shared_locks(
             &target.app,
             &target.install_root,
@@ -177,7 +182,8 @@ impl OperationCoordinator {
         };
         let target = &target_owned;
 
-        execute_versioned_restore(
+        phase_guard.transition(OperationPhase::Committing);
+        let res = execute_versioned_restore(
             lock,
             target,
             extra_writes,
@@ -187,7 +193,9 @@ impl OperationCoordinator {
             &self.audit_store,
             crash_point,
         )
-        .map_err(|e| self.baseline_error(lock, target, e))
+        .map_err(|e| self.baseline_error(lock, target, e));
+        phase_guard.transition(OperationPhase::Finishing);
+        res
     }
     /// A baseline refusal precedes creating a WAL for this attempt. Later failures belong
     /// to the journal/recovery pipeline and must not be reported as rejected writes.
@@ -274,6 +282,11 @@ impl OperationCoordinator {
     ) -> Result<AuditRecord, String> {
         let target = self.resolve_install_target_from_asar(app, asar_path)?;
         let tx_id = Self::unique_tx_id("bak");
+        let phase_guard = self.operation_tracker.enter(
+            format!("{app}-backup"),
+            &tx_id,
+            OperationPhase::Preparing,
+        );
         let locks = self.acquire_install_and_shared_locks(
             &target.app,
             &target.install_root,
@@ -307,6 +320,7 @@ impl OperationCoordinator {
         let classification = classify_install_baseline(&target, &backups_dir, sig_verifier)
             .map_err(|e| self.baseline_error(lock, &target, e))?;
 
+        phase_guard.transition(OperationPhase::Committing);
         let (manifest, created_new) = match classification.state {
             InstallBaselineState::UnknownModified
             | InstallBaselineState::UpgradeIncomplete
@@ -429,6 +443,7 @@ impl OperationCoordinator {
                 .collect(),
             note,
         };
+        phase_guard.transition(OperationPhase::Finishing);
         self.audit_store.try_push(rec.clone())?;
         Ok(rec)
     }

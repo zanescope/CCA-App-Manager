@@ -10,7 +10,14 @@ interface LocalizationPageProps {
 }
 
 export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortableClone }: LocalizationPageProps) {
-  const { asarPreview, handleInspectAsar, handleBackup, handleRestore, handleLocalizeCodex } = actions;
+  const {
+    asarPreview,
+    handleInspectAsar,
+    handleBackup,
+    handleRestore,
+    handleLocalizeCodex,
+    handleLaunchCodexPortable,
+  } = actions;
 
   return (
     <>
@@ -76,6 +83,13 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
                   onClick={() => void handleRestore("codex", scan?.codex.asarPath ?? null)}
                 >
                   一键还原
+                </button>
+                <button
+                  className="btn"
+                  disabled={!scan?.codex.detected || !scan?.codex.installRoot}
+                  onClick={() => void handleLaunchCodexPortable(scan?.codex.installRoot ?? null)}
+                >
+                  安全启动便携版
                 </button>
               </>
             )}

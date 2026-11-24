@@ -12,6 +12,7 @@ pub mod path_guard;
 pub mod process_guard;
 pub mod queries;
 pub mod scan;
+pub mod signature_registry;
 pub mod verification;
 
 pub use adapter_codex::{
@@ -31,5 +32,6 @@ pub use installer::{
 pub use operation_guard::{
     classify_error_code, ActiveOperationSnapshot, OperationPhase, OperationStateTracker, QuitPolicy,
 };
+pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
 pub use tx_engine::{AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal};
 pub use verifier::ModelsCheckReport;

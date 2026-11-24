@@ -727,84 +727,104 @@ impl OperationCoordinator {
             };
 
         let expected_digest = validated_source.expected_digest();
-        let copy_and_verify: Result<(usize, adapter_codex::VerifiedCodexDestination), String> =
-            (|| {
-                // Verify pre-copy snapshot agrees with `validate_codex_portable_source` on core files.
-                let rel_asar = PathBuf::from("resources").join("app.asar");
-                if pre_copy_hashes.get(&rel_asar).map(String::as_str)
-                    != Some(expected_digest.asar_sha256.as_str())
-                {
-                    return Err("复制开始前检测到源目录 app.asar 已发生变化，已中止复制。".into());
-                }
-                let exe_rel = validated_source
-                    .exe_path
-                    .strip_prefix(canonical_payload)
-                    .map_err(|_| "无法定位源目录 Codex.exe 相对路径".to_string())?;
-                if pre_copy_hashes.get(exe_rel).map(String::as_str)
-                    != Some(expected_digest.exe_sha256.as_str())
-                {
-                    return Err("复制开始前检测到源目录 Codex.exe 已发生变化，已中止复制。".into());
-                }
+        let copy_and_verify: Result<
+            (usize, adapter_codex::VerifiedCodexDestination, String),
+            String,
+        > = (|| {
+            // Verify pre-copy snapshot agrees with `validate_codex_portable_source` on core files.
+            let rel_asar = PathBuf::from("resources").join("app.asar");
+            if pre_copy_hashes.get(&rel_asar).map(String::as_str)
+                != Some(expected_digest.asar_sha256.as_str())
+            {
+                return Err("复制开始前检测到源目录 app.asar 已发生变化，已中止复制。".into());
+            }
+            let exe_rel = validated_source
+                .exe_path
+                .strip_prefix(canonical_payload)
+                .map_err(|_| "无法定位源目录 Codex.exe 相对路径".to_string())?;
+            if pre_copy_hashes.get(exe_rel).map(String::as_str)
+                != Some(expected_digest.exe_sha256.as_str())
+            {
+                return Err("复制开始前检测到源目录 Codex.exe 已发生变化，已中止复制。".into());
+            }
 
-                for (rel, expected_sha) in &pre_copy_hashes {
-                    let src = canonical_payload.join(rel);
-                    let dst = staging_dir.join(rel);
-                    let bytes = retry_transient_fs(|| fs::read(&src)).map_err(|e| e.to_string())?;
-                    let read_sha = sha256_hex(&bytes);
-                    if &read_sha != expected_sha {
-                        return Err(format!(
-                            "复制期间源文件发生变化，已拒绝发布混版目录: {}",
-                            src.display()
-                        ));
-                    }
-                    write_synced_bytes(&dst, &bytes).map_err(|e| e.to_string())?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mode = fs::metadata(&src)
-                            .map_err(|e| e.to_string())?
-                            .permissions()
-                            .mode()
-                            & 0o7777;
-                        fs::set_permissions(&dst, fs::Permissions::from_mode(mode))
-                            .map_err(|e| e.to_string())?;
-                    }
-                    let actual_sha = file_sha256_hex(&dst).map_err(|e| e.to_string())?;
-                    if &actual_sha != expected_sha {
-                        return Err(format!(
-                            "复制文件校验失败（SHA-256 不一致）: {}",
-                            dst.display()
-                        ));
-                    }
+            for (rel, expected_sha) in &pre_copy_hashes {
+                let src = canonical_payload.join(rel);
+                let dst = staging_dir.join(rel);
+                let bytes = retry_transient_fs(|| fs::read(&src)).map_err(|e| e.to_string())?;
+                let read_sha = sha256_hex(&bytes);
+                if &read_sha != expected_sha {
+                    return Err(format!(
+                        "复制期间源文件发生变化，已拒绝发布混版目录: {}",
+                        src.display()
+                    ));
                 }
-
-                if let Some(hook) = mid_copy_hook {
-                    hook(canonical_payload)?;
-                }
-
-                // Re-snapshot source directory AFTER copying to guarantee no DLL/PAK/binary changed
-                // or appeared/disappeared while copying, and verify staging tree digest matches!
-                let (post_copy_hashes, post_copy_tree_digest) =
-                    compute_full_tree_snapshot(canonical_payload)?;
-                if post_copy_hashes != pre_copy_hashes
-                    || post_copy_tree_digest != pre_copy_tree_digest
+                write_synced_bytes(&dst, &bytes).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
                 {
-                    return Err(
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::metadata(&src)
+                        .map_err(|e| e.to_string())?
+                        .permissions()
+                        .mode()
+                        & 0o7777;
+                    fs::set_permissions(&dst, fs::Permissions::from_mode(mode))
+                        .map_err(|e| e.to_string())?;
+                }
+                let actual_sha = file_sha256_hex(&dst).map_err(|e| e.to_string())?;
+                if &actual_sha != expected_sha {
+                    return Err(format!(
+                        "复制文件校验失败（SHA-256 不一致）: {}",
+                        dst.display()
+                    ));
+                }
+            }
+
+            if let Some(hook) = mid_copy_hook {
+                hook(canonical_payload)?;
+            }
+
+            // Re-snapshot source directory AFTER copying to guarantee no DLL/PAK/binary changed
+            // or appeared/disappeared while copying, and verify staging tree digest matches!
+            let (post_copy_hashes, post_copy_tree_digest) =
+                compute_full_tree_snapshot(canonical_payload)?;
+            if post_copy_hashes != pre_copy_hashes || post_copy_tree_digest != pre_copy_tree_digest
+            {
+                return Err(
                         "复制期间源安装目录发生版本变更或文件改动，已中止发布以避免生成混版副本；请重试。"
                             .into(),
                     );
-                }
-                let (_, staged_tree_digest) = compute_full_tree_snapshot(&staging_dir)?;
-                if staged_tree_digest != pre_copy_tree_digest {
-                    return Err("暂存目录完整文件摘要与源快照不一致，已中止发布。".into());
-                }
+            }
+            let (_, staged_tree_digest) = compute_full_tree_snapshot(&staging_dir)?;
+            if staged_tree_digest != pre_copy_tree_digest {
+                return Err("暂存目录完整文件摘要与源快照不一致，已中止发布。".into());
+            }
 
-                let verified = verify_codex_portable_destination(&staging_dir, &expected_digest)
-                    .map_err(|e| e.to_string())?;
-                Ok((pre_copy_hashes.len(), verified))
-            })();
+            let verified = verify_codex_portable_destination(&staging_dir, &expected_digest)
+                .map_err(|e| e.to_string())?;
 
-        let (copied_file_count, _) = match copy_and_verify {
+            // Persist authoritative `cca-owned-files.txt` manifest so subsequent upgrades of
+            // this cloned portable copy preserve any user-added files automatically.
+            let mut owned_rels: Vec<String> = pre_copy_hashes
+                .keys()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|rel| !rel.eq_ignore_ascii_case(installer::OWNED_FILES_MANIFEST_NAME))
+                .collect();
+            owned_rels.push(installer::OWNED_FILES_MANIFEST_NAME.to_string());
+            owned_rels.sort();
+            owned_rels.dedup();
+            let mut manifest_body = owned_rels.join("\n");
+            manifest_body.push('\n');
+            tx_engine::write_synced_bytes(
+                &staging_dir.join(installer::OWNED_FILES_MANIFEST_NAME),
+                manifest_body.as_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+            let (_, published_tree_digest) = compute_full_tree_snapshot(&staging_dir)?;
+            Ok((pre_copy_hashes.len(), verified, published_tree_digest))
+        })();
+
+        let (copied_file_count, _, published_tree_digest) = match copy_and_verify {
             Ok(v) => v,
             Err(err) => {
                 cleanup_owned_staging(&staging_dir, &marker_path);
@@ -819,7 +839,7 @@ impl OperationCoordinator {
         staging_record.expected_header_sha256 = Some(expected_digest.asar_header_sha256.clone());
         staging_record.expected_exe_sha256 = Some(expected_digest.exe_sha256.clone());
         staging_record.expected_unpacked_digest = expected_digest.unpacked_tree_digest.clone();
-        staging_record.expected_full_tree_digest = Some(pre_copy_tree_digest);
+        staging_record.expected_full_tree_digest = Some(published_tree_digest);
         write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))
             .map_err(|e| e.to_string())?;
 

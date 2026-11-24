@@ -55,6 +55,9 @@ impl OperationCoordinator {
         if app != expected_app {
             return Err("请求的应用与已扫描的安装目录不匹配。".into());
         }
+        let phase_guard =
+            self.operation_tracker
+                .enter("recover-pending", tx_id, OperationPhase::Preparing);
         let locks =
             self.acquire_install_and_shared_locks(&expected_app, install_root, tx_id, "recover")?;
         self.check_and_reconcile_shared_codex_claim(&locks, Some(tx_id), Some(probe))?;
@@ -70,6 +73,7 @@ impl OperationCoordinator {
             }
         }
 
+        phase_guard.transition(OperationPhase::Committing);
         let outcome = recover_journal_under_lock(
             lock,
             tx_id,
@@ -78,6 +82,7 @@ impl OperationCoordinator {
             crash_point,
         )
         .map_err(|e| e.to_string())?;
+        phase_guard.transition(OperationPhase::Finishing);
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         Ok(outcome)
     }
@@ -89,6 +94,9 @@ impl OperationCoordinator {
         resolution_note: &str,
     ) -> Result<TxJournal, String> {
         let expected_app = self.path_guard.writable_app(install_root)?;
+        let phase_guard =
+            self.operation_tracker
+                .enter("resolve-blocked", tx_id, OperationPhase::Preparing);
         let locks = self.acquire_install_and_shared_locks(
             &expected_app,
             install_root,
@@ -96,6 +104,7 @@ impl OperationCoordinator {
             "resolve-blocked",
         )?;
         self.check_and_reconcile_shared_codex_claim(&locks, Some(tx_id), None)?;
+        phase_guard.transition(OperationPhase::Committing);
         let journal = resolve_blocked_journal_manually_under_lock(
             &locks.install,
             tx_id,
@@ -103,6 +112,7 @@ impl OperationCoordinator {
             &self.audit_store,
         )
         .map_err(|e| e.to_string())?;
+        phase_guard.transition(OperationPhase::Finishing);
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         Ok(journal)
     }

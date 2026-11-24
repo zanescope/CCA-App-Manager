@@ -1,4 +1,5 @@
 import { UninstallTier } from "../../shared/ipc";
+import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
 import { LifecycleController } from "./useLifecycle";
 
@@ -193,10 +194,28 @@ export function InstallationPage({ privacyMode, lifecycle }: InstallationPagePro
                 {formatBytes(uninstallPlan.totalRemoveBytes)}）
               </strong>
             ) : (
-              <strong>
-                卸载预览未通过（可调整下方层级后重新预览）：
-                {maskSensitive(uninstallPreviewError ?? "请重新选择卸载层级。", privacyMode)}
-              </strong>
+              (() => {
+                const surface = uninstallPreviewError
+                  ? resolveFailure(uninstallPreviewError, "卸载预览未通过")
+                  : null;
+                return (
+                  <div>
+                    <strong>
+                      {surface
+                        ? `${maskSensitive(surface.message, privacyMode)}（可调整下方层级后重新预览）`
+                        : "卸载预览未通过（可调整下方层级后重新预览）：请重新选择卸载层级。"}
+                    </strong>
+                    {surface?.detail && (
+                      <details style={{ marginTop: 6 }}>
+                        <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
+                        <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
+                          {maskSensitive(surface.detail, privacyMode)}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                );
+              })()
             )}
 
             <div style={{ display: "flex", flexWrap: "wrap", gap: 14, marginTop: 10 }}>

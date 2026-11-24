@@ -44,6 +44,7 @@ use crate::operation_guard::{
 };
 use crate::path_guard::PathGuard;
 use crate::process_guard::{check_app_processes_with_probe, ProcessProbe};
+use crate::signature_registry::SignatureVerifierRegistry;
 
 mod codex;
 mod installations;
@@ -93,6 +94,7 @@ pub struct OperationCoordinator {
     pub flavor_id: String,
     pub codex_config_path: Option<PathBuf>,
     pub operation_tracker: OperationStateTracker,
+    pub signature_verifiers: SignatureVerifierRegistry,
 }
 
 impl OperationCoordinator {
@@ -109,11 +111,19 @@ impl OperationCoordinator {
             flavor_id: flavor_id.into(),
             codex_config_path: None,
             operation_tracker: OperationStateTracker::new(),
+            signature_verifiers: SignatureVerifierRegistry::conservative(),
         }
     }
     pub fn with_codex_config_path(mut self, path: PathBuf) -> Self {
         self.codex_config_path = Some(path);
         self
+    }
+    pub fn with_signature_verifiers(mut self, registry: SignatureVerifierRegistry) -> Self {
+        self.signature_verifiers = registry;
+        self
+    }
+    pub fn signature_verifier_for(&self, app: &str) -> Box<dyn SignatureVerifier> {
+        self.signature_verifiers.verifier_for(app)
     }
     pub fn operation_snapshot(&self) -> ActiveOperationSnapshot {
         self.operation_tracker.snapshot()
@@ -135,6 +145,58 @@ impl OperationCoordinator {
         }
         adapter_codex::plan_codex_portable_launch_with_process_env(&detected.path)
             .map_err(|e| e.to_string())
+    }
+    /// Safely spawn a scanned portable Codex copy with child-only `CODEX_CLI_PATH`,
+    /// `CODEX_SPARKLE_ENABLED=false`, removed `CODEX_WINDOWS_REGISTERED_CORE`, and user-home CWD.
+    pub fn launch_codex_portable(
+        &self,
+        install_root: &Path,
+    ) -> Result<adapter_codex::CodexPortableLaunchSpec, String> {
+        self.launch_codex_portable_with_spawner(install_root, |cmd| {
+            cmd.spawn()
+                .map(|_| ())
+                .map_err(|e| format!("启动便携版 Codex 失败：{e}"))
+        })
+    }
+    /// Same as `launch_codex_portable`, accepting an injectable spawner for deterministic tests
+    /// without launching real external GUI processes.
+    pub fn launch_codex_portable_with_spawner<F>(
+        &self,
+        install_root: &Path,
+        spawner: F,
+    ) -> Result<adapter_codex::CodexPortableLaunchSpec, String>
+    where
+        F: FnOnce(&mut std::process::Command) -> Result<(), String>,
+    {
+        let spec = self.plan_codex_portable_launch(install_root)?;
+        let mut cmd = adapter_codex::build_codex_portable_command(&spec);
+        spawner(&mut cmd)?;
+        let (_, root_id) =
+            tx_engine::canonical_install_root_id(&spec.install_root).map_err(|e| e.to_string())?;
+        let cli_note = if spec.uses_user_cli_override {
+            "沿用用户显式 CODEX_CLI_PATH"
+        } else if spec.bundled_cli_path.is_some() {
+            "已按子进程隔离注入随包 CLI"
+        } else {
+            "传统免 CLI 形态启动"
+        };
+        let _ = self.audit_store.try_push(AuditRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            app: "codex".into(),
+            action: "launch-portable".into(),
+            root_id: Some(root_id),
+            tx_id: None,
+            target_path: spec.exe_path.display().to_string(),
+            before_sha256: None,
+            after_sha256: None,
+            backup_path: None,
+            files: vec![],
+            note: format!(
+                "已安全启动便携版 Codex（{cli_note}；已禁用后台自更新；工作目录 {}）",
+                spec.working_dir.display()
+            ),
+        });
+        Ok(spec)
     }
     fn ensure_writable_installation(&self, target: &InstallTargetFiles) -> Result<(), String> {
         if self.path_guard.writable_app(&target.install_root)? != target.app {

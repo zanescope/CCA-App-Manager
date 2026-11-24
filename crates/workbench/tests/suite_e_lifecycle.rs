@@ -2169,3 +2169,123 @@ fn p1_reverse_order_publish_recovery_rejects_install_id_rebind_and_preserves_a_a
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn m2_2h_portable_clone_writes_owned_files_and_launch_spawner_enforces_isolation_and_audit() {
+    let base = fresh_base("m2_2h_clone_launch");
+    let msix_src = base.join("msix_source");
+    let msix_app = msix_src.join("app");
+    let portable_dest = base.join("portable_out");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(msix_app.join("resources")).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+
+    // Build a synthetic Codex 26.915+ MSIX source (`app/ChatGPT.exe` + `codexWindowsAppContainedCore: "1"` + `resources/codex.exe`).
+    let mut builder = AsarFixtureBuilder::new();
+    builder
+        .add_text(
+            "package.json",
+            r#"{"name":"codex-desktop","version":"26.915.31029","codexWindowsAppContainedCore":"1"}"#,
+        )
+        .add_text("dist/main.js", VALID_CODEX_MAIN_JS);
+    let header_sha = builder
+        .write_to_disk(&msix_app.join("resources").join("app.asar"))
+        .unwrap();
+    fs::write(
+        msix_app.join("ChatGPT.exe"),
+        build_synthetic_electron_exe(&[("app.asar", &header_sha)]),
+    )
+    .unwrap();
+    fs::write(msix_app.join("resources").join("codex.exe"), b"BUNDLED-CLI").unwrap();
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&msix_src).unwrap();
+    guard.allow_root(&portable_dest).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+    guard
+        .set_scan(
+            vec![workbench::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: msix_src.clone(),
+                read_only: true,
+            }],
+            vec![],
+        )
+        .unwrap();
+
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path);
+
+    let probe = StaticProbe(vec![]);
+    let report = coord
+        .prepare_codex_portable_copy(&msix_src, &portable_dest, &probe)
+        .unwrap();
+    assert_eq!(report.app_version, "26.915.31029");
+    assert_eq!(report.copied_file_count, 3);
+
+    // 1. MSIX portable clone MUST write authoritative `cca-owned-files.txt`!
+    let owned_manifest =
+        fs::read_to_string(portable_dest.join(workbench::OWNED_FILES_MANIFEST_NAME)).unwrap();
+    assert!(owned_manifest.contains("ChatGPT.exe"));
+    assert!(owned_manifest.contains("resources/app.asar"));
+    assert!(owned_manifest.contains("resources/codex.exe"));
+    assert!(owned_manifest.contains(workbench::OWNED_FILES_MANIFEST_NAME));
+
+    // 2. Safe portable launch enforces child-only env isolation & logs `launch-portable` audit!
+    let mut captured_program: Option<PathBuf> = None;
+    let mut captured_sparkle: Option<String> = None;
+    let mut captured_cli: Option<PathBuf> = None;
+    let mut removed_reg_core = false;
+
+    let spec = coord
+        .launch_codex_portable_with_spawner(&portable_dest, |cmd| {
+            captured_program = Some(PathBuf::from(cmd.get_program()));
+            for (k, v) in cmd.get_envs() {
+                if k == "CODEX_SPARKLE_ENABLED" {
+                    captured_sparkle = v.map(|s| s.to_string_lossy().into_owned());
+                }
+                if k == "CODEX_CLI_PATH" {
+                    captured_cli = v.map(PathBuf::from);
+                }
+                if k == "CODEX_WINDOWS_REGISTERED_CORE" && v.is_none() {
+                    removed_reg_core = true;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(spec.requires_bundled_cli);
+    assert!(spec.disable_sparkle);
+    assert_eq!(
+        captured_program.unwrap().canonicalize().unwrap(),
+        portable_dest.join("ChatGPT.exe").canonicalize().unwrap()
+    );
+    assert_eq!(captured_sparkle.as_deref(), Some("false"));
+    assert!(removed_reg_core);
+    if !spec.uses_user_cli_override {
+        assert_eq!(
+            captured_cli.unwrap().canonicalize().unwrap(),
+            portable_dest
+                .join("resources")
+                .join("codex.exe")
+                .canonicalize()
+                .unwrap()
+        );
+    }
+    assert!(coord
+        .audit_store
+        .list()
+        .unwrap()
+        .iter()
+        .any(|r| r.action == "launch-portable" && r.app == "codex"));
+
+    let _ = fs::remove_dir_all(&base);
+}

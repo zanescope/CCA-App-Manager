@@ -14,6 +14,7 @@ import {
   createInitialUninstallState,
   setL4Confirmation,
 } from "../src/features/lifecycle/uninstallState.ts";
+import * as errorCopy from "../src/shared/errorCopy.ts";
 import { maskSensitive } from "../src/shared/privacy.ts";
 
 function makePlan(installId, version, overrides = {}) {
@@ -59,6 +60,7 @@ function loadRealInstallationPage() {
   const fakeRequire = (id) => {
     if (id === "react") return React;
     if (id === "../../shared/privacy") return { maskSensitive };
+    if (id === "../../shared/errorCopy") return errorCopy;
     if (id === "../../shared/ipc") return {};
     throw new Error(`Unexpected require in InstallationPage test: ${id}`);
   };

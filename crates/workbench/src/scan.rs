@@ -7,9 +7,7 @@ use adapter_codex::{
     CodexInstallation,
 };
 use chrono::Utc;
-use electron_state::{
-    default_backup_path, AuditRecord, ConservativeDefaultSignatureVerifier, InstallTargetFiles,
-};
+use electron_state::{default_backup_path, AuditRecord, InstallTargetFiles};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -386,9 +384,8 @@ fn scan_results(
         *available = false;
         if let Some(target) = target {
             if target.primary_asar.is_file() {
-                match coordinator
-                    .has_compatible_backup(target, &ConservativeDefaultSignatureVerifier)
-                {
+                let verifier = coordinator.signature_verifier_for(&target.app);
+                match coordinator.has_compatible_backup(target, verifier.as_ref()) {
                     Ok(value) => *available = value,
                     Err(error) => notes.push(format!("版本绑定备份校验失败：{error}")),
                 }

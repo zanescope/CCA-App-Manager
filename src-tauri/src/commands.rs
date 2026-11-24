@@ -10,9 +10,9 @@ use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
     default_codex_portable_dir, ActiveOperationSnapshot, AuditRecord, CodexPortableCloneReport,
-    CodexPortableLaunchSpec, ConservativeDefaultSignatureVerifier, CrashPoint,
-    ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome, TxJournal,
-    UninstallExecutionReport, UninstallPlan, UninstallSelection,
+    CodexPortableLaunchSpec, CrashPoint, ManagedInstallRecord, ModelsCheckReport, PackLocale,
+    QuitPolicy, RecoveryOutcome, TxJournal, UninstallExecutionReport, UninstallPlan,
+    UninstallSelection,
 };
 
 use crate::coordinator::{
@@ -46,10 +46,11 @@ pub fn create_asar_backup(
     asar_path: String,
     state: State<'_, AppState>,
 ) -> Result<AuditRecord, String> {
+    let verifier = state.coordinator.signature_verifier_for(&app);
     state.coordinator.execute_guarded_versioned_backup(
         &app,
         &PathBuf::from(&asar_path),
-        &ConservativeDefaultSignatureVerifier,
+        verifier.as_ref(),
         state.process_probe.as_ref(),
     )
 }
@@ -60,12 +61,13 @@ pub fn restore_asar_backup(
     asar_path: String,
     state: State<'_, AppState>,
 ) -> Result<AuditRecord, String> {
+    let verifier = state.coordinator.signature_verifier_for(&app);
     state
         .coordinator
         .execute_guarded_versioned_restore_by_asar_path(
             &app,
             &PathBuf::from(&asar_path),
-            &ConservativeDefaultSignatureVerifier,
+            verifier.as_ref(),
             state.process_probe.as_ref(),
             CrashPoint::None,
         )
@@ -120,11 +122,12 @@ pub fn localize_codex(
         force_locale_override: force_locale_override.unwrap_or(false),
         patch_config_toml: patch_config_toml.unwrap_or(true),
     };
+    let verifier = state.coordinator.signature_verifier_for("codex");
     state.coordinator.execute_guarded_codex_localize(
         &target,
         &options,
         &tx_id,
-        &ConservativeDefaultSignatureVerifier,
+        verifier.as_ref(),
         state.process_probe.as_ref(),
         CrashPoint::None,
     )
@@ -144,10 +147,11 @@ pub fn restore_codex_localization(
             .timestamp_nanos_opt()
             .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
     );
+    let verifier = state.coordinator.signature_verifier_for("codex");
     state.coordinator.execute_guarded_codex_restore(
         &target,
         &tx_id,
-        &ConservativeDefaultSignatureVerifier,
+        verifier.as_ref(),
         state.process_probe.as_ref(),
         CrashPoint::None,
     )
@@ -275,13 +279,14 @@ pub fn import_local_codex_archive(
             ..CodexLocalizeOptions::default()
         },
     };
+    let verifier = state.coordinator.signature_verifier_for("codex");
     state
         .coordinator
         .install_or_update_codex_portable_from_archive(
             &PathBuf::from(&archive_path),
             &dest,
             &options,
-            &ConservativeDefaultSignatureVerifier,
+            verifier.as_ref(),
             state.process_probe.as_ref(),
         )
 }
@@ -338,4 +343,14 @@ pub fn plan_codex_portable_launch(
     state
         .coordinator
         .plan_codex_portable_launch(&PathBuf::from(&install_root))
+}
+
+#[tauri::command]
+pub fn launch_codex_portable(
+    install_root: String,
+    state: State<'_, AppState>,
+) -> Result<CodexPortableLaunchSpec, String> {
+    state
+        .coordinator
+        .launch_codex_portable(&PathBuf::from(&install_root))
 }

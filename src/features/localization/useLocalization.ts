@@ -3,6 +3,7 @@ import {
   AsarSummary,
   createAsarBackup,
   inspectAsarSummary,
+  launchCodexPortable,
   localizeCodex,
   restoreAsarBackup,
 } from "../../shared/ipc";
@@ -61,7 +62,29 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
     }
   }
 
-  return { asarPreview, handleInspectAsar, handleBackup, handleRestore, handleLocalizeCodex };
+  async function handleLaunchCodexPortable(installRoot: string | null) {
+    if (!installRoot) return;
+    try {
+      const spec = await launchCodexPortable(installRoot);
+      const cliDetail = spec.usesUserCliOverride
+        ? "沿用用户显式 CODEX_CLI_PATH"
+        : spec.bundledCliPath
+          ? "已隔离注入随包 CLI"
+          : "传统免 CLI 模式";
+      setStatusMessage(`已安全启动便携版 Codex（${cliDetail}，已禁用后台自更新）。`);
+    } catch (err) {
+      setStatusMessage(`启动便携版 Codex 失败：${String(err)}`);
+    }
+  }
+
+  return {
+    asarPreview,
+    handleInspectAsar,
+    handleBackup,
+    handleRestore,
+    handleLocalizeCodex,
+    handleLaunchCodexPortable,
+  };
 }
 
 export type LocalizationController = ReturnType<typeof useLocalization>;

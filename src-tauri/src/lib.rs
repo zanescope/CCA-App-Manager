@@ -9,7 +9,7 @@ pub use workbench::{
 };
 
 use coordinator::OperationCoordinator;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub struct AppState {
     pub coordinator: OperationCoordinator,
@@ -25,7 +25,8 @@ impl AppState {
                     path_guard::PathGuard::new(),
                     audit_store::AuditStore::open(audit_store::AuditStore::default_log_path()?),
                     "community",
-                );
+                )
+                .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
                 if let Some(path) = workbench::default_codex_config_path() {
                     coordinator = coordinator.with_codex_config_path(path);
                 }
@@ -45,11 +46,10 @@ pub fn configure<R: tauri::Runtime>(
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                if matches!(
-                    state.coordinator.evaluate_quit_policy(false, false),
-                    workbench::QuitPolicy::Block { .. }
-                ) {
+                let policy = state.coordinator.evaluate_quit_policy(false, false);
+                if matches!(policy, workbench::QuitPolicy::Block { .. }) {
                     api.prevent_close();
+                    let _ = window.emit("cca://quit-blocked", &policy);
                 }
             }
         })
@@ -77,6 +77,7 @@ pub fn configure<R: tauri::Runtime>(
             commands::get_operation_snapshot,
             commands::evaluate_quit_policy,
             commands::plan_codex_portable_launch,
+            commands::launch_codex_portable,
         ])
 }
 
