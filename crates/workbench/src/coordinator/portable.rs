@@ -585,6 +585,9 @@ impl OperationCoordinator {
 
         // 1. Acquire TargetLock on the normalized destination path BEFORE touching the filesystem!
         let tx_id = Self::unique_tx_id("portable");
+        let phase_guard =
+            self.operation_tracker
+                .enter("codex-portable-clone", &tx_id, OperationPhase::Preparing);
         let lock = self
             .shared_state
             .try_acquire_lock(
@@ -825,6 +828,7 @@ impl OperationCoordinator {
         }
 
         // 5. Atomically publish verified staging directory into `canonical_dest` while still holding lock.
+        phase_guard.transition(OperationPhase::Committing);
         if dest_existed_empty {
             if let Err(err) = retry_transient_fs(|| fs::remove_dir(&canonical_dest)) {
                 cleanup_owned_staging(&staging_dir, &marker_path);
@@ -854,6 +858,7 @@ impl OperationCoordinator {
             return Err("injected fault: AfterPublishBeforeAudit".into());
         }
 
+        phase_guard.transition(OperationPhase::Finishing);
         self.finalize_published_portable(&lock, &marker_path, staging_record)
     }
 }

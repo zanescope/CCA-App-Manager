@@ -605,6 +605,10 @@ impl OperationCoordinator {
             Ok(())
         };
 
+        let phase_guard =
+            self.operation_tracker
+                .enter("managed-uninstall", &tx_id, OperationPhase::Preparing);
+        phase_guard.transition(OperationPhase::Committing);
         let report = execute_uninstall_plan_with_hooks(
             &self.shared_state,
             expected_plan,
@@ -619,6 +623,7 @@ impl OperationCoordinator {
             fault,
         )
         .map_err(|e| e.to_string())?;
+        phase_guard.transition(OperationPhase::Finishing);
 
         Ok(report)
     }
@@ -876,6 +881,11 @@ impl OperationCoordinator {
             .unwrap_or("unknown")
             .to_string();
         let publish_tx_id = Self::unique_tx_id("install");
+        let phase_guard = self.operation_tracker.enter(
+            "codex-archive-install",
+            &publish_tx_id,
+            OperationPhase::Preparing,
+        );
 
         // Validate Codex payload layout & launchability in staging AND return the real detected
         // version from `app.asar` `package.json` BEFORE swapping or writing audit/registry!
@@ -891,6 +901,7 @@ impl OperationCoordinator {
             protected_user_data.push(cfg_dir.to_path_buf());
         }
 
+        phase_guard.transition(OperationPhase::Committing);
         let publish_res = publish_portable_zip_install(
             &self.shared_state,
             &install_id,
@@ -909,6 +920,7 @@ impl OperationCoordinator {
         );
         let _ = fs::remove_file(&staged_zip_path);
         let mut outcome = publish_res.map_err(|e| e.to_string())?;
+        phase_guard.transition(OperationPhase::Finishing);
 
         // Inspect published Codex installation and confirm detected version consistency.
         let validated = validate_codex_portable_source(&outcome.dest_root)

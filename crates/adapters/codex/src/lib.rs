@@ -5,6 +5,7 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod asar_patch;
+pub mod launch;
 pub mod locale_toml;
 pub mod portable;
 
@@ -17,6 +18,14 @@ use serde::{Deserialize, Serialize};
 pub use asar_patch::{
     build_codex_asar_patch_spec, patch_i18n_gate_source, patch_js_menu_literals,
     CodexAsarPatchPlan, I18nGateResult, I18nGateStatus, JsLiteralPatchStats,
+};
+pub use launch::{
+    build_codex_portable_command, detect_app_contained_core, detect_app_contained_core_in_parsed,
+    find_bundled_codex_cli, format_portable_launch_config, has_launcher_pe_section,
+    is_portable_launcher_wrapper, parse_portable_launch_config, plan_codex_portable_launch,
+    plan_codex_portable_launch_with_process_env, resolve_portable_working_dir,
+    validate_codex_protocol_url, CodexPortableLaunchSpec, PORTABLE_LAUNCHER_MARKER,
+    PORTABLE_LAUNCH_CONFIG_NAME,
 };
 pub use locale_toml::{
     default_codex_config_path, plan_apply_locale_override, plan_revert_locale_override,
@@ -109,8 +118,9 @@ pub fn detect_codex_installation_in_home(
 
     if let Some(home) = codex_home {
         let candidate = home.join("zh-cn-patched");
-        let asar = candidate.join("resources").join("app.asar");
-        let exe = find_codex_exe(&candidate);
+        let payload = resolve_codex_payload_root(&candidate).unwrap_or_else(|_| candidate.clone());
+        let asar = payload.join("resources").join("app.asar");
+        let exe = find_codex_exe(&payload);
         if asar.is_file() || exe.is_some() {
             notes.push("已检测到可写便携目录，可直接进行汉化与一键还原。".into());
             return CodexInstallation {
@@ -142,16 +152,17 @@ pub fn detect_codex_installation_in_home(
         portable_candidates.push(PathBuf::from(r"C:\CodexZhPlain"));
 
         for root in portable_candidates {
-            let asar = root.join("resources").join("app.asar");
-            let exe = root.join("Codex.exe");
-            if asar.is_file() || exe.is_file() {
+            let payload = resolve_codex_payload_root(&root).unwrap_or_else(|_| root.clone());
+            let asar = payload.join("resources").join("app.asar");
+            let exe = find_codex_exe(&payload);
+            if asar.is_file() || exe.is_some() {
                 notes.push("已检测到可写便携目录，可直接进行汉化与一键还原。".into());
                 return CodexInstallation {
                     detected: true,
                     install_kind: "portable".into(),
                     install_root: Some(root.display().to_string()),
                     asar_path: asar.is_file().then(|| asar.display().to_string()),
-                    exe_path: exe.is_file().then(|| exe.display().to_string()),
+                    exe_path: exe.map(|p| p.display().to_string()),
                     has_backup: false,
                     cli_detected,
                     portable_recommended: false,

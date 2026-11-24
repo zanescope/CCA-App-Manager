@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit",
-    "test:privacy": "node --test scripts/test-privacy.mjs scripts/test-uninstall-state.mjs",
+    "test:privacy": "node --test scripts/test-privacy.mjs scripts/test-uninstall-state.mjs scripts/test-error-copy.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",

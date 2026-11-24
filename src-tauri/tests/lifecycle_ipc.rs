@@ -1115,3 +1115,171 @@ fn desktop_ipc_scan_prioritizes_pending_recovery_install_over_later_registered_c
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn desktop_ipc_quit_policy_operation_snapshot_and_codex_portable_launch_plan() {
+    let base = fresh_base("m2_2h_ipc");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+
+    // Create a Codex 26.915+ nested portable installation with `codexWindowsAppContainedCore: "1"`
+    // and bundled `app/resources/codex.exe`.
+    let dest = apps_dir.join("codex-nested-26915");
+    let nested = dest.join("app");
+    fs::create_dir_all(nested.join("resources")).unwrap();
+    let mut builder = AsarFixtureBuilder::new();
+    builder
+        .add_text(
+            "package.json",
+            r#"{"name":"codex-desktop","version":"26.915.31029","codexWindowsAppContainedCore":"1"}"#,
+        )
+        .add_text("dist/main.js", CODEX_JS);
+    let header_sha = builder
+        .write_to_disk(&nested.join("resources").join("app.asar"))
+        .unwrap();
+    let real_exe = nested.join("ChatGPT.exe");
+    fs::write(
+        &real_exe,
+        build_synthetic_electron_exe(&[("app.asar", &header_sha)]),
+    )
+    .unwrap();
+    let bundled_cli = nested.join("resources").join("codex.exe");
+    fs::write(&bundled_cli, b"BUNDLED-CODEX-CLI").unwrap();
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&apps_dir).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+    guard
+        .register_writable_installation(cca_app_manager_lib::InstallTargetFiles {
+            app: "codex".into(),
+            install_root: dest.clone(),
+            primary_asar: nested.join("resources").join("app.asar"),
+            secondary_asar: None,
+            exe_path: Some(real_exe.clone()),
+            explicit_app_version: None,
+        })
+        .unwrap();
+
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path);
+
+    let state = AppState {
+        coordinator,
+        process_probe: Box::new(StaticProbe(vec![])),
+    };
+    let app = configure(mock_builder(), state)
+        .build(mock_context(noop_assets()))
+        .expect("build mock Tauri app");
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("build mock webview");
+
+    let invoke = |cmd: &str, body: serde_json::Value| {
+        get_ipc_response(
+            &webview,
+            InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: if cfg!(windows) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }
+                .parse()
+                .unwrap(),
+                body: InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+            },
+        )
+    };
+
+    // 1. Idle state: operation snapshot is Idle and quit policy returns Allow / Confirm.
+    let idle_snap: workbench::ActiveOperationSnapshot =
+        invoke("get_operation_snapshot", serde_json::json!({}))
+            .unwrap()
+            .deserialize()
+            .unwrap();
+    assert!(!idle_snap.busy);
+    assert_eq!(idle_snap.phase, workbench::OperationPhase::Idle);
+    let allow: workbench::QuitPolicy = invoke(
+        "evaluate_quit_policy",
+        serde_json::json!({ "forceQuit": false, "confirmClose": false }),
+    )
+    .unwrap()
+    .deserialize()
+    .unwrap();
+    assert_eq!(allow, workbench::QuitPolicy::Allow);
+
+    // 2. Active `Committing` phase: quit policy MUST return `Block` (and forceQuit overrides).
+    {
+        use tauri::Manager;
+        let managed_state = app.state::<AppState>();
+        let phase_guard = managed_state.coordinator.operation_tracker.enter(
+            "codex-localize",
+            "tx-ipc-commit",
+            workbench::OperationPhase::Committing,
+        );
+        let blocked: workbench::QuitPolicy = invoke(
+            "evaluate_quit_policy",
+            serde_json::json!({ "forceQuit": false, "confirmClose": false }),
+        )
+        .unwrap()
+        .deserialize()
+        .unwrap();
+        assert!(matches!(
+            blocked,
+            workbench::QuitPolicy::Block {
+                phase: workbench::OperationPhase::Committing,
+                ..
+            }
+        ));
+        let forced: workbench::QuitPolicy = invoke(
+            "evaluate_quit_policy",
+            serde_json::json!({ "forceQuit": true, "confirmClose": true }),
+        )
+        .unwrap()
+        .deserialize()
+        .unwrap();
+        assert_eq!(forced, workbench::QuitPolicy::Allow);
+        drop(phase_guard);
+    }
+
+    // 3. `plan_codex_portable_launch` resolves nested `ChatGPT.exe`, detects `requiresBundledCli`,
+    //    locates bundled `resources/codex.exe`, and disables Sparkle!
+    let launch_spec: workbench::CodexPortableLaunchSpec = invoke(
+        "plan_codex_portable_launch",
+        serde_json::json!({ "installRoot": dest.display().to_string() }),
+    )
+    .unwrap()
+    .deserialize()
+    .unwrap();
+    assert!(launch_spec.requires_bundled_cli);
+    assert!(launch_spec.disable_sparkle);
+    assert!(launch_spec.clear_registered_core_env);
+    assert_eq!(
+        launch_spec.exe_path.canonicalize().unwrap(),
+        real_exe.canonicalize().unwrap()
+    );
+    assert_eq!(
+        launch_spec
+            .bundled_cli_path
+            .as_ref()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        bundled_cli.canonicalize().unwrap()
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

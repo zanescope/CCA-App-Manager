@@ -51,6 +51,7 @@ pub struct ValidatedCodexSource {
     pub exe_path: PathBuf,
     pub exe_sha256: String,
     pub unpacked_tree_digest: Option<String>,
+    pub requires_bundled_cli: bool,
 }
 
 impl ValidatedCodexSource {
@@ -91,9 +92,9 @@ pub fn resolve_codex_payload_root(source_root: &Path) -> Result<PathBuf> {
 }
 
 pub fn find_codex_exe(root: &Path) -> Option<PathBuf> {
-    for name in ["Codex.exe", "codex.exe"] {
+    for name in ["Codex.exe", "codex.exe", "ChatGPT.exe"] {
         let candidate = root.join(name);
-        if candidate.is_file() {
+        if candidate.is_file() && !crate::launch::is_portable_launcher_wrapper(&candidate) {
             return Some(candidate);
         }
     }
@@ -122,6 +123,7 @@ pub fn validate_codex_portable_source(source_root: &Path) -> Result<ValidatedCod
             )
         })?;
     let unpacked_tree_digest = compute_unpacked_tree_digest(&src_asar)?;
+    let requires_bundled_cli = crate::launch::detect_app_contained_core_in_parsed(&parsed_src);
 
     let exe_path = find_codex_exe(&payload_root).ok_or_else(|| {
         CodexError::InvalidPortableSource(
@@ -150,6 +152,7 @@ pub fn validate_codex_portable_source(source_root: &Path) -> Result<ValidatedCod
         exe_path,
         exe_sha256,
         unpacked_tree_digest,
+        requires_bundled_cli,
     })
 }
 

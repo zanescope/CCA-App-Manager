@@ -39,6 +39,9 @@ use serde::{Deserialize, Serialize};
 use tx_engine::sha256_hex;
 
 use crate::audit_store::AuditStore;
+use crate::operation_guard::{
+    ActiveOperationSnapshot, OperationPhase, OperationStateTracker, QuitPolicy,
+};
 use crate::path_guard::PathGuard;
 use crate::process_guard::{check_app_processes_with_probe, ProcessProbe};
 
@@ -89,6 +92,7 @@ pub struct OperationCoordinator {
     pub audit_store: AuditStore,
     pub flavor_id: String,
     pub codex_config_path: Option<PathBuf>,
+    pub operation_tracker: OperationStateTracker,
 }
 
 impl OperationCoordinator {
@@ -104,11 +108,33 @@ impl OperationCoordinator {
             audit_store,
             flavor_id: flavor_id.into(),
             codex_config_path: None,
+            operation_tracker: OperationStateTracker::new(),
         }
     }
     pub fn with_codex_config_path(mut self, path: PathBuf) -> Self {
         self.codex_config_path = Some(path);
         self
+    }
+    pub fn operation_snapshot(&self) -> ActiveOperationSnapshot {
+        self.operation_tracker.snapshot()
+    }
+    pub fn evaluate_quit_policy(&self, force_quit: bool, confirm_close: bool) -> QuitPolicy {
+        self.operation_tracker
+            .evaluate_quit_policy(force_quit, confirm_close)
+    }
+    /// Build a read-only portable launch plan for an authorized Codex installation directory
+    /// (enforcing `PathGuard`, skipping wrapper PE launchers, checking `codexWindowsAppContainedCore`,
+    /// injecting child-only `CODEX_CLI_PATH`, disabling Sparkle, and setting CWD to user home).
+    pub fn plan_codex_portable_launch(
+        &self,
+        install_root: &Path,
+    ) -> Result<adapter_codex::CodexPortableLaunchSpec, String> {
+        let detected = self.path_guard.install_root(install_root)?;
+        if detected.app != "codex" {
+            return Err("便携启动规划仅适用于已扫描授权的 Codex 安装目录。".into());
+        }
+        adapter_codex::plan_codex_portable_launch_with_process_env(&detected.path)
+            .map_err(|e| e.to_string())
     }
     fn ensure_writable_installation(&self, target: &InstallTargetFiles) -> Result<(), String> {
         if self.path_guard.writable_app(&target.install_root)? != target.app {

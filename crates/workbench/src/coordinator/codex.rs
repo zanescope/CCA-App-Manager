@@ -410,6 +410,9 @@ impl OperationCoordinator {
             let _ = self.path_guard.validate_allowed(dir)?;
         }
 
+        let _phase_guard =
+            self.operation_tracker
+                .enter("codex-localize", tx_id, OperationPhase::Preparing);
         let locks = self.acquire_install_and_shared_locks(
             "codex",
             &target.install_root,
@@ -636,6 +639,7 @@ impl OperationCoordinator {
             }
         }
 
+        _phase_guard.transition(OperationPhase::Committing);
         if !extra_writes.is_empty() {
             self.record_shared_codex_claim(&locks, tx_id, "localize")?;
         }
@@ -656,6 +660,7 @@ impl OperationCoordinator {
         )
         .map_err(|e| self.baseline_error(lock, target, e));
 
+        _phase_guard.transition(OperationPhase::Finishing);
         if !extra_writes.is_empty() {
             self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         }

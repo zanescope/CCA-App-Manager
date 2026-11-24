@@ -3080,3 +3080,141 @@ fn p2_fast_return_requires_matching_install_id_and_rejects_foreign_id_on_recover
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn portable_upgrade_preserves_unowned_user_files_via_owned_files_manifest_across_crash_recovery() {
+    let dir = fresh_temp_dir("owned-files-preserve");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let audit = MemoryAuditSink::new();
+    let dest = dir.join("codex-portable");
+
+    let zip_v1 = dir.join("v1.zip");
+    let zip_v2 = dir.join("v2.zip");
+    let zip_v3 = dir.join("v3.zip");
+    let v1_bytes = zip_from_pairs(&[
+        ("app/Codex.exe", b"EXE-V1"),
+        ("app/resources/app.asar", b"ASAR-V1"),
+    ]);
+    let v2_bytes = zip_from_pairs(&[
+        ("app/Codex.exe", b"EXE-V2"),
+        ("app/resources/app.asar", b"ASAR-V2"),
+    ]);
+    let v3_bytes = zip_from_pairs(&[
+        ("app/Codex.exe", b"EXE-V3"),
+        ("app/resources/app.asar", b"ASAR-V3"),
+    ]);
+    fs::write(&zip_v1, &v1_bytes).unwrap();
+    fs::write(&zip_v2, &v2_bytes).unwrap();
+    fs::write(&zip_v3, &v3_bytes).unwrap();
+    let sha_v1 = sha256_hex(&v1_bytes);
+    let sha_v2 = sha256_hex(&v2_bytes);
+    let sha_v3 = sha256_hex(&v3_bytes);
+
+    // 1. Fresh install v1 -> writes authoritative `cca-owned-files.txt`.
+    let out1 = publish_portable_zip_install(
+        &shared,
+        "owned-demo",
+        "codex",
+        "1.0.0",
+        &zip_v1,
+        &sha_v1,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_v1.clone(),
+            manifest_sha256: sha_v1.clone(),
+        },
+        &dest,
+        &[],
+        "pub-v1",
+        "community",
+        &audit,
+        None,
+        DirPublishFault::None,
+    )
+    .unwrap();
+    assert!(out1.preserved_user_files_dir.is_none());
+    let manifest_text =
+        fs::read_to_string(dest.join(installer::OWNED_FILES_MANIFEST_NAME)).unwrap();
+    assert!(manifest_text.contains("app/Codex.exe"));
+    assert!(manifest_text.contains("app/resources/app.asar"));
+
+    // 2. User drops personal files at root and inside `app/`.
+    fs::create_dir_all(dest.join("my-project")).unwrap();
+    fs::write(dest.join("my-project/notes.md"), b"USER-ROOT-NOTES").unwrap();
+    fs::write(dest.join("app/user-script.ps1"), b"USER-APP-SCRIPT").unwrap();
+
+    // 3. Upgrade to v2 crashes AFTER swap and BEFORE registration/cleanup/audit.
+    let err_v2 = publish_portable_zip_install(
+        &shared,
+        "owned-demo",
+        "codex",
+        "2.0.0",
+        &zip_v2,
+        &sha_v2,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_v2.clone(),
+            manifest_sha256: sha_v2.clone(),
+        },
+        &dest,
+        &[],
+        "pub-v2",
+        "community",
+        &audit,
+        None,
+        DirPublishFault::AfterNewPublishedBeforeAudit,
+    )
+    .unwrap_err();
+    assert!(err_v2.to_string().contains("AfterNewPublishedBeforeAudit"));
+
+    // 4. Restart recovery finalizes v2 -> preserves BOTH user-added files in sibling preserved dir!
+    let lock = shared
+        .try_acquire_lock(&dest, "community", "rec-v2", "recover-publish")
+        .unwrap();
+    let recovered = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
+        .unwrap()
+        .expect("must recover interrupted v2 publish");
+    drop(lock);
+
+    let preserved = recovered
+        .preserved_user_files_dir
+        .expect("unowned user files MUST be preserved on upgrade");
+    assert!(preserved.is_dir());
+    assert_eq!(
+        fs::read(preserved.join("my-project/notes.md")).unwrap(),
+        b"USER-ROOT-NOTES"
+    );
+    assert_eq!(
+        fs::read(preserved.join("app/user-script.ps1")).unwrap(),
+        b"USER-APP-SCRIPT"
+    );
+    assert_eq!(fs::read(dest.join("app/Codex.exe")).unwrap(), b"EXE-V2");
+    assert!(audit
+        .snapshot()
+        .iter()
+        .any(|r| r.action == "app-update" && r.note.contains("用户新增文件")));
+
+    // 5. Clean upgrade to v3 with NO extra user files -> `preserved_user_files_dir` is None!
+    let out3 = publish_portable_zip_install(
+        &shared,
+        "owned-demo",
+        "codex",
+        "3.0.0",
+        &zip_v3,
+        &sha_v3,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_v3.clone(),
+            manifest_sha256: sha_v3.clone(),
+        },
+        &dest,
+        &[],
+        "pub-v3",
+        "community",
+        &audit,
+        None,
+        DirPublishFault::None,
+    )
+    .unwrap();
+    assert!(out3.preserved_user_files_dir.is_none());
+    assert_eq!(fs::read(dest.join("app/Codex.exe")).unwrap(), b"EXE-V3");
+
+    let _ = fs::remove_dir_all(&dir);
+}

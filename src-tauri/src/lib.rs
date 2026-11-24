@@ -9,6 +9,7 @@ pub use workbench::{
 };
 
 use coordinator::OperationCoordinator;
+use tauri::Manager;
 
 pub struct AppState {
     pub coordinator: OperationCoordinator,
@@ -41,6 +42,17 @@ pub fn configure<R: tauri::Runtime>(
 ) -> tauri::Builder<R> {
     builder
         .manage(state)
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if matches!(
+                    state.coordinator.evaluate_quit_policy(false, false),
+                    workbench::QuitPolicy::Block { .. }
+                ) {
+                    api.prevent_close();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::scan_all_apps,
             commands::inspect_asar_summary,
@@ -62,6 +74,9 @@ pub fn configure<R: tauri::Runtime>(
             commands::import_local_codex_archive,
             commands::preview_uninstall_plan,
             commands::execute_uninstall_plan,
+            commands::get_operation_snapshot,
+            commands::evaluate_quit_policy,
+            commands::plan_codex_portable_launch,
         ])
 }
 

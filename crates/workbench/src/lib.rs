@@ -7,6 +7,7 @@
 
 pub mod audit_store;
 pub mod coordinator;
+pub mod operation_guard;
 pub mod path_guard;
 pub mod process_guard;
 pub mod queries;
@@ -15,13 +16,20 @@ pub mod verification;
 
 pub use adapter_codex::{
     default_codex_config_path, default_codex_portable_dir, read_current_locale_override,
-    CodexPortableCloneReport, I18nGateStatus,
+    CodexPortableCloneReport, CodexPortableLaunchSpec, I18nGateStatus,
 };
-pub use electron_state::{ConservativeDefaultSignatureVerifier, InstallTargetFiles};
+pub use electron_state::{
+    ConservativeDefaultSignatureVerifier, InstallTargetFiles, OfficialPublisherPin,
+    PlatformSignatureVerifier,
+};
 pub use i18n_pack::PackLocale;
 pub use installer::{
     DirPublishFault, DirPublishOutcome, ManagedInstallRecord, ManifestProvenance,
     UninstallExecutionReport, UninstallFault, UninstallPlan, UninstallSelection, UninstallTier,
+    OWNED_FILES_MANIFEST_NAME,
+};
+pub use operation_guard::{
+    classify_error_code, ActiveOperationSnapshot, OperationPhase, OperationStateTracker, QuitPolicy,
 };
 pub use tx_engine::{AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal};
 pub use verifier::ModelsCheckReport;

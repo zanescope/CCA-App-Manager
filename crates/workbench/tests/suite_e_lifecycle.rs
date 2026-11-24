@@ -1812,6 +1812,7 @@ fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_roo
         expected_new_fingerprint: Some("b".repeat(64)),
         record_persisted: false,
         audit_committed: false,
+        preserved_user_files_dir: None,
     };
     fs::write(
         b_state_dir.join("dir-publish.json"),

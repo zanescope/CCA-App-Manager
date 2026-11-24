@@ -9,10 +9,10 @@ use chrono::Utc;
 use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
-    default_codex_portable_dir, AuditRecord, CodexPortableCloneReport,
-    ConservativeDefaultSignatureVerifier, CrashPoint, ManagedInstallRecord, ModelsCheckReport,
-    PackLocale, RecoveryOutcome, TxJournal, UninstallExecutionReport, UninstallPlan,
-    UninstallSelection,
+    default_codex_portable_dir, ActiveOperationSnapshot, AuditRecord, CodexPortableCloneReport,
+    CodexPortableLaunchSpec, ConservativeDefaultSignatureVerifier, CrashPoint,
+    ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome, TxJournal,
+    UninstallExecutionReport, UninstallPlan, UninstallSelection,
 };
 
 use crate::coordinator::{
@@ -312,4 +312,30 @@ pub fn execute_uninstall_plan(
         &[],
         state.process_probe.as_ref(),
     )
+}
+
+#[tauri::command]
+pub fn get_operation_snapshot(state: State<'_, AppState>) -> ActiveOperationSnapshot {
+    state.coordinator.operation_snapshot()
+}
+
+#[tauri::command]
+pub fn evaluate_quit_policy(
+    force_quit: Option<bool>,
+    confirm_close: Option<bool>,
+    state: State<'_, AppState>,
+) -> QuitPolicy {
+    state
+        .coordinator
+        .evaluate_quit_policy(force_quit.unwrap_or(false), confirm_close.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn plan_codex_portable_launch(
+    install_root: String,
+    state: State<'_, AppState>,
+) -> Result<CodexPortableLaunchSpec, String> {
+    state
+        .coordinator
+        .plan_codex_portable_launch(&PathBuf::from(&install_root))
 }

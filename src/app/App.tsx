@@ -4,6 +4,7 @@ import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import { InstallationPage } from "../features/lifecycle/InstallationPage";
 import { LocalizationPage } from "../features/localization/LocalizationPage";
 import { VerificationPanel } from "../features/verification/VerificationPanel";
+import { parseStatusBanner } from "../shared/errorCopy";
 import { maskSensitive } from "../shared/privacy";
 import { useWorkbench } from "./useWorkbench";
 import { WorkbenchHeader } from "./WorkbenchHeader";
@@ -13,6 +14,8 @@ export default function App() {
   const [tab, setTab] = useState<TabKey>("localize");
   const [privacyMode, setPrivacyMode] = useState(false);
   const { statusMessage, audit, lifecycle, localization, verification } = useWorkbench();
+  const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
+  const parsedBanner = statusMessage ? parseStatusBanner(statusMessage) : null;
 
   return (
     <div className="app-shell">
@@ -41,12 +44,16 @@ export default function App() {
         </div>
       )}
 
-      {statusMessage && (
+      {parsedBanner && (
         <div className="banner">
-          {maskSensitive(
-            statusMessage,
-            privacyMode,
-            verification.apiKey.trim() ? [verification.apiKey.trim()] : [],
+          <div>{maskSensitive(parsedBanner.primary, privacyMode, extraSecrets)}</div>
+          {parsedBanner.detail && (
+            <details style={{ marginTop: 6 }}>
+              <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
+              <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
+                {maskSensitive(parsedBanner.detail, privacyMode, extraSecrets)}
+              </div>
+            </details>
           )}
         </div>
       )}

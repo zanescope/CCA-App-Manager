@@ -14,17 +14,17 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tx_engine::{
     checked_path, create_synced_directories, discover_pending_journals_readonly, file_sha256_hex,
     retry_transient_fs, sha256_hex, sync_parent, tx_scoped_sibling_path, validate_id,
-    write_atomic_json, AuditRecord, AuditSink, SharedStateRoot, TargetLockGuard, TxJournal,
-    TxState,
+    write_atomic_json, write_synced_bytes, AuditRecord, AuditSink, SharedStateRoot,
+    TargetLockGuard, TxJournal, TxState,
 };
 
 use crate::archive::{extract_zip_file_safely, ExtractLimits};
@@ -35,6 +35,10 @@ use crate::records::{
 };
 use crate::uninstall::path_contains_or_equals;
 use crate::{InstallerError, Result};
+
+/// Relative-path manifest recording every file written by CCA inside a managed portable directory.
+/// Used during upgrades to preserve any extra user-placed files before cleaning up the previous tree.
+pub const OWNED_FILES_MANIFEST_NAME: &str = "cca-owned-files.txt";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirPublishFault {
@@ -80,6 +84,8 @@ pub struct DirPublishJournal {
     pub record_persisted: bool,
     #[serde(default)]
     pub audit_committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_user_files_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,6 +99,8 @@ pub struct DirPublishOutcome {
     pub new_fingerprint: String,
     pub recovered_from_interrupted_publish: bool,
     pub rolled_back_to_previous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_user_files_dir: Option<PathBuf>,
 }
 
 pub(crate) fn is_wal_journal_blocking(j: &TxJournal) -> bool {
@@ -157,6 +165,142 @@ pub fn compute_dir_tree_fingerprint(dir: &Path) -> Result<String> {
     collect_tree_hashes(dir, dir, &mut map)?;
     let serialized = serde_json::to_vec(&map)?;
     Ok(sha256_hex(&serialized))
+}
+
+fn collect_relative_regular_files(root: &Path, cur: &Path, out: &mut Vec<String>) -> Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(cur)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for p in entries {
+        if is_symlink_or_reparse(&p)? {
+            return Err(InstallerError::UnsafePath(format!(
+                "拒绝处理包含符号链接或重解析点的目录项: {}",
+                p.display()
+            )));
+        }
+        let meta = fs::metadata(&p)?;
+        if meta.is_dir() {
+            collect_relative_regular_files(root, &p, out)?;
+        } else if meta.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .map_err(|_| InstallerError::UnsafePath(p.display().to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_manifest_key(rel: &str) -> String {
+    let normalized = rel.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        normalized.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
+fn write_owned_files_manifest(staging_dir: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    collect_relative_regular_files(staging_dir, staging_dir, &mut files)?;
+    files.retain(|rel| {
+        normalize_manifest_key(rel) != normalize_manifest_key(OWNED_FILES_MANIFEST_NAME)
+    });
+    files.push(OWNED_FILES_MANIFEST_NAME.to_string());
+    files.sort();
+    files.dedup();
+    let mut content = files.join("\n");
+    content.push('\n');
+    write_synced_bytes(
+        &staging_dir.join(OWNED_FILES_MANIFEST_NAME),
+        content.as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn load_owned_files_manifest(dir: &Path) -> Result<Option<BTreeSet<String>>> {
+    let manifest_path = dir.join(OWNED_FILES_MANIFEST_NAME);
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    if is_symlink_or_reparse(&manifest_path)? {
+        return Err(InstallerError::UnsafePath(format!(
+            "受管文件清单为符号链接，已拒绝读取: {}",
+            manifest_path.display()
+        )));
+    }
+    let raw = fs::read_to_string(&manifest_path)?;
+    let mut set = BTreeSet::new();
+    set.insert(normalize_manifest_key(OWNED_FILES_MANIFEST_NAME));
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        if normalized.contains(':')
+            || normalized.starts_with('/')
+            || Path::new(&normalized)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            continue;
+        }
+        set.insert(normalize_manifest_key(&normalized));
+    }
+    Ok(Some(set))
+}
+
+/// Before removing `old_backup_dir` after a successful upgrade, inspect `cca-owned-files.txt`
+/// and copy any user-added files (not owned by the managed package) into a sibling directory
+/// `<dest>-Preserved-Files-<tx_id>/` so user data placed inside a portable folder is never lost
+/// and the newly published `dest` directory fingerprint remains untouched across crash recovery.
+fn preserve_unowned_user_files_before_cleanup(
+    dest: &Path,
+    old_backup_dir: &Path,
+    tx_id: &str,
+) -> Result<Option<PathBuf>> {
+    let Some(owned) = load_owned_files_manifest(old_backup_dir)? else {
+        return Ok(None);
+    };
+    let mut all_files = Vec::new();
+    collect_relative_regular_files(old_backup_dir, old_backup_dir, &mut all_files)?;
+    let unowned: Vec<String> = all_files
+        .into_iter()
+        .filter(|rel| !owned.contains(&normalize_manifest_key(rel)))
+        .collect();
+    if unowned.is_empty() {
+        return Ok(None);
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| InstallerError::UnsafePath("无法解析目标目录父路径".into()))?;
+    let dest_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("app");
+    let preserved_root = parent.join(format!("{dest_name}-Preserved-Files-{tx_id}"));
+    create_synced_directories(&preserved_root)?;
+    for rel in unowned {
+        let src = old_backup_dir.join(&rel);
+        let dst = preserved_root.join(&rel);
+        if let Some(dst_parent) = dst.parent() {
+            create_synced_directories(dst_parent)?;
+        }
+        let bytes = fs::read(&src)?;
+        write_synced_bytes(&dst, &bytes)?;
+    }
+    Ok(Some(preserved_root))
 }
 
 fn validate_journal_paths(
@@ -244,6 +388,12 @@ fn finalize_published_generation(
     }
 
     if old_backup_dir.exists() {
+        if let Some(preserved_dir) =
+            preserve_unowned_user_files_before_cleanup(&dest, old_backup_dir, &jrn.tx_id)?
+        {
+            jrn.preserved_user_files_dir = Some(preserved_dir.display().to_string());
+            write_atomic_json(marker, &jrn, &format!("pub-{}", jrn.tx_id))?;
+        }
         retry_transient_fs(|| fs::remove_dir_all(old_backup_dir))?;
     }
 
@@ -253,6 +403,11 @@ fn finalize_published_generation(
         } else {
             "app-install"
         };
+        let preserved_note = jrn
+            .preserved_user_files_dir
+            .as_deref()
+            .map(|p| format!("；已保留原目录内用户新增文件至 {p}"))
+            .unwrap_or_default();
         audit_sink
             .append_idempotent(AuditRecord {
                 timestamp: now,
@@ -266,14 +421,15 @@ fn finalize_published_generation(
                 backup_path: None,
                 files: vec![],
                 note: format!(
-                    "便携目录{}完成（版本 {}，安装包 SHA-256: {}）",
+                    "便携目录{}完成（版本 {}，安装包 SHA-256: {}）{}",
                     if jrn.had_previous_install {
                         "更新"
                     } else {
                         "安装"
                     },
                     jrn.version,
-                    &jrn.artifact_sha256[..16.min(jrn.artifact_sha256.len())]
+                    &jrn.artifact_sha256[..16.min(jrn.artifact_sha256.len())],
+                    preserved_note
                 ),
             })
             .map_err(InstallerError::PreconditionFailed)?;
@@ -281,6 +437,7 @@ fn finalize_published_generation(
         write_atomic_json(marker, &jrn, &format!("pub-{}", jrn.tx_id))?;
     }
 
+    let preserved_user_files_dir = jrn.preserved_user_files_dir.map(PathBuf::from);
     let _ = retry_transient_fs(|| fs::remove_file(marker));
     Ok(DirPublishOutcome {
         tx_id: jrn.tx_id,
@@ -291,6 +448,7 @@ fn finalize_published_generation(
         new_fingerprint: expected_fp,
         recovered_from_interrupted_publish: recovered,
         rolled_back_to_previous: false,
+        preserved_user_files_dir,
     })
 }
 
@@ -333,6 +491,7 @@ fn recover_old_moved_aside(
                 new_fingerprint: dest_fp.unwrap_or_default(),
                 recovered_from_interrupted_publish: true,
                 rolled_back_to_previous: true,
+                preserved_user_files_dir: None,
             });
         }
         if !staging_dir.exists()
@@ -407,6 +566,7 @@ fn recover_old_moved_aside(
                     new_fingerprint: exp_old.clone(),
                     recovered_from_interrupted_publish: true,
                     rolled_back_to_previous: true,
+                    preserved_user_files_dir: None,
                 });
             }
         }
@@ -698,6 +858,7 @@ pub fn publish_portable_zip_install(
         previous_old_fingerprint,
         record_persisted: false,
         audit_committed: false,
+        preserved_user_files_dir: None,
     };
     write_atomic_json(&marker, &jrn, &format!("pub-{tx_id}"))?;
 
@@ -721,6 +882,10 @@ pub fn publish_portable_zip_install(
             }
         }
     }
+
+    // Record authoritative managed-file manifest BEFORE computing tree fingerprint so future
+    // upgrades can detect and preserve any user-added files placed inside the portable folder.
+    write_owned_files_manifest(&staging_dir)?;
 
     let new_fp = compute_dir_tree_fingerprint(&staging_dir)?;
     jrn.expected_new_fingerprint = Some(new_fp);

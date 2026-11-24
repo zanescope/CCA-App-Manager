@@ -5,6 +5,7 @@
 
 pub mod baseline;
 pub mod error;
+pub mod platform_signature;
 pub mod tx;
 
 pub use baseline::{
@@ -16,6 +17,12 @@ pub use baseline::{
     SignatureVerifier,
 };
 pub use error::{InstallStateError, Result};
+pub use platform_signature::{
+    build_windows_authenticode_ps_script, evaluate_authenticode_report,
+    evaluate_macos_codesign_gate, parse_authenticode_json, parse_macos_team_identifier,
+    parse_xml_bundle_identifier, AuthenticodeProbeOutput, OfficialPublisherPin,
+    PlatformSignatureVerifier,
+};
 pub use tx::{
     default_backup_path, execute_versioned_asar_patch,
     execute_versioned_asar_patch_with_expected_extras, execute_versioned_restore,

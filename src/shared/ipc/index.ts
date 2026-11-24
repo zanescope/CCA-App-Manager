@@ -380,3 +380,65 @@ export async function getAuditLogs(): Promise<AuditRecord[]> {
   }
   return invoke<AuditRecord[]>("get_audit_logs");
 }
+
+export type OperationPhase =
+  | "idle"
+  | "preparing"
+  | "downloading"
+  | "verifying"
+  | "applying"
+  | "committing"
+  | "finishing";
+
+export interface ActiveOperationSnapshot {
+  busy: boolean;
+  phase: OperationPhase;
+  operationKind?: string | null;
+  txId?: string | null;
+}
+
+export type QuitPolicy =
+  | { decision: "allow" }
+  | { decision: "confirm" }
+  | {
+      decision: "block";
+      phase: OperationPhase;
+      reasonCode: string;
+      reason: string;
+      operationKind?: string | null;
+    };
+
+export interface CodexPortableLaunchSpec {
+  installRoot: string;
+  payloadRoot: string;
+  exePath: string;
+  bundledCliPath: string | null;
+  requiresBundledCli: boolean;
+  usesUserCliOverride: boolean;
+  workingDir: string;
+  disableSparkle: boolean;
+  clearRegisteredCoreEnv: boolean;
+}
+
+export async function getOperationSnapshot(): Promise<ActiveOperationSnapshot> {
+  if (!isTauriRuntime()) {
+    return { busy: false, phase: "idle" };
+  }
+  return invoke<ActiveOperationSnapshot>("get_operation_snapshot");
+}
+
+export async function evaluateQuitPolicy(
+  forceQuit = false,
+  confirmClose = false,
+): Promise<QuitPolicy> {
+  if (!isTauriRuntime()) {
+    return { decision: "allow" };
+  }
+  return invoke<QuitPolicy>("evaluate_quit_policy", { forceQuit, confirmClose });
+}
+
+export async function planCodexPortableLaunch(
+  installRoot: string,
+): Promise<CodexPortableLaunchSpec> {
+  return invoke<CodexPortableLaunchSpec>("plan_codex_portable_launch", { installRoot });
+}

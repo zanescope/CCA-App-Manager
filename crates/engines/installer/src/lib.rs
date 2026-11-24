@@ -41,7 +41,7 @@ pub use native_installer::{
 pub use portable_publish::{
     compute_dir_tree_fingerprint, publish_portable_zip_install,
     recover_interrupted_dir_publish_under_lock, DirPublishFault, DirPublishJournal,
-    DirPublishOutcome, DirPublishPhase,
+    DirPublishOutcome, DirPublishPhase, OWNED_FILES_MANIFEST_NAME,
 };
 pub use records::{
     get_managed_install, list_managed_installs, remove_managed_install, upsert_managed_install,
