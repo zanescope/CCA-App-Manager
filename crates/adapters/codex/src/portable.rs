@@ -265,15 +265,25 @@ pub fn find_codex_exe(root: &Path) -> Option<PathBuf> {
 }
 
 /// Verify a Codex source installation before creating a portable copy:
-/// checks `app.asar` structure, `app.asar.unpacked` sidecar completeness, valid `package.json`
-/// version, mandatory launchable `Codex.exe` presence, and `Codex.exe` embedded ASAR header hash.
+/// checks `app.asar` structure, strict `app.asar.unpacked` sidecar completeness, valid
+/// `package.json` version, mandatory launchable `Codex.exe`/`ChatGPT.exe` presence, and embedded
+/// ASAR header hash. Does NOT trust unverified `AppxBlockMap.xml` files.
 pub fn validate_codex_portable_source(source_root: &Path) -> Result<ValidatedCodexSource> {
+    validate_codex_portable_source_with_trusted_blockmap(source_root, None)
+}
+
+/// Same as `validate_codex_portable_source`, optionally accepting a caller-authenticated Store
+/// `AppxBlockMap.xml` `(canonical_root, xml)` ONLY after official Store provenance has been verified.
+pub fn validate_codex_portable_source_with_trusted_blockmap(
+    source_root: &Path,
+    trusted_blockmap: Option<(&Path, &str)>,
+) -> Result<ValidatedCodexSource> {
     let canonical_source = source_root.canonicalize()?;
     let payload_root = resolve_codex_payload_root(&canonical_source)?.canonicalize()?;
 
     let src_asar = payload_root.join("resources").join("app.asar");
     let parsed_src = parse_asar_file(&src_asar)?;
-    parsed_src.verify_unpacked_sidecar(&src_asar)?;
+    parsed_src.verify_unpacked_sidecar_with_trusted_blockmap(&src_asar, trusted_blockmap)?;
     let asar_header_sha256 = parsed_src.header_sha256();
     let asar_sha256 = file_sha256_hex(&src_asar)?;
     let app_version = parsed_src
@@ -321,14 +331,24 @@ pub fn validate_codex_portable_source(source_root: &Path) -> Result<ValidatedCod
 }
 
 /// Verify a staged or published portable Codex directory is complete, matches the validated
-/// source hashes, includes a launchable `Codex.exe`, and has consistent embedded ASAR integrity.
+/// source hashes, includes a launchable main executable, and has consistent embedded ASAR integrity.
 pub fn verify_codex_portable_destination(
     dest_root: &Path,
     expected: &ExpectedCodexPortableDigest,
 ) -> Result<VerifiedCodexDestination> {
+    verify_codex_portable_destination_with_trusted_blockmap(dest_root, expected, None)
+}
+
+/// Same as `verify_codex_portable_destination`, optionally accepting a caller-authenticated
+/// Store `AppxBlockMap.xml` whose SHA-256 was verified against the clone's provenance record.
+pub fn verify_codex_portable_destination_with_trusted_blockmap(
+    dest_root: &Path,
+    expected: &ExpectedCodexPortableDigest,
+    trusted_blockmap: Option<(&Path, &str)>,
+) -> Result<VerifiedCodexDestination> {
     let dst_asar = dest_root.join("resources").join("app.asar");
     let parsed_dst = parse_asar_file(&dst_asar)?;
-    parsed_dst.verify_unpacked_sidecar(&dst_asar)?;
+    parsed_dst.verify_unpacked_sidecar_with_trusted_blockmap(&dst_asar, trusted_blockmap)?;
     let dst_header = parsed_dst.header_sha256();
     if !dst_header.eq_ignore_ascii_case(&expected.asar_header_sha256) {
         return Err(CodexError::InvalidPortableDestination(

@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 
 use adapter_codex::{
     build_codex_asar_patch_spec, plan_apply_locale_override, plan_revert_locale_override,
-    validate_codex_portable_source, verify_codex_portable_destination, CodexPortableCloneReport,
+    resolve_codex_main_exe, resolve_codex_payload_root, validate_codex_portable_source,
+    validate_codex_portable_source_with_trusted_blockmap,
+    verify_codex_portable_destination_with_trusted_blockmap, CodexPortableCloneReport,
     ExpectedCodexPortableDigest, I18nGateResult, JsLiteralPatchStats, LocaleApplyPlan,
     LocaleFieldPatch, LocaleRevertPlan,
 };
@@ -54,7 +56,7 @@ mod claude;
 mod codex;
 mod installations;
 mod lifecycle;
-mod portable;
+pub(crate) mod portable;
 mod recovery;
 
 #[cfg(test)]
@@ -183,12 +185,20 @@ impl OperationCoordinator {
             .installation_by_root("codex", &detected.path)
         {
             if let Some(ref recorded_exe) = recorded.exe_path {
-                if let Ok(canonical_recorded) = recorded_exe.canonicalize() {
-                    if canonical_recorded != canonical_exe {
+                match recorded_exe.canonicalize() {
+                    Ok(canonical_recorded) => {
+                        if canonical_recorded != canonical_exe {
+                            return Err(format!(
+                                "便携目录主程序已发生变化（登记：{}，当前：{}），请重新扫描确认后再启动。",
+                                canonical_recorded.display(),
+                                canonical_exe.display()
+                            ));
+                        }
+                    }
+                    Err(err) => {
                         return Err(format!(
-                            "便携目录主程序已发生变化（登记：{}，当前：{}），请重新扫描确认后再启动。",
-                            canonical_recorded.display(),
-                            canonical_exe.display()
+                            "已登记的 Codex 主程序 {} 缺失或无法访问（{err}），已拒绝回退至其他可执行文件，请重新扫描确认后再启动。",
+                            recorded_exe.display()
                         ));
                     }
                 }

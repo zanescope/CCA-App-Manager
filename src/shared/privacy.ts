@@ -19,8 +19,33 @@ export function maskSensitive(
   }
 
   return masked
-    .replace(/([A-Za-z]:\\{1,2}Users\\{1,2})[^\\\s"']+/gi, "$1***")
-    .replace(/(\\{0,1}\/(?:Users|home)\\{0,1}\/)[^/\\\s"']+/gi, "$1***")
+    // Pass 1: separator-terminated user directory segments (handles spaces & apostrophes,
+    // e.g. `C:\Users\John O'Connor\AppData`, JSON-escaped `C:\\Users\\John Doe\\AppData`,
+    // `/Users/Jane O'Neill/Library`) without crossing into another path or clause.
+    .replace(
+      /([A-Za-z]:\\{1,2}Users\\{1,2})[^\\/:"*?<>|\r\n\t;,，；。（）【】]+(?=\\)/gi,
+      "$1***",
+    )
+    .replace(
+      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)[^/\\:"*?<>|\r\n\t;,，；。（）【】]+(?=(?:\\)?\/)/gi,
+      "$1***",
+    )
+    // Pass 2: double-quoted paths ending directly at the username (`"C:\\Users\\John Doe"`).
+    .replace(/("[A-Za-z]:\\{1,2}Users\\{1,2})[^\\/:"*?<>|\r\n\t]+(?=")/gi, "$1***")
+    .replace(/("\\{0,1}\/(?:Users|home)\\{0,1}\/)[^/\\:"*?<>|\r\n\t]+(?=")/gi, "$1***")
+    // Pass 2b: standalone bare home-directory paths (`C:\Users\John Doe`, `/Users/Jane Doe`).
+    .replace(/^([A-Za-z]:\\{1,2}Users\\{1,2})[^\\/:"*?<>|\r\n\t;,，；。（）【】]+$/gi, "$1***")
+    .replace(/^(\\{0,1}\/(?:Users|home)\\{0,1}\/)[^/\\:"*?<>|\r\n\t;,，；。（）【】]+$/gi, "$1***")
+    // Pass 3: unquoted trailing fallback (preserves inner apostrophes like `O'Connor` while
+    // stopping at whitespace, closing single quotes, or punctuation).
+    .replace(
+      /([A-Za-z]:\\{1,2}Users\\{1,2})(?:[^\\/\s:"*?<>|，,;；)）\]}'\r\n]|'(?=[A-Za-z0-9]))+/gi,
+      "$1***",
+    )
+    .replace(
+      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\\s:"*?<>|，,;；)）\]}'\r\n]|'(?=[A-Za-z0-9]))+/gi,
+      "$1***",
+    )
     .replace(/https?:\/\/[^\s"'<>()（）【】，,;；]+/gi, "https://***")
     .replace(
       /([?&](?:key|api_key|apikey|token|secret|auth|signature|password)=)[^&\s"'<>()（）]+/gi,

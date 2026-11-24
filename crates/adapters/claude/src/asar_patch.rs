@@ -115,7 +115,7 @@ fn prev_allows_regex(prev: Option<&SimpleTok>) -> bool {
     }
 }
 
-fn peek_next_non_ws_non_comment(bytes: &[u8], mut idx: usize) -> Option<(u8, Option<u8>)> {
+fn peek_next_non_ws_non_comment_with_pos(bytes: &[u8], mut idx: usize) -> Option<(usize, u8)> {
     while idx < bytes.len() {
         let b = bytes[idx];
         if b.is_ascii_whitespace() {
@@ -137,9 +137,20 @@ fn peek_next_non_ws_non_comment(bytes: &[u8], mut idx: usize) -> Option<(u8, Opt
             idx = (idx + 2).min(bytes.len());
             continue;
         }
-        return Some((b, bytes.get(idx + 1).copied()));
+        return Some((idx, b));
     }
     None
+}
+
+/// Peek the next significant byte, its raw adjacent byte (for `==` / `!=`), and the next
+/// significant byte AFTER skipping whitespace/comments (for computed property keys `["k"] :` / `(` / `=`).
+fn peek_next_sig_context(bytes: &[u8], idx: usize) -> (Option<(u8, Option<u8>)>, Option<u8>) {
+    let Some((pos1, b1)) = peek_next_non_ws_non_comment_with_pos(bytes, idx) else {
+        return (None, None);
+    };
+    let raw_adj = bytes.get(pos1 + 1).copied();
+    let after_next = peek_next_non_ws_non_comment_with_pos(bytes, pos1 + 1).map(|(_, b)| b);
+    (Some((b1, raw_adj)), after_next)
 }
 
 fn is_expr_prefix_keyword(ident: &str) -> bool {
@@ -161,7 +172,11 @@ fn is_expr_prefix_keyword(ident: &str) -> bool {
     )
 }
 
-fn should_skip_by_context(history: &[SimpleTok], next_pair: Option<(u8, Option<u8>)>) -> bool {
+fn should_skip_by_context(
+    history: &[SimpleTok],
+    next_pair: Option<(u8, Option<u8>)>,
+    after_next: Option<u8>,
+) -> bool {
     let last = history.last();
     let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
     let prev2 = history.len().checked_sub(3).and_then(|i| history.get(i));
@@ -184,16 +199,25 @@ fn should_skip_by_context(history: &[SimpleTok], next_pair: Option<(u8, Option<u
         }
     }
 
-    // Skip computed property subscripts `items["Quit Claude"]`, `getMap()["Quit Claude"]`,
-    // `arr[0]["Quit Claude"]` while still allowing genuine array literals `const a = ["Quit Claude"]`.
-    if let (Some(l), Some(p)) = (last, prev) {
+    // Skip computed member subscripts (`items["k"]`, `items?.["k"]`, `getMap()["k"]`, `arr[0]["k"]`)
+    // AND computed property/method/field/destructuring keys (`{ ["k"]: 7 }`, `class { ["k"]() {} }`,
+    // `class { ["k"] = 7 }`, `const { ["k"]: v } = obj`), while still allowing genuine array literals
+    // such as `const labels = ["Quit Claude"]`.
+    if let Some(l) = last {
         if l.kind == TokKind::Punct && l.text == "[" {
-            let is_member_subscript = match p.kind {
-                TokKind::Ident => !is_expr_prefix_keyword(&p.text),
-                TokKind::Literal => true,
-                TokKind::Punct => matches!(p.text.as_str(), ")" | "]" | "}"),
-            };
-            if is_member_subscript {
+            if let Some(p) = prev {
+                let is_member_subscript = match p.kind {
+                    TokKind::Ident => !is_expr_prefix_keyword(&p.text),
+                    TokKind::Literal => true,
+                    TokKind::Punct => matches!(p.text.as_str(), ")" | "]" | "}" | "." | "?."),
+                };
+                if is_member_subscript {
+                    return true;
+                }
+            }
+            if matches!(next_pair, Some((b']', _)))
+                && matches!(after_next, Some(b':' | b'(' | b'='))
+            {
                 return true;
             }
         }
@@ -429,7 +453,7 @@ pub fn patch_claude_js_literals(
                     if decoded.len() <= 64 {
                         decoded_for_history = decoded.clone();
                     }
-                    let next_sig = peek_next_non_ws_non_comment(bytes, i);
+                    let (next_sig, after_next) = peek_next_sig_context(bytes, i);
                     if let Some(translation) = dictionary.get(&decoded) {
                         let ctx_start = start.saturating_sub(64);
                         let mut ctx_boundary = ctx_start;
@@ -439,7 +463,7 @@ pub fn patch_claude_js_literals(
                         let preceding_ctx = &source[ctx_boundary..start];
                         let is_protected = is_pure_lowercase_identifier(&decoded)
                             || STRUCTURAL_JS_LITERALS.contains(&decoded.trim())
-                            || should_skip_by_context(&history, next_sig)
+                            || should_skip_by_context(&history, next_sig, after_next)
                             || should_skip_js_replacement(&decoded, preceding_ctx);
                         if is_protected {
                             stats.skipped_trap_count += 1;
@@ -449,7 +473,7 @@ pub fn patch_claude_js_literals(
                             replaced = true;
                         }
                     } else if target_values.contains(decoded.as_str())
-                        && !should_skip_by_context(&history, next_sig)
+                        && !should_skip_by_context(&history, next_sig, after_next)
                     {
                         stats.already_localized_count += 1;
                     }
@@ -677,38 +701,80 @@ const jsx = <Btn icon="New Conversation" title="New Conversation" />;
         let js = r#"
 const items = { "Quit Claude": 7 };
 const val = items["Quit Claude"];
+const optVal = items?.["Quit Claude"];
 const mapFn = () => items;
 const val2 = mapFn()["Quit Claude"];
+const optVal2 = mapFn()?.["Quit Claude"];
+const computedDef = { ["Quit Claude"]: 7 };
+const computedLookup = computedDef["Quit Claude"];
+const { ["Quit Claude"]: destructured } = items;
+class MenuActions {
+  ["Quit Claude"]() { return 7; }
+}
+class MenuFields {
+  ["Quit Claude"] = 7;
+}
+const methodVal = new MenuActions()["Quit Claude"]();
+const fieldVal = new MenuFields()["Quit Claude"];
 const obj = { "role": "Quit Claude", "icon": "New Conversation", "label": "Quit Claude" };
 obj["icon"] = "New Conversation";
 const list = ["Quit Claude"];
-if (val !== 7 || val2 !== 7) throw new Error("broken subscript lookup: " + val + "," + val2);
-if (obj.role !== "Quit Claude") throw new Error("mutated quoted role: " + obj.role);
-if (obj.icon !== "New Conversation") throw new Error("mutated quoted icon: " + obj.icon);
-if (obj.label !== "退出 Claude") throw new Error("label not translated: " + obj.label);
-if (list[0] !== "退出 Claude") throw new Error("array literal not translated: " + list[0]);
+console.log(JSON.stringify({
+  val, optVal, val2, optVal2, computedLookup, destructured, methodVal, fieldVal,
+  role: obj.role, icon: obj.icon, label: obj.label, firstList: list[0],
+}));
 "#;
         let (stats, patched) = patch_claude_js_literals(js, &dict);
         assert_eq!(stats.replaced_count, 2, "patched:\n{patched}");
         assert!(patched.contains(r#"items["Quit Claude"]"#));
-        assert!(patched.contains(r#"mapFn()["Quit Claude"]"#));
+        assert!(patched.contains(r#"items?.["Quit Claude"]"#));
+        assert!(patched.contains(r#"mapFn()?.["Quit Claude"]"#));
+        assert!(patched.contains(r#"{ ["Quit Claude"]: 7 }"#));
+        assert!(patched.contains(r#"const { ["Quit Claude"]: destructured } = items;"#));
+        assert!(patched.contains(r#"["Quit Claude"]() { return 7; }"#));
+        assert!(patched.contains(r#"["Quit Claude"] = 7;"#));
         assert!(patched.contains(r#""role": "Quit Claude""#));
         assert!(patched.contains(r#""icon": "New Conversation""#));
         assert!(patched.contains(r#"obj["icon"] = "New Conversation""#));
         assert!(patched.contains(r#""label": "退出 Claude""#));
         assert!(patched.contains(r#"const list = ["退出 Claude"]"#));
 
-        // Execute the patched JS directly in Node.js to prove runtime semantics are preserved!
-        if let Ok(out) = std::process::Command::new("node")
-            .args(["-e", &patched])
-            .output()
-        {
+        // Execute BOTH unpatched and patched JS in real Node.js and assert every property lookup
+        // preserves exact runtime value `7` while UI strings are translated!
+        let run_node = |code: &str| -> serde_json::Value {
+            let out = std::process::Command::new("node")
+                .args(["-e", code])
+                .output()
+                .expect("node executable must be available for Claude JS runtime test");
             assert!(
                 out.status.success(),
-                "Node runtime execution failed:\nstderr={}\npatched:\n{patched}",
+                "Node runtime execution failed:\nstderr={}\ncode:\n{code}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            serde_json::from_slice(&out.stdout).expect("parse JSON output from node")
+        };
+        let before = run_node(js);
+        let after = run_node(&patched);
+        for key in [
+            "val",
+            "optVal",
+            "val2",
+            "optVal2",
+            "computedLookup",
+            "destructured",
+            "methodVal",
+            "fieldVal",
+        ] {
+            assert_eq!(before[key], 7, "unpatched {key} should be 7");
+            assert_eq!(
+                after[key], 7,
+                "patched {key} changed runtime result! before={before}, after={after}"
+            );
         }
+        assert_eq!(after["role"], "Quit Claude");
+        assert_eq!(after["icon"], "New Conversation");
+        assert_eq!(after["label"], "退出 Claude");
+        assert_eq!(after["firstList"], "退出 Claude");
     }
 
     #[test]

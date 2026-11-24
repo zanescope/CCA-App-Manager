@@ -39,6 +39,16 @@ const DEFAULT_CONTENT_SKIP_SELECTORS: &[&str] = &[
     "[data-message-content]",
     "[data-message-id]",
     "[data-message-role]",
+    "user-input-step",
+    ".user-input-step",
+    "[data-user-input-step]",
+    "planner-response-text",
+    ".planner-response-text",
+    "[data-planner-response-text]",
+    "user-message",
+    ".user-message",
+    "assistant-message",
+    ".assistant-message",
     ".message-content",
     ".chat-message",
     ".prose",
@@ -81,14 +91,19 @@ pub fn render_antigravity_i18n_runtime(
     for entry in &pack.entries {
         dict.insert(entry.source.clone(), entry.target.clone());
     }
-    let skip_selectors: Vec<String> = if pack.content_skip_selectors.is_empty() {
-        DEFAULT_CONTENT_SKIP_SELECTORS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
-    } else {
-        pack.content_skip_selectors.clone()
-    };
+    // Always enforce mandatory built-in user-content exclusions (including `user-input-step` and
+    // `planner-response-text`), unioned with any additional pack-defined selectors so an override
+    // pack can NEVER drop or weaken core content-zone isolation!
+    let mut skip_selectors: Vec<String> = DEFAULT_CONTENT_SKIP_SELECTORS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for sel in &pack.content_skip_selectors {
+        let trimmed = sel.trim();
+        if !trimmed.is_empty() && !skip_selectors.iter().any(|existing| existing == trimmed) {
+            skip_selectors.push(trimmed.to_string());
+        }
+    }
 
     let dict_json =
         serde_json::to_string(&dict).map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
@@ -323,16 +338,11 @@ fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)> {
 
     let chosen = if candidates.len() == 1 {
         candidates.remove(0)
-    } else if let Some(root_preload) = candidates
-        .iter()
-        .find(|p| p.eq_ignore_ascii_case("preload.js"))
-        .cloned()
-    {
-        root_preload
     } else {
-        // Disambiguate using `package.json` `"main"` entrypoint directory when multiple
-        // `preload.js` files exist; refuse to guess blindly if still ambiguous!
-        let main_dir = parsed
+        // When multiple `preload.js` files exist (including root `preload.js` + `dist/preload.js`),
+        // ALWAYS disambiguate using `package.json` `"main"` entrypoint directory FIRST so a root
+        // helper file never shadows `dist/preload.js` when `"main"` is `"dist/main.js"`.
+        let main_field = parsed
             .read_entry_utf8("package.json")
             .ok()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -341,23 +351,42 @@ fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)> {
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim().trim_start_matches("./").replace('\\', "/"))
             })
-            .and_then(|main_rel| {
-                main_rel
-                    .rsplit_once('/')
-                    .map(|(dir, _)| dir.to_ascii_lowercase())
-            });
-        let matched: Vec<String> = if let Some(ref dir) = main_dir {
-            let expected = format!("{dir}/preload.js");
+            .filter(|s| !s.is_empty());
+
+        let expected_from_main =
+            main_field
+                .as_deref()
+                .map(|main_rel| match main_rel.rsplit_once('/') {
+                    Some((dir, _)) if !dir.is_empty() => {
+                        format!("{}/preload.js", dir.to_ascii_lowercase())
+                    }
+                    _ => "preload.js".to_string(),
+                });
+
+        let matched: Vec<String> = if let Some(ref expected) = expected_from_main {
             candidates
                 .iter()
-                .filter(|c| c.to_ascii_lowercase() == expected)
+                .filter(|c| c.to_ascii_lowercase() == *expected)
                 .cloned()
                 .collect()
         } else {
             Vec::new()
         };
+
         if matched.len() == 1 {
             matched[0].clone()
+        } else if main_field.is_none() {
+            if let Some(root_preload) = candidates
+                .iter()
+                .find(|p| p.eq_ignore_ascii_case("preload.js"))
+                .cloned()
+            {
+                root_preload
+            } else {
+                return Err(AntigravityError::AmbiguousPreloadEntrypoints(
+                    candidates.join(", "),
+                ));
+            }
         } else {
             return Err(AntigravityError::AmbiguousPreloadEntrypoints(
                 candidates.join(", "),
@@ -528,6 +557,22 @@ mod tests {
             build_antigravity_asar_patch_plan(&disambig_bytes, &pack, BrandTitleMode::English)
                 .unwrap();
         assert_eq!(plan.preload_entry_path, "beta/preload.js");
+
+        // When BOTH root `preload.js` AND `dist/preload.js` exist and package.json declares
+        // `"main": "dist/main.js"`, `dist/preload.js` MUST win over the root helper!
+        let mut root_and_dist = AsarFixtureBuilder::new();
+        root_and_dist
+            .add_text(
+                "package.json",
+                r#"{"name":"antigravity","version":"1.2.4","main":"dist/main.js"}"#,
+            )
+            .add_text("preload.js", "console.log('root helper');")
+            .add_text("dist/preload.js", "console.log('real dist preload');");
+        let (root_and_dist_bytes, _) = root_and_dist.build_bytes().unwrap();
+        let plan_dist =
+            build_antigravity_asar_patch_plan(&root_and_dist_bytes, &pack, BrandTitleMode::English)
+                .unwrap();
+        assert_eq!(plan_dist.preload_entry_path, "dist/preload.js");
     }
 
     #[test]
@@ -539,8 +584,12 @@ mod tests {
             .with_package_version("antigravity", "1.4.0")
             .add_text("dist/preload.js", "/* orig preload */\n");
         let (orig_bytes, _) = builder.build_bytes().unwrap();
+        // Verify mandatory exclusions cannot be weakened even when a pack empties `content_skip_selectors`.
+        let mut minimal_pack = pack.clone();
+        minimal_pack.content_skip_selectors.clear();
         let plan =
-            build_antigravity_asar_patch_plan(&orig_bytes, &pack, BrandTitleMode::English).unwrap();
+            build_antigravity_asar_patch_plan(&orig_bytes, &minimal_pack, BrandTitleMode::English)
+                .unwrap();
         let patched = asar_core::patch_asar_with_spec(orig_bytes, &plan.spec).unwrap();
         let parsed = parse_asar_bytes(patched.bytes).unwrap();
         let preload_js = parsed.read_entry_utf8("dist/preload.js").unwrap();
@@ -639,6 +688,21 @@ function text(val) {{
 const root = new MockNode(1, "html");
 const uiButton = root.appendChild(new MockNode(1, "button", {{ title: "Agent Manager" }}));
 const uiText = uiButton.appendChild(text("Agent Manager"));
+const settingsBtn = root.appendChild(new MockNode(1, "button"));
+const settingsBtnText = settingsBtn.appendChild(text("Settings"));
+
+// Antigravity actual prompt / assistant response nodes (tag AND class variants) MUST NEVER translate "Settings"!
+const userStepTag = root.appendChild(new MockNode(1, "user-input-step"));
+const userStepTagText = userStepTag.appendChild(new MockNode(1, "p")).appendChild(text("Settings"));
+
+const userStepCls = root.appendChild(new MockNode(1, "div", {{ class: "user-input-step" }}));
+const userStepClsText = userStepCls.appendChild(new MockNode(1, "span")).appendChild(text("Settings"));
+
+const plannerTag = root.appendChild(new MockNode(1, "planner-response-text"));
+const plannerTagText = plannerTag.appendChild(new MockNode(1, "p")).appendChild(text("Settings"));
+
+const plannerCls = root.appendChild(new MockNode(1, "div", {{ class: "planner-response-text" }}));
+const plannerClsText = plannerCls.appendChild(new MockNode(1, "span")).appendChild(text("Settings"));
 
 // Direct Text node inside open ShadowRoot (parentElement === null, parentNode.host === hostEl)
 const uiHost = root.appendChild(new MockNode(1, "x-toolbar"));
@@ -696,6 +760,11 @@ globalThis.document = {{
 
 assert.equal(uiText.nodeValue, "智能体管理", "normal UI label should translate");
 assert.equal(uiButton.getAttribute("title"), "智能体管理", "normal UI title attr should translate");
+assert.equal(settingsBtnText.nodeValue, "设置", "normal UI Settings button should translate");
+assert.equal(userStepTagText.nodeValue, "Settings", "<user-input-step> must NEVER translate user input");
+assert.equal(userStepClsText.nodeValue, "Settings", ".user-input-step must NEVER translate user input");
+assert.equal(plannerTagText.nodeValue, "Settings", "<planner-response-text> must NEVER translate response");
+assert.equal(plannerClsText.nodeValue, "Settings", ".planner-response-text must NEVER translate response");
 assert.equal(shadowDirectText.nodeValue, "智能体管理", "direct Text child of open ShadowRoot should translate");
 assert.equal(msgShadowText.nodeValue, "Agent Manager", "ShadowRoot under data-message-role host must stay untouched");
 assert.equal(ceEmptyText.nodeValue, "Agent Manager", "contenteditable='' must stay untouched");

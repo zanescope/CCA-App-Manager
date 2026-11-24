@@ -824,3 +824,338 @@ fn m23_antigravity_passes_read_only_exe_to_signature_verifier_without_mutating_b
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn m23_macos_antigravity_rejects_active_electron_framework_digest_slot_before_any_write() {
+    use asar_core::{compute_macos_integrity_dictionary_digest, ELECTRON_37_MACOS_SENTINEL};
+
+    let base = temp_case_dir("macos_ag_active_fw_reject");
+    let ag_app = base.join("Antigravity.app");
+    let ag_primary = ag_app.join("Contents/Resources/app.asar");
+    let ag_plist = ag_app.join("Contents/Info.plist");
+    let ag_fw = ag_app
+        .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
+    let cache_dir = base.join("user_data").join("Cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(cache_dir.join("entry.bin"), b"CACHE-MUST-SURVIVE").unwrap();
+
+    let mut ab = AsarFixtureBuilder::new();
+    ab.with_package_version("antigravity", "0.9.9")
+        .add_text("dist/preload.js", "window.__ag = true;\n");
+    let a_h1 = ab.write_to_disk(&ag_primary).unwrap();
+
+    let mut expected_map = std::collections::BTreeMap::new();
+    expected_map.insert(
+        "Resources/app.asar".to_string(),
+        ("SHA256".to_string(), a_h1.clone()),
+    );
+    let plist_bytes = asar_core::fixture::build_binary_info_plist(
+        "com.antigravity.desktop",
+        &[("Resources/app.asar", &a_h1)],
+    );
+    fs::create_dir_all(ag_plist.parent().unwrap()).unwrap();
+    fs::write(&ag_plist, &plist_bytes).unwrap();
+
+    // Embed an ACTIVE (`used == 1`) 66-byte IntegrityDictionaryDigestSlot in Electron Framework!
+    let dict_digest = compute_macos_integrity_dictionary_digest(&expected_map);
+    let mut fw_bytes = b"FAKE-MACHO-HEADER".to_vec();
+    fw_bytes.extend_from_slice(ELECTRON_37_MACOS_SENTINEL.as_bytes());
+    fw_bytes.push(1); // used = 1
+    fw_bytes.push(1); // version = 1
+    fw_bytes.extend_from_slice(&dict_digest);
+    fw_bytes.extend_from_slice(b"TAIL");
+    fs::create_dir_all(ag_fw.parent().unwrap()).unwrap();
+    fs::write(&ag_fw, &fw_bytes).unwrap();
+
+    let ag_target = InstallTargetFiles {
+        app: "antigravity".into(),
+        install_root: ag_app.clone(),
+        primary_asar: ag_primary.clone(),
+        secondary_asar: None,
+        exe_path: None,
+        explicit_app_version: None,
+    };
+
+    let shared_dir = base.join("shared");
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    guard
+        .set_detected_installations(vec![ag_target.clone()])
+        .unwrap();
+
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir.clone()),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    );
+
+    let orig_app_snap = snapshot_dir_sha256(&ag_app, false).unwrap();
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+
+    let err = coord
+        .execute_guarded_antigravity_localize(
+            &ag_target,
+            &AntigravityLocalizeOptions {
+                clear_caches: true,
+                cache_data_roots: Some(vec![base.join("user_data")]),
+                ..AntigravityLocalizeOptions::default()
+            },
+            "tx-mac-ag-active-fw-reject",
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("IntegrityDictionaryDigestSlot") || err.contains("纯 ASAR"),
+        "expected pure-ASAR active Electron Framework digest rejection, got: {err}"
+    );
+    // ZERO disk mutations: app bundle, backups, and cache all remain 100% untouched!
+    assert_eq!(
+        orig_app_snap,
+        snapshot_dir_sha256(&ag_app, false).unwrap(),
+        "rejected macOS Antigravity.app must remain 100% byte-identical"
+    );
+    assert!(cache_dir.join("entry.bin").is_file());
+    let (_, state_dir) = coord.shared_state.install_dir_for(&ag_app).unwrap();
+    assert!(
+        electron_state::load_active_backup(&coord.shared_state.backups_dir_for(&state_dir))
+            .unwrap()
+            .is_none(),
+        "rejected pure-ASAR localize must NOT create a stray active backup"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m23_macos_claude_legacy_e49ecb9_backup_upgrades_on_manual_backup_and_localize_then_restores() {
+    use asar_core::{
+        compute_macos_integrity_dictionary_digest, plist_integrity_entries,
+        read_electron_framework_active_digests, ELECTRON_37_MACOS_SENTINEL,
+    };
+
+    fn build_claude_macos_fixture(claude_app: &Path) -> InstallTargetFiles {
+        let claude_primary = claude_app.join("Contents/Resources/app.asar");
+        let claude_secondary = claude_app.join("Contents/Resources/ion-dist.asar");
+        let claude_plist = claude_app.join("Contents/Info.plist");
+        let claude_fw = claude_app
+            .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
+
+        let mut cb1 = AsarFixtureBuilder::new();
+        cb1.with_package_version("claude", "1.0.10")
+            .add_text("dist/main.js", r#"const m = { label: "Quit Claude" };"#);
+        let c_h1 = cb1.write_to_disk(&claude_primary).unwrap();
+
+        let mut cb2 = AsarFixtureBuilder::new();
+        cb2.add_text(
+            "assets/ui.js",
+            r#"const b = { title: "New Conversation" };"#,
+        );
+        let c_h2 = cb2.write_to_disk(&claude_secondary).unwrap();
+
+        let mut expected_map = std::collections::BTreeMap::new();
+        expected_map.insert(
+            "Resources/app.asar".to_string(),
+            ("SHA256".into(), c_h1.clone()),
+        );
+        expected_map.insert(
+            "Resources/ion-dist.asar".to_string(),
+            ("SHA256".into(), c_h2.clone()),
+        );
+        let plist_bytes = asar_core::fixture::build_binary_info_plist(
+            "com.anthropic.claudefordesktop",
+            &[
+                ("Resources/app.asar", &c_h1),
+                ("Resources/ion-dist.asar", &c_h2),
+            ],
+        );
+        fs::create_dir_all(claude_plist.parent().unwrap()).unwrap();
+        fs::write(&claude_plist, &plist_bytes).unwrap();
+
+        let digest = compute_macos_integrity_dictionary_digest(&expected_map);
+        let mut fw = b"FAKE-UNIVERSAL-MACHO".to_vec();
+        for _ in 0..2 {
+            fw.extend_from_slice(ELECTRON_37_MACOS_SENTINEL.as_bytes());
+            fw.push(1);
+            fw.push(1);
+            fw.extend_from_slice(&digest);
+            fw.extend_from_slice(b"-GAP-");
+        }
+        fs::create_dir_all(claude_fw.parent().unwrap()).unwrap();
+        fs::write(&claude_fw, &fw).unwrap();
+
+        InstallTargetFiles {
+            app: "claude".into(),
+            install_root: claude_app.to_path_buf(),
+            primary_asar: claude_primary,
+            secondary_asar: Some(claude_secondary),
+            exe_path: None,
+            explicit_app_version: None,
+        }
+    }
+
+    fn seed_legacy_e49ecb9_dual_asar_backup(
+        shared: &SharedStateRoot,
+        target: &InstallTargetFiles,
+        sig: &dyn SignatureVerifier,
+        legacy_id: &str,
+    ) {
+        let lock = shared
+            .try_acquire_lock(&target.install_root, "community", "seed-legacy", "backup")
+            .unwrap();
+        let cls =
+            electron_state::classify_install_baseline(target, &lock.backups_dir(), sig).unwrap();
+        let manifest = electron_state::create_versioned_backup_set(
+            &lock,
+            target,
+            &cls,
+            electron_state::BaselineProvenance::RecordedLocalInitialBaseline,
+            legacy_id,
+            false,
+        )
+        .unwrap();
+        assert_eq!(manifest.files.len(), 2);
+        assert!(!manifest.files.iter().any(|f| f.role == "info_plist"));
+        assert!(!manifest
+            .files
+            .iter()
+            .any(|f| f.role == "electron_framework"));
+    }
+
+    let base = temp_case_dir("macos_claude_e49ecb9_upgrade");
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+
+    // Path A: Manual `execute_guarded_versioned_backup` upgrades e49ecb9 backup cleanly!
+    {
+        let app_a = base.join("case_a").join("Claude.app");
+        let target_a = build_claude_macos_fixture(&app_a);
+        let shared_a = SharedStateRoot::with_base_dir(base.join("case_a").join("shared"));
+        seed_legacy_e49ecb9_dual_asar_backup(&shared_a, &target_a, &sig, "bak-legacy-e49ecb9-a");
+
+        let coord_a = OperationCoordinator::new(
+            shared_a.clone(),
+            PathGuard::empty(),
+            AuditStore::open(base.join("case_a").join("audit.jsonl")),
+            "community",
+        );
+        coord_a
+            .path_guard
+            .set_detected_installations(vec![target_a.clone()])
+            .unwrap();
+
+        let bak_rec = coord_a
+            .execute_guarded_versioned_backup("claude", &target_a.primary_asar, &sig, &stopped)
+            .unwrap();
+        assert!(bak_rec.note.contains("4 个文件"), "note={}", bak_rec.note);
+
+        let (_, state_dir) = shared_a.install_dir_for(&app_a).unwrap();
+        let backups_dir = shared_a.backups_dir_for(&state_dir);
+        let active = electron_state::load_active_backup(&backups_dir)
+            .unwrap()
+            .unwrap();
+        assert_ne!(active.backup_id, "bak-legacy-e49ecb9-a");
+        assert!(active.files.iter().any(|f| f.role == "info_plist"));
+        assert!(active.files.iter().any(|f| f.role == "electron_framework"));
+
+        let old_manifest: electron_state::BackupSetManifest = serde_json::from_slice(
+            &fs::read(
+                backups_dir
+                    .join("bak-legacy-e49ecb9-a")
+                    .join("backup-manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(old_manifest.archived, "old e49ecb9 backup must be archived");
+    }
+
+    // Path B: Direct `execute_guarded_claude_localize` on an e49ecb9 backup archives it, creates
+    //         a complete bundle-aware backup, localizes cleanly, and restores 100% byte-identically!
+    {
+        let app_b = base.join("case_b").join("Claude.app");
+        let target_b = build_claude_macos_fixture(&app_b);
+        let orig_snap = snapshot_dir_sha256(&app_b, false).unwrap();
+        let shared_b = SharedStateRoot::with_base_dir(base.join("case_b").join("shared"));
+        seed_legacy_e49ecb9_dual_asar_backup(&shared_b, &target_b, &sig, "bak-legacy-e49ecb9-b");
+
+        let coord_b = OperationCoordinator::new(
+            shared_b.clone(),
+            PathGuard::empty(),
+            AuditStore::open(base.join("case_b").join("audit.jsonl")),
+            "community",
+        );
+        coord_b
+            .path_guard
+            .set_detected_installations(vec![target_b.clone()])
+            .unwrap();
+
+        let loc = coord_b
+            .execute_guarded_claude_localize(
+                &target_b,
+                &ClaudeLocalizeOptions::default(),
+                "tx-upgrade-e49ecb9-loc",
+                &sig,
+                &stopped,
+                CrashPoint::None,
+            )
+            .unwrap();
+        assert_eq!(loc.total_stats.replaced_count, 2);
+
+        let (_, state_dir) = shared_b.install_dir_for(&app_b).unwrap();
+        let backups_dir = shared_b.backups_dir_for(&state_dir);
+        let active = electron_state::load_active_backup(&backups_dir)
+            .unwrap()
+            .unwrap();
+        assert_ne!(active.backup_id, "bak-legacy-e49ecb9-b");
+        assert!(active.files.iter().any(|f| f.role == "info_plist"));
+        assert!(active.files.iter().any(|f| f.role == "electron_framework"));
+
+        let old_manifest: electron_state::BackupSetManifest = serde_json::from_slice(
+            &fs::read(
+                backups_dir
+                    .join("bak-legacy-e49ecb9-b")
+                    .join("backup-manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(old_manifest.archived);
+
+        // Info.plist and Electron Framework slots stay 100% consistent with patched ASARs!
+        let plist_entries =
+            plist_integrity_entries(&fs::read(app_b.join("Contents/Info.plist")).unwrap())
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            plist_entries["Resources/app.asar"].1,
+            parse_asar_file(&target_b.primary_asar)
+                .unwrap()
+                .header_sha256()
+        );
+        let fw_path = app_b
+            .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
+        let expected_digest = compute_macos_integrity_dictionary_digest(&plist_entries);
+        let active_digests = read_electron_framework_active_digests(&fs::read(&fw_path).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(active_digests, vec![expected_digest, expected_digest]);
+
+        // Restore returns EVERY file in Claude.app 100% byte-identical!
+        coord_b
+            .execute_guarded_claude_restore(
+                &target_b,
+                "tx-upgrade-e49ecb9-rst",
+                &sig,
+                &stopped,
+                CrashPoint::None,
+            )
+            .unwrap();
+        assert_eq!(orig_snap, snapshot_dir_sha256(&app_b, false).unwrap());
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

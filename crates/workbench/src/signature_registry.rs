@@ -4,11 +4,25 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
 
 use electron_state::{
-    ConservativeDefaultSignatureVerifier, OfficialPublisherPin, PlatformSignatureVerifier,
-    SignatureVerifier,
+    CodeSignatureStatus, ConservativeDefaultSignatureVerifier, OfficialPublisherPin,
+    PlatformSignatureVerifier, SignatureVerifier,
 };
+
+struct ArcSignatureVerifier(Arc<dyn SignatureVerifier + Send + Sync>);
+
+impl SignatureVerifier for ArcSignatureVerifier {
+    fn verify_installation(
+        &self,
+        install_root: &Path,
+        exe_path: Option<&Path>,
+    ) -> CodeSignatureStatus {
+        self.0.verify_installation(install_root, exe_path)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureVerifierPolicy {
@@ -21,10 +35,21 @@ pub enum SignatureVerifierPolicy {
     Conservative,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SignatureVerifierRegistry {
     policy: SignatureVerifierPolicy,
     custom_pins: BTreeMap<String, OfficialPublisherPin>,
+    custom_verifiers: BTreeMap<String, Arc<dyn SignatureVerifier + Send + Sync>>,
+}
+
+impl std::fmt::Debug for SignatureVerifierRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignatureVerifierRegistry")
+            .field("policy", &self.policy)
+            .field("custom_pins", &self.custom_pins)
+            .field("custom_verifiers_count", &self.custom_verifiers.len())
+            .finish()
+    }
 }
 
 impl SignatureVerifierRegistry {
@@ -32,6 +57,7 @@ impl SignatureVerifierRegistry {
         Self {
             policy: SignatureVerifierPolicy::Production,
             custom_pins: BTreeMap::new(),
+            custom_verifiers: BTreeMap::new(),
         }
     }
 
@@ -39,6 +65,7 @@ impl SignatureVerifierRegistry {
         Self {
             policy: SignatureVerifierPolicy::Conservative,
             custom_pins: BTreeMap::new(),
+            custom_verifiers: BTreeMap::new(),
         }
     }
 
@@ -46,6 +73,17 @@ impl SignatureVerifierRegistry {
     /// `"antigravity"`). Active when policy is `Production`.
     pub fn with_pin(mut self, app: impl Into<String>, pin: OfficialPublisherPin) -> Self {
         self.custom_pins.insert(app.into(), pin);
+        self
+    }
+
+    /// Inject a custom `SignatureVerifier` for `app` (primarily for deterministic integration
+    /// tests exercising verified official Store/upgrade pipelines without live OS certificates).
+    pub fn with_verifier_override(
+        mut self,
+        app: impl Into<String>,
+        verifier: Arc<dyn SignatureVerifier + Send + Sync>,
+    ) -> Self {
+        self.custom_verifiers.insert(app.into(), verifier);
         self
     }
 
@@ -61,6 +99,9 @@ impl SignatureVerifierRegistry {
     }
 
     pub fn verifier_for(&self, app: &str) -> Box<dyn SignatureVerifier> {
+        if let Some(verifier) = self.custom_verifiers.get(app) {
+            return Box::new(ArcSignatureVerifier(Arc::clone(verifier)));
+        }
         match self.policy {
             SignatureVerifierPolicy::Production => {
                 if let Some(pin) = self.custom_pins.get(app) {

@@ -374,7 +374,33 @@ impl OperationCoordinator {
                 (existing, false)
             }
             InstallBaselineState::VerifiedOfficialBaseline => match &classification.active_backup {
-                Some(existing) => (existing.clone(), false),
+                Some(existing) => {
+                    electron_state::baseline::verify_backup_contents(&backups_dir, existing)
+                        .map_err(|e| self.baseline_error(lock, &target, e))?;
+                    if electron_state::backup_needs_macos_bundle_metadata_upgrade(
+                        &target,
+                        existing,
+                        bundle_sync,
+                    )
+                    .map_err(|e| self.baseline_error(lock, &target, e))?
+                    {
+                        (
+                            create_versioned_backup_set_with_bundle_sync(
+                                lock,
+                                &target,
+                                &classification,
+                                existing.baseline_provenance,
+                                &tx_id,
+                                true,
+                                bundle_sync,
+                            )
+                            .map_err(|e| self.baseline_error(lock, &target, e))?,
+                            true,
+                        )
+                    } else {
+                        (existing.clone(), false)
+                    }
+                }
                 None => (
                     create_versioned_backup_set_with_bundle_sync(
                         lock,
@@ -385,13 +411,39 @@ impl OperationCoordinator {
                         false,
                         bundle_sync,
                     )
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| self.baseline_error(lock, &target, e))?,
                     true,
                 ),
             },
             InstallBaselineState::RecordedLocalInitialBaseline => {
                 match &classification.active_backup {
-                    Some(existing) => (existing.clone(), false),
+                    Some(existing) => {
+                        electron_state::baseline::verify_backup_contents(&backups_dir, existing)
+                            .map_err(|e| self.baseline_error(lock, &target, e))?;
+                        if electron_state::backup_needs_macos_bundle_metadata_upgrade(
+                            &target,
+                            existing,
+                            bundle_sync,
+                        )
+                        .map_err(|e| self.baseline_error(lock, &target, e))?
+                        {
+                            (
+                                create_versioned_backup_set_with_bundle_sync(
+                                    lock,
+                                    &target,
+                                    &classification,
+                                    existing.baseline_provenance,
+                                    &tx_id,
+                                    true,
+                                    bundle_sync,
+                                )
+                                .map_err(|e| self.baseline_error(lock, &target, e))?,
+                                true,
+                            )
+                        } else {
+                            (existing.clone(), false)
+                        }
+                    }
                     None => (
                         create_versioned_backup_set_with_bundle_sync(
                             lock,
@@ -402,7 +454,7 @@ impl OperationCoordinator {
                             false,
                             bundle_sync,
                         )
-                        .map_err(|e| e.to_string())?,
+                        .map_err(|e| self.baseline_error(lock, &target, e))?,
                         true,
                     ),
                 }

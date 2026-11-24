@@ -156,18 +156,50 @@ fn sanitize_app_token(app: &str) -> String {
     }
 }
 
-/// Strictly allowlist version strings to short ASCII semver/build tokens (`[A-Za-z0-9._+-]`,
-/// <= 32 chars) so free-form text, local paths, or secrets injected into package metadata can
-/// NEVER leak into exported diagnostics.
+const ALLOWED_VERSION_PRERELEASE_CHANNELS: &[&str] = &[
+    "alpha", "beta", "rc", "nightly", "canary", "preview", "dev", "insiders",
+];
+
+/// Strictly allowlist version strings to numeric dotted versions (`1.2.3`, `26.1120.5083.0`)
+/// plus optional standard prerelease channel tags (`-beta.1`, `-rc.2`). Rejects SemVer `+build`
+/// metadata, custom suffixes, paths, and arbitrary identifiers so package metadata can NEVER
+/// leak confidential recipient/customer strings into exported diagnostics.
 fn sanitize_version_token(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 32
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    if trimmed == "unknown" {
+        return "unknown".to_string();
+    }
+    if trimmed.is_empty() || trimmed.len() > 32 || trimmed.contains('+') {
+        return "<redacted>".to_string();
+    }
+    let body = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let (core, pre_opt) = match body.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (body, None),
+    };
+    let core_parts: Vec<&str> = core.split('.').collect();
+    if core_parts.is_empty()
+        || core_parts.len() > 4
+        || !core_parts.iter().all(|seg| {
+            !seg.is_empty() && seg.len() <= 10 && seg.bytes().all(|b| b.is_ascii_digit())
+        })
     {
         return "<redacted>".to_string();
+    }
+    if let Some(pre) = pre_opt {
+        let pre_parts: Vec<&str> = pre.split('.').collect();
+        if pre_parts.is_empty() || pre_parts.len() > 3 {
+            return "<redacted>".to_string();
+        }
+        let channel = pre_parts[0].to_ascii_lowercase();
+        if !ALLOWED_VERSION_PRERELEASE_CHANNELS.contains(&channel.as_str()) {
+            return "<redacted>".to_string();
+        }
+        if !pre_parts[1..].iter().all(|seg| {
+            !seg.is_empty() && seg.len() <= 10 && seg.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            return "<redacted>".to_string();
+        }
     }
     trimmed.to_string()
 }
@@ -430,6 +462,57 @@ mod tests {
         )
         .unwrap();
 
+        // Persist a second managed install with SemVer `+build` metadata containing a confidential
+        // recipient tag AND a third with a legitimate official Store version to prove strict filtering!
+        installer::upsert_managed_install(
+            &shared,
+            installer::ManagedInstallRecord {
+                install_id: "codex-build-meta-ver".into(),
+                app_id: "codex".into(),
+                kind: installer::CatalogAppKind::Desktop,
+                scope: "user".into(),
+                install_method: installer::InstallerKind::PortableZip,
+                version: "1.0+FAKE_RECIPIENT_CONFIDENTIAL".into(),
+                artifact_sha256: "0123456789abcdef".into(),
+                install_root: secret_user_dir.join("build-meta"),
+                binary_path: None,
+                system_product_id: None,
+                owned_shortcuts: vec![],
+                owned_path_entries: vec![],
+                provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                    source_path: secret_user_dir.clone(),
+                    manifest_sha256: "0123456789abcdef".into(),
+                },
+                installed_at: "2026-11-24T00:00:00Z".into(),
+                updated_at: "2026-11-24T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        installer::upsert_managed_install(
+            &shared,
+            installer::ManagedInstallRecord {
+                install_id: "codex-valid-store-ver".into(),
+                app_id: "codex".into(),
+                kind: installer::CatalogAppKind::Desktop,
+                scope: "user".into(),
+                install_method: installer::InstallerKind::PortableZip,
+                version: "26.1120.5083.0".into(),
+                artifact_sha256: "fedcba9876543210".into(),
+                install_root: secret_user_dir.join("store-valid"),
+                binary_path: None,
+                system_product_id: None,
+                owned_shortcuts: vec![],
+                owned_path_entries: vec![],
+                provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                    source_path: secret_user_dir.clone(),
+                    manifest_sha256: "fedcba9876543210".into(),
+                },
+                installed_at: "2026-11-24T00:00:00Z".into(),
+                updated_at: "2026-11-24T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
         let coord = OperationCoordinator::new(shared, PathGuard::empty(), store, "community");
         coord
             .path_guard
@@ -457,13 +540,36 @@ mod tests {
         assert!(!report.recent_audit_events.is_empty());
         assert_eq!(report.scanned_roots.len(), 1);
         assert_eq!(report.scanned_roots[0].app, "codex");
-        assert_eq!(report.managed_installs.len(), 1);
-        assert_eq!(report.managed_installs[0].version, "<redacted>");
+        assert_eq!(report.managed_installs.len(), 3);
+        let versions: Vec<&str> = report
+            .managed_installs
+            .iter()
+            .map(|m| m.version.as_str())
+            .collect();
+        assert_eq!(
+            versions.iter().filter(|&&v| v == "<redacted>").count(),
+            2,
+            "both hostile path version and +build metadata must be redacted: {versions:?}"
+        );
+        assert!(
+            versions.contains(&"26.1120.5083.0"),
+            "legitimate numeric version should be preserved: {versions:?}"
+        );
+        assert_eq!(sanitize_version_token("1.2.3-beta.1"), "1.2.3-beta.1");
+        assert_eq!(
+            sanitize_version_token("1.0+FAKE_RECIPIENT_CONFIDENTIAL"),
+            "<redacted>"
+        );
+        assert_eq!(
+            sanitize_version_token("1.0.0-FAKE_CUSTOMER_NAME"),
+            "<redacted>"
+        );
 
         let json = export_diagnostics_json(&coord).unwrap();
         for forbidden in [
             "alice_super_secret",
             "bob_hostile",
+            "FAKE_RECIPIENT_CONFIDENTIAL",
             "PRIVATE_CHAT_CONTENT_DO_NOT_LEAK",
             "sk-live-topsecret-99999",
             "AIzaSySecretKey123456",

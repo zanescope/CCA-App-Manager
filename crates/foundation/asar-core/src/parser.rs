@@ -595,31 +595,6 @@ pub fn verify_file_against_appx_blockmap(
     None
 }
 
-fn load_nearby_appx_blockmap(asar_path: &Path) -> Option<(PathBuf, String)> {
-    let resources_dir = asar_path.parent()?;
-    for candidate_root in [
-        resources_dir.parent(),
-        resources_dir.parent().and_then(Path::parent),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let blockmap = candidate_root.join("AppxBlockMap.xml");
-        if blockmap.is_file() {
-            if let Ok(meta) = fs::symlink_metadata(&blockmap) {
-                if !is_link(&meta) {
-                    if let Ok(xml) = fs::read_to_string(&blockmap) {
-                        if let Ok(canon_root) = fs::canonicalize(candidate_root) {
-                            return Some((canon_root, xml));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 impl ParsedAsar {
     pub fn header_sha256(&self) -> String {
         sha256_hex(self.header_json_raw.as_bytes())
@@ -700,8 +675,23 @@ impl ParsedAsar {
     }
 
     /// Verify that every non-symlink `unpacked` entry declared in the ASAR header exists
-    /// inside `<asar>.unpacked` on disk and matches its declared byte size.
+    /// inside `<asar>.unpacked` on disk and matches its declared byte size & block integrity.
+    ///
+    /// Strictly NEVER trusts unverified `AppxBlockMap.xml` files on disk — plain ZIPs and
+    /// arbitrary directories must always satisfy exact ASAR size and block hashes.
     pub fn verify_unpacked_sidecar(&self, asar_path: &Path) -> Result<usize> {
+        self.verify_unpacked_sidecar_with_trusted_blockmap(asar_path, None)
+    }
+
+    /// Same as `verify_unpacked_sidecar`, optionally accepting a caller-authenticated Store
+    /// `AppxBlockMap.xml` `(canonical_blockmap_root, blockmap_xml)` ONLY for Windows Store
+    /// MSIX packages (or verified Store clones whose `AppxBlockMap.xml` SHA-256 matches the
+    /// persisted clone provenance record) where Store Authenticode re-signing grew a PE binary.
+    pub fn verify_unpacked_sidecar_with_trusted_blockmap(
+        &self,
+        asar_path: &Path,
+        trusted_blockmap: Option<(&Path, &str)>,
+    ) -> Result<usize> {
         let entries = self.list_entries()?;
         let unpacked_files: Vec<&AsarEntryMeta> = entries
             .iter()
@@ -720,7 +710,10 @@ impl ParsedAsar {
             return Err(AsarError::UnsafePath(sidecar.display().to_string()));
         }
         let physical = fs::canonicalize(&sidecar)?;
-        let nearby_blockmap = load_nearby_appx_blockmap(asar_path);
+        let canonical_bm = match trusted_blockmap {
+            Some((bm_root, bm_xml)) => Some((fs::canonicalize(bm_root)?, bm_xml)),
+            None => None,
+        };
         for meta in &unpacked_files {
             let full = physical.join(&meta.relative_path);
             if !full.is_file() {
@@ -747,10 +740,10 @@ impl ParsedAsar {
             // `app.asar.unpacked/` AFTER Electron builds `app.asar`, appending an Authenticode
             // signature table that grows the PE file beyond `meta.size`. Accept ONLY when:
             // 1. File strictly grew (`disk_len > meta.size`) and is a Windows PE (`MZ`), AND
-            // 2. An adjacent `AppxBlockMap.xml` cryptographically verifies exact size + 100% of
-            //    64 KiB SHA-256 blocks! Ordinary ZIPs without `AppxBlockMap.xml` stay strict.
+            // 2. Caller explicitly supplied an authenticated Store `AppxBlockMap.xml` whose
+            //    64 KiB SHA-256 block digests match 100% of `bytes`.
             let verified_store_resigned = if disk_len > meta.size && bytes.starts_with(b"MZ") {
-                if let Some((ref bm_root, ref bm_xml)) = nearby_blockmap {
+                if let Some((ref bm_root, bm_xml)) = canonical_bm {
                     let mut rel_candidates: Vec<String> = Vec::new();
                     if let Ok(rel_from_bm) = full.strip_prefix(bm_root) {
                         let posix = rel_from_bm.to_string_lossy().replace('\\', "/");

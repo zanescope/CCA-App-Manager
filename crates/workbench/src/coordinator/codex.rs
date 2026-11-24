@@ -168,6 +168,73 @@ impl OperationCoordinator {
         })
     }
 
+    /// Check whether ANY Codex process (including `Codex.exe` globally OR `ChatGPT.exe` / child
+    /// processes running inside `extra_root` or any scanned/registered/managed Codex installation)
+    /// is active BEFORE mutating or rolling back shared `CODEX_HOME/config.toml` WAL state.
+    pub(super) fn check_shared_codex_processes_with_probe(
+        &self,
+        extra_root: Option<&Path>,
+        probe: &dyn ProcessProbe,
+    ) -> crate::process_guard::ProcessCheckReport {
+        let active = match probe.list_active_processes() {
+            Ok(list) => list,
+            Err(err) => {
+                return crate::process_guard::ProcessCheckReport {
+                    app: "codex".into(),
+                    running_processes: vec![],
+                    blocking: true,
+                    guidance: format!("无法检查目标进程，已暂停文件操作。{err}"),
+                };
+            }
+        };
+
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut push_root = |p: PathBuf| {
+            if !roots.iter().any(|existing| existing == &p) {
+                roots.push(p);
+            }
+        };
+        if let Some(root) = extra_root {
+            push_root(root.to_path_buf());
+        }
+        for det in self.path_guard.snapshot_roots() {
+            if det.app == "codex" {
+                push_root(det.path);
+            }
+        }
+        for reg in self.load_registered_portable_installations() {
+            if reg.app == "codex" {
+                push_root(PathBuf::from(reg.install_root));
+            }
+        }
+        if let Ok(managed) = self.list_managed_installations() {
+            for rec in managed {
+                if rec.app_id == "codex" {
+                    push_root(rec.install_root);
+                }
+            }
+        }
+
+        let base = crate::process_guard::evaluate_running_processes_for_target(
+            "codex", None, None, &active,
+        );
+        if base.blocking {
+            return base;
+        }
+        for root in &roots {
+            let rep = crate::process_guard::evaluate_running_processes_for_target(
+                "codex",
+                Some(root),
+                None,
+                &active,
+            );
+            if rep.blocking {
+                return rep;
+            }
+        }
+        base
+    }
+
     /// Reconcile any terminal or interrupted `uninstall-locale-revert` WAL transaction stored
     /// directly under the shared Codex config directory lock (`CODEX_HOME`).
     ///
@@ -175,10 +242,28 @@ impl OperationCoordinator {
     /// `config.toml` and BEFORE deleting `LocaleFieldPatch`), ANY installation (A retrying OR B
     /// reading/modifying shared `config.toml`) immediately recovers that `Committing` WAL back
     /// to a consistent state under the shared config lock — or explicitly blocks if external
-    /// modification or another unresolved transaction is present!
+    /// modification, a running Codex GUI (`Codex.exe` or `ChatGPT.exe`), or another unresolved
+    /// transaction is present!
     pub(super) fn reconcile_shared_codex_config_wal_under_lock(
         &self,
         cfg_lock: &TargetLockGuard,
+        allow_self_tx_id: Option<&str>,
+        block_other_unresolved: bool,
+        probe: Option<&dyn ProcessProbe>,
+    ) -> Result<bool, String> {
+        self.reconcile_shared_codex_config_wal_for_root_under_lock(
+            cfg_lock,
+            None,
+            allow_self_tx_id,
+            block_other_unresolved,
+            probe,
+        )
+    }
+
+    pub(super) fn reconcile_shared_codex_config_wal_for_root_under_lock(
+        &self,
+        cfg_lock: &TargetLockGuard,
+        current_install_root: Option<&Path>,
         allow_self_tx_id: Option<&str>,
         block_other_unresolved: bool,
         probe: Option<&dyn ProcessProbe>,
@@ -191,11 +276,12 @@ impl OperationCoordinator {
                 continue;
             }
             if jrn.action == "uninstall-locale-revert" {
-                // Enforce ProcessGuard BEFORE ANY non-terminal WAL rollback mutates `config.toml`
-                // or transitions the journal out of `Committing` (docs/design/transactions.md)!
+                // Enforce target- & multi-copy-aware ProcessGuard BEFORE ANY non-terminal WAL
+                // rollback mutates `config.toml` or transitions the journal out of `Committing`!
                 match probe {
                     Some(p) => {
-                        let proc_report = check_app_processes_with_probe("codex", p);
+                        let proc_report =
+                            self.check_shared_codex_processes_with_probe(current_install_root, p);
                         if proc_report.blocking {
                             return Err(proc_report.guidance);
                         }
@@ -296,15 +382,17 @@ impl OperationCoordinator {
         }
 
         if let Some(ref cfg_lock) = locks.codex_config {
-            let _ = self.reconcile_shared_codex_config_wal_under_lock(
+            let _ = self.reconcile_shared_codex_config_wal_for_root_under_lock(
                 cfg_lock,
+                Some(locks.install.install_root()),
                 allow_self_tx_id,
                 true,
                 probe,
             )?;
         } else if locks.codex_external_files.is_some() {
-            let _ = self.reconcile_shared_codex_config_wal_under_lock(
+            let _ = self.reconcile_shared_codex_config_wal_for_root_under_lock(
                 &locks.install,
+                Some(locks.install.install_root()),
                 allow_self_tx_id,
                 false,
                 probe,

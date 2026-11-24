@@ -271,12 +271,9 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
     let classification: BaselineClassification =
         classify_install_baseline(target, &backups_dir, sig_verifier)?;
 
-    let bundle_targets = match bundle_sync {
-        MacosBundleSyncMode::Disabled => None,
-        MacosBundleSyncMode::PlistOnly => discover_macos_bundle_sync_targets(target, false)?,
-        MacosBundleSyncMode::PlistAndFramework => discover_macos_bundle_sync_targets(target, true)?,
-    };
+    let bundle_targets = discover_macos_bundle_sync_targets(target, bundle_sync)?;
 
+    let mut reused_existing_backup = false;
     let backup_manifest = match classification.state {
         InstallBaselineState::UnknownModified
         | InstallBaselineState::UpgradeIncomplete
@@ -287,7 +284,32 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
             });
         }
         InstallBaselineState::VerifiedOfficialBaseline => match &classification.active_backup {
-            Some(existing) => existing.clone(),
+            Some(existing) => {
+                crate::baseline::verify_backup_contents(&backups_dir, existing)?;
+                if crate::baseline::backup_needs_macos_bundle_metadata_upgrade(
+                    target,
+                    existing,
+                    bundle_sync,
+                )? {
+                    let upgrade_id = if existing.backup_id == format!("bak-{tx_id}") {
+                        format!("bak-meta-{tx_id}")
+                    } else {
+                        format!("bak-{tx_id}")
+                    };
+                    create_versioned_backup_set_with_bundle_sync(
+                        lock,
+                        target,
+                        &classification,
+                        existing.baseline_provenance,
+                        &upgrade_id,
+                        true,
+                        bundle_sync,
+                    )?
+                } else {
+                    reused_existing_backup = true;
+                    existing.clone()
+                }
+            }
             None => create_versioned_backup_set_with_bundle_sync(
                 lock,
                 target,
@@ -299,7 +321,32 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
             )?,
         },
         InstallBaselineState::RecordedLocalInitialBaseline => match &classification.active_backup {
-            Some(existing) => existing.clone(),
+            Some(existing) => {
+                crate::baseline::verify_backup_contents(&backups_dir, existing)?;
+                if crate::baseline::backup_needs_macos_bundle_metadata_upgrade(
+                    target,
+                    existing,
+                    bundle_sync,
+                )? {
+                    let upgrade_id = if existing.backup_id == format!("bak-{tx_id}") {
+                        format!("bak-meta-{tx_id}")
+                    } else {
+                        format!("bak-{tx_id}")
+                    };
+                    create_versioned_backup_set_with_bundle_sync(
+                        lock,
+                        target,
+                        &classification,
+                        existing.baseline_provenance,
+                        &upgrade_id,
+                        true,
+                        bundle_sync,
+                    )?
+                } else {
+                    reused_existing_backup = true;
+                    existing.clone()
+                }
+            }
             None => create_versioned_backup_set_with_bundle_sync(
                 lock,
                 target,
@@ -322,15 +369,16 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
             )?
         }
         InstallBaselineState::PatchedByCca => {
-            classification.active_backup.clone().ok_or_else(|| {
+            reused_existing_backup = true;
+            let existing = classification.active_backup.clone().ok_or_else(|| {
                 InstallStateError::MissingBackup("active BackupSet missing for PatchedByCca".into())
-            })?
+            })?;
+            crate::baseline::verify_backup_contents(&backups_dir, &existing)?;
+            existing
         }
     };
 
-    if classification.active_backup.as_ref() == Some(&backup_manifest) {
-        crate::baseline::verify_backup_contents(&backups_dir, &backup_manifest)?;
-    }
+    let _ = reused_existing_backup;
     if let Some(ref bundle) = bundle_targets {
         if !backup_manifest.files.iter().any(|f| f.role == "info_plist") {
             return Err(InstallStateError::IncompatibleBackup(

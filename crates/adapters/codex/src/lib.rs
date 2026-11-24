@@ -33,9 +33,10 @@ pub use locale_toml::{
 };
 pub use portable::{
     find_codex_exe, parse_appx_manifest_main_executable, resolve_codex_main_exe,
-    resolve_codex_payload_root, validate_codex_portable_source, verify_codex_portable_destination,
-    CodexPortableCloneReport, ExpectedCodexPortableDigest, ValidatedCodexSource,
-    VerifiedCodexDestination,
+    resolve_codex_payload_root, validate_codex_portable_source,
+    validate_codex_portable_source_with_trusted_blockmap, verify_codex_portable_destination,
+    verify_codex_portable_destination_with_trusted_blockmap, CodexPortableCloneReport,
+    ExpectedCodexPortableDigest, ValidatedCodexSource, VerifiedCodexDestination,
 };
 
 #[derive(Debug, thiserror::Error)]

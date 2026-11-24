@@ -2437,17 +2437,192 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         )
         .unwrap();
 
+    let guard_unverified = PathGuard::empty();
+    guard_unverified.allow_root(&msix_src).unwrap();
+    guard_unverified.allow_root(&portable_dest).unwrap();
+    guard_unverified.allow_root(&codex_home).unwrap();
+    guard_unverified.allow_root(&base).unwrap();
+    guard_unverified
+        .set_scan(
+            vec![workbench::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: msix_src.clone(),
+                read_only: true,
+            }],
+            vec![],
+        )
+        .unwrap();
+    let coord_unverified = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared_unverified")),
+        guard_unverified,
+        AuditStore::open(base.join("audit_unverified.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path.clone());
+
+    let stopped = StaticProbe(vec![]);
+
+    // 1b. P1-2 negative check: untrusted/unsigned directory with Store-resigned `bindings.node`
+    //     and `AppxBlockMap.xml` MUST be rejected — `AppxBlockMap.xml` is NEVER trusted without
+    //     verified official Store provenance!
+    let unverified_err = coord_unverified
+        .prepare_codex_portable_copy(&msix_src, &base.join("unverified_out"), &stopped)
+        .unwrap_err();
+    assert!(
+        unverified_err.contains("unpacked")
+            || unverified_err.contains("长度不一致")
+            || unverified_err.contains("完整性")
+            || unverified_err.contains("签名"),
+        "unverified Store source with oversized bindings.node must be rejected, got: {unverified_err}"
+    );
+    assert!(!base.join("unverified_out").exists());
+
+    // 1c. P1-2 negative check: plain ZIP smuggling `AppxBlockMap.xml` + oversized `bindings.node`
+    //     MUST also be rejected!
+    let smuggled_zip = base.join("smuggled-blockmap.zip");
+    {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "ChatGPT.exe".to_string(),
+            fs::read(msix_app.join("ChatGPT.exe")).unwrap(),
+        );
+        files.insert(
+            "resources/app.asar".to_string(),
+            fs::read(msix_app.join("resources").join("app.asar")).unwrap(),
+        );
+        files.insert(
+            "resources/codex.exe".to_string(),
+            fs::read(msix_app.join("resources").join("codex.exe")).unwrap(),
+        );
+        files.insert(
+            "resources/app.asar.unpacked/node_modules/native/bindings.node".to_string(),
+            store_resigned_bindings.clone(),
+        );
+        files.insert(
+            "AppxBlockMap.xml".to_string(),
+            build_appx_blockmap_xml(
+                r"resources\app.asar.unpacked\node_modules\native\bindings.node",
+                &store_resigned_bindings,
+            )
+            .into_bytes(),
+        );
+        fs::write(&smuggled_zip, build_zip_from_files(&files).unwrap()).unwrap();
+    }
+    let smuggled_err = coord_unverified
+        .install_or_update_codex_portable_from_archive(
+            &smuggled_zip,
+            &base.join("smuggled_zip_out"),
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+        )
+        .unwrap_err();
+    assert!(
+        smuggled_err.contains("unpacked")
+            || smuggled_err.contains("长度不一致")
+            || smuggled_err.contains("校验"),
+        "plain ZIP smuggling AppxBlockMap.xml must be rejected, got: {smuggled_err}"
+    );
+    assert!(!base.join("smuggled_zip_out").exists());
+
+    // 1d. P2-1 negative check: Store source declaring `codexWindowsAppContainedCore: "1"` WITHOUT
+    //     bundled `resources/codex.exe` MUST fail during clone BEFORE creating dest_root or ManagedInstallRecord!
+    let broken_clone_src = base.join("broken_contained_core_src");
+    fs::create_dir_all(broken_clone_src.join("app").join("resources")).unwrap();
+    {
+        let mut bc = AsarFixtureBuilder::new();
+        bc.add_text(
+            "package.json",
+            r#"{"name":"openai-codex-electron","version":"26.1120.41243","codexWindowsAppContainedCore":"1"}"#,
+        )
+        .add_text("dist/main.js", VALID_CODEX_MAIN_JS);
+        let bh = bc
+            .write_to_disk(
+                &broken_clone_src
+                    .join("app")
+                    .join("resources")
+                    .join("app.asar"),
+            )
+            .unwrap();
+        fs::write(
+            broken_clone_src.join("app").join("ChatGPT.exe"),
+            build_synthetic_electron_exe(&[("app.asar", &bh)]),
+        )
+        .unwrap();
+        // Deliberately omit `app/resources/codex.exe`!
+    }
+    let broken_clone_dest = base.join("broken_clone_dest");
+    let broken_guard = PathGuard::empty();
+    broken_guard.allow_root(&base).unwrap();
+    broken_guard
+        .set_scan(
+            vec![workbench::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: broken_clone_src.clone(),
+                read_only: true,
+            }],
+            vec![],
+        )
+        .unwrap();
+    let broken_coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared_broken_clone")),
+        broken_guard,
+        AuditStore::open(base.join("audit_broken_clone.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path.clone());
+    let broken_clone_err = broken_coord
+        .prepare_codex_portable_copy(&broken_clone_src, &broken_clone_dest, &stopped)
+        .unwrap_err();
+    assert!(
+        broken_clone_err.contains("codex.exe")
+            || broken_clone_err.contains("无法启动")
+            || broken_clone_err.contains("CLI"),
+        "cloning containedCore source without bundled codex.exe must fail, got: {broken_clone_err}"
+    );
+    assert!(!broken_clone_dest.exists());
+    assert!(broken_coord
+        .list_managed_installations()
+        .unwrap()
+        .is_empty());
+
+    // Now configure an official Store signature verifier for `msix_src`!
+    struct VerifiedOfficialStoreSig {
+        trusted_source: PathBuf,
+    }
+    impl electron_state::SignatureVerifier for VerifiedOfficialStoreSig {
+        fn verify_installation(
+            &self,
+            install_root: &Path,
+            _exe_path: Option<&Path>,
+        ) -> electron_state::CodeSignatureStatus {
+            if fs::canonicalize(install_root).ok() == fs::canonicalize(&self.trusted_source).ok() {
+                electron_state::CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B".into(),
+                }
+            } else {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+    }
+    let sig_registry = workbench::SignatureVerifierRegistry::conservative().with_verifier_override(
+        "codex",
+        std::sync::Arc::new(VerifiedOfficialStoreSig {
+            trusted_source: msix_src.clone(),
+        }),
+    );
+
     let coord = OperationCoordinator::new(
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
         "community",
     )
-    .with_codex_config_path(cfg_path);
+    .with_codex_config_path(cfg_path)
+    .with_signature_verifiers(sig_registry);
 
-    let stopped = StaticProbe(vec![]);
-
-    // 2. Store clone succeeds, selects `ChatGPT.exe`, copies `AppxBlockMap.xml`, AND registers ManagedInstallRecord!
+    // 2. Verified Store clone succeeds, selects `ChatGPT.exe`, copies `AppxBlockMap.xml`,
+    //    records out-of-band `store-provenance.json`, AND registers ManagedInstallRecord!
     let report = coord
         .prepare_codex_portable_copy(&msix_src, &portable_dest, &stopped)
         .unwrap();
@@ -2458,6 +2633,11 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         report.exe_path
     );
     assert!(portable_dest.join("AppxBlockMap.xml").is_file());
+    let (_, dest_state_dir) = coord.shared_state.install_dir_for(&portable_dest).unwrap();
+    assert!(
+        electron_state::store_provenance_path_for_state_dir(&dest_state_dir).is_file(),
+        "Store clone must persist out-of-band store-provenance.json under shared state"
+    );
     let managed_after_clone = coord.list_managed_installations().unwrap();
     assert_eq!(managed_after_clone.len(), 1);
     let clone_install_id = managed_after_clone[0].install_id.clone();
@@ -2491,8 +2671,8 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         .unwrap_err();
     assert!(blocked_err.contains("ChatGPT.exe"), "got: {blocked_err}");
 
-    // Standalone ChatGPT elsewhere does NOT block, AND AppxBlockMap.xml lets Store-resigned
-    // bindings.node pass baseline verification cleanly!
+    // Standalone ChatGPT elsewhere does NOT block, AND provenance-verified AppxBlockMap.xml lets
+    // Store-resigned bindings.node pass baseline verification cleanly!
     let loc = coord
         .execute_guarded_codex_localize(
             &target,
@@ -2505,6 +2685,29 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         .unwrap();
     assert_eq!(loc.menu_stats.replaced_count, 3);
 
+    // 3b. P1-2 tamper check: modifying `AppxBlockMap.xml` inside `portable_dest` MUST fail closed!
+    let orig_blockmap_bytes = fs::read(portable_dest.join("AppxBlockMap.xml")).unwrap();
+    let mut tampered_blockmap = orig_blockmap_bytes.clone();
+    tampered_blockmap.extend_from_slice(b"<!-- tampered -->");
+    fs::write(portable_dest.join("AppxBlockMap.xml"), &tampered_blockmap).unwrap();
+    let tampered_cls = coord
+        .inspect_baseline(&target, &ConservativeDefaultSignatureVerifier)
+        .unwrap();
+    assert_eq!(
+        tampered_cls.state,
+        electron_state::InstallBaselineState::UnknownModified,
+        "tampering AppxBlockMap.xml against store-provenance.json must fail closed: {:?}",
+        tampered_cls
+    );
+    fs::write(portable_dest.join("AppxBlockMap.xml"), &orig_blockmap_bytes).unwrap();
+    let restored_cls = coord
+        .inspect_baseline(&target, &ConservativeDefaultSignatureVerifier)
+        .unwrap();
+    assert_eq!(
+        restored_cls.state,
+        electron_state::InstallBaselineState::PatchedByCca
+    );
+
     // 4. Safe launch plan resolves `ChatGPT.exe` + bundled `resources/codex.exe`!
     let launch_spec = coord.plan_codex_portable_launch(&portable_dest).unwrap();
     assert_eq!(
@@ -2512,6 +2715,23 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         portable_dest.join("ChatGPT.exe").canonicalize().unwrap()
     );
     assert!(launch_spec.requires_bundled_cli);
+
+    // 4b. P1-3 regression: if the registered `ChatGPT.exe` disappears while auxiliary stub `Codex.exe`
+    //     is still present, `plan_codex_portable_launch` MUST FAIL CLOSED (NEVER return `Ok(Codex.exe)`)!
+    let moved_chatgpt = base.join("ChatGPT.exe.moved_away");
+    fs::rename(portable_dest.join("ChatGPT.exe"), &moved_chatgpt).unwrap();
+    assert!(portable_dest.join("Codex.exe").is_file());
+    let missing_gui_err = coord
+        .plan_codex_portable_launch(&portable_dest)
+        .unwrap_err();
+    assert!(
+        missing_gui_err.contains("已登记")
+            || missing_gui_err.contains("ChatGPT.exe")
+            || missing_gui_err.contains("重新扫描"),
+        "missing registered GUI must fail closed instead of falling back to Codex.exe, got: {missing_gui_err}"
+    );
+    fs::rename(&moved_chatgpt, portable_dest.join("ChatGPT.exe")).unwrap();
+    assert!(coord.plan_codex_portable_launch(&portable_dest).is_ok());
 
     // 5. Add a user-created file inside the cloned portable directory, then upgrade IN-PLACE via ZIP!
     let user_note = portable_dest.join("my-custom-notes.txt");
@@ -2586,11 +2806,366 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
             || broken_err.contains("CLI"),
         "expected unlaunchable containedCore rejection, got: {broken_err}"
     );
-    // Old v2 remains intact and registered!
+    // Old v2 remains intact and registered, AND Store provenance was cleared on ZIP upgrade!
     let managed_after_reject = coord.list_managed_installations().unwrap();
     assert_eq!(managed_after_reject.len(), 1);
     assert_eq!(managed_after_reject[0].version, "26.1200.1");
     assert!(portable_dest.join("Codex.exe").is_file());
+    assert!(
+        !electron_state::store_provenance_path_for_state_dir(&dest_state_dir).exists(),
+        "ZIP upgrade must clear stale Store provenance record"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_config_or_journal() {
+    use workbench::process_guard::ActiveProcessInfo;
+
+    struct PathAwareProbe(Vec<ActiveProcessInfo>);
+    impl ProcessProbe for PathAwareProbe {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            Ok(self.0.iter().map(|p| p.name.clone()).collect())
+        }
+        fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let base = fresh_base("m2_2h_chatgpt_cross_wal");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("codex-home");
+    let downloads = base.join("downloads");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(&downloads).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+
+    // Build synthetic Codex ZIP using new GUI binary `ChatGPT.exe` (26.915+ layout)
+    let zip_chatgpt = downloads.join("codex-chatgpt-1.0.0.zip");
+    {
+        let tmp_stage = base.join("stage_zip_chatgpt");
+        let asar_path = tmp_stage.join("resources").join("app.asar");
+        let mut b = AsarFixtureBuilder::new();
+        b.add_text(
+            "package.json",
+            r#"{"name":"codex-desktop","version":"26.1120.1"}"#,
+        )
+        .add_text("dist/main.js", VALID_CODEX_MAIN_JS);
+        let h = b.write_to_disk(&asar_path).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(
+            "ChatGPT.exe".to_string(),
+            build_synthetic_electron_exe(&[("app.asar", &h)]),
+        );
+        files.insert(
+            "resources/app.asar".to_string(),
+            fs::read(&asar_path).unwrap(),
+        );
+        fs::write(&zip_chatgpt, build_zip_from_files(&files).unwrap()).unwrap();
+    }
+
+    let shared_dir = base.join("shared");
+    let idle_probe = PathAwareProbe(vec![]);
+    let guard = PathGuard::empty();
+    guard.allow_root(&apps_dir).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir.clone()),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path.clone());
+
+    let dest_a = apps_dir.join("codex-a");
+    let dest_b = apps_dir.join("codex-b");
+    let sel = UninstallSelection::default();
+
+    // 1. Install & localize A (`ChatGPT.exe`), then crash A's uninstall mid-`uninstall-locale-revert` WAL!
+    coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_chatgpt,
+            &dest_a,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &idle_probe,
+        )
+        .unwrap();
+    let patch_path = coord.codex_locale_patch_path(&cfg_path).unwrap();
+    let id_a = coord.list_managed_installations().unwrap()[0]
+        .install_id
+        .clone();
+    let plan_a = coord
+        .preview_managed_uninstall(&id_a, &sel, &[], &[])
+        .unwrap();
+    let crash = coord
+        .execute_managed_uninstall_with_faults(
+            &id_a,
+            &plan_a,
+            &sel,
+            &[],
+            &[],
+            &idle_probe,
+            workbench::UninstallFault::None,
+            workbench::CrashPoint::MidCommittingAfter(1),
+        )
+        .unwrap_err();
+    assert!(crash.contains("MidCommittingAfter"));
+
+    // 2. Install B (`ChatGPT.exe`) without auto_relocalize so A's `Committing` WAL remains pending.
+    let install_b = coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_chatgpt,
+            &dest_b,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &idle_probe,
+        )
+        .unwrap();
+    let target_b = coord
+        .resolve_install_target_from_asar("codex", Path::new(&install_b.asar_path))
+        .unwrap();
+
+    let cfg_bytes_before = fs::read(&cfg_path).unwrap();
+    let patch_bytes_before = fs::read(&patch_path).unwrap();
+    let shared_root = SharedStateRoot::with_base_dir(shared_dir);
+    let (_, cfg_state_dir) = shared_root.install_dir_for(&codex_home).unwrap();
+    let pending_before = tx_engine::discover_pending_journals_readonly(&cfg_state_dir).unwrap();
+    assert_eq!(pending_before.len(), 1);
+    assert_eq!(pending_before[0].state, tx_engine::TxState::Committing);
+    assert_eq!(pending_before[0].action, "uninstall-locale-revert");
+    let journal_path = tx_engine::journal_file_path(
+        &shared_root.tx_dir_for(&cfg_state_dir),
+        &pending_before[0].tx_id,
+    );
+    let journal_bytes_before = fs::read(&journal_path).unwrap();
+
+    // 3a. Keep B's `ChatGPT.exe` RUNNING and call B's localize -> MUST reject BEFORE mutating
+    //     `config.toml`, `LocaleFieldPatch`, OR A's `Committing` journal!
+    let b_running_probe = PathAwareProbe(vec![ActiveProcessInfo {
+        name: "ChatGPT.exe".into(),
+        executable_path: Some(dest_b.join("ChatGPT.exe")),
+    }]);
+    let err_b = coord
+        .execute_guarded_codex_localize(
+            &target_b,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-b-chatgpt-running",
+            &ConservativeDefaultSignatureVerifier,
+            &b_running_probe,
+            workbench::CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(
+        err_b.contains("ChatGPT.exe") || err_b.contains("退出"),
+        "expected ChatGPT.exe running rejection, got: {err_b}"
+    );
+    assert_eq!(
+        fs::read(&cfg_path).unwrap(),
+        cfg_bytes_before,
+        "config.toml bytes MUST stay unchanged when B's ChatGPT.exe is running!"
+    );
+    assert_eq!(
+        fs::read(&patch_path).unwrap(),
+        patch_bytes_before,
+        "LocaleFieldPatch bytes MUST stay unchanged!"
+    );
+    assert_eq!(
+        fs::read(&journal_path).unwrap(),
+        journal_bytes_before,
+        "A's Committing WAL journal bytes MUST stay completely untouched!"
+    );
+
+    // 3b. Even if B is stopped, keeping A's `ChatGPT.exe` RUNNING must ALSO reject before
+    //     mutating shared `config.toml` or A's `Committing` journal!
+    let a_running_probe = PathAwareProbe(vec![ActiveProcessInfo {
+        name: "ChatGPT.exe".into(),
+        executable_path: Some(dest_a.join("ChatGPT.exe")),
+    }]);
+    let err_a = coord
+        .execute_guarded_codex_localize(
+            &target_b,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-a-chatgpt-running",
+            &ConservativeDefaultSignatureVerifier,
+            &a_running_probe,
+            workbench::CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(
+        err_a.contains("ChatGPT.exe") || err_a.contains("退出"),
+        "expected A's ChatGPT.exe running rejection, got: {err_a}"
+    );
+    assert_eq!(fs::read(&cfg_path).unwrap(), cfg_bytes_before);
+    assert_eq!(fs::read(&patch_path).unwrap(), patch_bytes_before);
+    assert_eq!(fs::read(&journal_path).unwrap(), journal_bytes_before);
+
+    // 4. Once all Codex `ChatGPT.exe` processes exit, B's localize recovers cleanly!
+    coord
+        .execute_guarded_codex_localize(
+            &target_b,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-b-chatgpt-idle-ok",
+            &ConservativeDefaultSignatureVerifier,
+            &idle_probe,
+            workbench::CrashPoint::None,
+        )
+        .unwrap();
+    let final_cfg = fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        final_cfg.contains("localeOverride = \"zh-CN\""),
+        "cfg={final_cfg}"
+    );
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&cfg_state_dir)
+            .unwrap()
+            .is_empty(),
+        "pending journals must reach zero after clean retry"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m2_2h_p2_legacy_registered_store_copy_without_managed_record_upgrades_in_place_and_preserves_user_files(
+) {
+    let base = fresh_base("m2_2h_legacy_store_upgrade");
+    let legacy_dest = base.join("legacy_store_clone");
+    let unmanaged_dir = base.join("unmanaged_nonempty");
+    let codex_home = base.join("codex-home");
+    fs::create_dir_all(legacy_dest.join("resources")).unwrap();
+    fs::create_dir_all(&unmanaged_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
+    fs::write(unmanaged_dir.join("random.txt"), b"DO-NOT-TOUCH").unwrap();
+
+    // 1. Construct a pre-`287e3b8` legacy Store portable copy:
+    //    - Valid `ChatGPT.exe` + `resources/app.asar` + `resources/codex.exe`
+    //    - User-created file `legacy-user-note.txt`
+    //    - NO `cca-owned-files.txt`
+    //    - Registered ONLY in `registered-installations.json`, ABSENT from `managed-installs.json`!
+    let mut b1 = AsarFixtureBuilder::new();
+    b1.add_text(
+        "package.json",
+        r#"{"name":"openai-codex-electron","version":"26.915.31029","codexWindowsAppContainedCore":"1"}"#,
+    )
+    .add_text("dist/main.js", VALID_CODEX_MAIN_JS);
+    let h1 = b1
+        .write_to_disk(&legacy_dest.join("resources").join("app.asar"))
+        .unwrap();
+    fs::write(
+        legacy_dest.join("ChatGPT.exe"),
+        build_synthetic_electron_exe(&[("app.asar", &h1)]),
+    )
+    .unwrap();
+    fs::write(
+        legacy_dest.join("resources").join("codex.exe"),
+        b"BUNDLED-CLI",
+    )
+    .unwrap();
+    fs::write(
+        legacy_dest.join("legacy-user-note.txt"),
+        b"LEGACY-USER-KEEP",
+    )
+    .unwrap();
+    assert!(!legacy_dest
+        .join(workbench::OWNED_FILES_MANIFEST_NAME)
+        .exists());
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(codex_home.join("config.toml"));
+
+    // Seed ONLY `registered-installations.json` (the exact pre-`287e3b8` Store clone state,
+    // with ZERO entry in `managed-installs.json`)!
+    let shared_dir = base.join("shared");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let legacy_registry = serde_json::json!({
+        "schemaVersion": 1,
+        "entries": [{
+            "app": "codex",
+            "installRoot": legacy_dest.canonicalize().unwrap().display().to_string(),
+            "primaryAsar": legacy_dest.join("resources").join("app.asar").canonicalize().unwrap().display().to_string(),
+            "exePath": legacy_dest.join("ChatGPT.exe").canonicalize().unwrap().display().to_string(),
+            "registeredAt": "2026-11-20T00:00:00Z"
+        }]
+    });
+    fs::write(
+        shared_dir.join("registered-installations.json"),
+        serde_json::to_vec_pretty(&legacy_registry).unwrap(),
+    )
+    .unwrap();
+    assert!(coord.list_managed_installations().unwrap().is_empty());
+
+    let zip_v2 = base.join("codex-v2.zip");
+    build_codex_portable_zip(&zip_v2, "26.1200.2", VALID_CODEX_MAIN_JS);
+    let stopped = StaticProbe(vec![]);
+
+    // 2. Unregistered arbitrary non-empty directory is STILL strictly rejected!
+    let unmanaged_err = coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_v2,
+            &unmanaged_dir,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+        )
+        .unwrap_err();
+    assert!(
+        unmanaged_err.contains("非空") || unmanaged_err.contains("拒绝"),
+        "arbitrary non-empty dir must still be refused, got: {unmanaged_err}"
+    );
+    assert_eq!(
+        fs::read(unmanaged_dir.join("random.txt")).unwrap(),
+        b"DO-NOT-TOUCH"
+    );
+
+    // 3. Verified legacy registered Store copy upgrades IN-PLACE via ZIP, backfills
+    //    `ManagedInstallRecord`, AND preserves `legacy-user-note.txt`!
+    let upg = coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_v2,
+            &legacy_dest,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+        )
+        .unwrap();
+    assert_eq!(upg.publish.version, "26.1200.2");
+    let preserved = upg
+        .publish
+        .preserved_user_files_dir
+        .expect("legacy no-manifest Store copy upgrade must preserve user files");
+    assert_eq!(
+        fs::read(preserved.join("legacy-user-note.txt")).unwrap(),
+        b"LEGACY-USER-KEEP"
+    );
+    let managed = coord.list_managed_installations().unwrap();
+    assert_eq!(managed.len(), 1);
+    assert_eq!(managed[0].version, "26.1200.2");
+    assert!(legacy_dest
+        .join(workbench::OWNED_FILES_MANIFEST_NAME)
+        .is_file());
 
     let _ = fs::remove_dir_all(&base);
 }

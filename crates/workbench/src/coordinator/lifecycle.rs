@@ -851,6 +851,110 @@ impl OperationCoordinator {
         )
         .map_err(|e| e.to_string())?;
 
+        // M2.2-H P2: Migrate verified legacy Store portable clones that exist in
+        // `registered-installations.json` (created before M2.2-H added lifecycle registration)
+        // into `managed-installs.json` so they can be upgraded in-place without falsely failing
+        // the unmanaged non-empty directory guard. Arbitrary unmanaged folders remain blocked!
+        if validated_dest.is_dir()
+            && fs::read_dir(&validated_dest)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_some()
+        {
+            let dest_key = normalized_cmp_key(&validated_dest);
+            let existing_managed = self.list_managed_installations()?;
+            let has_managed = existing_managed
+                .iter()
+                .any(|r| normalized_cmp_key(&r.install_root) == dest_key);
+            if !has_managed {
+                let protected_codex_home = self
+                    .codex_config_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .is_some_and(|cfg_dir| {
+                        installer::path_contains_or_equals(&validated_dest, cfg_dir)
+                            || installer::path_contains_or_equals(cfg_dir, &validated_dest)
+                    });
+                let is_read_only_root = self
+                    .path_guard
+                    .install_root(&validated_dest)
+                    .is_ok_and(|det| det.read_only);
+                let has_pending_marker = self
+                    .shared_state
+                    .install_dir_for(&validated_dest)
+                    .is_ok_and(|(_, sdir)| {
+                        sdir.join("dir-publish.json").exists()
+                            || sdir.join("portable-staging.json").exists()
+                    });
+                if !protected_codex_home && !is_read_only_root && !has_pending_marker {
+                    let legacy_registered = self
+                        .load_registered_portable_installations_checked()?
+                        .into_iter()
+                        .find(|e| {
+                            e.app == "codex"
+                                && normalized_cmp_key(Path::new(&e.install_root)) == dest_key
+                        });
+                    if let Some(reg_entry) = legacy_registered {
+                        if let Ok(payload_root) =
+                            adapter_codex::resolve_codex_payload_root(&validated_dest)
+                        {
+                            let asar_path = payload_root.join("resources").join("app.asar");
+                            if let (Ok(parsed), Some(exe_path)) = (
+                                asar_core::parse_asar_file(&asar_path),
+                                adapter_codex::resolve_codex_main_exe(
+                                    &validated_dest,
+                                    &payload_root,
+                                ),
+                            ) {
+                                let header_ok = fs::read(&exe_path).ok().is_some_and(|exe_bytes| {
+                                    asar_core::read_embedded_asar_hash_bytes(&exe_bytes, "app.asar")
+                                        .is_ok_and(|h| {
+                                            h.eq_ignore_ascii_case(&parsed.header_sha256())
+                                        })
+                                });
+                                let detected_ver = parsed
+                                    .extract_package_version()
+                                    .filter(|v| !v.eq_ignore_ascii_case("unknown"));
+                                if header_ok {
+                                    if let (Some(ver), Ok(asar_sha)) =
+                                        (detected_ver, asar_core::file_sha256_hex(&asar_path))
+                                    {
+                                        let now = chrono::Utc::now().to_rfc3339();
+                                        let _ = upsert_managed_install(
+                                            &self.shared_state,
+                                            ManagedInstallRecord {
+                                                install_id: install_id.clone(),
+                                                app_id: "codex".into(),
+                                                kind: CatalogAppKind::Desktop,
+                                                scope: "user".into(),
+                                                install_method: InstallerKind::PortableZip,
+                                                version: ver,
+                                                artifact_sha256: asar_sha.clone(),
+                                                install_root: validated_dest.clone(),
+                                                binary_path: None,
+                                                system_product_id: None,
+                                                owned_shortcuts: Vec::new(),
+                                                owned_path_entries: Vec::new(),
+                                                provenance: ManifestProvenance::UserSuppliedLocal {
+                                                    source_path: PathBuf::from(
+                                                        &reg_entry.install_root,
+                                                    ),
+                                                    manifest_sha256: asar_sha,
+                                                },
+                                                installed_at: reg_entry.registered_at,
+                                                updated_at: now,
+                                            },
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // P1-4: Finalize any pending terminal M1 WAL journals (audit/temp/backup-sync) with full
         // external-file & shared-config lock authorization, and reject unresolved journals BEFORE
         // staging/importing the new archive!
@@ -947,6 +1051,12 @@ impl OperationCoordinator {
         let _ = fs::remove_file(&staged_zip_path);
         let mut outcome = publish_res.map_err(|e| e.to_string())?;
         phase_guard.transition(OperationPhase::Finishing);
+
+        // Once replaced by a portable ZIP install/upgrade, clear any prior Store MSIX provenance
+        // so the ZIP-installed copy NEVER inherits Store `AppxBlockMap.xml` alternative verification.
+        if let Ok((_, dest_state_dir)) = self.shared_state.install_dir_for(&outcome.dest_root) {
+            let _ = electron_state::clear_store_provenance_in_state_dir(&dest_state_dir);
+        }
 
         // Inspect published Codex installation and confirm detected version consistency.
         let validated = validate_codex_portable_source(&outcome.dest_root)

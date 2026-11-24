@@ -31,37 +31,118 @@ pub enum PortableCopyFault {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-enum PortableStagingPhase {
+pub(crate) enum PortableStagingPhase {
     Staging,
     Published,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PortableStagingRecord {
-    schema_version: u32,
-    tx_id: String,
-    phase: PortableStagingPhase,
-    staging_dir: String,
-    dest_root: String,
-    source_root: String,
-    payload_root: String,
-    app_version: String,
-    copied_file_count: usize,
+pub(crate) struct PortableStagingRecord {
+    pub(crate) schema_version: u32,
+    pub(crate) tx_id: String,
+    pub(crate) phase: PortableStagingPhase,
+    pub(crate) staging_dir: String,
+    pub(crate) dest_root: String,
+    pub(crate) source_root: String,
+    pub(crate) payload_root: String,
+    pub(crate) app_version: String,
+    pub(crate) copied_file_count: usize,
     #[serde(default)]
-    expected_asar_sha256: Option<String>,
+    pub(crate) expected_asar_sha256: Option<String>,
     #[serde(default)]
-    expected_header_sha256: Option<String>,
+    pub(crate) expected_header_sha256: Option<String>,
     #[serde(default)]
-    expected_exe_sha256: Option<String>,
+    pub(crate) expected_exe_sha256: Option<String>,
     #[serde(default)]
-    expected_unpacked_digest: Option<String>,
+    pub(crate) expected_unpacked_digest: Option<String>,
     #[serde(default)]
-    expected_full_tree_digest: Option<String>,
+    pub(crate) expected_full_tree_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_blockmap_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified_store_publisher: Option<String>,
     #[serde(default)]
-    registered: bool,
+    pub(crate) registered: bool,
     #[serde(default)]
-    audit_committed: bool,
+    pub(crate) audit_committed: bool,
+}
+
+impl PortableStagingRecord {
+    /// Strict validation shared by BOTH recovery (`reconcile_existing_portable_staging`) and
+    /// `ConfigHealth` so any truncated/unrecoverable `portable-staging.json` is flagged as
+    /// `corrupt_publish_marker` rather than a recoverable warning.
+    pub(crate) fn validate_for_recovery(&self) -> Result<(), String> {
+        if self.schema_version != 1 {
+            return Err(format!(
+                "unsupported portable-staging schemaVersion {}",
+                self.schema_version
+            ));
+        }
+        validate_id(&self.tx_id).map_err(|e| e.to_string())?;
+        for (field, val) in [
+            ("stagingDir", self.staging_dir.as_str()),
+            ("destRoot", self.dest_root.as_str()),
+            ("sourceRoot", self.source_root.as_str()),
+            ("payloadRoot", self.payload_root.as_str()),
+            ("appVersion", self.app_version.as_str()),
+        ] {
+            if val.trim().is_empty() {
+                return Err(format!(
+                    "portable-staging.json missing required field {field}"
+                ));
+            }
+        }
+        if self.phase == PortableStagingPhase::Published
+            && (self.copied_file_count == 0 || expected_digest_from_record(self).is_none())
+        {
+            return Err(
+                "published portable-staging.json missing required verification hashes or file count"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn appx_manifest_confirms_codex_identity(manifest_xml: &str) -> bool {
+    let lower = manifest_xml.to_ascii_lowercase();
+    let Some(pos) = lower.find("<identity") else {
+        return false;
+    };
+    let Some(end) = lower[pos..].find('>') else {
+        return false;
+    };
+    let tag = &lower[pos..=pos + end];
+    tag.contains("name=\"openai.codex\"")
+}
+
+/// Load a verified Store `AppxBlockMap.xml` from `dest_root` ONLY when `expected_blockmap_sha256`
+/// was recorded from a signature-verified official Store clone AND matches disk bytes exactly.
+fn load_verified_clone_blockmap(
+    dest_root: &Path,
+    expected_blockmap_sha256: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(expected_sha) = expected_blockmap_sha256 else {
+        return Ok(None);
+    };
+    let bm_path = dest_root.join("AppxBlockMap.xml");
+    if !bm_path.is_file() || is_symlink_or_reparse(&bm_path).unwrap_or(true) {
+        return Err(format!(
+            "便携副本缺少与克隆记录绑定的有效 AppxBlockMap.xml: {}",
+            bm_path.display()
+        ));
+    }
+    let bm_bytes = fs::read(&bm_path).map_err(|e| e.to_string())?;
+    let actual_sha = sha256_hex(&bm_bytes);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        return Err(format!(
+            "便携副本 AppxBlockMap.xml 摘要与克隆记录不一致（期望 {expected_sha}，实际 {actual_sha}），已拒绝使用商店清单替代校验。"
+        ));
+    }
+    let bm_xml = String::from_utf8(bm_bytes)
+        .map_err(|_| "便携副本 AppxBlockMap.xml 不是有效的 UTF-8 文本。".to_string())?;
+    Ok(Some(bm_xml))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -372,12 +453,21 @@ impl OperationCoordinator {
         let expected = expected_digest_from_record(&record).ok_or_else(|| {
             "便携发布记录缺少文件校验摘要，无法继续收尾；请检查目标目录后人工处理。".to_string()
         })?;
-        let published =
-            verify_codex_portable_destination(&canonical_dest, &expected).map_err(|e| {
-                format!(
-                    "已发布的便携副本内容与发布记录不一致，已保留目标目录与恢复记录供人工核查：{e}"
-                )
-            })?;
+        let verified_bm_xml = load_verified_clone_blockmap(
+            &canonical_dest,
+            record.expected_blockmap_sha256.as_deref(),
+        )?;
+        let trusted_bm_ref = verified_bm_xml
+            .as_deref()
+            .map(|xml| (canonical_dest.as_path(), xml));
+        let published = verify_codex_portable_destination_with_trusted_blockmap(
+            &canonical_dest,
+            &expected,
+            trusted_bm_ref,
+        )
+        .map_err(|e| {
+            format!("已发布的便携副本内容与发布记录不一致，已保留目标目录与恢复记录供人工核查：{e}")
+        })?;
         if let Some(ref expected_tree) = record.expected_full_tree_digest {
             let (_, actual_tree) = compute_full_tree_snapshot(&canonical_dest)?;
             if &actual_tree != expected_tree {
@@ -411,6 +501,24 @@ impl OperationCoordinator {
         };
 
         if !record.registered {
+            if let Some(ref bm_sha) = record.expected_blockmap_sha256 {
+                electron_state::write_store_provenance(
+                    lock,
+                    &electron_state::StoreProvenanceRecord {
+                        schema_version: 1,
+                        root_id: lock.root_id().to_string(),
+                        app: "codex".into(),
+                        source_root: record.source_root.clone(),
+                        blockmap_sha256: bm_sha.clone(),
+                        verified_publisher: record
+                            .verified_store_publisher
+                            .clone()
+                            .unwrap_or_else(|| "Verified Microsoft Store Publisher".into()),
+                        recorded_at: chrono::Utc::now().to_rfc3339(),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            }
             self.persist_registered_portable_installation(&portable_target)?;
             let now = chrono::Utc::now().to_rfc3339();
             let root_id = lock.root_id();
@@ -504,7 +612,7 @@ impl OperationCoordinator {
         let raw = fs::read(&marker).map_err(|e| e.to_string())?;
         let mut record: PortableStagingRecord = serde_json::from_slice(&raw)
             .map_err(|e| format!("无法解析残留的便携暂存记录 {}: {e}", marker.display()))?;
-        validate_id(&record.tx_id).map_err(|e| e.to_string())?;
+        record.validate_for_recovery()?;
 
         let expected_staging = tx_scoped_sibling_path(lock.install_root(), &record.tx_id, "stage");
         let recorded_staging =
@@ -535,7 +643,19 @@ impl OperationCoordinator {
                     marker.display()
                 )
             })?;
-            verify_codex_portable_destination(lock.install_root(), &expected).map_err(|e| {
+            let verified_bm_xml = load_verified_clone_blockmap(
+                lock.install_root(),
+                record.expected_blockmap_sha256.as_deref(),
+            )?;
+            let trusted_bm_ref = verified_bm_xml
+                .as_deref()
+                .map(|xml| (lock.install_root(), xml));
+            verify_codex_portable_destination_with_trusted_blockmap(
+                lock.install_root(),
+                &expected,
+                trusted_bm_ref,
+            )
+            .map_err(|e| {
                 format!(
                     "检测到便携目录重命名后目标目录已发生变化，已保留目标目录与恢复记录供人工核查：{e}"
                 )
@@ -562,6 +682,67 @@ impl OperationCoordinator {
         }
         let _ = retry_transient_fs(|| fs::remove_file(&marker));
         Ok(None)
+    }
+
+    /// Validate a Codex source installation using `sig_verifier` FIRST, authorizing Store
+    /// `AppxBlockMap.xml` unpacked-PE verification ONLY when the source passes official signature
+    /// verification (`VerifiedOfficial`) AND its non-symlink `AppxManifest.xml` confirms `OpenAI.Codex`.
+    pub fn validate_codex_source_with_signature(
+        &self,
+        source_root: &Path,
+        sig_verifier: &dyn SignatureVerifier,
+    ) -> Result<
+        (
+            adapter_codex::ValidatedCodexSource,
+            Option<(String, String, Vec<u8>, String)>,
+        ),
+        String,
+    > {
+        let canonical_source = source_root.canonicalize().map_err(|e| e.to_string())?;
+        let payload_root = resolve_codex_payload_root(&canonical_source)
+            .map_err(|e| e.to_string())?
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        let exe_for_sig = resolve_codex_main_exe(&canonical_source, &payload_root);
+        let sig_status =
+            sig_verifier.verify_installation(&canonical_source, exe_for_sig.as_deref());
+
+        let verified_store_blockmap =
+            if let electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } = sig_status
+            {
+                let manifest_path = canonical_source.join("AppxManifest.xml");
+                let bm_path = canonical_source.join("AppxBlockMap.xml");
+                if manifest_path.is_file()
+                    && bm_path.is_file()
+                    && !is_symlink_or_reparse(&manifest_path).unwrap_or(true)
+                    && !is_symlink_or_reparse(&bm_path).unwrap_or(true)
+                {
+                    let manifest_xml =
+                        fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+                    if appx_manifest_confirms_codex_identity(&manifest_xml) {
+                        let bm_bytes = fs::read(&bm_path).map_err(|e| e.to_string())?;
+                        let bm_sha256 = sha256_hex(&bm_bytes);
+                        let bm_xml = String::from_utf8(bm_bytes.clone()).map_err(|_| {
+                            "商店源目录 AppxBlockMap.xml 不是有效的 UTF-8 文本。".to_string()
+                        })?;
+                        Some((bm_xml, bm_sha256, bm_bytes, publisher))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let trusted_bm_ref = verified_store_blockmap
+            .as_ref()
+            .map(|(xml, _, _, _)| (canonical_source.as_path(), xml.as_str()));
+        let validated =
+            validate_codex_portable_source_with_trusted_blockmap(&canonical_source, trusted_bm_ref)
+                .map_err(|e| e.to_string())?;
+        Ok((validated, verified_store_blockmap))
     }
 
     /// Clone a read-only Windows MSIX / Store (or standard) Codex installation into a
@@ -704,9 +885,13 @@ impl OperationCoordinator {
             false
         };
 
-        // 3. Validate source integrity (including mandatory launchable Codex.exe) and zero overlap.
-        let validated_source =
-            validate_codex_portable_source(&detected.path).map_err(|e| e.to_string())?;
+        // 3. Verify official Store provenance (if present) FIRST, then validate source integrity
+        //    (including mandatory launchable GUI executable) and zero directory overlap.
+        //    Store `AppxBlockMap.xml` unpacked-PE verification is ONLY authorized when `sig_verifier`
+        //    returns `VerifiedOfficial` AND `AppxManifest.xml` confirms `OpenAI.Codex`!
+        let sig_verifier = self.signature_verifier_for("codex");
+        let (validated_source, verified_store_blockmap) =
+            self.validate_codex_source_with_signature(&detected.path, sig_verifier.as_ref())?;
         let canonical_source = &validated_source.canonical_source;
         let canonical_payload = &validated_source.payload_root;
         if canonical_dest.starts_with(canonical_source)
@@ -740,6 +925,12 @@ impl OperationCoordinator {
             expected_exe_sha256: None,
             expected_unpacked_digest: None,
             expected_full_tree_digest: None,
+            expected_blockmap_sha256: verified_store_blockmap
+                .as_ref()
+                .map(|(_, sha, _, _)| sha.clone()),
+            verified_store_publisher: verified_store_blockmap
+                .as_ref()
+                .map(|(_, _, _, pub_name)| pub_name.clone()),
             registered: false,
             audit_committed: false,
         };
@@ -837,24 +1028,31 @@ impl OperationCoordinator {
                 return Err("暂存目录完整文件摘要与源快照不一致，已中止发布。".into());
             }
 
-            // If cloning from an MSIX Store package, preserve verbatim `AppxBlockMap.xml` inside
-            // the cloned root so Store-resigned unpacked PE binaries (e.g. `bindings.node`) remain
-            // cryptographically verifiable during post-copy validation and subsequent localization!
+            // ONLY when the source passed official Windows Store verification, preserve the exact
+            // verified `AppxBlockMap.xml` bytes (bound by `expected_blockmap_sha256` -> `store-provenance.json`)
+            // so Store-resigned unpacked PE binaries remain cryptographically verifiable after cloning.
             let mut copied_blockmap = false;
-            let src_blockmap = validated_source.canonical_source.join("AppxBlockMap.xml");
-            let dst_blockmap = staging_dir.join("AppxBlockMap.xml");
-            if src_blockmap.is_file()
-                && !is_symlink_or_reparse(&src_blockmap).unwrap_or(true)
-                && !dst_blockmap.exists()
-            {
-                let bm_bytes = fs::read(&src_blockmap).map_err(|e| e.to_string())?;
-                tx_engine::write_synced_bytes(&dst_blockmap, &bm_bytes)
-                    .map_err(|e| e.to_string())?;
-                copied_blockmap = true;
+            if let Some((ref bm_xml, _, ref bm_bytes, _)) = verified_store_blockmap {
+                let dst_blockmap = staging_dir.join("AppxBlockMap.xml");
+                if !dst_blockmap.exists() {
+                    tx_engine::write_synced_bytes(&dst_blockmap, bm_bytes)
+                        .map_err(|e| e.to_string())?;
+                    copied_blockmap = true;
+                }
+                let _ = bm_xml;
             }
 
-            let verified = verify_codex_portable_destination(&staging_dir, &expected_digest)
-                .map_err(|e| e.to_string())?;
+            let trusted_stage_bm = verified_store_blockmap
+                .as_ref()
+                .map(|(bm_xml, _, _, _)| (staging_dir.as_path(), bm_xml.as_str()));
+            let verified = verify_codex_portable_destination_with_trusted_blockmap(
+                &staging_dir,
+                &expected_digest,
+                trusted_stage_bm,
+            )
+            .map_err(|e| e.to_string())?;
+            adapter_codex::plan_codex_portable_launch_with_process_env(&staging_dir)
+                .map_err(|e| format!("便携副本未满足启动前提（已中止发布并清理暂存）：{e}"))?;
 
             // Persist authoritative `cca-owned-files.txt` manifest so subsequent upgrades of
             // this cloned portable copy preserve any user-added files automatically.

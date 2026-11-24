@@ -164,6 +164,54 @@ test("privacy mode masks JSON-escaped Windows usernames in exported audit JSON p
   assert.equal(masked.includes("C:\\\\Users\\\\***\\\\AppData"), true, `expected masked path: ${masked}`);
 });
 
+test("privacy mode masks usernames containing spaces and apostrophes without leaking suffixes", () => {
+  const cases = [
+    [
+      "C:\\Users\\John Doe\\AppData\\Local\\Codex\\app.asar",
+      "C:\\Users\\***\\AppData\\Local\\Codex\\app.asar",
+      ["John", "Doe"],
+    ],
+    [
+      "C:\\Users\\O'Connor\\AppData\\Local\\Codex\\app.asar",
+      "C:\\Users\\***\\AppData\\Local\\Codex\\app.asar",
+      ["O'Connor", "Connor"],
+    ],
+    [
+      "C:\\Users\\John O'Connor\\AppData\\Local\\Codex",
+      "C:\\Users\\***\\AppData\\Local\\Codex",
+      ["John", "Connor"],
+    ],
+    [
+      JSON.stringify({
+        targetPath: "C:\\Users\\John Doe\\AppData\\Local\\Codex",
+        home: "C:\\Users\\O'Connor",
+      }),
+      '{"targetPath":"C:\\\\Users\\\\***\\\\AppData\\\\Local\\\\Codex","home":"C:\\\\Users\\\\***"}',
+      ["John", "Doe", "Connor"],
+    ],
+    [
+      "/Users/Jane O'Neill/Library/Application Support/Claude",
+      "/Users/***/Library/Application Support/Claude",
+      ["Jane", "Neill"],
+    ],
+    [
+      "copied C:\\Users\\alice and D:\\Users\\Bob Smith\\Logs",
+      "copied C:\\Users\\*** and D:\\Users\\***\\Logs",
+      ["alice", "Bob", "Smith"],
+    ],
+    ["C:\\Users\\John Doe", "C:\\Users\\***", ["John", "Doe"]],
+    ["error for 'C:\\Users\\O'Connor', retry", "error for 'C:\\Users\\***', retry", ["Connor"]],
+  ];
+
+  for (const [raw, expected, forbidden] of cases) {
+    const masked = maskSensitive(raw, true);
+    assert.equal(masked, expected, `raw=${raw}`);
+    for (const token of forbidden) {
+      assert.equal(masked.includes(token), false, `leaked '${token}' from ${raw} -> ${masked}`);
+    }
+  }
+});
+
 test("fault-tolerant lifecycle refresh still loads ConfigHealthBanner when managed-installs and audit logs fail", async () => {
   const runLifecycleRefresh = loadTsxComponent(
     "src/features/lifecycle/useLifecycle.ts",

@@ -211,7 +211,11 @@ fn is_expr_prefix_keyword(ident: &str) -> bool {
     )
 }
 
-fn should_skip_by_context(history: &[SimpleTok], next_non_ws: Option<u8>) -> bool {
+fn should_skip_by_context(
+    history: &[SimpleTok],
+    next_non_ws: Option<u8>,
+    after_next: Option<u8>,
+) -> bool {
     let last = history.last();
     let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
     let prev2 = history.len().checked_sub(3).and_then(|i| history.get(i));
@@ -236,15 +240,21 @@ fn should_skip_by_context(history: &[SimpleTok], next_non_ws: Option<u8>) -> boo
         }
     }
 
-    // Skip computed property subscripts `items["Quit Codex"]`.
-    if let (Some(l), Some(p)) = (last, prev) {
+    // Skip computed member subscripts (`items["Quit Codex"]`, `items?.["Quit Codex"]`) AND
+    // computed property/method/field/destructuring keys (`{ ["Quit Codex"]: 7 }`, `class { ["Quit Codex"]() {} }`).
+    if let Some(l) = last {
         if l.kind == TokKind::Punct && l.text == "[" {
-            let is_member_subscript = match p.kind {
-                TokKind::Ident => !is_expr_prefix_keyword(&p.text),
-                TokKind::Literal => true,
-                TokKind::Punct => matches!(p.text.as_str(), ")" | "]" | "}"),
-            };
-            if is_member_subscript {
+            if let Some(p) = prev {
+                let is_member_subscript = match p.kind {
+                    TokKind::Ident => !is_expr_prefix_keyword(&p.text),
+                    TokKind::Literal => true,
+                    TokKind::Punct => matches!(p.text.as_str(), ")" | "]" | "}" | "." | "?."),
+                };
+                if is_member_subscript {
+                    return true;
+                }
+            }
+            if next_non_ws == Some(b']') && matches!(after_next, Some(b':' | b'(' | b'=')) {
                 return true;
             }
         }
@@ -294,7 +304,7 @@ fn should_skip_by_context(history: &[SimpleTok], next_non_ws: Option<u8>) -> boo
     false
 }
 
-fn peek_next_non_ws_non_comment(bytes: &[u8], mut idx: usize) -> Option<u8> {
+fn peek_next_non_ws_non_comment_with_pos(bytes: &[u8], mut idx: usize) -> Option<(usize, u8)> {
     while idx < bytes.len() {
         let b = bytes[idx];
         if b.is_ascii_whitespace() {
@@ -316,9 +326,17 @@ fn peek_next_non_ws_non_comment(bytes: &[u8], mut idx: usize) -> Option<u8> {
             idx = (idx + 2).min(bytes.len());
             continue;
         }
-        return Some(b);
+        return Some((idx, b));
     }
     None
+}
+
+fn peek_next_two_non_ws_non_comment(bytes: &[u8], idx: usize) -> (Option<u8>, Option<u8>) {
+    let Some((pos1, b1)) = peek_next_non_ws_non_comment_with_pos(bytes, idx) else {
+        return (None, None);
+    };
+    let b2 = peek_next_non_ws_non_comment_with_pos(bytes, pos1 + 1).map(|(_, b)| b);
+    (Some(b1), b2)
 }
 
 fn decode_simple_js_string(raw_inner: &str) -> Option<String> {
@@ -502,10 +520,10 @@ pub fn patch_js_menu_literals(
                         decoded_for_history = decoded.clone();
                     }
                     if let Some(translation) = dictionary.get(&decoded) {
-                        let next_sig = peek_next_non_ws_non_comment(bytes, i);
+                        let (next_sig, after_next) = peek_next_two_non_ws_non_comment(bytes, i);
                         let is_protected = is_pure_lowercase_identifier(&decoded)
                             || PROTECTED_JS_LITERALS.contains(&decoded.trim())
-                            || should_skip_by_context(&history, next_sig);
+                            || should_skip_by_context(&history, next_sig, after_next);
                         if is_protected {
                             stats.skipped_trap_count += 1;
                         } else if let Some(encoded) = encode_js_string(translation, quote) {
@@ -514,8 +532,8 @@ pub fn patch_js_menu_literals(
                             replaced = true;
                         }
                     } else if target_values.contains(decoded.as_str()) {
-                        let next_sig = peek_next_non_ws_non_comment(bytes, i);
-                        if !should_skip_by_context(&history, next_sig) {
+                        let (next_sig, after_next) = peek_next_two_non_ws_non_comment(bytes, i);
+                        if !should_skip_by_context(&history, next_sig, after_next) {
                             stats.already_localized_count += 1;
                         }
                     }

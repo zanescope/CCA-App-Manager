@@ -119,6 +119,128 @@ struct ActiveBackupPointer {
     pub updated_at: String,
 }
 
+/// Persisted strictly inside `<shared_state>/<root_id>/store-provenance.json` (OUTSIDE the
+/// installation directory) when a verified official Microsoft Store MSIX package is cloned into
+/// a writable portable copy. Binds the clone's `AppxBlockMap.xml` to its exact recorded SHA-256
+/// so unverified ZIPs or tampered directories can NEVER forge Store `AppxBlockMap.xml` bypasses.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreProvenanceRecord {
+    pub schema_version: u32,
+    pub root_id: String,
+    pub app: String,
+    pub source_root: String,
+    pub blockmap_sha256: String,
+    pub verified_publisher: String,
+    pub recorded_at: String,
+}
+
+pub fn store_provenance_path_for_state_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("store-provenance.json")
+}
+
+pub fn write_store_provenance(
+    lock: &TargetLockGuard,
+    record: &StoreProvenanceRecord,
+) -> Result<()> {
+    let path = store_provenance_path_for_state_dir(lock.install_state_dir());
+    write_atomic_json(&path, record, &format!("store-prov-{}", lock.root_id()))?;
+    Ok(())
+}
+
+pub fn clear_store_provenance_in_state_dir(state_dir: &Path) -> Result<()> {
+    let path = store_provenance_path_for_state_dir(state_dir);
+    if path.try_exists()? {
+        tx_engine::retry_transient_fs(|| fs::remove_file(&path))?;
+    }
+    Ok(())
+}
+
+fn appx_manifest_confirms_codex_identity(manifest_xml: &str) -> bool {
+    let lower = manifest_xml.to_ascii_lowercase();
+    let Some(pos) = lower.find("<identity") else {
+        return false;
+    };
+    let Some(end) = lower[pos..].find('>') else {
+        return false;
+    };
+    let tag = &lower[pos..=pos + end];
+    tag.contains("name=\"openai.codex\"")
+}
+
+/// Load an authenticated Store `AppxBlockMap.xml` ONLY when:
+/// 1. The installation is a verified official Store MSIX source (`sig_status == VerifiedOfficial`
+///    AND non-symlink `AppxManifest.xml` confirms `OpenAI.Codex` AND non-symlink `AppxBlockMap.xml`
+///    exists), OR
+/// 2. `<shared_state>/<root_id>/store-provenance.json` records a verified Store clone AND the
+///    non-symlink `AppxBlockMap.xml` inside `install_root` matches `blockmap_sha256` byte-for-byte.
+///
+/// Ordinary ZIP installations and unverified directories ALWAYS get `Ok(None)`.
+pub fn load_verified_store_blockmap_for_backups_dir(
+    install_root: &Path,
+    backups_dir: &Path,
+    sig_status: &CodeSignatureStatus,
+) -> Result<Option<(PathBuf, String)>> {
+    let canonical_root = fs::canonicalize(install_root)?;
+    let (_, expected_root_id) = tx_engine::canonical_install_root_id(install_root)?;
+
+    // 1. Persisted Store clone provenance under `<shared_state>/<root_id>/store-provenance.json`.
+    if let Some(state_dir) = backups_dir.parent() {
+        let prov_path = store_provenance_path_for_state_dir(state_dir);
+        if prov_path.try_exists()? {
+            reject_linked_members(state_dir, &prov_path)?;
+            let raw = fs::read(&prov_path)?;
+            let prov: StoreProvenanceRecord = serde_json::from_slice(&raw).map_err(|e| {
+                InstallStateError::ValidationFailed(format!(
+                    "商店副本来源记录 store-provenance.json 已损坏：{e}"
+                ))
+            })?;
+            if prov.schema_version != 1 || prov.root_id != expected_root_id {
+                return Err(InstallStateError::ValidationFailed(
+                    "商店副本来源记录与当前安装目录标识不匹配，已拒绝使用 AppxBlockMap.xml。"
+                        .into(),
+                ));
+            }
+            let bm_path = install_root.join("AppxBlockMap.xml");
+            reject_linked_members(install_root, &bm_path)?;
+            if !bm_path.is_file() {
+                return Err(InstallStateError::ValidationFailed(
+                    "商店便携副本缺少与来源记录绑定的 AppxBlockMap.xml，已拒绝继续操作。".into(),
+                ));
+            }
+            let bm_bytes = fs::read(&bm_path)?;
+            let actual_sha = sha256_hex(&bm_bytes);
+            if !actual_sha.eq_ignore_ascii_case(&prov.blockmap_sha256) {
+                return Err(InstallStateError::ValidationFailed(format!(
+                    "商店便携副本 AppxBlockMap.xml 摘要与克隆记录不一致（期望 {}，实际 {}），已拒绝使用替代校验。",
+                    prov.blockmap_sha256, actual_sha
+                )));
+            }
+            let bm_xml = String::from_utf8(bm_bytes).map_err(|_| {
+                InstallStateError::ValidationFailed("AppxBlockMap.xml 不是有效的 UTF-8。".into())
+            })?;
+            return Ok(Some((canonical_root, bm_xml)));
+        }
+    }
+
+    // 2. Direct read-only inspection of a verified official Windows Store MSIX root.
+    if matches!(sig_status, CodeSignatureStatus::VerifiedOfficial { .. }) {
+        let manifest_path = install_root.join("AppxManifest.xml");
+        let bm_path = install_root.join("AppxBlockMap.xml");
+        if manifest_path.is_file() && bm_path.is_file() {
+            reject_linked_members(install_root, &manifest_path)?;
+            reject_linked_members(install_root, &bm_path)?;
+            let manifest_xml = fs::read_to_string(&manifest_path)?;
+            if appx_manifest_confirms_codex_identity(&manifest_xml) {
+                let bm_xml = fs::read_to_string(&bm_path)?;
+                return Ok(Some((canonical_root, bm_xml)));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 /// Target files that define an Electron installation's build identity.
 #[derive(Debug, Clone)]
 pub struct InstallTargetFiles {
@@ -262,10 +384,18 @@ pub(crate) struct MacosBundleSyncTargets {
 
 /// Discover macOS `.app` bundle integrity targets if `target.primary_asar` resides inside a
 /// `.app` bundle whose `Contents/Info.plist` declares `ElectronAsarIntegrity`.
+///
+/// Under `MacosBundleSyncMode::PlistOnly` (pure-ASAR mode, e.g. Antigravity), any active
+/// 66-byte `IntegrityDictionaryDigestSlot` in `Electron Framework` is rejected immediately
+/// BEFORE any backup or file write: mutating `Info.plist` without updating the active
+/// framework slot would leave the bundle's integrity digest inconsistent and unlaunchable.
 pub(crate) fn discover_macos_bundle_sync_targets(
     target: &InstallTargetFiles,
-    include_framework: bool,
+    mode: MacosBundleSyncMode,
 ) -> Result<Option<MacosBundleSyncTargets>> {
+    if mode == MacosBundleSyncMode::Disabled {
+        return Ok(None);
+    }
     let physical_asar = fs::canonicalize(&target.primary_asar)?;
     let Some(bundle) = physical_asar.ancestors().find(|path| {
         path.extension()
@@ -288,24 +418,19 @@ pub(crate) fn discover_macos_bundle_sync_targets(
         return Ok(None);
     }
 
-    let electron_framework = if include_framework {
-        let fw = contents
-            .join("Frameworks")
-            .join("Electron Framework.framework")
-            .join("Versions")
-            .join("A")
-            .join("Electron Framework");
-        if fw.try_exists()? {
-            reject_linked_members(&bundle_root, &fw)?;
-            if fw.is_file() {
-                let fw_bytes = fs::read(&fw)?;
-                if read_electron_framework_active_digests(&fw_bytes)?.is_some() {
-                    Some(fw)
-                } else {
-                    None
-                }
-            } else {
-                None
+    let fw = contents
+        .join("Frameworks")
+        .join("Electron Framework.framework")
+        .join("Versions")
+        .join("A")
+        .join("Electron Framework");
+    let active_framework = if fw.try_exists()? {
+        reject_linked_members(&bundle_root, &fw)?;
+        if fw.is_file() {
+            let fw_bytes = fs::read(&fw)?;
+            match read_electron_framework_active_digests(&fw_bytes)? {
+                Some(active_digests) => Some((fw, active_digests.len())),
+                None => None,
             }
         } else {
             None
@@ -314,12 +439,47 @@ pub(crate) fn discover_macos_bundle_sync_targets(
         None
     };
 
+    let electron_framework = match (mode, active_framework) {
+        (MacosBundleSyncMode::Disabled, _) => None,
+        (MacosBundleSyncMode::PlistOnly, Some((_, slot_count))) => {
+            return Err(InstallStateError::ValidationFailed(format!(
+                "检测到 macOS Electron Framework 启用了活动 IntegrityDictionaryDigestSlot（共 {slot_count} 处）；当前应用采用纯 ASAR 模式，不修改框架二进制，仅更新 Info.plist 将导致应用完整性摘要不一致，已拒绝写入。"
+            )));
+        }
+        (MacosBundleSyncMode::PlistOnly, None) => None,
+        (MacosBundleSyncMode::PlistAndFramework, Some((fw_path, _))) => Some(fw_path),
+        (MacosBundleSyncMode::PlistAndFramework, None) => None,
+    };
+
     Ok(Some(MacosBundleSyncTargets {
         bundle_root,
         contents_dir: contents,
         info_plist: info,
         electron_framework,
     }))
+}
+
+/// Returns `true` when `bundle_sync` discovers macOS `.app` bundle integrity metadata
+/// (`Contents/Info.plist` and optional active `Electron Framework`) that is missing from
+/// `existing` — e.g. a pre-M2.3 backup created before macOS bundle metadata sync existed.
+///
+/// Only callers that have confirmed the current installation is an unmodified baseline
+/// (`VerifiedOfficialBaseline` / `RecordedLocalInitialBaseline`) may use this to safely
+/// archive the older backup and create a complete bundle-aware backup.
+pub fn backup_needs_macos_bundle_metadata_upgrade(
+    target: &InstallTargetFiles,
+    existing: &BackupSetManifest,
+    bundle_sync: MacosBundleSyncMode,
+) -> Result<bool> {
+    let Some(bundle) = discover_macos_bundle_sync_targets(target, bundle_sync)? else {
+        return Ok(false);
+    };
+    let has_plist = existing.files.iter().any(|f| f.role == "info_plist");
+    let has_fw = existing
+        .files
+        .iter()
+        .any(|f| f.role == "electron_framework");
+    Ok(!has_plist || (bundle.electron_framework.is_some() && !has_fw))
 }
 
 pub(crate) fn verify_macos_bundle_headers_from_plist_bytes(
@@ -453,7 +613,32 @@ pub fn classify_install_baseline(
         });
     }
 
-    if let Err(e) = parsed_primary.verify_unpacked_sidecar(&target.primary_asar) {
+    let trusted_store_blockmap = match load_verified_store_blockmap_for_backups_dir(
+        &target.install_root,
+        backups_dir,
+        &sig_status,
+    ) {
+        Ok(bm) => bm,
+        Err(e) => {
+            return Ok(BaselineClassification {
+                state: InstallBaselineState::UnknownModified,
+                app_version,
+                signature_status: sig_status,
+                unpacked_tree_digest: None,
+                current_file_hashes,
+                current_header_hashes,
+                active_backup,
+                detail: format!("商店来源清单元数据校验失败: {e}"),
+            });
+        }
+    };
+    let trusted_bm_ref = trusted_store_blockmap
+        .as_ref()
+        .map(|(root, xml)| (root.as_path(), xml.as_str()));
+
+    if let Err(e) = parsed_primary
+        .verify_unpacked_sidecar_with_trusted_blockmap(&target.primary_asar, trusted_bm_ref)
+    {
         return Ok(BaselineClassification {
             state: InstallBaselineState::UpgradeIncomplete,
             app_version,
@@ -857,11 +1042,33 @@ pub fn create_versioned_backup_set_with_bundle_sync(
     let backups_dir = lock.backups_dir();
     tx_engine::validate_id(backup_id)?;
     verify_macos_bundle_headers(target, &classification.current_header_hashes)?;
-    let bundle_targets = match bundle_sync {
-        MacosBundleSyncMode::Disabled => None,
-        MacosBundleSyncMode::PlistOnly => discover_macos_bundle_sync_targets(target, false)?,
-        MacosBundleSyncMode::PlistAndFramework => discover_macos_bundle_sync_targets(target, true)?,
-    };
+    let bundle_targets = discover_macos_bundle_sync_targets(target, bundle_sync)?;
+    if let Some(bundle) = &bundle_targets {
+        if let Some(fw) = &bundle.electron_framework {
+            // Verify Electron Framework active 66-byte IntegrityDictionaryDigestSlot(s) match
+            // current Info.plist ElectronAsarIntegrity digest BEFORE creating any backup dir!
+            let info_bytes = fs::read(&bundle.info_plist)?;
+            let entries =
+                asar_core::integrity::plist_integrity_entries(&info_bytes)?.ok_or_else(|| {
+                    InstallStateError::ValidationFailed(
+                        "Info.plist missing ElectronAsarIntegrity".into(),
+                    )
+                })?;
+            let expected_digest = compute_macos_integrity_dictionary_digest(&entries);
+            let fw_bytes = fs::read(fw)?;
+            let active = read_electron_framework_active_digests(&fw_bytes)?.ok_or_else(|| {
+                InstallStateError::ValidationFailed(
+                    "Electron Framework missing active IntegrityDictionaryDigestSlot".into(),
+                )
+            })?;
+            if !active.iter().all(|slot| slot == &expected_digest) {
+                return Err(InstallStateError::ValidationFailed(
+                    "Electron Framework IntegrityDictionaryDigestSlot does not match Info.plist"
+                        .into(),
+                ));
+            }
+        }
+    }
     let allowed_provenance = match classification.state {
         InstallBaselineState::VerifiedOfficialBaseline
         | InstallBaselineState::VerifiedUpstreamUpgrade => {
@@ -961,28 +1168,6 @@ pub fn create_versioned_backup_set_with_bundle_sync(
     if let Some(bundle) = &bundle_targets {
         store_one("info_plist", &bundle.info_plist, None, false)?;
         if let Some(fw) = &bundle.electron_framework {
-            // Verify Electron Framework active 66-byte IntegrityDictionaryDigestSlot(s) match
-            // current Info.plist ElectronAsarIntegrity digest before backing up!
-            let info_bytes = fs::read(&bundle.info_plist)?;
-            let entries =
-                asar_core::integrity::plist_integrity_entries(&info_bytes)?.ok_or_else(|| {
-                    InstallStateError::ValidationFailed(
-                        "Info.plist missing ElectronAsarIntegrity".into(),
-                    )
-                })?;
-            let expected_digest = compute_macos_integrity_dictionary_digest(&entries);
-            let fw_bytes = fs::read(fw)?;
-            let active = read_electron_framework_active_digests(&fw_bytes)?.ok_or_else(|| {
-                InstallStateError::ValidationFailed(
-                    "Electron Framework missing active IntegrityDictionaryDigestSlot".into(),
-                )
-            })?;
-            if !active.iter().all(|slot| slot == &expected_digest) {
-                return Err(InstallStateError::ValidationFailed(
-                    "Electron Framework IntegrityDictionaryDigestSlot does not match Info.plist"
-                        .into(),
-                ));
-            }
             store_one("electron_framework", fw, None, false)?;
         }
     }

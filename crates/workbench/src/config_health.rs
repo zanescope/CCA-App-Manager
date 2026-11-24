@@ -13,19 +13,10 @@ use electron_state::{discover_pending_journals_readonly, load_active_backup, TxS
 use serde::{Deserialize, Serialize};
 use tx_engine::AuditRecord;
 
+use crate::coordinator::portable::{PortableStagingPhase, PortableStagingRecord};
 use crate::coordinator::OperationCoordinator;
 
 const MAX_SHARED_STATE_DIRS_SCAN: usize = 64;
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PortableStagingHealthView {
-    schema_version: u32,
-    tx_id: String,
-    phase: String,
-    staging_dir: String,
-    dest_root: String,
-}
 
 fn validate_audit_tail_readonly(audit_path: &Path, max_tail_bytes: usize) -> Result<(), String> {
     let mut file = match File::open(audit_path) {
@@ -165,21 +156,19 @@ fn inspect_state_dir_backups_and_markers(
     if portable_marker.is_file() {
         let parsed = fs::read(&portable_marker)
             .ok()
-            .and_then(|raw| serde_json::from_slice::<PortableStagingHealthView>(&raw).ok())
-            .filter(|rec| {
-                rec.schema_version == 1
-                    && matches!(rec.phase.as_str(), "staging" | "published")
-                    && !rec.staging_dir.trim().is_empty()
-                    && !rec.dest_root.trim().is_empty()
-                    && tx_engine::validate_id(&rec.tx_id).is_ok()
-            });
+            .and_then(|raw| serde_json::from_slice::<PortableStagingRecord>(&raw).ok())
+            .filter(|rec| rec.validate_for_recovery().is_ok());
         match parsed {
             Some(rec) => {
+                let phase_label = match rec.phase {
+                    PortableStagingPhase::Staging => "staging",
+                    PortableStagingPhase::Published => "published",
+                };
                 issues.push(ConfigHealthIssue {
                     code: "interrupted_publish_marker".into(),
                     severity: "warning".into(),
                     component: "portable-staging.json".into(),
-                    summary: format!("检测到未完成的便携副本克隆发布记录（阶段：{}）", rec.phase),
+                    summary: format!("检测到未完成的便携副本克隆发布记录（阶段：{phase_label}）"),
                     guidance: "下次执行对应应用的汉化、备份、安装或卸载时会自动校验现场并完成收尾，无需手动删除该文件。".into(),
                     app: app_hint.map(str::to_string),
                     install_root: root_hint.map(str::to_string),
@@ -210,10 +199,14 @@ fn inspect_state_dir_backups_and_markers(
             .and_then(|raw| serde_json::from_slice::<installer::DirPublishJournal>(&raw).ok())
             .filter(|jrn| {
                 jrn.schema_version == 1
-                    && !jrn.tx_id.trim().is_empty()
+                    && tx_engine::validate_id(&jrn.tx_id).is_ok()
+                    && tx_engine::validate_id(&jrn.install_id).is_ok()
+                    && !jrn.app_id.trim().is_empty()
+                    && !jrn.version.trim().is_empty()
+                    && !jrn.artifact_sha256.trim().is_empty()
                     && !jrn.dest_root.trim().is_empty()
                     && !jrn.staging_dir.trim().is_empty()
-                    && tx_engine::validate_id(&jrn.tx_id).is_ok()
+                    && !jrn.old_backup_dir.trim().is_empty()
             });
         match parsed {
             Some(jrn) => {
@@ -567,6 +560,73 @@ mod tests {
         assert_eq!(fs::read(&active_path).unwrap(), b"{ not valid");
         assert_eq!(fs::read(&empty_dir_publish).unwrap(), b"{}");
         assert_eq!(fs::read(&empty_staging).unwrap(), b"{}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_health_flags_truncated_portable_staging_missing_recovery_fields_as_corrupt_error() {
+        let base = std::env::temp_dir().join(format!(
+            "cca_config_health_truncated_staging_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let shared_dir = base.join("shared");
+        let app_root = base.join("CodexPortable");
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::create_dir_all(&app_root).unwrap();
+
+        let shared = SharedStateRoot::with_base_dir(shared_dir);
+        let coord = OperationCoordinator::new(
+            shared.clone(),
+            PathGuard::empty(),
+            AuditStore::open(base.join("audit.jsonl")),
+            "community",
+        );
+
+        let (_, state_dir) = shared.install_dir_for(&app_root).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let staging_path = state_dir.join("portable-staging.json");
+        // Missing `sourceRoot`, `payloadRoot`, `appVersion`, `copiedFileCount` — recovery cannot
+        // deserialize or resume this marker, so ConfigHealth MUST classify it as `corrupt_publish_marker`
+        // (`Degraded` / `error`), NEVER as `interrupted_publish_marker` (`Warning`).
+        let truncated_payload = br#"{"schemaVersion":1,"txId":"tx-trunc-1","phase":"staging","stagingDir":"C:\\s","destRoot":"C:\\d"}"#;
+        fs::write(&staging_path, truncated_payload).unwrap();
+
+        coord
+            .path_guard
+            .set_scan(
+                vec![crate::path_guard::DetectedRoot {
+                    app: "codex".into(),
+                    path: app_root,
+                    read_only: false,
+                }],
+                vec![],
+            )
+            .unwrap();
+
+        let report = inspect_config_health(&coord);
+        assert_eq!(report.status, ConfigHealthStatus::Degraded);
+        assert!(
+            report.issues.iter().any(|i| {
+                i.code == "corrupt_publish_marker"
+                    && i.severity == "error"
+                    && i.component == "portable-staging.json"
+            }),
+            "expected corrupt_publish_marker error for truncated portable-staging.json: {:?}",
+            report.issues
+        );
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|i| i.code == "interrupted_publish_marker"),
+            "truncated marker must never be classified as recoverable warning: {:?}",
+            report.issues
+        );
+        // Read-only invariant: marker bytes remain intact.
+        assert_eq!(fs::read(&staging_path).unwrap(), truncated_payload);
 
         let _ = fs::remove_dir_all(&base);
     }

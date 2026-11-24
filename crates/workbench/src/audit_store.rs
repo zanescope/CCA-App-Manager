@@ -250,26 +250,148 @@ fn sanitize_record(record: &mut AuditRecord) {
     }
 }
 
-/// Mask Windows/macOS/Linux usernames (including JSON-escaped `\\Users\\`) and HTTP(S) hostnames
-/// for livestream-safe export.
-pub fn mask_sensitive(input: &str) -> String {
-    let mut out = input.to_string();
-    for prefix in ["\\\\Users\\\\", "\\Users\\", "/Users/", "/home/"] {
-        let mut start = 0usize;
-        let sep = if prefix.starts_with('\\') { '\\' } else { '/' };
-        while let Some(rel) = out[start..].find(prefix) {
-            let abs = start + rel + prefix.len();
-            let end = out[abs..]
-                .find(|c: char| c == sep || c.is_whitespace() || c == '"' || c == '\'')
-                .map(|o| abs + o)
-                .unwrap_or(out.len());
-            if end > abs {
-                out.replace_range(abs..end, "***");
-                start = abs + 3;
-            } else {
-                start = abs;
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    for idx in 0..=(h.len() - n.len()) {
+        if h[idx..idx + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn is_preceded_by_double_quote(text: &str, prefix_start: usize, is_windows: bool) -> bool {
+    let before = &text[..prefix_start];
+    if is_windows {
+        let mut chars = before.chars().rev();
+        if chars.next() == Some(':') && chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            return chars.next() == Some('"');
+        }
+    }
+    before.ends_with('"')
+}
+
+fn is_standalone_path_start(text: &str, prefix_start: usize, is_windows: bool) -> bool {
+    let before = &text[..prefix_start];
+    if before.is_empty() {
+        return true;
+    }
+    if is_windows {
+        let bytes = before.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_hard_path_segment_boundary(c: char) -> bool {
+    matches!(
+        c,
+        '\\' | '/'
+            | ':'
+            | '"'
+            | '*'
+            | '?'
+            | '<'
+            | '>'
+            | '|'
+            | '\r'
+            | '\n'
+            | '\t'
+            | ';'
+            | ','
+            | '，'
+            | '；'
+            | '。'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+    )
+}
+
+fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows: bool) {
+    let mut start = 0usize;
+    while let Some(rel) = find_ascii_case_insensitive(&out[start..], prefix) {
+        let prefix_start = start + rel;
+        let abs = prefix_start + prefix.len();
+        let tail = &out[abs..];
+        let quoted_start = is_preceded_by_double_quote(out, prefix_start, is_windows);
+        let standalone_start = is_standalone_path_start(out, prefix_start, is_windows);
+
+        // Pass 1: Separator-terminated path segment (`C:\Users\John O'Connor\AppData`,
+        // `/Users/Jane Doe/Library`, JSON-escaped `C:\\Users\\John Doe\\AppData`).
+        // Stops before forbidden path/clause chars (`:`, `/`, `\`, `"`, newlines, punctuation)
+        // so spaces and apostrophes inside usernames are fully masked without crossing into
+        // a second path or unrelated text.
+        let mut hard_stop: Option<(usize, char)> = None;
+        for (idx, c) in tail.char_indices() {
+            if is_hard_path_segment_boundary(c) {
+                hard_stop = Some((idx, c));
+                break;
             }
         }
+
+        let end = match hard_stop {
+            Some((idx, c)) if c == sep && idx > 0 => abs + idx,
+            // Pass 2: Quote-terminated path ending directly at the username (`"C:\\Users\\John Doe"`).
+            Some((idx, '"')) if quoted_start && idx > 0 => abs + idx,
+            // Pass 2b: Bare standalone home directory path (`C:\Users\John Doe`, `/Users/Jane Doe`).
+            None if standalone_start && !tail.is_empty() => abs + tail.len(),
+            // Pass 3: Unquoted trailing path fallback — preserve inner apostrophes (`O'Connor`)
+            // while stopping at whitespace, closing quotes, or punctuation.
+            _ => {
+                let mut end_rel = tail.len();
+                let mut iter = tail.char_indices().peekable();
+                while let Some((idx, c)) = iter.next() {
+                    let is_inner_apostrophe = c == '\''
+                        && iter
+                            .peek()
+                            .is_some_and(|(_, next_c)| next_c.is_alphanumeric());
+                    if c.is_whitespace()
+                        || is_hard_path_segment_boundary(c)
+                        || matches!(c, ')' | ']' | '}')
+                        || (c == '\'' && !is_inner_apostrophe)
+                    {
+                        end_rel = idx;
+                        break;
+                    }
+                }
+                abs + end_rel
+            }
+        };
+
+        if end > abs && &out[abs..end] != "***" {
+            out.replace_range(abs..end, "***");
+            start = abs + 3;
+        } else {
+            start = end.max(abs);
+        }
+    }
+}
+
+/// Mask Windows/macOS/Linux usernames (including spaces, apostrophes, and JSON-escaped
+/// `\\Users\\`) and HTTP(S) hostnames for livestream-safe export.
+pub fn mask_sensitive(input: &str) -> String {
+    let mut out = input.to_string();
+    for (prefix, sep, is_windows) in [
+        ("\\\\Users\\\\", '\\', true),
+        ("\\Users\\", '\\', true),
+        ("\\/Users\\/", '\\', false),
+        ("\\/home\\/", '\\', false),
+        ("/Users/", '/', false),
+        ("/home/", '/', false),
+    ] {
+        mask_user_path_segments(&mut out, prefix, sep, is_windows);
     }
     for scheme in ["https://", "http://"] {
         let mut start = 0usize;
@@ -489,6 +611,59 @@ mod tests {
         assert!(!store.export_json(false).unwrap().contains("private_value"));
         assert!(!store.export_json(true).unwrap().contains("name:pw"));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn mask_sensitive_handles_usernames_with_spaces_apostrophes_and_multiple_paths() {
+        let samples = [
+            (
+                r"C:\Users\John Doe\AppData\Local\Codex\app.asar",
+                r"C:\Users\***\AppData\Local\Codex\app.asar",
+                vec!["John", "Doe"],
+            ),
+            (
+                r"C:\Users\O'Connor\AppData\Local\Codex\app.asar",
+                r"C:\Users\***\AppData\Local\Codex\app.asar",
+                vec!["O'Connor", "Connor"],
+            ),
+            (
+                r"C:\Users\John O'Connor\AppData\Local\Codex\app.asar",
+                r"C:\Users\***\AppData\Local\Codex\app.asar",
+                vec!["John", "Connor"],
+            ),
+            (
+                r#"{"targetPath":"C:\\Users\\John Doe\\AppData","home":"C:\\Users\\O'Connor"}"#,
+                r#"{"targetPath":"C:\\Users\\***\\AppData","home":"C:\\Users\\***"}"#,
+                vec!["John", "Doe", "Connor"],
+            ),
+            (
+                "/Users/Jane O'Neill/Library/Application Support/Claude",
+                "/Users/***/Library/Application Support/Claude",
+                vec!["Jane", "Neill"],
+            ),
+            (
+                r"copied C:\Users\alice and D:\Users\Bob Smith\Logs",
+                r"copied C:\Users\*** and D:\Users\***\Logs",
+                vec!["alice", "Bob", "Smith"],
+            ),
+            (r"C:\Users\John Doe", r"C:\Users\***", vec!["John", "Doe"]),
+            (
+                r"error for 'C:\Users\O'Connor', retry",
+                r"error for 'C:\Users\***', retry",
+                vec!["O'Connor", "Connor"],
+            ),
+        ];
+
+        for (raw, expected, forbidden) in samples {
+            let masked = mask_sensitive(raw);
+            assert_eq!(masked, expected, "raw={raw}");
+            for leak in forbidden {
+                assert!(
+                    !masked.contains(leak),
+                    "masked output leaked '{leak}': raw={raw} -> masked={masked}"
+                );
+            }
+        }
     }
 
     #[test]
