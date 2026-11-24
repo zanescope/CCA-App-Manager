@@ -1,0 +1,404 @@
+//! M2.3: Guarded Antigravity Desktop pure-ASAR localization, restore, and
+//! allowlisted multi-level Electron cache cleanup.
+//!
+//! Enforces:
+//! - Pure-ASAR invariant (`exe_path = None`, `secondary_asar = None` — main binary untouched)
+//! - Full M1 safety pipeline (`PathGuard` -> `OperationPhaseGuard` -> `TargetLock`
+//!   -> lock-inner re-read -> `ProcessGuard` -> verified `i18n-pack` -> WAL commit & audit)
+//! - Post-commit allowlisted cache cleanup (`Cache`, `Code Cache`, `GPUCache`,
+//!   `Partitions/hub-browser-*/*`) strictly gated by `PathGuard` and refusing symlinks/reparse points.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use adapter_antigravity::{
+    build_antigravity_asar_patch_plan, default_antigravity_userdata_roots, discover_cache_dirs,
+    BrandTitleMode, ALLOWED_CACHE_DIR_NAMES,
+};
+
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityLocalizeOptions {
+    pub locale: PackLocale,
+    pub brand_title_mode: BrandTitleMode,
+    pub override_pack_dir: Option<PathBuf>,
+    pub clear_caches: bool,
+    /// Optional explicit Electron user-data roots for cache cleanup (primarily for isolated tests;
+    /// defaults to `default_antigravity_userdata_roots()` when `None`).
+    #[serde(default)]
+    pub cache_data_roots: Option<Vec<PathBuf>>,
+}
+
+impl Default for AntigravityLocalizeOptions {
+    fn default() -> Self {
+        Self {
+            locale: PackLocale::ZhCn,
+            brand_title_mode: BrandTitleMode::English,
+            override_pack_dir: None,
+            clear_caches: true,
+            cache_data_roots: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityLocalizeResult {
+    pub patch: VersionedPatchResult,
+    pub preload_entry_path: String,
+    pub brand_title_mode: BrandTitleMode,
+    pub entry_count: usize,
+    pub skip_selector_count: usize,
+    pub cleared_cache_dirs: Vec<String>,
+    pub skipped_cache_dirs: Vec<String>,
+    pub pack_version: String,
+    pub pack_source_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityRestoreResult {
+    pub journal: TxJournal,
+    pub cleared_cache_dirs: Vec<String>,
+    pub skipped_cache_dirs: Vec<String>,
+}
+
+fn is_symlink_or_reparse(path: &Path) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(meta.file_attributes() & 0x400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
+}
+
+/// Recursively remove a cache directory tree while strictly refusing to traverse or delete
+/// through any symlink or Windows reparse point inside it.
+fn remove_dir_tree_no_links(dir: &Path) -> Result<(), String> {
+    if is_symlink_or_reparse(dir).map_err(|e| e.to_string())? {
+        return Err(format!("拒绝清理符号链接或重解析点目录: {}", dir.display()));
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if is_symlink_or_reparse(&path).map_err(|e| e.to_string())? {
+            return Err(format!(
+                "缓存目录内发现符号链接/重解析点，已拒绝清理: {}",
+                path.display()
+            ));
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            remove_dir_tree_no_links(&path)?;
+        } else {
+            tx_engine::retry_transient_fs(|| fs::remove_file(&path)).map_err(|e| e.to_string())?;
+        }
+    }
+    tx_engine::retry_transient_fs(|| fs::remove_dir(dir)).map_err(|e| e.to_string())
+}
+
+impl OperationCoordinator {
+    fn clean_antigravity_caches_guarded(&self, roots: &[PathBuf]) -> (Vec<String>, Vec<String>) {
+        let mut cleared = Vec::new();
+        let mut skipped = Vec::new();
+
+        for root in roots {
+            if !root.exists() {
+                continue;
+            }
+            if is_symlink_or_reparse(root).unwrap_or(true) {
+                skipped.push(format!(
+                    "{}（用户数据根目录为符号链接/重解析点）",
+                    root.display()
+                ));
+                continue;
+            }
+            if self.path_guard.validate_allowed(root).is_err() {
+                skipped.push(format!("{}（不在 PathGuard 授权白名单内）", root.display()));
+                continue;
+            }
+
+            let candidates = discover_cache_dirs(std::slice::from_ref(root));
+            for dir in candidates {
+                let leaf_ok = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| ALLOWED_CACHE_DIR_NAMES.contains(&name));
+                if !leaf_ok {
+                    skipped.push(format!(
+                        "{}（不在允许清理的缓存目录名白名单内）",
+                        dir.display()
+                    ));
+                    continue;
+                }
+                if self.path_guard.validate_allowed(&dir).is_err() {
+                    skipped.push(format!("{}（未通过 PathGuard 授权校验）", dir.display()));
+                    continue;
+                }
+                match remove_dir_tree_no_links(&dir) {
+                    Ok(()) => cleared.push(dir.display().to_string()),
+                    Err(reason) => skipped.push(format!("{}（{reason}）", dir.display())),
+                }
+            }
+        }
+        (cleared, skipped)
+    }
+
+    /// M2.3: Full guarded Antigravity Desktop pure-ASAR localization transaction.
+    /// NEVER modifies main binary (`exe_path = None`), preserves `unpacked` files & symlinks,
+    /// and runs post-commit allowlisted Electron cache cleanup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_guarded_antigravity_localize(
+        &self,
+        target: &InstallTargetFiles,
+        options: &AntigravityLocalizeOptions,
+        tx_id: &str,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        crash_point: CrashPoint,
+    ) -> Result<AntigravityLocalizeResult, String> {
+        if target.app != "antigravity" {
+            return Err(
+                "execute_guarded_antigravity_localize 仅适用于 Antigravity 安装目标。".into(),
+            );
+        }
+        // Enforce pure-ASAR invariant: never mutate Antigravity's main binary.
+        let pure_target = InstallTargetFiles {
+            app: target.app.clone(),
+            install_root: target.install_root.clone(),
+            primary_asar: target.primary_asar.clone(),
+            secondary_asar: None,
+            exe_path: None,
+            explicit_app_version: target.explicit_app_version.clone(),
+        };
+        self.validate_target_paths(&pure_target)?;
+        self.ensure_writable_installation(&pure_target)?;
+        if let Some(dir) = &options.override_pack_dir {
+            let _ = self.path_guard.validate_allowed(dir)?;
+        }
+
+        let phase_guard =
+            self.operation_tracker
+                .enter("antigravity-localize", tx_id, OperationPhase::Preparing);
+        let locks = self.acquire_install_and_shared_locks(
+            "antigravity",
+            &pure_target.install_root,
+            tx_id,
+            "localize",
+        )?;
+        let lock = &locks.install;
+
+        let inspection =
+            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+        if let Some(blocking) = inspection.unresolved_journals.first() {
+            return Err(format!(
+                "存在未解决事务 {}（{:?}），已阻止 Antigravity 汉化；请先执行受控恢复。",
+                blocking.tx_id, blocking.state
+            ));
+        }
+
+        let proc_report = check_app_processes_with_probe("antigravity", probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+
+        let (pack, pack_source_kind) = resolve_pack(
+            options.override_pack_dir.as_deref(),
+            TargetApp::Antigravity,
+            options.locale,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let primary_bytes = fs::read(&pure_target.primary_asar).map_err(|e| e.to_string())?;
+        let plan =
+            build_antigravity_asar_patch_plan(&primary_bytes, &pack, options.brand_title_mode)
+                .map_err(|e| e.to_string())?;
+
+        let cache_roots = options
+            .cache_data_roots
+            .clone()
+            .unwrap_or_else(default_antigravity_userdata_roots);
+
+        let note = format!(
+            "Antigravity 纯 ASAR 汉化（词库 {} / {}，入口 {}，词条 {}，内容区隔离选择器 {}，品牌标题模式 {:?}）",
+            plan.pack_version,
+            pack_source_kind,
+            plan.preload_entry_path,
+            plan.entry_count,
+            plan.skip_selector_count,
+            plan.brand_title_mode,
+        );
+
+        // True zero-rewrite idempotent fast path when preload sentinel block already matches!
+        if plan.already_up_to_date && crash_point == CrashPoint::None {
+            let backups_dir = lock.backups_dir();
+            let classification =
+                classify_install_baseline(&pure_target, &backups_dir, sig_verifier)
+                    .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
+            if classification.state == InstallBaselineState::PatchedByCca {
+                let active_backup = classification
+                    .active_backup
+                    .as_ref()
+                    .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
+                electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
+                    .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
+                let (cleared_cache_dirs, skipped_cache_dirs) = if options.clear_caches {
+                    self.clean_antigravity_caches_guarded(&cache_roots)
+                } else {
+                    (vec![], vec![])
+                };
+                let primary_sha = classification
+                    .current_file_hashes
+                    .get("primary_asar")
+                    .cloned();
+                let header_sha = classification
+                    .current_header_hashes
+                    .get("primary_asar")
+                    .cloned()
+                    .unwrap_or_default();
+                let now = chrono::Utc::now().to_rfc3339();
+                self.audit_store.try_push(AuditRecord {
+                    timestamp: now.clone(),
+                    app: "antigravity".into(),
+                    action: "localize".into(),
+                    root_id: Some(lock.root_id().to_string()),
+                    tx_id: Some(tx_id.to_string()),
+                    target_path: pure_target.primary_asar.display().to_string(),
+                    before_sha256: primary_sha.clone(),
+                    after_sha256: primary_sha,
+                    backup_path: None,
+                    files: vec![],
+                    note: format!(
+                        "幂等复核通过（零字节重写，清理缓存 {} 处）；{note}",
+                        cleared_cache_dirs.len()
+                    ),
+                })?;
+                let noop_journal = TxJournal {
+                    schema_version: 1,
+                    tx_id: tx_id.to_string(),
+                    root_id: lock.root_id().to_string(),
+                    app: "antigravity".into(),
+                    action: "localize".into(),
+                    flavor_id: self.flavor_id.clone(),
+                    state: TxState::Committed,
+                    audit_committed: true,
+                    temp_cleaned: true,
+                    backup_state_synced: true,
+                    post_commit_patched_hashes: None,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    note,
+                    block_reason: None,
+                    files: vec![],
+                };
+                return Ok(AntigravityLocalizeResult {
+                    patch: VersionedPatchResult {
+                        tx_id: tx_id.to_string(),
+                        baseline_state_before: classification.state,
+                        backup_id: active_backup.backup_id.clone(),
+                        baseline_provenance: active_backup.baseline_provenance,
+                        new_primary_header_sha256: header_sha,
+                        replaced_count: 0,
+                        inserted_count: 0,
+                        journal: noop_journal,
+                    },
+                    preload_entry_path: plan.preload_entry_path,
+                    brand_title_mode: plan.brand_title_mode,
+                    entry_count: plan.entry_count,
+                    skip_selector_count: plan.skip_selector_count,
+                    cleared_cache_dirs,
+                    skipped_cache_dirs,
+                    pack_version: plan.pack_version,
+                    pack_source_kind,
+                });
+            }
+        }
+
+        phase_guard.transition(OperationPhase::Committing);
+        let patch = execute_versioned_asar_patch(
+            lock,
+            &pure_target,
+            &plan.spec,
+            None,
+            &[],
+            tx_id,
+            &self.flavor_id,
+            &note,
+            sig_verifier,
+            &self.audit_store,
+            crash_point,
+        )
+        .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
+
+        phase_guard.transition(OperationPhase::Finishing);
+        let (cleared_cache_dirs, skipped_cache_dirs) = if options.clear_caches {
+            self.clean_antigravity_caches_guarded(&cache_roots)
+        } else {
+            (vec![], vec![])
+        };
+
+        Ok(AntigravityLocalizeResult {
+            patch,
+            preload_entry_path: plan.preload_entry_path,
+            brand_title_mode: plan.brand_title_mode,
+            entry_count: plan.entry_count,
+            skip_selector_count: plan.skip_selector_count,
+            cleared_cache_dirs,
+            skipped_cache_dirs,
+            pack_version: plan.pack_version,
+            pack_source_kind,
+        })
+    }
+
+    /// M2.3: Guarded Antigravity Desktop pure-ASAR restore transaction plus optional post-restore
+    /// Electron bytecode cache cleanup so stale cached UI bundles are flushed cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_guarded_antigravity_restore(
+        &self,
+        target: &InstallTargetFiles,
+        tx_id: &str,
+        clear_caches: bool,
+        cache_data_roots: Option<Vec<PathBuf>>,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        crash_point: CrashPoint,
+    ) -> Result<AntigravityRestoreResult, String> {
+        if target.app != "antigravity" {
+            return Err(
+                "execute_guarded_antigravity_restore 仅适用于 Antigravity 安装目标。".into(),
+            );
+        }
+        let pure_target = InstallTargetFiles {
+            app: target.app.clone(),
+            install_root: target.install_root.clone(),
+            primary_asar: target.primary_asar.clone(),
+            secondary_asar: None,
+            exe_path: None,
+            explicit_app_version: target.explicit_app_version.clone(),
+        };
+        let journal = self.execute_guarded_restore(
+            &pure_target,
+            &[],
+            tx_id,
+            sig_verifier,
+            probe,
+            crash_point,
+        )?;
+        let (cleared_cache_dirs, skipped_cache_dirs) = if clear_caches {
+            let roots = cache_data_roots.unwrap_or_else(default_antigravity_userdata_roots);
+            self.clean_antigravity_caches_guarded(&roots)
+        } else {
+            (vec![], vec![])
+        };
+        Ok(AntigravityRestoreResult {
+            journal,
+            cleared_cache_dirs,
+            skipped_cache_dirs,
+        })
+    }
+}

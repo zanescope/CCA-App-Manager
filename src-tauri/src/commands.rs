@@ -9,15 +9,17 @@ use chrono::Utc;
 use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
-    default_codex_portable_dir, ActiveOperationSnapshot, AuditRecord, CodexPortableCloneReport,
-    CodexPortableLaunchSpec, CrashPoint, ManagedInstallRecord, ModelsCheckReport, PackLocale,
-    QuitPolicy, RecoveryOutcome, TxJournal, UninstallExecutionReport, UninstallPlan,
-    UninstallSelection,
+    default_codex_portable_dir, ActiveOperationSnapshot, AuditRecord, BrandTitleMode,
+    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, CrashPoint,
+    ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome, TxJournal,
+    UninstallExecutionReport, UninstallPlan, UninstallSelection,
 };
 
 use crate::coordinator::{
-    default_managed_app_dir, CodexArchiveInstallOptions, CodexArchiveInstallResult,
-    CodexLocalizeOptions, CodexLocalizeResult, CodexRestoreResult,
+    default_managed_app_dir, AntigravityLocalizeOptions, AntigravityLocalizeResult,
+    AntigravityRestoreResult, ClaudeLocalizeOptions, ClaudeLocalizeResult,
+    CodexArchiveInstallOptions, CodexArchiveInstallResult, CodexLocalizeOptions,
+    CodexLocalizeResult, CodexRestoreResult,
 };
 use crate::process_guard::{check_app_processes as run_process_check, ProcessCheckReport};
 use crate::AppState;
@@ -353,4 +355,146 @@ pub fn launch_codex_portable(
     state
         .coordinator
         .launch_codex_portable(&PathBuf::from(&install_root))
+}
+
+#[tauri::command]
+pub fn localize_claude(
+    asar_path: String,
+    locale: Option<String>,
+    override_pack_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ClaudeLocalizeResult, String> {
+    let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
+        "zh-CN" => PackLocale::ZhCn,
+        "zh-TW" => PackLocale::ZhTw,
+        other => return Err(format!("不支持的 Claude 语言标识: {other}")),
+    };
+    let target = state
+        .coordinator
+        .resolve_install_target_from_asar("claude", &PathBuf::from(&asar_path))?;
+    let tx_id = format!(
+        "claude-loc-{}",
+        Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
+    );
+    let options = ClaudeLocalizeOptions {
+        locale: parsed_locale,
+        override_pack_dir: override_pack_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from),
+    };
+    let verifier = state.coordinator.signature_verifier_for("claude");
+    state.coordinator.execute_guarded_claude_localize(
+        &target,
+        &options,
+        &tx_id,
+        verifier.as_ref(),
+        state.process_probe.as_ref(),
+        CrashPoint::None,
+    )
+}
+
+#[tauri::command]
+pub fn restore_claude_localization(
+    asar_path: String,
+    state: State<'_, AppState>,
+) -> Result<TxJournal, String> {
+    let target = state
+        .coordinator
+        .resolve_install_target_from_asar("claude", &PathBuf::from(&asar_path))?;
+    let tx_id = format!(
+        "claude-rst-{}",
+        Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
+    );
+    let verifier = state.coordinator.signature_verifier_for("claude");
+    state.coordinator.execute_guarded_claude_restore(
+        &target,
+        &tx_id,
+        verifier.as_ref(),
+        state.process_probe.as_ref(),
+        CrashPoint::None,
+    )
+}
+
+#[tauri::command]
+pub fn localize_antigravity(
+    asar_path: String,
+    locale: Option<String>,
+    brand_title_mode: Option<BrandTitleMode>,
+    clear_caches: Option<bool>,
+    override_pack_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<AntigravityLocalizeResult, String> {
+    let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
+        "zh-CN" => PackLocale::ZhCn,
+        "zh-TW" => PackLocale::ZhTw,
+        other => return Err(format!("不支持的 Antigravity 语言标识: {other}")),
+    };
+    let target = state
+        .coordinator
+        .resolve_install_target_from_asar("antigravity", &PathBuf::from(&asar_path))?;
+    let tx_id = format!(
+        "ag-loc-{}",
+        Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
+    );
+    let options = AntigravityLocalizeOptions {
+        locale: parsed_locale,
+        brand_title_mode: brand_title_mode.unwrap_or(BrandTitleMode::English),
+        override_pack_dir: override_pack_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from),
+        clear_caches: clear_caches.unwrap_or(true),
+        cache_data_roots: None,
+    };
+    let verifier = state.coordinator.signature_verifier_for("antigravity");
+    state.coordinator.execute_guarded_antigravity_localize(
+        &target,
+        &options,
+        &tx_id,
+        verifier.as_ref(),
+        state.process_probe.as_ref(),
+        CrashPoint::None,
+    )
+}
+
+#[tauri::command]
+pub fn restore_antigravity_localization(
+    asar_path: String,
+    clear_caches: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<AntigravityRestoreResult, String> {
+    let target = state
+        .coordinator
+        .resolve_install_target_from_asar("antigravity", &PathBuf::from(&asar_path))?;
+    let tx_id = format!(
+        "ag-rst-{}",
+        Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
+    );
+    let verifier = state.coordinator.signature_verifier_for("antigravity");
+    state.coordinator.execute_guarded_antigravity_restore(
+        &target,
+        &tx_id,
+        clear_caches.unwrap_or(true),
+        None,
+        verifier.as_ref(),
+        state.process_probe.as_ref(),
+        CrashPoint::None,
+    )
+}
+
+#[tauri::command]
+pub fn get_config_health(state: State<'_, AppState>) -> ConfigHealthReport {
+    workbench::inspect_config_health(&state.coordinator)
+}
+
+#[tauri::command]
+pub fn collect_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
+    workbench::export_diagnostics_json(&state.coordinator)
 }

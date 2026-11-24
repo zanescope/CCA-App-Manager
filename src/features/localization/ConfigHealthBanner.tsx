@@ -1,0 +1,87 @@
+import { ConfigHealthReport } from "../../shared/ipc";
+import { maskSensitive } from "../../shared/privacy";
+
+interface ConfigHealthBannerProps {
+  health: ConfigHealthReport | null;
+  privacyMode: boolean;
+  onRecoverPending: (app: string, installRoot: string, txId: string) => Promise<void>;
+  onResolveBlocked: (installRoot: string, txId: string) => Promise<void>;
+}
+
+export function ConfigHealthBanner({
+  health,
+  privacyMode,
+  onRecoverPending,
+  onResolveBlocked,
+}: ConfigHealthBannerProps) {
+  if (!health || health.status === "healthy") {
+    return null;
+  }
+
+  const isDegraded = health.status === "degraded";
+  return (
+    <section
+      className="banner"
+      style={{
+        marginBottom: 14,
+        borderColor: isDegraded ? "#dc2626" : "#d97706",
+      }}
+    >
+      <div style={{ fontWeight: 600 }}>
+        {isDegraded
+          ? `检测到 ${health.issueCount} 项配置/备份健康异常（已保留现场未自动覆盖）`
+          : `检测到 ${health.pendingTransactionCount} 项待恢复事务或发布收尾项`}
+      </div>
+      {health.issues.map((issue, idx) => (
+        <div key={`${issue.code}-${idx}`} style={{ marginTop: 6, fontSize: 13 }}>
+          <strong>[{issue.component}]</strong> {maskSensitive(issue.summary, privacyMode)}
+          <div style={{ opacity: 0.85, fontSize: 12 }}>
+            {maskSensitive(issue.guidance, privacyMode)}
+          </div>
+        </div>
+      ))}
+      {health.pendingTransactions.length > 0 && (
+        <div style={{ marginTop: 10, display: "grid", gap: 8 }}>
+          {health.pendingTransactions.map((tx) => (
+            <div
+              key={`${tx.app}-${tx.txId}`}
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 8,
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingTop: 6,
+                borderTop: "1px solid rgba(128,128,128,0.2)",
+              }}
+            >
+              <div style={{ fontSize: 12 }}>
+                <span className="mono">
+                  {tx.app} / {tx.txId} ({tx.state})
+                </span>{" "}
+                — {maskSensitive(tx.installRoot, privacyMode)}
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                {!tx.blockedExternalChange ? (
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => void onRecoverPending(tx.app, tx.installRoot, tx.txId)}
+                  >
+                    继续受控恢复
+                  </button>
+                ) : (
+                  <button
+                    className="btn"
+                    onClick={() => void onResolveBlocked(tx.installRoot, tx.txId)}
+                  >
+                    标记已人工处理
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import { InstallationPage } from "../features/lifecycle/InstallationPage";
+import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
 import { LocalizationPage } from "../features/localization/LocalizationPage";
 import { VerificationPanel } from "../features/verification/VerificationPanel";
 import { parseStatusBanner } from "../shared/errorCopy";
@@ -27,6 +28,13 @@ export default function App() {
       />
       <WorkbenchNavigation tab={tab} setTab={setTab} auditCount={audit.auditLogs.length} />
 
+      <ConfigHealthBanner
+        health={lifecycle.configHealth}
+        privacyMode={privacyMode}
+        onRecoverPending={localization.handleRecoverPending}
+        onResolveBlocked={localization.handleResolveBlocked}
+      />
+
       {tab === "localize" && (
         <LocalizationPage
           scan={lifecycle.scan}
@@ -40,7 +48,13 @@ export default function App() {
       {tab === "audit" && (
         <div style={{ display: "grid", gap: 14 }}>
           <VerificationPanel privacyMode={privacyMode} verification={verification} />
-          <AuditLogPanel auditLogs={audit.auditLogs} privacyMode={privacyMode} />
+          <AuditLogPanel
+            auditLogs={audit.auditLogs}
+            privacyMode={privacyMode}
+            exportPreview={audit.exportPreview}
+            onExportAuditLogs={audit.handleExportAuditLogs}
+            onCollectDiagnostics={audit.handleCollectDiagnostics}
+          />
         </div>
       )}
 

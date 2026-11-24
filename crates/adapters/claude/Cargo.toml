@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure Claude Desktop & Claude Code detector, structural JS literal guard, and settings patch planner."
 
 [dependencies]
+asar-core = { path = "../../foundation/asar-core" }
 i18n-pack = { path = "../../foundation/i18n-pack" }
 directories.workspace = true
 regex.workspace = true

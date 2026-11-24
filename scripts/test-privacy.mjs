@@ -87,3 +87,30 @@ test("VerificationPanel display formatter masks sampleModels and keeps non-stand
   );
   assert.equal(hookSource.includes("scrubReportEchoedSecret"), true);
 });
+
+test("Tab 1, ConfigHealthBanner, and AuditLogPanel enforce privacy masking and wire M2.4 actions", () => {
+  const locSource = fs.readFileSync(
+    path.resolve("src/features/localization/LocalizationPage.tsx"),
+    "utf8",
+  );
+  assert.equal(locSource.includes("handleLocalizeClaude"), true);
+  assert.equal(locSource.includes("handleLocalizeAntigravity"), true);
+  assert.equal(locSource.includes("antigravityBrandMode"), true);
+
+  const bannerSource = fs.readFileSync(
+    path.resolve("src/features/localization/ConfigHealthBanner.tsx"),
+    "utf8",
+  );
+  assert.equal(bannerSource.includes("maskSensitive(issue.summary, privacyMode)"), true);
+  assert.equal(bannerSource.includes("maskSensitive(tx.installRoot, privacyMode)"), true);
+  assert.equal(bannerSource.includes("onRecoverPending"), true);
+  assert.equal(bannerSource.includes("onResolveBlocked"), true);
+
+  const auditPanelSource = fs.readFileSync(
+    path.resolve("src/features/audit/AuditLogPanel.tsx"),
+    "utf8",
+  );
+  assert.equal(auditPanelSource.includes("onExportAuditLogs"), true);
+  assert.equal(auditPanelSource.includes("onCollectDiagnostics"), true);
+  assert.equal(auditPanelSource.includes("maskSensitive(exportPreview.content, privacyMode)"), true);
+});

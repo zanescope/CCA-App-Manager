@@ -3,12 +3,32 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use std::cmp::Ordering;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use thiserror::Error;
+
+pub mod asar_patch;
+pub use asar_patch::{
+    build_claude_asar_patch_plan, patch_claude_js_literals, ClaudeDualAsarPatchPlan,
+    JsLiteralPatchStats,
+};
+
+#[derive(Debug, Error)]
+pub enum ClaudeError {
+    #[error("Claude 词库校验失败：{0}")]
+    InvalidPack(String),
+    #[error("未在目标 ASAR 中找到可安全汉化的 Claude 文案，已中止写入以防版本不兼容。")]
+    NoPatchTargetsFound,
+    #[error("ASAR 解析或打包失败：{0}")]
+    Asar(#[from] asar_core::AsarError),
+}
+
+pub type Result<T> = std::result::Result<T, ClaudeError>;
 
 /// Short literals that double as React icon glyph names, event types, or enum keys
 /// in Claude Desktop frontend bundles. Shared with `i18n-pack` to keep lint and patch rules aligned.
@@ -153,6 +173,110 @@ fn find_on_path(binary: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Parse a Windows Squirrel `app-X.Y.Z` directory name into numeric version components
+/// so `app-1.0.10` sorts strictly higher than `app-1.0.9` (unlike lexicographic sorting).
+pub fn parse_app_version_tuple(dir_name: &str) -> Option<(Vec<u64>, bool, String)> {
+    let suffix = dir_name.strip_prefix("app-")?;
+    if suffix.is_empty() {
+        return None;
+    }
+    let (core, prerelease) = match suffix.split_once('-') {
+        Some((c, pre)) => (c, Some(pre.to_string())),
+        None => (suffix, None),
+    };
+    let nums: Option<Vec<u64>> = core.split('.').map(|seg| seg.parse::<u64>().ok()).collect();
+    let nums = nums?;
+    if nums.is_empty() {
+        return None;
+    }
+    // Stable release (no prerelease tag) ranks higher than prerelease of same numeric tuple.
+    let is_stable = prerelease.is_none();
+    Some((nums, is_stable, prerelease.unwrap_or_default()))
+}
+
+fn compare_app_dir_names(a: &str, b: &str) -> Ordering {
+    match (parse_app_version_tuple(a), parse_app_version_tuple(b)) {
+        (Some((va, sa, pa)), Some((vb, sb, pb))) => {
+            let max_len = va.len().max(vb.len());
+            for i in 0..max_len {
+                let na = va.get(i).copied().unwrap_or(0);
+                let nb = vb.get(i).copied().unwrap_or(0);
+                match na.cmp(&nb) {
+                    Ordering::Equal => continue,
+                    non_eq => return non_eq,
+                }
+            }
+            sa.cmp(&sb).then_with(|| pa.cmp(&pb)).then_with(|| a.cmp(b))
+        }
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.cmp(b),
+    }
+}
+
+/// Select the highest numerically-versioned valid `app-*` subdirectory under `base_dir`
+/// (requiring at least `resources/app.asar` or `resources/ion-dist.asar` so stale/empty
+/// version folders never shadow an active installation).
+pub fn select_latest_claude_app_dir(base_dir: &Path) -> Option<PathBuf> {
+    if !base_dir.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(base_dir).ok()?;
+    let mut candidates: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = path.file_name()?.to_str()?.to_string();
+            if !name.starts_with("app-") {
+                return None;
+            }
+            let resources = path.join("resources");
+            if !resources.join("app.asar").is_file() && !resources.join("ion-dist.asar").is_file() {
+                return None;
+            }
+            Some((name, path))
+        })
+        .collect();
+    candidates.sort_by(|(a, _), (b, _)| compare_app_dir_names(a, b));
+    candidates.pop().map(|(_, path)| path)
+}
+
+/// Inspect a Squirrel `AnthropicClaude` base directory and build a `ClaudeInstallation`
+/// snapshot using numeric version ordering.
+pub fn detect_claude_in_base_dir(
+    base_dir: &Path,
+    cli_detected: bool,
+    settings_path: Option<String>,
+    has_stale_api_key_helper: bool,
+    mut notes: Vec<String>,
+) -> Option<ClaudeInstallation> {
+    let latest = select_latest_claude_app_dir(base_dir)?;
+    let resources = latest.join("resources");
+    let app_asar = resources.join("app.asar");
+    let ion_asar = resources.join("ion-dist.asar");
+    let exe = latest.join("Claude.exe");
+    notes.push(
+        "检测到官方安装包版 Claude Desktop；汉化前请确保完全退出 Claude.exe 与 cowork-svc.exe。"
+            .into(),
+    );
+    Some(ClaudeInstallation {
+        detected: app_asar.is_file() || ion_asar.is_file(),
+        install_kind: "official-installer".into(),
+        install_root: Some(latest.display().to_string()),
+        app_asar_path: app_asar.is_file().then(|| app_asar.display().to_string()),
+        frontend_asar_path: ion_asar.is_file().then(|| ion_asar.display().to_string()),
+        exe_path: exe.is_file().then(|| exe.display().to_string()),
+        has_backup: false,
+        cli_detected,
+        settings_path,
+        has_stale_api_key_helper,
+        notes,
+    })
+}
+
 pub fn detect_claude_installation() -> ClaudeInstallation {
     let cli_detected = find_on_path("claude");
     let settings_file =
@@ -179,44 +303,14 @@ pub fn detect_claude_installation() -> ClaudeInstallation {
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let base = PathBuf::from(local).join("AnthropicClaude");
-            if base.is_dir() {
-                if let Ok(entries) = fs::read_dir(&base) {
-                    let mut app_dirs: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.is_dir()
-                                && p.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.starts_with("app-"))
-                        })
-                        .collect();
-                    app_dirs.sort();
-                    if let Some(latest) = app_dirs.pop() {
-                        let resources = latest.join("resources");
-                        let app_asar = resources.join("app.asar");
-                        let ion_asar = resources.join("ion-dist.asar");
-                        let exe = latest.join("Claude.exe");
-                        notes.push("检测到官方安装包版 Claude Desktop；汉化前请确保完全退出 Claude.exe 与 cowork-svc.exe。".into());
-                        return ClaudeInstallation {
-                            detected: app_asar.is_file() || ion_asar.is_file(),
-                            install_kind: "official-installer".into(),
-                            install_root: Some(latest.display().to_string()),
-                            app_asar_path: app_asar
-                                .is_file()
-                                .then(|| app_asar.display().to_string()),
-                            frontend_asar_path: ion_asar
-                                .is_file()
-                                .then(|| ion_asar.display().to_string()),
-                            exe_path: exe.is_file().then(|| exe.display().to_string()),
-                            has_backup: false,
-                            cli_detected,
-                            settings_path,
-                            has_stale_api_key_helper,
-                            notes,
-                        };
-                    }
-                }
+            if let Some(found) = detect_claude_in_base_dir(
+                &base,
+                cli_detected,
+                settings_path.clone(),
+                has_stale_api_key_helper,
+                notes.clone(),
+            ) {
+                return found;
             }
         }
 
@@ -329,5 +423,47 @@ mod tests {
             plan.env_updates.get("CLAUDE_CODE_SUBAGENT_MODEL").unwrap(),
             "claude-haiku-5-5"
         );
+    }
+
+    #[test]
+    fn numeric_semver_selects_app_1_0_10_over_1_0_9_and_skips_incomplete_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "cca_claude_semver_sort_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // Older 1.0.9 (lexicographically greater than "1.0.10"!)
+        let v9 = base.join("app-1.0.9").join("resources");
+        fs::create_dir_all(&v9).unwrap();
+        fs::write(v9.join("app.asar"), b"old").unwrap();
+
+        // Newer 1.0.10 with both app.asar and ion-dist.asar + Claude.exe
+        let v10_root = base.join("app-1.0.10");
+        let v10 = v10_root.join("resources");
+        fs::create_dir_all(&v10).unwrap();
+        fs::write(v10.join("app.asar"), b"new-main").unwrap();
+        fs::write(v10.join("ion-dist.asar"), b"new-ui").unwrap();
+        fs::write(v10_root.join("Claude.exe"), b"exe").unwrap();
+
+        // Incomplete leftover 1.0.11 without any ASAR must be ignored!
+        fs::create_dir_all(base.join("app-1.0.11").join("resources")).unwrap();
+
+        // Prerelease 1.0.10-beta.1 must rank lower than stable 1.0.10!
+        let v10_beta = base.join("app-1.0.10-beta.1").join("resources");
+        fs::create_dir_all(&v10_beta).unwrap();
+        fs::write(v10_beta.join("app.asar"), b"beta").unwrap();
+
+        let detected = detect_claude_in_base_dir(&base, false, None, false, vec![]).unwrap();
+        assert!(detected.detected);
+        assert_eq!(
+            detected.install_root.as_deref(),
+            Some(v10_root.to_string_lossy().as_ref())
+        );
+        assert!(detected.app_asar_path.is_some());
+        assert!(detected.frontend_asar_path.is_some());
+        assert!(detected.exe_path.is_some());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

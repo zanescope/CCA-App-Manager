@@ -251,6 +251,14 @@ impl PathGuard {
             .ok_or_else(|| "此路径并非已扫描的安装目录。".into())
     }
 
+    /// Read-only snapshot of all currently scanned/registered installation roots.
+    pub fn snapshot_roots(&self) -> Vec<DetectedRoot> {
+        self.installations
+            .lock()
+            .map(|inv| inv.roots.clone())
+            .unwrap_or_default()
+    }
+
     pub fn writable_app(&self, root: &Path) -> Result<String, String> {
         let root = self.install_root(root)?;
         if root.read_only {

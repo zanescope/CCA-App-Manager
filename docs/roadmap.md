@@ -6,8 +6,8 @@
 
 套件 A、B、C 在隔离的临时目录中使用模拟的 Electron 客户端环境运行，绝不改动开发者本机的真实软件；套件 D、E 的联网与安装测试使用本机回环模拟服务，系统安装程序则使用可模拟不同退出状态的测试替身。各套件按对应里程碑逐步交付：
 
-1. **套件 A — 标准汉化与完整还原回环（Codex 已通过）**
-   - 流程：计算初始目录全量 SHA-256 快照 → 一键汉化 → 验证补丁生效、外置解包目录（`unpacked`）与符号链接无丢失、可执行文件长度不变且内嵌哈希匹配、代码关键字未被误改 → 重复执行汉化（验证幂等，不覆盖初始备份集与首次语言撤销记录）→ 一键还原 → 验证整个目录与初始快照 **100% 字节一致**。
+1. **套件 A — 标准汉化与完整还原回环（Codex / Claude / Antigravity 均已通过）**
+   - 流程：计算初始目录全量 SHA-256 快照 → 一键汉化 → 验证补丁生效、外置解包目录（`unpacked`）与符号链接无丢失、可执行文件长度不变且内嵌哈希匹配（Antigravity 为纯 ASAR 注入且主程序字节零变更）、代码关键字未被误改 → 重复执行汉化（验证幂等，不覆盖初始备份集与首次语言撤销记录）→ 一键还原 → 验证整个目录与初始快照 **100% 字节一致**。
 2. **套件 B — 用户后续修改的双向冲突保护与精准撤销（Codex 已通过）**
    - 流程：初始快照 → 一键汉化 → 模拟用户在 `config.toml` 中新增模型、服务商、项目配置和注释（同时覆盖手动改回其他语言如 `"ja-JP"`，以及带空格表头 `[ desktop ]` 与带引号键名）→ 再次汉化（验证保留用户手动设置的 `"ja-JP"`，不强行改回 `"zh-CN"`，且不破坏首次撤销基线）→ 一键还原 → 验证：① 程序与资源文件完全还原至初始状态；② 未手动改过语言时正确撤销 `desktop.localeOverride`，手动改过时保留用户值并提示冲突；③ 用户新增的全部配置与注释完整保留。
 3. **套件 C — 崩溃恢复、终态收尾、跨进程锁与七态基线（M1 已通过）**
@@ -25,7 +25,7 @@
 
 ## 测试代码分布
 
-- 套件 A、B 以及便携副本并发与共享配置锁测试：[workbench/tests/codex_localization.rs](../crates/workbench/tests/codex_localization.rs)
+- 套件 A、B 以及便携副本并发与共享配置锁测试：[workbench/tests/codex_localization.rs](../crates/workbench/tests/codex_localization.rs) · [workbench/tests/suite_a_claude_antigravity.rs](../crates/workbench/tests/suite_a_claude_antigravity.rs)
 - 套件 E 全生命周期引擎回归测试：[installer/tests/suite_e_offline.rs](../crates/engines/installer/tests/suite_e_offline.rs) · [installer/tests/suite_e_network.rs](../crates/engines/installer/tests/suite_e_network.rs) · [workbench/tests/suite_e_lifecycle.rs](../crates/workbench/tests/suite_e_lifecycle.rs)
 - 桌面端真实 Tauri IPC 契约测试：[src-tauri/tests/](../src-tauri/tests)
 - 套件 C 状态机与跨进程移交测试：[electron-state/src/tests.rs](../crates/engines/electron-state/src/tests.rs) · [electron-state/tests/multiprocess_lock.rs](../crates/engines/electron-state/tests/multiprocess_lock.rs)
@@ -41,7 +41,7 @@
 | **M2.1：Codex 单端汉化与便携副本闭环** | **已签收** | Codex 便携副本先锁后建、全目录复制前后一致性校验、`Codex.exe` 启动完整性校验、两阶段发布与重启后桌面路径自动收尾/冲突保留、自定义与默认目录并存时的扫描优先选择、防损坏安装清单覆盖、`enable_i18n` 与词法菜单补丁、`Codex.exe` 哈希同步、`toml_edit` 双向冲突保护、同根与独立 `CODEX_HOME` 跨安装共享配置事务阻断与 WAL 冲突清理、桌面 IPC | 套件 A、B、四文件崩溃恢复、同根共享配置四文件中断交接、便携副本并发首次创建/复制期防混版/发布后重启桌面路径恢复与冲突保留/损坏清单保护、自定义与默认副本并存重启闭环及桌面 IPC 全部通过并签收 |
 | **M2.2-L：全生命周期安装引擎（`engines/installer`）** | **已签收** | 新增 `crates/engines/installer`（开放清单与信任分离、多源断点续传下载器、流式限额离线导入、防越界 ZIP 解压、未受管非空目录与升级期受保护用户数据目录拒绝覆盖、两代目录切换与重命名空窗/同步回滚同内容包判定恢复、独立命令行工具单次读入校验/事务归属校验/未提交 WAL 恢复与共享 `PATH` 持久化引用计数、系统安装程序删包后与已完成标记先核后删、L1/L4 重合与并存安装及未登记待恢复副本拦截、L4 并发目录锁与锁内复核、登记锁内原子 `install_id` 归属绑定与跨根拒绝、锁内重算且绑定包摘要的 `plan_digest`、可重放卸载日志与首屏直接恢复、审计后原子语言撤销收尾）、`workbench` 跨层统一收尾（含共享语言配置 WAL 跨副本与进程守卫保护、`dest` 暂缺与嵌套目录及多安装优先扫描恢复）与升级衔接汉化、桌面 IPC 与 Tab 2 界面 | 套件 E 全部 8 项场景、ZIP 安全用例、全部多副本并存/共享配置 WAL/登记锁正反向顺序绑定/升级保护/CLI 单次读入与事务恢复/同内容异封装回滚/Tab 2 重启恢复回归、Codex 升级衔接汉化与桌面端 IPC 全部通过并签收（真实 OS 安装程序与注册表/壳层 `PATH` 绑定留待 M4 实机阶段接入） |
 | **M2.2-H：实机前置工程加固** | **已完成（待复验）** | Codex `26.915+` Windows 便携启动规划与安全启动命令（随包 `CODEX_CLI_PATH`、`CODEX_SPARKLE_ENABLED=false`、用户主目录 `CWD`、`ChatGPT.exe` 识别、受限 `codex:` 协议校验、PE 段 `.ccalnch`/`.camlnch` 标识隔离与 Tab 1「安全启动便携版」按钮）、MSIX 便携克隆与便携 ZIP 安装统一写入 `cca-owned-files.txt` 清单并在升级期同级保全用户新增文件、`SignatureVerifierRegistry` 生产/测试双模式切换并默认接入 `AppState::production()`（Windows Authenticode Subject+Issuer 双锚定且兼容 `ConstrainedLanguage` / macOS `codesign`+`spctl` 含 `CFBundleIdentifier` 防混判与 `RLIMIT_NOFILE` 提额）、`OperationStateTracker` + `QuitPolicy` 全写路径守卫（含 `localize`/`restore`/`backup`/`recover`/`install`/`uninstall`）与 `CloseRequested` 阻止关闭及 `cca://quit-blocked` 前端提示、后端稳定错误码与主横幅/Tab 2 双层错误文案 | 四项实机前置护栏单元测试、Windows `ConstrainedLanguage` 实测、生产验签工厂与安全启动桌面 IPC 契约测试、前端双层文案测试全通过，`cargo fmt`/`cargo check`/`npm run build` 全绿 |
-| **M2.2–M2.4：Claude / Antigravity 汉化与 Tab 1 完善** | **待启动** | Claude 数值版本号探测、双包词法安全替换与后台服务检查；Antigravity 纯 ASAR 注入、内容区隔离、品牌标题选项与多级缓存清理；Tab 1 待恢复事务引导与审计导出 | Claude 版本排序（`1.0.10 > 1.0.9`）、两客户端套件 A 与故障中止全通过；`npm run build` 无错 |
+| **M2.2–M2.4：Claude / Antigravity 汉化与 Tab 1 完善** | **已完成（待复验）** | `tx-engine` 防管道死锁有界子进程捕获（含总超时/停滞超时与 Windows 代码页回退，已接入验签与 `ProcessGuard`）；Claude 数值版本号探测（`app-1.0.10 > app-1.0.9` 并跳过残缺目录）、双包（`app.asar` + `ion-dist.asar`）词法安全替换、双槽位 `Claude.exe` 哈希同步与 `cowork-svc.exe` 进程守卫；Antigravity 纯 ASAR 哨兵运行时注入（主程序零修改、Shadow DOM 与 `contentSkipSelectors` 内容区隔离、`BrandTitleMode` 切换及 `PathGuard`/防符号链接多级缓存清理）；可扩展官方发布者锚点接口、只读 `ConfigHealth` 损坏横幅与 16 KiB 有界脱敏诊断包导出；Tab 1 三端汉化/还原、待恢复事务引导与审计/诊断导出及桌面 IPC | Claude 版本排序、两客户端套件 A（含双包哈希同步、纯 ASAR 零改主程序、故障中止回滚与幂等重跑）、5 MiB 子进程压力测试、脱敏诊断零泄密测试、桌面 IPC 与前端构建/隐私测试全通过 |
 | **M3A：多服务商接口配置与构建期发行版定制** | **待启动** | 新建 `crates/engines/connections`、构建期发行版配置与品牌注入、Tab 3 前后端双层端点锁定、Claude Code / Claude Desktop / Codex 专项防错配置、系统钥匙串、深链白名单与 Tab 3 界面 | 社区版与锁定版双形态编译及越权拒绝测试、SQLite/TOML 配置测试全部通过 |
 | **M3B：四层模型核验引擎** | **基础防泄密与 L0 已前置加固，L1–L3 待启动** | 扩展 `crates/engines/verifier`（L1 协议一致性与缓存计量、L2 三层上下文海捞针、L3 独立基线统计对照与客观边界提示）及 Tab 4 界面（任意发行版均保持只读与自由测点） | 套件 D 完整版测试全部通过 |
 | **M4：跨平台实机验证与可信发布** | **待启动** | macOS 实机签名与 Electron 37+ 摘要槽位验证、词库远程 SHA-256 热更新、GitHub Actions 正式发布流程（双平台安装包、`SHA256SUMS.txt` 与构建来源证明） | Windows / macOS CI 与发布构建全部通过，安全与致谢文档齐备 |

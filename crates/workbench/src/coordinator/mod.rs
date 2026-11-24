@@ -46,6 +46,8 @@ use crate::path_guard::PathGuard;
 use crate::process_guard::{check_app_processes_with_probe, ProcessProbe};
 use crate::signature_registry::SignatureVerifierRegistry;
 
+mod antigravity;
+mod claude;
 mod codex;
 mod installations;
 mod lifecycle;
@@ -55,6 +57,10 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
+pub use antigravity::{
+    AntigravityLocalizeOptions, AntigravityLocalizeResult, AntigravityRestoreResult,
+};
+pub use claude::{ClaudeLocalizeOptions, ClaudeLocalizeResult};
 pub use codex::{
     CodexLocaleRevertStatus, CodexLocaleUpdateStatus, CodexLocalizeOptions, CodexLocalizeResult,
     CodexRestoreResult,

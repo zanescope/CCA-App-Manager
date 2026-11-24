@@ -1,0 +1,668 @@
+//! Claude Desktop (3P API mode) dual-ASAR (`app.asar` + optional `ion-dist.asar`)
+//! localization planner with pure-Rust JS lexical structural-trap protection.
+//!
+//! Strictly avoids translating:
+//! - comments (`//`, `/* */`), regex literals (`/re/`), interpolated template strings
+//! - imports/requires (`import`, `from`, `require`), `case`, `typeof`, equality comparisons
+//! - object literal property keys (`{ "New Conversation": ... }`)
+//! - structural property values (`icon:`, `glyph:`, `role:`, `type:`, `*Icon:`, etc.)
+//! - pure lowercase identifiers (`tokens`, `hours`, ...) and `STRUCTURAL_JS_LITERALS`
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, HashSet};
+
+use asar_core::{parse_asar_bytes, AsarPatchSpec};
+use i18n_pack::{lint_pack, LocalizationPack, TargetApp};
+use serde::{Deserialize, Serialize};
+
+use crate::{should_skip_js_replacement, ClaudeError, Result, STRUCTURAL_JS_LITERALS};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JsLiteralPatchStats {
+    pub replaced_count: usize,
+    pub already_localized_count: usize,
+    pub skipped_trap_count: usize,
+}
+
+impl JsLiteralPatchStats {
+    pub fn add_assign(&mut self, other: &Self) {
+        self.replaced_count += other.replaced_count;
+        self.already_localized_count += other.already_localized_count;
+        self.skipped_trap_count += other.skipped_trap_count;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaudeDualAsarPatchPlan {
+    pub primary_spec: AsarPatchSpec,
+    pub secondary_spec: Option<AsarPatchSpec>,
+    pub primary_stats: JsLiteralPatchStats,
+    pub secondary_stats: Option<JsLiteralPatchStats>,
+    pub total_stats: JsLiteralPatchStats,
+    pub patched_primary_entries: Vec<String>,
+    pub patched_secondary_entries: Vec<String>,
+    pub pack_version: String,
+    pub pack_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokKind {
+    Ident,
+    Punct,
+    Literal,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleTok {
+    kind: TokKind,
+    text: String,
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_pure_lowercase_identifier(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_structural_property_name(ident: &str) -> bool {
+    let lower = ident.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "as" | "component"
+            | "displayname"
+            | "glyph"
+            | "icon"
+            | "iconname"
+            | "name"
+            | "role"
+            | "type"
+            | "id"
+            | "key"
+            | "event"
+            | "action"
+            | "command"
+            | "aria-keyshortcuts"
+    ) || lower.ends_with("icon")
+        || lower.ends_with("iconname")
+}
+
+fn prev_allows_regex(prev: Option<&SimpleTok>) -> bool {
+    let Some(tok) = prev else {
+        return true;
+    };
+    match tok.kind {
+        TokKind::Literal => false,
+        TokKind::Ident => matches!(
+            tok.text.as_str(),
+            "return" | "case" | "throw" | "in" | "of" | "typeof" | "void" | "delete" | "new"
+        ),
+        TokKind::Punct => !matches!(tok.text.as_str(), ")" | "]" | "}"),
+    }
+}
+
+fn peek_next_non_ws_non_comment(bytes: &[u8], mut idx: usize) -> Option<(u8, Option<u8>)> {
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b.is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+        if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+            idx += 2;
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+            idx += 2;
+            while idx + 1 < bytes.len() && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                idx += 1;
+            }
+            idx = (idx + 2).min(bytes.len());
+            continue;
+        }
+        return Some((b, bytes.get(idx + 1).copied()));
+    }
+    None
+}
+
+fn should_skip_by_context(history: &[SimpleTok], next_pair: Option<(u8, Option<u8>)>) -> bool {
+    let last = history.last();
+    let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
+
+    if let Some(l) = last {
+        if l.kind == TokKind::Ident
+            && matches!(l.text.as_str(), "from" | "import" | "case" | "typeof")
+        {
+            return true;
+        }
+    }
+
+    if let (Some(l), Some(p)) = (last, prev) {
+        if l.kind == TokKind::Punct
+            && l.text == "("
+            && p.kind == TokKind::Ident
+            && matches!(p.text.as_str(), "require" | "import")
+        {
+            return true;
+        }
+    }
+
+    // Preceding equality/inequality comparison (`x === "New Conversation"`).
+    if let Some(l) = last {
+        if l.kind == TokKind::Punct && matches!(l.text.as_str(), "===" | "!==" | "==" | "!=") {
+            return true;
+        }
+    }
+
+    // Following equality/inequality comparison (`"New Conversation" === x`).
+    if let Some((b1, Some(b2))) = next_pair {
+        if (b1 == b'=' || b1 == b'!') && b2 == b'=' {
+            return true;
+        }
+    }
+
+    // Structural property / JSX attribute assignment (`{ icon: "...", role: "..." }`, `icon="..."`).
+    if let (Some(l), Some(p)) = (last, prev) {
+        if l.kind == TokKind::Punct
+            && matches!(l.text.as_str(), ":" | "=")
+            && p.kind == TokKind::Ident
+            && is_structural_property_name(&p.text)
+        {
+            return true;
+        }
+    }
+
+    // Object literal keys `{ "New Conversation": value }`, allowing ternaries `cond ? "A" : "B"`.
+    if let Some((b':', _)) = next_pair {
+        let is_obj_key_pos = match last {
+            None => false,
+            Some(l) => l.kind == TokKind::Punct && matches!(l.text.as_str(), "{" | "," | ";"),
+        };
+        if is_obj_key_pos {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn decode_simple_js_string(raw_inner: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw_inner.len());
+    let mut chars = raw_inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                '\'' => out.push('\''),
+                '"' => out.push('"'),
+                '`' => out.push('`'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn encode_js_string(value: &str, quote: char) -> Option<String> {
+    if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+        return None;
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push(quote);
+    for ch in value.chars() {
+        if ch == '\\' || ch == quote {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push(quote);
+    Some(out)
+}
+
+/// Lexically scan Claude Desktop JS source and replace only non-structural UI string literals
+/// found in `dictionary`.
+pub fn patch_claude_js_literals(
+    source: &str,
+    dictionary: &BTreeMap<String, String>,
+) -> (JsLiteralPatchStats, String) {
+    let mut stats = JsLiteralPatchStats::default();
+    if dictionary.is_empty() || source.is_empty() {
+        return (stats, source.to_string());
+    }
+
+    let target_values: HashSet<&str> = dictionary.values().map(String::as_str).collect();
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut history: Vec<SimpleTok> = Vec::with_capacity(4);
+    let mut i = 0usize;
+
+    let push_tok = |hist: &mut Vec<SimpleTok>, kind: TokKind, text: String| {
+        if hist.len() >= 4 {
+            hist.remove(0);
+        }
+        hist.push(SimpleTok { kind, text });
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        // Line comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Block comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Regex literal
+        if b == b'/' && prev_allows_regex(history.last()) {
+            let start = i;
+            i += 1;
+            let mut in_class = false;
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == b'\n' || c == b'\r' {
+                    break;
+                }
+                if c == b'[' {
+                    in_class = true;
+                } else if c == b']' {
+                    in_class = false;
+                } else if c == b'/' && !in_class {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if closed {
+                out.push_str(&source[start..i]);
+                push_tok(&mut history, TokKind::Literal, "/re/".into());
+                continue;
+            } else {
+                out.push('/');
+                i = start + 1;
+                push_tok(&mut history, TokKind::Punct, "/".into());
+                continue;
+            }
+        }
+
+        // Quoted string literal (`'...'`, `"..."`, or interpolation-free `` `...` ``)
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b as char;
+            let start = i;
+            i += 1;
+            let mut has_interpolation = false;
+            let mut closed = false;
+            let mut expr_brace_depth = 0usize;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'`' {
+                    if expr_brace_depth > 0 {
+                        if c == b'{' {
+                            expr_brace_depth += 1;
+                        } else if c == b'}' {
+                            expr_brace_depth -= 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        has_interpolation = true;
+                        expr_brace_depth = 1;
+                        i += 2;
+                        continue;
+                    }
+                }
+                if c == b {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if b != b'`' && (c == b'\n' || c == b'\r') {
+                    break;
+                }
+                i += 1;
+            }
+
+            let raw_slice = &source[start..i];
+            let mut replaced = false;
+            if closed && !has_interpolation && raw_slice.len() >= 2 {
+                let inner = &raw_slice[1..raw_slice.len() - 1];
+                if let Some(decoded) = decode_simple_js_string(inner) {
+                    let next_sig = peek_next_non_ws_non_comment(bytes, i);
+                    if let Some(translation) = dictionary.get(&decoded) {
+                        let ctx_start = start.saturating_sub(64);
+                        let mut ctx_boundary = ctx_start;
+                        while ctx_boundary < start && !source.is_char_boundary(ctx_boundary) {
+                            ctx_boundary += 1;
+                        }
+                        let preceding_ctx = &source[ctx_boundary..start];
+                        let is_protected = is_pure_lowercase_identifier(&decoded)
+                            || STRUCTURAL_JS_LITERALS.contains(&decoded.trim())
+                            || should_skip_by_context(&history, next_sig)
+                            || should_skip_js_replacement(&decoded, preceding_ctx);
+                        if is_protected {
+                            stats.skipped_trap_count += 1;
+                        } else if let Some(encoded) = encode_js_string(translation, quote) {
+                            out.push_str(&encoded);
+                            stats.replaced_count += 1;
+                            replaced = true;
+                        }
+                    } else if target_values.contains(decoded.as_str())
+                        && !should_skip_by_context(&history, next_sig)
+                    {
+                        stats.already_localized_count += 1;
+                    }
+                }
+            }
+            if !replaced {
+                out.push_str(raw_slice);
+            }
+            push_tok(&mut history, TokKind::Literal, "\"\"".into());
+            continue;
+        }
+
+        // Identifier / keyword
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            out.push_str(ident);
+            push_tok(&mut history, TokKind::Ident, ident.to_string());
+            continue;
+        }
+
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Multi-character equality operators
+        if (b == b'=' || b == b'!') && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+            let len = if i + 2 < bytes.len() && bytes[i + 2] == b'=' {
+                3
+            } else {
+                2
+            };
+            let op = &source[i..i + len];
+            out.push_str(op);
+            push_tok(&mut history, TokKind::Punct, op.to_string());
+            i += len;
+            continue;
+        }
+
+        let ch = source[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        out.push(ch);
+        if b.is_ascii_digit() {
+            push_tok(&mut history, TokKind::Literal, ch.to_string());
+        } else {
+            push_tok(&mut history, TokKind::Punct, ch.to_string());
+        }
+        i += ch_len;
+    }
+
+    (stats, out)
+}
+
+fn is_patchable_js_entry(relative_path: &str) -> bool {
+    let lower = relative_path.to_ascii_lowercase();
+    if lower.starts_with("node_modules/") || lower.contains("/node_modules/") {
+        return false;
+    }
+    lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")
+}
+
+fn plan_single_asar(
+    asar_bytes: &[u8],
+    dictionary: &BTreeMap<String, String>,
+) -> Result<(AsarPatchSpec, JsLiteralPatchStats, Vec<String>)> {
+    let parsed = parse_asar_bytes(asar_bytes.to_vec())?;
+    let entries = parsed.list_entries()?;
+
+    let mut spec = AsarPatchSpec::new();
+    let mut stats = JsLiteralPatchStats::default();
+    let mut patched_entries = Vec::new();
+
+    for entry in entries {
+        if entry.unpacked || entry.is_symlink || !is_patchable_js_entry(&entry.relative_path) {
+            continue;
+        }
+        let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) else {
+            continue;
+        };
+        let (file_stats, updated) = patch_claude_js_literals(&raw, dictionary);
+        stats.add_assign(&file_stats);
+        if updated != raw {
+            patched_entries.push(entry.relative_path.clone());
+            spec.replace(entry.relative_path, updated.into_bytes());
+        }
+    }
+
+    Ok((spec, stats, patched_entries))
+}
+
+/// Build a dual-ASAR patch plan for Claude Desktop (`app.asar` + optional `ion-dist.asar`):
+/// - Verifies `pack.app == TargetApp::Claude` and `i18n_pack::lint_pack(pack)`
+/// - Lexically replaces only non-structural JS UI strings (`static_js == true`)
+/// - Aborts with `ClaudeError::NoPatchTargetsFound` if neither package contains matching strings
+pub fn build_claude_asar_patch_plan(
+    primary_asar_bytes: &[u8],
+    secondary_asar_bytes: Option<&[u8]>,
+    pack: &LocalizationPack,
+) -> Result<ClaudeDualAsarPatchPlan> {
+    if pack.app != TargetApp::Claude {
+        return Err(ClaudeError::InvalidPack(format!(
+            "词库目标应用不匹配：期望 claude，实际 {}",
+            pack.app.as_str()
+        )));
+    }
+    let lint = lint_pack(pack);
+    if !lint.ok {
+        let detail = lint
+            .issues
+            .first()
+            .map(|i| i.message.clone())
+            .unwrap_or_default();
+        return Err(ClaudeError::InvalidPack(format!(
+            "Claude 词库质检未通过（{} 项错误）: {detail}",
+            lint.error_count
+        )));
+    }
+
+    let mut dictionary = BTreeMap::new();
+    for entry in &pack.entries {
+        if entry.static_js {
+            dictionary.insert(entry.source.clone(), entry.target.clone());
+        }
+    }
+
+    let (primary_spec, primary_stats, patched_primary_entries) =
+        plan_single_asar(primary_asar_bytes, &dictionary)?;
+
+    let mut total_stats = primary_stats.clone();
+    let (secondary_spec, secondary_stats, patched_secondary_entries) =
+        if let Some(sec_bytes) = secondary_asar_bytes {
+            let (sec_spec, sec_stats, sec_entries) = plan_single_asar(sec_bytes, &dictionary)?;
+            total_stats.add_assign(&sec_stats);
+            (Some(sec_spec), Some(sec_stats), sec_entries)
+        } else {
+            (None, None, Vec::new())
+        };
+
+    if total_stats.replaced_count == 0 && total_stats.already_localized_count == 0 {
+        return Err(ClaudeError::NoPatchTargetsFound);
+    }
+
+    let pack_sha256 = pack
+        .fingerprint_sha256()
+        .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?;
+
+    Ok(ClaudeDualAsarPatchPlan {
+        primary_spec,
+        secondary_spec,
+        primary_stats,
+        secondary_stats,
+        total_stats,
+        patched_primary_entries,
+        patched_secondary_entries,
+        pack_version: pack.pack_version.clone(),
+        pack_sha256,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asar_core::fixture::AsarFixtureBuilder;
+    use i18n_pack::{builtin_pack, PackLocale};
+
+    #[test]
+    fn claude_js_scanner_protects_icons_roles_keys_comparisons_and_translates_ui_labels() {
+        let mut dict = BTreeMap::new();
+        dict.insert("New Conversation".into(), "新建对话".into());
+        dict.insert("Quit Claude".into(), "退出 Claude".into());
+        dict.insert("Copy".into(), "复制".into()); // protected structural literal
+        dict.insert("tokens".into(), "令牌".into()); // pure lowercase identifier
+
+        let src = r#"
+// New Conversation comment
+/* Quit Claude block comment */
+import x from "New Conversation";
+const m = require("Quit Claude");
+const re = /"New Conversation"/g;
+if (a === "Quit Claude" || "New Conversation" !== b) { log("tokens"); }
+const ui = [
+  { icon: "New Conversation", primaryIcon: "Quit Claude", role: "Quit Claude", label: "New Conversation" },
+  { type: "Quit Claude", glyph: "New Conversation", title: cond ? "New Conversation" : "Quit Claude" },
+  { "New Conversation": "Copy", caption: "Quit Claude" },
+];
+const jsx = <Btn icon="New Conversation" title="New Conversation" />;
+"#;
+
+        let (stats, patched) = patch_claude_js_literals(src, &dict);
+        // Expected genuine replacements:
+        // 1. label: "New Conversation"
+        // 2. cond ? "New Conversation"
+        // 3. : "Quit Claude"
+        // 4. caption: "Quit Claude"
+        // 5. title="New Conversation"
+        assert_eq!(stats.replaced_count, 5, "patched:\n{patched}");
+        assert!(stats.skipped_trap_count >= 11, "stats: {stats:?}");
+        assert!(patched.contains(r#"icon: "New Conversation""#));
+        assert!(patched.contains(r#"primaryIcon: "Quit Claude""#));
+        assert!(patched.contains(r#"role: "Quit Claude""#));
+        assert!(patched.contains(r#"label: "新建对话""#));
+        assert!(patched.contains(r#"title: cond ? "新建对话" : "退出 Claude""#));
+        assert!(patched.contains(r#"{ "New Conversation": "Copy", caption: "退出 Claude" }"#));
+        assert!(patched.contains(r#"<Btn icon="New Conversation" title="新建对话" />"#));
+        assert!(patched.contains(r#"log("tokens")"#));
+    }
+
+    #[test]
+    fn dual_asar_plan_covers_both_app_and_ion_dist_and_is_idempotent() {
+        let pack = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+
+        let mut primary = AsarFixtureBuilder::new();
+        primary
+            .with_package_version("claude", "1.0.10")
+            .add_text(
+                "dist/main.js",
+                r#"const m = [{ label: "Quit Claude" }, { label: "Check for Updates..." }];"#,
+            )
+            .add_text(
+                "node_modules/pkg/index.js",
+                r#"export const s = "Quit Claude";"#,
+            );
+        let (primary_bytes, _) = primary.build_bytes().unwrap();
+
+        let mut secondary = AsarFixtureBuilder::new();
+        secondary.add_text(
+            "assets/index.js",
+            r#"const ui = { title: "New Conversation", hint: "Extended thinking", icon: "New Conversation" };"#,
+        );
+        let (secondary_bytes, _) = secondary.build_bytes().unwrap();
+
+        let plan =
+            build_claude_asar_patch_plan(&primary_bytes, Some(&secondary_bytes), &pack).unwrap();
+        assert_eq!(plan.primary_stats.replaced_count, 2);
+        assert_eq!(plan.secondary_stats.as_ref().unwrap().replaced_count, 2);
+        assert_eq!(plan.secondary_stats.as_ref().unwrap().skipped_trap_count, 1);
+        assert_eq!(plan.total_stats.replaced_count, 4);
+        assert_eq!(plan.patched_primary_entries, vec!["dist/main.js"]);
+        assert_eq!(plan.patched_secondary_entries, vec!["assets/index.js"]);
+
+        // Applying specs and re-planning must report zero new changes (idempotent!).
+        let patched_primary =
+            asar_core::patch_asar_with_spec(primary_bytes, &plan.primary_spec).unwrap();
+        let patched_secondary =
+            asar_core::patch_asar_with_spec(secondary_bytes, plan.secondary_spec.as_ref().unwrap())
+                .unwrap();
+        let second_plan = build_claude_asar_patch_plan(
+            &patched_primary.bytes,
+            Some(&patched_secondary.bytes),
+            &pack,
+        )
+        .unwrap();
+        assert!(second_plan.primary_spec.is_empty());
+        assert!(second_plan.secondary_spec.as_ref().unwrap().is_empty());
+        assert_eq!(second_plan.total_stats.replaced_count, 0);
+        assert_eq!(second_plan.total_stats.already_localized_count, 4);
+    }
+}

@@ -3,9 +3,11 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tx_engine::{run_command_captured, ProcessCaptureConfig, ProcessCaptureOutput};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -92,16 +94,24 @@ pub fn evaluate_running_processes(app: &str, active_names: &[String]) -> Process
     }
 }
 
+fn process_list_capture_config() -> ProcessCaptureConfig {
+    ProcessCaptureConfig::default()
+        .with_total_timeout(Duration::from_secs(15))
+        .with_max_bytes(4 * 1024 * 1024, 256 * 1024)
+}
+
 #[cfg(target_os = "windows")]
 fn list_system_process_names() -> Result<Vec<String>, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let output = Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
 
+    let output = run_command_captured(&mut cmd, &process_list_capture_config())
+        .map_err(|err| err.to_string())?;
     let stdout = checked_stdout(output)?;
     let names = parse_windows_tasklist_csv(&stdout);
     if names.is_empty() {
@@ -112,7 +122,10 @@ fn list_system_process_names() -> Result<Vec<String>, String> {
 
 #[cfg(not(target_os = "windows"))]
 fn list_system_process_names() -> Result<Vec<String>, String> {
-    let output = Command::new("ps").args(["-A", "-o", "comm="]).output();
+    let mut cmd = Command::new("ps");
+    cmd.args(["-A", "-o", "comm="]).stdin(Stdio::null());
+    let output = run_command_captured(&mut cmd, &process_list_capture_config())
+        .map_err(|err| err.to_string())?;
     let stdout = checked_stdout(output)?;
     Ok(stdout
         .lines()
@@ -122,16 +135,22 @@ fn list_system_process_names() -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn checked_stdout(output: std::io::Result<std::process::Output>) -> Result<String, String> {
-    let output = output.map_err(|err| err.to_string())?;
-    if !output.status.success() {
-        return Err(format!("进程列表命令退出状态为 {}", output.status));
+fn checked_stdout(output: ProcessCaptureOutput) -> Result<String, String> {
+    if !output.success {
+        let code = output
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        return Err(format!("进程列表命令退出状态为 {code}"));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.stdout_truncated {
+        return Err("进程列表输出超过安全捕获上限，已暂停文件操作以避免漏判".into());
+    }
+    let stdout = output.stdout_text();
     if stdout.trim().is_empty() {
         return Err("进程列表为空".into());
     }
-    Ok(stdout.into_owned())
+    Ok(stdout)
 }
 
 pub fn check_app_processes_with_probe(app: &str, probe: &dyn ProcessProbe) -> ProcessCheckReport {

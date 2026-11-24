@@ -8,7 +8,9 @@ version = "0.1.0"
 dependencies = [
  "asar-core",
  "directories",
+ "i18n-pack",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -16,6 +18,7 @@ dependencies = [
 name = "adapter-claude"
 version = "0.1.0"
 dependencies = [
+ "asar-core",
  "directories",
  "i18n-pack",
  "regex",

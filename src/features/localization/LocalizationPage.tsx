@@ -1,4 +1,4 @@
-import { AllAppsScanReport } from "../../shared/ipc";
+import { AllAppsScanReport, BrandTitleMode } from "../../shared/ipc";
 import { maskSensitive } from "../../shared/privacy";
 import { LocalizationController } from "./useLocalization";
 
@@ -12,10 +12,14 @@ interface LocalizationPageProps {
 export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortableClone }: LocalizationPageProps) {
   const {
     asarPreview,
+    antigravityBrandMode,
+    setAntigravityBrandMode,
     handleInspectAsar,
     handleBackup,
     handleRestore,
     handleLocalizeCodex,
+    handleLocalizeClaude,
+    handleLocalizeAntigravity,
     handleLaunchCodexPortable,
   } = actions;
 
@@ -140,6 +144,15 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
               className="btn btn-primary"
               disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
               onClick={() =>
+                void handleLocalizeClaude(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+              }
+            >
+              一键汉化
+            </button>
+            <button
+              className="btn"
+              disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
+              onClick={() =>
                 void handleBackup("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
               }
             >
@@ -184,6 +197,18 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
               {scan?.antigravity.cacheDirsFound ?? 0} 处 ｜ <strong>版本绑定备份：</strong>
               {scan?.antigravity.hasBackup ? "已就绪" : "无可用备份"}
             </li>
+            <li>
+              <strong>品牌标题策略：</strong>
+              <select
+                value={antigravityBrandMode}
+                onChange={(e) => setAntigravityBrandMode(e.target.value as BrandTitleMode)}
+                style={{ marginLeft: 6 }}
+              >
+                <option value="english">保持英文 Antigravity（默认）</option>
+                <option value="hidden">隐藏左上角品牌标题</option>
+                <option value="translated">显示中文（反重力 IDE）</option>
+              </select>
+            </li>
           </ul>
           <div className="card-actions">
             <button
@@ -195,6 +220,13 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
             </button>
             <button
               className="btn btn-primary"
+              disabled={!scan?.antigravity.asarPath}
+              onClick={() => void handleLocalizeAntigravity(scan?.antigravity.asarPath ?? null)}
+            >
+              一键汉化
+            </button>
+            <button
+              className="btn"
               disabled={!scan?.antigravity.asarPath}
               onClick={() => void handleBackup("antigravity", scan?.antigravity.asarPath ?? null)}
             >

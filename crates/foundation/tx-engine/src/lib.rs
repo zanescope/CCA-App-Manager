@@ -10,6 +10,7 @@ pub mod error;
 pub mod fs_retry;
 pub mod hash;
 pub mod journal;
+pub mod process_capture;
 pub mod shared_state;
 
 pub use audit::{AuditFileRecord, AuditRecord, AuditSink};
@@ -28,6 +29,10 @@ pub use journal::{
     reread_and_finalize_under_lock, reread_and_finalize_under_lock_with_sync,
     resolve_blocked_journal_manually_under_lock, CrashPoint, LockInspectionSummary, PostCommitSync,
     RecoveryOutcome, StagedFileWrite, TxFileEntry, TxJournal, TxState,
+};
+pub use process_capture::{
+    decode_process_output, run_command_captured, ProcessCaptureConfig, ProcessCaptureError,
+    ProcessCaptureOutput,
 };
 pub use shared_state::{
     canonical_install_root_id, checked_path, validate_id, LockOwnerMetadata, SharedStateRoot,

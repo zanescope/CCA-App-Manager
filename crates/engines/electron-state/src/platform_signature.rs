@@ -20,14 +20,23 @@ use crate::baseline::{CodeSignatureStatus, SignatureVerifier};
 pub struct OfficialPublisherPin {
     pub display_name: String,
     /// Exact Windows certificate Subject strings (matched case-insensitively after trim).
+    /// Used for Store/MSIX GUID subjects (e.g. `cn=50bdfd77-...`).
+    #[serde(default)]
     pub windows_subject_exact: Vec<String>,
+    /// Required Windows Subject DN components (all must appear in the normalized DN, e.g.
+    /// `o=anthropic, pbc` or `cn=google llc`). Allows matching standard EV/OV signing certs.
+    #[serde(default)]
+    pub windows_subject_required_components: Vec<String>,
     /// Required Windows Issuer DN component prefixes (e.g. `cn=microsoft marketplace ca`).
+    #[serde(default)]
     pub windows_issuer_required_prefixes: Vec<String>,
     /// Required Windows Issuer DN exact components (e.g. `o=microsoft corporation`).
+    #[serde(default)]
     pub windows_issuer_required_exact: Vec<String>,
     /// Pinned Apple Developer Team Identifier (e.g. `2DC432GLL2`).
     pub macos_team_id: Option<String>,
     /// Allowed macOS `CFBundleIdentifier` values (checked AFTER `codesign --verify` seals Info.plist).
+    #[serde(default)]
     pub macos_bundle_ids: Vec<String>,
 }
 
@@ -40,11 +49,56 @@ impl OfficialPublisherPin {
         Self {
             display_name: "OpenAI Codex Official".into(),
             windows_subject_exact: vec!["cn=50bdfd77-8903-4850-9ffe-6e8522f64d5b".into()],
+            windows_subject_required_components: vec![],
             windows_issuer_required_prefixes: vec!["cn=microsoft marketplace ca".into()],
             windows_issuer_required_exact: vec!["o=microsoft corporation".into()],
             macos_team_id: Some("2DC432GLL2".into()),
             macos_bundle_ids: vec!["com.openai.codex".into()],
         }
+    }
+
+    /// Build a verified publisher pin for Anthropic Claude Desktop from hardware-verified
+    /// Windows Authenticode Subject/Issuer DN components and/or macOS Team ID.
+    /// Pre-pins the official macOS bundle ID (`com.anthropic.claudefordesktop`).
+    pub fn anthropic_claude(
+        windows_subject_required_components: Vec<String>,
+        windows_issuer_required_exact: Vec<String>,
+        macos_team_id: Option<String>,
+    ) -> Self {
+        Self {
+            display_name: "Anthropic Claude Official".into(),
+            windows_subject_exact: vec![],
+            windows_subject_required_components,
+            windows_issuer_required_prefixes: vec![],
+            windows_issuer_required_exact,
+            macos_team_id,
+            macos_bundle_ids: vec!["com.anthropic.claudefordesktop".into()],
+        }
+    }
+
+    /// Build a verified publisher pin for Antigravity Desktop from hardware-verified
+    /// Windows Authenticode Subject/Issuer DN components and/or macOS Team ID + Bundle IDs.
+    pub fn antigravity(
+        windows_subject_required_components: Vec<String>,
+        windows_issuer_required_exact: Vec<String>,
+        macos_team_id: Option<String>,
+        macos_bundle_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            display_name: "Antigravity Official".into(),
+            windows_subject_exact: vec![],
+            windows_subject_required_components,
+            windows_issuer_required_prefixes: vec![],
+            windows_issuer_required_exact,
+            macos_team_id,
+            macos_bundle_ids,
+        }
+    }
+
+    /// Returns true only when this pin constrains Windows publisher identity.
+    pub fn has_windows_pin(&self) -> bool {
+        !self.windows_subject_exact.is_empty()
+            || !self.windows_subject_required_components.is_empty()
     }
 }
 
@@ -104,11 +158,22 @@ pub fn evaluate_authenticode_report(
         };
     }
 
+    if !pin.has_windows_pin() {
+        return CodeSignatureStatus::UnsignedOrUnverified;
+    }
+
     let subject_norm = report.subject.trim().to_ascii_lowercase();
-    let subject_ok = pin
-        .windows_subject_exact
-        .iter()
-        .any(|expected| subject_norm == expected.trim().to_ascii_lowercase());
+    let subject_parts = normalized_dn_components(&report.subject);
+    let subject_exact_ok = pin.windows_subject_exact.is_empty()
+        || pin
+            .windows_subject_exact
+            .iter()
+            .any(|expected| subject_norm == expected.trim().to_ascii_lowercase());
+    let subject_components_ok = pin.windows_subject_required_components.iter().all(|req| {
+        let r = req.trim().to_ascii_lowercase();
+        subject_parts.iter().any(|comp| comp == &r)
+    });
+    let subject_ok = subject_exact_ok && subject_components_ok;
 
     let issuer_parts = normalized_dn_components(&report.issuer);
     let issuer_prefixes_ok = pin.windows_issuer_required_prefixes.iter().all(|prefix| {
@@ -290,31 +355,34 @@ fn powershell_executable() -> std::path::PathBuf {
 fn verify_windows_authenticode(path: &Path, pin: &OfficialPublisherPin) -> CodeSignatureStatus {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use tx_engine::{run_command_captured, ProcessCaptureConfig};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = build_windows_authenticode_ps_script(path);
     let mut cmd = Command::new(powershell_executable());
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW);
 
-    let output = match cmd.output() {
+    let cfg = ProcessCaptureConfig::default()
+        .with_total_timeout(Duration::from_secs(20))
+        .with_max_bytes(256 * 1024, 256 * 1024);
+    let output = match run_command_captured(&mut cmd, &cfg) {
         Ok(out) => out,
         Err(err) => {
             return CodeSignatureStatus::VerificationFailed {
-                reason: format!("无法启动 PowerShell 执行 Authenticode 校验：{err}"),
+                reason: format!("执行 PowerShell Authenticode 校验失败：{err}"),
             };
         }
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.success {
+        let stderr = output.stderr_text().trim().to_string();
         return CodeSignatureStatus::VerificationFailed {
             reason: format!("Authenticode 校验命令失败：{stderr}"),
         };
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stdout = output.stdout_text().trim().to_string();
     match parse_authenticode_json(&stdout) {
         Ok(report) => evaluate_authenticode_report(&report, pin),
         Err(err) => CodeSignatureStatus::VerificationFailed { reason: err },
@@ -356,22 +424,29 @@ fn try_raise_nofile_soft_limit(min_soft: u64) {
 
 #[cfg(target_os = "macos")]
 fn verify_macos_bundle(bundle_root: &Path, pin: &OfficialPublisherPin) -> CodeSignatureStatus {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use tx_engine::{run_command_captured, ProcessCaptureConfig};
 
-    let verify_out = match Command::new("/usr/bin/codesign")
+    let cfg = ProcessCaptureConfig::default()
+        .with_total_timeout(Duration::from_secs(30))
+        .with_max_bytes(512 * 1024, 512 * 1024);
+
+    let mut verify_cmd = Command::new("/usr/bin/codesign");
+    verify_cmd
         .args(["--verify", "--deep", "--strict"])
         .arg(bundle_root)
-        .output()
-    {
+        .stdin(Stdio::null());
+    let verify_out = match run_command_captured(&mut verify_cmd, &cfg) {
         Ok(out) => out,
         Err(err) => {
             return CodeSignatureStatus::VerificationFailed {
-                reason: format!("无法启动 codesign：{err}"),
+                reason: format!("执行 codesign 校验失败：{err}"),
             };
         }
     };
-    let verify_stderr = String::from_utf8_lossy(&verify_out.stderr).to_string();
-    if !verify_out.status.success() {
+    let verify_stderr = verify_out.stderr_text();
+    if !verify_out.success {
         return evaluate_macos_codesign_gate(false, &verify_stderr, None, None, false, "", pin);
     }
 
@@ -380,36 +455,38 @@ fn verify_macos_bundle(bundle_root: &Path, pin: &OfficialPublisherPin) -> CodeSi
         .ok()
         .and_then(|xml| parse_xml_bundle_identifier(&xml));
 
-    let dv_out = Command::new("/usr/bin/codesign")
+    let mut dv_cmd = Command::new("/usr/bin/codesign");
+    dv_cmd
         .args(["-dv", "--verbose=2"])
         .arg(bundle_root)
-        .output()
-        .ok();
+        .stdin(Stdio::null());
+    let dv_out = run_command_captured(&mut dv_cmd, &cfg).ok();
     let team_id = dv_out
         .as_ref()
-        .and_then(|o| parse_macos_team_identifier(&String::from_utf8_lossy(&o.stderr)));
+        .and_then(|o| parse_macos_team_identifier(&o.stderr_text()));
 
     try_raise_nofile_soft_limit(32_768);
-    let spctl_out = match Command::new("/usr/sbin/spctl")
+    let mut spctl_cmd = Command::new("/usr/sbin/spctl");
+    spctl_cmd
         .args(["--assess", "--type", "execute"])
         .arg(bundle_root)
-        .output()
-    {
+        .stdin(Stdio::null());
+    let spctl_out = match run_command_captured(&mut spctl_cmd, &cfg) {
         Ok(out) => out,
         Err(err) => {
             return CodeSignatureStatus::VerificationFailed {
-                reason: format!("无法启动 spctl：{err}"),
+                reason: format!("执行 spctl 评估失败：{err}"),
             };
         }
     };
-    let spctl_stderr = String::from_utf8_lossy(&spctl_out.stderr).to_string();
+    let spctl_stderr = spctl_out.stderr_text();
 
     evaluate_macos_codesign_gate(
         true,
         &verify_stderr,
         bundle_id.as_deref(),
         team_id.as_deref(),
-        spctl_out.status.success(),
+        spctl_out.success,
         &spctl_stderr,
         pin,
     )

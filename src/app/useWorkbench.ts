@@ -8,7 +8,7 @@ import { listenQuitBlocked } from "../shared/ipc";
 // Keep feature state mounted across tab changes, including unfinished verifier inputs.
 export function useWorkbench() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const audit = useAuditLogs();
+  const audit = useAuditLogs({ onStatus: setStatusMessage });
   const lifecycle = useLifecycle({
     onStatus: setStatusMessage,
     refreshAuditLogs: audit.refreshAuditLogs,

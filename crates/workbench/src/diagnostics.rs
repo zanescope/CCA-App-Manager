@@ -1,0 +1,407 @@
+//! Privacy-safe read-only diagnostic bundle collector (`P1-4`).
+//!
+//! Strictly enforces:
+//! - Read-only operation (ZERO disk writes)
+//! - Allowlisted enum/token fields only (NEVER includes raw chat logs, API keys, raw user paths,
+//!   or arbitrary free-form error strings without scrubbing)
+//! - Bounded 16 KiB tail read of `audit.jsonl` (never loads unbounded logs into memory)
+//! - Bounded directory walk across shared state
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use chrono::Utc;
+use electron_state::{discover_pending_journals_readonly, load_active_backup};
+use serde::{Deserialize, Serialize};
+use tx_engine::AuditRecord;
+
+use crate::audit_store::mask_sensitive;
+use crate::config_health::{inspect_config_health, ConfigHealthReport, ConfigHealthStatus};
+use crate::coordinator::OperationCoordinator;
+use crate::operation_guard::ActiveOperationSnapshot;
+use crate::signature_registry::SignatureVerifierPolicy;
+
+/// Maximum tail bytes read from `audit.jsonl` when assembling diagnostics (16 KiB).
+pub const MAX_AUDIT_TAIL_BYTES: usize = 16 * 1024;
+const MAX_DIAGNOSTIC_AUDIT_EVENTS: usize = 60;
+const MAX_DIAGNOSTIC_ROOTS: usize = 32;
+
+const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
+    "scan",
+    "backup",
+    "localize",
+    "restore",
+    "portable-clone",
+    "launch-portable",
+    "resolve-locale-conflict",
+    "verify-models",
+    "app-install",
+    "app-update",
+    "app-uninstall",
+    "cli-install",
+    "cli-update",
+    "native-app-install",
+    "uninstall-locale-revert",
+    "crash-recovery-rollback",
+    "crash-recovery-finalize",
+    "manual-resolution",
+    "localize-refused",
+    "restore-refused",
+    "backup-refused",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticRootSummary {
+    pub app: String,
+    pub read_only: bool,
+    pub has_active_backup: bool,
+    pub pending_tx_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticInstallSummary {
+    pub app_id: String,
+    pub kind: String,
+    pub install_method: String,
+    pub version: String,
+    pub artifact_sha256_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticAuditEvent {
+    pub timestamp: String,
+    pub app: String,
+    pub action: String,
+    pub file_count: usize,
+    pub has_before_sha: bool,
+    pub has_after_sha: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticHealthIssue {
+    pub code: String,
+    pub severity: String,
+    pub component: String,
+    pub app: Option<String>,
+    pub tx_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticReport {
+    pub schema_version: u32,
+    pub generated_at: String,
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub flavor_id: String,
+    pub signature_policy: String,
+    pub pinned_apps: Vec<String>,
+    pub operation_snapshot: ActiveOperationSnapshot,
+    pub health_status: ConfigHealthStatus,
+    pub health_issues: Vec<DiagnosticHealthIssue>,
+    pub scanned_roots: Vec<DiagnosticRootSummary>,
+    pub managed_installs: Vec<DiagnosticInstallSummary>,
+    pub audit_tail_bytes_read: usize,
+    pub audit_tail_truncated: bool,
+    pub recent_audit_events: Vec<DiagnosticAuditEvent>,
+}
+
+/// Scrub any residual path usernames, URLs, bearer tokens, or common API key shapes.
+pub fn scrub_diagnostics_text(input: &str) -> String {
+    let mut out = mask_sensitive(input);
+    // Mask Windows drive-letter paths outside standard masking (`D:\...`, `C:\...`)
+    let mut redacted_tokens = Vec::new();
+    for token in out.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
+        if trimmed.starts_with("sk-")
+            || trimmed.starts_with("AIza")
+            || trimmed.starts_with("ghp_")
+            || trimmed.starts_with("xoxb-")
+            || trimmed.to_ascii_lowercase().contains("api_key=")
+            || trimmed.to_ascii_lowercase().contains("apikey=")
+            || trimmed.to_ascii_lowercase().contains("token=")
+            || trimmed.to_ascii_lowercase().contains("secret=")
+        {
+            redacted_tokens.push(trimmed.to_string());
+        }
+    }
+    for tok in redacted_tokens {
+        out = out.replace(&tok, "***");
+    }
+    out
+}
+
+fn sanitize_action_token(action: &str) -> String {
+    if ALLOWED_AUDIT_ACTIONS.contains(&action) {
+        action.to_string()
+    } else {
+        "other".to_string()
+    }
+}
+
+fn sanitize_app_token(app: &str) -> String {
+    match app {
+        "codex" | "claude" | "antigravity" | "system" => app.to_string(),
+        _ => "other".to_string(),
+    }
+}
+
+/// Read at most the last `MAX_AUDIT_TAIL_BYTES` (16 KiB) of `audit_path` and parse only
+/// allowlisted event metadata (never copying raw paths, URLs, or free-form notes).
+fn read_bounded_audit_tail(audit_path: &Path) -> (usize, bool, Vec<DiagnosticAuditEvent>) {
+    let Ok(mut file) = File::open(audit_path) else {
+        return (0, false, Vec::new());
+    };
+    let Ok(meta) = file.metadata() else {
+        return (0, false, Vec::new());
+    };
+    let file_len = meta.len();
+    let truncated = file_len > MAX_AUDIT_TAIL_BYTES as u64;
+    let start_offset = file_len.saturating_sub(MAX_AUDIT_TAIL_BYTES as u64);
+    if file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return (0, truncated, Vec::new());
+    }
+    let mut buf = Vec::with_capacity((file_len - start_offset) as usize);
+    if file
+        .take(MAX_AUDIT_TAIL_BYTES as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return (0, truncated, Vec::new());
+    }
+    let bytes_read = buf.len();
+    let mut slice = buf.as_slice();
+    // If we started mid-file, discard the leading partial line up to the first newline.
+    if truncated {
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            slice = &slice[nl + 1..];
+        } else {
+            return (bytes_read, truncated, Vec::new());
+        }
+    }
+
+    let mut events = Vec::new();
+    for line in slice.split(|&b| b == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_slice::<AuditRecord>(line) {
+            events.push(DiagnosticAuditEvent {
+                timestamp: rec.timestamp,
+                app: sanitize_app_token(&rec.app),
+                action: sanitize_action_token(&rec.action),
+                file_count: rec.files.len(),
+                has_before_sha: rec.before_sha256.is_some(),
+                has_after_sha: rec.after_sha256.is_some(),
+            });
+        }
+    }
+    if events.len() > MAX_DIAGNOSTIC_AUDIT_EVENTS {
+        events = events.split_off(events.len() - MAX_DIAGNOSTIC_AUDIT_EVENTS);
+    }
+    events.reverse();
+    (bytes_read, truncated, events)
+}
+
+fn summarize_health_for_diagnostics(report: &ConfigHealthReport) -> Vec<DiagnosticHealthIssue> {
+    report
+        .issues
+        .iter()
+        .map(|issue| DiagnosticHealthIssue {
+            code: issue.code.clone(),
+            severity: issue.severity.clone(),
+            component: issue.component.clone(),
+            app: issue.app.as_deref().map(sanitize_app_token),
+            tx_id: issue.tx_id.clone(),
+        })
+        .collect()
+}
+
+/// Assemble a strictly privacy-safe, read-only diagnostic snapshot containing zero raw paths,
+/// zero usernames, zero API keys, and zero user chat content.
+pub fn collect_diagnostics(coordinator: &OperationCoordinator) -> DiagnosticReport {
+    let health = inspect_config_health(coordinator);
+
+    let mut scanned_roots = Vec::new();
+    for root in coordinator
+        .path_guard
+        .snapshot_roots()
+        .into_iter()
+        .take(MAX_DIAGNOSTIC_ROOTS)
+    {
+        let (has_active_backup, pending_tx_count) =
+            match coordinator.shared_state.install_dir_for(&root.path) {
+                Ok((_, state_dir)) => {
+                    let backups_dir = coordinator.shared_state.backups_dir_for(&state_dir);
+                    let has_bak = matches!(load_active_backup(&backups_dir), Ok(Some(_)));
+                    let pending = discover_pending_journals_readonly(&state_dir)
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    (has_bak, pending)
+                }
+                Err(_) => (false, 0),
+            };
+        scanned_roots.push(DiagnosticRootSummary {
+            app: sanitize_app_token(&root.app),
+            read_only: root.read_only,
+            has_active_backup,
+            pending_tx_count,
+        });
+    }
+
+    let managed_installs = coordinator
+        .list_managed_installations()
+        .unwrap_or_default()
+        .into_iter()
+        .take(MAX_DIAGNOSTIC_ROOTS)
+        .map(|rec| DiagnosticInstallSummary {
+            app_id: sanitize_app_token(&rec.app_id),
+            kind: format!("{:?}", rec.kind).to_ascii_lowercase(),
+            install_method: format!("{:?}", rec.install_method).to_ascii_lowercase(),
+            version: rec.version,
+            artifact_sha256_prefix: rec.artifact_sha256.chars().take(12).collect(),
+        })
+        .collect();
+
+    let (audit_tail_bytes_read, audit_tail_truncated, recent_audit_events) =
+        read_bounded_audit_tail(coordinator.audit_store.log_path());
+
+    let signature_policy = match coordinator.signature_verifiers.policy() {
+        SignatureVerifierPolicy::Production => "production",
+        SignatureVerifierPolicy::Conservative => "conservative",
+    }
+    .to_string();
+
+    let pinned_apps = ["codex", "claude", "antigravity"]
+        .into_iter()
+        .filter(|app| coordinator.signature_verifiers.has_active_pin(app))
+        .map(str::to_string)
+        .collect();
+
+    DiagnosticReport {
+        schema_version: 1,
+        generated_at: Utc::now().to_rfc3339(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        flavor_id: coordinator.flavor_id.clone(),
+        signature_policy,
+        pinned_apps,
+        operation_snapshot: coordinator.operation_snapshot(),
+        health_status: health.status,
+        health_issues: summarize_health_for_diagnostics(&health),
+        scanned_roots,
+        managed_installs,
+        audit_tail_bytes_read,
+        audit_tail_truncated,
+        recent_audit_events,
+    }
+}
+
+/// Export diagnostics as pretty JSON after an additional defense-in-depth scrubbing pass.
+pub fn export_diagnostics_json(coordinator: &OperationCoordinator) -> Result<String, String> {
+    let report = collect_diagnostics(coordinator);
+    let raw = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    Ok(scrub_diagnostics_text(&raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tx_engine::SharedStateRoot;
+
+    use crate::audit_store::AuditStore;
+    use crate::path_guard::PathGuard;
+
+    #[test]
+    fn diagnostics_enforces_16kib_tail_bound_and_leaks_zero_paths_keys_or_notes() {
+        let base = std::env::temp_dir().join(format!(
+            "cca_diagnostics_privacy_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let secret_user_dir = base.join("Users").join("alice_super_secret").join("Codex");
+        fs::create_dir_all(&secret_user_dir).unwrap();
+
+        let audit_path = base.join("audit.jsonl");
+        let store = AuditStore::open(audit_path.clone());
+
+        // Write >40 KiB of audit records containing sensitive usernames, API keys, URLs, and chat text.
+        let mut raw_jsonl = String::new();
+        for i in 0..160 {
+            let rec = AuditRecord {
+                timestamp: format!("2026-11-24T12:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+                app: "codex".into(),
+                action: "localize".into(),
+                root_id: Some("root-abc".into()),
+                tx_id: Some(format!("tx-{i}")),
+                target_path: format!(
+                    r"C:\Users\alice_super_secret\AppData\Local\Codex\app-{i}.asar"
+                ),
+                before_sha256: Some("0".repeat(64)),
+                after_sha256: Some("f".repeat(64)),
+                backup_path: Some(r"C:\Users\alice_super_secret\backup".into()),
+                files: vec![],
+                note: format!(
+                    "PRIVATE_CHAT_CONTENT_DO_NOT_LEAK sk-live-topsecret-99999 AIzaSySecretKey123456 https://private.relay.internal/v1?key=leak{i}"
+                ),
+            };
+            raw_jsonl.push_str(&serde_json::to_string(&rec).unwrap());
+            raw_jsonl.push('\n');
+        }
+        assert!(raw_jsonl.len() > MAX_AUDIT_TAIL_BYTES * 2);
+        fs::write(&audit_path, raw_jsonl).unwrap();
+
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(base.join("shared")),
+            PathGuard::empty(),
+            store,
+            "community",
+        );
+        coord
+            .path_guard
+            .set_scan(
+                vec![crate::path_guard::DetectedRoot {
+                    app: "codex".into(),
+                    path: secret_user_dir.clone(),
+                    read_only: false,
+                }],
+                vec![],
+            )
+            .unwrap();
+
+        let report = collect_diagnostics(&coord);
+        assert!(report.audit_tail_truncated);
+        assert!(report.audit_tail_bytes_read <= MAX_AUDIT_TAIL_BYTES);
+        assert!(!report.recent_audit_events.is_empty());
+        assert_eq!(report.scanned_roots.len(), 1);
+        assert_eq!(report.scanned_roots[0].app, "codex");
+
+        let json = export_diagnostics_json(&coord).unwrap();
+        for forbidden in [
+            "alice_super_secret",
+            "PRIVATE_CHAT_CONTENT_DO_NOT_LEAK",
+            "sk-live-topsecret-99999",
+            "AIzaSySecretKey123456",
+            "private.relay.internal",
+            "AppData",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "diagnostics leaked forbidden string '{forbidden}':\n{json}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

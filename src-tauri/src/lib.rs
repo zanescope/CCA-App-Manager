@@ -78,6 +78,12 @@ pub fn configure<R: tauri::Runtime>(
             commands::evaluate_quit_policy,
             commands::plan_codex_portable_launch,
             commands::launch_codex_portable,
+            commands::localize_claude,
+            commands::restore_claude_localization,
+            commands::localize_antigravity,
+            commands::restore_antigravity_localization,
+            commands::get_config_health,
+            commands::collect_diagnostics,
         ])
 }
 

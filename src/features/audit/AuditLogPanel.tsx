@@ -4,12 +4,58 @@ import { maskSensitive } from "../../shared/privacy";
 interface AuditLogPanelProps {
   auditLogs: AuditRecord[];
   privacyMode: boolean;
+  exportPreview?: { label: string; content: string } | null;
+  onExportAuditLogs?: (privacyMode: boolean) => Promise<void>;
+  onCollectDiagnostics?: () => Promise<void>;
 }
 
-export function AuditLogPanel({ auditLogs, privacyMode }: AuditLogPanelProps) {
+export function AuditLogPanel({
+  auditLogs,
+  privacyMode,
+  exportPreview,
+  onExportAuditLogs,
+  onCollectDiagnostics,
+}: AuditLogPanelProps) {
   return (
     <section className="card">
-      <h2 className="card-title">本地操作审计日志（SHA-256 留痕）</h2>
+      <div className="card-header">
+        <h2 className="card-title">本地操作审计日志（SHA-256 留痕）</h2>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {onExportAuditLogs && (
+            <button className="btn" onClick={() => void onExportAuditLogs(privacyMode)}>
+              {privacyMode ? "导出脱敏审计 JSON" : "导出审计日志 JSON"}
+            </button>
+          )}
+          {onCollectDiagnostics && (
+            <button className="btn btn-primary" onClick={() => void onCollectDiagnostics()}>
+              复制脱敏诊断包
+            </button>
+          )}
+        </div>
+      </div>
+
+      {exportPreview && (
+        <details open style={{ marginTop: 10, marginBottom: 10 }}>
+          <summary style={{ cursor: "pointer", fontSize: 13 }}>
+            {exportPreview.label}（{exportPreview.content.length} 字符）
+          </summary>
+          <pre
+            className="mono"
+            style={{
+              marginTop: 6,
+              padding: 10,
+              maxHeight: 220,
+              overflow: "auto",
+              fontSize: 12,
+              background: "rgba(128,128,128,0.08)",
+              borderRadius: 6,
+            }}
+          >
+            {maskSensitive(exportPreview.content, privacyMode)}
+          </pre>
+        </details>
+      )}
+
       {auditLogs.length === 0 ? (
         <p className="brand-sub" style={{ marginTop: 8 }}>
           暂无操作记录。执行手动扫描、备份、汉化、还原或模型核验后，这里会实时显示每次操作的文件摘要与结果。

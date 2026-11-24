@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import {
   AllAppsScanReport,
   CodexArchiveInstallResult,
+  ConfigHealthReport,
   ManagedInstallRecord,
   UninstallExecutionReport,
   UninstallSelection,
   executeUninstallPlan,
+  getConfigHealth,
   importLocalCodexArchive,
   listManagedInstallations,
   prepareCodexPortableCopy,
@@ -33,6 +35,7 @@ interface LifecycleDependencies {
 export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: LifecycleDependencies) {
   const [scan, setScan] = useState<AllAppsScanReport | null>(null);
   const [managedInstalls, setManagedInstalls] = useState<ManagedInstallRecord[]>([]);
+  const [configHealth, setConfigHealth] = useState<ConfigHealthReport | null>(null);
   const [scanning, setScanning] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
 
@@ -60,7 +63,8 @@ export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: L
       const [report, managed] = await Promise.all([scanAllApps(manual), listManagedInstallations()]);
       setScan(report);
       setManagedInstalls(managed);
-      await refreshAuditLogs();
+      const [health] = await Promise.all([getConfigHealth(), refreshAuditLogs()]);
+      setConfigHealth(health);
     } catch (err) {
       setStatusMessage(`扫描失败：${String(err)}`);
     } finally {
@@ -163,6 +167,7 @@ export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: L
   return {
     scan,
     managedInstalls,
+    configHealth,
     scanning,
     busyAction,
     archivePath,

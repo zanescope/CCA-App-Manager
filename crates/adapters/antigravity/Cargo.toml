@@ -7,7 +7,9 @@ description = "Pure Antigravity Desktop detector, ASAR layout validator, and mul
 
 [dependencies]
 asar-core = { path = "../../foundation/asar-core" }
+i18n-pack = { path = "../../foundation/i18n-pack" }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]

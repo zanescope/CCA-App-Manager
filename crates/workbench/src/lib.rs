@@ -6,7 +6,9 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod audit_store;
+pub mod config_health;
 pub mod coordinator;
+pub mod diagnostics;
 pub mod operation_guard;
 pub mod path_guard;
 pub mod process_guard;
@@ -15,9 +17,17 @@ pub mod scan;
 pub mod signature_registry;
 pub mod verification;
 
+pub use adapter_antigravity::BrandTitleMode;
 pub use adapter_codex::{
     default_codex_config_path, default_codex_portable_dir, read_current_locale_override,
     CodexPortableCloneReport, CodexPortableLaunchSpec, I18nGateStatus,
+};
+pub use config_health::{
+    inspect_config_health, ConfigHealthIssue, ConfigHealthReport, ConfigHealthStatus,
+    PendingTransactionSummary,
+};
+pub use diagnostics::{
+    collect_diagnostics, export_diagnostics_json, scrub_diagnostics_text, DiagnosticReport,
 };
 pub use electron_state::{
     ConservativeDefaultSignatureVerifier, InstallTargetFiles, OfficialPublisherPin,

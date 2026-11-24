@@ -1,10 +1,15 @@
 import { useState } from "react";
 import {
   AsarSummary,
+  BrandTitleMode,
   createAsarBackup,
   inspectAsarSummary,
   launchCodexPortable,
+  localizeAntigravity,
+  localizeClaude,
   localizeCodex,
+  recoverPendingTransaction,
+  resolveBlockedTransaction,
   restoreAsarBackup,
 } from "../../shared/ipc";
 
@@ -15,6 +20,7 @@ interface LocalizationDependencies {
 
 export function useLocalization({ onStatus: setStatusMessage, refreshAll }: LocalizationDependencies) {
   const [asarPreview, setAsarPreview] = useState<AsarSummary | null>(null);
+  const [antigravityBrandMode, setAntigravityBrandMode] = useState<BrandTitleMode>("english");
 
   async function handleInspectAsar(asarPath: string | null) {
     if (!asarPath) return;
@@ -62,6 +68,35 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
     }
   }
 
+  async function handleLocalizeClaude(asarPath: string | null) {
+    if (!asarPath) return;
+    try {
+      const res = await localizeClaude(asarPath);
+      setStatusMessage(
+        `Claude Desktop 汉化完成：共替换 ${res.totalStats.replacedCount} 处文案，跳过结构陷阱 ${res.totalStats.skippedTrapCount} 处（主包 ${res.patchedPrimaryEntries.length} 文件 / 前端包 ${res.patchedSecondaryEntries.length} 文件）。`,
+      );
+      await refreshAll();
+    } catch (err) {
+      setStatusMessage(`Claude 汉化失败：${String(err)}`);
+    }
+  }
+
+  async function handleLocalizeAntigravity(asarPath: string | null) {
+    if (!asarPath) return;
+    try {
+      const res = await localizeAntigravity(asarPath, {
+        brandTitleMode: antigravityBrandMode,
+        clearCaches: true,
+      });
+      setStatusMessage(
+        `Antigravity 纯 ASAR 汉化完成：入口 ${res.preloadEntryPath}，已加载 ${res.entryCount} 条词库与 ${res.skipSelectorCount} 个内容区隔离选择器，清理缓存 ${res.clearedCacheDirs.length} 处。`,
+      );
+      await refreshAll();
+    } catch (err) {
+      setStatusMessage(`Antigravity 汉化失败：${String(err)}`);
+    }
+  }
+
   async function handleLaunchCodexPortable(installRoot: string | null) {
     if (!installRoot) return;
     try {
@@ -77,13 +112,39 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
     }
   }
 
+  async function handleRecoverPending(app: string, installRoot: string, txId: string) {
+    try {
+      const outcome = await recoverPendingTransaction(app, installRoot, txId);
+      setStatusMessage(`受控恢复完成（${outcome.txId} -> ${outcome.finalState}）：${outcome.detail}`);
+      await refreshAll();
+    } catch (err) {
+      setStatusMessage(`受控恢复失败：${String(err)}`);
+    }
+  }
+
+  async function handleResolveBlocked(installRoot: string, txId: string) {
+    try {
+      await resolveBlockedTransaction(installRoot, txId, "用户已在界面核查现场并确认人工处理");
+      setStatusMessage(`已将阻塞事务 ${txId} 标记为人工处理完成。`);
+      await refreshAll();
+    } catch (err) {
+      setStatusMessage(`标记人工处理失败：${String(err)}`);
+    }
+  }
+
   return {
     asarPreview,
+    antigravityBrandMode,
+    setAntigravityBrandMode,
     handleInspectAsar,
     handleBackup,
     handleRestore,
     handleLocalizeCodex,
+    handleLocalizeClaude,
+    handleLocalizeAntigravity,
     handleLaunchCodexPortable,
+    handleRecoverPending,
+    handleResolveBlocked,
   };
 }
 

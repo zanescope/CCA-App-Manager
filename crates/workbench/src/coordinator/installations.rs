@@ -476,6 +476,25 @@ impl OperationCoordinator {
                 Some(res.locale_detail)
             };
             (res.journal, suffix)
+        } else if target.app == "antigravity" {
+            let res = self.execute_guarded_antigravity_restore(
+                &target,
+                &tx_id,
+                true,
+                None,
+                sig_verifier,
+                probe,
+                crash_point,
+            )?;
+            let suffix = if res.cleared_cache_dirs.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "已清理字节码缓存 {} 处",
+                    res.cleared_cache_dirs.len()
+                ))
+            };
+            (res.journal, suffix)
         } else {
             let j = self.execute_guarded_restore(
                 &target,

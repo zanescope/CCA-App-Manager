@@ -7,11 +7,36 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub mod asar_patch;
+pub use asar_patch::{
+    build_antigravity_asar_patch_plan, render_antigravity_i18n_runtime, upsert_sentinel_block,
+    AntigravityAsarPatchPlan, CCA_I18N_BEGIN, CCA_I18N_END,
+};
+
+/// Allowlisted Electron bytecode/HTTP cache subdirectory names eligible for post-patch cleanup.
+pub const ALLOWED_CACHE_DIR_NAMES: &[&str] = &["Cache", "Code Cache", "GPUCache"];
+
+#[derive(Debug, Error)]
+pub enum AntigravityError {
+    #[error("Antigravity 词库校验失败：{0}")]
+    InvalidPack(String),
+    #[error("目标 app.asar 中未找到 preload.js 入口，已中止注入以防版本不兼容。")]
+    MissingPreloadEntrypoint,
+    #[error("检测到损坏的汉化哨兵块：{0}")]
+    CorruptSentinelBlock(String),
+    #[error("ASAR 解析或打包失败：{0}")]
+    Asar(#[from] asar_core::AsarError),
+}
+
+pub type Result<T> = std::result::Result<T, AntigravityError>;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum BrandTitleMode {
     /// Keep original "Antigravity" title (default).
+    #[default]
     English,
     /// Hide top-left brand text.
     Hidden,
@@ -89,35 +114,54 @@ pub fn probe_antigravity_asar(asar_path: &Path) -> asar_core::Result<Antigravity
     })
 }
 
+fn is_real_non_link_dir(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                meta.is_dir() && (meta.file_attributes() & 0x400 == 0)
+            }
+            #[cfg(not(windows))]
+            {
+                meta.is_dir() && !meta.file_type().is_symlink()
+            }
+        }
+        Err(_) => false,
+    }
+}
+
 /// Discover Electron bytecode/HTTP cache directories (`Cache`, `Code Cache`, `GPUCache`,
-/// and `Partitions/hub-browser-*` sub-caches) under Antigravity user data folders.
+/// and `Partitions/hub-browser-*` sub-caches) under Antigravity user data folders,
+/// strictly skipping symlinks and Windows reparse points.
 pub fn discover_cache_dirs(app_data_roots: &[PathBuf]) -> Vec<PathBuf> {
-    const CACHE_NAMES: &[&str] = &["Cache", "Code Cache", "GPUCache"];
     let mut found = Vec::new();
 
     for root in app_data_roots {
-        if !root.is_dir() {
+        if !is_real_non_link_dir(root) {
             continue;
         }
-        for name in CACHE_NAMES {
+        for name in ALLOWED_CACHE_DIR_NAMES {
             let p = root.join(name);
-            if p.is_dir() {
+            if is_real_non_link_dir(&p) {
                 found.push(p);
             }
         }
         let partitions = root.join("Partitions");
-        if let Ok(entries) = fs::read_dir(&partitions) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("hub-browser-"))
-                {
-                    for name in CACHE_NAMES {
-                        let sub = p.join(name);
-                        if sub.is_dir() {
-                            found.push(sub);
+        if is_real_non_link_dir(&partitions) {
+            if let Ok(entries) = fs::read_dir(&partitions) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if is_real_non_link_dir(&p)
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("hub-browser-"))
+                    {
+                        for name in ALLOWED_CACHE_DIR_NAMES {
+                            let sub = p.join(name);
+                            if is_real_non_link_dir(&sub) {
+                                found.push(sub);
+                            }
                         }
                     }
                 }
@@ -127,7 +171,7 @@ pub fn discover_cache_dirs(app_data_roots: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
-fn default_antigravity_userdata_roots() -> Vec<PathBuf> {
+pub fn default_antigravity_userdata_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(target_os = "windows")]
     if let Ok(appdata) = std::env::var("APPDATA") {

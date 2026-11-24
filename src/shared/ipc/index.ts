@@ -382,6 +382,191 @@ export async function getAuditLogs(): Promise<AuditRecord[]> {
   return invoke<AuditRecord[]>("get_audit_logs");
 }
 
+export async function exportAuditLogs(privacyMode: boolean): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "[]";
+  }
+  return invoke<string>("export_audit_logs", { privacyMode });
+}
+
+export type BrandTitleMode = "english" | "hidden" | "translated";
+
+export interface ClaudeLocalizeResult {
+  primaryStats: {
+    replacedCount: number;
+    alreadyLocalizedCount: number;
+    skippedTrapCount: number;
+  };
+  secondaryStats?: {
+    replacedCount: number;
+    alreadyLocalizedCount: number;
+    skippedTrapCount: number;
+  } | null;
+  totalStats: {
+    replacedCount: number;
+    alreadyLocalizedCount: number;
+    skippedTrapCount: number;
+  };
+  patchedPrimaryEntries: string[];
+  patchedSecondaryEntries: string[];
+  packVersion: string;
+  packSourceKind: string;
+}
+
+export interface AntigravityLocalizeResult {
+  preloadEntryPath: string;
+  brandTitleMode: BrandTitleMode;
+  entryCount: number;
+  skipSelectorCount: number;
+  clearedCacheDirs: string[];
+  skippedCacheDirs: string[];
+  packVersion: string;
+  packSourceKind: string;
+}
+
+export interface AntigravityRestoreResult {
+  clearedCacheDirs: string[];
+  skippedCacheDirs: string[];
+}
+
+export interface RecoveryOutcome {
+  txId: string;
+  finalState: string;
+  rolledBackFiles: number;
+  detail: string;
+}
+
+export type ConfigHealthStatus = "healthy" | "warning" | "degraded";
+
+export interface ConfigHealthIssue {
+  code: string;
+  severity: "error" | "warning" | string;
+  component: string;
+  summary: string;
+  guidance: string;
+  app?: string | null;
+  installRoot?: string | null;
+  txId?: string | null;
+}
+
+export interface PendingTransactionSummary {
+  app: string;
+  installRoot: string;
+  txId: string;
+  action: string;
+  state: string;
+  blockedExternalChange: boolean;
+  updatedAt: string;
+  detail: string;
+}
+
+export interface ConfigHealthReport {
+  checkedAt: string;
+  status: ConfigHealthStatus;
+  issueCount: number;
+  pendingTransactionCount: number;
+  issues: ConfigHealthIssue[];
+  pendingTransactions: PendingTransactionSummary[];
+}
+
+export async function localizeClaude(
+  asarPath: string,
+  options?: { locale?: "zh-CN" | "zh-TW"; overridePackDir?: string },
+): Promise<ClaudeLocalizeResult> {
+  return invoke<ClaudeLocalizeResult>("localize_claude", {
+    asarPath,
+    locale: options?.locale ?? "zh-CN",
+    overridePackDir: options?.overridePackDir ?? null,
+  });
+}
+
+export async function restoreClaudeLocalization(asarPath: string): Promise<unknown> {
+  return invoke("restore_claude_localization", { asarPath });
+}
+
+export async function localizeAntigravity(
+  asarPath: string,
+  options?: {
+    locale?: "zh-CN" | "zh-TW";
+    brandTitleMode?: BrandTitleMode;
+    clearCaches?: boolean;
+    overridePackDir?: string;
+  },
+): Promise<AntigravityLocalizeResult> {
+  return invoke<AntigravityLocalizeResult>("localize_antigravity", {
+    asarPath,
+    locale: options?.locale ?? "zh-CN",
+    brandTitleMode: options?.brandTitleMode ?? "english",
+    clearCaches: options?.clearCaches ?? true,
+    overridePackDir: options?.overridePackDir ?? null,
+  });
+}
+
+export async function restoreAntigravityLocalization(
+  asarPath: string,
+  clearCaches = true,
+): Promise<AntigravityRestoreResult> {
+  return invoke<AntigravityRestoreResult>("restore_antigravity_localization", {
+    asarPath,
+    clearCaches,
+  });
+}
+
+export async function recoverPendingTransaction(
+  app: string,
+  installRoot: string,
+  txId: string,
+): Promise<RecoveryOutcome> {
+  return invoke<RecoveryOutcome>("recover_pending_transaction", {
+    app,
+    installRoot,
+    txId,
+  });
+}
+
+export async function resolveBlockedTransaction(
+  installRoot: string,
+  txId: string,
+  resolutionNote: string,
+): Promise<unknown> {
+  return invoke("resolve_blocked_transaction", {
+    installRoot,
+    txId,
+    resolutionNote,
+  });
+}
+
+export async function getConfigHealth(): Promise<ConfigHealthReport> {
+  if (!isTauriRuntime()) {
+    return {
+      checkedAt: new Date().toISOString(),
+      status: "healthy",
+      issueCount: 0,
+      pendingTransactionCount: 0,
+      issues: [],
+      pendingTransactions: [],
+    };
+  }
+  return invoke<ConfigHealthReport>("get_config_health");
+}
+
+export async function collectDiagnostics(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return JSON.stringify(
+      {
+        schemaVersion: 1,
+        generatedAt: new Date().toISOString(),
+        os: "browser-preview",
+        healthStatus: "healthy",
+        recentAuditEvents: [],
+      },
+      null,
+      2,
+    );
+  }
+  return invoke<string>("collect_diagnostics");
+}
+
 export type OperationPhase =
   | "idle"
   | "preparing"
