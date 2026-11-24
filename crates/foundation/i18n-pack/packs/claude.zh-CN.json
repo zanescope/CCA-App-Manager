@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "app": "claude",
+  "locale": "zh-CN",
+  "packVersion": "0.1.0-builtin",
+  "description": "Claude Desktop 第三方 API 模式离线基线中文词库（严格跳过结构性图标名与键名）",
+  "contentSkipSelectors": [],
+  "entries": [
+    { "key": "menu.new_chat", "source": "New Conversation", "target": "新建对话", "scope": "ui", "staticJs": true },
+    { "key": "menu.check_updates", "source": "Check for Updates...", "target": "检查更新...", "scope": "menu", "staticJs": true },
+    { "key": "menu.quit_claude", "source": "Quit Claude", "target": "退出 Claude", "scope": "menu", "staticJs": true },
+    { "key": "menu.show_claude", "source": "Show Claude", "target": "显示 Claude", "scope": "tray", "staticJs": true },
+    { "key": "menu.open_settings", "source": "Open Settings", "target": "打开设置", "scope": "menu", "staticJs": true },
+    { "key": "menu.developer_tools", "source": "Toggle Developer Tools", "target": "切换开发者工具", "scope": "menu", "staticJs": true },
+    { "key": "ui.start_new_chat", "source": "Start a new chat", "target": "开始新对话", "scope": "ui", "staticJs": true },
+    { "key": "ui.recent_chats", "source": "Recent chats", "target": "最近对话", "scope": "ui", "staticJs": true },
+    { "key": "ui.all_chats", "source": "All chats", "target": "全部对话", "scope": "ui", "staticJs": true },
+    { "key": "ui.api_settings", "source": "API Settings", "target": "API 设置", "scope": "settings", "staticJs": true },
+    { "key": "ui.model_selection", "source": "Select a model", "target": "选择模型", "scope": "ui", "staticJs": true },
+    { "key": "ui.extended_thinking", "source": "Extended thinking", "target": "深度思考", "scope": "ui", "staticJs": true },
+    { "key": "ui.attach_files", "source": "Attach files", "target": "添加附件", "scope": "ui", "staticJs": true },
+    { "key": "ui.copy_response", "source": "Copy response", "target": "复制回复", "scope": "ui", "staticJs": true },
+    { "key": "ui.regenerate", "source": "Regenerate response", "target": "重新生成回复", "scope": "ui", "staticJs": true },
+    { "key": "ui.delete_chat", "source": "Delete conversation", "target": "删除对话", "scope": "ui", "staticJs": true },
+    { "key": "ui.rename_chat", "source": "Rename conversation", "target": "重命名对话", "scope": "ui", "staticJs": true },
+    { "key": "ui.mcp_integrations", "source": "MCP Integrations", "target": "MCP 扩展集成", "scope": "settings", "staticJs": true }
+  ]
+}

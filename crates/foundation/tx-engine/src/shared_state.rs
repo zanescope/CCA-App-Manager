@@ -1,0 +1,354 @@
+//! Cross-process, cross-flavor persistent coordination directory and OS-enforced
+//! exclusive target lock (`TargetLockGuard`) keyed by canonical installation root.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::path::{Component, Path, PathBuf};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+use crate::fs_retry::write_atomic_json;
+use crate::{sha256_hex, Result, TxError};
+
+/// Shared coordination root (`<LocalAppData>/CCA-Shared-State` on Windows,
+/// `~/Library/Application Support/CCA-Shared-State` on macOS — never `Caches`).
+#[derive(Debug, Clone)]
+pub struct SharedStateRoot {
+    base_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LockOwnerMetadata {
+    pub pid: u32,
+    pub flavor_id: String,
+    pub tx_id: String,
+    pub operation: String,
+    pub acquired_at: String,
+    pub install_root: String,
+}
+
+/// OS-enforced exclusive target lock for a canonical physical installation directory.
+/// Automatically releases the kernel handle on drop or process crash.
+pub struct TargetLockGuard {
+    _file: File,
+    root_id: String,
+    install_state_dir: PathBuf,
+    owner_meta_path: PathBuf,
+    install_root: PathBuf,
+    external_files: Vec<PathBuf>,
+    owner: LockOwnerMetadata,
+}
+
+/// A portable, single filesystem component used for transaction and backup identifiers.
+pub fn validate_id(id: &str) -> Result<()> {
+    let stem = id.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || id.starts_with('.')
+        || id.ends_with('.')
+        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit())
+    {
+        return Err(TxError::UnsafePath(format!(
+            "Invalid transaction path component: {id}"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve existing ancestors, including a target that has not yet been created.
+/// Rejects relative paths, `..`, and any symlink or Windows reparse point at the
+/// target or its nearest existing ancestor.
+pub fn checked_path(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(TxError::UnsafePath(path.display().to_string()));
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, Component::CurDir) {
+            clean.push(comp.as_os_str());
+        }
+    }
+    let mut missing = Vec::new();
+    for p in clean.ancestors() {
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                #[cfg(windows)]
+                let linked = {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let linked = meta.file_type().is_symlink();
+                if linked {
+                    return Err(TxError::UnsafePath(format!(
+                        "Linked transaction path: {}",
+                        p.display()
+                    )));
+                }
+                let mut physical = p.canonicalize()?;
+                physical.extend(missing.into_iter().rev());
+                return Ok(physical);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = p.file_name() {
+                    missing.push(name);
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(TxError::UnsafePath(path.display().to_string()))
+}
+
+/// Normalize an installation root path (including targets that do not yet exist)
+/// and derive its deterministic `root_id` SHA-256.
+pub fn canonical_install_root_id(install_root: &Path) -> Result<(PathBuf, String)> {
+    let canonical = checked_path(install_root)?;
+    let normalized = canonical.to_string_lossy().replace('\\', "/");
+    #[cfg(target_os = "windows")]
+    let key_input = normalized.to_ascii_lowercase();
+    #[cfg(not(target_os = "windows"))]
+    let key_input = normalized;
+
+    Ok((canonical, sha256_hex(key_input.as_bytes())))
+}
+
+impl SharedStateRoot {
+    /// Resolve the OS-appropriate persistent cross-flavor shared coordination directory.
+    /// Never uses `~/Library/Caches` on macOS so WAL journals survive cache cleanup.
+    pub fn default_persistent() -> Result<Self> {
+        let base = directories::BaseDirs::new()
+            .ok_or_else(|| TxError::ValidationFailed("无法确定持久化事务目录".into()))?;
+        #[cfg(target_os = "macos")]
+        let root = base.data_dir().join("CCA-Shared-State");
+        #[cfg(not(target_os = "macos"))]
+        let root = base.data_local_dir().join("CCA-Shared-State");
+        Ok(Self { base_dir: root })
+    }
+
+    /// Construct an isolated shared state root (used for unit/integration tests).
+    pub fn with_base_dir(base_dir: PathBuf) -> Self {
+        Self { base_dir }
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    /// Return the per-installation persistent state directory (`<base>/<root_id>`).
+    pub fn install_dir_for(&self, install_root: &Path) -> Result<(String, PathBuf)> {
+        let (_, root_id) = canonical_install_root_id(install_root)?;
+        let dir = self.base_dir.join(&root_id);
+        Ok((root_id, dir))
+    }
+
+    pub fn tx_dir_for(&self, install_state_dir: &Path) -> PathBuf {
+        install_state_dir.join("tx")
+    }
+
+    pub fn backups_dir_for(&self, install_state_dir: &Path) -> PathBuf {
+        install_state_dir.join("backups")
+    }
+
+    /// Acquire an OS-level exclusive non-blocking file lock (`LockFileEx` on Windows, `flock` on Unix)
+    /// for `install_root`. Shared across all processes and all build flavors targeting the same path.
+    pub fn try_acquire_lock(
+        &self,
+        install_root: &Path,
+        flavor_id: &str,
+        tx_id: &str,
+        operation: &str,
+    ) -> Result<TargetLockGuard> {
+        validate_id(tx_id)?;
+        let (canonical, root_id) = canonical_install_root_id(install_root)?;
+        crate::fs_retry::create_synced_directories(&self.base_dir)?;
+        let base = self.base_dir.canonicalize()?;
+        let install_state_dir = checked_path(&base.join(&root_id))?;
+        crate::fs_retry::create_synced_directories(&install_state_dir)?;
+
+        let lock_file_path = install_state_dir.join("target.lock");
+        let owner_meta_path = install_state_dir.join("target.lock.owner.json");
+
+        checked_path(&lock_file_path)?;
+        checked_path(&owner_meta_path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_file_path)?;
+
+        match file.try_lock() {
+            Ok(()) => {
+                let owner = LockOwnerMetadata {
+                    pid: std::process::id(),
+                    flavor_id: flavor_id.to_string(),
+                    tx_id: tx_id.to_string(),
+                    operation: operation.to_string(),
+                    acquired_at: Utc::now().to_rfc3339(),
+                    install_root: canonical.display().to_string(),
+                };
+                // Best-effort atomic owner metadata write for human-readable contention diagnostics.
+                let _ = write_atomic_json(&owner_meta_path, &owner, &format!("lock-{tx_id}"));
+                Ok(TargetLockGuard {
+                    _file: file,
+                    root_id,
+                    install_state_dir,
+                    owner_meta_path,
+                    install_root: canonical,
+                    external_files: Vec::new(),
+                    owner,
+                })
+            }
+            Err(TryLockError::WouldBlock) => {
+                let owner_desc = fs::read_to_string(&owner_meta_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<LockOwnerMetadata>(&s).ok())
+                    .map(|m| {
+                        format!(
+                            "PID {}, flavor={}, op={}, tx={}",
+                            m.pid, m.flavor_id, m.operation, m.tx_id
+                        )
+                    })
+                    .unwrap_or_else(|| "另一进程或发行版实例".to_string());
+                Err(TxError::TargetLocked { owner: owner_desc })
+            }
+            Err(TryLockError::Error(err)) => Err(TxError::Io(err)),
+        }
+    }
+}
+
+impl TargetLockGuard {
+    pub fn allow_external_file(&mut self, trusted_path: &Path) -> Result<()> {
+        self.external_files.push(checked_path(trusted_path)?);
+        Ok(())
+    }
+
+    pub fn validate_target(&self, path: &Path) -> Result<PathBuf> {
+        let normalized = checked_path(path)?;
+        if (normalized != self.install_root
+            && normalized.starts_with(&self.install_root)
+            && !normalized.starts_with(&self.install_state_dir))
+            || self.external_files.contains(&normalized)
+        {
+            Ok(normalized)
+        } else {
+            Err(TxError::UnsafePath(format!(
+                "Target outside locked installation: {}",
+                path.display()
+            )))
+        }
+    }
+
+    pub fn root_id(&self) -> &str {
+        &self.root_id
+    }
+
+    pub fn install_root(&self) -> &Path {
+        &self.install_root
+    }
+
+    pub fn install_state_dir(&self) -> &Path {
+        &self.install_state_dir
+    }
+
+    pub fn tx_dir(&self) -> PathBuf {
+        self.install_state_dir.join("tx")
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.install_state_dir.join("backups")
+    }
+
+    pub fn owner(&self) -> &LockOwnerMetadata {
+        &self.owner
+    }
+}
+
+impl Drop for TargetLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.owner_meta_path);
+        // Kernel lock on `self._file` releases automatically when handle closes.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_flavor_target_lock_enforces_mutual_exclusion_and_releases_on_drop() {
+        let base = std::env::temp_dir().join("cca_m1_target_lock_test");
+        let _ = fs::remove_dir_all(&base);
+        let install_root = base.join("CodexPortable");
+        fs::create_dir_all(&install_root).unwrap();
+
+        let shared = SharedStateRoot::with_base_dir(base.join("shared_state"));
+        let guard_community = shared
+            .try_acquire_lock(&install_root, "community", "tx-1", "localize")
+            .expect("first lock should succeed");
+
+        // Second flavor targeting the exact same directory must be rejected with clear owner info.
+        let err = shared
+            .try_acquire_lock(&install_root, "custom-edition", "tx-2", "restore")
+            .err()
+            .expect("second concurrent lock must fail");
+        match err {
+            TxError::TargetLocked { owner } => {
+                assert!(owner.contains("community"));
+                assert!(owner.contains("tx-1"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // Release lock -> second flavor can now acquire cleanly.
+        drop(guard_community);
+        let guard_custom = shared
+            .try_acquire_lock(&install_root, "custom-edition", "tx-2", "restore")
+            .expect("lock after release should succeed");
+        assert_eq!(guard_custom.owner().flavor_id, "custom-edition");
+
+        drop(guard_custom);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lock_before_directory_creation_matches_root_id_after_creation() {
+        let base =
+            std::env::temp_dir().join(format!("cca_lock_before_create_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let future_dir = base.join("pending-install").join("CodexPortable");
+        assert!(!future_dir.exists());
+
+        let shared = SharedStateRoot::with_base_dir(base.join("shared_state"));
+        let guard_before = shared
+            .try_acquire_lock(&future_dir, "community", "tx-first", "install")
+            .expect("lock before creation should succeed");
+        let root_id_before = guard_before.root_id().to_string();
+
+        fs::create_dir_all(&future_dir).unwrap();
+        let (_, root_id_after) = canonical_install_root_id(&future_dir).unwrap();
+        assert_eq!(root_id_before, root_id_after);
+
+        // Second caller on the now-existing directory MUST hit the exact same lock!
+        let err = shared
+            .try_acquire_lock(&future_dir, "custom-edition", "tx-second", "install")
+            .err()
+            .expect("lock after creation must contend with pre-creation lock");
+        assert!(matches!(err, TxError::TargetLocked { .. }));
+
+        drop(guard_before);
+        let _ = fs::remove_dir_all(&base);
+    }
+}

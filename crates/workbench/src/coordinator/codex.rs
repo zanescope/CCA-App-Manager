@@ -1,0 +1,998 @@
+//! Codex localization and conflict-aware configuration use cases.
+
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLocalizeOptions {
+    pub locale: PackLocale,
+    pub override_pack_dir: Option<PathBuf>,
+    pub force_locale_override: bool,
+    pub patch_config_toml: bool,
+}
+
+impl Default for CodexLocalizeOptions {
+    fn default() -> Self {
+        Self {
+            locale: PackLocale::ZhCn,
+            override_pack_dir: None,
+            force_locale_override: false,
+            patch_config_toml: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodexLocaleUpdateStatus {
+    Applied,
+    AlreadyApplied,
+    SkippedUserModified,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLocalizeResult {
+    pub patch: VersionedPatchResult,
+    pub i18n_gate: I18nGateResult,
+    pub menu_stats: JsLiteralPatchStats,
+    pub pack_version: String,
+    pub pack_source_kind: String,
+    pub locale_status: CodexLocaleUpdateStatus,
+    pub locale_detail: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodexLocaleRevertStatus {
+    Reverted,
+    AlreadyAbsent,
+    ConflictPreserved,
+    NoPatchRecorded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexRestoreResult {
+    pub journal: TxJournal,
+    pub locale_status: CodexLocaleRevertStatus,
+    pub locale_detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveSharedTxClaim {
+    schema_version: u32,
+    owner_root_id: String,
+    owner_install_root: String,
+    tx_id: String,
+    app: String,
+    operation: String,
+}
+
+fn shared_claim_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("active-shared-tx.json")
+}
+
+fn is_journal_fully_finalized(journal: &TxJournal) -> bool {
+    journal.state.is_terminal()
+        && journal.audit_committed
+        && journal.temp_cleaned
+        && (journal.state != TxState::Committed
+            || journal.backup_state_synced
+            || journal.post_commit_patched_hashes.is_none())
+}
+
+impl OperationCoordinator {
+    /// Deterministic cross-flavor persistent path for a Codex `config.toml`'s immutable
+    /// first-write `LocaleFieldPatch` record (`<shared_state>/codex-locale/<sha256>.json`).
+    pub fn codex_locale_patch_path(&self, config_path: &Path) -> Result<PathBuf, String> {
+        let normalized_cfg = self.path_guard.validate_allowed(config_path)?;
+        let mut key = normalized_cfg.to_string_lossy().replace('\\', "/");
+        #[cfg(target_os = "windows")]
+        {
+            key = key.to_ascii_lowercase();
+        }
+        let cfg_id = sha256_hex(key.as_bytes());
+        let base =
+            tx_engine::checked_path(self.shared_state.base_dir()).map_err(|e| e.to_string())?;
+        Ok(base.join("codex-locale").join(format!("{cfg_id}.json")))
+    }
+    pub(super) fn authorize_codex_external_files(
+        &self,
+        lock: &mut TargetLockGuard,
+        app: &str,
+    ) -> Result<Option<(PathBuf, PathBuf)>, String> {
+        if app != "codex" {
+            return Ok(None);
+        }
+        let Some(raw_cfg) = self.codex_config_path.as_ref() else {
+            return Ok(None);
+        };
+        let cfg = self.path_guard.validate_allowed(raw_cfg)?;
+        let patch_path = self.codex_locale_patch_path(&cfg)?;
+        lock.allow_external_file(&cfg).map_err(|e| e.to_string())?;
+        lock.allow_external_file(&patch_path)
+            .map_err(|e| e.to_string())?;
+        Ok(Some((cfg, patch_path)))
+    }
+    pub(super) fn read_utf8_with_sha_if_exists(
+        path: &Path,
+    ) -> Result<Option<(String, String)>, String> {
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let sha = sha256_hex(&bytes);
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("{} 不是有效的 UTF-8 文本文件，已拒绝修改。", path.display()))?;
+        Ok(Some((text, sha)))
+    }
+    /// Acquire the installation target lock FIRST and, for Codex operations sharing a
+    /// `config.toml`, immediately acquire the shared config directory lock SECOND (even when
+    /// the config parent directory does not yet exist on disk).
+    pub(super) fn acquire_install_and_shared_locks(
+        &self,
+        app: &str,
+        install_root: &Path,
+        tx_id: &str,
+        operation: &str,
+    ) -> Result<GuardedTargetLocks, String> {
+        let mut install = self
+            .shared_state
+            .try_acquire_lock(install_root, &self.flavor_id, tx_id, operation)
+            .map_err(|e| e.to_string())?;
+        let codex_external_files = self.authorize_codex_external_files(&mut install, app)?;
+        let codex_config = if let Some((ref cfg_path, ref patch_path)) = codex_external_files {
+            if let Some(mut cfg_lock) =
+                self.try_acquire_codex_config_lock(install_root, cfg_path, tx_id, operation)?
+            {
+                cfg_lock
+                    .allow_external_file(cfg_path)
+                    .map_err(|e| e.to_string())?;
+                cfg_lock
+                    .allow_external_file(patch_path)
+                    .map_err(|e| e.to_string())?;
+                Some(cfg_lock)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(GuardedTargetLocks {
+            install,
+            codex_config,
+            codex_external_files,
+        })
+    }
+
+    /// Reconcile any terminal or interrupted `uninstall-locale-revert` WAL transaction stored
+    /// directly under the shared Codex config directory lock (`CODEX_HOME`).
+    ///
+    /// Guarantees that if installation A crashed mid-`uninstall-locale-revert` (after reverting
+    /// `config.toml` and BEFORE deleting `LocaleFieldPatch`), ANY installation (A retrying OR B
+    /// reading/modifying shared `config.toml`) immediately recovers that `Committing` WAL back
+    /// to a consistent state under the shared config lock — or explicitly blocks if external
+    /// modification or another unresolved transaction is present!
+    pub(super) fn reconcile_shared_codex_config_wal_under_lock(
+        &self,
+        cfg_lock: &TargetLockGuard,
+        allow_self_tx_id: Option<&str>,
+        block_other_unresolved: bool,
+        probe: Option<&dyn ProcessProbe>,
+    ) -> Result<bool, String> {
+        let inspection = reread_and_finalize_under_lock(cfg_lock, &self.audit_store)
+            .map_err(|e| e.to_string())?;
+        let mut recovered_any = false;
+        for jrn in inspection.unresolved_journals {
+            if allow_self_tx_id == Some(jrn.tx_id.as_str()) {
+                continue;
+            }
+            if jrn.action == "uninstall-locale-revert" {
+                // Enforce ProcessGuard BEFORE ANY non-terminal WAL rollback mutates `config.toml`
+                // or transitions the journal out of `Committing` (docs/design/transactions.md)!
+                match probe {
+                    Some(p) => {
+                        let proc_report = check_app_processes_with_probe("codex", p);
+                        if proc_report.blocking {
+                            return Err(proc_report.guidance);
+                        }
+                    }
+                    None => {
+                        return Err(format!(
+                            "共享配置目录存在尚未恢复的语言配置卸载事务 {}（{:?}），请先完全退出 Codex 客户端并执行恢复或重试卸载。",
+                            jrn.tx_id, jrn.state
+                        ));
+                    }
+                }
+                let _ = recover_journal_under_lock(
+                    cfg_lock,
+                    &jrn.tx_id,
+                    &self.audit_store,
+                    &|p| self.validate_recovery_path("codex", &jrn.tx_id, p),
+                    CrashPoint::None,
+                )
+                .map_err(|e| e.to_string())?;
+                recovered_any = true;
+            } else if block_other_unresolved {
+                return Err(format!(
+                    "共享配置目录存在尚未解决的历史事务 {}（{:?}），已阻止读取或修改共享语言配置；请先完成恢复。",
+                    jrn.tx_id, jrn.state
+                ));
+            }
+        }
+        Ok(recovered_any)
+    }
+
+    /// Inspect `active-shared-tx.json` AND any WAL stored under the held shared Codex config lock
+    /// so that a second Codex installation NEVER reads or modifies `config.toml` / `LocaleFieldPatch`
+    /// while another installation has an unrecovered or unfinalized shared-config transaction.
+    pub(super) fn check_and_reconcile_shared_codex_claim(
+        &self,
+        locks: &GuardedTargetLocks,
+        allow_self_tx_id: Option<&str>,
+        probe: Option<&dyn ProcessProbe>,
+    ) -> Result<(), String> {
+        if let Some(claim_state_dir) = locks.shared_claim_state_dir() {
+            let claim_path = shared_claim_path(claim_state_dir);
+            if claim_path.try_exists().map_err(|e| e.to_string())? {
+                let raw = fs::read(&claim_path)
+                    .map_err(|e| format!("读取共享配置事务记录失败，已阻止写入：{e}"))?;
+                let claim: ActiveSharedTxClaim = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("共享配置目录存在损坏的事务记录，已阻止写入：{e}"))?;
+                tx_engine::validate_id(&claim.owner_root_id).map_err(|e| e.to_string())?;
+                tx_engine::validate_id(&claim.tx_id).map_err(|e| e.to_string())?;
+
+                let same_owner = claim.owner_root_id == locks.install.root_id();
+                if !(same_owner && allow_self_tx_id == Some(claim.tx_id.as_str())) {
+                    let owner_tx_dir = self
+                        .shared_state
+                        .base_dir()
+                        .join(&claim.owner_root_id)
+                        .join("tx")
+                        .join(&claim.tx_id);
+                    let owner_jrn_path = owner_tx_dir.join("tx-journal.json");
+
+                    if !owner_tx_dir.try_exists().map_err(|e| e.to_string())? {
+                        // Crashed after writing claim, BEFORE creating the tx directory (zero disk writes).
+                        let _ = tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path));
+                    } else if !owner_jrn_path.try_exists().map_err(|e| e.to_string())? {
+                        return Err(format!(
+                            "另一 Codex 安装目录（{}）存在异常未完成的共享配置事务 {}（缺少事务日志），已阻止修改共享配置；请先对该安装目录执行恢复或人工处理。",
+                            claim.owner_install_root, claim.tx_id
+                        ));
+                    } else {
+                        let jrn_raw = fs::read(&owner_jrn_path).map_err(|e| {
+                            format!(
+                                "无法读取关联安装目录的共享配置事务日志 {}，已阻止写入：{e}",
+                                claim.tx_id
+                            )
+                        })?;
+                        let journal: TxJournal = serde_json::from_slice(&jrn_raw).map_err(|e| {
+                            format!(
+                                "关联安装目录的共享配置事务日志 {} 已损坏，已阻止写入：{e}",
+                                claim.tx_id
+                            )
+                        })?;
+
+                        if is_journal_fully_finalized(&journal) {
+                            let _ = tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path));
+                        } else if same_owner {
+                            return Err(format!(
+                                "当前安装目录存在尚未恢复或未收尾的共享配置事务 {}（{:?}），请先执行受控恢复。",
+                                claim.tx_id, journal.state
+                            ));
+                        } else {
+                            return Err(format!(
+                                "另一 Codex 安装目录（{}）存在尚未恢复或未收尾的共享配置事务 {}（{:?}），已阻止修改共享配置；请先对该安装目录执行受控恢复。",
+                                claim.owner_install_root, claim.tx_id, journal.state
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref cfg_lock) = locks.codex_config {
+            let _ = self.reconcile_shared_codex_config_wal_under_lock(
+                cfg_lock,
+                allow_self_tx_id,
+                true,
+                probe,
+            )?;
+        } else if locks.codex_external_files.is_some() {
+            let _ = self.reconcile_shared_codex_config_wal_under_lock(
+                &locks.install,
+                allow_self_tx_id,
+                false,
+                probe,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn record_shared_codex_claim(
+        &self,
+        locks: &GuardedTargetLocks,
+        tx_id: &str,
+        operation: &str,
+    ) -> Result<(), String> {
+        let Some(claim_state_dir) = locks.shared_claim_state_dir() else {
+            return Ok(());
+        };
+        let claim = ActiveSharedTxClaim {
+            schema_version: 1,
+            owner_root_id: locks.install.root_id().to_string(),
+            owner_install_root: locks.install.install_root().display().to_string(),
+            tx_id: tx_id.to_string(),
+            app: "codex".into(),
+            operation: operation.to_string(),
+        };
+        tx_engine::write_atomic_json(
+            &shared_claim_path(claim_state_dir),
+            &claim,
+            &format!("claim-{tx_id}"),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn clear_shared_codex_claim_if_safe(&self, locks: &GuardedTargetLocks, tx_id: &str) {
+        let Some(claim_state_dir) = locks.shared_claim_state_dir() else {
+            return;
+        };
+        let claim_path = shared_claim_path(claim_state_dir);
+        let Ok(raw) = fs::read(&claim_path) else {
+            return;
+        };
+        let Ok(claim) = serde_json::from_slice::<ActiveSharedTxClaim>(&raw) else {
+            return;
+        };
+        if claim.owner_root_id != locks.install.root_id() || claim.tx_id != tx_id {
+            return;
+        }
+        let tx_dir = locks.install.tx_dir().join(tx_id);
+        let can_clear = match tx_dir.try_exists() {
+            Ok(false) => true,
+            Ok(true) => load_journal_under_lock(&locks.install, tx_id)
+                .map(|j| is_journal_fully_finalized(&j))
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        if can_clear {
+            let _ = tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path));
+        }
+    }
+    pub(super) fn try_acquire_codex_config_lock(
+        &self,
+        install_root: &Path,
+        cfg_path: &Path,
+        tx_id: &str,
+        operation: &str,
+    ) -> Result<Option<TargetLockGuard>, String> {
+        let Some(cfg_parent) = cfg_path.parent() else {
+            return Ok(None);
+        };
+        let (_, install_id) =
+            tx_engine::canonical_install_root_id(install_root).map_err(|e| e.to_string())?;
+        let (_, cfg_id) =
+            tx_engine::canonical_install_root_id(cfg_parent).map_err(|e| e.to_string())?;
+        if install_id == cfg_id {
+            return Ok(None);
+        }
+        self.shared_state
+            .try_acquire_lock(cfg_parent, &self.flavor_id, tx_id, operation)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+    /// M2.1: Full guarded Codex Desktop localization transaction:
+    /// `PathGuard` -> `TargetLock` -> lock-inner re-read -> `ProcessGuard` -> verified `i18n-pack`
+    /// -> `enable_i18n` ambiguity guard + lexically safe JS menu patch -> `Codex.exe` 64B hash sync
+    /// -> `toml_edit` `LocaleFieldPatch` bidirectional conflict-checked edit -> WAL commit & audit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_guarded_codex_localize(
+        &self,
+        target: &InstallTargetFiles,
+        options: &CodexLocalizeOptions,
+        tx_id: &str,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        crash_point: CrashPoint,
+    ) -> Result<CodexLocalizeResult, String> {
+        if target.app != "codex" {
+            return Err("execute_guarded_codex_localize 仅适用于 Codex 安装目标。".into());
+        }
+        self.validate_target_paths(target)?;
+        self.ensure_writable_installation(target)?;
+        if let Some(dir) = &options.override_pack_dir {
+            let _ = self.path_guard.validate_allowed(dir)?;
+        }
+
+        let locks = self.acquire_install_and_shared_locks(
+            "codex",
+            &target.install_root,
+            tx_id,
+            "localize",
+        )?;
+        let lock = &locks.install;
+        let external_codex_files = locks.codex_external_files.clone();
+
+        // Lock-inner re-read & post-terminal finalization, plus cross-install shared-config check.
+        let mut inspection =
+            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+        self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
+        if inspection
+            .unresolved_journals
+            .iter()
+            .any(|j| j.action == "uninstall-locale-revert")
+        {
+            inspection = reread_and_finalize_under_lock(lock, &self.audit_store)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(blocking) = inspection.unresolved_journals.first() {
+            return Err(format!(
+                "存在未解决事务 {}（{:?}），已阻止 Codex 汉化；请先执行受控恢复。",
+                blocking.tx_id, blocking.state
+            ));
+        }
+
+        let proc_report = check_app_processes_with_probe("codex", probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+
+        // Complete any interrupted portable directory publish (both M2.1 `portable-staging.json`
+        // and M2.2-L `dir-publish.json`) before reading/patching the directory, refreshing target
+        // paths in case recovery rolled back or restored a different flat/nested layout.
+        let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
+        let target_owned = Self::apply_recovered_codex_target(target, recovery);
+        let target = &target_owned;
+
+        // Load verified i18n pack (builtin or SHA-256 verified override + lint gate).
+        let (pack, pack_source_kind) = resolve_pack(
+            options.override_pack_dir.as_deref(),
+            TargetApp::Codex,
+            options.locale,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Build Codex ASAR patch plan BEFORE touching disk (aborts on enable_i18n ambiguity!).
+        let primary_bytes = fs::read(&target.primary_asar).map_err(|e| e.to_string())?;
+        let plan = build_codex_asar_patch_spec(&primary_bytes, &pack).map_err(|e| e.to_string())?;
+
+        // Plan semantic `toml_edit` `config.toml` update + immutable `LocaleFieldPatch` baseline,
+        // binding exact pre-plan SHA-256 hashes to defeat any TOCTOU concurrent config edit!
+        let mut extra_writes: Vec<StagedFileWrite> = Vec::new();
+        let mut extra_expected_before: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let (locale_status, locale_detail) = if options.patch_config_toml {
+            if let Some((cfg_path, patch_path)) = external_codex_files {
+                let current_cfg = Self::read_utf8_with_sha_if_exists(&cfg_path)?;
+                let current_text = current_cfg.as_ref().map(|(t, _)| t.as_str());
+                let current_cfg_sha = current_cfg.as_ref().map(|(_, s)| s.clone());
+
+                let (existing_patch, current_patch_sha): (
+                    Option<LocaleFieldPatch>,
+                    Option<String>,
+                ) = if patch_path.is_file() {
+                    let raw = fs::read(&patch_path).map_err(|e| e.to_string())?;
+                    let sha = sha256_hex(&raw);
+                    let parsed = serde_json::from_slice(&raw)
+                        .map_err(|e| format!("解析既有 LocaleFieldPatch 失败: {e}"))?;
+                    (Some(parsed), Some(sha))
+                } else {
+                    (None, None)
+                };
+
+                match plan_apply_locale_override(
+                    &cfg_path,
+                    current_text,
+                    existing_patch.as_ref(),
+                    options.locale.as_str(),
+                    options.force_locale_override,
+                )
+                .map_err(|e| e.to_string())?
+                {
+                    LocaleApplyPlan::Apply {
+                        new_config_bytes,
+                        patch_to_persist,
+                        written_value,
+                        ..
+                    } => {
+                        extra_expected_before.insert("codex_config".into(), current_cfg_sha);
+                        extra_writes.push(StagedFileWrite {
+                            role: "codex_config".into(),
+                            target_path: cfg_path,
+                            new_bytes: Some(new_config_bytes),
+                        });
+                        if let Some(patch_record) = patch_to_persist {
+                            let bytes = serde_json::to_vec_pretty(&patch_record)
+                                .map_err(|e| e.to_string())?;
+                            extra_expected_before
+                                .insert("codex_locale_patch".into(), current_patch_sha);
+                            extra_writes.push(StagedFileWrite {
+                                role: "codex_locale_patch".into(),
+                                target_path: patch_path,
+                                new_bytes: Some(bytes),
+                            });
+                        }
+                        (
+                            CodexLocaleUpdateStatus::Applied,
+                            format!("已语义写入 config.toml desktop.localeOverride = \"{written_value}\""),
+                        )
+                    }
+                    LocaleApplyPlan::NoOpAlreadyApplied { written_value } => (
+                        CodexLocaleUpdateStatus::AlreadyApplied,
+                        format!("config.toml 已设置 desktop.localeOverride = \"{written_value}\"，保持首次基线不变"),
+                    ),
+                    LocaleApplyPlan::SkippedUserModified {
+                        current_value,
+                        expected_written_value,
+                    } => (
+                        CodexLocaleUpdateStatus::SkippedUserModified,
+                        format!(
+                            "检测到用户已手动将 config.toml 中 desktop.localeOverride 修改为 {:?}（原写入值 {:?}），已跳过覆盖并保留首次基线",
+                            current_value, expected_written_value
+                        ),
+                    ),
+                }
+            } else {
+                (
+                    CodexLocaleUpdateStatus::Disabled,
+                    "未配置 config.toml 路径，已跳过语言配置写入".into(),
+                )
+            }
+        } else {
+            (
+                CodexLocaleUpdateStatus::Disabled,
+                "已按选项跳过 config.toml 语言配置写入".into(),
+            )
+        };
+
+        let note = format!(
+            "Codex 汉化（词库 {} / {}，enable_i18n={:?}，菜单替换 {} 处，跳过结构陷阱 {} 处）；{}",
+            plan.pack_version,
+            pack_source_kind,
+            plan.i18n_gate.status,
+            plan.menu_stats.replaced_count,
+            plan.menu_stats.skipped_trap_count,
+            locale_detail
+        );
+
+        // True idempotent zero-rewrite fast path: when ASAR already matches target patch AND
+        // config.toml needs zero writes AND baseline is already verified `PatchedByCca` with intact
+        // `BackupSet`, avoid rewriting large binaries while still persisting an audited no-op record.
+        if plan.spec.is_empty() && extra_writes.is_empty() && crash_point == CrashPoint::None {
+            let backups_dir = lock.backups_dir();
+            let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
+                .map_err(|e| self.baseline_error(lock, target, e))?;
+            if classification.state == InstallBaselineState::PatchedByCca {
+                let active_backup = classification
+                    .active_backup
+                    .as_ref()
+                    .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
+                electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
+                    .map_err(|e| self.baseline_error(lock, target, e))?;
+                let primary_sha = classification
+                    .current_file_hashes
+                    .get("primary_asar")
+                    .cloned();
+                let header_sha = classification
+                    .current_header_hashes
+                    .get("primary_asar")
+                    .cloned()
+                    .unwrap_or_default();
+                let now = chrono::Utc::now().to_rfc3339();
+                self.audit_store.try_push(AuditRecord {
+                    timestamp: now.clone(),
+                    app: "codex".into(),
+                    action: "localize".into(),
+                    root_id: Some(lock.root_id().to_string()),
+                    tx_id: Some(tx_id.to_string()),
+                    target_path: target.primary_asar.display().to_string(),
+                    before_sha256: primary_sha.clone(),
+                    after_sha256: primary_sha,
+                    backup_path: None,
+                    files: vec![],
+                    note: format!("幂等复核通过（零字节重写）；{note}"),
+                })?;
+                let noop_journal = TxJournal {
+                    schema_version: 1,
+                    tx_id: tx_id.to_string(),
+                    root_id: lock.root_id().to_string(),
+                    app: "codex".into(),
+                    action: "localize".into(),
+                    flavor_id: self.flavor_id.clone(),
+                    state: TxState::Committed,
+                    audit_committed: true,
+                    temp_cleaned: true,
+                    backup_state_synced: true,
+                    post_commit_patched_hashes: None,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    note,
+                    block_reason: None,
+                    files: vec![],
+                };
+                return Ok(CodexLocalizeResult {
+                    patch: VersionedPatchResult {
+                        tx_id: tx_id.to_string(),
+                        baseline_state_before: classification.state,
+                        backup_id: active_backup.backup_id.clone(),
+                        baseline_provenance: active_backup.baseline_provenance,
+                        new_primary_header_sha256: header_sha,
+                        replaced_count: 0,
+                        inserted_count: 0,
+                        journal: noop_journal,
+                    },
+                    i18n_gate: plan.i18n_gate,
+                    menu_stats: plan.menu_stats,
+                    pack_version: plan.pack_version,
+                    pack_source_kind,
+                    locale_status,
+                    locale_detail,
+                });
+            }
+        }
+
+        if !extra_writes.is_empty() {
+            self.record_shared_codex_claim(&locks, tx_id, "localize")?;
+        }
+
+        let patch_result = execute_versioned_asar_patch_with_expected_extras(
+            lock,
+            target,
+            &plan.spec,
+            None,
+            &extra_writes,
+            Some(&extra_expected_before),
+            tx_id,
+            &self.flavor_id,
+            &note,
+            sig_verifier,
+            &self.audit_store,
+            crash_point,
+        )
+        .map_err(|e| self.baseline_error(lock, target, e));
+
+        if !extra_writes.is_empty() {
+            self.clear_shared_codex_claim_if_safe(&locks, tx_id);
+        }
+        let patch = patch_result?;
+
+        Ok(CodexLocalizeResult {
+            patch,
+            i18n_gate: plan.i18n_gate,
+            menu_stats: plan.menu_stats,
+            pack_version: plan.pack_version,
+            pack_source_kind,
+            locale_status,
+            locale_detail,
+        })
+    }
+    /// M2.1: Full guarded Codex Desktop restore transaction combining:
+    /// - Version-bound `BackupSet` atomic restore of `app.asar` + `Codex.exe`
+    /// - Field-level conflict-checked `toml_edit` undo of `config.toml` (`LocaleFieldPatch`)
+    ///   preserving 100% of user-added models/providers/projects/comments and preserving any
+    ///   user-edited `desktop.localeOverride` (e.g. `"ja-JP"`) on conflict.
+    pub fn execute_guarded_codex_restore(
+        &self,
+        target: &InstallTargetFiles,
+        tx_id: &str,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        crash_point: CrashPoint,
+    ) -> Result<CodexRestoreResult, String> {
+        if target.app != "codex" {
+            return Err("execute_guarded_codex_restore 仅适用于 Codex 安装目标。".into());
+        }
+        self.validate_target_paths(target)?;
+        self.ensure_writable_installation(target)?;
+
+        let locks =
+            self.acquire_install_and_shared_locks("codex", &target.install_root, tx_id, "restore")?;
+        let lock = &locks.install;
+        let external_codex_files = locks.codex_external_files.clone();
+
+        let mut inspection =
+            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+        self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
+        if inspection
+            .unresolved_journals
+            .iter()
+            .any(|j| j.action == "uninstall-locale-revert")
+        {
+            inspection = reread_and_finalize_under_lock(lock, &self.audit_store)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(blocking) = inspection.unresolved_journals.first() {
+            return Err(format!(
+                "存在未解决事务 {}（{:?}），已阻止 Codex 还原；请先执行受控恢复。",
+                blocking.tx_id, blocking.state
+            ));
+        }
+
+        let proc_report = check_app_processes_with_probe("codex", probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+
+        let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
+        let target_owned = Self::apply_recovered_codex_target(target, recovery);
+        let target = &target_owned;
+
+        let mut extra_writes: Vec<StagedFileWrite> = Vec::new();
+        let mut extra_expected_before: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut preserved_conflict_cfg: Option<PathBuf> = None;
+
+        let (locale_status, locale_detail) = if let Some((cfg_path, patch_path)) =
+            external_codex_files
+        {
+            if patch_path.is_file() {
+                let raw_patch = fs::read(&patch_path).map_err(|e| e.to_string())?;
+                let patch_sha = sha256_hex(&raw_patch);
+                let existing_patch: LocaleFieldPatch = serde_json::from_slice(&raw_patch)
+                    .map_err(|e| format!("解析既有 LocaleFieldPatch 失败: {e}"))?;
+                let current_cfg = Self::read_utf8_with_sha_if_exists(&cfg_path)?;
+                let current_text = current_cfg.as_ref().map(|(t, _)| t.as_str());
+                let current_cfg_sha = current_cfg.as_ref().map(|(_, s)| s.clone());
+
+                match plan_revert_locale_override(current_text, &existing_patch)
+                    .map_err(|e| e.to_string())?
+                {
+                    LocaleRevertPlan::RevertConfig {
+                        new_config_bytes,
+                        remove_patch_state,
+                        restored_value,
+                    } => {
+                        extra_expected_before.insert("codex_config".into(), current_cfg_sha);
+                        extra_writes.push(StagedFileWrite {
+                            role: "codex_config".into(),
+                            target_path: cfg_path,
+                            new_bytes: new_config_bytes,
+                        });
+                        if remove_patch_state {
+                            extra_expected_before
+                                .insert("codex_locale_patch".into(), Some(patch_sha));
+                            extra_writes.push(StagedFileWrite {
+                                role: "codex_locale_patch".into(),
+                                target_path: patch_path,
+                                new_bytes: None,
+                            });
+                        }
+                        let detail = match restored_value {
+                            Some(v) => {
+                                format!("已按字段级撤销将 desktop.localeOverride 恢复为 \"{v}\"")
+                            }
+                            None => "已按字段级撤销移除 desktop.localeOverride（保留用户其余配置）"
+                                .into(),
+                        };
+                        (CodexLocaleRevertStatus::Reverted, detail)
+                    }
+                    LocaleRevertPlan::CleanAlreadyAbsent { remove_patch_state } => {
+                        if remove_patch_state {
+                            extra_expected_before
+                                .insert("codex_locale_patch".into(), Some(patch_sha));
+                            extra_writes.push(StagedFileWrite {
+                                role: "codex_locale_patch".into(),
+                                target_path: patch_path,
+                                new_bytes: None,
+                            });
+                        }
+                        (
+                            CodexLocaleRevertStatus::AlreadyAbsent,
+                            "config.toml 已不存在且原本不存在，已清理 LocaleFieldPatch 状态".into(),
+                        )
+                    }
+                    LocaleRevertPlan::ConflictPreserved { reason, .. } => {
+                        preserved_conflict_cfg = Some(cfg_path);
+                        (CodexLocaleRevertStatus::ConflictPreserved, reason)
+                    }
+                }
+            } else {
+                (
+                    CodexLocaleRevertStatus::NoPatchRecorded,
+                    "未记录 LocaleFieldPatch，仅还原版本绑定二进制文件".into(),
+                )
+            }
+        } else {
+            (
+                CodexLocaleRevertStatus::NoPatchRecorded,
+                "未配置 config.toml 路径，仅还原版本绑定二进制文件".into(),
+            )
+        };
+
+        if !extra_writes.is_empty() {
+            self.record_shared_codex_claim(&locks, tx_id, "restore")?;
+        }
+
+        let restore_result = execute_versioned_restore_with_expected_extras(
+            lock,
+            target,
+            &extra_writes,
+            Some(&extra_expected_before),
+            tx_id,
+            &self.flavor_id,
+            sig_verifier,
+            &self.audit_store,
+            crash_point,
+        )
+        .map_err(|e| self.baseline_error(lock, target, e));
+
+        if !extra_writes.is_empty() {
+            self.clear_shared_codex_claim_if_safe(&locks, tx_id);
+        }
+        let journal = restore_result?;
+
+        if locale_status == CodexLocaleRevertStatus::ConflictPreserved {
+            if let Some(cfg_path) = preserved_conflict_cfg {
+                self.audit_store.try_push(AuditRecord {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    app: "codex".into(),
+                    action: "codex-locale-conflict-preserved".into(),
+                    root_id: Some(lock.root_id().to_string()),
+                    tx_id: Some(tx_id.to_string()),
+                    target_path: cfg_path.display().to_string(),
+                    before_sha256: None,
+                    after_sha256: None,
+                    backup_path: None,
+                    files: vec![],
+                    note: locale_detail.clone(),
+                })?;
+            }
+        }
+
+        Ok(CodexRestoreResult {
+            journal,
+            locale_status,
+            locale_detail,
+        })
+    }
+    /// Explicitly clear a preserved `LocaleFieldPatch` conflict after user acknowledgement,
+    /// executed through the durable WAL file transaction so crashes between file deletion and
+    /// audit persistence can never lose the audit trail.
+    pub fn resolve_codex_locale_conflict(
+        &self,
+        install_root: &Path,
+        resolution_note: &str,
+    ) -> Result<AuditRecord, String> {
+        let tx_id = Self::unique_tx_id("resolve-locale");
+        self.resolve_codex_locale_conflict_with_crash_point(
+            install_root,
+            resolution_note,
+            &tx_id,
+            CrashPoint::None,
+        )
+    }
+
+    pub fn resolve_codex_locale_conflict_with_crash_point(
+        &self,
+        install_root: &Path,
+        resolution_note: &str,
+        tx_id: &str,
+        crash_point: CrashPoint,
+    ) -> Result<AuditRecord, String> {
+        let app = self.path_guard.writable_app(install_root)?;
+        if app != "codex" {
+            return Err("此安装目录不属于 Codex，无法清理 Codex 语言配置冲突状态。".into());
+        }
+        let locks = self.acquire_install_and_shared_locks(
+            "codex",
+            install_root,
+            tx_id,
+            "resolve-codex-locale-conflict",
+        )?;
+        let lock = &locks.install;
+        let Some((cfg_path, patch_path)) = locks.codex_external_files.clone() else {
+            return Err("未配置 Codex config.toml 路径。".into());
+        };
+        let mut inspection =
+            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+        self.check_and_reconcile_shared_codex_claim(&locks, None, None)?;
+        if inspection
+            .unresolved_journals
+            .iter()
+            .any(|j| j.action == "uninstall-locale-revert")
+        {
+            inspection = reread_and_finalize_under_lock(lock, &self.audit_store)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(blocking) = inspection.unresolved_journals.first() {
+            return Err(format!(
+                "存在未解决事务 {}（{:?}），请先完成恢复后再清理语言配置冲突状态。",
+                blocking.tx_id, blocking.state
+            ));
+        }
+        let _ = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
+        if !patch_path.is_file() {
+            // If an earlier conflict-resolution tx crashed after COMMITTED before audit/cleanup,
+            // `reread_and_finalize_under_lock` above has just replayed the exact audit record;
+            // return it idempotently so retry succeeds cleanly.
+            for finalized_id in inspection.finalized_terminal_tx_ids.iter().rev() {
+                if let Ok(jrn) = load_journal_under_lock(lock, finalized_id) {
+                    if jrn.action == "codex-locale-conflict-resolved"
+                        && jrn.state == TxState::Committed
+                    {
+                        return Ok(AuditRecord {
+                            timestamp: jrn.updated_at,
+                            app: "codex".into(),
+                            action: jrn.action,
+                            root_id: Some(jrn.root_id),
+                            tx_id: Some(jrn.tx_id),
+                            target_path: cfg_path.display().to_string(),
+                            before_sha256: jrn
+                                .files
+                                .first()
+                                .and_then(|f| f.expected_before_sha256.clone()),
+                            after_sha256: None,
+                            backup_path: Some(patch_path.display().to_string()),
+                            files: jrn
+                                .files
+                                .iter()
+                                .map(|f| AuditFileRecord {
+                                    target_path: f.target_path.clone(),
+                                    before_sha256: f.expected_before_sha256.clone(),
+                                    after_sha256: None,
+                                })
+                                .collect(),
+                            note: jrn.note,
+                        });
+                    }
+                }
+            }
+            return Err("当前不存在待解决的 Codex LocaleFieldPatch 记录。".into());
+        }
+
+        let note = if resolution_note.trim().is_empty() {
+            "用户已显式确认解决 config.toml 语言配置冲突并清理首次基线记录".to_string()
+        } else {
+            resolution_note.to_string()
+        };
+        let writes = [StagedFileWrite {
+            role: "codex_locale_patch".into(),
+            target_path: patch_path.clone(),
+            new_bytes: None,
+        }];
+        self.record_shared_codex_claim(&locks, tx_id, "resolve-codex-locale-conflict")?;
+        let tx_res = tx_engine::execute_journaled_file_transaction(
+            lock,
+            tx_id,
+            "codex",
+            "codex-locale-conflict-resolved",
+            &self.flavor_id,
+            &note,
+            &writes,
+            &self.audit_store,
+            crash_point,
+        )
+        .map_err(|e| e.to_string());
+        self.clear_shared_codex_claim_if_safe(&locks, tx_id);
+        let (journal, _) = tx_res?;
+
+        Ok(AuditRecord {
+            timestamp: journal.updated_at,
+            app: "codex".into(),
+            action: "codex-locale-conflict-resolved".into(),
+            root_id: Some(journal.root_id),
+            tx_id: Some(journal.tx_id),
+            target_path: cfg_path.display().to_string(),
+            before_sha256: journal
+                .files
+                .first()
+                .and_then(|f| f.expected_before_sha256.clone()),
+            after_sha256: None,
+            backup_path: Some(patch_path.display().to_string()),
+            files: journal
+                .files
+                .iter()
+                .map(|f| AuditFileRecord {
+                    target_path: f.target_path.clone(),
+                    before_sha256: f.expected_before_sha256.clone(),
+                    after_sha256: None,
+                })
+                .collect(),
+            note,
+        })
+    }
+}

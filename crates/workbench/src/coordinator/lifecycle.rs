@@ -1,0 +1,1034 @@
+//! Full-lifecycle application installation, update-to-localization handoff, and
+//! tiered L1-L4 safe uninstallation orchestration built on `crates/engines/installer`.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::{Path, PathBuf};
+
+use installer::{
+    build_uninstall_plan, execute_uninstall_plan_with_hooks, get_managed_install,
+    import_local_package, list_managed_installs, path_contains_or_equals,
+    publish_portable_zip_install, recover_interrupted_dir_publish_under_lock,
+    upsert_managed_install, verify_managed_install_binding, CatalogAppKind, DirPublishFault,
+    DirPublishOutcome, InstallerError, InstallerKind, ManagedInstallRecord, ManifestProvenance,
+    UninstallExecutionReport, UninstallFault, UninstallPlan, UninstallSelection,
+};
+
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexArchiveInstallOptions {
+    #[serde(default)]
+    pub install_id: Option<String>,
+    /// Optional expected client version label; when omitted, automatically read from `app.asar` `package.json`.
+    #[serde(default)]
+    pub app_version: Option<String>,
+    /// Optional expected SHA-256 of the local `.zip` package.
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    /// Automatically re-apply localization after a fresh install or version upgrade.
+    #[serde(default = "default_true")]
+    pub auto_relocalize: bool,
+    /// Explicit confirmation to accept an unverified signature upgrade as a new local initial baseline.
+    #[serde(default)]
+    pub accept_unverified_upgrade: bool,
+    #[serde(default)]
+    pub locale_options: CodexLocalizeOptions,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CodexArchiveInstallOptions {
+    fn default() -> Self {
+        Self {
+            install_id: None,
+            app_version: None,
+            expected_sha256: None,
+            auto_relocalize: true,
+            accept_unverified_upgrade: false,
+            locale_options: CodexLocalizeOptions::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RelocalizeHandoffStatus {
+    NotRequested,
+    Applied,
+    AwaitingBaselineConfirmation,
+    SkippedIncompatibleClient,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexArchiveInstallResult {
+    pub publish: DirPublishOutcome,
+    pub install_root: String,
+    pub asar_path: String,
+    pub exe_path: String,
+    pub detected_version: String,
+    pub baseline_state_after_publish: InstallBaselineState,
+    pub relocalize_status: RelocalizeHandoffStatus,
+    pub relocalize_detail: String,
+    pub localize_result: Option<CodexLocalizeResult>,
+}
+
+/// Default managed installation directory for an app (`<LocalAppData>/CCA-App-Manager/Apps/<app_id>`),
+/// kept strictly separate from L4 user configuration & chat directories (such as `~/.codex`).
+pub fn default_managed_app_dir(app_id: &str) -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| {
+        b.data_local_dir()
+            .join("CCA-App-Manager")
+            .join("Apps")
+            .join(app_id)
+    })
+}
+
+fn normalized_cmp_key(path: &Path) -> String {
+    let raw = tx_engine::checked_path(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    #[cfg(windows)]
+    {
+        raw.trim_end_matches('/').to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.trim_end_matches('/').to_string()
+    }
+}
+
+pub(super) struct PublishRecoveryOutcome {
+    pub(super) recovered_any: bool,
+    pub(super) refreshed_codex_target: Option<InstallTargetFiles>,
+}
+
+impl OperationCoordinator {
+    /// Unified lock-inner recovery for BOTH M2.1 (`portable-staging.json`) and M2.2-L
+    /// (`dir-publish.json`) interrupted directory publishes.
+    ///
+    /// Called by EVERY lock-holding Codex entry point (localize, restore, backup, conflict
+    /// cleanup, etc.) so a user restarting into normal desktop operations after a publish crash
+    /// finalizes the interrupted publish cleanly — even if the original `.zip` was deleted or
+    /// `dest` was temporarily moved aside during an upgrade — instead of mutating the directory
+    /// before `dir-publish.json` finishes!
+    pub(super) fn reconcile_all_pending_publishes_under_lock(
+        &self,
+        lock: &TargetLockGuard,
+        app: &str,
+    ) -> Result<PublishRecoveryOutcome, String> {
+        let mut recovered_any = false;
+        let mut refreshed_codex_target: Option<InstallTargetFiles> = None;
+        if app == "codex" {
+            if let Some(report) = self.reconcile_existing_portable_staging(lock)? {
+                recovered_any = true;
+                let dest_root = PathBuf::from(&report.dest_root);
+                if dest_root.is_dir() {
+                    if let Ok(validated) = validate_codex_portable_source(&dest_root) {
+                        refreshed_codex_target = Some(InstallTargetFiles {
+                            app: "codex".into(),
+                            install_root: dest_root,
+                            primary_asar: validated.payload_root.join("resources").join("app.asar"),
+                            secondary_asar: None,
+                            exe_path: Some(validated.exe_path),
+                            explicit_app_version: None,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(outcome) =
+            recover_interrupted_dir_publish_under_lock(&self.shared_state, lock, &self.audit_store)
+                .map_err(|e| e.to_string())?
+        {
+            recovered_any = true;
+            if app == "codex" && outcome.dest_root.is_dir() {
+                if let Ok(validated) = validate_codex_portable_source(&outcome.dest_root) {
+                    let target = InstallTargetFiles {
+                        app: "codex".into(),
+                        install_root: outcome.dest_root.clone(),
+                        primary_asar: validated.payload_root.join("resources").join("app.asar"),
+                        secondary_asar: None,
+                        exe_path: Some(validated.exe_path),
+                        explicit_app_version: None,
+                    };
+                    self.persist_registered_portable_installation(&target)?;
+                    self.path_guard
+                        .register_writable_installation(target.clone())?;
+                    refreshed_codex_target = Some(target);
+                }
+            }
+        }
+        Ok(PublishRecoveryOutcome {
+            recovered_any,
+            refreshed_codex_target,
+        })
+    }
+
+    pub(super) fn apply_recovered_codex_target(
+        original: &InstallTargetFiles,
+        recovery: PublishRecoveryOutcome,
+    ) -> InstallTargetFiles {
+        if let Some(mut refreshed) = recovery.refreshed_codex_target {
+            if refreshed.explicit_app_version.is_none() {
+                refreshed.explicit_app_version = original.explicit_app_version.clone();
+            }
+            refreshed
+        } else {
+            original.clone()
+        }
+    }
+
+    /// Read-only listing of all applications and CLIs managed by this tool (`managed-installs.json`).
+    /// Performs ZERO disk writes when the registry does not exist yet.
+    pub fn list_managed_installations(&self) -> Result<Vec<ManagedInstallRecord>, String> {
+        list_managed_installs(&self.shared_state).map_err(|e| e.to_string())
+    }
+
+    fn resolve_tier_paths_for_record(
+        &self,
+        record: &ManagedInstallRecord,
+        extra_cache_paths: &[PathBuf],
+        extra_user_data_paths: &[PathBuf],
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut caches = extra_cache_paths.to_vec();
+        let mut user_data = extra_user_data_paths.to_vec();
+        if record.app_id == "codex" {
+            if let Some(cfg_dir) = self
+                .codex_config_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+            {
+                if !user_data.iter().any(|p| p == &cfg_dir) {
+                    user_data.push(cfg_dir.clone());
+                }
+                // Include known Codex cache directory under `codex_home/Cache` when present and authorized.
+                let cache_candidate = cfg_dir.join("Cache");
+                if cache_candidate.is_dir()
+                    && self.path_guard.validate_allowed(&cache_candidate).is_ok()
+                    && !caches.iter().any(|p| p == &cache_candidate)
+                {
+                    caches.push(cache_candidate);
+                }
+            }
+        }
+        // Avoid double-listing a cache path that already lies inside `record.install_root`.
+        caches.retain(|c| !path_contains_or_equals(&record.install_root, c));
+        (caches, user_data)
+    }
+
+    /// Generate a strictly read-only L1-L4 uninstall preview (`UninstallPlan`) for a managed installation.
+    pub fn preview_managed_uninstall(
+        &self,
+        install_id: &str,
+        selection: &UninstallSelection,
+        extra_cache_paths: &[PathBuf],
+        extra_user_data_paths: &[PathBuf],
+    ) -> Result<UninstallPlan, String> {
+        let record = get_managed_install(&self.shared_state, install_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到受管安装记录：{install_id}"))?;
+        let (caches, user_data) =
+            self.resolve_tier_paths_for_record(&record, extra_cache_paths, extra_user_data_paths);
+        let plan =
+            build_uninstall_plan(&self.shared_state, &record, selection, &caches, &user_data)
+                .map_err(|e| e.to_string())?;
+        // P2-3: Only enforce coexisting-install deletion blocking when files have NOT been deleted
+        // yet (`!plan.files_already_deleted`); if an interrupted uninstall already completed file
+        // deletion, allow finalizing its audit, unregistration, and record cleanup without touching disk!
+        if !plan.files_already_deleted {
+            self.assert_no_other_installs_under_deletion(
+                &record,
+                &plan.effective_selection,
+                &caches,
+                &user_data,
+            )?;
+        }
+        Ok(plan)
+    }
+
+    /// Enumerate other known installations on this machine (excluding `excluded_install_id` and
+    /// `excluded_root`), covering:
+    /// 1. Other managed installs in `managed-installs.json`
+    /// 2. Surviving portable copies in `registered-installations.json`
+    /// 3. Default Codex portable directory `<codex_home>/zh-cn-patched` if present on disk
+    /// 4. Unfinished/unregistered directory publishes (`dir-publish.json` & `portable-staging.json`)
+    ///    and their live staging/backup directories under `shared_state` so L4 uninstall can NEVER
+    ///    delete an already-published or mid-publish custom copy before registration completes!
+    fn other_known_install_roots(
+        &self,
+        excluded_install_id: &str,
+        excluded_root: &Path,
+        app_filter: Option<&str>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let excluded_key = normalized_cmp_key(excluded_root);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut push_if_new = |root: PathBuf| {
+            let key = normalized_cmp_key(&root);
+            if key != excluded_key && seen.insert(key) {
+                out.push(root);
+            }
+        };
+
+        for r in list_managed_installs(&self.shared_state).map_err(|e| e.to_string())? {
+            if app_filter.is_some_and(|app| r.app_id != app) {
+                continue;
+            }
+            if !(r.install_id == excluded_install_id
+                && normalized_cmp_key(&r.install_root) == excluded_key)
+            {
+                push_if_new(r.install_root);
+            }
+        }
+
+        for entry in self.load_registered_portable_installations_checked()? {
+            if app_filter.is_some_and(|app| entry.app != app) {
+                continue;
+            }
+            let root = PathBuf::from(&entry.install_root);
+            if root.is_dir() {
+                push_if_new(root);
+            }
+        }
+
+        if app_filter.is_none() || app_filter == Some("codex") {
+            if let Some(cfg_parent) = self.codex_config_path.as_deref().and_then(Path::parent) {
+                let default_portable = cfg_parent.join("zh-cn-patched");
+                if adapter_codex::resolve_codex_payload_root(&default_portable).is_ok()
+                    || adapter_codex::find_codex_exe(&default_portable).is_some()
+                {
+                    push_if_new(default_portable);
+                }
+            }
+        }
+
+        // Source #4a: Pending M2.2-L `dir-publish.json` markers under `shared_state`
+        let shared_base = self.shared_state.base_dir();
+        if shared_base.is_dir() {
+            for entry in fs::read_dir(shared_base)
+                .map_err(|e| format!("读取共享状态目录以盘点待恢复发布记录失败：{e}"))?
+            {
+                let state_dir = entry.map_err(|e| e.to_string())?.path();
+                if !state_dir.is_dir() {
+                    continue;
+                }
+                let marker = state_dir.join("dir-publish.json");
+                if !marker.is_file() {
+                    continue;
+                }
+                let raw = fs::read(&marker).map_err(|e| {
+                    format!(
+                        "读取目录发布恢复记录 {} 失败，已中止清理以保护潜在并存安装：{e}",
+                        marker.display()
+                    )
+                })?;
+                let jrn: installer::DirPublishJournal =
+                    serde_json::from_slice(&raw).map_err(|e| {
+                        format!(
+                            "目录发布恢复记录 {} 已损坏，已中止清理以保护潜在并存安装：{e}",
+                            marker.display()
+                        )
+                    })?;
+                if app_filter.is_some_and(|app| jrn.app_id != app) {
+                    continue;
+                }
+                let jrn_root = PathBuf::from(&jrn.dest_root);
+                if jrn.install_id == excluded_install_id
+                    && normalized_cmp_key(&jrn_root) == excluded_key
+                {
+                    continue;
+                }
+                push_if_new(jrn_root);
+                let staging_dir = PathBuf::from(&jrn.staging_dir);
+                if staging_dir.exists() {
+                    push_if_new(staging_dir);
+                }
+                let old_backup_dir = PathBuf::from(&jrn.old_backup_dir);
+                if old_backup_dir.exists() {
+                    push_if_new(old_backup_dir);
+                }
+            }
+        }
+
+        // Source #4b: Pending M2.1 `portable-staging.json` markers under `shared_state`
+        if app_filter.is_none() || app_filter == Some("codex") {
+            for (dest_root, staging_dir) in self.list_pending_portable_staging_paths()? {
+                push_if_new(dest_root);
+                if staging_dir.exists() {
+                    push_if_new(staging_dir);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Determine whether ANY other Codex installation still exists on disk (another ZIP install,
+    /// an M2.1 Store-cloned portable copy in `registered-installations.json`, or the default
+    /// `<codex_home>/zh-cn-patched` directory) before touching shared `config.toml`.
+    fn has_other_codex_installation(
+        &self,
+        excluded_install_id: &str,
+        excluded_root: &Path,
+    ) -> Result<bool, String> {
+        Ok(!self
+            .other_known_install_roots(excluded_install_id, excluded_root, Some("codex"))?
+            .is_empty())
+    }
+
+    /// Guard against deleting a directory (L1/L3/L4) that contains another co-existing
+    /// installation — e.g. uninstalling a ZIP Codex install with L4 checked when an M2.1 Store
+    /// portable copy lives inside `<codex_home>/zh-cn-patched`.
+    fn assert_no_other_installs_under_deletion(
+        &self,
+        record: &ManagedInstallRecord,
+        selection: &UninstallSelection,
+        caches: &[PathBuf],
+        user_data: &[PathBuf],
+    ) -> Result<(), String> {
+        let other_roots =
+            self.other_known_install_roots(&record.install_id, &record.install_root, None)?;
+        if other_roots.is_empty() {
+            return Ok(());
+        }
+        let mut slated: Vec<&Path> = Vec::new();
+        if record.install_method == installer::InstallerKind::PortableZip {
+            slated.push(&record.install_root);
+        }
+        if selection.include_l3_caches {
+            for c in caches {
+                slated.push(c.as_path());
+            }
+        }
+        if selection.include_l4_user_data {
+            for u in user_data {
+                slated.push(u.as_path());
+            }
+        }
+        for del in slated {
+            for other in &other_roots {
+                if path_contains_or_equals(del, other) {
+                    return Err(format!(
+                        "检测到待清理目录（{}）内包含另一处已安装的应用程序（{}）；为防止误删并存安装，已拒绝本次卸载，请先单独卸载或迁出该并存安装。",
+                        del.display(),
+                        other.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute a previously previewed tiered L1-L4 uninstall (`expected_plan`) for a managed
+    /// installation under exclusive locks, verifying exact `plan_digest` binding, finalizing any
+    /// pending M1 terminal WAL journals, blocking on pending publishes, enforcing L4 second
+    /// confirmation & symlink/junction escape rejection, and preserving shared Codex `config.toml`
+    /// whenever another Codex installation still exists.
+    pub fn execute_managed_uninstall(
+        &self,
+        install_id: &str,
+        expected_plan: &UninstallPlan,
+        selection: &UninstallSelection,
+        extra_cache_paths: &[PathBuf],
+        extra_user_data_paths: &[PathBuf],
+        probe: &dyn ProcessProbe,
+    ) -> Result<UninstallExecutionReport, String> {
+        self.execute_managed_uninstall_with_fault(
+            install_id,
+            expected_plan,
+            selection,
+            extra_cache_paths,
+            extra_user_data_paths,
+            probe,
+            UninstallFault::None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_managed_uninstall_with_fault(
+        &self,
+        install_id: &str,
+        expected_plan: &UninstallPlan,
+        selection: &UninstallSelection,
+        extra_cache_paths: &[PathBuf],
+        extra_user_data_paths: &[PathBuf],
+        probe: &dyn ProcessProbe,
+        fault: UninstallFault,
+    ) -> Result<UninstallExecutionReport, String> {
+        self.execute_managed_uninstall_with_faults(
+            install_id,
+            expected_plan,
+            selection,
+            extra_cache_paths,
+            extra_user_data_paths,
+            probe,
+            fault,
+            CrashPoint::None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_managed_uninstall_with_faults(
+        &self,
+        install_id: &str,
+        expected_plan: &UninstallPlan,
+        selection: &UninstallSelection,
+        extra_cache_paths: &[PathBuf],
+        extra_user_data_paths: &[PathBuf],
+        probe: &dyn ProcessProbe,
+        fault: UninstallFault,
+        locale_revert_crash_point: CrashPoint,
+    ) -> Result<UninstallExecutionReport, String> {
+        if expected_plan.install_id != install_id {
+            return Err(
+                "提交执行的卸载预览清单与当前选中的目标安装不一致，请重新预览后再确认卸载。".into(),
+            );
+        }
+        let record = get_managed_install(&self.shared_state, install_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到受管安装记录：{install_id}"))?;
+
+        let _ = self.path_guard.validate_allowed(&record.install_root)?;
+        let proc_report = check_app_processes_with_probe(&record.app_id, probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+
+        let tx_id = Self::unique_tx_id("uninstall");
+
+        // Pre-uninstall lock-inner check: finalize any pending terminal M1 WAL journals (audit/
+        // temp/backup sync) with full external-file & shared-config lock authorization, and
+        // recover any pending `dir-publish.json` before uninstalling!
+        {
+            let pre_locks = self.acquire_install_and_shared_locks(
+                &record.app_id,
+                &record.install_root,
+                &tx_id,
+                "uninstall-precheck",
+            )?;
+            let inspection = reread_and_finalize_under_lock(&pre_locks.install, &self.audit_store)
+                .map_err(|e| e.to_string())?;
+            self.check_and_reconcile_shared_codex_claim(&pre_locks, None, Some(probe))?;
+            if let Some(blocking) = inspection.unresolved_journals.first() {
+                return Err(format!(
+                    "目标目录存在未完成事务 {}（{:?}），请先完成恢复再卸载。",
+                    blocking.tx_id, blocking.state
+                ));
+            }
+            if self
+                .reconcile_all_pending_publishes_under_lock(&pre_locks.install, &record.app_id)?
+                .recovered_any
+            {
+                return Err(
+                    "已自动收尾上次中断的安装/更新发布，安装状态可能已变化；请重新生成卸载预览后再确认卸载。"
+                        .into(),
+                );
+            }
+        }
+
+        let (caches, user_data) =
+            self.resolve_tier_paths_for_record(&record, extra_cache_paths, extra_user_data_paths);
+        if selection.include_l3_caches {
+            for p in &caches {
+                let _ = self.path_guard.validate_allowed(p)?;
+            }
+        }
+        if selection.include_l4_user_data {
+            for p in &user_data {
+                let _ = self.path_guard.validate_allowed(p)?;
+            }
+        }
+
+        // P1-B & P1-E: ALWAYS verify live plan (or pending interrupted `uninstall-tx.json` plan)
+        // matches BOTH `expected_plan.plan_digest` AND `selection` tiers strictly!
+        let live_plan =
+            build_uninstall_plan(&self.shared_state, &record, selection, &caches, &user_data)
+                .map_err(|e| e.to_string())?;
+        if live_plan.plan_digest != expected_plan.plan_digest
+            || !selection.same_tiers(&live_plan.effective_selection)
+        {
+            return Err(
+                "目标安装状态、版本或所选层级自上次预览以来已发生变化（或与尚未完成的历史卸载事务不一致），请重新预览卸载清单后再确认。"
+                    .into(),
+            );
+        }
+        // P2-3: Only block on coexisting installations under L1/L3/L4 when files have NOT already
+        // been deleted (`!live_plan.files_already_deleted`); inside `execute_uninstall_plan_with_hooks`,
+        // `pre_delete_guard` is likewise invoked strictly when `!existing.files_deleted`!
+        if !live_plan.files_already_deleted {
+            self.assert_no_other_installs_under_deletion(&record, selection, &caches, &user_data)?;
+        }
+
+        // Re-check coexisting installations strictly INSIDE the held `install_root` + L4 locks
+        // right before persisting `uninstall-tx.json` or deleting a single file!
+        let pre_delete_guard = || -> installer::Result<()> {
+            self.assert_no_other_installs_under_deletion(&record, selection, &caches, &user_data)
+                .map_err(InstallerError::PreconditionFailed)
+        };
+
+        // P1-C: Execute portable unregistration and conditional WAL-atomic Codex `localeOverride`
+        // revert strictly inside the `post_audit_hook` (AFTER audit commits and BEFORE
+        // `ManagedInstallRecord` and `uninstall-tx.json` are deleted), so crashes here remain
+        // 100% retryable with exact single `app-uninstall` audit!
+        let post_audit_hook = || -> installer::Result<()> {
+            self.remove_registered_portable_installation(&record.app_id, &record.install_root)
+                .map_err(InstallerError::PreconditionFailed)?;
+            self.path_guard
+                .unregister_installation(&record.app_id, &record.install_root)
+                .map_err(InstallerError::PreconditionFailed)?;
+            if record.app_id == "codex" && !selection.include_l4_user_data {
+                let has_other_codex = self
+                    .has_other_codex_installation(&record.install_id, &record.install_root)
+                    .map_err(InstallerError::PreconditionFailed)?;
+                if selection.include_l2_tool_state && !has_other_codex {
+                    self.try_revert_codex_locale_on_l2_uninstall(
+                        &tx_id,
+                        probe,
+                        locale_revert_crash_point,
+                    )
+                    .map_err(InstallerError::PreconditionFailed)?;
+                } else {
+                    // Even when another Codex copy now exists (e.g. B was installed after A crashed
+                    // mid-`uninstall-locale-revert`), NEVER skip recovering an unfinished
+                    // `uninstall-locale-revert` WAL under shared `CODEX_HOME`!
+                    self.reconcile_interrupted_uninstall_locale_revert(&tx_id, probe)
+                        .map_err(InstallerError::PreconditionFailed)?;
+                }
+            }
+            Ok(())
+        };
+
+        let report = execute_uninstall_plan_with_hooks(
+            &self.shared_state,
+            expected_plan,
+            selection,
+            None,
+            None,
+            &tx_id,
+            &self.flavor_id,
+            &self.audit_store,
+            Some(&pre_delete_guard),
+            Some(&post_audit_hook),
+            fault,
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(report)
+    }
+
+    fn reconcile_interrupted_uninstall_locale_revert(
+        &self,
+        tx_id: &str,
+        probe: &dyn ProcessProbe,
+    ) -> Result<(), String> {
+        let Some(raw_cfg) = self.codex_config_path.as_ref() else {
+            return Ok(());
+        };
+        let cfg_path = self.path_guard.validate_allowed(raw_cfg)?;
+        let patch_path = self.codex_locale_patch_path(&cfg_path)?;
+        let Some(cfg_parent) = cfg_path.parent() else {
+            return Ok(());
+        };
+        let mut cfg_lock = self
+            .shared_state
+            .try_acquire_lock(
+                cfg_parent,
+                &self.flavor_id,
+                tx_id,
+                "uninstall-locale-reconcile",
+            )
+            .map_err(|e| e.to_string())?;
+        cfg_lock
+            .allow_external_file(&cfg_path)
+            .map_err(|e| e.to_string())?;
+        cfg_lock
+            .allow_external_file(&patch_path)
+            .map_err(|e| e.to_string())?;
+        let _ =
+            self.reconcile_shared_codex_config_wal_under_lock(&cfg_lock, None, true, Some(probe))?;
+        drop(cfg_lock);
+        Ok(())
+    }
+
+    fn try_revert_codex_locale_on_l2_uninstall(
+        &self,
+        tx_id: &str,
+        probe: &dyn ProcessProbe,
+        crash_point: CrashPoint,
+    ) -> Result<(), String> {
+        let Some(raw_cfg) = self.codex_config_path.as_ref() else {
+            return Ok(());
+        };
+        let cfg_path = self.path_guard.validate_allowed(raw_cfg)?;
+        let patch_path = self.codex_locale_patch_path(&cfg_path)?;
+        let Some(cfg_parent) = cfg_path.parent() else {
+            return Ok(());
+        };
+        let mut cfg_lock = self
+            .shared_state
+            .try_acquire_lock(
+                cfg_parent,
+                &self.flavor_id,
+                tx_id,
+                "uninstall-locale-revert",
+            )
+            .map_err(|e| e.to_string())?;
+        cfg_lock
+            .allow_external_file(&cfg_path)
+            .map_err(|e| e.to_string())?;
+        cfg_lock
+            .allow_external_file(&patch_path)
+            .map_err(|e| e.to_string())?;
+
+        let _ =
+            self.reconcile_shared_codex_config_wal_under_lock(&cfg_lock, None, true, Some(probe))?;
+
+        if cfg_lock
+            .install_state_dir()
+            .join("active-shared-tx.json")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
+        if !patch_path.is_file() {
+            return Ok(());
+        }
+
+        let raw_patch = fs::read(&patch_path).map_err(|e| e.to_string())?;
+        let existing_patch: LocaleFieldPatch = serde_json::from_slice(&raw_patch)
+            .map_err(|e| format!("解析既有 LocaleFieldPatch 失败: {e}"))?;
+        let current_cfg = Self::read_utf8_with_sha_if_exists(&cfg_path)?;
+        let current_text = current_cfg.as_ref().map(|(t, _)| t.as_str());
+
+        let mut writes: Vec<StagedFileWrite> = Vec::new();
+        match plan_revert_locale_override(current_text, &existing_patch)
+            .map_err(|e| e.to_string())?
+        {
+            LocaleRevertPlan::RevertConfig {
+                new_config_bytes,
+                remove_patch_state,
+                ..
+            } => {
+                writes.push(StagedFileWrite {
+                    role: "codex_config".into(),
+                    target_path: cfg_path,
+                    new_bytes: new_config_bytes,
+                });
+                if remove_patch_state && patch_path.is_file() {
+                    writes.push(StagedFileWrite {
+                        role: "codex_locale_patch".into(),
+                        target_path: patch_path,
+                        new_bytes: None,
+                    });
+                }
+            }
+            LocaleRevertPlan::CleanAlreadyAbsent { remove_patch_state } => {
+                if remove_patch_state && patch_path.is_file() {
+                    writes.push(StagedFileWrite {
+                        role: "codex_locale_patch".into(),
+                        target_path: patch_path,
+                        new_bytes: None,
+                    });
+                }
+            }
+            LocaleRevertPlan::ConflictPreserved { .. } => {}
+        }
+
+        if !writes.is_empty() {
+            let wal_tx_id = Self::unique_tx_id("uninst-loc");
+            let _ = tx_engine::execute_journaled_file_transaction(
+                &cfg_lock,
+                &wal_tx_id,
+                "codex",
+                "uninstall-locale-revert",
+                &self.flavor_id,
+                "卸载最后一个 Codex 副本时原子撤销 config.toml 语言设置并清理首次基线记录",
+                &writes,
+                &self.audit_store,
+                crash_point,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        drop(cfg_lock);
+        Ok(())
+    }
+
+    /// Install or upgrade a portable Codex Desktop archive (`.zip`) into an authorized writable
+    /// directory and perform the Update -> Localize handoff through the 7-state baseline state machine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_or_update_codex_portable_from_archive(
+        &self,
+        archive_path: &Path,
+        dest_root: &Path,
+        options: &CodexArchiveInstallOptions,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+    ) -> Result<CodexArchiveInstallResult, String> {
+        self.install_or_update_codex_portable_from_archive_with_fault(
+            archive_path,
+            dest_root,
+            options,
+            None,
+            sig_verifier,
+            probe,
+            DirPublishFault::None,
+        )
+    }
+
+    /// Same as `install_or_update_codex_portable_from_archive`, supporting custom provenance
+    /// (e.g. verified catalog download) and injectable `DirPublishFault` for crash-recovery tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_or_update_codex_portable_from_archive_with_fault(
+        &self,
+        archive_path: &Path,
+        dest_root: &Path,
+        options: &CodexArchiveInstallOptions,
+        provenance_override: Option<ManifestProvenance>,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        fault: DirPublishFault,
+    ) -> Result<CodexArchiveInstallResult, String> {
+        let validated_dest = self.path_guard.validate_writable_destination(dest_root)?;
+
+        let proc_report = check_app_processes_with_probe("codex", probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+
+        let (_, root_id) =
+            tx_engine::canonical_install_root_id(&validated_dest).map_err(|e| e.to_string())?;
+        let install_id = match options.install_id.as_deref() {
+            Some(explicit) if !explicit.trim().is_empty() => {
+                tx_engine::validate_id(explicit).map_err(|e| e.to_string())?;
+                explicit.to_string()
+            }
+            _ => format!("codex-portable-{}", &root_id[..12.min(root_id.len())]),
+        };
+
+        // P1-2: Verify under `managed-installs.lock` that `install_id` is NOT already bound to a
+        // different app, install method, or physical root before staging or touching disk!
+        verify_managed_install_binding(
+            &self.shared_state,
+            &install_id,
+            "codex",
+            CatalogAppKind::Desktop,
+            InstallerKind::PortableZip,
+            &validated_dest,
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // P1-4: Finalize any pending terminal M1 WAL journals (audit/temp/backup-sync) with full
+        // external-file & shared-config lock authorization, and reject unresolved journals BEFORE
+        // staging/importing the new archive!
+        if let Ok((_, state_dir)) = self.shared_state.install_dir_for(&validated_dest) {
+            if state_dir.join("tx").is_dir() {
+                let pre_tx_id = Self::unique_tx_id("pre-install");
+                let pre_locks = self.acquire_install_and_shared_locks(
+                    "codex",
+                    &validated_dest,
+                    &pre_tx_id,
+                    "install-precheck",
+                )?;
+                let inspection =
+                    reread_and_finalize_under_lock(&pre_locks.install, &self.audit_store)
+                        .map_err(|e| e.to_string())?;
+                self.check_and_reconcile_shared_codex_claim(&pre_locks, None, Some(probe))?;
+                if let Some(blocking) = inspection.unresolved_journals.first() {
+                    return Err(format!(
+                        "目标目录存在未完成事务 {}（{:?}），请先完成恢复后再执行安装或更新。",
+                        blocking.tx_id, blocking.state
+                    ));
+                }
+            }
+        }
+
+        let import_id = Self::unique_tx_id("import");
+        let import_staging = self.shared_state.base_dir().join("import-staging");
+        let imported = import_local_package(
+            archive_path,
+            None,
+            options.expected_sha256.as_deref(),
+            &import_staging,
+            &import_id,
+        )
+        .map_err(|e| e.to_string())?;
+        let staged_zip_path = imported.path.clone();
+
+        let provenance =
+            provenance_override.unwrap_or_else(|| ManifestProvenance::UserSuppliedLocal {
+                source_path: archive_path.to_path_buf(),
+                manifest_sha256: imported.sha256.clone(),
+            });
+        let declared_version = options
+            .app_version
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let publish_tx_id = Self::unique_tx_id("install");
+
+        // Validate Codex payload layout & launchability in staging AND return the real detected
+        // version from `app.asar` `package.json` BEFORE swapping or writing audit/registry!
+        let validator = |staging_dir: &Path| -> installer::Result<Option<String>> {
+            let validated = validate_codex_portable_source(staging_dir).map_err(|e| {
+                InstallerError::PreconditionFailed(format!("安装包不是有效的 Codex 便携目录：{e}"))
+            })?;
+            Ok(Some(validated.app_version))
+        };
+
+        let mut protected_user_data = Vec::new();
+        if let Some(cfg_dir) = self.codex_config_path.as_deref().and_then(Path::parent) {
+            protected_user_data.push(cfg_dir.to_path_buf());
+        }
+
+        let publish_res = publish_portable_zip_install(
+            &self.shared_state,
+            &install_id,
+            "codex",
+            &declared_version,
+            &staged_zip_path,
+            &imported.sha256,
+            provenance,
+            &validated_dest,
+            &protected_user_data,
+            &publish_tx_id,
+            &self.flavor_id,
+            &self.audit_store,
+            Some(&validator),
+            fault,
+        );
+        let _ = fs::remove_file(&staged_zip_path);
+        let mut outcome = publish_res.map_err(|e| e.to_string())?;
+
+        // Inspect published Codex installation and confirm detected version consistency.
+        let validated = validate_codex_portable_source(&outcome.dest_root)
+            .map_err(|e| format!("已发布目录未通过 Codex 启动完整性校验：{e}"))?;
+        let detected_version = validated.app_version.clone();
+        if outcome.version != detected_version {
+            outcome.version = detected_version.clone();
+            if let Ok(Some(mut rec)) = get_managed_install(&self.shared_state, &outcome.install_id)
+            {
+                if normalized_cmp_key(&rec.install_root) == normalized_cmp_key(&outcome.dest_root) {
+                    rec.version = detected_version.clone();
+                    rec.updated_at = chrono::Utc::now().to_rfc3339();
+                    upsert_managed_install(&self.shared_state, rec).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        let asar_path = validated.payload_root.join("resources").join("app.asar");
+        let exe_path = validated.exe_path.clone();
+        let target = InstallTargetFiles {
+            app: "codex".into(),
+            install_root: outcome.dest_root.clone(),
+            primary_asar: asar_path.clone(),
+            secondary_asar: None,
+            exe_path: Some(exe_path.clone()),
+            explicit_app_version: None,
+        };
+
+        // Persist portable registration so refreshes and restarts keep tracking this installation.
+        self.persist_registered_portable_installation(&target)?;
+        self.path_guard
+            .register_writable_installation(target.clone())?;
+
+        let classification = self.inspect_baseline(&target, sig_verifier)?;
+        let baseline_state_after_publish = classification.state;
+
+        let (relocalize_status, relocalize_detail, localize_result) = if !options.auto_relocalize {
+            (
+                RelocalizeHandoffStatus::NotRequested,
+                format!("已完成版本 {detected_version} 的安装与登记（未开启自动重新汉化）。"),
+                None,
+            )
+        } else if baseline_state_after_publish == InstallBaselineState::UnverifiedVersionChange
+            && !options.accept_unverified_upgrade
+        {
+            (
+                RelocalizeHandoffStatus::AwaitingBaselineConfirmation,
+                format!(
+                    "已安装新版本 {detected_version}，但新版本未通过官方签名核验。旧版备份集已完整保留，请确认建立新的本地初始基线后再重新汉化。"
+                ),
+                None,
+            )
+        } else {
+            if baseline_state_after_publish == InstallBaselineState::UnverifiedVersionChange
+                && options.accept_unverified_upgrade
+            {
+                let base_id = Self::unique_tx_id("base");
+                self.accept_unverified_version(&target, &base_id, sig_verifier, probe)?;
+            }
+
+            let loc_tx_id = Self::unique_tx_id("handoff-loc");
+            match self.execute_guarded_codex_localize(
+                &target,
+                &options.locale_options,
+                &loc_tx_id,
+                sig_verifier,
+                probe,
+                CrashPoint::None,
+            ) {
+                Ok(loc) => (
+                    RelocalizeHandoffStatus::Applied,
+                    format!(
+                        "已完成版本 {detected_version} 的升级交接并重新应用汉化（词库 {}）。",
+                        loc.pack_version
+                    ),
+                    Some(loc),
+                ),
+                Err(err) => {
+                    let unresolved = self
+                        .discover_pending(&target.install_root)?
+                        .into_iter()
+                        .any(|j| j.state.is_unresolved());
+                    if unresolved {
+                        return Err(err);
+                    }
+                    let detail = format!(
+                        "新版本 {detected_version} 已安装并保持可正常启动，但自动重新汉化已安全跳过：{err}"
+                    );
+                    self.audit_store.try_push(AuditRecord {
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        app: "codex".into(),
+                        action: "handoff-relocalize-skipped".into(),
+                        root_id: Some(root_id.clone()),
+                        tx_id: Some(loc_tx_id),
+                        target_path: target.primary_asar.display().to_string(),
+                        before_sha256: None,
+                        after_sha256: None,
+                        backup_path: None,
+                        files: vec![],
+                        note: detail.clone(),
+                    })?;
+                    (
+                        RelocalizeHandoffStatus::SkippedIncompatibleClient,
+                        detail,
+                        None,
+                    )
+                }
+            }
+        };
+
+        Ok(CodexArchiveInstallResult {
+            publish: outcome,
+            install_root: target.install_root.display().to_string(),
+            asar_path: asar_path.display().to_string(),
+            exe_path: exe_path.display().to_string(),
+            detected_version,
+            baseline_state_after_publish,
+            relocalize_status,
+            relocalize_detail,
+            localize_result,
+        })
+    }
+}

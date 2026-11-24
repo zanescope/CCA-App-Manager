@@ -1,0 +1,507 @@
+//! Durable JSONL audit ledger. Writers serialize replay detection, torn-tail repair and append.
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
+use tx_engine::{
+    atomic_replace_file_with_tx_id, create_synced_directories, sync_parent, AuditRecord, AuditSink,
+};
+
+const MAX_DISPLAY_RECORDS: usize = 500;
+
+pub struct AuditStore {
+    log_path: PathBuf,
+}
+
+/// A crash before the newline can leave either a complete event or partial UTF-8/JSON.
+#[derive(Default)]
+struct Tail {
+    valid_len: u64,
+    needs_newline: bool,
+}
+
+fn scan(file: &File, mut visit: impl FnMut(AuditRecord) -> io::Result<()>) -> io::Result<Tail> {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut tail = Tail::default();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(tail);
+        }
+        let complete = line.last() == Some(&b'\n');
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            match serde_json::from_slice::<AuditRecord>(&line) {
+                Ok(mut record) => {
+                    sanitize_record(&mut record);
+                    visit(record)?;
+                }
+                Err(_) if !complete => return Ok(tail),
+                Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidData, err)),
+            }
+        }
+        tail.valid_len += line.len() as u64;
+        tail.needs_newline = !complete;
+    }
+}
+
+impl AuditStore {
+    pub fn open(log_path: PathBuf) -> Self {
+        Self { log_path }
+    }
+
+    pub fn default_log_path() -> Result<PathBuf, String> {
+        let base = directories::BaseDirs::new().ok_or("无法确定持久化审计目录")?;
+        Ok(base
+            .data_dir()
+            .join("CCA-App-Manager")
+            .join("audit")
+            .join("audit.jsonl"))
+    }
+
+    pub fn log_path(&self) -> &PathBuf {
+        &self.log_path
+    }
+
+    pub fn try_push(&self, record: AuditRecord) -> Result<(), String> {
+        self.append_idempotent(record)
+    }
+
+    // Use a stable sibling lock: replaying a partially finalized older, per-file journal
+    // can require replacing the ledger inode. A lock on that inode would then be lost.
+    fn lock_path(&self) -> PathBuf {
+        self.log_path.with_added_extension("lock")
+    }
+
+    fn read_records(&self, limit: Option<usize>) -> io::Result<Vec<AuditRecord>> {
+        let _lock = match File::open(self.lock_path()) {
+            Ok(lock) => {
+                lock.lock_shared()?;
+                Some(lock)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let file = match File::open(&self.log_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut records = VecDeque::new();
+        scan(&file, |r| {
+            if limit == Some(records.len()) {
+                records.pop_front();
+            }
+            records.push_back(r);
+            Ok(())
+        })?;
+        Ok(records.into_iter().rev().collect())
+    }
+
+    pub fn list(&self) -> Result<Vec<AuditRecord>, String> {
+        self.read_records(Some(MAX_DISPLAY_RECORDS))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn export_json(&self, privacy_mode: bool) -> Result<String, String> {
+        let mut records = self.read_records(None).map_err(|e| e.to_string())?;
+        if privacy_mode {
+            for rec in &mut records {
+                rec.target_path = mask_sensitive(&rec.target_path);
+                rec.backup_path = rec.backup_path.as_deref().map(mask_sensitive);
+                rec.note = mask_sensitive(&rec.note);
+                for f in &mut rec.files {
+                    f.target_path = mask_sensitive(&f.target_path);
+                }
+            }
+        }
+        serde_json::to_string_pretty(&records).map_err(|e| e.to_string())
+    }
+
+    fn persist(&self, record: &AuditRecord) -> io::Result<()> {
+        if let Some(parent) = self.log_path.parent() {
+            create_synced_directories(parent)?;
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.lock_path())?;
+        lock.lock()?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.log_path)?;
+        let matches = |r: &AuditRecord| {
+            let legacy_rollback = record.action == "crash-recovery-rollback"
+                && r.files.is_empty()
+                && r.action.ends_with("-rollback");
+            // Older per-file rows have no root ID. Match only the targets in this event.
+            let same_installation = match (&record.root_id, &r.root_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => {
+                    record.target_path == r.target_path
+                        || record.files.iter().any(|f| f.target_path == r.target_path)
+                }
+            };
+            same_installation
+                && record.tx_id.is_some()
+                && r.tx_id == record.tx_id
+                && (r.action == record.action || legacy_rollback)
+        };
+        let mut found = false;
+        let mut legacy = false;
+        let tail = scan(&file, |r| {
+            if matches(&r) {
+                found = true;
+                legacy |= r.files.is_empty() && !record.files.is_empty();
+            }
+            Ok(())
+        })?;
+
+        if legacy {
+            // Recover a legacy WAL that already wrote one or more per-file rows.
+            // Retain unrelated history while replacing that group by one complete event.
+            let tmp = self.log_path.with_added_extension("upgrade.tmp");
+            match fs::remove_file(&tmp) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut staged = opts.open(&tmp)?;
+            #[cfg(unix)]
+            staged.set_permissions(file.metadata()?.permissions())?;
+            file.rewind()?;
+            scan(&file, |r| {
+                if !matches(&r) {
+                    write_event(&mut staged, &r)?;
+                }
+                Ok(())
+            })?;
+            write_event(&mut staged, record)?;
+            staged.sync_all()?;
+            drop(staged);
+            drop(file);
+            atomic_replace_file_with_tx_id(&tmp, &self.log_path, "audit-upgrade")?;
+            return Ok(());
+        }
+
+        if file.metadata()?.len() != tail.valid_len {
+            file.set_len(tail.valid_len)?;
+        }
+        file.seek(SeekFrom::End(0))?;
+        if tail.needs_newline {
+            file.write_all(b"\n")?;
+        }
+        if !found {
+            write_event(&mut file, record)?;
+        }
+        // Also sync a replay: the previous writer may have failed its own sync.
+        file.sync_all()?;
+        sync_parent(&self.log_path)
+    }
+}
+
+fn write_event(file: &mut File, record: &AuditRecord) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(record)?;
+    bytes.push(b'\n');
+    file.write_all(&bytes)
+}
+
+impl AuditSink for AuditStore {
+    fn append_idempotent(&self, mut record: AuditRecord) -> Result<(), String> {
+        sanitize_record(&mut record);
+        self.persist(&record)
+            .map_err(|e| format!("persist audit log failed: {e}"))
+    }
+}
+
+/// Strip URL credentials (`user:pass@`), query parameters (`?key=...`), and fragments (`#...`)
+/// before persisting any verification endpoint URL into `audit.jsonl`.
+pub fn sanitize_endpoint_url_for_audit(raw: &str) -> String {
+    match url::Url::parse(raw.trim()) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => "<redacted-invalid-url>".to_string(),
+    }
+}
+
+fn sanitize_record(record: &mut AuditRecord) {
+    if record.action == "verify-models" {
+        record.target_path = sanitize_endpoint_url_for_audit(&record.target_path);
+    }
+}
+
+/// Mask Windows/macOS/Linux usernames and HTTP(S) hostnames for livestream-safe export.
+pub fn mask_sensitive(input: &str) -> String {
+    let mut out = input.to_string();
+    for prefix in ["\\Users\\", "/Users/", "/home/"] {
+        let mut start = 0usize;
+        while let Some(rel) = out[start..].find(prefix) {
+            let abs = start + rel + prefix.len();
+            let sep = if prefix.starts_with('\\') { '\\' } else { '/' };
+            let end = out[abs..].find(sep).map(|o| abs + o).unwrap_or(out.len());
+            if end > abs {
+                out.replace_range(abs..end, "***");
+                start = abs + 3;
+            } else {
+                break;
+            }
+        }
+    }
+    for scheme in ["https://", "http://"] {
+        let mut start = 0usize;
+        while let Some(rel) = out[start..].find(scheme) {
+            let abs = start + rel + scheme.len();
+            let end = out[abs..]
+                .find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'')
+                .map(|o| abs + o)
+                .unwrap_or(out.len());
+            if end > abs {
+                out.replace_range(abs..end, "***");
+                start = abs + 3;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tx_engine::{
+        execute_journaled_file_transaction, load_journal_under_lock,
+        reread_and_finalize_under_lock, AuditFileRecord, CrashPoint, SharedStateRoot,
+        StagedFileWrite, TxState,
+    };
+
+    fn event() -> AuditRecord {
+        let path = r"C:\Users\alice\AppData\Local\Codex\app.asar".to_owned();
+        AuditRecord {
+            timestamp: "2026-11-24T01:00:00Z".into(),
+            app: "codex".into(),
+            action: "localize".into(),
+            tx_id: Some("tx-dedup-1".into()),
+            root_id: Some("root-1".into()),
+            target_path: path.clone(),
+            before_sha256: Some("0".repeat(64)),
+            after_sha256: Some("a".repeat(64)),
+            backup_path: None,
+            files: vec![
+                AuditFileRecord {
+                    target_path: path,
+                    before_sha256: Some("0".repeat(64)),
+                    after_sha256: Some("a".repeat(64)),
+                },
+                AuditFileRecord {
+                    target_path: "/Users/bob/Codex.exe".into(),
+                    before_sha256: Some("1".repeat(64)),
+                    after_sha256: Some("b".repeat(64)),
+                },
+            ],
+            note: "endpoint https://private.example/v1 checked".into(),
+        }
+    }
+
+    fn temp_log(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("cca-audit-{}-{name}", std::process::id()))
+            .join("audit.jsonl")
+    }
+
+    #[test]
+    #[ignore = "child process of audit_replay_across_processes"]
+    fn child_persist_audit() {
+        struct ExitAfterSync(AuditStore);
+        impl AuditSink for ExitAfterSync {
+            fn append_idempotent(&self, record: AuditRecord) -> Result<(), String> {
+                self.0.try_push(record)?;
+                // Exit while the kernel lock is still held, before audit_committed is saved.
+                std::process::exit(73);
+            }
+        }
+        let path = PathBuf::from(std::env::var_os("CCA_TEST_AUDIT_LEDGER").unwrap());
+        let base = path.parent().unwrap();
+        let app = base.join("app");
+        let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+        let lock = shared
+            .try_acquire_lock(&app, "writer", "tx-exit", "localize")
+            .unwrap();
+        let writes: Vec<_> = ["main", "helper"]
+            .into_iter()
+            .map(|name| StagedFileWrite {
+                role: name.into(),
+                target_path: app.join(name),
+                new_bytes: Some(vec![2]),
+            })
+            .collect();
+        execute_journaled_file_transaction(
+            &lock,
+            "tx-exit",
+            "codex",
+            "localize",
+            "writer",
+            "",
+            &writes,
+            &ExitAfterSync(AuditStore::open(path)),
+            CrashPoint::None,
+        )
+        .unwrap();
+        panic!("child must exit immediately after audit sync");
+    }
+
+    #[test]
+    fn audit_replay_across_processes() {
+        let path = temp_log("replay");
+        let base = path.parent().unwrap();
+        let app = base.join("app");
+        fs::create_dir_all(&app).unwrap();
+        for name in ["main", "helper"] {
+            fs::write(app.join(name), [1]).unwrap();
+        }
+        let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+        let store = AuditStore::open(path.clone());
+        assert!(store.list().unwrap().is_empty());
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "audit_store::tests::child_persist_audit",
+                "--ignored",
+            ])
+            .env("CCA_TEST_AUDIT_LEDGER", &path)
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(73));
+        let lock = shared
+            .try_acquire_lock(&app, "recovery", "boot", "recover")
+            .unwrap();
+        let journal = load_journal_under_lock(&lock, "tx-exit").unwrap();
+        assert_eq!(journal.state, TxState::Committed);
+        assert!(!journal.audit_committed && !journal.temp_cleaned);
+        reread_and_finalize_under_lock(&lock, &store).unwrap();
+        drop(lock);
+        let lock = shared
+            .try_acquire_lock(&app, "recovery", "boot2", "recover")
+            .unwrap();
+        let reopened = AuditStore::open(path.clone());
+        reread_and_finalize_under_lock(&lock, &reopened).unwrap();
+        let journal = load_journal_under_lock(&lock, "tx-exit").unwrap();
+        assert!(journal.audit_committed && journal.temp_cleaned);
+        assert!(!lock.tx_dir().join("tx-exit/preimages").exists());
+        for name in ["main", "helper"] {
+            assert_eq!(fs::read(app.join(name)).unwrap(), [2]);
+        }
+        drop(lock);
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
+        assert_eq!(reopened.list().unwrap()[0].files.len(), 2);
+        store.try_push(event()).unwrap();
+        let masked = store.export_json(true).unwrap();
+        for private in ["alice", "bob", "private.example"] {
+            assert!(!masked.contains(private));
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn replay_repairs_torn_tail_and_preserves_complete_unterminated_record() {
+        let path = temp_log("tail");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let store = AuditStore::open(path.clone());
+        let mut older = event();
+        older.tx_id = None;
+        let mut bytes = serde_json::to_vec(&older).unwrap();
+        bytes.extend_from_slice(b"\n{\"note\":\"\xe4\xb8");
+        fs::write(&path, bytes).unwrap();
+        store.try_push(event()).unwrap();
+        assert_eq!(store.list().unwrap(), [event(), older]);
+        fs::write(&path, serde_json::to_vec(&event()).unwrap()).unwrap();
+        store.try_push(event()).unwrap();
+        assert_eq!(store.list().unwrap(), [event()]);
+        assert!(fs::read(&path).unwrap().ends_with(b"\n"));
+        fs::write(&path, b"unreadable complete line\n").unwrap();
+        assert!(store.try_push(event()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"unreadable complete line\n");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_per_file_replay_keeps_history_and_restores_missing_details() {
+        let path = temp_log("legacy");
+        let store = AuditStore::open(path.clone());
+        let mut legacy = event();
+        legacy.files.clear();
+        legacy.root_id = None;
+        let mut unrelated = legacy.clone();
+        unrelated.action = "backup".into();
+        store.try_push(unrelated.clone()).unwrap();
+        store.try_push(legacy).unwrap();
+        store.try_push(event()).unwrap();
+        store.try_push(event()).unwrap();
+        assert_eq!(store.list().unwrap(), [event(), unrelated]);
+        let bad = AuditStore::open(path.parent().unwrap().into());
+        assert!(bad.try_push(event()).is_err());
+        fs::remove_file(bad.lock_path()).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn distinct_roots_keep_both_events_and_legacy_endpoint_reads_are_sanitized() {
+        let path = temp_log("two-roots");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut old = event();
+        old.action = "verify-models".into();
+        old.target_path = "https://name:pw@example.org/v1/models?key=private_value".into();
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let store = AuditStore::open(path.clone());
+        let mut other = event();
+        other.root_id = Some("root-2".into());
+        for record in [event(), other.clone(), other, event()] {
+            store.try_push(record).unwrap();
+        }
+        let records = store.list().unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2].target_path, "https://example.org/v1/models");
+        assert!(!store.export_json(false).unwrap().contains("private_value"));
+        assert!(!store.export_json(true).unwrap().contains("name:pw"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sanitize_endpoint_url_strips_userinfo_query_and_fragment_credentials() {
+        assert_eq!(
+            sanitize_endpoint_url_for_audit(
+                "https://user:secretpass@api.example.com:8443/v1/models?key=sk-12345&x=1#frag"
+            ),
+            "https://api.example.com:8443/v1/models"
+        );
+        assert_eq!(
+            sanitize_endpoint_url_for_audit("https://sk-token@api.example.com/v1/models"),
+            "https://api.example.com/v1/models"
+        );
+        assert_eq!(
+            sanitize_endpoint_url_for_audit("not a valid url?api_key=sk-secret"),
+            "<redacted-invalid-url>"
+        );
+    }
+}

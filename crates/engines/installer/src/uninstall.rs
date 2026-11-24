@@ -1,0 +1,1008 @@
+//! L1-L4 tiered safe uninstall dry-run preview (`UninstallPlan`) and durable crash-recoverable
+//! guarded execution (`uninstall-tx.json`).
+//!
+//! Guarantees (Suite E-#6):
+//! - Generates a read-only `UninstallPlan` with a deterministic `plan_digest` binding exact
+//!   `install_id`, `version`, `artifact_sha256`, `install_updated_at`, paths, tiers, preserved
+//!   user data, and PATH entries — even same-version republishes with different package contents
+//!   invalidate old previews!
+//! - Re-reads `ManagedInstallRecord` strictly INSIDE the held `TargetLockGuard` before executing.
+//! - Rejects dangerous L1/L4 overlap BEFORE deleting a single file: when L4 is preserved and any
+//!   preserved user-data directory equals or lies inside a path slated for removal, refuses both
+//!   preview and execution.
+//! - Enforces exact replay scope consistency: if an interrupted `uninstall-tx.json` exists, a
+//!   restart MUST preview/submit a plan matching the interrupted transaction's `plan_digest` and
+//!   tier flags (never silently deleting L4 under a default "preserve L4" preview!).
+//! - Executes an optional `post_audit_hook` (e.g. workbench portable unregistration & Codex shared
+//!   `localeOverride` revert) AFTER audit commits and STRICTLY BEFORE removing `ManagedInstallRecord`
+//!   and `uninstall-tx.json`, so any crash in workbench finalization stays 100% retryable with
+//!   exactly 1 audit record.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tx_engine::{
+    checked_path, discover_pending_journals_readonly, file_sha256_hex, retry_transient_fs,
+    sha256_hex, validate_id, write_atomic_json, AuditRecord, AuditSink, SharedStateRoot,
+    TargetLockGuard,
+};
+
+use crate::cli_manager::{reconcile_path_entries_after_removal, PathEnvStore};
+use crate::manifest::InstallerKind;
+use crate::native_installer::NativeInstallerDriver;
+use crate::portable_publish::is_wal_journal_blocking;
+use crate::records::{
+    get_managed_install, list_managed_installs, normalize_path_key, remove_managed_install,
+    ManagedInstallRecord, OwnedPathEntry,
+};
+use crate::{InstallerError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninstallFault {
+    None,
+    /// Simulates crash right after persisting `uninstall-tx.json` and BEFORE deleting any file.
+    BeforeDeleteAfterJournal,
+    AfterDeleteBeforePathCleanup,
+    AfterPathBeforeAudit,
+    /// Simulates crash right after `app-uninstall` audit committed and BEFORE workbench
+    /// post-uninstall finalization (`remove_registered_portable` + `localeOverride` revert).
+    AfterAuditBeforePostHook,
+    /// Simulates crash right after removing `ManagedInstallRecord` and BEFORE removing `uninstall-tx.json`.
+    AfterRecordRemovalBeforeMarkerCleanup,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum UninstallTier {
+    L1AppBody,
+    L2ToolState,
+    L3CachesAndTemps,
+    L4UserDataAndChats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallSelection {
+    pub include_l2_tool_state: bool,
+    pub include_l3_caches: bool,
+    pub include_l4_user_data: bool,
+    /// Explicit second-confirmation flag required whenever `include_l4_user_data == true`.
+    pub confirm_l4_data_loss: bool,
+}
+
+impl Default for UninstallSelection {
+    fn default() -> Self {
+        Self {
+            include_l2_tool_state: true,
+            include_l3_caches: false,
+            include_l4_user_data: false,
+            confirm_l4_data_loss: false,
+        }
+    }
+}
+
+impl UninstallSelection {
+    pub fn same_tiers(&self, other: &Self) -> bool {
+        self.include_l2_tool_state == other.include_l2_tool_state
+            && self.include_l3_caches == other.include_l3_caches
+            && self.include_l4_user_data == other.include_l4_user_data
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallPlanItem {
+    pub tier: UninstallTier,
+    pub path: PathBuf,
+    pub description: String,
+    pub bytes: u64,
+    pub will_remove: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallPlan {
+    pub install_id: String,
+    pub app_id: String,
+    pub version: String,
+    pub artifact_sha256: String,
+    pub install_updated_at: String,
+    pub install_method: InstallerKind,
+    pub install_root: PathBuf,
+    pub items: Vec<UninstallPlanItem>,
+    pub preserved_user_data: Vec<PathBuf>,
+    pub path_entries_to_remove: Vec<PathBuf>,
+    pub path_entries_kept_shared: Vec<PathBuf>,
+    pub total_remove_bytes: u64,
+    pub l4_confirmation_required: bool,
+    /// `true` when this plan was loaded from a persisted unfinished `uninstall-tx.json`.
+    #[serde(default)]
+    pub resuming_interrupted_tx: bool,
+    /// `true` when an interrupted `uninstall-tx.json` already completed file deletion
+    /// (`files_deleted == true`) and only needs PATH/audit/post-hook/record finalization.
+    #[serde(default)]
+    pub files_already_deleted: bool,
+    /// Exact tier selection bound to this plan (`confirm_l4_data_loss` always `false` in preview).
+    #[serde(default)]
+    pub effective_selection: UninstallSelection,
+    /// Deterministic SHA-256 digest binding the exact reviewed preview & install generation to execution.
+    pub plan_digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallExecutionReport {
+    pub install_id: String,
+    pub removed_paths: Vec<PathBuf>,
+    pub preserved_user_data: Vec<PathBuf>,
+    pub removed_path_entries: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UninstallTxJournal {
+    schema_version: u32,
+    tx_id: String,
+    install_id: String,
+    app_id: String,
+    version: String,
+    install_root: PathBuf,
+    artifact_sha256: String,
+    plan_digest: String,
+    selection: UninstallSelection,
+    original_plan: UninstallPlan,
+    items_to_delete: Vec<PathBuf>,
+    preserved_user_data: Vec<PathBuf>,
+    owned_path_entries: Vec<OwnedPathEntry>,
+    #[serde(default)]
+    removed_paths: Vec<PathBuf>,
+    #[serde(default)]
+    removed_path_entries: Vec<PathBuf>,
+    #[serde(default)]
+    files_deleted: bool,
+    #[serde(default)]
+    path_cleaned: bool,
+    #[serde(default)]
+    audit_committed: bool,
+    #[serde(default)]
+    post_hook_completed: bool,
+}
+
+impl UninstallTxJournal {
+    fn is_fully_completed(&self) -> bool {
+        self.files_deleted && self.path_cleaned && self.audit_committed && self.post_hook_completed
+    }
+}
+
+fn uninstall_tx_marker(lock: &TargetLockGuard) -> PathBuf {
+    lock.install_state_dir().join("uninstall-tx.json")
+}
+
+/// Check whether `state_dir` has a genuinely unfinished `uninstall-tx.json`.
+/// If a leftover marker is already 100% completed (crash happened between removing `ManagedInstallRecord`
+/// and removing the marker file), cleans up the stale marker automatically so future installs are not blocked.
+pub(crate) fn has_unfinished_uninstall_tx(state_dir: &Path) -> Result<bool> {
+    let marker = state_dir.join("uninstall-tx.json");
+    if !marker.try_exists()? {
+        return Ok(false);
+    }
+    let jrn: UninstallTxJournal = serde_json::from_slice(&fs::read(&marker)?)?;
+    if jrn.is_fully_completed() {
+        let _ = retry_transient_fs(|| fs::remove_file(&marker));
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Strictly read-only inspection of an unfinished `uninstall-tx.json` (if any) for `install_root`.
+pub fn inspect_pending_uninstall_plan(
+    shared: &SharedStateRoot,
+    install_root: &Path,
+) -> Result<Option<(UninstallPlan, UninstallSelection)>> {
+    let Ok((_, state_dir)) = shared.install_dir_for(install_root) else {
+        return Ok(None);
+    };
+    let marker = state_dir.join("uninstall-tx.json");
+    if !marker.is_file() {
+        return Ok(None);
+    }
+    let jrn: UninstallTxJournal = serde_json::from_slice(&fs::read(&marker)?)?;
+    if jrn.is_fully_completed() {
+        return Ok(None);
+    }
+    let mut plan = jrn.original_plan;
+    plan.files_already_deleted = jrn.files_deleted;
+    Ok(Some((plan, jrn.selection)))
+}
+
+/// Returns `true` if `container` equals `inner` or is a parent directory containing `inner`.
+/// Deleting `container` recursively would also delete `inner`!
+pub fn path_contains_or_equals(container: &Path, inner: &Path) -> bool {
+    let c = normalize_path_key(container);
+    let i = normalize_path_key(inner);
+    let c_trimmed = c.trim_end_matches('/');
+    let i_trimmed = i.trim_end_matches('/');
+    i_trimmed == c_trimmed || i_trimmed.starts_with(&format!("{c_trimmed}/"))
+}
+
+fn is_symlink_or_reparse(path: &Path) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(meta.file_attributes() & 0x400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
+}
+
+fn measure_path_bytes_no_follow(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if is_symlink_or_reparse(path).unwrap_or(true) {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if meta.is_dir() {
+        let mut total = 0u64;
+        if let Ok(entries) = fs::read_dir(path) {
+            for e in entries.flatten() {
+                total = total.saturating_add(measure_path_bytes_no_follow(&e.path()));
+            }
+        }
+        return total;
+    }
+    0
+}
+
+/// Recursively verify that neither `path` nor ANY descendant inside it is a symlink or
+/// Windows junction/reparse point BEFORE deleting anything!
+fn assert_tree_has_no_symlinks(path: &Path) -> Result<()> {
+    if !path.try_exists()? && fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let _ = checked_path(path)?;
+    if is_symlink_or_reparse(path)? {
+        return Err(InstallerError::UnsafePath(format!(
+            "拒绝删除符号链接或目录联接目标: {}",
+            path.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let child = entry?.path();
+            if is_symlink_or_reparse(&child)? {
+                return Err(InstallerError::UnsafePath(format!(
+                    "拒绝删除包含越界符号链接或目录联接的目录项: {}",
+                    child.display()
+                )));
+            }
+            if fs::symlink_metadata(&child)?.is_dir() {
+                assert_tree_has_no_symlinks(&child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct CanonicalPlanDigestInput<'a> {
+    install_id: &'a str,
+    app_id: &'a str,
+    version: &'a str,
+    artifact_sha256: &'a str,
+    install_updated_at: &'a str,
+    install_method: InstallerKind,
+    install_root: String,
+    items: Vec<(UninstallTier, String, bool)>,
+    preserved_user_data: Vec<String>,
+    path_entries_to_remove: Vec<String>,
+    path_entries_kept_shared: Vec<String>,
+}
+
+fn compute_plan_digest(plan: &UninstallPlan) -> Result<String> {
+    let input = CanonicalPlanDigestInput {
+        install_id: &plan.install_id,
+        app_id: &plan.app_id,
+        version: &plan.version,
+        artifact_sha256: &plan.artifact_sha256,
+        install_updated_at: &plan.install_updated_at,
+        install_method: plan.install_method,
+        install_root: normalize_path_key(&plan.install_root),
+        items: plan
+            .items
+            .iter()
+            .map(|i| (i.tier, normalize_path_key(&i.path), i.will_remove))
+            .collect(),
+        preserved_user_data: plan
+            .preserved_user_data
+            .iter()
+            .map(|p| normalize_path_key(p))
+            .collect(),
+        path_entries_to_remove: plan
+            .path_entries_to_remove
+            .iter()
+            .map(|p| normalize_path_key(p))
+            .collect(),
+        path_entries_kept_shared: plan
+            .path_entries_kept_shared
+            .iter()
+            .map(|p| normalize_path_key(p))
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&input)?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn assert_no_preserved_user_data_overlap(
+    items: &[UninstallPlanItem],
+    preserved_user_data: &[PathBuf],
+) -> Result<()> {
+    for protected in preserved_user_data {
+        for item in items.iter().filter(|i| i.will_remove) {
+            if path_contains_or_equals(&item.path, protected) {
+                return Err(InstallerError::PreconditionFailed(format!(
+                    "检测到受保护的用户数据目录（{}）与待删除路径（{}）重合或位于其下，无法安全区分归属；为避免误删配置与聊天记录，已中止卸载。",
+                    protected.display(),
+                    item.path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Generate a strictly READ-ONLY L1-L4 `UninstallPlan` dry-run preview.
+/// If an unfinished `uninstall-tx.json` already exists for `record.install_root`, returns that
+/// persisted original plan directly with `resuming_interrupted_tx = true` and its exact locked
+/// `effective_selection` (with `confirm_l4_data_loss = false` so L4 always requires fresh explicit
+/// confirmation after restart!), allowing Tab 2 to display and resume any interrupted non-default
+/// uninstall on the very first preview click.
+pub fn build_uninstall_plan(
+    shared: &SharedStateRoot,
+    record: &ManagedInstallRecord,
+    selection: &UninstallSelection,
+    cache_paths: &[PathBuf],
+    user_data_paths: &[PathBuf],
+) -> Result<UninstallPlan> {
+    if let Some((mut pending_plan, pending_sel)) =
+        inspect_pending_uninstall_plan(shared, &record.install_root)?
+    {
+        pending_plan.resuming_interrupted_tx = true;
+        pending_plan.effective_selection = UninstallSelection {
+            include_l2_tool_state: pending_sel.include_l2_tool_state,
+            include_l3_caches: pending_sel.include_l3_caches,
+            include_l4_user_data: pending_sel.include_l4_user_data,
+            confirm_l4_data_loss: false,
+        };
+        pending_plan.l4_confirmation_required = pending_sel.include_l4_user_data;
+        return Ok(pending_plan);
+    }
+
+    let mut items = Vec::new();
+
+    // L1: App body (mandatory)
+    match record.install_method {
+        InstallerKind::PortableZip => {
+            items.push(UninstallPlanItem {
+                tier: UninstallTier::L1AppBody,
+                path: record.install_root.clone(),
+                description: "受管便携应用目录".into(),
+                bytes: measure_path_bytes_no_follow(&record.install_root),
+                will_remove: true,
+            });
+        }
+        InstallerKind::CliBinary => {
+            if let Some(ref bin) = record.binary_path {
+                items.push(UninstallPlanItem {
+                    tier: UninstallTier::L1AppBody,
+                    path: bin.clone(),
+                    description: "受管命令行可执行文件".into(),
+                    bytes: measure_path_bytes_no_follow(bin),
+                    will_remove: true,
+                });
+            }
+        }
+        InstallerKind::NativeInstaller => {
+            items.push(UninstallPlanItem {
+                tier: UninstallTier::L1AppBody,
+                path: record.install_root.clone(),
+                description: format!(
+                    "系统注册应用卸载（{}）",
+                    record
+                        .system_product_id
+                        .as_deref()
+                        .unwrap_or(&record.app_id)
+                ),
+                bytes: 0,
+                will_remove: true,
+            });
+        }
+    }
+
+    for sc in &record.owned_shortcuts {
+        items.push(UninstallPlanItem {
+            tier: UninstallTier::L1AppBody,
+            path: sc.clone(),
+            description: "由本工具创建的快捷方式".into(),
+            bytes: measure_path_bytes_no_follow(sc),
+            will_remove: true,
+        });
+    }
+
+    // L2: Tool state (BackupSet & completed tx history under shared state)
+    if let Ok((_, state_dir)) = shared.install_dir_for(&record.install_root) {
+        let backups_dir = shared.backups_dir_for(&state_dir);
+        if backups_dir.exists() {
+            items.push(UninstallPlanItem {
+                tier: UninstallTier::L2ToolState,
+                path: backups_dir.clone(),
+                description: "本工具创建的版本绑定备份集".into(),
+                bytes: measure_path_bytes_no_follow(&backups_dir),
+                will_remove: selection.include_l2_tool_state,
+            });
+        }
+        let tx_dir = shared.tx_dir_for(&state_dir);
+        if tx_dir.is_dir()
+            && fs::read_dir(&tx_dir)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some()
+        {
+            items.push(UninstallPlanItem {
+                tier: UninstallTier::L2ToolState,
+                path: tx_dir.clone(),
+                description: "已完成的历史事务日志目录".into(),
+                bytes: measure_path_bytes_no_follow(&tx_dir),
+                will_remove: selection.include_l2_tool_state,
+            });
+        }
+    }
+
+    // L3: Caches & temporary download files
+    for cache in cache_paths {
+        items.push(UninstallPlanItem {
+            tier: UninstallTier::L3CachesAndTemps,
+            path: cache.clone(),
+            description: "应用缓存或下载临时目录".into(),
+            bytes: measure_path_bytes_no_follow(cache),
+            will_remove: selection.include_l3_caches,
+        });
+    }
+
+    // L4: User configuration & chat history (default preserved!)
+    let mut preserved_user_data = Vec::new();
+    for data_path in user_data_paths {
+        items.push(UninstallPlanItem {
+            tier: UninstallTier::L4UserDataAndChats,
+            path: data_path.clone(),
+            description: "用户个人配置与历史聊天记录（删除后不可恢复）".into(),
+            bytes: measure_path_bytes_no_follow(data_path),
+            will_remove: selection.include_l4_user_data,
+        });
+        if !selection.include_l4_user_data {
+            preserved_user_data.push(data_path.clone());
+        }
+    }
+
+    // P1-2: Refuse immediately if any preserved L4 directory overlaps with any path slated for deletion!
+    assert_no_preserved_user_data_overlap(&items, &preserved_user_data)?;
+
+    // Compute which owned PATH entries would be removed vs kept because another managed CLI uses them.
+    let all_records = list_managed_installs(shared)?;
+    let mut path_entries_to_remove = Vec::new();
+    let mut path_entries_kept_shared = Vec::new();
+    for pe in &record.owned_path_entries {
+        if !pe.added_by_cca {
+            continue;
+        }
+        let key = normalize_path_key(&pe.dir);
+        let used_by_other = all_records.iter().any(|other| {
+            other.install_id != record.install_id
+                && other
+                    .owned_path_entries
+                    .iter()
+                    .any(|o| normalize_path_key(&o.dir) == key)
+        });
+        if used_by_other {
+            path_entries_kept_shared.push(pe.dir.clone());
+        } else {
+            path_entries_to_remove.push(pe.dir.clone());
+        }
+    }
+
+    let total_remove_bytes = items
+        .iter()
+        .filter(|i| i.will_remove)
+        .map(|i| i.bytes)
+        .fold(0u64, u64::saturating_add);
+
+    let mut plan = UninstallPlan {
+        install_id: record.install_id.clone(),
+        app_id: record.app_id.clone(),
+        version: record.version.clone(),
+        artifact_sha256: record.artifact_sha256.clone(),
+        install_updated_at: record.updated_at.clone(),
+        install_method: record.install_method,
+        install_root: record.install_root.clone(),
+        items,
+        preserved_user_data,
+        path_entries_to_remove,
+        path_entries_kept_shared,
+        total_remove_bytes,
+        l4_confirmation_required: selection.include_l4_user_data && !selection.confirm_l4_data_loss,
+        resuming_interrupted_tx: false,
+        files_already_deleted: false,
+        effective_selection: UninstallSelection {
+            include_l2_tool_state: selection.include_l2_tool_state,
+            include_l3_caches: selection.include_l3_caches,
+            include_l4_user_data: selection.include_l4_user_data,
+            confirm_l4_data_loss: false,
+        },
+        plan_digest: String::new(),
+    };
+    plan.plan_digest = compute_plan_digest(&plan)?;
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_uninstall_tx(
+    shared: &SharedStateRoot,
+    lock: &TargetLockGuard,
+    marker: &Path,
+    mut jrn: UninstallTxJournal,
+    path_store: Option<&dyn PathEnvStore>,
+    flavor_id: &str,
+    audit_sink: &dyn AuditSink,
+    post_audit_hook: Option<&dyn Fn() -> Result<()>>,
+    fault: UninstallFault,
+) -> Result<UninstallExecutionReport> {
+    if fault == UninstallFault::BeforeDeleteAfterJournal {
+        return Err(InstallerError::PreconditionFailed(
+            "injected fault: BeforeDeleteAfterJournal".into(),
+        ));
+    }
+
+    if !jrn.files_deleted {
+        for path in &jrn.items_to_delete {
+            assert_tree_has_no_symlinks(path)?;
+        }
+        for path in &jrn.items_to_delete {
+            if !path.try_exists()? {
+                continue;
+            }
+            let meta = fs::symlink_metadata(path)?;
+            if meta.is_dir() {
+                retry_transient_fs(|| fs::remove_dir_all(path))?;
+            } else {
+                retry_transient_fs(|| fs::remove_file(path))?;
+            }
+            if !jrn.removed_paths.contains(path) {
+                jrn.removed_paths.push(path.clone());
+            }
+        }
+        jrn.files_deleted = true;
+        write_atomic_json(marker, &jrn, &format!("uninst-{}", jrn.tx_id))?;
+    }
+
+    if fault == UninstallFault::AfterDeleteBeforePathCleanup {
+        return Err(InstallerError::PreconditionFailed(
+            "injected fault: AfterDeleteBeforePathCleanup".into(),
+        ));
+    }
+
+    if !jrn.path_cleaned {
+        if let Some(store) = path_store {
+            let remaining: Vec<ManagedInstallRecord> = list_managed_installs(shared)?
+                .into_iter()
+                .filter(|r| r.install_id != jrn.install_id)
+                .collect();
+            jrn.removed_path_entries = reconcile_path_entries_after_removal(
+                shared,
+                &jrn.owned_path_entries,
+                &remaining,
+                store,
+                &jrn.tx_id,
+                flavor_id,
+            )?;
+        }
+        jrn.path_cleaned = true;
+        write_atomic_json(marker, &jrn, &format!("uninst-{}", jrn.tx_id))?;
+    }
+
+    if fault == UninstallFault::AfterPathBeforeAudit {
+        return Err(InstallerError::PreconditionFailed(
+            "injected fault: AfterPathBeforeAudit".into(),
+        ));
+    }
+
+    if !jrn.audit_committed {
+        audit_sink
+            .append_idempotent(AuditRecord {
+                timestamp: Utc::now().to_rfc3339(),
+                app: jrn.app_id.clone(),
+                action: "app-uninstall".into(),
+                tx_id: Some(jrn.tx_id.clone()),
+                root_id: Some(lock.root_id().to_string()),
+                target_path: jrn.install_root.display().to_string(),
+                before_sha256: Some(jrn.artifact_sha256.clone()),
+                after_sha256: None,
+                backup_path: None,
+                files: vec![],
+                note: format!(
+                    "分级卸载完成（版本 {}，移除 {} 项，保留用户数据 {} 项，移除 PATH 条目 {} 项）",
+                    jrn.version,
+                    jrn.removed_paths.len(),
+                    jrn.preserved_user_data.len(),
+                    jrn.removed_path_entries.len()
+                ),
+            })
+            .map_err(InstallerError::PreconditionFailed)?;
+        jrn.audit_committed = true;
+        write_atomic_json(marker, &jrn, &format!("uninst-{}", jrn.tx_id))?;
+    }
+
+    if fault == UninstallFault::AfterAuditBeforePostHook {
+        return Err(InstallerError::PreconditionFailed(
+            "injected fault: AfterAuditBeforePostHook".into(),
+        ));
+    }
+
+    // P1-C: Execute workbench post-audit finalization (portable unregistration + conditional
+    // shared Codex `localeOverride` revert) BEFORE removing `ManagedInstallRecord` and marker!
+    if !jrn.post_hook_completed {
+        if let Some(hook) = post_audit_hook {
+            hook()?;
+        }
+        jrn.post_hook_completed = true;
+        write_atomic_json(marker, &jrn, &format!("uninst-{}", jrn.tx_id))?;
+    }
+
+    // Remove ManagedInstallRecord LAST so any earlier crash can still locate the record and replay!
+    let _ = remove_managed_install(shared, &jrn.install_id)?;
+
+    if fault == UninstallFault::AfterRecordRemovalBeforeMarkerCleanup {
+        return Err(InstallerError::PreconditionFailed(
+            "injected fault: AfterRecordRemovalBeforeMarkerCleanup".into(),
+        ));
+    }
+
+    let _ = retry_transient_fs(|| fs::remove_file(marker));
+
+    Ok(UninstallExecutionReport {
+        install_id: jrn.install_id,
+        removed_paths: jrn.removed_paths,
+        preserved_user_data: jrn.preserved_user_data,
+        removed_path_entries: jrn.removed_path_entries,
+    })
+}
+
+fn acquire_l4_deletion_locks(
+    shared: &SharedStateRoot,
+    install_lock: &TargetLockGuard,
+    items: &[UninstallPlanItem],
+    tx_id: &str,
+    flavor_id: &str,
+) -> Result<Vec<TargetLockGuard>> {
+    let install_key = normalize_path_key(install_lock.install_root());
+    let mut l4_dirs: Vec<(String, PathBuf)> = items
+        .iter()
+        .filter(|i| i.tier == UninstallTier::L4UserDataAndChats && i.will_remove)
+        .map(|i| (normalize_path_key(&i.path), i.path.clone()))
+        .filter(|(k, _)| k != &install_key)
+        .collect();
+    l4_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    l4_dirs.dedup_by(|a, b| a.0 == b.0);
+
+    let mut guards = Vec::with_capacity(l4_dirs.len());
+    for (_, dir) in l4_dirs {
+        guards.push(shared.try_acquire_lock(&dir, flavor_id, tx_id, "uninstall-l4")?);
+    }
+    Ok(guards)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_uninstall_plan(
+    shared: &SharedStateRoot,
+    plan: &UninstallPlan,
+    selection: &UninstallSelection,
+    path_store: Option<&dyn PathEnvStore>,
+    native_driver: Option<&dyn NativeInstallerDriver>,
+    tx_id: &str,
+    flavor_id: &str,
+    audit_sink: &dyn AuditSink,
+) -> Result<UninstallExecutionReport> {
+    execute_uninstall_plan_with_hooks(
+        shared,
+        plan,
+        selection,
+        path_store,
+        native_driver,
+        tx_id,
+        flavor_id,
+        audit_sink,
+        None,
+        None,
+        UninstallFault::None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_uninstall_plan_with_fault(
+    shared: &SharedStateRoot,
+    plan: &UninstallPlan,
+    selection: &UninstallSelection,
+    path_store: Option<&dyn PathEnvStore>,
+    native_driver: Option<&dyn NativeInstallerDriver>,
+    tx_id: &str,
+    flavor_id: &str,
+    audit_sink: &dyn AuditSink,
+    fault: UninstallFault,
+) -> Result<UninstallExecutionReport> {
+    execute_uninstall_plan_with_hooks(
+        shared,
+        plan,
+        selection,
+        path_store,
+        native_driver,
+        tx_id,
+        flavor_id,
+        audit_sink,
+        None,
+        None,
+        fault,
+    )
+}
+
+/// Full uninstall execution entry supporting:
+/// - `pre_delete_guard`: invoked strictly INSIDE held `install_root` + L4 `TargetLockGuard`s
+///   BEFORE persisting `uninstall-tx.json` or deleting a single file (closing TOCTOU races where
+///   another instance publishes a coexisting installation into an L4 directory).
+/// - `post_audit_hook`: invoked AFTER `app-uninstall` audit commits and strictly BEFORE
+///   `ManagedInstallRecord` and `uninstall-tx.json` are deleted.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_uninstall_plan_with_hooks(
+    shared: &SharedStateRoot,
+    plan: &UninstallPlan,
+    selection: &UninstallSelection,
+    path_store: Option<&dyn PathEnvStore>,
+    native_driver: Option<&dyn NativeInstallerDriver>,
+    tx_id: &str,
+    flavor_id: &str,
+    audit_sink: &dyn AuditSink,
+    pre_delete_guard: Option<&dyn Fn() -> Result<()>>,
+    post_audit_hook: Option<&dyn Fn() -> Result<()>>,
+    fault: UninstallFault,
+) -> Result<UninstallExecutionReport> {
+    validate_id(tx_id)?;
+    if selection.include_l4_user_data && !selection.confirm_l4_data_loss {
+        return Err(InstallerError::L4ConfirmationRequired);
+    }
+
+    // P1-E: Acquire the target lock FIRST, then re-read `ManagedInstallRecord` strictly INSIDE the lock!
+    let lock = shared.try_acquire_lock(&plan.install_root, flavor_id, tx_id, "uninstall")?;
+    let marker = uninstall_tx_marker(&lock);
+
+    // P1-B & P1-C: If a previous uninstall attempt crashed, verify exact plan/tier match before replaying!
+    if marker.try_exists()? {
+        let existing: UninstallTxJournal = serde_json::from_slice(&fs::read(&marker)?)?;
+        if existing.is_fully_completed() {
+            let _ = remove_managed_install(shared, &existing.install_id)?;
+            let _ = retry_transient_fs(|| fs::remove_file(&marker));
+            return Ok(UninstallExecutionReport {
+                install_id: existing.install_id,
+                removed_paths: existing.removed_paths,
+                preserved_user_data: existing.preserved_user_data,
+                removed_path_entries: existing.removed_path_entries,
+            });
+        }
+        if existing.install_id != plan.install_id {
+            return Err(InstallerError::PreconditionFailed(
+                "目标目录存在其他应用的未完成卸载事务，已拒绝继续。".into(),
+            ));
+        }
+        let supplied_digest = compute_plan_digest(plan)?;
+        if existing.plan_digest != plan.plan_digest
+            || supplied_digest != existing.plan_digest
+            || !selection.same_tiers(&existing.selection)
+            || (existing.selection.include_l4_user_data && !selection.confirm_l4_data_loss)
+        {
+            return Err(InstallerError::PreconditionFailed(
+                "当前提交的卸载计划与尚未完成的历史卸载事务范围不一致（可能存在 L4 或清理层级差异），已拒绝继续；请按原中断计划重新预览并确认恢复。".into(),
+            ));
+        }
+        let _l4_locks = if !existing.files_deleted {
+            let locks = acquire_l4_deletion_locks(
+                shared,
+                &lock,
+                &existing.original_plan.items,
+                tx_id,
+                flavor_id,
+            )?;
+            if let Some(guard) = pre_delete_guard {
+                guard()?;
+            }
+            locks
+        } else {
+            Vec::new()
+        };
+        return finalize_uninstall_tx(
+            shared,
+            &lock,
+            &marker,
+            existing,
+            path_store,
+            flavor_id,
+            audit_sink,
+            post_audit_hook,
+            fault,
+        );
+    }
+
+    let record = get_managed_install(shared, &plan.install_id)?.ok_or_else(|| {
+        InstallerError::PreconditionFailed(format!(
+            "卸载目标 {} 不在受管安装记录中，已拒绝卸载外部未纳管应用。",
+            plan.install_id
+        ))
+    })?;
+    if normalize_path_key(&record.install_root) != normalize_path_key(lock.install_root()) {
+        return Err(InstallerError::PreconditionFailed(
+            "目标安装目录自生成卸载预览以来已变更，请重新生成预览清单。".into(),
+        ));
+    }
+
+    // P1-4: Block on ANY unresolved OR unfinalized terminal WAL journal and pending `dir-publish.json`!
+    let pending = discover_pending_journals_readonly(lock.install_state_dir())?;
+    if let Some(jrn) = pending.iter().find(|j| is_wal_journal_blocking(j)) {
+        return Err(InstallerError::PreconditionFailed(format!(
+            "目标目录存在尚未完成恢复或收尾的事务 {}（{:?}），请先完成恢复/收尾后再卸载。",
+            jrn.tx_id, jrn.state
+        )));
+    }
+    if lock
+        .install_state_dir()
+        .join("dir-publish.json")
+        .try_exists()?
+    {
+        return Err(InstallerError::PreconditionFailed(
+            "目标目录存在尚未恢复的更新中断记录，请先完成恢复后再卸载。".into(),
+        ));
+    }
+
+    // P1-E: Recompute live plan strictly inside the lock (binding version + artifact_sha256 + updated_at)!
+    let cache_paths: Vec<PathBuf> = plan
+        .items
+        .iter()
+        .filter(|i| i.tier == UninstallTier::L3CachesAndTemps)
+        .map(|i| i.path.clone())
+        .collect();
+    let user_data_paths: Vec<PathBuf> = plan
+        .items
+        .iter()
+        .filter(|i| i.tier == UninstallTier::L4UserDataAndChats)
+        .map(|i| i.path.clone())
+        .collect();
+
+    let fresh_plan =
+        build_uninstall_plan(shared, &record, selection, &cache_paths, &user_data_paths)?;
+    let supplied_digest = compute_plan_digest(plan)?;
+    if plan.plan_digest != supplied_digest || fresh_plan.plan_digest != plan.plan_digest {
+        return Err(InstallerError::PreconditionFailed(
+            "目标安装内容、版本或所选卸载层级自生成预览以来已发生变化，请重新生成预览清单后再确认卸载。"
+                .into(),
+        ));
+    }
+
+    assert_no_preserved_user_data_overlap(&fresh_plan.items, &fresh_plan.preserved_user_data)?;
+
+    // Acquire exclusive locks on any L4 user-data directories slated for deletion (in fixed order
+    // AFTER `install_root`) and re-run the caller's `pre_delete_guard` strictly inside the held
+    // locks so no concurrent instance can publish a coexisting app into an L4 directory!
+    let _l4_locks = acquire_l4_deletion_locks(shared, &lock, &fresh_plan.items, tx_id, flavor_id)?;
+    if let Some(guard) = pre_delete_guard {
+        guard()?;
+    }
+
+    // P1-7: For CLI binary uninstalls, verify the file on disk still matches our installed SHA-256!
+    if record.install_method == InstallerKind::CliBinary {
+        if let Some(ref bin) = record.binary_path {
+            if bin.try_exists()? {
+                let actual_sha = file_sha256_hex(bin)?;
+                if !actual_sha.eq_ignore_ascii_case(&record.artifact_sha256) {
+                    return Err(InstallerError::PreconditionFailed(format!(
+                        "检测到受管 CLI 文件 {} 已被用户或外部程序替换，已保留该文件并中止卸载。",
+                        bin.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    // Pre-validate EVERY path slated for deletion for symlinks / reparse-point escapes BEFORE deleting anything!
+    let tier_allowed = |tier: UninstallTier| match tier {
+        UninstallTier::L1AppBody => true,
+        UninstallTier::L2ToolState => selection.include_l2_tool_state,
+        UninstallTier::L3CachesAndTemps => selection.include_l3_caches,
+        UninstallTier::L4UserDataAndChats => selection.include_l4_user_data,
+    };
+    let items_to_delete: Vec<PathBuf> = fresh_plan
+        .items
+        .iter()
+        .filter(|i| {
+            i.will_remove
+                && tier_allowed(i.tier)
+                && !(i.tier == UninstallTier::L1AppBody
+                    && record.install_method == InstallerKind::NativeInstaller
+                    && normalize_path_key(&i.path) == normalize_path_key(&record.install_root))
+        })
+        .map(|i| i.path.clone())
+        .collect();
+
+    for path in &items_to_delete {
+        assert_tree_has_no_symlinks(path)?;
+    }
+
+    if record.install_method == InstallerKind::NativeInstaller {
+        let driver = native_driver
+            .ok_or_else(|| InstallerError::PreconditionFailed("缺少系统卸载驱动程序".into()))?;
+        let product_id = record
+            .system_product_id
+            .as_deref()
+            .unwrap_or(&record.app_id);
+        let outcome = driver.run_uninstaller(product_id)?;
+        if !matches!(
+            outcome,
+            crate::native_installer::NativeExecOutcome::Succeeded
+        ) {
+            return Err(InstallerError::PreconditionFailed(format!(
+                "系统卸载程序未正常完成：{outcome:?}"
+            )));
+        }
+    }
+
+    // Persist durable `uninstall-tx.json` BEFORE deleting the first file!
+    let jrn = UninstallTxJournal {
+        schema_version: 1,
+        tx_id: tx_id.to_string(),
+        install_id: record.install_id.clone(),
+        app_id: record.app_id.clone(),
+        version: record.version.clone(),
+        install_root: record.install_root.clone(),
+        artifact_sha256: record.artifact_sha256.clone(),
+        plan_digest: fresh_plan.plan_digest.clone(),
+        selection: selection.clone(),
+        original_plan: fresh_plan.clone(),
+        items_to_delete,
+        preserved_user_data: fresh_plan.preserved_user_data,
+        owned_path_entries: record.owned_path_entries,
+        removed_paths: Vec::new(),
+        removed_path_entries: Vec::new(),
+        files_deleted: false,
+        path_cleaned: false,
+        audit_committed: false,
+        post_hook_completed: false,
+    };
+    write_atomic_json(&marker, &jrn, &format!("uninst-{tx_id}"))?;
+
+    finalize_uninstall_tx(
+        shared,
+        &lock,
+        &marker,
+        jrn,
+        path_store,
+        flavor_id,
+        audit_sink,
+        post_audit_hook,
+        fault,
+    )
+}

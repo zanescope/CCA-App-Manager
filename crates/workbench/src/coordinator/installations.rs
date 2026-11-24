@@ -1,0 +1,511 @@
+//! Installation baseline, backup and restore use cases.
+
+use super::*;
+
+impl OperationCoordinator {
+    /// Read-only 7-state baseline inspection for `target`.
+    pub fn inspect_baseline(
+        &self,
+        target: &InstallTargetFiles,
+        sig_verifier: &dyn SignatureVerifier,
+    ) -> Result<BaselineClassification, String> {
+        self.validate_target_paths(target)?;
+        let (_, state_dir) = self
+            .shared_state
+            .install_dir_for(&target.install_root)
+            .map_err(|e| e.to_string())?;
+        classify_install_baseline(
+            target,
+            &self.shared_state.backups_dir_for(&state_dir),
+            sig_verifier,
+        )
+        .map_err(|e| e.to_string())
+    }
+    /// Explicitly accept an `UnverifiedVersionChange` as a `RecordedLocalInitialBaseline`.
+    pub fn accept_unverified_version(
+        &self,
+        target: &InstallTargetFiles,
+        backup_id: &str,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+    ) -> Result<BackupSetManifest, String> {
+        self.validate_target_paths(target)?;
+        self.ensure_writable_installation(target)?;
+        let locks = self.acquire_install_and_shared_locks(
+            &target.app,
+            &target.install_root,
+            backup_id,
+            "accept-local-baseline",
+        )?;
+        let lock = &locks.install;
+
+        let inspection =
+            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+        self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
+        if let Some(blocking) = inspection.unresolved_journals.first() {
+            return Err(format!(
+                "存在未解决事务 {}（{:?}），请先完成恢复或人工处理后再更新基线。",
+                blocking.tx_id, blocking.state
+            ));
+        }
+
+        let proc_report = check_app_processes_with_probe(&target.app, probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+        let target_owned = if target.app == "codex" {
+            let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
+            Self::apply_recovered_codex_target(target, recovery)
+        } else {
+            target.clone()
+        };
+        let target = &target_owned;
+
+        accept_unverified_version_as_local_baseline(lock, target, sig_verifier, backup_id)
+            .map_err(|e| self.baseline_error(lock, target, e))
+    }
+    /// Execute a guarded versioned ASAR + EXE patch through the full unified safety pipeline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_guarded_patch(
+        &self,
+        target: &InstallTargetFiles,
+        primary_spec: &AsarPatchSpec,
+        secondary_spec: Option<&AsarPatchSpec>,
+        extra_writes: &[StagedFileWrite],
+        tx_id: &str,
+        note: &str,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        crash_point: CrashPoint,
+    ) -> Result<VersionedPatchResult, String> {
+        self.validate_target_paths(target)?;
+        self.ensure_writable_installation(target)?;
+        for w in extra_writes {
+            let _ = self.path_guard.validate_allowed(&w.target_path)?;
+        }
+
+        let locks = self.acquire_install_and_shared_locks(
+            &target.app,
+            &target.install_root,
+            tx_id,
+            "localize",
+        )?;
+        let lock = &locks.install;
+
+        // Lock-inner re-read & post-terminal finalization; block immediately if unresolved journals exist!
+        let inspection =
+            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+        self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
+        if let Some(blocking) = inspection.unresolved_journals.first() {
+            return Err(format!(
+                "存在未解决事务 {}（{:?}），已阻止新写入；请先执行受控恢复。",
+                blocking.tx_id, blocking.state
+            ));
+        }
+
+        let proc_report = check_app_processes_with_probe(&target.app, probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+        let target_owned = if target.app == "codex" {
+            let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
+            Self::apply_recovered_codex_target(target, recovery)
+        } else {
+            target.clone()
+        };
+        let target = &target_owned;
+
+        execute_versioned_asar_patch(
+            lock,
+            target,
+            primary_spec,
+            secondary_spec,
+            extra_writes,
+            tx_id,
+            &self.flavor_id,
+            note,
+            sig_verifier,
+            &self.audit_store,
+            crash_point,
+        )
+        .map_err(|e| self.baseline_error(lock, target, e))
+    }
+    /// Execute a guarded versioned restore through the full unified safety pipeline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_guarded_restore(
+        &self,
+        target: &InstallTargetFiles,
+        extra_writes: &[StagedFileWrite],
+        tx_id: &str,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        crash_point: CrashPoint,
+    ) -> Result<TxJournal, String> {
+        self.validate_target_paths(target)?;
+        self.ensure_writable_installation(target)?;
+        for w in extra_writes {
+            let _ = self.path_guard.validate_allowed(&w.target_path)?;
+        }
+
+        let locks = self.acquire_install_and_shared_locks(
+            &target.app,
+            &target.install_root,
+            tx_id,
+            "restore",
+        )?;
+        let lock = &locks.install;
+
+        let inspection =
+            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+        self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
+        if let Some(blocking) = inspection.unresolved_journals.first() {
+            return Err(format!(
+                "存在未解决事务 {}（{:?}），已阻止还原；请先执行受控恢复。",
+                blocking.tx_id, blocking.state
+            ));
+        }
+
+        let proc_report = check_app_processes_with_probe(&target.app, probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+        let target_owned = if target.app == "codex" {
+            let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
+            Self::apply_recovered_codex_target(target, recovery)
+        } else {
+            target.clone()
+        };
+        let target = &target_owned;
+
+        execute_versioned_restore(
+            lock,
+            target,
+            extra_writes,
+            tx_id,
+            &self.flavor_id,
+            sig_verifier,
+            &self.audit_store,
+            crash_point,
+        )
+        .map_err(|e| self.baseline_error(lock, target, e))
+    }
+    /// A baseline refusal precedes creating a WAL for this attempt. Later failures belong
+    /// to the journal/recovery pipeline and must not be reported as rejected writes.
+    pub(super) fn baseline_error(
+        &self,
+        lock: &electron_state::TargetLockGuard,
+        target: &InstallTargetFiles,
+        error: electron_state::InstallStateError,
+    ) -> String {
+        let reason = error.to_string();
+        if !matches!(
+            error,
+            electron_state::InstallStateError::BaselineBlocked { .. }
+                | electron_state::InstallStateError::IncompatibleBackup(_)
+                | electron_state::InstallStateError::MissingBackup(_)
+                | electron_state::InstallStateError::BackupIntegrityMismatch { .. }
+        ) {
+            return reason;
+        }
+        let owner = lock.owner();
+        match lock.tx_dir().join(&owner.tx_id).try_exists() {
+            Ok(false) => {}
+            Ok(true) => return reason,
+            Err(err) => return format!("{reason}；无法核对事务状态：{err}"),
+        }
+        let refusal = AuditRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            app: target.app.clone(),
+            action: format!("{}-refused", owner.operation),
+            root_id: Some(lock.root_id().into()),
+            tx_id: Some(owner.tx_id.clone()),
+            target_path: target.primary_asar.display().to_string(),
+            before_sha256: None,
+            after_sha256: None,
+            backup_path: None,
+            note: reason.clone(),
+            files: vec![],
+        };
+        match self.audit_store.try_push(refusal) {
+            Ok(()) => reason,
+            Err(err) => format!("{reason}；拒止审计未能持久化：{err}"),
+        }
+    }
+    /// Scan is read-only. The restore command repeats these checks under the target lock.
+    pub fn has_compatible_backup(
+        &self,
+        target: &InstallTargetFiles,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<bool, String> {
+        let (_, dir) = self
+            .shared_state
+            .install_dir_for(&target.install_root)
+            .map_err(|e| e.to_string())?;
+        let backups = self.shared_state.backups_dir_for(&dir);
+        if load_active_backup(&backups)
+            .map_err(|err| err.to_string())?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let classification = self.inspect_baseline(target, verifier)?;
+        let compatible = matches!(
+            classification.state,
+            InstallBaselineState::PatchedByCca
+                | InstallBaselineState::VerifiedOfficialBaseline
+                | InstallBaselineState::RecordedLocalInitialBaseline
+        );
+        if compatible {
+            let manifest = classification.active_backup.ok_or("未找到活动备份清单")?;
+            electron_state::baseline::verify_backup_contents(&backups, &manifest)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(compatible)
+    }
+    /// Guarded version-bound backup routed through:
+    /// `PathGuard` -> `TargetLock` -> lock-inner journal re-read -> `ProcessGuard`
+    /// -> 7-state baseline classification -> version-bound `BackupSet` -> `AuditStore`.
+    pub fn execute_guarded_versioned_backup(
+        &self,
+        app: &str,
+        asar_path: &Path,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+    ) -> Result<AuditRecord, String> {
+        let target = self.resolve_install_target_from_asar(app, asar_path)?;
+        let tx_id = Self::unique_tx_id("bak");
+        let locks = self.acquire_install_and_shared_locks(
+            &target.app,
+            &target.install_root,
+            &tx_id,
+            "backup",
+        )?;
+        let lock = &locks.install;
+
+        let inspection =
+            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+        self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
+        if let Some(blocking) = inspection.unresolved_journals.first() {
+            return Err(format!(
+                "存在未解决事务 {}（{:?}），已阻止备份操作；请先执行受控恢复。",
+                blocking.tx_id, blocking.state
+            ));
+        }
+
+        let proc_report = check_app_processes_with_probe(app, probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+        let target = if app == "codex" {
+            let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
+            Self::apply_recovered_codex_target(&target, recovery)
+        } else {
+            target
+        };
+
+        let backups_dir = lock.backups_dir();
+        let classification = classify_install_baseline(&target, &backups_dir, sig_verifier)
+            .map_err(|e| self.baseline_error(lock, &target, e))?;
+
+        let (manifest, created_new) = match classification.state {
+            InstallBaselineState::UnknownModified
+            | InstallBaselineState::UpgradeIncomplete
+            | InstallBaselineState::UnverifiedVersionChange => {
+                return Err(self.baseline_error(
+                    lock,
+                    &target,
+                    electron_state::InstallStateError::BaselineBlocked {
+                        state: format!("{:?}", classification.state),
+                        detail: classification.detail,
+                    },
+                ));
+            }
+            InstallBaselineState::PatchedByCca => {
+                let existing = classification
+                    .active_backup
+                    .clone()
+                    .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
+                (existing, false)
+            }
+            InstallBaselineState::VerifiedOfficialBaseline => match &classification.active_backup {
+                Some(existing) => (existing.clone(), false),
+                None => (
+                    create_versioned_backup_set(
+                        lock,
+                        &target,
+                        &classification,
+                        BaselineProvenance::VerifiedOfficialBaseline,
+                        &tx_id,
+                        false,
+                    )
+                    .map_err(|e| e.to_string())?,
+                    true,
+                ),
+            },
+            InstallBaselineState::RecordedLocalInitialBaseline => {
+                match &classification.active_backup {
+                    Some(existing) => (existing.clone(), false),
+                    None => (
+                        create_versioned_backup_set(
+                            lock,
+                            &target,
+                            &classification,
+                            BaselineProvenance::RecordedLocalInitialBaseline,
+                            &tx_id,
+                            false,
+                        )
+                        .map_err(|e| e.to_string())?,
+                        true,
+                    ),
+                }
+            }
+            InstallBaselineState::VerifiedUpstreamUpgrade => (
+                create_versioned_backup_set(
+                    lock,
+                    &target,
+                    &classification,
+                    BaselineProvenance::VerifiedOfficialBaseline,
+                    &tx_id,
+                    true,
+                )
+                .map_err(|e| e.to_string())?,
+                true,
+            ),
+        };
+
+        if !created_new {
+            electron_state::baseline::verify_backup_contents(&backups_dir, &manifest)
+                .map_err(|e| self.baseline_error(lock, &target, e))?;
+        }
+        let primary_sha = classification
+            .current_file_hashes
+            .get("primary_asar")
+            .cloned();
+        let manifest_path = backups_dir
+            .join(&manifest.backup_id)
+            .join("backup-manifest.json");
+        let note = if created_new {
+            format!(
+                "已建立版本绑定备份集 {}（版本 {} / {:?}，共 {} 个文件）",
+                manifest.backup_id,
+                manifest.app_version,
+                manifest.baseline_provenance,
+                manifest.files.len()
+            )
+        } else {
+            format!(
+                "版本绑定原版备份集 {}（版本 {} / {:?}）已存在且完好，保持原版备份未被覆盖",
+                manifest.backup_id, manifest.app_version, manifest.baseline_provenance
+            )
+        };
+
+        let rec = AuditRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            app: app.to_string(),
+            action: "backup".to_string(),
+            root_id: Some(lock.root_id().into()),
+            tx_id: Some(tx_id),
+            target_path: target.primary_asar.display().to_string(),
+            before_sha256: primary_sha.clone(),
+            after_sha256: manifest
+                .files
+                .iter()
+                .find(|f| f.role == "primary_asar")
+                .map(|f| f.original_sha256.clone())
+                .or(primary_sha),
+            backup_path: Some(manifest_path.display().to_string()),
+            files: manifest
+                .files
+                .iter()
+                .map(|f| AuditFileRecord {
+                    target_path: target
+                        .install_root
+                        .join(&f.relative_path)
+                        .display()
+                        .to_string(),
+                    before_sha256: classification.current_file_hashes.get(&f.role).cloned(),
+                    after_sha256: Some(f.original_sha256.clone()),
+                })
+                .collect(),
+            note,
+        };
+        self.audit_store.try_push(rec.clone())?;
+        Ok(rec)
+    }
+    /// Guarded version-bound restore for the UI 「一键还原」 entry point.
+    /// Strictly resolves the full installation target and delegates to `execute_guarded_restore`
+    /// (or `execute_guarded_codex_restore` for Codex so `LocaleFieldPatch` conflict-checked undo
+    /// runs atomically alongside ASAR + EXE restore).
+    /// NEVER reads or restores unversioned legacy `.cca.bak` files.
+    pub fn execute_guarded_versioned_restore_by_asar_path(
+        &self,
+        app: &str,
+        asar_path: &Path,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        crash_point: CrashPoint,
+    ) -> Result<AuditRecord, String> {
+        let target = self.resolve_install_target_from_asar(app, asar_path)?;
+        let tx_id = Self::unique_tx_id("rst");
+        let (journal, extra_note) = if target.app == "codex" {
+            let res = self.execute_guarded_codex_restore(
+                &target,
+                &tx_id,
+                sig_verifier,
+                probe,
+                crash_point,
+            )?;
+            let suffix = if res.locale_detail.is_empty() {
+                None
+            } else {
+                Some(res.locale_detail)
+            };
+            (res.journal, suffix)
+        } else {
+            let j = self.execute_guarded_restore(
+                &target,
+                &[],
+                &tx_id,
+                sig_verifier,
+                probe,
+                crash_point,
+            )?;
+            (j, None)
+        };
+
+        let primary = journal
+            .files
+            .iter()
+            .find(|f| f.role == "primary_asar")
+            .or_else(|| journal.files.first());
+
+        let note = match extra_note {
+            Some(detail) => format!("{}；{}", journal.note, detail),
+            None => journal.note,
+        };
+
+        Ok(AuditRecord {
+            timestamp: journal.updated_at.clone(),
+            app: journal.app.clone(),
+            action: "restore".to_string(),
+            root_id: Some(journal.root_id),
+            tx_id: Some(journal.tx_id),
+            target_path: primary
+                .map(|f| f.target_path.clone())
+                .unwrap_or_else(|| target.primary_asar.display().to_string()),
+            before_sha256: primary.and_then(|f| f.expected_before_sha256.clone()),
+            after_sha256: primary.and_then(|f| f.expected_after_sha256.clone()),
+            backup_path: None,
+            files: journal
+                .files
+                .iter()
+                .map(|f| AuditFileRecord {
+                    target_path: f.target_path.clone(),
+                    before_sha256: f.expected_before_sha256.clone(),
+                    after_sha256: f.expected_after_sha256.clone(),
+                })
+                .collect(),
+            note,
+        })
+    }
+}

@@ -1,0 +1,2170 @@
+//! Suite E-#2 full Codex portable lifecycle & Update -> Localize handoff tests in `workbench`:
+//! - Fresh offline `.zip` install -> automatic registration -> localization (ASAR + EXE + `config.toml`)
+//! - Upgrade to v2.0.0 with unverified signature -> pauses at `AwaitingBaselineConfirmation`,
+//!   preserving old v1.0.0 `BackupSet`, then proceeds cleanly once user confirms
+//! - Upgrade with verified official signature -> `VerifiedUpstreamUpgrade` auto-archives old
+//!   `BackupSet` and auto-relocalizes smoothly
+//! - Upgrade to incompatible v3.0.0 (ambiguous `enable_i18n`) -> preserves launchable upgraded client
+//!   and reports `SkippedIncompatibleClient` cleanly with audit record
+//! - Tiered L1+L2 uninstall -> removes managed app dir & backups while 100% preserving L4 user
+//!   chats and custom `config.toml` settings, cleanly undoing `desktop.localeOverride`
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use adapter_codex::read_current_locale_override;
+use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+use electron_state::{
+    load_active_backup, CodeSignatureStatus, ConservativeDefaultSignatureVerifier,
+    InstallBaselineState, SharedStateRoot, SignatureVerifier,
+};
+use installer::build_zip_from_files;
+use workbench::audit_store::AuditStore;
+use workbench::coordinator::{
+    CodexArchiveInstallOptions, OperationCoordinator, RelocalizeHandoffStatus,
+};
+use workbench::path_guard::PathGuard;
+use workbench::process_guard::ProcessProbe;
+use workbench::UninstallSelection;
+
+struct StaticProbe(Vec<String>);
+impl ProcessProbe for StaticProbe {
+    fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+struct VerifiedOfficialSig;
+impl SignatureVerifier for VerifiedOfficialSig {
+    fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
+        CodeSignatureStatus::VerifiedOfficial {
+            publisher: "OpenAI Test Official".into(),
+        }
+    }
+}
+
+const VALID_CODEX_MAIN_JS: &str = r#"
+const i18nEnabled = statsig.get("enable_i18n", false);
+const menuTemplate = [
+  { label: "New Thread" },
+  { label: "Open Folder..." },
+  { label: "Quit Codex" },
+];
+"#;
+
+const INCOMPATIBLE_CODEX_MAIN_JS: &str = r#"
+const ambiguous = gate.check("enable_i18n", dynamicFlag());
+const menuTemplate = [{ label: "New Thread" }];
+"#;
+
+fn build_codex_portable_zip(out_zip: &Path, version: &str, main_js: &str) {
+    let tmp_stage = out_zip.with_extension("stage_tmp");
+    let _ = fs::remove_dir_all(&tmp_stage);
+    let asar_path = tmp_stage.join("resources").join("app.asar");
+    let mut builder = AsarFixtureBuilder::new();
+    builder
+        .with_package_version("codex-desktop", version)
+        .add_text("dist/main.js", main_js)
+        .add_text("dist/renderer.js", r#"export const title = "Settings";"#);
+    let header_sha = builder.write_to_disk(&asar_path).unwrap();
+    let asar_bytes = fs::read(&asar_path).unwrap();
+    let exe_bytes = build_synthetic_electron_exe(&[("app.asar", &header_sha)]);
+    let _ = fs::remove_dir_all(&tmp_stage);
+
+    let mut files = BTreeMap::new();
+    files.insert("Codex.exe".to_string(), exe_bytes);
+    files.insert("resources/app.asar".to_string(), asar_bytes);
+    let zip_bytes = build_zip_from_files(&files).unwrap();
+    fs::write(out_zip, zip_bytes).unwrap();
+}
+
+fn fresh_base(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "cca-suite-e2-{name}-{}-{}",
+        std::process::id(),
+        chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() * 1_000_000)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn suite_e2_codex_portable_zip_install_localize_upgrade_handoff_and_safe_uninstall() {
+    let base = fresh_base("handoff");
+    let downloads = base.join("downloads");
+    let managed_root = base.join("managed_apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&managed_root).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    // Seed pre-existing user config & chat history in L4 user data directory
+    let config_path = codex_home.join("config.toml");
+    let chat_db = codex_home.join("state_5.sqlite");
+    fs::write(
+        &config_path,
+        "# 用户模型配置不可丢失\nmodel = \"o3\"\n[projects]\nwork = \"D:/code\"\n",
+    )
+    .unwrap();
+    fs::write(&chat_db, b"USER-CHAT-HISTORY-SQLITE").unwrap();
+
+    let zip_v1 = downloads.join("codex-1.0.0.zip");
+    let zip_v2 = downloads.join("codex-2.0.0.zip");
+    let zip_v3_incompat = downloads.join("codex-3.0.0-incompat.zip");
+    build_codex_portable_zip(&zip_v1, "1.0.0", VALID_CODEX_MAIN_JS);
+    build_codex_portable_zip(&zip_v2, "2.0.0", VALID_CODEX_MAIN_JS);
+    build_codex_portable_zip(&zip_v3_incompat, "3.0.0", INCOMPATIBLE_CODEX_MAIN_JS);
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&managed_root).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared_state")),
+        guard,
+        AuditStore::open(base.join("audit").join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(config_path.clone());
+
+    let probe = StaticProbe(vec![]);
+    let dest = managed_root.join("codex-portable");
+
+    // 1. Fresh offline `.zip` install v1.0.0 + automatic localization
+    let install_v1 = coordinator
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(install_v1.detected_version, "1.0.0");
+    assert_eq!(
+        install_v1.relocalize_status,
+        RelocalizeHandoffStatus::Applied
+    );
+    assert!(install_v1.localize_result.is_some());
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&config_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("zh-CN")
+    );
+    let managed = coordinator.list_managed_installations().unwrap();
+    assert_eq!(managed.len(), 1);
+    assert_eq!(managed[0].version, "1.0.0");
+    let install_id = managed[0].install_id.clone();
+
+    // P2-2: Verify `app-install` audit recorded the real detected version "1.0.0" (never "pending-detect"!).
+    let install_audits: Vec<_> = coordinator
+        .audit_store
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "app-install")
+        .collect();
+    assert_eq!(install_audits.len(), 1);
+    assert!(
+        install_audits[0].note.contains("1.0.0") && !install_audits[0].note.contains("pending"),
+        "app-install audit must record real version, got: {}",
+        install_audits[0].note
+    );
+
+    // 2. Upgrade to v2.0.0 with unverified signature & accept_unverified_upgrade = false ->
+    //    MUST pause at AwaitingBaselineConfirmation and retain v1.0.0 BackupSet untouched!
+    let upgrade_v2_paused = coordinator
+        .install_or_update_codex_portable_from_archive(
+            &zip_v2,
+            &dest,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: true,
+                accept_unverified_upgrade: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(upgrade_v2_paused.detected_version, "2.0.0");
+    assert_eq!(
+        upgrade_v2_paused.baseline_state_after_publish,
+        InstallBaselineState::UnverifiedVersionChange
+    );
+    assert_eq!(
+        upgrade_v2_paused.relocalize_status,
+        RelocalizeHandoffStatus::AwaitingBaselineConfirmation
+    );
+    let (_, state_dir) = coordinator.shared_state.install_dir_for(&dest).unwrap();
+    let backups_dir = coordinator.shared_state.backups_dir_for(&state_dir);
+    assert_eq!(
+        load_active_backup(&backups_dir)
+            .unwrap()
+            .unwrap()
+            .app_version,
+        "1.0.0",
+        "old v1.0.0 BackupSet must remain preserved until upgrade baseline is confirmed"
+    );
+
+    // 2b. Suite E-#2 direct user confirmation of the SAME unverified v2.0.0 using the SAME
+    //     `ConservativeDefaultSignatureVerifier` (`accept_unverified_upgrade = true`) ->
+    //     records new `RecordedLocalInitialBaseline` BackupSet for 2.0.0 and localizes cleanly!
+    let upgrade_v2_confirmed_unverified = coordinator
+        .install_or_update_codex_portable_from_archive(
+            &zip_v2,
+            &dest,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: true,
+                accept_unverified_upgrade: true,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(
+        upgrade_v2_confirmed_unverified.baseline_state_after_publish,
+        InstallBaselineState::UnverifiedVersionChange
+    );
+    assert_eq!(
+        upgrade_v2_confirmed_unverified.relocalize_status,
+        RelocalizeHandoffStatus::Applied
+    );
+    let active_v2 = load_active_backup(&backups_dir).unwrap().unwrap();
+    assert_eq!(active_v2.app_version, "2.0.0");
+    assert_eq!(
+        active_v2.baseline_provenance,
+        electron_state::BaselineProvenance::RecordedLocalInitialBaseline
+    );
+
+    // 3. Upgrade v2.0.0 -> v2.1.0 with `VerifiedOfficialSig` (`VerifiedUpstreamUpgrade`) ->
+    //    auto-archives old v2.0.0 BackupSet and auto-relocalizes v2.1.0 automatically!
+    let zip_v21 = downloads.join("codex-2.1.0.zip");
+    build_codex_portable_zip(&zip_v21, "2.1.0", VALID_CODEX_MAIN_JS);
+    let upgrade_v21_official = coordinator
+        .install_or_update_codex_portable_from_archive(
+            &zip_v21,
+            &dest,
+            &CodexArchiveInstallOptions::default(),
+            &VerifiedOfficialSig,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(
+        upgrade_v21_official.baseline_state_after_publish,
+        InstallBaselineState::VerifiedUpstreamUpgrade
+    );
+    assert_eq!(
+        upgrade_v21_official.relocalize_status,
+        RelocalizeHandoffStatus::Applied
+    );
+    assert_eq!(
+        load_active_backup(&backups_dir)
+            .unwrap()
+            .unwrap()
+            .app_version,
+        "2.1.0"
+    );
+
+    // 4. Upgrade to incompatible v3.0.0 (ambiguous `enable_i18n`) ->
+    //    MUST preserve launchable v3.0.0 client and report `SkippedIncompatibleClient`!
+    let upgrade_v3_incompat = coordinator
+        .install_or_update_codex_portable_from_archive(
+            &zip_v3_incompat,
+            &dest,
+            &CodexArchiveInstallOptions::default(),
+            &VerifiedOfficialSig,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(upgrade_v3_incompat.detected_version, "3.0.0");
+    assert_eq!(
+        upgrade_v3_incompat.relocalize_status,
+        RelocalizeHandoffStatus::SkippedIncompatibleClient
+    );
+    assert!(
+        adapter_codex::validate_codex_portable_source(&dest).is_ok(),
+        "upgraded v3.0.0 client must remain intact and launchable even when localization is skipped"
+    );
+    assert!(
+        coordinator
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .any(|r| r.action == "handoff-relocalize-skipped"),
+        "skipped handoff must be audited"
+    );
+
+    // 5. Default L1 + L2 safe uninstall: removes app body & backups, cleanly reverts `desktop.localeOverride`,
+    //    and 100% preserves L4 user config comments/models & chat history!
+    let default_sel = UninstallSelection::default();
+    let plan = coordinator
+        .preview_managed_uninstall(&install_id, &default_sel, &[], &[])
+        .unwrap();
+    assert_eq!(plan.preserved_user_data, vec![codex_home.clone()]);
+
+    let report = coordinator
+        .execute_managed_uninstall(&install_id, &plan, &default_sel, &[], &[], &probe)
+        .unwrap();
+    assert!(!dest.exists());
+    assert!(!backups_dir.exists());
+    assert_eq!(report.preserved_user_data, vec![codex_home.clone()]);
+    assert!(coordinator.list_managed_installations().unwrap().is_empty());
+    assert!(coordinator
+        .load_registered_portable_installations()
+        .is_empty());
+
+    // L4 user data 100% preserved, and CCA's `desktop.localeOverride` cleanly undone!
+    assert_eq!(fs::read(&chat_db).unwrap(), b"USER-CHAT-HISTORY-SQLITE");
+    let final_cfg = fs::read_to_string(&config_path).unwrap();
+    assert!(final_cfg.contains("# 用户模型配置不可丢失"));
+    assert!(final_cfg.contains("model = \"o3\""));
+    assert_eq!(read_current_locale_override(&final_cfg).unwrap(), None);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Covers Codex M2.2-L Re-Audit P1-4 & P1-6:
+/// A. ZIP install crashes at `AfterNewRenamedBeforeNewPublishedJournal`, original `.zip` is DELETED,
+///    app restarts (`scan_all_apps`) and enters `execute_guarded_codex_localize` -> `dir-publish.json`
+///    finalizes FIRST (1 managed record + 1 `app-install` audit with real version), then localize succeeds!
+/// B. M1 restore crashes at `CrashPoint::AfterTerminalBeforeAudit` -> upgrade cleans up pending M1
+///    terminal audit before mutating (zero lost M1 audits)!
+/// C. Co-exist an M2.1 Store-cloned portable copy AND an M2.2-L ZIP install sharing `~/.codex/config.toml` ->
+///    uninstalling the ZIP install preserves the Store portable copy's `desktop.localeOverride = "zh-CN"`!
+#[test]
+fn p1_4_and_p1_6_unified_recovery_without_zip_m1_terminal_wal_and_store_plus_zip_coexistence() {
+    let base = fresh_base("unified_recovery");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    let shared_dir = base.join("shared");
+    let audit_path = base.join("audit.jsonl");
+    let zip_v1 = downloads.join("codex-1.5.0.zip");
+    let zip_v2 = downloads.join("codex-1.6.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.5.0", VALID_CODEX_MAIN_JS);
+    build_codex_portable_zip(&zip_v2, "1.6.0", VALID_CODEX_MAIN_JS);
+
+    let dest_zip = apps_dir.join("codex-zip");
+    let probe = StaticProbe(vec![]);
+
+    // --- Part A: Crash fresh ZIP publish right after rename BEFORE `NewPublished`, then DELETE ZIP! ---
+    {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        guard.allow_root(&codex_home).unwrap();
+        let coordinator = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir.clone()),
+            guard,
+            AuditStore::open(audit_path.clone()),
+            "community",
+        )
+        .with_codex_config_path(cfg_path.clone());
+        let err = coordinator
+            .install_or_update_codex_portable_from_archive_with_fault(
+                &zip_v1,
+                &dest_zip,
+                &CodexArchiveInstallOptions::default(),
+                None,
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+                workbench::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
+            )
+            .unwrap_err();
+        assert!(err.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+        assert!(dest_zip.is_dir());
+    }
+
+    // Delete original `.zip` completely before restarting!
+    fs::remove_file(&zip_v1).unwrap();
+
+    // Restart with fresh coordinator -> `scan_all_apps` discovers `dest_zip` via `dir-publish.json`!
+    let fresh_guard = PathGuard::empty();
+    fresh_guard.allow_root(&apps_dir).unwrap();
+    fresh_guard.allow_root(&codex_home).unwrap();
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir.clone()),
+        fresh_guard,
+        AuditStore::open(audit_path.clone()),
+        "community",
+    )
+    .with_codex_config_path(cfg_path.clone());
+
+    let scan = workbench::scan::scan_all_apps(&coordinator, false).unwrap();
+    let scanned_asar = PathBuf::from(
+        scan.codex
+            .asar_path
+            .expect("scan must find crashed zip dir"),
+    );
+    let target = coordinator
+        .resolve_install_target_from_asar("codex", &scanned_asar)
+        .unwrap();
+
+    // Enter localize from scanned result WITHOUT ever re-importing a ZIP!
+    let loc = coordinator
+        .execute_guarded_codex_localize(
+            &target,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-loc-after-dir-pub-crash",
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+            workbench::CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(loc.i18n_gate.status, workbench::I18nGateStatus::Patched);
+
+    let managed = coordinator.list_managed_installations().unwrap();
+    assert_eq!(managed.len(), 1);
+    assert_eq!(managed[0].version, "1.5.0");
+    let zip_install_id = managed[0].install_id.clone();
+    let app_install_audits: Vec<_> = coordinator
+        .audit_store
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "app-install")
+        .collect();
+    assert_eq!(app_install_audits.len(), 1);
+    assert!(app_install_audits[0].note.contains("1.5.0"));
+
+    // --- Part B: Crash M1 restore at `AfterTerminalBeforeAudit` -> upgrade finalizes pending M1 audit first! ---
+    let crash_m1 = coordinator
+        .execute_guarded_codex_restore(
+            &target,
+            "tx-m1-pending-audit",
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+            workbench::CrashPoint::AfterTerminalBeforeAudit,
+        )
+        .unwrap_err();
+    assert!(crash_m1.contains("AfterTerminalBeforeAudit"));
+    assert_eq!(
+        coordinator
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|r| r.tx_id.as_deref() == Some("tx-m1-pending-audit"))
+            .count(),
+        0
+    );
+
+    // Upgrade to v1.6.0 MUST finalize `tx-m1-pending-audit` first instead of skipping it!
+    let upg = coordinator
+        .install_or_update_codex_portable_from_archive(
+            &zip_v2,
+            &dest_zip,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: true,
+                accept_unverified_upgrade: true,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(upg.detected_version, "1.6.0");
+    assert_eq!(
+        coordinator
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|r| r.tx_id.as_deref() == Some("tx-m1-pending-audit"))
+            .count(),
+        1,
+        "pending M1 terminal audit MUST be finalized cleanly before upgrade proceeds!"
+    );
+
+    // --- Part C: Co-exist M2.1 Store-cloned portable copy & ZIP install -> uninstall ZIP keeps Store locale! ---
+    let store_portable_dir = codex_home.join("zh-cn-patched");
+    {
+        let stage = base.join("store_src");
+        let asar_path = stage.join("resources").join("app.asar");
+        let mut builder = AsarFixtureBuilder::new();
+        builder
+            .with_package_version("codex-desktop", "1.6.0")
+            .add_text("dist/main.js", VALID_CODEX_MAIN_JS);
+        let header_sha = builder.write_to_disk(&asar_path).unwrap();
+        fs::write(
+            stage.join("Codex.exe"),
+            build_synthetic_electron_exe(&[("app.asar", &header_sha)]),
+        )
+        .unwrap();
+        fs::rename(&stage, &store_portable_dir).unwrap();
+    }
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("zh-CN")
+    );
+
+    let sel = UninstallSelection::default();
+    let plan = coordinator
+        .preview_managed_uninstall(&zip_install_id, &sel, &[], &[])
+        .unwrap();
+    coordinator
+        .execute_managed_uninstall(&zip_install_id, &plan, &sel, &[], &[], &probe)
+        .unwrap();
+
+    // ZIP install is gone, BUT M2.1 Store portable copy still exists -> shared `desktop.localeOverride` MUST remain!
+    assert!(!dest_zip.exists());
+    assert!(store_portable_dir.is_dir());
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("zh-CN"),
+        "shared Codex config localeOverride must NOT be reverted while Store portable copy still exists!"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p1_a_workbench_upgrade_refuses_codex_home_same_root_and_nested() {
+    let base = fresh_base("p1a_wb_upgrade");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+
+    let zip_v1 = downloads.join("codex-1.0.0.zip");
+    let zip_v2 = downloads.join("codex-2.0.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.0.0", VALID_CODEX_MAIN_JS);
+    build_codex_portable_zip(&zip_v2, "2.0.0", VALID_CODEX_MAIN_JS);
+
+    let dest = apps_dir.join("codex-portable");
+    let shared_dir = base.join("shared");
+    let audit_path = base.join("audit.jsonl");
+    let probe = StaticProbe(vec![]);
+
+    // 1. Fresh install v1.0.0 (initially without codex_home inside dest)
+    {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        let coordinator = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir.clone()),
+            guard,
+            AuditStore::open(audit_path.clone()),
+            "community",
+        );
+        coordinator
+            .install_or_update_codex_portable_from_archive(
+                &zip_v1,
+                &dest,
+                &CodexArchiveInstallOptions {
+                    auto_relocalize: false,
+                    ..CodexArchiveInstallOptions::default()
+                },
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+            .unwrap();
+    }
+
+    let orig_exe = fs::read(dest.join("Codex.exe")).unwrap();
+    let orig_asar = fs::read(dest.join("resources/app.asar")).unwrap();
+
+    // 2. Seed user config & chat DB directly inside `dest` (same root) AND inside `dest/user_home` (nested)
+    let same_root_cfg = dest.join("config.toml");
+    let nested_home = dest.join("user_home");
+    fs::create_dir_all(&nested_home).unwrap();
+    let nested_cfg = nested_home.join("config.toml");
+    let nested_chats = nested_home.join("state_5.sqlite");
+    fs::write(&same_root_cfg, b"model = \"same-root\"\n").unwrap();
+    fs::write(&nested_cfg, b"model = \"nested\"\n").unwrap();
+    fs::write(&nested_chats, b"NESTED-SQLITE-CHATS").unwrap();
+
+    // 3. Upgrade with CODEX_HOME == dest MUST be refused
+    {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        let coordinator = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir.clone()),
+            guard,
+            AuditStore::open(audit_path.clone()),
+            "community",
+        )
+        .with_codex_config_path(same_root_cfg.clone());
+        let err = coordinator
+            .install_or_update_codex_portable_from_archive(
+                &zip_v2,
+                &dest,
+                &CodexArchiveInstallOptions::default(),
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+            .unwrap_err();
+        assert!(err.contains("用户数据") || err.contains("重合"));
+    }
+
+    // 4. Upgrade with CODEX_HOME == dest/user_home (nested) MUST be refused
+    {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        let coordinator = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir),
+            guard,
+            AuditStore::open(audit_path),
+            "community",
+        )
+        .with_codex_config_path(nested_cfg.clone());
+        let err = coordinator
+            .install_or_update_codex_portable_from_archive(
+                &zip_v2,
+                &dest,
+                &CodexArchiveInstallOptions::default(),
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+            .unwrap_err();
+        assert!(err.contains("用户数据") || err.contains("重合"));
+    }
+
+    // Byte-for-byte check: old program, config, and chats all untouched!
+    assert_eq!(fs::read(dest.join("Codex.exe")).unwrap(), orig_exe);
+    assert_eq!(
+        fs::read(dest.join("resources/app.asar")).unwrap(),
+        orig_asar
+    );
+    assert_eq!(
+        fs::read(&same_root_cfg).unwrap(),
+        b"model = \"same-root\"\n"
+    );
+    assert_eq!(fs::read(&nested_cfg).unwrap(), b"model = \"nested\"\n");
+    assert_eq!(fs::read(&nested_chats).unwrap(), b"NESTED-SQLITE-CHATS");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p1_c_uninstall_after_audit_before_post_hook_and_after_record_before_marker_recovery() {
+    let base = fresh_base("p1c_post_hook");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+    let zip_v1 = downloads.join("codex-1.2.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.2.0", VALID_CODEX_MAIN_JS);
+
+    let dest = apps_dir.join("codex-p1c");
+    let shared_dir = base.join("shared");
+    let audit_path = base.join("audit.jsonl");
+    let probe = StaticProbe(vec![]);
+
+    let make_coord = || {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        guard.allow_root(&codex_home).unwrap();
+        OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir.clone()),
+            guard,
+            AuditStore::open(audit_path.clone()),
+            "community",
+        )
+        .with_codex_config_path(cfg_path.clone())
+    };
+
+    // --- Part 1: Crash at `AfterAuditBeforePostHook` -> restart replays post-hook with EXACTLY 1 audit! ---
+    let install_id;
+    let plan;
+    let sel = UninstallSelection::default();
+    {
+        let coord = make_coord();
+        coord
+            .install_or_update_codex_portable_from_archive(
+                &zip_v1,
+                &dest,
+                &CodexArchiveInstallOptions::default(),
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+            .unwrap();
+        install_id = coord.list_managed_installations().unwrap()[0]
+            .install_id
+            .clone();
+        plan = coord
+            .preview_managed_uninstall(&install_id, &sel, &[], &[])
+            .unwrap();
+        let err = coord
+            .execute_managed_uninstall_with_fault(
+                &install_id,
+                &plan,
+                &sel,
+                &[],
+                &[],
+                &probe,
+                workbench::UninstallFault::AfterAuditBeforePostHook,
+            )
+            .unwrap_err();
+        assert!(err.contains("AfterAuditBeforePostHook"));
+    }
+
+    // Restart with brand-new coordinator (`AppState` restart!)
+    let coord_after_crash = make_coord();
+    assert_eq!(
+        coord_after_crash
+            .list_managed_installations()
+            .unwrap()
+            .len(),
+        1,
+        "ManagedInstallRecord MUST remain until post_audit_hook finishes!"
+    );
+    assert_eq!(
+        coord_after_crash
+            .load_registered_portable_installations()
+            .len(),
+        1,
+        "portable registration not yet removed before post_audit_hook"
+    );
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("zh-CN"),
+        "localeOverride not yet reverted before post_audit_hook"
+    );
+    assert_eq!(
+        coord_after_crash
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|r| r.action == "app-uninstall")
+            .count(),
+        1
+    );
+
+    // Replay preview & execute after restart -> completes post_audit_hook, deletes record & marker, audit stays 1!
+    let replay_plan = coord_after_crash
+        .preview_managed_uninstall(&install_id, &sel, &[], &[])
+        .unwrap();
+    assert_eq!(replay_plan.plan_digest, plan.plan_digest);
+    coord_after_crash
+        .execute_managed_uninstall(&install_id, &replay_plan, &sel, &[], &[], &probe)
+        .unwrap();
+
+    assert!(coord_after_crash
+        .list_managed_installations()
+        .unwrap()
+        .is_empty());
+    assert!(coord_after_crash
+        .load_registered_portable_installations()
+        .is_empty());
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap()).unwrap(),
+        None,
+        "desktop.localeOverride MUST be cleanly reverted on replay!"
+    );
+    assert_eq!(
+        coord_after_crash
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|r| r.action == "app-uninstall")
+            .count(),
+        1,
+        "replaying post_audit_hook MUST NOT emit a duplicate app-uninstall audit!"
+    );
+
+    // --- Part 2: Crash at `AfterRecordRemovalBeforeMarkerCleanup` -> future reinstall MUST NOT be blocked! ---
+    let coord2 = make_coord();
+    coord2
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    let id2 = coord2.list_managed_installations().unwrap()[0]
+        .install_id
+        .clone();
+    let plan2 = coord2
+        .preview_managed_uninstall(&id2, &sel, &[], &[])
+        .unwrap();
+    let err2 = coord2
+        .execute_managed_uninstall_with_fault(
+            &id2,
+            &plan2,
+            &sel,
+            &[],
+            &[],
+            &probe,
+            workbench::UninstallFault::AfterRecordRemovalBeforeMarkerCleanup,
+        )
+        .unwrap_err();
+    assert!(err2.contains("AfterRecordRemovalBeforeMarkerCleanup"));
+    assert!(coord2.list_managed_installations().unwrap().is_empty());
+
+    // Immediately reinstall to the exact same `dest` -> completed leftover `uninstall-tx.json` is auto-cleaned!
+    let reinstalled = coord2
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(reinstalled.detected_version, "1.2.0");
+    assert!(dest.is_dir());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn l4_uninstall_refuses_deleting_codex_home_containing_coexisting_store_portable_copy() {
+    let base = fresh_base("l4_nested_store");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    let chat_db = codex_home.join("state_5.sqlite");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+    fs::write(&chat_db, b"USER-CHATS").unwrap();
+
+    let zip_v1 = downloads.join("codex-1.6.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.6.0", VALID_CODEX_MAIN_JS);
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&apps_dir).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path.clone());
+
+    let probe = StaticProbe(vec![]);
+    let dest_zip = apps_dir.join("codex-zip");
+    coordinator
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest_zip,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    let zip_id = coordinator.list_managed_installations().unwrap()[0]
+        .install_id
+        .clone();
+
+    // Co-exist an M2.1 Store portable copy at `<codex_home>/zh-cn-patched`!
+    let store_copy = codex_home.join("zh-cn-patched");
+    {
+        let asar_path = store_copy.join("resources").join("app.asar");
+        let mut builder = AsarFixtureBuilder::new();
+        builder
+            .with_package_version("codex-desktop", "1.6.0")
+            .add_text("dist/main.js", VALID_CODEX_MAIN_JS);
+        let header_sha = builder.write_to_disk(&asar_path).unwrap();
+        fs::write(
+            store_copy.join("Codex.exe"),
+            build_synthetic_electron_exe(&[("app.asar", &header_sha)]),
+        )
+        .unwrap();
+    }
+    let store_exe_bytes = fs::read(store_copy.join("Codex.exe")).unwrap();
+
+    // Previewing L4 deletion of `<codex_home>` while `<codex_home>/zh-cn-patched` co-exists MUST fail!
+    let l4_sel = UninstallSelection {
+        include_l2_tool_state: true,
+        include_l3_caches: false,
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+    };
+    let preview_err = coordinator
+        .preview_managed_uninstall(&zip_id, &l4_sel, &[], &[])
+        .unwrap_err();
+    assert!(
+        preview_err.contains("并存安装") || preview_err.contains("包含另一处"),
+        "expected nested-install L4 refusal, got: {preview_err}"
+    );
+
+    // Even if caller holds a raw engine-built L4 plan and calls `execute_managed_uninstall` directly, MUST fail!
+    let rec = installer::get_managed_install(&coordinator.shared_state, &zip_id)
+        .unwrap()
+        .unwrap();
+    let raw_l4_plan = installer::build_uninstall_plan(
+        &coordinator.shared_state,
+        &rec,
+        &l4_sel,
+        &[],
+        std::slice::from_ref(&codex_home),
+    )
+    .unwrap();
+    let exec_err = coordinator
+        .execute_managed_uninstall(&zip_id, &raw_l4_plan, &l4_sel, &[], &[], &probe)
+        .unwrap_err();
+    assert!(
+        exec_err.contains("并存安装") || exec_err.contains("包含另一处"),
+        "expected execute-time nested-install L4 refusal, got: {exec_err}"
+    );
+
+    // Co-existing Store portable copy, config.toml, and chats remain 100% intact!
+    assert_eq!(
+        fs::read(store_copy.join("Codex.exe")).unwrap(),
+        store_exe_bytes
+    );
+    assert!(cfg_path.is_file());
+    assert_eq!(fs::read(&chat_db).unwrap(), b"USER-CHATS");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p1_3_locale_revert_mid_wal_crash_recovers_without_false_conflict_or_orphan_patch() {
+    let base = fresh_base("p1_3_locale_wal");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    // Seed original user config with `desktop.localeOverride = "en-US"` so reverting restores `"en-US"`.
+    // Without WAL atomicity, crashing between writing `"en-US"` and deleting `LocaleFieldPatch` would
+    // make retry misclassify `"en-US"` as user-modified conflict and leave `LocaleFieldPatch` orphaned!
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "model = \"o3\"\n[desktop]\nlocaleOverride = \"en-US\"\n",
+    )
+    .unwrap();
+
+    let zip_v1 = downloads.join("codex-1.3.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.3.0", VALID_CODEX_MAIN_JS);
+    let dest = apps_dir.join("codex-locale-wal");
+    let shared_dir = base.join("shared");
+    let audit_path = base.join("audit.jsonl");
+    let probe = StaticProbe(vec![]);
+
+    let make_coord = || {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        guard.allow_root(&codex_home).unwrap();
+        OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir.clone()),
+            guard,
+            AuditStore::open(audit_path.clone()),
+            "community",
+        )
+        .with_codex_config_path(cfg_path.clone())
+    };
+
+    let install_id;
+    let plan;
+    let patch_path;
+    let sel = UninstallSelection::default();
+    {
+        let coord = make_coord();
+        coord
+            .install_or_update_codex_portable_from_archive(
+                &zip_v1,
+                &dest,
+                &CodexArchiveInstallOptions::default(),
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+            .unwrap();
+        patch_path = coord.codex_locale_patch_path(&cfg_path).unwrap();
+        assert!(patch_path.is_file());
+        assert_eq!(
+            read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("zh-CN")
+        );
+        install_id = coord.list_managed_installations().unwrap()[0]
+            .install_id
+            .clone();
+        plan = coord
+            .preview_managed_uninstall(&install_id, &sel, &[], &[])
+            .unwrap();
+
+        // Inject crash RIGHT BETWEEN replacing `config.toml` (file 1) and deleting `LocaleFieldPatch` (file 2)!
+        let err = coord
+            .execute_managed_uninstall_with_faults(
+                &install_id,
+                &plan,
+                &sel,
+                &[],
+                &[],
+                &probe,
+                workbench::UninstallFault::None,
+                workbench::CrashPoint::MidCommittingAfter(1),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("MidCommittingAfter"),
+            "expected MidCommittingAfter(1) crash in locale revert WAL, got: {err}"
+        );
+    }
+
+    // Mid-crash state: config.toml was ALREADY reverted to "en-US", while `patch_path` STILL exists!
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("en-US")
+    );
+    assert!(patch_path.is_file(), "patch file not deleted yet at crash");
+
+    // Restart with fresh coordinator -> retry uninstall MUST recover the Committing locale-revert WAL
+    // cleanly WITHOUT false conflict, leaving config="en-US", patch DELETED, record GONE, and 1 app-uninstall audit!
+    let coord_retry = make_coord();
+    assert_eq!(coord_retry.list_managed_installations().unwrap().len(), 1);
+    let resumed_plan = coord_retry
+        .preview_managed_uninstall(&install_id, &sel, &[], &[])
+        .unwrap();
+    assert!(resumed_plan.resuming_interrupted_tx);
+    assert_eq!(resumed_plan.plan_digest, plan.plan_digest);
+
+    coord_retry
+        .execute_managed_uninstall(&install_id, &resumed_plan, &sel, &[], &[], &probe)
+        .unwrap();
+
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("en-US")
+    );
+    assert!(
+        !patch_path.exists(),
+        "LocaleFieldPatch MUST be atomically deleted after WAL recovery (no orphaned patch!)"
+    );
+    assert!(coord_retry.list_managed_installations().unwrap().is_empty());
+    assert_eq!(
+        coord_retry
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|r| r.action == "app-uninstall")
+            .count(),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn l4_concurrent_publish_lock_and_post_preview_coexisting_install_blocked() {
+    let base = fresh_base("l4_concurrency");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    let chat_db = codex_home.join("state_5.sqlite");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+    fs::write(&chat_db, b"CONCURRENT-L4-CHATS").unwrap();
+
+    let zip_v1 = downloads.join("codex-1.7.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.7.0", VALID_CODEX_MAIN_JS);
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&apps_dir).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path.clone());
+
+    let probe = StaticProbe(vec![]);
+    let dest_zip = apps_dir.join("codex-zip");
+    coordinator
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest_zip,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    let zip_id = coordinator.list_managed_installations().unwrap()[0]
+        .install_id
+        .clone();
+
+    // 1. Preview L4 uninstall BEFORE any coexisting Store copy exists -> preview succeeds!
+    let l4_sel = UninstallSelection {
+        include_l2_tool_state: true,
+        include_l3_caches: false,
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+    };
+    let l4_plan = coordinator
+        .preview_managed_uninstall(&zip_id, &l4_sel, &[], &[])
+        .unwrap();
+
+    // 2. Concurrent lock contention: while another instance holds the `codex_home` parent lock
+    //    (e.g. cloning a portable copy into `<codex_home>/zh-cn-patched`), L4 uninstall is blocked!
+    {
+        let _parent_holder = coordinator
+            .shared_state
+            .try_acquire_lock(
+                &codex_home,
+                "community",
+                "other-clone-tx",
+                "codex-portable-clone-parent",
+            )
+            .unwrap();
+        let lock_err = coordinator
+            .execute_managed_uninstall(&zip_id, &l4_plan, &l4_sel, &[], &[], &probe)
+            .unwrap_err();
+        assert!(
+            lock_err.contains("占用") || lock_err.contains("锁") || lock_err.contains("locked"),
+            "L4 uninstall must fail with lock contention when codex_home is locked, got: {lock_err}"
+        );
+        assert!(dest_zip.is_dir());
+        assert!(chat_db.is_file());
+    }
+
+    // 3. Post-preview TOCTOU race: another instance finishes publishing `<codex_home>/zh-cn-patched`
+    //    AFTER `l4_plan` was previewed and BEFORE `execute_managed_uninstall` runs!
+    let store_copy = codex_home.join("zh-cn-patched");
+    {
+        let asar_path = store_copy.join("resources").join("app.asar");
+        let mut builder = AsarFixtureBuilder::new();
+        builder
+            .with_package_version("codex-desktop", "1.7.0")
+            .add_text("dist/main.js", VALID_CODEX_MAIN_JS);
+        let header_sha = builder.write_to_disk(&asar_path).unwrap();
+        fs::write(
+            store_copy.join("Codex.exe"),
+            build_synthetic_electron_exe(&[("app.asar", &header_sha)]),
+        )
+        .unwrap();
+    }
+    let race_err = coordinator
+        .execute_managed_uninstall(&zip_id, &l4_plan, &l4_sel, &[], &[], &probe)
+        .unwrap_err();
+    assert!(
+        race_err.contains("并存安装") || race_err.contains("包含另一处"),
+        "lock-inner pre_delete_guard must block post-preview coexisting install, got: {race_err}"
+    );
+    assert!(store_copy.join("Codex.exe").is_file());
+    assert_eq!(fs::read(&chat_db).unwrap(), b"CONCURRENT-L4-CHATS");
+    assert!(dest_zip.is_dir());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p1_1_l4_uninstall_blocks_published_unregistered_custom_copy_under_codex_home() {
+    let base = fresh_base("p1_1_unreg_custom_b");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    let chat_db = codex_home.join("state_5.sqlite");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+    fs::write(&chat_db, b"PRECIOUS-CHATS").unwrap();
+
+    let zip_a = downloads.join("codex-a-1.0.0.zip");
+    let zip_b = downloads.join("codex-b-1.5.0.zip");
+    build_codex_portable_zip(&zip_a, "1.0.0", VALID_CODEX_MAIN_JS);
+    build_codex_portable_zip(&zip_b, "1.5.0", VALID_CODEX_MAIN_JS);
+
+    let shared_dir = base.join("shared");
+    let audit_path = base.join("audit.jsonl");
+    let probe = StaticProbe(vec![]);
+
+    let make_coord = || {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        guard.allow_root(&codex_home).unwrap();
+        OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir.clone()),
+            guard,
+            AuditStore::open(audit_path.clone()),
+            "community",
+        )
+        .with_codex_config_path(cfg_path.clone())
+    };
+
+    let dest_a = apps_dir.join("codex-a");
+    let custom_b = codex_home.join("custom-unregistered-b");
+    let install_id_a;
+    let b_marker_path;
+    {
+        let coord = make_coord();
+        coord
+            .install_or_update_codex_portable_from_archive(
+                &zip_a,
+                &dest_a,
+                &CodexArchiveInstallOptions::default(),
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+            .unwrap();
+        install_id_a = coord.list_managed_installations().unwrap()[0]
+            .install_id
+            .clone();
+
+        // Publish B into a CUSTOM subdir inside `codex_home` and crash AFTER rename, BEFORE registration!
+        let err = coord
+            .install_or_update_codex_portable_from_archive_with_fault(
+                &zip_b,
+                &custom_b,
+                &CodexArchiveInstallOptions {
+                    auto_relocalize: false,
+                    ..CodexArchiveInstallOptions::default()
+                },
+                None,
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+                workbench::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
+            )
+            .unwrap_err();
+        assert!(err.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+        let (_, b_state_dir) = coord.shared_state.install_dir_for(&custom_b).unwrap();
+        b_marker_path = b_state_dir.join("dir-publish.json");
+    }
+
+    // Verify restart preconditions: B's files & recovery marker exist, while B is NOT registered yet!
+    assert!(custom_b.join("Codex.exe").is_file());
+    assert!(b_marker_path.is_file());
+    let b_exe_bytes = fs::read(custom_b.join("Codex.exe")).unwrap();
+    let b_marker_bytes = fs::read(&b_marker_path).unwrap();
+
+    let coord_after_restart = make_coord();
+    assert_eq!(
+        coord_after_restart
+            .list_managed_installations()
+            .unwrap()
+            .len(),
+        1,
+        "only A is in managed-installs.json before B finishes recovery"
+    );
+
+    // 1. A's L4 preview MUST refuse to delete `codex_home` because unpublished/unregistered B lives under it!
+    let l4_sel = UninstallSelection {
+        include_l2_tool_state: true,
+        include_l3_caches: false,
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+    };
+    let preview_err = coord_after_restart
+        .preview_managed_uninstall(&install_id_a, &l4_sel, &[], &[])
+        .unwrap_err();
+    assert!(
+        preview_err.contains("并存安装") || preview_err.contains("包含另一处"),
+        "L4 preview must block when an unregistered published copy lives under CODEX_HOME, got: {preview_err}"
+    );
+
+    // 2. Even bypassing preview with an engine-built L4 plan, execution MUST refuse!
+    let rec_a = installer::get_managed_install(&coord_after_restart.shared_state, &install_id_a)
+        .unwrap()
+        .unwrap();
+    let raw_l4_plan = installer::build_uninstall_plan(
+        &coord_after_restart.shared_state,
+        &rec_a,
+        &l4_sel,
+        &[],
+        std::slice::from_ref(&codex_home),
+    )
+    .unwrap();
+    let exec_err = coord_after_restart
+        .execute_managed_uninstall(&install_id_a, &raw_l4_plan, &l4_sel, &[], &[], &probe)
+        .unwrap_err();
+    assert!(
+        exec_err.contains("并存安装") || exec_err.contains("包含另一处"),
+        "L4 execute must also block, got: {exec_err}"
+    );
+
+    // 3. Assert B's program, B's recovery marker, config.toml, and chats are 100% preserved!
+    assert_eq!(fs::read(custom_b.join("Codex.exe")).unwrap(), b_exe_bytes);
+    assert_eq!(fs::read(&b_marker_path).unwrap(), b_marker_bytes);
+    assert!(cfg_path.is_file());
+    assert_eq!(fs::read(&chat_db).unwrap(), b"PRECIOUS-CHATS");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p1_2_cross_install_handover_recovers_shared_locale_revert_wal_cleanly() {
+    let base = fresh_base("p1_2_cross_wal");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "model = \"o3\"\n[desktop]\nlocaleOverride = \"en-US\"\n",
+    )
+    .unwrap();
+
+    let zip_v1 = downloads.join("codex-1.0.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.0.0", VALID_CODEX_MAIN_JS);
+    let shared_dir = base.join("shared");
+    let audit_path = base.join("audit.jsonl");
+    let probe = StaticProbe(vec![]);
+
+    let make_coord = || {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        guard.allow_root(&codex_home).unwrap();
+        OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir.clone()),
+            guard,
+            AuditStore::open(audit_path.clone()),
+            "community",
+        )
+        .with_codex_config_path(cfg_path.clone())
+    };
+
+    // --- Sub-case 1 (Codex exact scenario): A crashes mid-locale-revert -> B installs & localizes -> A retries ---
+    let dest_a = apps_dir.join("codex-a");
+    let dest_b = apps_dir.join("codex-b");
+    let sel = UninstallSelection::default();
+    let id_a;
+    let patch_path;
+    {
+        let coord = make_coord();
+        coord
+            .install_or_update_codex_portable_from_archive(
+                &zip_v1,
+                &dest_a,
+                &CodexArchiveInstallOptions::default(),
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+            .unwrap();
+        patch_path = coord.codex_locale_patch_path(&cfg_path).unwrap();
+        id_a = coord.list_managed_installations().unwrap()[0]
+            .install_id
+            .clone();
+        let plan_a = coord
+            .preview_managed_uninstall(&id_a, &sel, &[], &[])
+            .unwrap();
+
+        // Crash A right after reverting config.toml to "en-US" and BEFORE deleting LocaleFieldPatch!
+        let err = coord
+            .execute_managed_uninstall_with_faults(
+                &id_a,
+                &plan_a,
+                &sel,
+                &[],
+                &[],
+                &probe,
+                workbench::UninstallFault::None,
+                workbench::CrashPoint::MidCommittingAfter(1),
+            )
+            .unwrap_err();
+        assert!(err.contains("MidCommittingAfter"));
+    }
+
+    // Confirm mid-crash state: config.toml="en-US", patch present, Committing WAL under CODEX_HOME!
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("en-US")
+    );
+    assert!(patch_path.is_file());
+    let shared_root = SharedStateRoot::with_base_dir(shared_dir.clone());
+    let (_, cfg_state_dir) = shared_root.install_dir_for(&codex_home).unwrap();
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&cfg_state_dir)
+            .unwrap()
+            .iter()
+            .any(|j| j.state == tx_engine::TxState::Committing
+                && j.action == "uninstall-locale-revert")
+    );
+
+    // Now install & localize B (taking over shared CODEX_HOME!):
+    // B MUST recover A's Committing WAL under CODEX_HOME FIRST so config.toml is back at "zh-CN",
+    // NOT stuck at "en-US" with a dangling Committing WAL!
+    let coord2 = make_coord();
+    let res_b = coord2
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest_b,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(res_b.relocalize_status, RelocalizeHandoffStatus::Applied);
+    assert_eq!(
+        res_b.localize_result.as_ref().unwrap().locale_status,
+        workbench::coordinator::CodexLocaleUpdateStatus::AlreadyApplied,
+        "after recovering A's interrupted revert WAL, config.toml is zh-CN matching LocaleFieldPatch (no false user conflict!)"
+    );
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("zh-CN")
+    );
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&cfg_state_dir)
+            .unwrap()
+            .iter()
+            .all(|j| !j.state.is_unresolved()),
+        "zero unresolved WAL journals may remain under CODEX_HOME after B takes over!"
+    );
+
+    // Retry A's uninstall -> completes cleanly while preserving B's "zh-CN" and LocaleFieldPatch!
+    let resumed_plan_a = coord2
+        .preview_managed_uninstall(&id_a, &sel, &[], &[])
+        .unwrap();
+    coord2
+        .execute_managed_uninstall(&id_a, &resumed_plan_a, &sel, &[], &[], &probe)
+        .unwrap();
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("zh-CN")
+    );
+    assert!(patch_path.is_file());
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&cfg_state_dir)
+            .unwrap()
+            .iter()
+            .all(|j| !j.state.is_unresolved())
+    );
+
+    // --- Sub-case 2: B crashes mid-locale-revert -> C installs with `auto_relocalize: false` -> B retries ---
+    let id_b = coord2.list_managed_installations().unwrap()[0]
+        .install_id
+        .clone();
+    let plan_b = coord2
+        .preview_managed_uninstall(&id_b, &sel, &[], &[])
+        .unwrap();
+    let err_b = coord2
+        .execute_managed_uninstall_with_faults(
+            &id_b,
+            &plan_b,
+            &sel,
+            &[],
+            &[],
+            &probe,
+            workbench::UninstallFault::None,
+            workbench::CrashPoint::MidCommittingAfter(1),
+        )
+        .unwrap_err();
+    assert!(err_b.contains("MidCommittingAfter"));
+
+    // Install C WITHOUT auto_relocalize (so C never reads/modifies config.toml)
+    let dest_c = apps_dir.join("codex-c");
+    coord2
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest_c,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+
+    // Retry B's uninstall -> even though C exists, B MUST still reconcile the interrupted
+    // `uninstall-locale-revert` WAL under CODEX_HOME instead of leaving it in `Committing`!
+    let resumed_plan_b = coord2
+        .preview_managed_uninstall(&id_b, &sel, &[], &[])
+        .unwrap();
+    coord2
+        .execute_managed_uninstall(&id_b, &resumed_plan_b, &sel, &[], &[], &probe)
+        .unwrap();
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&cfg_state_dir)
+            .unwrap()
+            .iter()
+            .all(|j| !j.state.is_unresolved()),
+        "retrying B while C exists must still reconcile interrupted shared-config WAL!"
+    );
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("zh-CN")
+    );
+
+    // Finally uninstalling C (the last copy) cleanly reverts config.toml back to "en-US" and deletes LocaleFieldPatch!
+    let id_c = coord2.list_managed_installations().unwrap()[0]
+        .install_id
+        .clone();
+    let plan_c = coord2
+        .preview_managed_uninstall(&id_c, &sel, &[], &[])
+        .unwrap();
+    coord2
+        .execute_managed_uninstall(&id_c, &plan_c, &sel, &[], &[], &probe)
+        .unwrap();
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("en-US")
+    );
+    assert!(!patch_path.exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p1_1_running_codex_process_blocks_localize_without_mutating_shared_config_or_committing_wal() {
+    let base = fresh_base("p1_1_proc_before_wal");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "model = \"o3\"\n[desktop]\nlocaleOverride = \"en-US\"\n",
+    )
+    .unwrap();
+
+    let zip_v1 = downloads.join("codex-1.0.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.0.0", VALID_CODEX_MAIN_JS);
+
+    let shared_dir = base.join("shared");
+    let audit_path = base.join("audit.jsonl");
+    let idle_probe = StaticProbe(vec![]);
+    let running_probe = StaticProbe(vec!["Codex.exe".into()]);
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&apps_dir).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir.clone()),
+        guard,
+        AuditStore::open(audit_path),
+        "community",
+    )
+    .with_codex_config_path(cfg_path.clone());
+
+    let dest_a = apps_dir.join("codex-a");
+    let dest_b = apps_dir.join("codex-b");
+    let sel = UninstallSelection::default();
+
+    // 1. Install & localize A, then crash A's uninstall mid-`uninstall-locale-revert` WAL!
+    coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest_a,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &idle_probe,
+        )
+        .unwrap();
+    let patch_path = coord.codex_locale_patch_path(&cfg_path).unwrap();
+    let id_a = coord.list_managed_installations().unwrap()[0]
+        .install_id
+        .clone();
+    let plan_a = coord
+        .preview_managed_uninstall(&id_a, &sel, &[], &[])
+        .unwrap();
+    let crash = coord
+        .execute_managed_uninstall_with_faults(
+            &id_a,
+            &plan_a,
+            &sel,
+            &[],
+            &[],
+            &idle_probe,
+            workbench::UninstallFault::None,
+            workbench::CrashPoint::MidCommittingAfter(1),
+        )
+        .unwrap_err();
+    assert!(crash.contains("MidCommittingAfter"));
+
+    // 2. Install B without auto_relocalize so A's `Committing` WAL stays intact under `CODEX_HOME`
+    let install_b = coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest_b,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &idle_probe,
+        )
+        .unwrap();
+    let target_b = coord
+        .resolve_install_target_from_asar("codex", Path::new(&install_b.asar_path))
+        .unwrap();
+
+    let cfg_bytes_before = fs::read(&cfg_path).unwrap();
+    let patch_bytes_before = fs::read(&patch_path).unwrap();
+    let shared_root = SharedStateRoot::with_base_dir(shared_dir);
+    let (_, cfg_state_dir) = shared_root.install_dir_for(&codex_home).unwrap();
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&cfg_state_dir)
+            .unwrap()
+            .iter()
+            .any(|j| j.state == tx_engine::TxState::Committing
+                && j.action == "uninstall-locale-revert")
+    );
+
+    // 3. While `Codex.exe` is RUNNING, call B's normal localize entry -> MUST reject BEFORE
+    //    rolling back WAL or mutating `config.toml`!
+    let proc_err = coord
+        .execute_guarded_codex_localize(
+            &target_b,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-b-running-blocked",
+            &ConservativeDefaultSignatureVerifier,
+            &running_probe,
+            workbench::CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(
+        proc_err.contains("Codex") || proc_err.contains("退出") || proc_err.contains("运行"),
+        "expected running-process guidance, got: {proc_err}"
+    );
+    assert_eq!(
+        fs::read(&cfg_path).unwrap(),
+        cfg_bytes_before,
+        "config.toml MUST NOT be modified while Codex.exe is running!"
+    );
+    assert_eq!(
+        fs::read(&patch_path).unwrap(),
+        patch_bytes_before,
+        "LocaleFieldPatch MUST NOT be modified while Codex.exe is running!"
+    );
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&cfg_state_dir)
+            .unwrap()
+            .iter()
+            .any(|j| j.state == tx_engine::TxState::Committing
+                && j.action == "uninstall-locale-revert"),
+        "Committing WAL MUST remain Committing when request is rejected by ProcessGuard!"
+    );
+
+    // 4. Once Codex exits, B's localize recovers the WAL cleanly and restores "zh-CN"!
+    let loc_ok = coord
+        .execute_guarded_codex_localize(
+            &target_b,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-b-idle-ok",
+            &ConservativeDefaultSignatureVerifier,
+            &idle_probe,
+            workbench::CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(
+        loc_ok.locale_status,
+        workbench::coordinator::CodexLocaleUpdateStatus::AlreadyApplied
+    );
+    assert_eq!(
+        read_current_locale_override(&fs::read_to_string(&cfg_path).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("zh-CN")
+    );
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&cfg_state_dir)
+            .unwrap()
+            .iter()
+            .all(|j| !j.state.is_unresolved())
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_root_and_id() {
+    let base = fresh_base("p1_2_explicit_id");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    let chat_db = codex_home.join("state_5.sqlite");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+    fs::write(&chat_db, b"EXPLICIT-ID-CHATS").unwrap();
+
+    let zip_v1 = downloads.join("codex-1.0.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.0.0", VALID_CODEX_MAIN_JS);
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&apps_dir).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path);
+
+    let probe = StaticProbe(vec![]);
+    let dest_a = apps_dir.join("codex-a");
+    let custom_b = codex_home.join("custom-b");
+
+    // 1. Install A with explicit `install_id = "shared-id"`
+    coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest_a,
+            &CodexArchiveInstallOptions {
+                install_id: Some("shared-id".into()),
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+
+    // 2. Attempting to install B at a DIFFERENT physical root reusing `"shared-id"` MUST be rejected!
+    let reuse_err = coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &custom_b,
+            &CodexArchiveInstallOptions {
+                install_id: Some("shared-id".into()),
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap_err();
+    assert!(
+        reuse_err.contains("已绑定到其他安装目录") || reuse_err.contains("复用"),
+        "reusing registered install_id on a different root must be rejected, got: {reuse_err}"
+    );
+    assert!(!custom_b.exists());
+
+    // 3. Defense-in-depth: even if a synthetic `dir-publish.json` for `custom_b` carries `"shared-id"`,
+    //    `other_known_install_roots` checks BOTH `install_id` AND physical root so A's L4 preview & execute
+    //    STILL block deletion of `codex_home`!
+    fs::create_dir_all(&custom_b).unwrap();
+    fs::write(custom_b.join("Codex.exe"), b"B-EXE").unwrap();
+    let (_, b_state_dir) = coord.shared_state.install_dir_for(&custom_b).unwrap();
+    fs::create_dir_all(&b_state_dir).unwrap();
+    let synthetic_jrn = installer::DirPublishJournal {
+        schema_version: 1,
+        tx_id: "synth-b".into(),
+        install_id: "shared-id".into(),
+        app_id: "codex".into(),
+        version: "1.0.0".into(),
+        artifact_sha256: "a".repeat(64),
+        provenance: workbench::ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_v1,
+            manifest_sha256: "a".repeat(64),
+        },
+        phase: installer::DirPublishPhase::NewPublished,
+        dest_root: custom_b.display().to_string(),
+        staging_dir: custom_b.with_extension("new").display().to_string(),
+        old_backup_dir: custom_b.with_extension("old").display().to_string(),
+        had_previous_install: false,
+        previous_old_fingerprint: None,
+        expected_new_fingerprint: Some("b".repeat(64)),
+        record_persisted: false,
+        audit_committed: false,
+    };
+    fs::write(
+        b_state_dir.join("dir-publish.json"),
+        serde_json::to_vec_pretty(&synthetic_jrn).unwrap(),
+    )
+    .unwrap();
+
+    let l4_sel = UninstallSelection {
+        include_l2_tool_state: true,
+        include_l3_caches: false,
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+    };
+    let preview_err = coord
+        .preview_managed_uninstall("shared-id", &l4_sel, &[], &[])
+        .unwrap_err();
+    assert!(
+        preview_err.contains("并存安装") || preview_err.contains("包含另一处"),
+        "inventory must compare BOTH install_id and physical root, got: {preview_err}"
+    );
+    assert!(custom_b.join("Codex.exe").is_file());
+    assert_eq!(fs::read(&chat_db).unwrap(), b"EXPLICIT-ID-CHATS");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p2_3_interrupted_uninstall_after_files_deleted_finalizes_cleanly_even_after_new_install_b() {
+    let base = fresh_base("p2_3_post_delete_resume");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+    let zip_v1 = downloads.join("codex-1.0.0.zip");
+    build_codex_portable_zip(&zip_v1, "1.0.0", VALID_CODEX_MAIN_JS);
+
+    let shared_dir = base.join("shared");
+    let audit_path = base.join("audit.jsonl");
+    let probe = StaticProbe(vec![]);
+
+    let make_coord = || {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        guard.allow_root(&codex_home).unwrap();
+        OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir.clone()),
+            guard,
+            AuditStore::open(audit_path.clone()),
+            "community",
+        )
+        .with_codex_config_path(cfg_path.clone())
+    };
+
+    let dest_a = apps_dir.join("codex-a");
+    let id_a;
+    let l4_sel = UninstallSelection {
+        include_l2_tool_state: true,
+        include_l3_caches: false,
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+    };
+
+    // 1. Install A, then crash A's L4 uninstall AFTER `files_deleted = true` and BEFORE audit!
+    {
+        let coord = make_coord();
+        coord
+            .install_or_update_codex_portable_from_archive(
+                &zip_v1,
+                &dest_a,
+                &CodexArchiveInstallOptions::default(),
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+            .unwrap();
+        id_a = coord.list_managed_installations().unwrap()[0]
+            .install_id
+            .clone();
+        let plan_a = coord
+            .preview_managed_uninstall(&id_a, &l4_sel, &[], &[])
+            .unwrap();
+        let crash_err = coord
+            .execute_managed_uninstall_with_fault(
+                &id_a,
+                &plan_a,
+                &l4_sel,
+                &[],
+                &[],
+                &probe,
+                workbench::UninstallFault::AfterPathBeforeAudit,
+            )
+            .unwrap_err();
+        assert!(crash_err.contains("AfterPathBeforeAudit"));
+        assert!(!dest_a.exists());
+        assert!(!codex_home.exists());
+        assert_eq!(
+            coord
+                .audit_store
+                .list()
+                .unwrap()
+                .iter()
+                .filter(|r| r.action == "app-uninstall")
+                .count(),
+            0
+        );
+    }
+
+    // 2. Recreate `codex_home` with brand-new chats AND install a new copy B inside `codex_home`!
+    fs::create_dir_all(&codex_home).unwrap();
+    let new_chats = codex_home.join("new_chats.sqlite");
+    fs::write(&cfg_path, "model = \"new-b\"\n").unwrap();
+    fs::write(&new_chats, b"BRAND-NEW-B-CHATS").unwrap();
+    let dest_b = codex_home.join("custom-b");
+
+    let coord_after = make_coord();
+    coord_after
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &dest_b,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap();
+    let b_exe_bytes = fs::read(dest_b.join("Codex.exe")).unwrap();
+
+    // 3. Now preview & finalize A's already-deleted uninstall -> MUST succeed without touching B or new chats!
+    let resumed_plan_a = coord_after
+        .preview_managed_uninstall(&id_a, &UninstallSelection::default(), &[], &[])
+        .unwrap();
+    assert!(resumed_plan_a.resuming_interrupted_tx);
+    assert!(resumed_plan_a.files_already_deleted);
+
+    let confirmed_sel_a = UninstallSelection {
+        confirm_l4_data_loss: true,
+        ..resumed_plan_a.effective_selection.clone()
+    };
+    coord_after
+        .execute_managed_uninstall(&id_a, &resumed_plan_a, &confirmed_sel_a, &[], &[], &probe)
+        .unwrap();
+
+    // 4. Verify A finalized cleanly with EXACTLY 1 `app-uninstall` audit, while B & new chats remain 100% intact!
+    let remaining = coord_after.list_managed_installations().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_ne!(remaining[0].install_id, id_a);
+    assert_eq!(
+        coord_after
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|r| r.action == "app-uninstall")
+            .count(),
+        1,
+        "finalizing A must commit exactly ONE app-uninstall audit!"
+    );
+    assert_eq!(fs::read(dest_b.join("Codex.exe")).unwrap(), b_exe_bytes);
+    assert_eq!(fs::read(&new_chats).unwrap(), b"BRAND-NEW-B-CHATS");
+    assert!(cfg_path.is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p1_reverse_order_publish_recovery_rejects_install_id_rebind_and_preserves_a_and_b_journal() {
+    let base = fresh_base("p1_reverse_id_rebind");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+
+    let zip_b = downloads.join("codex-2.0.0.zip");
+    let zip_a = downloads.join("codex-1.0.0.zip");
+    build_codex_portable_zip(&zip_b, "2.0.0", VALID_CODEX_MAIN_JS);
+    build_codex_portable_zip(&zip_a, "1.0.0", VALID_CODEX_MAIN_JS);
+
+    let shared_dir = base.join("shared");
+    let audit_path = base.join("audit.jsonl");
+    let probe = StaticProbe(vec![]);
+
+    let make_coord = || {
+        let guard = PathGuard::empty();
+        guard.allow_root(&apps_dir).unwrap();
+        guard.allow_root(&codex_home).unwrap();
+        OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(shared_dir.clone()),
+            guard,
+            AuditStore::open(audit_path.clone()),
+            "community",
+        )
+        .with_codex_config_path(cfg_path.clone())
+    };
+
+    let dest_b = apps_dir.join("codex-b");
+    let dest_a = apps_dir.join("codex-a");
+    let b_marker_path;
+    let b_marker_bytes_before;
+    let b_asar_bytes_before;
+    let a_record_before;
+
+    // 1. B 2.0 publishes into `dest_b` with explicit `install_id = "shared-id"` and crashes
+    //    AFTER directory rename and BEFORE managed registration & audit!
+    {
+        let coord = make_coord();
+        let crash_err = coord
+            .install_or_update_codex_portable_from_archive_with_fault(
+                &zip_b,
+                &dest_b,
+                &CodexArchiveInstallOptions {
+                    install_id: Some("shared-id".into()),
+                    auto_relocalize: false,
+                    ..CodexArchiveInstallOptions::default()
+                },
+                None,
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+                installer::DirPublishFault::AfterNewPublishedBeforeAudit,
+            )
+            .unwrap_err();
+        assert!(crash_err.contains("AfterNewPublishedBeforeAudit"));
+        assert!(
+            coord.list_managed_installations().unwrap().is_empty(),
+            "B crashed before registration so managed registry must still be empty"
+        );
+        assert!(dest_b.join("Codex.exe").is_file());
+        let (_, b_state_dir) = coord.shared_state.install_dir_for(&dest_b).unwrap();
+        b_marker_path = b_state_dir.join("dir-publish.json");
+        assert!(b_marker_path.is_file());
+        b_marker_bytes_before = fs::read(&b_marker_path).unwrap();
+        b_asar_bytes_before = fs::read(dest_b.join("resources").join("app.asar")).unwrap();
+
+        // 2. A 1.0 installs at a DIFFERENT root `dest_a` using the SAME explicit `install_id = "shared-id"`.
+        coord
+            .install_or_update_codex_portable_from_archive(
+                &zip_a,
+                &dest_a,
+                &CodexArchiveInstallOptions {
+                    install_id: Some("shared-id".into()),
+                    auto_relocalize: false,
+                    ..CodexArchiveInstallOptions::default()
+                },
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+            .unwrap();
+        let managed = coord.list_managed_installations().unwrap();
+        assert_eq!(managed.len(), 1);
+        a_record_before = managed[0].clone();
+        assert_eq!(a_record_before.install_id, "shared-id");
+        assert_eq!(a_record_before.version, "1.0.0");
+        assert_eq!(
+            tx_engine::checked_path(&a_record_before.install_root).unwrap(),
+            tx_engine::checked_path(&dest_a).unwrap()
+        );
+    }
+
+    // 3. Restart -> scan -> invoke the normal desktop localize entry for B!
+    //    Recovery MUST verify `(install_id, physical_root)` under `managed-installs.lock` and
+    //    REJECT rebinding `"shared-id"` from A to B while preserving A's registration & B's journal!
+    let coord_restarted = make_coord();
+    let scan_report = workbench::scan::scan_all_apps(&coord_restarted, false).unwrap();
+    assert!(scan_report.codex.detected);
+    let b_asar = dest_b.join("resources").join("app.asar");
+    let target_b = coord_restarted
+        .resolve_install_target_from_asar("codex", &b_asar)
+        .expect("restart scan must authorize pending dir-publish target B");
+
+    let recover_err = coord_restarted
+        .execute_guarded_codex_localize(
+            &target_b,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "loc-b-after-a-bound",
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+            electron_state::CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(
+        recover_err.contains("已绑定到其他安装目录") || recover_err.contains("复用"),
+        "B publish recovery must reject cross-root install_id rebind under registry lock, got: {recover_err}"
+    );
+
+    // 4. Verify A's registration is 100% preserved, B's recovery journal is untouched, B was NOT
+    //    localized, and zero bogus `app-install` audit was written for B!
+    let managed_after = coord_restarted.list_managed_installations().unwrap();
+    assert_eq!(
+        managed_after.len(),
+        1,
+        "A must remain the sole managed record"
+    );
+    assert_eq!(
+        managed_after[0], a_record_before,
+        "A's ManagedInstallRecord must be completely untouched"
+    );
+    assert!(dest_a.join("Codex.exe").is_file());
+    assert!(
+        b_marker_path.is_file(),
+        "B's dir-publish.json recovery journal MUST be preserved on ID binding conflict"
+    );
+    assert_eq!(
+        fs::read(&b_marker_path).unwrap(),
+        b_marker_bytes_before,
+        "B's dir-publish.json must remain untouched (record_persisted=false, audit_committed=false)"
+    );
+    assert_eq!(
+        fs::read(&b_asar).unwrap(),
+        b_asar_bytes_before,
+        "B's app.asar must NOT be modified when publish recovery is rejected"
+    );
+    assert_eq!(
+        coord_restarted
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|r| r.action == "app-install")
+            .count(),
+        1,
+        "only A's app-install audit may exist; B's conflicted recovery must NOT write audit"
+    );
+
+    // 5. Retrying the public archive install entry on B must ALSO reject and preserve A + B's journal!
+    let retry_err = coord_restarted
+        .install_or_update_codex_portable_from_archive(
+            &zip_b,
+            &dest_b,
+            &CodexArchiveInstallOptions {
+                install_id: Some("shared-id".into()),
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &probe,
+        )
+        .unwrap_err();
+    assert!(
+        retry_err.contains("已绑定到其他安装目录") || retry_err.contains("复用"),
+        "retrying B archive install must also reject cross-root install_id rebind, got: {retry_err}"
+    );
+    assert_eq!(
+        coord_restarted.list_managed_installations().unwrap(),
+        vec![a_record_before]
+    );
+    assert!(b_marker_path.is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}

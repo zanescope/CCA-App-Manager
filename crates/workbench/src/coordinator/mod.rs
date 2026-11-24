@@ -1,0 +1,147 @@
+//! Unified Rust `OperationCoordinator` enforcing the complete M1 safety pipeline across
+//! every mutation and crash-recovery entry point:
+//!
+//! 1. Read-only pending discovery (Phase A, zero disk writes)
+//! 2. Cross-process / cross-flavor `TargetLock`
+//! 3. Lock-inner journal re-read & idempotent post-terminal finalization
+//! 4. `PathGuard` allowlist enforcement
+//! 5. Read-only `ProcessGuard` blocking while target clients run
+//! 6. 7-state baseline classification & version-bound `BackupSet`
+//! 7. WAL `tx-journal.json` commit / re-entrant recovery
+//! 8. Persistent idempotent JSONL `AuditStore`
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use adapter_codex::{
+    build_codex_asar_patch_spec, plan_apply_locale_override, plan_revert_locale_override,
+    validate_codex_portable_source, verify_codex_portable_destination, CodexPortableCloneReport,
+    ExpectedCodexPortableDigest, I18nGateResult, JsLiteralPatchStats, LocaleApplyPlan,
+    LocaleFieldPatch, LocaleRevertPlan,
+};
+use asar_core::AsarPatchSpec;
+use electron_state::{
+    accept_unverified_version_as_local_baseline, classify_install_baseline,
+    create_versioned_backup_set, discover_pending_journals_readonly, execute_versioned_asar_patch,
+    execute_versioned_asar_patch_with_expected_extras, execute_versioned_restore,
+    execute_versioned_restore_with_expected_extras, load_active_backup, load_journal_under_lock,
+    recover_journal_under_lock, reread_and_finalize_under_lock,
+    resolve_blocked_journal_manually_under_lock, tx_scoped_sibling_path, AuditFileRecord,
+    AuditRecord, BackupSetManifest, BaselineClassification, BaselineProvenance, CrashPoint,
+    InstallBaselineState, InstallTargetFiles, RecoveryOutcome, SharedStateRoot, SignatureVerifier,
+    StagedFileWrite, TargetLockGuard, TxJournal, TxState, VersionedPatchResult,
+};
+use i18n_pack::{resolve_pack, PackLocale, TargetApp};
+use serde::{Deserialize, Serialize};
+use tx_engine::sha256_hex;
+
+use crate::audit_store::AuditStore;
+use crate::path_guard::PathGuard;
+use crate::process_guard::{check_app_processes_with_probe, ProcessProbe};
+
+mod codex;
+mod installations;
+mod lifecycle;
+mod portable;
+mod recovery;
+
+#[cfg(test)]
+mod tests;
+
+pub use codex::{
+    CodexLocaleRevertStatus, CodexLocaleUpdateStatus, CodexLocalizeOptions, CodexLocalizeResult,
+    CodexRestoreResult,
+};
+pub use lifecycle::{
+    default_managed_app_dir, CodexArchiveInstallOptions, CodexArchiveInstallResult,
+    RelocalizeHandoffStatus,
+};
+pub use portable::{PortableCopyFault, RegisteredPortableEntry};
+
+pub(super) struct GuardedTargetLocks {
+    pub(super) install: TargetLockGuard,
+    pub(super) codex_config: Option<TargetLockGuard>,
+    pub(super) codex_external_files: Option<(PathBuf, PathBuf)>,
+}
+
+impl GuardedTargetLocks {
+    /// State directory holding `active-shared-tx.json` for Codex's shared `config.toml`.
+    /// When `CODEX_HOME` is the installation root itself, `codex_config` is `None` to avoid
+    /// double-locking the same lock file, so we reuse `install.install_state_dir()` which
+    /// already holds the exact exclusive OS file lock for that directory.
+    pub(super) fn shared_claim_state_dir(&self) -> Option<&Path> {
+        if let Some(ref cfg_lock) = self.codex_config {
+            Some(cfg_lock.install_state_dir())
+        } else if self.codex_external_files.is_some() {
+            Some(self.install.install_state_dir())
+        } else {
+            None
+        }
+    }
+}
+
+pub struct OperationCoordinator {
+    pub shared_state: SharedStateRoot,
+    pub path_guard: PathGuard,
+    pub audit_store: AuditStore,
+    pub flavor_id: String,
+    pub codex_config_path: Option<PathBuf>,
+}
+
+impl OperationCoordinator {
+    pub fn new(
+        shared_state: SharedStateRoot,
+        path_guard: PathGuard,
+        audit_store: AuditStore,
+        flavor_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            shared_state,
+            path_guard,
+            audit_store,
+            flavor_id: flavor_id.into(),
+            codex_config_path: None,
+        }
+    }
+    pub fn with_codex_config_path(mut self, path: PathBuf) -> Self {
+        self.codex_config_path = Some(path);
+        self
+    }
+    fn ensure_writable_installation(&self, target: &InstallTargetFiles) -> Result<(), String> {
+        if self.path_guard.writable_app(&target.install_root)? != target.app {
+            return Err("应用与已扫描的安装目录不匹配。".into());
+        }
+        Ok(())
+    }
+    fn validate_target_paths(&self, target: &InstallTargetFiles) -> Result<(), String> {
+        let root = self.path_guard.validate_allowed(&target.install_root)?;
+        for path in std::iter::once(&target.primary_asar)
+            .chain(target.secondary_asar.iter())
+            .chain(target.exe_path.iter())
+        {
+            if !self.path_guard.validate_allowed(path)?.starts_with(&root) {
+                return Err("目标文件不属于所选安装目录".into());
+            }
+        }
+        Ok(())
+    }
+    fn unique_tx_id(prefix: &str) -> String {
+        let nanos = chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() * 1_000_000);
+        format!("{prefix}-{nanos}")
+    }
+    pub fn resolve_install_target_from_asar(
+        &self,
+        app: &str,
+        asar_path: &Path,
+    ) -> Result<InstallTargetFiles, String> {
+        let target = self.path_guard.installation_by_asar(app, asar_path)?;
+        self.validate_target_paths(&target)?;
+        self.ensure_writable_installation(&target)?;
+        Ok(target)
+    }
+}

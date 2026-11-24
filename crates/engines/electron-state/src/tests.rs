@@ -1,0 +1,965 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+
+use super::*;
+use asar_core::fixture::{build_synthetic_electron_exe, snapshot_dir_sha256, AsarFixtureBuilder};
+use asar_core::AsarPatchSpec;
+
+/// Match the durable sink's one-event-per-transaction contract.
+#[derive(Default)]
+struct TestAuditSink {
+    records: Mutex<Vec<AuditRecord>>,
+}
+
+impl TestAuditSink {
+    fn records(&self) -> Vec<AuditRecord> {
+        self.records.lock().unwrap().clone()
+    }
+
+    fn count_for_tx(&self, tx_id: &str) -> usize {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.tx_id.as_deref() == Some(tx_id))
+            .count()
+    }
+}
+
+impl AuditSink for TestAuditSink {
+    fn append_idempotent(&self, record: AuditRecord) -> std::result::Result<(), String> {
+        let mut guard = self.records.lock().unwrap();
+        if let Some(ref tid) = record.tx_id {
+            if guard
+                .iter()
+                .any(|r| r.tx_id.as_deref() == Some(tid.as_str()) && r.action == record.action)
+            {
+                return Ok(());
+            }
+        }
+        guard.push(record);
+        Ok(())
+    }
+}
+
+struct MockSigVerifier(CodeSignatureStatus);
+impl SignatureVerifier for MockSigVerifier {
+    fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
+        self.0.clone()
+    }
+}
+
+fn setup_synthetic_app(
+    root: &Path,
+    version: &str,
+    js_body: &str,
+    unpacked_bytes: &[u8],
+) -> InstallTargetFiles {
+    let asar_path = root.join("resources").join("app.asar");
+    let exe_path = root.join("App.exe");
+    let mut builder = AsarFixtureBuilder::new();
+    builder
+        .with_package_version("demo-app", version)
+        .add_text("dist/main.js", js_body)
+        .add_unpacked_file("native/addon.node", unpacked_bytes.to_vec())
+        .add_symlink("bin/app", "../dist/main.js");
+    let header_sha = builder.write_to_disk(&asar_path).unwrap();
+    fs::write(
+        &exe_path,
+        build_synthetic_electron_exe(&[("app.asar", &header_sha)]),
+    )
+    .unwrap();
+
+    InstallTargetFiles {
+        app: "demo".into(),
+        install_root: root.to_path_buf(),
+        primary_asar: asar_path,
+        secondary_asar: None,
+        exe_path: Some(exe_path),
+        explicit_app_version: None,
+    }
+}
+
+/// Suite C-1: `PREPARING` crash dual-branch (clean rollback writes ROLLED_BACK BEFORE cleanup;
+/// external modification during PREPARING preserves scene & enters RECOVERY_BLOCKED_EXTERNAL_CHANGE).
+#[test]
+fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
+    let base = std::env::temp_dir().join("cca_suite_c_preparing_test");
+    let _ = fs::remove_dir_all(&base);
+    let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+    let audit = TestAuditSink::default();
+    let sig = MockSigVerifier(CodeSignatureStatus::UnsignedOrUnverified);
+
+    // Branch 1: Clean PREPARING interruption -> ROLLED_BACK persisted, audit written, temps cleaned
+    let app1 = base.join("app_clean");
+    let target1 = setup_synthetic_app(&app1, "1.0.0", "const s = 'Hello';", &[1, 2, 3]);
+    let snap1 = snapshot_dir_sha256(&app1, false).unwrap();
+
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", "const s = '你好';".as_bytes().to_vec());
+    {
+        let lock = shared
+            .try_acquire_lock(&app1, "community", "tx-prep-1", "localize")
+            .unwrap();
+        let err = execute_versioned_asar_patch(
+            &lock,
+            &target1,
+            &spec,
+            None,
+            &[],
+            "tx-prep-1",
+            "community",
+            "prep crash",
+            &sig,
+            &audit,
+            CrashPoint::AfterPreparing,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("AfterPreparing"));
+    }
+
+    // Read-only discovery must find PREPARING without writing anything.
+    let (_, state_dir1) = shared.install_dir_for(&app1).unwrap();
+    let pending = discover_pending_journals_readonly(&state_dir1).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, TxState::Preparing);
+
+    // Guarded recovery under lock -> persists ROLLED_BACK, audits, cleans temps!
+    {
+        let lock = shared
+            .try_acquire_lock(&app1, "community", "rec-1", "recover")
+            .unwrap();
+        let outcome =
+            recover_journal_under_lock(&lock, "tx-prep-1", &audit, &|_| Ok(()), CrashPoint::None)
+                .unwrap();
+        assert_eq!(outcome.final_state, TxState::RolledBack);
+        let jrn: TxJournal = serde_json::from_slice(
+            &fs::read(journal_file_path(&lock.tx_dir(), "tx-prep-1")).unwrap(),
+        )
+        .unwrap();
+        assert!(jrn.audit_committed && jrn.temp_cleaned);
+    }
+    assert_eq!(snap1, snapshot_dir_sha256(&app1, false).unwrap());
+    assert_eq!(audit.count_for_tx("tx-prep-1"), 1);
+
+    // Branch 2: PREPARING interruption + external modification before recovery -> preserve scene & block!
+    let app2 = base.join("app_ext_mod");
+    let target2 = setup_synthetic_app(&app2, "1.0.0", "const s = 'Hello';", &[1, 2, 3]);
+    {
+        let lock = shared
+            .try_acquire_lock(&app2, "community", "tx-prep-2", "localize")
+            .unwrap();
+        let _ = execute_versioned_asar_patch(
+            &lock,
+            &target2,
+            &spec,
+            None,
+            &[],
+            "tx-prep-2",
+            "community",
+            "prep crash ext",
+            &sig,
+            &audit,
+            CrashPoint::AfterPreparing,
+        );
+    }
+    // External tool alters app.asar while app is crashed!
+    fs::write(&target2.primary_asar, b"EXTERNALLY_MODIFIED_CONTENT").unwrap();
+    let staged_tmp = tx_scoped_sibling_path(&target2.primary_asar, "tx-prep-2", "tmp");
+    assert!(staged_tmp.is_file());
+
+    {
+        let lock = shared
+            .try_acquire_lock(&app2, "community", "rec-2", "recover")
+            .unwrap();
+        let err =
+            recover_journal_under_lock(&lock, "tx-prep-2", &audit, &|_| Ok(()), CrashPoint::None)
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            InstallStateError::RecoveryBlockedExternalChange(_)
+        ));
+
+        // Scene preserved (temp evidence & external target untouched) + journal marked blocked!
+        assert!(staged_tmp.is_file());
+        assert_eq!(
+            fs::read(&target2.primary_asar).unwrap(),
+            b"EXTERNALLY_MODIFIED_CONTENT"
+        );
+        let jrn: TxJournal = serde_json::from_slice(
+            &fs::read(journal_file_path(&lock.tx_dir(), "tx-prep-2")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(jrn.state, TxState::RecoveryBlockedExternalChange);
+
+        // Subsequent new mutations MUST remain blocked across restarts!
+        let block_err = tx_engine::execute_journaled_file_transaction(
+            &lock,
+            "tx-new",
+            "demo",
+            "localize",
+            "community",
+            "should block",
+            &[],
+            &audit,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            block_err,
+            tx_engine::TxError::UnresolvedTransaction { .. }
+        ));
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Suite C-2: Crash AFTER persisting terminal state (COMMITTED & ROLLED_BACK) BEFORE writing audit /
+/// cleaning temps -> two consecutive restarts produce EXACTLY ONE audit record and zero target mutations!
+#[test]
+fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
+    let base = std::env::temp_dir().join("cca_suite_c_post_terminal_test");
+    let _ = fs::remove_dir_all(&base);
+    let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+    let audit = TestAuditSink::default();
+    let sig = MockSigVerifier(CodeSignatureStatus::UnsignedOrUnverified);
+    let app = base.join("app");
+    let target = setup_synthetic_app(&app, "1.0.0", "const s = 'Hello';", &[7, 8]);
+
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", "const s = '你好';".as_bytes().to_vec());
+
+    // Crash RIGHT AFTER writing COMMITTED, before audit and before temp cleanup!
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "tx-term-1", "localize")
+            .unwrap();
+        let err = execute_versioned_asar_patch(
+            &lock,
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-term-1",
+            "community",
+            "commit before audit crash",
+            &sig,
+            &audit,
+            CrashPoint::AfterTerminalBeforeAudit,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("AfterTerminalBeforeAudit"));
+    }
+
+    // Verify live files are already committed, audit has 0 entries for tx-term-1, preimages still on disk!
+    let snap_after_commit = snapshot_dir_sha256(&app, false).unwrap();
+    assert_eq!(audit.count_for_tx("tx-term-1"), 0);
+    let (_, state_dir) = shared.install_dir_for(&app).unwrap();
+    assert!(state_dir
+        .join("tx")
+        .join("tx-term-1")
+        .join("preimages")
+        .is_dir());
+
+    // Restart #1 under lock -> finalizes audit (2 files: app.asar + App.exe) & temp cleanup without touching live target files!
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "boot-1", "inspect")
+            .unwrap();
+        let summary = reread_and_finalize_under_lock(&lock, &audit).unwrap();
+        assert_eq!(summary.finalized_terminal_tx_ids, vec!["tx-term-1"]);
+        assert!(summary.unresolved_journals.is_empty());
+    }
+    assert_eq!(audit.count_for_tx("tx-term-1"), 1);
+    let term_records: Vec<_> = audit
+        .records()
+        .into_iter()
+        .filter(|r| r.tx_id.as_deref() == Some("tx-term-1") && r.action == "localize")
+        .collect();
+    assert_eq!(term_records.len(), 1);
+    assert_eq!(term_records[0].files.len(), 2);
+    assert!(term_records[0]
+        .files
+        .iter()
+        .any(|r| r.target_path.ends_with("app.asar")
+            && r.before_sha256.is_some()
+            && r.after_sha256.is_some()
+            && r.before_sha256 != r.after_sha256));
+    assert!(term_records[0]
+        .files
+        .iter()
+        .any(|r| r.target_path.ends_with("App.exe")
+            && r.before_sha256.is_some()
+            && r.after_sha256.is_some()
+            && r.before_sha256 != r.after_sha256));
+    assert_eq!(snap_after_commit, snapshot_dir_sha256(&app, false).unwrap());
+    assert!(!state_dir
+        .join("tx")
+        .join("tx-term-1")
+        .join("preimages")
+        .exists());
+
+    // Restart #2 under lock -> idempotent no-op, one audit event, targets untouched,
+    // AND BackupSet.last_patched_files was durably synced so baseline classifies as PatchedByCca!
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "boot-2", "inspect")
+            .unwrap();
+        let summary2 = reread_and_finalize_under_lock(&lock, &audit).unwrap();
+        assert!(summary2.finalized_terminal_tx_ids.is_empty());
+        assert!(summary2.unresolved_journals.is_empty());
+        let cls = classify_install_baseline(&target, &lock.backups_dir(), &sig).unwrap();
+        assert_eq!(cls.state, InstallBaselineState::PatchedByCca);
+    }
+    assert_eq!(audit.count_for_tx("tx-term-1"), 1);
+    assert_eq!(snap_after_commit, snapshot_dir_sha256(&app, false).unwrap());
+
+    // Also test ROLLED_BACK terminal state persisted before audit/cleanup -> two consecutive restarts!
+    let app_rb = base.join("app_rb_term");
+    let target_rb = setup_synthetic_app(&app_rb, "1.0.0", "const s = 'Orig';", &[4, 5]);
+    let snap_rb_orig = snapshot_dir_sha256(&app_rb, false).unwrap();
+    {
+        let lock = shared
+            .try_acquire_lock(&app_rb, "community", "tx-rb-term", "localize")
+            .unwrap();
+        let _ = execute_versioned_asar_patch(
+            &lock,
+            &target_rb,
+            &spec,
+            None,
+            &[],
+            "tx-rb-term",
+            "community",
+            "mid commit crash",
+            &sig,
+            &audit,
+            CrashPoint::MidCommittingAfter(1),
+        );
+        // Crash RIGHT AFTER writing ROLLED_BACK terminal state, before audit & temp cleanup!
+        let err = recover_journal_under_lock(
+            &lock,
+            "tx-rb-term",
+            &audit,
+            &|_| Ok(()),
+            CrashPoint::AfterTerminalBeforeAudit,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("AfterTerminalBeforeAudit"));
+    }
+    // Before restart #1: live targets already match original, while tx-scoped temp file is NOT cleaned yet!
+    assert_eq!(snap_rb_orig, snapshot_dir_sha256(&app_rb, true).unwrap());
+    assert!(
+        tx_scoped_sibling_path(target_rb.exe_path.as_ref().unwrap(), "tx-rb-term", "tmp").is_file()
+    );
+    assert_eq!(audit.count_for_tx("tx-rb-term"), 0);
+
+    for boot in ["rb-boot-1", "rb-boot-2"] {
+        let lock = shared
+            .try_acquire_lock(&app_rb, "community", boot, "inspect")
+            .unwrap();
+        let _ = reread_and_finalize_under_lock(&lock, &audit).unwrap();
+    }
+    assert_eq!(audit.count_for_tx("tx-rb-term"), 1);
+    let rolled_back = audit
+        .records()
+        .into_iter()
+        .find(|r| r.tx_id.as_deref() == Some("tx-rb-term"))
+        .unwrap();
+    assert_eq!(rolled_back.action, "crash-recovery-rollback");
+    assert_eq!(rolled_back.files.len(), 2);
+    for path in ["app.asar", "App.exe"] {
+        let file = rolled_back
+            .files
+            .iter()
+            .find(|f| f.target_path.ends_with(path))
+            .unwrap();
+        assert!(file.before_sha256.is_some());
+        assert_eq!(file.after_sha256, file.before_sha256);
+    }
+    assert_eq!(snap_rb_orig, snapshot_dir_sha256(&app_rb, false).unwrap());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Suite C-3: Patched A -> Patched B crash mid-COMMITTING + DOUBLE-INTERRUPTED ROLLING_BACK
+/// recovers cleanly to Patched A (NEVER factory original!), never falsely flags external change!
+#[test]
+fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
+    let base = std::env::temp_dir().join("cca_suite_c_a_to_b_double_crash");
+    let _ = fs::remove_dir_all(&base);
+    let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+    let audit = TestAuditSink::default();
+    let sig = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "Official Demo Inc.".into(),
+    });
+    let app = base.join("app");
+    let target = setup_synthetic_app(&app, "1.0.0", "const s = 'Factory';", &[1, 2]);
+    let factory_snap = snapshot_dir_sha256(&app, false).unwrap();
+
+    // Step 1: Successfully apply Localization Pack A.
+    let mut spec_a = AsarPatchSpec::new();
+    spec_a.replace("dist/main.js", b"const s = 'Pack_A';".to_vec());
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "tx-a", "localize")
+            .unwrap();
+        execute_versioned_asar_patch(
+            &lock,
+            &target,
+            &spec_a,
+            None,
+            &[],
+            "tx-a",
+            "community",
+            "apply pack A",
+            &sig,
+            &audit,
+            CrashPoint::None,
+        )
+        .unwrap();
+    }
+    let patch_a_snap = snapshot_dir_sha256(&app, false).unwrap();
+    assert_ne!(factory_snap, patch_a_snap);
+
+    // Step 2: Upgrade Pack A -> Pack B and CRASH mid-COMMITTING after swapping ASAR (file 1) before EXE (file 2)!
+    let mut spec_b = AsarPatchSpec::new();
+    spec_b.replace("dist/main.js", b"const s = 'Pack_B';".to_vec());
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "tx-b", "localize")
+            .unwrap();
+        let err = execute_versioned_asar_patch(
+            &lock,
+            &target,
+            &spec_b,
+            None,
+            &[],
+            "tx-b",
+            "community",
+            "upgrade A -> B",
+            &sig,
+            &audit,
+            CrashPoint::MidCommittingAfter(1),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("MidCommittingAfter(1)"));
+    }
+
+    // Now ASAR is Pack B while EXE is still Pack A! Simulate Recovery #1 CRASHING during ROLLING_BACK!
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "rec-b1", "recover")
+            .unwrap();
+        let err = recover_journal_under_lock(
+            &lock,
+            "tx-b",
+            &audit,
+            &|_| Ok(()),
+            CrashPoint::MidRollingBackAfter(1),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("MidRollingBackAfter(1)"));
+        let jrn: TxJournal =
+            serde_json::from_slice(&fs::read(journal_file_path(&lock.tx_dir(), "tx-b")).unwrap())
+                .unwrap();
+        assert_eq!(jrn.state, TxState::RollingBack);
+    }
+
+    // Recovery #2 resumes cleanly -> MUST restore EXACTLY Pack A (not Factory!), persist ROLLED_BACK!
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "rec-b2", "recover")
+            .unwrap();
+        let outcome =
+            recover_journal_under_lock(&lock, "tx-b", &audit, &|_| Ok(()), CrashPoint::None)
+                .unwrap();
+        assert_eq!(outcome.final_state, TxState::RolledBack);
+
+        // Installation STILL classifies cleanly as PatchedByCca (Pack A)!
+        let cls = classify_install_baseline(&target, &lock.backups_dir(), &sig).unwrap();
+        assert_eq!(cls.state, InstallBaselineState::PatchedByCca);
+    }
+    assert_eq!(patch_a_snap, snapshot_dir_sha256(&app, false).unwrap());
+    assert_eq!(audit.count_for_tx("tx-b"), 1);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Suite C-4: Instance B reads stale COMMITTING snapshot before lock; Instance A commits & drops lock;
+/// Instance B acquires lock and re-reads disk -> sees COMMITTED and MUST NOT roll back Instance A!
+#[test]
+fn suite_c_lock_inner_reread_prevents_rolling_back_completed_commit() {
+    let base = std::env::temp_dir().join("cca_suite_c_lock_reread_test");
+    let _ = fs::remove_dir_all(&base);
+    let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+    let audit = TestAuditSink::default();
+    let sig = MockSigVerifier(CodeSignatureStatus::UnsignedOrUnverified);
+    let app = base.join("app");
+    let target = setup_synthetic_app(&app, "1.0.0", "const s = 'Orig';", &[3, 4]);
+
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", b"const s = 'CommittedByA';".to_vec());
+
+    // Instance A commits cleanly and drops lock.
+    {
+        let lock_a = shared
+            .try_acquire_lock(&app, "community", "tx-a-done", "localize")
+            .unwrap();
+        execute_versioned_asar_patch(
+            &lock_a,
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-a-done",
+            "community",
+            "A commits",
+            &sig,
+            &audit,
+            CrashPoint::None,
+        )
+        .unwrap();
+    }
+    let committed_snap = snapshot_dir_sha256(&app, false).unwrap();
+
+    // Instance B had a stale Phase-A snapshot naming "tx-a-done" as COMMITTING, acquires lock,
+    // calls recover_journal_under_lock("tx-a-done") -> lock-inner re-read sees COMMITTED -> NO rollback!
+    {
+        let lock_b = shared
+            .try_acquire_lock(&app, "custom-edition", "rec-b", "recover")
+            .unwrap();
+        let outcome =
+            recover_journal_under_lock(&lock_b, "tx-a-done", &audit, &|_| Ok(()), CrashPoint::None)
+                .unwrap();
+        assert_eq!(outcome.final_state, TxState::Committed);
+        assert_eq!(outcome.rolled_back_files, 0);
+    }
+    assert_eq!(committed_snap, snapshot_dir_sha256(&app, false).unwrap());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Suite C-5: 7-state baseline classification including:
+/// - Unsigned local install: Local baseline -> localize -> restore -> STILL RecordedLocalInitialBaseline -> re-localize!
+/// - Signed official install upgraded with FAILED signature -> UnverifiedVersionChange (retains old BackupSet!),
+///   then explicit acceptance records new RecordedLocalInitialBaseline (NEVER VerifiedOfficialBaseline)!
+/// - Signed official upgrade -> VerifiedUpstreamUpgrade!
+/// - UpgradeIncomplete & UnknownModified!
+#[test]
+fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize() {
+    let base = std::env::temp_dir().join("cca_suite_c_7state_baseline");
+    let _ = fs::remove_dir_all(&base);
+    let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+    let audit = TestAuditSink::default();
+
+    // Part 1: Unsigned local install -> Local baseline -> localize -> restore -> re-localize!
+    let app_unsigned = base.join("unsigned_app");
+    let target_u = setup_synthetic_app(&app_unsigned, "1.0.0", "const s = 'EN';", &[9, 9]);
+    let snap_u_orig = snapshot_dir_sha256(&app_unsigned, false).unwrap();
+    let sig_unsigned = MockSigVerifier(CodeSignatureStatus::UnsignedOrUnverified);
+
+    let mut spec_zh = AsarPatchSpec::new();
+    spec_zh.replace("dist/main.js", b"const s = 'ZH';".to_vec());
+
+    {
+        let lock = shared
+            .try_acquire_lock(&app_unsigned, "community", "tx-u1", "localize")
+            .unwrap();
+        let res1 = execute_versioned_asar_patch(
+            &lock,
+            &target_u,
+            &spec_zh,
+            None,
+            &[],
+            "tx-u1",
+            "community",
+            "first localize",
+            &sig_unsigned,
+            &audit,
+            CrashPoint::None,
+        )
+        .unwrap();
+        assert_eq!(
+            res1.baseline_state_before,
+            InstallBaselineState::RecordedLocalInitialBaseline
+        );
+        assert_eq!(
+            res1.baseline_provenance,
+            BaselineProvenance::RecordedLocalInitialBaseline
+        );
+
+        // Restore back to recorded local initial baseline.
+        execute_versioned_restore(
+            &lock,
+            &target_u,
+            &[],
+            "tx-u-rst",
+            "community",
+            &sig_unsigned,
+            &audit,
+            CrashPoint::None,
+        )
+        .unwrap();
+        assert_eq!(
+            snap_u_orig,
+            snapshot_dir_sha256(&app_unsigned, false).unwrap()
+        );
+
+        // Must classify as RecordedLocalInitialBaseline preserving original provenance & allow re-localize!
+        let cls_after_restore =
+            classify_install_baseline(&target_u, &lock.backups_dir(), &sig_unsigned).unwrap();
+        assert_eq!(
+            cls_after_restore.state,
+            InstallBaselineState::RecordedLocalInitialBaseline
+        );
+
+        let res2 = execute_versioned_asar_patch(
+            &lock,
+            &target_u,
+            &spec_zh,
+            None,
+            &[],
+            "tx-u2",
+            "community",
+            "re-localize after restore",
+            &sig_unsigned,
+            &audit,
+            CrashPoint::None,
+        )
+        .unwrap();
+        assert_eq!(
+            res2.baseline_provenance,
+            BaselineProvenance::RecordedLocalInitialBaseline
+        );
+        assert_eq!(res2.backup_id, res1.backup_id);
+    }
+
+    // Part 2: VerifiedOfficialBaseline -> new version with FAILED signature -> UnverifiedVersionChange (old backup retained!)
+    let app_signed = base.join("signed_app");
+    let target_s = setup_synthetic_app(&app_signed, "1.0.0", "const s = 'EN_1';", &[1, 1]);
+    let sig_ok = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "Vendor Corp".into(),
+    });
+    let sig_fail = MockSigVerifier(CodeSignatureStatus::VerificationFailed {
+        reason: "invalid signature".into(),
+    });
+
+    let old_backup_id = {
+        let lock = shared
+            .try_acquire_lock(&app_signed, "community", "tx-s1", "localize")
+            .unwrap();
+        let res = execute_versioned_asar_patch(
+            &lock,
+            &target_s,
+            &spec_zh,
+            None,
+            &[],
+            "tx-s1",
+            "community",
+            "signed v1",
+            &sig_ok,
+            &audit,
+            CrashPoint::None,
+        )
+        .unwrap();
+        assert_eq!(
+            res.baseline_provenance,
+            BaselineProvenance::VerifiedOfficialBaseline
+        );
+        res.backup_id
+    };
+
+    // Replace disk with self-consistent v2.0.0, but signature verification FAILS!
+    let _ = setup_synthetic_app(&app_signed, "2.0.0", "const s = 'EN_2';", &[2, 2]);
+    {
+        let lock = shared
+            .try_acquire_lock(&app_signed, "community", "tx-s2", "localize")
+            .unwrap();
+        let cls_fail =
+            classify_install_baseline(&target_s, &lock.backups_dir(), &sig_fail).unwrap();
+        assert_eq!(
+            cls_fail.state,
+            InstallBaselineState::UnverifiedVersionChange
+        );
+
+        // Must refuse automatic patch AND preserve old BackupSet intact!
+        let err = execute_versioned_asar_patch(
+            &lock,
+            &target_s,
+            &spec_zh,
+            None,
+            &[],
+            "tx-s2",
+            "community",
+            "should refuse unverified v2",
+            &sig_fail,
+            &audit,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallStateError::BaselineBlocked { .. }));
+        let active_still_old = load_active_backup(&lock.backups_dir()).unwrap().unwrap();
+        assert_eq!(active_still_old.backup_id, old_backup_id);
+        assert!(!active_still_old.archived);
+
+        // With VALID official signature on v2.0.0 -> classifies as VerifiedUpstreamUpgrade!
+        let cls_ok = classify_install_baseline(&target_s, &lock.backups_dir(), &sig_ok).unwrap();
+        assert_eq!(cls_ok.state, InstallBaselineState::VerifiedUpstreamUpgrade);
+
+        // Explicit user acceptance of failed-signature v2.0.0 records ONLY RecordedLocalInitialBaseline!
+        let accepted = accept_unverified_version_as_local_baseline(
+            &lock,
+            &target_s,
+            &sig_fail,
+            "bak-v2-local",
+        )
+        .unwrap();
+        assert_eq!(
+            accepted.baseline_provenance,
+            BaselineProvenance::RecordedLocalInitialBaseline
+        );
+        assert_eq!(accepted.app_version, "2.0.0");
+
+        // Part 3: UpgradeIncomplete (mismatched EXE hash) & UnknownModified (same version tampered)
+        let orig_exe_bytes = fs::read(target_s.exe_path.as_ref().unwrap()).unwrap();
+        fs::write(
+            target_s.exe_path.as_ref().unwrap(),
+            build_synthetic_electron_exe(&[("app.asar", &"f".repeat(64))]),
+        )
+        .unwrap();
+        let cls_inc = classify_install_baseline(&target_s, &lock.backups_dir(), &sig_fail).unwrap();
+        assert_eq!(cls_inc.state, InstallBaselineState::UpgradeIncomplete);
+
+        // Restore EXE, tamper ASAR with same version 2.0.0 + matching EXE hash -> UnknownModified!
+        let _ = fs::write(target_s.exe_path.as_ref().unwrap(), orig_exe_bytes);
+        let _ = setup_synthetic_app(&app_signed, "2.0.0", "const s = 'THIRD_PARTY';", &[2, 2]);
+        let cls_unk = classify_install_baseline(&target_s, &lock.backups_dir(), &sig_fail).unwrap();
+        assert_eq!(cls_unk.state, InstallBaselineState::UnknownModified);
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// P2-2 regression: initial `PREPARING` `tx-journal.json` is written BEFORE `preimages/`,
+/// and any orphan `tx/<id>/` missing `tx-journal.json` is surfaced & blocks new mutations.
+#[test]
+fn preparing_journal_precedes_preimages_and_orphan_tx_dir_blocks_new_writes() {
+    let base = std::env::temp_dir().join("cca_p2_journal_order_and_orphan_test");
+    let _ = fs::remove_dir_all(&base);
+    let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+    let audit = TestAuditSink::default();
+    let sig = MockSigVerifier(CodeSignatureStatus::UnsignedOrUnverified);
+    let app = base.join("app");
+    let target = setup_synthetic_app(&app, "1.0.0", "const s = 'Hello';", &[1, 2]);
+    let orig_snap = snapshot_dir_sha256(&app, false).unwrap();
+
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", b"const s = 'Hi';".to_vec());
+
+    // 1. Crash right after writing `PREPARING` journal, BEFORE `preimages/`!
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "tx-first-jrn", "localize")
+            .unwrap();
+        let err = execute_versioned_asar_patch(
+            &lock,
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-first-jrn",
+            "community",
+            "crash before preimages",
+            &sig,
+            &audit,
+            CrashPoint::AfterPreparingJournalBeforePreimages,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("AfterPreparingJournalBeforePreimages"));
+
+        // Journal MUST exist while preimages dir MUST NOT exist yet!
+        assert!(journal_file_path(&lock.tx_dir(), "tx-first-jrn").is_file());
+        assert!(!lock
+            .tx_dir()
+            .join("tx-first-jrn")
+            .join("preimages")
+            .exists());
+
+        // Recovering this PREPARING journal cleanly rolls back without needing preimages!
+        let rec = recover_journal_under_lock(
+            &lock,
+            "tx-first-jrn",
+            &audit,
+            &|_| Ok(()),
+            CrashPoint::None,
+        )
+        .unwrap();
+        assert_eq!(rec.final_state, TxState::RolledBack);
+        assert_eq!(orig_snap, snapshot_dir_sha256(&app, false).unwrap());
+    }
+
+    // 2. Plant an orphan `tx/orphan-dir/preimages/00.pre` with NO `tx-journal.json`!
+    let (_, state_dir) = shared.install_dir_for(&app).unwrap();
+    let orphan_pre = state_dir.join("tx").join("orphan-dir").join("preimages");
+    fs::create_dir_all(&orphan_pre).unwrap();
+    fs::write(orphan_pre.join("00_primary_asar.pre"), b"orphan-data").unwrap();
+
+    // Phase A read-only discovery MUST surface it as blocked (never silently skip!).
+    let pending = discover_pending_journals_readonly(&state_dir).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].tx_id, "orphan-dir");
+    assert_eq!(pending[0].state, TxState::RecoveryBlockedExternalChange);
+
+    // Lock-inner inspection MUST block new writes until manually resolved!
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "tx-blocked", "localize")
+            .unwrap();
+        let err = execute_versioned_asar_patch(
+            &lock,
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-blocked",
+            "community",
+            "should block on orphan",
+            &sig,
+            &audit,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            InstallStateError::UnresolvedTransaction { .. }
+        ));
+
+        let resolved = resolve_blocked_journal_manually_under_lock(
+            &lock,
+            "orphan-dir",
+            "verified and cleaned orphan dir",
+            &audit,
+        )
+        .unwrap();
+        assert_eq!(resolved.state, TxState::ResolvedManually);
+        assert!(resolved.temp_cleaned);
+        assert!(!orphan_pre.exists());
+    }
+    assert!(discover_pending_journals_readonly(&state_dir)
+        .unwrap()
+        .is_empty());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// P2-1 regression: when temp/preimage deletion fails (e.g. locked file handle on Windows),
+/// `temp_cleaned` MUST remain `false` and retry cleanly once the lock is released.
+#[cfg(target_os = "windows")]
+#[test]
+fn cleanup_failure_keeps_temp_cleaned_false_and_retries_after_unlock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let base = std::env::temp_dir().join("cca_p2_cleanup_lock_retry_test");
+    let _ = fs::remove_dir_all(&base);
+    let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+    let audit = TestAuditSink::default();
+    let sig = MockSigVerifier(CodeSignatureStatus::UnsignedOrUnverified);
+    let app = base.join("app");
+    let target = setup_synthetic_app(&app, "1.0.0", "const s = 'Hello';", &[1, 2]);
+
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", b"const s = 'Patched';".to_vec());
+
+    // Crash right after audit BEFORE cleanup so preimages/ remains on disk.
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "tx-clean-lock", "localize")
+            .unwrap();
+        let err = execute_versioned_asar_patch(
+            &lock,
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-clean-lock",
+            "community",
+            "after audit crash",
+            &sig,
+            &audit,
+            CrashPoint::AfterAuditBeforeCleanup,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("AfterAuditBeforeCleanup"));
+    }
+
+    let (_, state_dir) = shared.install_dir_for(&app).unwrap();
+    let preimage_path = preimage_file_path(
+        &state_dir.join("tx"),
+        "tx-clean-lock",
+        "00_primary_asar.pre",
+    );
+    assert!(preimage_path.is_file());
+
+    // Hold an exclusive Windows file handle (share_mode = 0) preventing deletion!
+    let locked_handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&preimage_path)
+        .unwrap();
+
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "retry-1", "inspect")
+            .unwrap();
+        // Cleanup MUST fail (NOT silently set temp_cleaned = true!).
+        let res = reread_and_finalize_under_lock(&lock, &audit);
+        assert!(
+            res.is_err(),
+            "expected cleanup failure while preimage handle is exclusively locked"
+        );
+
+        let jrn: TxJournal = serde_json::from_slice(
+            &fs::read(journal_file_path(&lock.tx_dir(), "tx-clean-lock")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !jrn.temp_cleaned,
+            "temp_cleaned MUST stay false when cleanup failed"
+        );
+        assert!(preimage_path.is_file());
+    }
+
+    // Pending discovery MUST still report this journal so cleanup retries later.
+    assert_eq!(
+        discover_pending_journals_readonly(&state_dir)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Release exclusive handle -> next startup finalizes cleanup cleanly!
+    drop(locked_handle);
+    {
+        let lock = shared
+            .try_acquire_lock(&app, "community", "retry-2", "inspect")
+            .unwrap();
+        let summary = reread_and_finalize_under_lock(&lock, &audit).unwrap();
+        assert_eq!(summary.finalized_terminal_tx_ids, vec!["tx-clean-lock"]);
+
+        let jrn: TxJournal = serde_json::from_slice(
+            &fs::read(journal_file_path(&lock.tx_dir(), "tx-clean-lock")).unwrap(),
+        )
+        .unwrap();
+        assert!(jrn.temp_cleaned);
+        assert!(!preimage_path.exists());
+    }
+    assert!(discover_pending_journals_readonly(&state_dir)
+        .unwrap()
+        .is_empty());
+
+    let _ = fs::remove_dir_all(&base);
+}

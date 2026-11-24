@@ -1,0 +1,306 @@
+//! Native system installer intent journal and post-crash actual-version reconciliation.
+//!
+//! Before invoking an external OS installer (`.exe` / `.msi` / `.dmg`), persists a durable
+//! `native-intent.json` recording `product_id`, `expected_version`, and `installer_sha256`.
+//! If CCA crashes or loses the installer's exit status, the next run queries the OS for the
+//! actually installed version FIRST — never blindly relaunching an installer that already
+//! succeeded (Suite E-#4).
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tx_engine::{
+    file_sha256_hex, retry_transient_fs, validate_id, write_atomic_json, AuditRecord, AuditSink,
+    SharedStateRoot, TargetLockGuard,
+};
+
+use crate::manifest::{CatalogAppKind, InstallerKind, ManifestProvenance};
+use crate::records::{
+    get_managed_install, upsert_managed_install, verify_managed_install_binding,
+    ManagedInstallRecord,
+};
+use crate::{InstallerError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeExecOutcome {
+    Succeeded,
+    Failed(i32),
+    /// Simulates process crash or broken handle where exit status was lost after launching.
+    LostExitStatus,
+}
+
+/// Injectable driver for system installers / uninstallers (testable without real OS installers).
+pub trait NativeInstallerDriver {
+    fn query_installed_version(&self, product_id: &str) -> Result<Option<String>>;
+    fn run_installer(
+        &self,
+        installer_path: &Path,
+        product_id: &str,
+        expected_version: &str,
+    ) -> Result<NativeExecOutcome>;
+    fn run_uninstaller(&self, product_id: &str) -> Result<NativeExecOutcome>;
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum NativeIntentState {
+    Pending,
+    Completed,
+    NeedsManualReview,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeInstallerIntent {
+    pub schema_version: u32,
+    pub tx_id: String,
+    pub install_id: String,
+    pub app_id: String,
+    pub product_id: String,
+    pub expected_version: String,
+    pub installer_sha256: String,
+    pub provenance: ManifestProvenance,
+    pub state: NativeIntentState,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeInstallResolution {
+    InstalledFresh {
+        version: String,
+        invoked_installer: bool,
+    },
+    ReconciledAlreadyInstalled {
+        version: String,
+        invoked_installer: bool,
+    },
+}
+
+fn intent_file_path(lock: &TargetLockGuard) -> PathBuf {
+    lock.install_state_dir().join("native-intent.json")
+}
+
+fn product_lock_anchor(shared: &SharedStateRoot, product_id: &str) -> PathBuf {
+    shared.base_dir().join("native-products").join(product_id)
+}
+
+fn persist_native_completion(
+    shared: &SharedStateRoot,
+    lock: &TargetLockGuard,
+    intent: &NativeInstallerIntent,
+    audit_sink: &dyn AuditSink,
+    reconciled: bool,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    upsert_managed_install(
+        shared,
+        ManagedInstallRecord {
+            install_id: intent.install_id.clone(),
+            app_id: intent.app_id.clone(),
+            kind: CatalogAppKind::Desktop,
+            scope: "user".into(),
+            install_method: InstallerKind::NativeInstaller,
+            version: intent.expected_version.clone(),
+            artifact_sha256: intent.installer_sha256.clone(),
+            install_root: product_lock_anchor(shared, &intent.product_id),
+            binary_path: None,
+            system_product_id: Some(intent.product_id.clone()),
+            owned_shortcuts: Vec::new(),
+            owned_path_entries: Vec::new(),
+            provenance: intent.provenance.clone(),
+            installed_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )?;
+
+    audit_sink
+        .append_idempotent(AuditRecord {
+            timestamp: now,
+            app: intent.app_id.clone(),
+            action: "native-app-install".into(),
+            tx_id: Some(intent.tx_id.clone()),
+            root_id: Some(lock.root_id().to_string()),
+            target_path: format!("system-product://{}", intent.product_id),
+            before_sha256: None,
+            after_sha256: Some(intent.installer_sha256.clone()),
+            backup_path: None,
+            files: vec![],
+            note: if reconciled {
+                format!(
+                    "系统安装程序上次退出状态丢失，重启核对实际安装版本已为 {}，未重复启动安装程序",
+                    intent.expected_version
+                )
+            } else {
+                format!("系统安装程序已完成版本 {} 安装", intent.expected_version)
+            },
+        })
+        .map_err(InstallerError::PreconditionFailed)?;
+    Ok(())
+}
+
+/// Execute or recover a system native installer under an exclusive product lock.
+/// If a prior attempt left `native-intent.json` in `Pending`, queries `driver.query_installed_version`
+/// FIRST and reconciles without re-running the installer when the expected version is already present!
+#[allow(clippy::too_many_arguments)]
+pub fn run_or_reconcile_native_installer(
+    shared: &SharedStateRoot,
+    install_id: &str,
+    app_id: &str,
+    product_id: &str,
+    expected_version: &str,
+    installer_path: &Path,
+    expected_installer_sha256: &str,
+    provenance: ManifestProvenance,
+    driver: &dyn NativeInstallerDriver,
+    tx_id: &str,
+    flavor_id: &str,
+    audit_sink: &dyn AuditSink,
+) -> Result<NativeInstallResolution> {
+    validate_id(install_id)?;
+    validate_id(product_id)?;
+    validate_id(tx_id)?;
+
+    let anchor = product_lock_anchor(shared, product_id);
+    let lock = shared.try_acquire_lock(&anchor, flavor_id, tx_id, "native-install")?;
+    let intent_path = intent_file_path(&lock);
+
+    // 1. Check any prior unfinished intent FIRST — even if the temporary installer file was
+    //    already deleted after a crash, query the OS version before touching `installer_path`!
+    if intent_path.try_exists()? {
+        let mut prev: NativeInstallerIntent = serde_json::from_slice(&fs::read(&intent_path)?)?;
+        if prev.state == NativeIntentState::Pending {
+            let observed = driver.query_installed_version(&prev.product_id)?;
+            if observed.as_deref() == Some(prev.expected_version.as_str()) {
+                persist_native_completion(shared, &lock, &prev, audit_sink, true)?;
+                prev.state = NativeIntentState::Completed;
+                prev.updated_at = Utc::now().to_rfc3339();
+                write_atomic_json(&intent_path, &prev, &format!("intent-{}", prev.tx_id))?;
+                let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
+                return Ok(NativeInstallResolution::ReconciledAlreadyInstalled {
+                    version: prev.expected_version,
+                    invoked_installer: false,
+                });
+            }
+            if let Some(other_ver) = observed {
+                if other_ver != expected_version {
+                    prev.state = NativeIntentState::NeedsManualReview;
+                    prev.updated_at = Utc::now().to_rfc3339();
+                    write_atomic_json(&intent_path, &prev, &format!("intent-{}", prev.tx_id))?;
+                    return Err(InstallerError::ManualReviewRequired(format!(
+                        "上次安装中断后检测到系统实际版本为 {other_ver}（预期 {}），已暂停重复安装，请人工核对。",
+                        prev.expected_version
+                    )));
+                }
+            }
+            // Observed None -> prior installer did not install; safe to clean stale pending intent and retry.
+            let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
+        } else if prev.state == NativeIntentState::Completed {
+            // P2-B: Crash occurred right after marking `Completed` and BEFORE deleting `native-intent.json`.
+            // Query OS version & ensure record/audit completion FIRST — ONLY delete `native-intent.json`
+            // AFTER reconciliation succeeds, so a transient OS query failure never loses the Completed marker!
+            if prev.expected_version == expected_version {
+                let observed = driver.query_installed_version(&prev.product_id)?;
+                if observed.as_deref() == Some(expected_version) {
+                    match get_managed_install(shared, &prev.install_id)? {
+                        None => persist_native_completion(shared, &lock, &prev, audit_sink, true)?,
+                        Some(_) => verify_managed_install_binding(
+                            shared,
+                            &prev.install_id,
+                            &prev.app_id,
+                            CatalogAppKind::Desktop,
+                            InstallerKind::NativeInstaller,
+                            &product_lock_anchor(shared, &prev.product_id),
+                            None,
+                            Some(prev.product_id.as_str()),
+                        )?,
+                    }
+                    let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
+                    return Ok(NativeInstallResolution::ReconciledAlreadyInstalled {
+                        version: prev.expected_version,
+                        invoked_installer: false,
+                    });
+                }
+            }
+            let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
+        } else if prev.state == NativeIntentState::NeedsManualReview {
+            return Err(InstallerError::ManualReviewRequired(
+                "存在待人工核对的历史原生安装记录，已拒绝盲目重试。".into(),
+            ));
+        }
+    }
+
+    // Reject reusing an existing `install_id` already bound to a different product or app.
+    verify_managed_install_binding(
+        shared,
+        install_id,
+        app_id,
+        CatalogAppKind::Desktop,
+        InstallerKind::NativeInstaller,
+        &anchor,
+        None,
+        Some(product_id),
+    )?;
+
+    // 2. Verify installer digest only when we actually need to invoke the external installer.
+    let actual_sha = file_sha256_hex(installer_path)?;
+    if !actual_sha.eq_ignore_ascii_case(expected_installer_sha256) {
+        return Err(InstallerError::IntegrityMismatch(format!(
+            "系统安装包 SHA-256 不一致：期望 {expected_installer_sha256}，实际 {actual_sha}"
+        )));
+    }
+
+    // 2. Persist durable `Pending` intent BEFORE invoking external installer.
+    let now = Utc::now().to_rfc3339();
+    let mut intent = NativeInstallerIntent {
+        schema_version: 1,
+        tx_id: tx_id.to_string(),
+        install_id: install_id.to_string(),
+        app_id: app_id.to_string(),
+        product_id: product_id.to_string(),
+        expected_version: expected_version.to_string(),
+        installer_sha256: actual_sha,
+        provenance,
+        state: NativeIntentState::Pending,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    write_atomic_json(&intent_path, &intent, &format!("intent-{tx_id}"))?;
+
+    match driver.run_installer(installer_path, product_id, expected_version)? {
+        NativeExecOutcome::Succeeded => {
+            let observed = driver.query_installed_version(product_id)?;
+            if observed.as_deref() != Some(expected_version) {
+                intent.state = NativeIntentState::NeedsManualReview;
+                intent.updated_at = Utc::now().to_rfc3339();
+                write_atomic_json(&intent_path, &intent, &format!("intent-{tx_id}"))?;
+                return Err(InstallerError::ManualReviewRequired(format!(
+                    "系统安装程序返回成功，但查询系统实际版本为 {:?}（预期 {expected_version}）。",
+                    observed
+                )));
+            }
+            persist_native_completion(shared, &lock, &intent, audit_sink, false)?;
+            let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
+            Ok(NativeInstallResolution::InstalledFresh {
+                version: expected_version.to_string(),
+                invoked_installer: true,
+            })
+        }
+        NativeExecOutcome::Failed(code) => {
+            let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
+            Err(InstallerError::PreconditionFailed(format!(
+                "系统安装程序执行失败（退出码 {code}）"
+            )))
+        }
+        NativeExecOutcome::LostExitStatus => {
+            // Keep durable `Pending` intent on disk so next run queries actual version first!
+            Err(InstallerError::ManualReviewRequired(
+                "系统安装程序退出状态丢失；已保留意图记录，重启后将先核对实际安装版本再决定后续动作。".into(),
+            ))
+        }
+    }
+}

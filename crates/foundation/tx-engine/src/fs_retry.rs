@@ -1,0 +1,309 @@
+//! Transient Windows filesystem lock retries (Win32 5/32/33), single-syscall atomic
+//! file replacement (`ReplaceFileW` / `MoveFileExW` on Windows, `rename` on Unix),
+//! and durable atomic JSON persistence.
+//!
+//! Inspired by `Wangnov/Codex-App-Manager` (MIT) backoff policy.
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use serde::Serialize;
+
+/// 8-tier backoff delays (ms) for transient Windows Defender / handle locks (Win32 5/32/33).
+pub const WINDOWS_FS_RETRY_DELAYS_MS: [u64; 8] = [50, 100, 200, 400, 800, 1_600, 2_500, 5_000];
+
+/// Returns `true` when an `io::Error` represents a transient Windows sharing/access lock
+/// (ERROR_ACCESS_DENIED=5, ERROR_SHARING_VIOLATION=32, ERROR_LOCK_VIOLATION=33).
+pub fn is_transient_windows_fs_error(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Retry an I/O closure across transient Windows file-lock errors using exponential backoff.
+pub fn retry_transient_fs<T, F>(mut op: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    retry_transient_fs_with_delays(&WINDOWS_FS_RETRY_DELAYS_MS, &mut op)
+}
+
+/// Retry helper with injectable backoff schedule (for fast deterministic tests).
+pub fn retry_transient_fs_with_delays<T, F>(delays_ms: &[u64], mut op: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_transient_windows_fs_error(&err) && attempt < delays_ms.len() => {
+                if delays_ms[attempt] > 0 {
+                    thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                }
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Construct a `tx_id`-scoped sibling path (`<target>.cca.<tx_id>.<ext>`).
+pub fn tx_scoped_sibling_path(target: &Path, tx_id: &str, ext: &str) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(format!(".cca.{tx_id}.{ext}"));
+    PathBuf::from(os)
+}
+
+/// Write raw bytes to `path` and flush OS file buffers (`sync_all`) so power loss
+/// cannot leave truncated data in a staged artifact or WAL journal.
+pub fn write_synced_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        create_synced_directories(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = retry_transient_fs(|| options.open(path))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    sync_parent(path)
+}
+
+/// Persist every newly created directory entry in its parent before relying on children.
+pub fn create_synced_directories(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if dir.as_os_str().is_empty() || dir.is_dir() {
+            return Ok(());
+        }
+        if let Some(parent) = dir.parent() {
+            create_synced_directories(parent)?;
+        }
+        match fs::create_dir(dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => (),
+            Err(e) => return Err(e),
+        }
+        sync_parent(dir)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(dir)
+}
+
+pub fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod win32_atomic {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(
+            lp_replaced_file_name: *const u16,
+            lp_replacement_file_name: *const u16,
+            lp_backup_file_name: *const u16,
+            dw_replace_flags: u32,
+            lp_exclude: *mut c_void,
+            lp_reserved: *mut c_void,
+        ) -> i32;
+
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    fn to_wide_null(path: &Path) -> Vec<u16> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        wide
+    }
+
+    /// Single-call atomic replacement on Windows NTFS without ever creating a gap where
+    /// `dst` does not exist on disk:
+    /// - When `dst` exists: calls `ReplaceFileW` (single kernel replacement preserving ACLs & metadata).
+    /// - When the target is missing: publish without replacing a concurrent creator.
+    pub fn atomic_replace(src_tmp: &Path, dst: &Path) -> io::Result<()> {
+        let src_w = to_wide_null(src_tmp);
+        let dst_w = to_wide_null(dst);
+
+        if dst.exists() {
+            // SAFETY: Both pointers are valid null-terminated UTF-16 buffers living across the call.
+            let ok = unsafe {
+                ReplaceFileW(
+                    dst_w.as_ptr(),
+                    src_w.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            return Err(io::Error::last_os_error());
+        }
+        move_new(src_tmp, dst)
+    }
+
+    pub fn move_new(src_tmp: &Path, dst: &Path) -> io::Result<()> {
+        let src_w = to_wide_null(src_tmp);
+        let dst_w = to_wide_null(dst);
+        // SAFETY: Both pointers are valid null-terminated UTF-16 buffers living across the call.
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+/// Atomically replace `dst` with staged sibling `src_tmp` in a single OS operation so
+/// crashing at any point NEVER leaves `dst` missing from disk.
+/// - Windows: `ReplaceFileW` / `MoveFileExW(MOVEFILE_WRITE_THROUGH)`
+///   wrapped in Win32 `5/32/33` backoff retry.
+/// - Unix/macOS: atomic `rename(2)`.
+pub fn atomic_replace_file_with_tx_id(src_tmp: &Path, dst: &Path, _tx_id: &str) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        retry_transient_fs(|| win32_atomic::atomic_replace(src_tmp, dst))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(unix)]
+        match fs::metadata(dst) {
+            Ok(meta) => {
+                let staged = std::fs::File::open(src_tmp)?;
+                staged.set_permissions(meta.permissions())?;
+                staged.sync_all()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        retry_transient_fs(|| fs::rename(src_tmp, dst))?;
+        sync_parent(dst)
+    }
+}
+
+/// Publish an immutable sibling without replacing a file another caller already installed.
+pub fn publish_new(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return retry_transient_fs(|| win32_atomic::move_new(src, dst));
+
+    #[cfg(not(windows))]
+    {
+        fs::hard_link(src, dst)?;
+        sync_parent(dst)
+    }
+}
+
+/// Durable atomic JSON writer (`write_synced_bytes` to `<path>.cca.<tag>.tmp` then single-op atomic swap).
+pub fn write_atomic_json<T: Serialize>(path: &Path, value: &T, tag: &str) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let tmp = tx_scoped_sibling_path(path, tag, "tmp");
+    // Unlink a previous crashed writer's staging name rather than truncating its inode.
+    match retry_transient_fs(|| fs::remove_file(&tmp)) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    write_synced_bytes(&tmp, &bytes)?;
+    if let Err(err) = atomic_replace_file_with_tx_id(&tmp, path, tag) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_replacement_keeps_launcher_mode_and_stages_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cca-fs-mode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("launcher");
+        let staged = dir.join("staged");
+        fs::write(&existing, b"old").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o751)).unwrap();
+        write_synced_bytes(&staged, b"new").unwrap();
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        atomic_replace_file_with_tx_id(&staged, &existing, "tx-perm").unwrap();
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_succeeds_after_transient_win32_lock_errors() {
+        let mut calls = 0usize;
+        let result = retry_transient_fs_with_delays(&[0, 0, 0], || {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::from_raw_os_error(32))
+            } else {
+                Ok("ok")
+            }
+        });
+        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn atomic_replace_replaces_existing_and_creates_new_without_prev_gap() {
+        let dir = std::env::temp_dir().join("cca_m1_fs_retry_atomic_win32_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: dst does not exist yet
+        let new_dst = dir.join("brand_new.bin");
+        let tmp1 = tx_scoped_sibling_path(&new_dst, "tx-1", "tmp");
+        write_synced_bytes(&tmp1, b"created-content").unwrap();
+        atomic_replace_file_with_tx_id(&tmp1, &new_dst, "tx-1").unwrap();
+        assert_eq!(fs::read(&new_dst).unwrap(), b"created-content");
+        assert!(!tmp1.exists());
+
+        // Case 2: dst already exists (single kernel ReplaceFileW swap, no `.prev` file created)
+        let tmp2 = tx_scoped_sibling_path(&new_dst, "tx-2", "tmp");
+        write_synced_bytes(&tmp2, b"replaced-content").unwrap();
+        atomic_replace_file_with_tx_id(&tmp2, &new_dst, "tx-2").unwrap();
+        assert_eq!(fs::read(&new_dst).unwrap(), b"replaced-content");
+        assert!(!tmp2.exists());
+        assert!(!tx_scoped_sibling_path(&new_dst, "tx-2", "prev").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,33 @@
+interface WorkbenchHeaderProps {
+  privacyMode: boolean;
+  scanning: boolean;
+  onTogglePrivacy: () => void;
+  onRescan: () => void;
+}
+
+export function WorkbenchHeader({ privacyMode, scanning, onTogglePrivacy, onRescan }: WorkbenchHeaderProps) {
+  return (
+    <header className="topbar">
+      <div>
+        <h1 className="brand-title">
+          CCA-App-Manager
+          <span className="license-pill">AGPL-3.0-only · 开源可审计</span>
+        </h1>
+        <p className="brand-sub">
+          Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无遥测上报，所有文件改动均留存 SHA-256 记录）
+        </p>
+      </div>
+      <div className="topbar-actions">
+        <button
+          className={`btn ${privacyMode ? "btn-privacy-on" : ""}`}
+          onClick={onTogglePrivacy}
+        >
+          {privacyMode ? "隐私模式：已开启" : "隐私模式：已关闭"}
+        </button>
+        <button className="btn btn-primary" onClick={onRescan} disabled={scanning}>
+          {scanning ? "正在扫描…" : "重新扫描本机"}
+        </button>
+      </div>
+    </header>
+  );
+}

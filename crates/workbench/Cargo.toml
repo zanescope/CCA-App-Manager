@@ -1,0 +1,22 @@
+[package]
+name = "workbench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runtime-independent application orchestration, safety guards, installation scanning, and durable audit storage."
+
+[dependencies]
+adapter-antigravity = { path = "../adapters/antigravity" }
+adapter-claude = { path = "../adapters/claude" }
+adapter-codex = { path = "../adapters/codex" }
+asar-core = { path = "../foundation/asar-core" }
+electron-state = { path = "../engines/electron-state" }
+i18n-pack = { path = "../foundation/i18n-pack" }
+installer = { path = "../engines/installer" }
+tx-engine = { path = "../foundation/tx-engine" }
+verifier = { path = "../engines/verifier" }
+chrono.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true

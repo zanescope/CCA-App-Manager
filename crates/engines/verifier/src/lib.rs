@@ -1,0 +1,913 @@
+//! Pure-Rust read-only API endpoint and model verification engine (Layer 0).
+//!
+//! Security & correctness invariants:
+//! - Remote endpoints MUST use `https://`; plaintext `http://` is permitted strictly for
+//!   local loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) so API keys are never transmitted
+//!   unencrypted over remote networks.
+//! - Default redirect policy is `Policy::none()` so `x-api-key`, `x-goog-api-key`, and
+//!   `Authorization` headers are NEVER leaked to cross-origin redirect targets.
+//! - Optional `RedirectMode::SameHttpsOrigin` permits only strictly identical HTTPS origins.
+//! - Gemini native keys are sent exclusively via `x-goog-api-key` header (never URL `?key=`).
+//! - Redirect locations and upstream error details are sanitized (stripping credentials/query/fragment
+//!   and scrubbing the submitted API key) before inclusion in reports.
+//! - Response body read errors / truncated transfers are never swallowed as empty strings.
+//! - HTTP 2xx alone is never equated with success; every protocol validates strict JSON schema
+//!   and reports three-dimensional evidence (`network_reachable`, `response_schema_valid`, `auth_evidence`).
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::time::{Duration, Instant};
+
+use reqwest::header::{CONTENT_TYPE, LOCATION};
+use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
+
+#[derive(Debug, thiserror::Error)]
+pub enum VerifierError {
+    #[error("接口地址格式无效：{0}")]
+    InvalidUrl(String),
+    #[error("API Key 不能为空")]
+    EmptyApiKey,
+    #[error("网络请求失败：{0}")]
+    Http(#[from] reqwest::Error),
+}
+
+pub type Result<T> = std::result::Result<T, VerifierError>;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApiProtocol {
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RedirectMode {
+    /// Strictly forbid all HTTP 3xx redirects (default).
+    #[default]
+    None,
+    /// Allow up to 3 redirects strictly within the exact same HTTPS scheme, host, and port.
+    SameHttpsOrigin,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthEvidence {
+    ValidModelList,
+    EmptyModelList,
+    AuthRejected,
+    RedirectBlocked,
+    InvalidPayload,
+    HttpError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsCheckReport {
+    pub ok: bool,
+    pub status_code: u16,
+    pub latency_ms: u64,
+    pub endpoint_checked: String,
+    pub requested_url: String,
+    pub final_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    pub network_reachable: bool,
+    pub response_schema_valid: bool,
+    pub auth_evidence: AuthEvidence,
+    pub model_count: usize,
+    pub sample_models: Vec<String>,
+    pub message: String,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
+fn validate_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|e| VerifierError::InvalidUrl(e.to_string()))?;
+    let Some(host) = parsed.host_str() else {
+        return Err(VerifierError::InvalidUrl("缺少有效的主机名".into()));
+    };
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(host) => {}
+        "http" => {
+            return Err(VerifierError::InvalidUrl(
+                "为防止 API Key 明文传输泄露，远程接口仅支持 https://（仅本机回环地址 127.0.0.1 / localhost / [::1] 允许 http://）".into(),
+            ));
+        }
+        _ => {
+            return Err(VerifierError::InvalidUrl(
+                "仅支持 https（或本机回环 http）协议".into(),
+            ));
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(VerifierError::InvalidUrl(
+            "接口根地址不得内嵌用户名或密码".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(VerifierError::InvalidUrl(
+            "接口根地址不得包含查询参数或锚点（密钥仅通过请求头传递）".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Normalize base URL for OpenAI / Codex compatible endpoints (ensures trailing `/v1`).
+pub fn normalize_openai_base(raw: &str) -> Result<String> {
+    let trimmed = validate_base_url(raw)?;
+    if trimmed.ends_with("/v1") {
+        Ok(trimmed)
+    } else {
+        Ok(format!("{trimmed}/v1"))
+    }
+}
+
+/// Normalize base URL for Anthropic / Claude compatible endpoints (strips trailing `/v1`).
+pub fn normalize_anthropic_base(raw: &str) -> Result<String> {
+    let trimmed = validate_base_url(raw)?;
+    Ok(trimmed
+        .strip_suffix("/v1")
+        .unwrap_or(&trimmed)
+        .trim_end_matches('/')
+        .to_string())
+}
+
+/// Normalize base URL for Gemini native endpoints (ensures trailing `/v1beta`).
+pub fn normalize_gemini_base(raw: &str) -> Result<String> {
+    let trimmed = validate_base_url(raw)?;
+    if trimmed.ends_with("/v1beta") {
+        Ok(trimmed)
+    } else {
+        let stripped = trimmed
+            .strip_suffix("/v1")
+            .unwrap_or(&trimmed)
+            .trim_end_matches('/');
+        Ok(format!("{stripped}/v1beta"))
+    }
+}
+
+fn build_redirect_policy(mode: RedirectMode) -> Policy {
+    match mode {
+        RedirectMode::None => Policy::none(),
+        RedirectMode::SameHttpsOrigin => Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 {
+                return attempt.stop();
+            }
+            let Some(prev) = attempt.previous().last() else {
+                return attempt.stop();
+            };
+            let next = attempt.url();
+            let same_https_origin = prev.scheme() == "https"
+                && next.scheme() == "https"
+                && prev.host_str().is_some()
+                && prev.host_str() == next.host_str()
+                && prev.port_or_known_default() == next.port_or_known_default();
+            if same_https_origin {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }),
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+/// Strip userinfo, query parameters, fragments, and any echoed API key from a redirect Location.
+fn sanitize_location_for_display(raw_location: &str, base: &Url, secret: &str) -> String {
+    let candidate = if let Ok(mut parsed) = base.join(raw_location.trim()) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        parsed.to_string()
+    } else {
+        raw_location
+            .trim()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let scrubbed = if !secret.is_empty() {
+        candidate.replace(secret, "***")
+    } else {
+        candidate
+    };
+    truncate_chars(&scrubbed, 160)
+}
+
+/// Scrub the active API key and strip query/fragment/userinfo from any embedded URLs
+/// in upstream error text before returning it to UI or audit logs.
+fn scrub_error_detail(raw: &str, secret: &str) -> String {
+    let mut sanitized = if !secret.is_empty() {
+        raw.replace(secret, "***")
+    } else {
+        raw.to_string()
+    };
+    // Strip query/userinfo from any embedded http(s):// tokens in upstream error messages.
+    let mut out = String::with_capacity(sanitized.len());
+    for (idx, token) in sanitized.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if token.starts_with("http://") || token.starts_with("https://") {
+            if let Ok(mut u) =
+                Url::parse(token.trim_end_matches(|c: char| {
+                    matches!(c, ',' | '.' | ';' | ')' | ']' | '"' | '\'')
+                }))
+            {
+                let _ = u.set_username("");
+                let _ = u.set_password(None);
+                u.set_query(None);
+                u.set_fragment(None);
+                out.push_str(u.as_str());
+            } else {
+                out.push_str(token.split(['?', '#']).next().unwrap_or(token));
+            }
+        } else {
+            out.push_str(token);
+        }
+    }
+    sanitized = out;
+    truncate_chars(&sanitized, 160)
+}
+
+fn extract_error_detail(json: &Value) -> Option<String> {
+    if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
+        if let Some(msg) = err.as_str() {
+            return Some(msg.to_string());
+        }
+        if let Some(msg) = err.get("message").and_then(Value::as_str) {
+            return Some(msg.to_string());
+        }
+        return Some(err.to_string());
+    }
+    if json.get("type").and_then(Value::as_str) == Some("error") {
+        return Some("响应包含顶层 type=\"error\" 标记".into());
+    }
+    None
+}
+
+fn parse_protocol_models(
+    protocol: ApiProtocol,
+    bytes: &[u8],
+    secret: &str,
+) -> std::result::Result<(usize, Vec<String>), String> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| "响应内容不是有效的 UTF-8 文本".to_string())?;
+    let json: Value = serde_json::from_str(text)
+        .map_err(|e| format!("响应体不是合法的 JSON（可能返回了网页或内容被截断）：{e}"))?;
+    let Some(obj) = json.as_object() else {
+        return Err("响应 JSON 顶层必须是对象".into());
+    };
+    if let Some(err_detail) = extract_error_detail(&json) {
+        let safe_detail = scrub_error_detail(&err_detail, secret);
+        return Err(format!("响应体包含错误字段：{safe_detail}"));
+    }
+
+    let (array_key, item_key) = match protocol {
+        ApiProtocol::OpenAi | ApiProtocol::Anthropic => ("data", "id"),
+        ApiProtocol::Gemini => ("models", "name"),
+    };
+
+    let Some(arr) = obj.get(array_key).and_then(Value::as_array) else {
+        return Err(format!("响应缺少符合协议要求的 `{array_key}` 数组字段"));
+    };
+
+    let mut sample_models = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(model_id) = item
+            .get(item_key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(format!(
+                "响应 `{array_key}[{idx}]` 缺少非空字符串 `{item_key}` 字段"
+            ));
+        };
+        if sample_models.len() < 12 {
+            sample_models.push(scrub_error_detail(model_id, secret));
+        }
+    }
+
+    Ok((arr.len(), sample_models))
+}
+
+/// Zero-cost Layer 0 endpoint connectivity and response-structure check using the safe default
+/// policy (`RedirectMode::None`).
+pub async fn verify_models_zero_cost(
+    raw_base_url: &str,
+    api_key: &str,
+    protocol: ApiProtocol,
+) -> Result<ModelsCheckReport> {
+    verify_models_zero_cost_with_redirect_mode(raw_base_url, api_key, protocol, RedirectMode::None)
+        .await
+}
+
+/// Zero-cost Layer 0 endpoint check with an explicit redirect policy.
+pub async fn verify_models_zero_cost_with_redirect_mode(
+    raw_base_url: &str,
+    api_key: &str,
+    protocol: ApiProtocol,
+    redirect_mode: RedirectMode,
+) -> Result<ModelsCheckReport> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(VerifierError::EmptyApiKey);
+    }
+
+    let requested_url = match protocol {
+        ApiProtocol::OpenAi => format!("{}/models", normalize_openai_base(raw_base_url)?),
+        ApiProtocol::Anthropic => format!("{}/v1/models", normalize_anthropic_base(raw_base_url)?),
+        ApiProtocol::Gemini => format!("{}/models", normalize_gemini_base(raw_base_url)?),
+    };
+
+    let parsed_requested =
+        Url::parse(&requested_url).map_err(|e| VerifierError::InvalidUrl(e.to_string()))?;
+    let is_loopback = parsed_requested.host_str().is_some_and(is_loopback_host);
+    let mut client_builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(build_redirect_policy(redirect_mode))
+        .user_agent("CCA-App-Manager/0.1.0");
+    if is_loopback {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = client_builder.build()?;
+
+    let mut req = client.get(&requested_url);
+    req = match protocol {
+        ApiProtocol::OpenAi => req.bearer_auth(key),
+        ApiProtocol::Anthropic => req
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01"),
+        ApiProtocol::Gemini => req.header("x-goog-api-key", key),
+    };
+
+    let started = Instant::now();
+    let resp = req.send().await?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status();
+    let status_code = status.as_u16();
+    let final_url = resp.url().to_string();
+    let redirect_location = resp
+        .headers()
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|loc| sanitize_location_for_display(loc, &parsed_requested, key));
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    if status.is_redirection() {
+        let loc_display = redirect_location.as_deref().unwrap_or("未提供 Location");
+        let message = format!(
+            "接口返回 HTTP {status_code} 重定向（目标：{loc_display}），已拦截跳转以防 API Key 泄露给第三方主机（耗时 {latency_ms} ms）。"
+        );
+        return Ok(ModelsCheckReport {
+            ok: false,
+            status_code,
+            latency_ms,
+            endpoint_checked: requested_url.clone(),
+            requested_url,
+            final_url,
+            redirect_location,
+            content_type,
+            network_reachable: true,
+            response_schema_valid: false,
+            auth_evidence: AuthEvidence::RedirectBlocked,
+            model_count: 0,
+            sample_models: Vec::new(),
+            message,
+        });
+    }
+
+    let body_bytes = match resp.bytes().await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let safe_err = scrub_error_detail(&err.to_string(), key);
+            return Ok(ModelsCheckReport {
+                ok: false,
+                status_code,
+                latency_ms,
+                endpoint_checked: requested_url.clone(),
+                requested_url,
+                final_url,
+                redirect_location,
+                content_type,
+                network_reachable: true,
+                response_schema_valid: false,
+                auth_evidence: AuthEvidence::InvalidPayload,
+                model_count: 0,
+                sample_models: Vec::new(),
+                message: format!(
+                    "HTTP {status_code} 响应体读取失败或传输被截断（耗时 {latency_ms} ms）：{safe_err}"
+                ),
+            });
+        }
+    };
+
+    if matches!(status_code, 401 | 403) {
+        return Ok(ModelsCheckReport {
+            ok: false,
+            status_code,
+            latency_ms,
+            endpoint_checked: requested_url.clone(),
+            requested_url,
+            final_url,
+            redirect_location,
+            content_type,
+            network_reachable: true,
+            response_schema_valid: false,
+            auth_evidence: AuthEvidence::AuthRejected,
+            model_count: 0,
+            sample_models: Vec::new(),
+            message: format!(
+                "接口拒绝鉴权（HTTP {status_code}，耗时 {latency_ms} ms）：请检查 API Key、分组权限或协议类型。"
+            ),
+        });
+    }
+
+    if !status.is_success() {
+        return Ok(ModelsCheckReport {
+            ok: false,
+            status_code,
+            latency_ms,
+            endpoint_checked: requested_url.clone(),
+            requested_url,
+            final_url,
+            redirect_location,
+            content_type,
+            network_reachable: true,
+            response_schema_valid: false,
+            auth_evidence: AuthEvidence::HttpError,
+            model_count: 0,
+            sample_models: Vec::new(),
+            message: format!(
+                "接口返回异常状态 HTTP {status_code}（耗时 {latency_ms} ms）：请检查接口地址、服务商状态或网络配置。"
+            ),
+        });
+    }
+
+    match parse_protocol_models(protocol, &body_bytes, key) {
+        Ok((model_count, sample_models)) if model_count > 0 => Ok(ModelsCheckReport {
+            ok: true,
+            status_code,
+            latency_ms,
+            endpoint_checked: requested_url.clone(),
+            requested_url,
+            final_url,
+            redirect_location,
+            content_type,
+            network_reachable: true,
+            response_schema_valid: true,
+            auth_evidence: AuthEvidence::ValidModelList,
+            model_count,
+            sample_models,
+            message: format!(
+                "接口连通且模型清单格式有效：共返回 {model_count} 个可见模型（耗时 {latency_ms} ms）。提示：公开模型列表成功不必然证明对话鉴权或底层模型真实来源。"
+            ),
+        }),
+        Ok((_, sample_models)) => Ok(ModelsCheckReport {
+            ok: false,
+            status_code,
+            latency_ms,
+            endpoint_checked: requested_url.clone(),
+            requested_url,
+            final_url,
+            redirect_location,
+            content_type,
+            network_reachable: true,
+            response_schema_valid: true,
+            auth_evidence: AuthEvidence::EmptyModelList,
+            model_count: 0,
+            sample_models,
+            message: format!(
+                "接口返回 HTTP {status_code} 且格式合法，但可见模型列表为空（耗时 {latency_ms} ms）：请检查密钥可用模型权限或分组配置。"
+            ),
+        }),
+        Err(reason) => Ok(ModelsCheckReport {
+            ok: false,
+            status_code,
+            latency_ms,
+            endpoint_checked: requested_url.clone(),
+            requested_url,
+            final_url,
+            redirect_location,
+            content_type,
+            network_reachable: true,
+            response_schema_valid: false,
+            auth_evidence: AuthEvidence::InvalidPayload,
+            model_count: 0,
+            sample_models: Vec::new(),
+            message: format!(
+                "接口虽返回 HTTP {status_code}，但响应内容未通过协议校验（耗时 {latency_ms} ms）：{reason}"
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use std::thread;
+
+    fn spawn_single_response_server(
+        raw_response: Vec<u8>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                cap_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = stream.write_all(&raw_response);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), captured, handle)
+    }
+
+    #[test]
+    fn url_normalization_enforces_protocol_rules_and_blocks_remote_http() {
+        assert_eq!(
+            normalize_openai_base("https://api.example.com").unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_openai_base("https://api.example.com/v1/").unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_anthropic_base("https://api.example.com/v1/").unwrap(),
+            "https://api.example.com"
+        );
+        assert_eq!(
+            normalize_gemini_base("https://generativelanguage.googleapis.com").unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base("https://generativelanguage.googleapis.com/v1beta/").unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        // Local loopback HTTP is permitted for local runtimes / loopback mock servers.
+        assert_eq!(
+            normalize_openai_base("http://127.0.0.1:11434").unwrap(),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            normalize_anthropic_base("http://localhost:8080/v1").unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_gemini_base("http://[::1]:9000").unwrap(),
+            "http://[::1]:9000/v1beta"
+        );
+        // Remote plaintext HTTP MUST be rejected before any request is sent.
+        assert!(normalize_openai_base("http://api.example.com").is_err());
+        assert!(normalize_anthropic_base("http://10.0.0.5:8080").is_err());
+        assert!(normalize_gemini_base("http://relay.invalid").is_err());
+        assert!(normalize_openai_base("ftp://invalid.example").is_err());
+        assert!(normalize_gemini_base("https://api.example.com?key=secret").is_err());
+        assert!(normalize_anthropic_base("https://user:pass@api.example.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_plaintext_http_is_rejected_for_all_three_protocols_before_network() {
+        for proto in [
+            ApiProtocol::OpenAi,
+            ApiProtocol::Anthropic,
+            ApiProtocol::Gemini,
+        ] {
+            let err = verify_models_zero_cost("http://api.example.com", "sk-plain-secret", proto)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, VerifierError::InvalidUrl(_)),
+                "expected InvalidUrl for remote http on {proto:?}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_is_blocked_for_all_three_protocols_and_sanitizes_location() {
+        let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        sink_listener.set_nonblocking(true).unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&sink_hits);
+        let sink_stop = Arc::new(AtomicUsize::new(0));
+        let stop_clone = Arc::clone(&sink_stop);
+        let sink_handle = thread::spawn(move || {
+            while stop_clone.load(Ordering::SeqCst) == 0 {
+                if let Ok((mut s, _)) = sink_listener.accept() {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let cases = [
+            (
+                ApiProtocol::OpenAi,
+                "sk-openai-secret-111",
+                "authorization: bearer sk-openai-secret-111",
+            ),
+            (
+                ApiProtocol::Anthropic,
+                "sk-ant-secret-999",
+                "x-api-key: sk-ant-secret-999",
+            ),
+            (
+                ApiProtocol::Gemini,
+                "AIza-gemini-secret-777",
+                "x-goog-api-key: aiza-gemini-secret-777",
+            ),
+        ];
+
+        for (proto, secret, expected_header) in cases {
+            let redirect_resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://user:pass@{sink_addr}/steal/{secret}?token=leak123#frag\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let (base_url, reqs, handle) = spawn_single_response_server(redirect_resp.into_bytes());
+            let rep = verify_models_zero_cost(&base_url, secret, proto)
+                .await
+                .unwrap();
+            handle.join().unwrap();
+
+            assert!(!rep.ok, "redirect must fail for {proto:?}");
+            assert_eq!(rep.status_code, 302);
+            assert_eq!(rep.auth_evidence, AuthEvidence::RedirectBlocked);
+            assert!(!rep.response_schema_valid);
+            let loc = rep.redirect_location.as_deref().unwrap();
+            assert!(
+                !loc.contains("token=leak123"),
+                "query leaked in location: {loc}"
+            );
+            assert!(
+                !loc.contains("user:pass"),
+                "userinfo leaked in location: {loc}"
+            );
+            assert!(!loc.contains(secret), "secret leaked in location: {loc}");
+            assert!(
+                !rep.message.contains("token=leak123"),
+                "query leaked in message"
+            );
+            assert!(!rep.message.contains(secret), "secret leaked in message");
+
+            let first_req = reqs.lock().unwrap()[0].to_ascii_lowercase();
+            assert!(
+                first_req.contains(expected_header),
+                "missing expected header on {proto:?}: {first_req}"
+            );
+        }
+
+        sink_stop.store(1, Ordering::SeqCst);
+        sink_handle.join().unwrap();
+        assert_eq!(
+            sink_hits.load(Ordering::SeqCst),
+            0,
+            "redirect sink must NEVER receive any request across OpenAI/Anthropic/Gemini"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_200_html_error_json_echoed_key_and_truncated_body_are_rejected() {
+        // 1. 200 HTML login page
+        let html_body = "<!DOCTYPE html><html><body>Login Required</body></html>";
+        let html_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html_body}",
+            html_body.len()
+        );
+        let (url1, _, h1) = spawn_single_response_server(html_resp.into_bytes());
+        let rep1 = verify_models_zero_cost(&url1, "sk-test", ApiProtocol::OpenAi)
+            .await
+            .unwrap();
+        h1.join().unwrap();
+        assert!(!rep1.ok);
+        assert!(!rep1.response_schema_valid);
+        assert_eq!(rep1.auth_evidence, AuthEvidence::InvalidPayload);
+
+        // 2. 200 JSON error that echoes the user's API key & internal URL with query params
+        let secret_key = "sk-ant-echo-secret-42";
+        let err_body = format!(
+            r#"{{"error":{{"message":"invalid api key {secret_key} at https://internal.gateway.test/auth?sig=secret999"}}}}"#
+        );
+        let err_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+            err_body.len()
+        );
+        let (url2, _, h2) = spawn_single_response_server(err_resp.into_bytes());
+        let rep2 = verify_models_zero_cost(&url2, secret_key, ApiProtocol::Anthropic)
+            .await
+            .unwrap();
+        h2.join().unwrap();
+        assert!(!rep2.ok);
+        assert!(!rep2.response_schema_valid);
+        assert_eq!(rep2.auth_evidence, AuthEvidence::InvalidPayload);
+        assert!(
+            !rep2.message.contains(secret_key),
+            "echoed API key must be scrubbed from message: {}",
+            rep2.message
+        );
+        assert!(
+            !rep2.message.contains("sig=secret999"),
+            "query param in upstream error URL must be stripped: {}",
+            rep2.message
+        );
+
+        // 3. 200 TCP-truncated body (Content-Length 200, actual bytes 22 then socket drops)
+        let trunc_resp =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"gpt-5".to_vec();
+        let (url3, _, h3) = spawn_single_response_server(trunc_resp);
+        let rep3 = verify_models_zero_cost(&url3, "sk-test", ApiProtocol::OpenAi)
+            .await
+            .unwrap();
+        h3.join().unwrap();
+        assert!(!rep3.ok);
+        assert!(!rep3.response_schema_valid);
+        assert_eq!(rep3.auth_evidence, AuthEvidence::InvalidPayload);
+    }
+
+    #[tokio::test]
+    async fn valid_openai_anthropic_and_gemini_model_lists_pass_with_protocol_headers() {
+        // 1. OpenAI (`/v1/models`, `Authorization: Bearer ...`)
+        let openai_body = r#"{"object":"list","data":[{"id":"gpt-5"},{"id":"codex-mini"}]}"#;
+        let openai_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{openai_body}",
+            openai_body.len()
+        );
+        let (u1, req1, h1) = spawn_single_response_server(openai_resp.into_bytes());
+        let r1 = verify_models_zero_cost(&u1, "sk-openai-1", ApiProtocol::OpenAi)
+            .await
+            .unwrap();
+        h1.join().unwrap();
+        assert!(r1.ok);
+        assert!(r1.response_schema_valid);
+        assert_eq!(r1.auth_evidence, AuthEvidence::ValidModelList);
+        assert_eq!(r1.model_count, 2);
+        let raw_openai_req = &req1.lock().unwrap()[0];
+        assert!(raw_openai_req.contains("GET /v1/models "));
+        assert!(raw_openai_req
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-openai-1"));
+
+        // 2. Anthropic (`/v1/models`, `x-api-key` + `anthropic-version: 2023-06-01`)
+        let ant_body = r#"{"data":[{"id":"claude-sonnet-4-6"},{"id":"claude-opus-4-6"}]}"#;
+        let ant_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ant_body}",
+            ant_body.len()
+        );
+        let (u2, req2, h2) = spawn_single_response_server(ant_resp.into_bytes());
+        let r2 = verify_models_zero_cost(&u2, "sk-ant-valid-1", ApiProtocol::Anthropic)
+            .await
+            .unwrap();
+        h2.join().unwrap();
+        assert!(r2.ok);
+        assert!(r2.response_schema_valid);
+        assert_eq!(r2.auth_evidence, AuthEvidence::ValidModelList);
+        assert_eq!(r2.model_count, 2);
+        assert_eq!(r2.sample_models[0], "claude-sonnet-4-6");
+        let raw_ant_req = &req2.lock().unwrap()[0];
+        assert!(raw_ant_req.contains("GET /v1/models "));
+        assert!(raw_ant_req
+            .to_ascii_lowercase()
+            .contains("x-api-key: sk-ant-valid-1"));
+        assert!(raw_ant_req
+            .to_ascii_lowercase()
+            .contains("anthropic-version: 2023-06-01"));
+
+        // 3. Gemini native (`/v1beta/models`, `models[].name`, key ONLY in `x-goog-api-key`)
+        let gemini_body =
+            r#"{"models":[{"name":"models/gemini-2.5-pro"},{"name":"models/gemini-2.5-flash"}]}"#;
+        let gemini_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{gemini_body}",
+            gemini_body.len()
+        );
+        let (u3, req3, h3) = spawn_single_response_server(gemini_resp.into_bytes());
+        let r3 = verify_models_zero_cost(&u3, "AIza-secret-header", ApiProtocol::Gemini)
+            .await
+            .unwrap();
+        h3.join().unwrap();
+        assert!(r3.ok);
+        assert!(r3.response_schema_valid);
+        assert_eq!(r3.auth_evidence, AuthEvidence::ValidModelList);
+        assert_eq!(r3.model_count, 2);
+        assert_eq!(r3.sample_models[0], "models/gemini-2.5-pro");
+        let raw_gemini_req = &req3.lock().unwrap()[0];
+        assert!(raw_gemini_req.contains("GET /v1beta/models "));
+        assert!(!raw_gemini_req.contains("?key="));
+        assert!(raw_gemini_req
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: aiza-secret-header"));
+    }
+
+    #[tokio::test]
+    async fn empty_model_list_401_auth_rejected_and_same_https_origin_blocks_http_redirect() {
+        // 1. 200 with valid JSON but empty model list -> schema valid, ok=false, EmptyModelList
+        let empty_body = r#"{"object":"list","data":[]}"#;
+        let empty_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_body}",
+            empty_body.len()
+        );
+        let (u1, _, h1) = spawn_single_response_server(empty_resp.into_bytes());
+        let r1 = verify_models_zero_cost(&u1, "sk-empty", ApiProtocol::OpenAi)
+            .await
+            .unwrap();
+        h1.join().unwrap();
+        assert!(!r1.ok);
+        assert!(r1.response_schema_valid);
+        assert_eq!(r1.auth_evidence, AuthEvidence::EmptyModelList);
+
+        // 2. 401 -> AuthRejected
+        let auth_resp =
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                .to_vec();
+        let (u2, _, h2) = spawn_single_response_server(auth_resp);
+        let r2 = verify_models_zero_cost(&u2, "sk-bad", ApiProtocol::Anthropic)
+            .await
+            .unwrap();
+        h2.join().unwrap();
+        assert!(!r2.ok);
+        assert_eq!(r2.status_code, 401);
+        assert_eq!(r2.auth_evidence, AuthEvidence::AuthRejected);
+
+        // 3. SameHttpsOrigin policy still blocks non-HTTPS redirect
+        let redir_resp =
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:9/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let (u3, _, h3) = spawn_single_response_server(redir_resp);
+        let r3 = verify_models_zero_cost_with_redirect_mode(
+            &u3,
+            "sk-redir",
+            ApiProtocol::OpenAi,
+            RedirectMode::SameHttpsOrigin,
+        )
+        .await
+        .unwrap();
+        h3.join().unwrap();
+        assert!(!r3.ok);
+        assert_eq!(r3.auth_evidence, AuthEvidence::RedirectBlocked);
+    }
+
+    #[tokio::test]
+    async fn echoed_non_standard_secret_in_sample_models_is_scrubbed_by_backend() {
+        let non_std_secret = "custom_relay_secret_8899";
+        let body = format!(
+            "{{\"data\":[{{\"id\":\"provider/{non_std_secret}/private\"}},{{\"id\":\"gpt-5-codex\"}}]}}"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let (url, _, handle) = spawn_single_response_server(resp);
+        let report = verify_models_zero_cost(&url, non_std_secret, ApiProtocol::OpenAi)
+            .await
+            .unwrap();
+        handle.join().unwrap();
+        assert!(report.ok);
+        assert!(report
+            .sample_models
+            .iter()
+            .all(|m| !m.contains(non_std_secret)));
+        assert!(report.sample_models[0].contains("***"));
+        assert_eq!(report.sample_models[1], "gpt-5-codex");
+    }
+}

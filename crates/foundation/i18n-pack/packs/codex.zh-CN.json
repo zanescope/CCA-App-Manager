@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "app": "codex",
+  "locale": "zh-CN",
+  "packVersion": "0.1.0-builtin",
+  "description": "Codex Desktop 离线基线中文补丁词库（用于补充官方 enable_i18n 未覆盖的原生菜单与壳层文案）",
+  "contentSkipSelectors": [],
+  "entries": [
+    { "key": "menu.new_thread", "source": "New Thread", "target": "新建对话", "scope": "menu", "staticJs": true },
+    { "key": "menu.open_folder", "source": "Open Folder...", "target": "打开文件夹...", "scope": "menu", "staticJs": true },
+    { "key": "menu.check_updates", "source": "Check for Updates...", "target": "检查更新...", "scope": "menu", "staticJs": true },
+    { "key": "menu.quit_codex", "source": "Quit Codex", "target": "退出 Codex", "scope": "menu", "staticJs": true },
+    { "key": "menu.toggle_devtools", "source": "Toggle Developer Tools", "target": "切换开发者工具", "scope": "menu", "staticJs": true },
+    { "key": "menu.actual_size", "source": "Actual Size", "target": "实际大小", "scope": "menu", "staticJs": true },
+    { "key": "menu.zoom_in", "source": "Zoom In", "target": "放大", "scope": "menu", "staticJs": true },
+    { "key": "menu.zoom_out", "source": "Zoom Out", "target": "缩小", "scope": "menu", "staticJs": true },
+    { "key": "ui.approval_policy", "source": "Approval Policy", "target": "审批策略", "scope": "ui", "staticJs": true },
+    { "key": "ui.sandbox_mode", "source": "Sandbox Mode", "target": "沙箱模式", "scope": "ui", "staticJs": true },
+    { "key": "ui.model_provider", "source": "Model Provider", "target": "模型服务商", "scope": "ui", "staticJs": true },
+    { "key": "ui.mcp_servers", "source": "MCP Servers", "target": "MCP 服务", "scope": "ui", "staticJs": true },
+    { "key": "ui.workspace_trust", "source": "Trust this workspace", "target": "信任此工作区", "scope": "ui", "staticJs": true },
+    { "key": "ui.copy_thread_id", "source": "Copy Thread ID", "target": "复制会话 ID", "scope": "ui", "staticJs": true },
+    { "key": "ui.clear_history", "source": "Clear Conversation History", "target": "清空会话历史", "scope": "ui", "staticJs": true },
+    { "key": "ui.reload_window", "source": "Reload Window", "target": "重新加载窗口", "scope": "menu", "staticJs": true }
+  ]
+}

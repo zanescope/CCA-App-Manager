@@ -1,0 +1,218 @@
+import { AllAppsScanReport } from "../../shared/ipc";
+import { maskSensitive } from "../../shared/privacy";
+import { LocalizationController } from "./useLocalization";
+
+interface LocalizationPageProps {
+  scan: AllAppsScanReport | null;
+  privacyMode: boolean;
+  actions: LocalizationController;
+  handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
+}
+
+export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortableClone }: LocalizationPageProps) {
+  const { asarPreview, handleInspectAsar, handleBackup, handleRestore, handleLocalizeCodex } = actions;
+
+  return (
+    <>
+      <div className="grid-3">
+        {/* Codex Card */}
+        <section className="card">
+          <div className="card-header">
+            <h2 className="card-title">Codex Desktop / CLI</h2>
+            <span className={`status-badge ${scan?.codex.detected ? "status-ok" : "status-missing"}`}>
+              {scan?.codex.detected ? `已检测到（${scan.codex.installKind}）` : "未检测到"}
+            </span>
+          </div>
+          <ul className="meta-list">
+            <li>
+              <strong>安装路径：</strong>
+              <span className="mono">{maskSensitive(scan?.codex.installRoot ?? null, privacyMode)}</span>
+            </li>
+            <li>
+              <strong>ASAR 文件：</strong>
+              <span className="mono">{maskSensitive(scan?.codex.asarPath ?? null, privacyMode)}</span>
+            </li>
+            <li>
+              <strong>Codex CLI：</strong>
+              {scan?.codex.cliDetected ? "已在 PATH 检测到" : "未检测到"} ｜ <strong>版本绑定备份：</strong>
+              {scan?.codex.hasBackup ? "已就绪" : "无可用备份"}
+            </li>
+          </ul>
+          <div className="card-actions">
+            <button
+              className="btn"
+              disabled={!scan?.codex.asarPath}
+              onClick={() => void handleInspectAsar(scan?.codex.asarPath ?? null)}
+            >
+              检查 ASAR 信息
+            </button>
+            {scan?.codex.portableRecommended ? (
+              <button
+                className="btn btn-primary"
+                disabled={!scan.codex.installRoot}
+                onClick={() => void handleCodexPortableClone(scan.codex.installRoot ?? null)}
+              >
+                创建便携副本
+              </button>
+            ) : (
+              <>
+                <button
+                  className="btn btn-primary"
+                  disabled={!scan?.codex.asarPath}
+                  onClick={() => void handleLocalizeCodex(scan?.codex.asarPath ?? null)}
+                >
+                  一键汉化
+                </button>
+                <button
+                  className="btn"
+                  disabled={!scan?.codex.asarPath}
+                  onClick={() => void handleBackup("codex", scan?.codex.asarPath ?? null)}
+                >
+                  备份当前版本
+                </button>
+                <button
+                  className="btn"
+                  disabled={!scan?.codex.hasBackup}
+                  onClick={() => void handleRestore("codex", scan?.codex.asarPath ?? null)}
+                >
+                  一键还原
+                </button>
+              </>
+            )}
+          </div>
+          {scan?.codex.notes.map((n, i) => (
+            <div className="note-box" key={i}>
+              {maskSensitive(n, privacyMode)}
+            </div>
+          ))}
+        </section>
+    
+        {/* Claude Card */}
+        <section className="card">
+          <div className="card-header">
+            <h2 className="card-title">Claude Desktop / Code</h2>
+            <span className={`status-badge ${scan?.claude.detected ? "status-ok" : "status-missing"}`}>
+              {scan?.claude.detected ? `已检测到（${scan.claude.installKind}）` : "未检测到"}
+            </span>
+          </div>
+          <ul className="meta-list">
+            <li>
+              <strong>安装路径：</strong>
+              <span className="mono">{maskSensitive(scan?.claude.installRoot ?? null, privacyMode)}</span>
+            </li>
+            <li>
+              <strong>前端包：</strong>
+              <span className="mono">
+                {maskSensitive(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null, privacyMode)}
+              </span>
+            </li>
+            <li>
+              <strong>Claude Code：</strong>
+              {scan?.claude.cliDetected ? "已检测到" : "未检测到"} ｜ <strong>残留检查：</strong>
+              {scan?.claude.hasStaleApiKeyHelper ? "发现 apiKeyHelper 残留" : "正常"}
+            </li>
+          </ul>
+          <div className="card-actions">
+            <button
+              className="btn"
+              disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath)}
+              onClick={() =>
+                void handleInspectAsar(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+              }
+            >
+              检查 ASAR 信息
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
+              onClick={() =>
+                void handleBackup("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+              }
+            >
+              备份当前版本
+            </button>
+            <button
+              className="btn"
+              disabled={!scan?.claude.hasBackup || scan.claude.installKind === "msix-store"}
+              onClick={() =>
+                void handleRestore("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+              }
+            >
+              一键还原
+            </button>
+          </div>
+          {scan?.claude.notes.map((n, i) => (
+            <div className="note-box" key={i}>
+              {maskSensitive(n, privacyMode)}
+            </div>
+          ))}
+        </section>
+    
+        {/* Antigravity Card */}
+        <section className="card">
+          <div className="card-header">
+            <h2 className="card-title">Antigravity Desktop</h2>
+            <span className={`status-badge ${scan?.antigravity.detected ? "status-ok" : "status-missing"}`}>
+              {scan?.antigravity.detected ? `已检测到（${scan.antigravity.installKind}）` : "未检测到"}
+            </span>
+          </div>
+          <ul className="meta-list">
+            <li>
+              <strong>安装路径：</strong>
+              <span className="mono">{maskSensitive(scan?.antigravity.installRoot ?? null, privacyMode)}</span>
+            </li>
+            <li>
+              <strong>ASAR 文件：</strong>
+              <span className="mono">{maskSensitive(scan?.antigravity.asarPath ?? null, privacyMode)}</span>
+            </li>
+            <li>
+              <strong>发现缓存目录：</strong>
+              {scan?.antigravity.cacheDirsFound ?? 0} 处 ｜ <strong>版本绑定备份：</strong>
+              {scan?.antigravity.hasBackup ? "已就绪" : "无可用备份"}
+            </li>
+          </ul>
+          <div className="card-actions">
+            <button
+              className="btn"
+              disabled={!scan?.antigravity.asarPath}
+              onClick={() => void handleInspectAsar(scan?.antigravity.asarPath ?? null)}
+            >
+              检查 ASAR 信息
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={!scan?.antigravity.asarPath}
+              onClick={() => void handleBackup("antigravity", scan?.antigravity.asarPath ?? null)}
+            >
+              备份当前版本
+            </button>
+            <button
+              className="btn"
+              disabled={!scan?.antigravity.hasBackup}
+              onClick={() => void handleRestore("antigravity", scan?.antigravity.asarPath ?? null)}
+            >
+              一键还原
+            </button>
+          </div>
+          {scan?.antigravity.notes.map((n, i) => (
+            <div className="note-box" key={i}>
+              {maskSensitive(n, privacyMode)}
+            </div>
+          ))}
+        </section>
+      </div>
+    
+      {asarPreview && (
+        <div className="banner">
+          <strong>ASAR 文件信息：</strong>
+          <span className="mono">{maskSensitive(asarPreview.path, privacyMode)}</span>
+          <br />
+          内嵌文件 <strong>{asarPreview.fileCount}</strong> · 外置解包文件{" "}
+          <strong>{asarPreview.unpackedCount}</strong> · 符号链接 <strong>{asarPreview.symlinkCount}</strong>
+          <br />
+          文件头 SHA-256：<span className="mono">{asarPreview.headerSha256}</span>
+        </div>
+      )}
+    </>
+  );
+}

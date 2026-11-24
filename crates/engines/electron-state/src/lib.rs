@@ -1,0 +1,34 @@
+//! Electron 7-state installation baselines, version-bound `BackupSet` management,
+//! and versioned ASAR/executable patch and restore transactions built on `tx-engine` and `asar-core`.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+pub mod baseline;
+pub mod error;
+pub mod tx;
+
+pub use baseline::{
+    accept_unverified_version_as_local_baseline, classify_install_baseline,
+    create_versioned_backup_set, load_active_backup, record_last_patched_hashes,
+    verify_backup_compatible_for_restore, BackupFileEntry, BackupSetManifest,
+    BaselineClassification, BaselineProvenance, CodeSignatureStatus,
+    ConservativeDefaultSignatureVerifier, InstallBaselineState, InstallTargetFiles,
+    SignatureVerifier,
+};
+pub use error::{InstallStateError, Result};
+pub use tx::{
+    default_backup_path, execute_versioned_asar_patch,
+    execute_versioned_asar_patch_with_expected_extras, execute_versioned_restore,
+    execute_versioned_restore_with_expected_extras, recover_journal_under_lock,
+    reread_and_finalize_under_lock, resolve_blocked_journal_manually_under_lock,
+    ElectronBackupPostCommitSync, VersionedPatchResult,
+};
+pub use tx_engine::{
+    discover_pending_journals_readonly, journal_file_path, load_journal_under_lock,
+    preimage_file_path, tx_scoped_sibling_path, AuditFileRecord, AuditRecord, AuditSink,
+    CrashPoint, LockInspectionSummary, LockOwnerMetadata, RecoveryOutcome, SharedStateRoot,
+    StagedFileWrite, TargetLockGuard, TxFileEntry, TxJournal, TxState,
+};
+
+#[cfg(test)]
+mod tests;

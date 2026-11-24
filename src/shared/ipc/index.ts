@@ -1,0 +1,382 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface CodexInstallation {
+  detected: boolean;
+  installKind: string;
+  installRoot: string | null;
+  asarPath: string | null;
+  exePath: string | null;
+  hasBackup: boolean;
+  cliDetected: boolean;
+  portableRecommended: boolean;
+  notes: string[];
+}
+
+export interface ClaudeInstallation {
+  detected: boolean;
+  installKind: string;
+  installRoot: string | null;
+  appAsarPath: string | null;
+  frontendAsarPath: string | null;
+  exePath: string | null;
+  hasBackup: boolean;
+  cliDetected: boolean;
+  settingsPath: string | null;
+  hasStaleApiKeyHelper: boolean;
+  notes: string[];
+}
+
+export interface AntigravityInstallation {
+  detected: boolean;
+  installKind: string;
+  installRoot: string | null;
+  asarPath: string | null;
+  hasBackup: boolean;
+  cacheDirsFound: number;
+  notes: string[];
+}
+
+export interface AllAppsScanReport {
+  scannedAt: string;
+  os: string;
+  arch: string;
+  codex: CodexInstallation;
+  claude: ClaudeInstallation;
+  antigravity: AntigravityInstallation;
+}
+
+export interface AsarSummary {
+  path: string;
+  fileCount: number;
+  unpackedCount: number;
+  symlinkCount: number;
+  headerSha256: string;
+  archiveSha256: string;
+  sampleEntries: string[];
+}
+
+export interface AuditFileRecord {
+  targetPath: string;
+  beforeSha256: string | null;
+  afterSha256: string | null;
+}
+
+export interface AuditRecord {
+  files?: AuditFileRecord[];
+  timestamp: string;
+  app: string;
+  action: string;
+  targetPath: string;
+  beforeSha256: string | null;
+  afterSha256: string | null;
+  backupPath: string | null;
+  note: string;
+}
+
+export type AuthEvidence =
+  | "valid-model-list"
+  | "empty-model-list"
+  | "auth-rejected"
+  | "redirect-blocked"
+  | "invalid-payload"
+  | "http-error";
+
+export interface ModelsCheckReport {
+  ok: boolean;
+  statusCode: number;
+  latencyMs: number;
+  endpointChecked: string;
+  requestedUrl: string;
+  finalUrl: string;
+  redirectLocation?: string | null;
+  contentType?: string | null;
+  networkReachable: boolean;
+  responseSchemaValid: boolean;
+  authEvidence: AuthEvidence;
+  modelCount: number;
+  sampleModels: string[];
+  message: string;
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function scanAllApps(manual = false): Promise<AllAppsScanReport> {
+  if (!isTauriRuntime()) {
+    return {
+      scannedAt: new Date().toISOString(),
+      os: "browser-preview",
+      arch: "x86_64",
+      codex: {
+        detected: false,
+        installKind: "not-found",
+        installRoot: null,
+        asarPath: null,
+        exePath: null,
+        hasBackup: false,
+        cliDetected: false,
+        portableRecommended: false,
+        notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
+      },
+      claude: {
+        detected: false,
+        installKind: "not-found",
+        installRoot: null,
+        appAsarPath: null,
+        frontendAsarPath: null,
+        exePath: null,
+        hasBackup: false,
+        cliDetected: false,
+        settingsPath: null,
+        hasStaleApiKeyHelper: false,
+        notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
+      },
+      antigravity: {
+        detected: false,
+        installKind: "not-found",
+        installRoot: null,
+        asarPath: null,
+        hasBackup: false,
+        cacheDirsFound: 0,
+        notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
+      },
+    };
+  }
+  return invoke<AllAppsScanReport>("scan_all_apps", { manual });
+}
+
+export async function inspectAsarSummary(asarPath: string): Promise<AsarSummary> {
+  return invoke<AsarSummary>("inspect_asar_summary", { asarPath });
+}
+
+export async function createAsarBackup(app: string, asarPath: string): Promise<AuditRecord> {
+  return invoke<AuditRecord>("create_asar_backup", { app, asarPath });
+}
+
+export interface CodexPortableCloneReport {
+  sourceRoot: string;
+  payloadRoot: string;
+  destRoot: string;
+  asarPath: string;
+  exePath: string | null;
+  appVersion: string;
+  copiedFileCount: number;
+  asarSha256: string;
+  exeSha256: string | null;
+  unpackedTreeDigest: string | null;
+}
+
+export interface CodexLocalizeResult {
+  i18nGate: {
+    status: "missing" | "already-enabled" | "patched" | "ambiguous";
+    changedCount: number;
+    recognizedCount: number;
+    ambiguousCount: number;
+  };
+  menuStats: {
+    replacedCount: number;
+    alreadyLocalizedCount: number;
+    skippedTrapCount: number;
+  };
+  packVersion: string;
+  packSourceKind: string;
+  localeStatus: "applied" | "already-applied" | "skipped-user-modified" | "disabled";
+  localeDetail: string;
+}
+
+export interface CodexRestoreResult {
+  localeStatus: "reverted" | "already-absent" | "conflict-preserved" | "no-patch-recorded";
+  localeDetail: string;
+}
+
+export async function restoreAsarBackup(app: string, asarPath: string): Promise<AuditRecord> {
+  return invoke<AuditRecord>("restore_asar_backup", { app, asarPath });
+}
+
+export async function prepareCodexPortableCopy(
+  sourceRoot: string,
+  destRoot?: string,
+): Promise<CodexPortableCloneReport> {
+  return invoke<CodexPortableCloneReport>("prepare_codex_portable_copy", {
+    sourceRoot,
+    destRoot: destRoot ?? null,
+  });
+}
+
+export async function localizeCodex(
+  asarPath: string,
+  options?: {
+    locale?: "zh-CN" | "zh-TW";
+    forceLocaleOverride?: boolean;
+    patchConfigToml?: boolean;
+    overridePackDir?: string;
+  },
+): Promise<CodexLocalizeResult> {
+  return invoke<CodexLocalizeResult>("localize_codex", {
+    asarPath,
+    locale: options?.locale ?? "zh-CN",
+    forceLocaleOverride: options?.forceLocaleOverride ?? false,
+    patchConfigToml: options?.patchConfigToml ?? true,
+    overridePackDir: options?.overridePackDir ?? null,
+  });
+}
+
+export async function restoreCodexLocalization(asarPath: string): Promise<CodexRestoreResult> {
+  return invoke<CodexRestoreResult>("restore_codex_localization", { asarPath });
+}
+
+export async function resolveCodexLocaleConflict(
+  installRoot: string,
+  resolutionNote: string,
+): Promise<AuditRecord> {
+  return invoke<AuditRecord>("resolve_codex_locale_conflict", {
+    installRoot,
+    resolutionNote,
+  });
+}
+
+export async function verifyEndpointModels(
+  baseUrl: string,
+  apiKey: string,
+  protocol: "openai" | "anthropic" | "gemini",
+): Promise<ModelsCheckReport> {
+  return invoke<ModelsCheckReport>("verify_endpoint_models", {
+    baseUrl,
+    apiKey,
+    protocol,
+  });
+}
+
+export interface ManagedInstallRecord {
+  installId: string;
+  appId: string;
+  kind: "desktop" | "cli";
+  scope: string;
+  installMethod: "portable-zip" | "native-installer" | "cli-binary";
+  version: string;
+  artifactSha256: string;
+  installRoot: string;
+  binaryPath?: string | null;
+  systemProductId?: string | null;
+  ownedShortcuts: string[];
+  ownedPathEntries: { dir: string; addedByCca: boolean }[];
+  installedAt: string;
+  updatedAt: string;
+}
+
+export type UninstallTier =
+  | "l1-app-body"
+  | "l2-tool-state"
+  | "l3-caches-and-temps"
+  | "l4-user-data-and-chats";
+
+export interface UninstallSelection {
+  includeL2ToolState: boolean;
+  includeL3Caches: boolean;
+  includeL4UserData: boolean;
+  confirmL4DataLoss: boolean;
+}
+
+export interface UninstallPlanItem {
+  tier: UninstallTier;
+  path: string;
+  description: string;
+  bytes: number;
+  willRemove: boolean;
+}
+
+export interface UninstallPlan {
+  installId: string;
+  appId: string;
+  version: string;
+  artifactSha256: string;
+  installUpdatedAt: string;
+  installMethod: "portable-zip" | "native-installer" | "cli-binary";
+  installRoot: string;
+  items: UninstallPlanItem[];
+  preservedUserData: string[];
+  pathEntriesToRemove: string[];
+  pathEntriesKeptShared: string[];
+  totalRemoveBytes: number;
+  l4ConfirmationRequired: boolean;
+  resumingInterruptedTx: boolean;
+  filesAlreadyDeleted?: boolean;
+  effectiveSelection: UninstallSelection;
+  planDigest: string;
+}
+
+export interface UninstallExecutionReport {
+  installId: string;
+  removedPaths: string[];
+  preservedUserData: string[];
+  removedPathEntries: string[];
+}
+
+export type RelocalizeHandoffStatus =
+  | "not-requested"
+  | "applied"
+  | "awaiting-baseline-confirmation"
+  | "skipped-incompatible-client";
+
+export interface CodexArchiveInstallResult {
+  installRoot: string;
+  asarPath: string;
+  exePath: string;
+  detectedVersion: string;
+  baselineStateAfterPublish: string;
+  relocalizeStatus: RelocalizeHandoffStatus;
+  relocalizeDetail: string;
+  localizeResult?: CodexLocalizeResult | null;
+}
+
+export async function listManagedInstallations(): Promise<ManagedInstallRecord[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<ManagedInstallRecord[]>("list_managed_installations");
+}
+
+export async function importLocalCodexArchive(params: {
+  archivePath: string;
+  destRoot?: string;
+  expectedSha256?: string;
+  autoRelocalize?: boolean;
+  acceptUnverifiedUpgrade?: boolean;
+  locale?: "zh-CN" | "zh-TW";
+}): Promise<CodexArchiveInstallResult> {
+  return invoke<CodexArchiveInstallResult>("import_local_codex_archive", {
+    archivePath: params.archivePath,
+    destRoot: params.destRoot?.trim() ? params.destRoot.trim() : null,
+    expectedSha256: params.expectedSha256?.trim() ? params.expectedSha256.trim() : null,
+    autoRelocalize: params.autoRelocalize ?? true,
+    acceptUnverifiedUpgrade: params.acceptUnverifiedUpgrade ?? false,
+    locale: params.locale ?? "zh-CN",
+  });
+}
+
+export async function previewUninstallPlan(
+  installId: string,
+  selection: UninstallSelection,
+): Promise<UninstallPlan> {
+  return invoke<UninstallPlan>("preview_uninstall_plan", { installId, selection });
+}
+
+export async function executeUninstallPlan(
+  installId: string,
+  expectedPlan: UninstallPlan,
+  selection: UninstallSelection,
+): Promise<UninstallExecutionReport> {
+  return invoke<UninstallExecutionReport>("execute_uninstall_plan", {
+    installId,
+    expectedPlan,
+    selection,
+  });
+}
+
+export async function getAuditLogs(): Promise<AuditRecord[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<AuditRecord[]>("get_audit_logs");
+}

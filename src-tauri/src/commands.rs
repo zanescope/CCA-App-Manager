@@ -1,79 +1,43 @@
 //! Typed IPC commands exposed to the React frontend.
-//! Every filesystem mutation records a pre/post SHA-256 AuditRecord.
+//! All mutating and recovery operations route through `OperationCoordinator`.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::path::PathBuf;
 
-use app_antigravity::{detect_antigravity_installation, AntigravityInstallation};
-use app_claude::{detect_claude_installation, ClaudeInstallation};
-use app_codex::{detect_codex_installation, CodexInstallation};
-use asar_core::{
-    ensure_original_backup, parse_asar_file, restore_original_backup, AsarSummary, AuditRecord,
-};
 use chrono::Utc;
-use model_verifier::{verify_models_zero_cost, ApiProtocol, ModelsCheckReport};
-use serde::Serialize;
 use tauri::State;
+use workbench::queries::{AsarSummary, PackSummary};
+use workbench::{
+    default_codex_portable_dir, AuditRecord, CodexPortableCloneReport,
+    ConservativeDefaultSignatureVerifier, CrashPoint, ManagedInstallRecord, ModelsCheckReport,
+    PackLocale, RecoveryOutcome, TxJournal, UninstallExecutionReport, UninstallPlan,
+    UninstallSelection,
+};
 
+use crate::coordinator::{
+    default_managed_app_dir, CodexArchiveInstallOptions, CodexArchiveInstallResult,
+    CodexLocalizeOptions, CodexLocalizeResult, CodexRestoreResult,
+};
+use crate::process_guard::{check_app_processes as run_process_check, ProcessCheckReport};
 use crate::AppState;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AllAppsScanReport {
-    pub scanned_at: String,
-    pub os: String,
-    pub arch: String,
-    pub codex: CodexInstallation,
-    pub claude: ClaudeInstallation,
-    pub antigravity: AntigravityInstallation,
-}
+pub use workbench::scan::AllAppsScanReport;
 
-fn push_audit(state: &State<'_, AppState>, record: AuditRecord) {
-    if let Ok(mut logs) = state.audit_logs.lock() {
-        logs.insert(0, record);
-        if logs.len() > 200 {
-            logs.truncate(200);
-        }
-    }
+#[tauri::command(async)]
+pub fn scan_all_apps(
+    state: State<'_, AppState>,
+    manual: Option<bool>,
+) -> Result<AllAppsScanReport, String> {
+    workbench::scan::scan_all_apps(&state.coordinator, manual.unwrap_or(false))
 }
 
 #[tauri::command]
-pub fn scan_all_apps(state: State<'_, AppState>) -> AllAppsScanReport {
-    let report = AllAppsScanReport {
-        scanned_at: Utc::now().to_rfc3339(),
-        os: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        codex: detect_codex_installation(),
-        claude: detect_claude_installation(),
-        antigravity: detect_antigravity_installation(),
-    };
-
-    push_audit(
-        &state,
-        AuditRecord {
-            timestamp: Utc::now().to_rfc3339(),
-            app: "system".into(),
-            action: "scan".into(),
-            target_path: "local-default-install-paths".into(),
-            before_sha256: None,
-            after_sha256: None,
-            backup_path: None,
-            note: format!(
-                "只读扫描完成：Codex={} / Claude={} / Antigravity={}",
-                report.codex.detected, report.claude.detected, report.antigravity.detected
-            ),
-        },
-    );
-
-    report
-}
-
-#[tauri::command]
-pub fn inspect_asar_summary(asar_path: String) -> Result<AsarSummary, String> {
-    let path = PathBuf::from(&asar_path);
-    let parsed = parse_asar_file(&path).map_err(|e| e.to_string())?;
-    parsed.summarize(&path).map_err(|e| e.to_string())
+pub fn inspect_asar_summary(
+    asar_path: String,
+    state: State<'_, AppState>,
+) -> Result<AsarSummary, String> {
+    workbench::queries::inspect_asar_summary(&state.coordinator, &PathBuf::from(&asar_path))
 }
 
 #[tauri::command]
@@ -82,10 +46,12 @@ pub fn create_asar_backup(
     asar_path: String,
     state: State<'_, AppState>,
 ) -> Result<AuditRecord, String> {
-    let path = PathBuf::from(&asar_path);
-    let record = ensure_original_backup(&app, &path).map_err(|e| e.to_string())?;
-    push_audit(&state, record.clone());
-    Ok(record)
+    state.coordinator.execute_guarded_versioned_backup(
+        &app,
+        &PathBuf::from(&asar_path),
+        &ConservativeDefaultSignatureVerifier,
+        state.process_probe.as_ref(),
+    )
 }
 
 #[tauri::command]
@@ -94,10 +60,148 @@ pub fn restore_asar_backup(
     asar_path: String,
     state: State<'_, AppState>,
 ) -> Result<AuditRecord, String> {
-    let path = PathBuf::from(&asar_path);
-    let record = restore_original_backup(&app, &path).map_err(|e| e.to_string())?;
-    push_audit(&state, record.clone());
-    Ok(record)
+    state
+        .coordinator
+        .execute_guarded_versioned_restore_by_asar_path(
+            &app,
+            &PathBuf::from(&asar_path),
+            &ConservativeDefaultSignatureVerifier,
+            state.process_probe.as_ref(),
+            CrashPoint::None,
+        )
+}
+
+#[tauri::command]
+pub fn prepare_codex_portable_copy(
+    source_root: String,
+    dest_root: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<CodexPortableCloneReport, String> {
+    let dest = match dest_root.filter(|s| !s.trim().is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => default_codex_portable_dir()
+            .ok_or_else(|| "无法确定默认 Codex 便携副本目录，请手动指定目标路径。".to_string())?,
+    };
+    state.coordinator.prepare_codex_portable_copy(
+        &PathBuf::from(&source_root),
+        &dest,
+        state.process_probe.as_ref(),
+    )
+}
+
+#[tauri::command]
+pub fn localize_codex(
+    asar_path: String,
+    locale: Option<String>,
+    force_locale_override: Option<bool>,
+    patch_config_toml: Option<bool>,
+    override_pack_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<CodexLocalizeResult, String> {
+    let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
+        "zh-CN" => PackLocale::ZhCn,
+        "zh-TW" => PackLocale::ZhTw,
+        other => return Err(format!("不支持的 Codex 语言标识: {other}")),
+    };
+    let target = state
+        .coordinator
+        .resolve_install_target_from_asar("codex", &PathBuf::from(&asar_path))?;
+    let tx_id = format!(
+        "codex-loc-{}",
+        Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
+    );
+    let options = CodexLocalizeOptions {
+        locale: parsed_locale,
+        override_pack_dir: override_pack_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from),
+        force_locale_override: force_locale_override.unwrap_or(false),
+        patch_config_toml: patch_config_toml.unwrap_or(true),
+    };
+    state.coordinator.execute_guarded_codex_localize(
+        &target,
+        &options,
+        &tx_id,
+        &ConservativeDefaultSignatureVerifier,
+        state.process_probe.as_ref(),
+        CrashPoint::None,
+    )
+}
+
+#[tauri::command]
+pub fn restore_codex_localization(
+    asar_path: String,
+    state: State<'_, AppState>,
+) -> Result<CodexRestoreResult, String> {
+    let target = state
+        .coordinator
+        .resolve_install_target_from_asar("codex", &PathBuf::from(&asar_path))?;
+    let tx_id = format!(
+        "codex-rst-{}",
+        Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
+    );
+    state.coordinator.execute_guarded_codex_restore(
+        &target,
+        &tx_id,
+        &ConservativeDefaultSignatureVerifier,
+        state.process_probe.as_ref(),
+        CrashPoint::None,
+    )
+}
+
+#[tauri::command]
+pub fn resolve_codex_locale_conflict(
+    install_root: String,
+    resolution_note: String,
+    state: State<'_, AppState>,
+) -> Result<AuditRecord, String> {
+    state
+        .coordinator
+        .resolve_codex_locale_conflict(&PathBuf::from(&install_root), &resolution_note)
+}
+
+#[tauri::command]
+pub fn discover_pending_transactions(
+    install_root: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<TxJournal>, String> {
+    state
+        .coordinator
+        .discover_pending(&PathBuf::from(&install_root))
+}
+
+#[tauri::command]
+pub fn recover_pending_transaction(
+    app: String,
+    install_root: String,
+    tx_id: String,
+    state: State<'_, AppState>,
+) -> Result<RecoveryOutcome, String> {
+    state.coordinator.recover_pending(
+        &app,
+        &PathBuf::from(&install_root),
+        &tx_id,
+        state.process_probe.as_ref(),
+        CrashPoint::None,
+    )
+}
+
+#[tauri::command]
+pub fn resolve_blocked_transaction(
+    install_root: String,
+    tx_id: String,
+    resolution_note: String,
+    state: State<'_, AppState>,
+) -> Result<TxJournal, String> {
+    state.coordinator.resolve_blocked_manually(
+        &PathBuf::from(&install_root),
+        &tx_id,
+        &resolution_note,
+    )
 }
 
 #[tauri::command]
@@ -107,39 +211,105 @@ pub async fn verify_endpoint_models(
     protocol: String,
     state: State<'_, AppState>,
 ) -> Result<ModelsCheckReport, String> {
-    let proto = match protocol.as_str() {
-        "anthropic" => ApiProtocol::Anthropic,
-        _ => ApiProtocol::OpenAi,
-    };
-    let report = verify_models_zero_cost(&base_url, &api_key, proto)
+    workbench::verification::verify_endpoint_models(base_url, api_key, protocol, &state.coordinator)
         .await
-        .map_err(|e| e.to_string())?;
-
-    push_audit(
-        &state,
-        AuditRecord {
-            timestamp: Utc::now().to_rfc3339(),
-            app: "verifier".into(),
-            action: "verify-models".into(),
-            target_path: report.endpoint_checked.clone(),
-            before_sha256: None,
-            after_sha256: None,
-            backup_path: None,
-            note: format!(
-                "零成本验 Key：HTTP {}，可见模型 {} 个（{} ms）",
-                report.status_code, report.model_count, report.latency_ms
-            ),
-        },
-    );
-
-    Ok(report)
 }
 
 #[tauri::command]
-pub fn get_audit_logs(state: State<'_, AppState>) -> Vec<AuditRecord> {
+pub fn get_audit_logs(state: State<'_, AppState>) -> Result<Vec<AuditRecord>, String> {
+    state.coordinator.audit_store.list()
+}
+
+#[tauri::command]
+pub fn export_audit_logs(privacy_mode: bool, state: State<'_, AppState>) -> Result<String, String> {
+    state.coordinator.audit_store.export_json(privacy_mode)
+}
+
+#[tauri::command]
+pub fn check_app_processes(app: String) -> ProcessCheckReport {
+    run_process_check(&app)
+}
+
+#[tauri::command]
+pub fn get_builtin_pack_summaries() -> Result<Vec<PackSummary>, String> {
+    workbench::queries::get_builtin_pack_summaries()
+}
+
+#[tauri::command]
+pub fn list_managed_installations(
+    state: State<'_, AppState>,
+) -> Result<Vec<ManagedInstallRecord>, String> {
+    state.coordinator.list_managed_installations()
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn import_local_codex_archive(
+    archive_path: String,
+    dest_root: Option<String>,
+    expected_sha256: Option<String>,
+    auto_relocalize: Option<bool>,
+    accept_unverified_upgrade: Option<bool>,
+    locale: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<CodexArchiveInstallResult, String> {
+    let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
+        "zh-CN" => PackLocale::ZhCn,
+        "zh-TW" => PackLocale::ZhTw,
+        other => return Err(format!("不支持的 Codex 语言标识: {other}")),
+    };
+    let dest = match dest_root.filter(|s| !s.trim().is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => default_managed_app_dir("codex")
+            .or_else(default_codex_portable_dir)
+            .ok_or_else(|| "无法确定默认 Codex 便携安装目录，请手动指定目标路径。".to_string())?,
+    };
+    let options = CodexArchiveInstallOptions {
+        install_id: None,
+        app_version: None,
+        expected_sha256: expected_sha256.filter(|s| !s.trim().is_empty()),
+        auto_relocalize: auto_relocalize.unwrap_or(true),
+        accept_unverified_upgrade: accept_unverified_upgrade.unwrap_or(false),
+        locale_options: CodexLocalizeOptions {
+            locale: parsed_locale,
+            ..CodexLocalizeOptions::default()
+        },
+    };
     state
-        .audit_logs
-        .lock()
-        .map(|logs| logs.clone())
-        .unwrap_or_default()
+        .coordinator
+        .install_or_update_codex_portable_from_archive(
+            &PathBuf::from(&archive_path),
+            &dest,
+            &options,
+            &ConservativeDefaultSignatureVerifier,
+            state.process_probe.as_ref(),
+        )
+}
+
+#[tauri::command]
+pub fn preview_uninstall_plan(
+    install_id: String,
+    selection: UninstallSelection,
+    state: State<'_, AppState>,
+) -> Result<UninstallPlan, String> {
+    state
+        .coordinator
+        .preview_managed_uninstall(&install_id, &selection, &[], &[])
+}
+
+#[tauri::command]
+pub fn execute_uninstall_plan(
+    install_id: String,
+    expected_plan: UninstallPlan,
+    selection: UninstallSelection,
+    state: State<'_, AppState>,
+) -> Result<UninstallExecutionReport, String> {
+    state.coordinator.execute_managed_uninstall(
+        &install_id,
+        &expected_plan,
+        &selection,
+        &[],
+        &[],
+        state.process_probe.as_ref(),
+    )
 }

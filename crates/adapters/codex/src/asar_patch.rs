@@ -1,0 +1,684 @@
+//! Codex Desktop ASAR localization planner:
+//! 1. Safe Statsig `enable_i18n` gate patching (aborts cleanly on any ambiguous occurrence)
+//! 2. Pure-Rust JS lexical string literal scanner for native menu & shell strings using
+//!    verified `i18n-pack` dictionaries while strictly avoiding structural traps (comments,
+//!    regex literals, imports/requires, object keys, `icon`/`role`/`type` property values,
+//!    and protected JS literals).
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+
+use asar_core::{parse_asar_bytes, AsarPatchSpec};
+use i18n_pack::{lint_pack, LocalizationPack, PROTECTED_JS_LITERALS};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::{CodexError, Result};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum I18nGateStatus {
+    Missing,
+    AlreadyEnabled,
+    Patched,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct I18nGateResult {
+    pub status: I18nGateStatus,
+    pub changed_count: usize,
+    pub recognized_count: usize,
+    pub ambiguous_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JsLiteralPatchStats {
+    pub replaced_count: usize,
+    pub already_localized_count: usize,
+    pub skipped_trap_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CodexAsarPatchPlan {
+    pub spec: AsarPatchSpec,
+    pub i18n_gate: I18nGateResult,
+    pub menu_stats: JsLiteralPatchStats,
+    pub patched_entries: Vec<String>,
+    pub pack_version: String,
+    pub pack_sha256: String,
+}
+
+/// Safely rewrite Statsig `get("enable_i18n", false)` / `get("enable_i18n", !1)` fallbacks.
+/// Rejects modification if any `enable_i18n` occurrence does not match the known safe call shape.
+pub fn patch_i18n_gate_source(source: &str) -> (I18nGateResult, String) {
+    let key_re =
+        Regex::new(r#"(?:"enable_i18n"|'enable_i18n'|`enable_i18n`)"#).expect("valid key regex");
+    let call_re = Regex::new(
+        r#"(?P<prefix>(?:[\w$?]+\.)?get\(\s*(?:"enable_i18n"|'enable_i18n'|`enable_i18n`)\s*,\s*)(?P<val>false|true|!1|!0)(?P<suffix>\s*\))"#,
+    )
+    .expect("valid call regex");
+
+    let key_count = key_re.find_iter(source).count();
+    if key_count == 0 {
+        return (
+            I18nGateResult {
+                status: I18nGateStatus::Missing,
+                changed_count: 0,
+                recognized_count: 0,
+                ambiguous_count: 0,
+            },
+            source.to_string(),
+        );
+    }
+
+    let captures: Vec<_> = call_re.captures_iter(source).collect();
+    if captures.len() != key_count {
+        return (
+            I18nGateResult {
+                status: I18nGateStatus::Ambiguous,
+                changed_count: 0,
+                recognized_count: captures.len(),
+                ambiguous_count: key_count.saturating_sub(captures.len()),
+            },
+            source.to_string(),
+        );
+    }
+
+    let mut changed = 0usize;
+    let patched = call_re
+        .replace_all(source, |caps: &regex::Captures| {
+            let prefix = &caps["prefix"];
+            let val = &caps["val"];
+            let suffix = &caps["suffix"];
+            match val {
+                "false" => {
+                    changed += 1;
+                    format!("{prefix}true{suffix}")
+                }
+                "!1" => {
+                    changed += 1;
+                    format!("{prefix}!0{suffix}")
+                }
+                _ => format!("{prefix}{val}{suffix}"),
+            }
+        })
+        .into_owned();
+
+    let status = if changed > 0 {
+        I18nGateStatus::Patched
+    } else {
+        I18nGateStatus::AlreadyEnabled
+    };
+
+    (
+        I18nGateResult {
+            status,
+            changed_count: changed,
+            recognized_count: captures.len(),
+            ambiguous_count: 0,
+        },
+        patched,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokKind {
+    Ident,
+    Punct,
+    Literal,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleTok {
+    kind: TokKind,
+    text: String,
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_pure_lowercase_identifier(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_structural_property_name(ident: &str) -> bool {
+    let lower = ident.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "as" | "component"
+            | "displayname"
+            | "glyph"
+            | "icon"
+            | "iconname"
+            | "name"
+            | "role"
+            | "type"
+            | "id"
+            | "key"
+            | "event"
+            | "action"
+            | "command"
+    ) || lower.ends_with("icon")
+        || lower.ends_with("iconname")
+}
+
+fn prev_allows_regex(prev: Option<&SimpleTok>) -> bool {
+    let Some(tok) = prev else {
+        return true;
+    };
+    match tok.kind {
+        TokKind::Literal => false,
+        TokKind::Ident => matches!(
+            tok.text.as_str(),
+            "return" | "case" | "throw" | "in" | "of" | "typeof" | "void" | "delete" | "new"
+        ),
+        TokKind::Punct => !matches!(tok.text.as_str(), ")" | "]" | "}"),
+    }
+}
+
+fn should_skip_by_context(history: &[SimpleTok], next_non_ws: Option<u8>) -> bool {
+    let last = history.last();
+    let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
+
+    // Skip `import "..."`, `from "..."`, `case "..."`, `export ... from "..."`.
+    if let Some(l) = last {
+        if l.kind == TokKind::Ident
+            && matches!(l.text.as_str(), "from" | "import" | "case" | "typeof")
+        {
+            return true;
+        }
+    }
+
+    // Skip `require("...")` and `import("...")`.
+    if let (Some(l), Some(p)) = (last, prev) {
+        if l.kind == TokKind::Punct
+            && l.text == "("
+            && p.kind == TokKind::Ident
+            && matches!(p.text.as_str(), "require" | "import")
+        {
+            return true;
+        }
+    }
+
+    // Skip equality/inequality logic comparisons (`x === "Quit Codex"`, `role !== "New Thread"`).
+    if let Some(l) = last {
+        if l.kind == TokKind::Punct && matches!(l.text.as_str(), "===" | "!==" | "==" | "!=") {
+            return true;
+        }
+    }
+
+    // Skip structural property assignments like `{ role: "...", icon: "...", type: "..." }`.
+    if let (Some(l), Some(p)) = (last, prev) {
+        if l.kind == TokKind::Punct
+            && matches!(l.text.as_str(), ":" | "=")
+            && p.kind == TokKind::Ident
+            && is_structural_property_name(&p.text)
+        {
+            return true;
+        }
+    }
+
+    // Skip object literal property keys `{ "New Thread": value }` while allowing ternaries `c ? "New Thread" : "Quit Codex"`.
+    if next_non_ws == Some(b':') {
+        let is_obj_key_pos = match last {
+            None => false,
+            Some(l) => l.kind == TokKind::Punct && matches!(l.text.as_str(), "{" | "," | ";"),
+        };
+        if is_obj_key_pos {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn peek_next_non_ws_non_comment(bytes: &[u8], mut idx: usize) -> Option<u8> {
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b.is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+        if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+            idx += 2;
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+            idx += 2;
+            while idx + 1 < bytes.len() && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                idx += 1;
+            }
+            idx = (idx + 2).min(bytes.len());
+            continue;
+        }
+        return Some(b);
+    }
+    None
+}
+
+fn decode_simple_js_string(raw_inner: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw_inner.len());
+    let mut chars = raw_inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                '\'' => out.push('\''),
+                '"' => out.push('"'),
+                '`' => out.push('`'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn encode_js_string(value: &str, quote: char) -> Option<String> {
+    if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+        return None;
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push(quote);
+    for ch in value.chars() {
+        if ch == '\\' || ch == quote {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push(quote);
+    Some(out)
+}
+
+/// Lexically scan JS source and safely replace only non-structural string literals present in
+/// `dictionary`, leaving comments, regex literals, imports/requires, object keys, protected
+/// identifiers, and structural property values (`icon:`, `role:`, `type:`, etc.) untouched.
+pub fn patch_js_menu_literals(
+    source: &str,
+    dictionary: &BTreeMap<String, String>,
+) -> (JsLiteralPatchStats, String) {
+    let mut stats = JsLiteralPatchStats::default();
+    if dictionary.is_empty() || source.is_empty() {
+        return (stats, source.to_string());
+    }
+
+    let target_values: std::collections::HashSet<&str> =
+        dictionary.values().map(String::as_str).collect();
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut history: Vec<SimpleTok> = Vec::with_capacity(4);
+    let mut i = 0usize;
+
+    let push_tok = |hist: &mut Vec<SimpleTok>, kind: TokKind, text: String| {
+        if hist.len() >= 4 {
+            hist.remove(0);
+        }
+        hist.push(SimpleTok { kind, text });
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        // Line comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Block comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Regex literal (when `/` appears in expression-start position)
+        if b == b'/' && prev_allows_regex(history.last()) {
+            let start = i;
+            i += 1;
+            let mut in_class = false;
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == b'\n' || c == b'\r' {
+                    break;
+                }
+                if c == b'[' {
+                    in_class = true;
+                } else if c == b']' {
+                    in_class = false;
+                } else if c == b'/' && !in_class {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if closed {
+                out.push_str(&source[start..i]);
+                push_tok(&mut history, TokKind::Literal, "/re/".into());
+                continue;
+            } else {
+                // Fallback: treat as `/` operator
+                out.push('/');
+                i = start + 1;
+                push_tok(&mut history, TokKind::Punct, "/".into());
+                continue;
+            }
+        }
+
+        // Quoted string literal (`'...'`, `"..."`, or interpolation-free `` `...` ``)
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b as char;
+            let start = i;
+            i += 1;
+            let mut has_interpolation = false;
+            let mut closed = false;
+            let mut expr_brace_depth = 0usize;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'`' {
+                    if expr_brace_depth > 0 {
+                        if c == b'{' {
+                            expr_brace_depth += 1;
+                        } else if c == b'}' {
+                            expr_brace_depth -= 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        has_interpolation = true;
+                        expr_brace_depth = 1;
+                        i += 2;
+                        continue;
+                    }
+                }
+                if c == b {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if b != b'`' && (c == b'\n' || c == b'\r') {
+                    break;
+                }
+                i += 1;
+            }
+
+            let raw_slice = &source[start..i];
+            let mut replaced = false;
+            if closed && !has_interpolation && raw_slice.len() >= 2 {
+                let inner = &raw_slice[1..raw_slice.len() - 1];
+                if let Some(decoded) = decode_simple_js_string(inner) {
+                    if let Some(translation) = dictionary.get(&decoded) {
+                        let next_sig = peek_next_non_ws_non_comment(bytes, i);
+                        let is_protected = is_pure_lowercase_identifier(&decoded)
+                            || PROTECTED_JS_LITERALS.contains(&decoded.trim())
+                            || should_skip_by_context(&history, next_sig);
+                        if is_protected {
+                            stats.skipped_trap_count += 1;
+                        } else if let Some(encoded) = encode_js_string(translation, quote) {
+                            out.push_str(&encoded);
+                            stats.replaced_count += 1;
+                            replaced = true;
+                        }
+                    } else if target_values.contains(decoded.as_str()) {
+                        let next_sig = peek_next_non_ws_non_comment(bytes, i);
+                        if !should_skip_by_context(&history, next_sig) {
+                            stats.already_localized_count += 1;
+                        }
+                    }
+                }
+            }
+            if !replaced {
+                out.push_str(raw_slice);
+            }
+            push_tok(&mut history, TokKind::Literal, "\"\"".into());
+            continue;
+        }
+
+        // Identifier / keyword
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            out.push_str(ident);
+            push_tok(&mut history, TokKind::Ident, ident.to_string());
+            continue;
+        }
+
+        // Whitespace (copy without pushing into token history)
+        if b.is_ascii_whitespace() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Multi-character equality operators (`===`, `!==`, `==`, `!=`)
+        if (b == b'=' || b == b'!') && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+            let len = if i + 2 < bytes.len() && bytes[i + 2] == b'=' {
+                3
+            } else {
+                2
+            };
+            let op = &source[i..i + len];
+            out.push_str(op);
+            push_tok(&mut history, TokKind::Punct, op.to_string());
+            i += len;
+            continue;
+        }
+
+        // UTF-8 multi-byte character or ASCII punctuation/digit
+        let ch = source[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        out.push(ch);
+        if b.is_ascii_digit() {
+            push_tok(&mut history, TokKind::Literal, ch.to_string());
+        } else {
+            push_tok(&mut history, TokKind::Punct, ch.to_string());
+        }
+        i += ch_len;
+    }
+
+    (stats, out)
+}
+
+fn is_patchable_js_entry(relative_path: &str) -> bool {
+    let lower = relative_path.to_ascii_lowercase();
+    if lower.starts_with("node_modules/") || lower.contains("/node_modules/") {
+        return false;
+    }
+    lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")
+}
+
+/// Build a complete, self-checked `AsarPatchSpec` for Codex Desktop `app.asar`:
+/// - Validates `pack` via `i18n_pack::lint_pack`
+/// - Applies `enable_i18n` Statsig gate patching (refusing immediately on any ambiguity)
+/// - Applies lexically guarded menu/UI string replacements from `pack`
+pub fn build_codex_asar_patch_spec(
+    asar_bytes: &[u8],
+    pack: &LocalizationPack,
+) -> Result<CodexAsarPatchPlan> {
+    let lint = lint_pack(pack);
+    if !lint.ok {
+        let detail = lint
+            .issues
+            .first()
+            .map(|i| i.message.clone())
+            .unwrap_or_default();
+        return Err(CodexError::InvalidPack(format!(
+            "Codex 词库质检未通过（{} 项错误）: {detail}",
+            lint.error_count
+        )));
+    }
+
+    let mut dictionary = BTreeMap::new();
+    for entry in &pack.entries {
+        if entry.static_js {
+            dictionary.insert(entry.source.clone(), entry.target.clone());
+        }
+    }
+
+    let parsed = parse_asar_bytes(asar_bytes.to_vec())?;
+    let entries = parsed.list_entries()?;
+
+    let mut spec = AsarPatchSpec::new();
+    let mut patched_entries = Vec::new();
+    let mut gate_changed = 0usize;
+    let mut gate_recognized = 0usize;
+    let mut menu_stats = JsLiteralPatchStats::default();
+
+    for entry in entries {
+        if entry.unpacked || entry.is_symlink || !is_patchable_js_entry(&entry.relative_path) {
+            continue;
+        }
+        let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) else {
+            continue;
+        };
+
+        let mut working = raw.clone();
+        if working.contains("enable_i18n") {
+            let (gate_res, updated) = patch_i18n_gate_source(&working);
+            if gate_res.status == I18nGateStatus::Ambiguous {
+                return Err(CodexError::AmbiguousI18nGate(gate_res.ambiguous_count));
+            }
+            gate_changed += gate_res.changed_count;
+            gate_recognized += gate_res.recognized_count;
+            working = updated;
+        }
+
+        let (file_menu_stats, updated_menu) = patch_js_menu_literals(&working, &dictionary);
+        menu_stats.replaced_count += file_menu_stats.replaced_count;
+        menu_stats.already_localized_count += file_menu_stats.already_localized_count;
+        menu_stats.skipped_trap_count += file_menu_stats.skipped_trap_count;
+        working = updated_menu;
+
+        if working != raw {
+            patched_entries.push(entry.relative_path.clone());
+            spec.replace(entry.relative_path, working.into_bytes());
+        }
+    }
+
+    let gate_status = if gate_recognized == 0 {
+        I18nGateStatus::Missing
+    } else if gate_changed > 0 {
+        I18nGateStatus::Patched
+    } else {
+        I18nGateStatus::AlreadyEnabled
+    };
+
+    if gate_status == I18nGateStatus::Missing
+        && menu_stats.replaced_count == 0
+        && menu_stats.already_localized_count == 0
+    {
+        return Err(CodexError::NoPatchTargetsFound);
+    }
+
+    let pack_sha256 = pack
+        .fingerprint_sha256()
+        .map_err(|e| CodexError::InvalidPack(e.to_string()))?;
+
+    Ok(CodexAsarPatchPlan {
+        spec,
+        i18n_gate: I18nGateResult {
+            status: gate_status,
+            changed_count: gate_changed,
+            recognized_count: gate_recognized,
+            ambiguous_count: 0,
+        },
+        menu_stats,
+        patched_entries,
+        pack_version: pack.pack_version.clone(),
+        pack_sha256,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_lexical_scanner_translates_menu_labels_and_avoids_structural_traps() {
+        let mut dict = BTreeMap::new();
+        dict.insert("New Thread".into(), "新建对话".into());
+        dict.insert("Quit Codex".into(), "退出 Codex".into());
+        dict.insert("Settings".into(), "设置".into()); // protected structural literal!
+
+        let src = r#"
+// New Thread comment must stay intact
+/* Quit Codex block comment */
+import x from "New Thread";
+const mod = require("Quit Codex");
+const re = /"New Thread"/g;
+if (item.role === "Quit Codex" || label !== "New Thread") { console.log(1); }
+const menu = [
+  { role: "Quit Codex", icon: "New Thread", label: "New Thread" },
+  { type: "Quit Codex", label: cond ? "New Thread" : "Quit Codex" },
+  { "New Thread": "Settings", title: "Quit Codex" },
+];
+"#;
+
+        let (stats, patched) = patch_js_menu_literals(src, &dict);
+        // Only the 4 genuine UI values should be replaced:
+        // label: "New Thread", ternary "New Thread", ternary "Quit Codex", title: "Quit Codex"
+        assert_eq!(stats.replaced_count, 4);
+        assert!(stats.skipped_trap_count >= 7);
+        assert!(patched.contains("// New Thread comment must stay intact"));
+        assert!(patched.contains("/* Quit Codex block comment */"));
+        assert!(patched.contains(r#"import x from "New Thread";"#));
+        assert!(patched.contains(r#"require("Quit Codex")"#));
+        assert!(patched.contains(r#"const re = /"New Thread"/g;"#));
+        assert!(patched.contains(r#"if (item.role === "Quit Codex" || label !== "New Thread")"#));
+        assert!(patched.contains(r#"role: "Quit Codex", icon: "New Thread", label: "新建对话""#));
+        assert!(patched.contains(r#"type: "Quit Codex", label: cond ? "新建对话" : "退出 Codex""#));
+        assert!(patched.contains(r#"{ "New Thread": "Settings", title: "退出 Codex" }"#));
+    }
+}

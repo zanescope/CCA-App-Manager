@@ -1,0 +1,80 @@
+# CCA-App-Manager 架构设计
+
+`CCA-App-Manager` 用于统一管理 **Codex（Desktop / CLI）**、**Claude（Desktop / Code）** 和 **Antigravity（Desktop）**。用户可以通过图形界面完成环境检测、软件安装、版本更新、界面汉化、接口配置、模型核验与分级卸载。
+
+整个系统的核心工程约束是：每一次会修改本机文件或配置的操作，都必须清楚回答三个问题——**目标目录归谁管理、用户提前确认了哪些变更、如果中途崩溃如何安全恢复**。
+
+## 产品能力与实现进展
+
+| 产品能力 | 当前实现状态 | 详细设计与验收标准 |
+|---|---|---|
+| 安装检测、备份、崩溃恢复与汉化 | 已实现跨进程文件锁、多文件事务与恢复、版本化备份，以及 Codex Desktop 汉化与还原闭环。Claude 与 Antigravity 已完成检测与基础规则框架。 | [客户端适配与词库](design/localization.md) · [文件事务与恢复协议](design/transactions.md) · 套件 A/B/C |
+| 桌面端与命令行工具的安装、更新与卸载 | 已实现 `crates/engines/installer`、`workbench` 升级衔接汉化编排、桌面端 IPC 与 Tab 2 界面，覆盖多源断点续传下载、本地离线压缩包导入、两代目录切换恢复、命令行工具与共享 `PATH` 引用计数、系统安装意图核对及 L1–L4 分级安全卸载，通过套件 E 全部回归验证。 | [安装生命周期设计](design/lifecycle.md) · 套件 E |
+| 接口配置与发行版定制 | 已具备部分客户端配置规划辅助函数。完整的配置变更预览、系统钥匙串凭据管理、深链导入与构建期发行版配置将在 M3A 交付。 | [接口配置与发行版定制](design/connections.md) · M3A |
+| 模型核验与操作审计 | 已具备本地 JSONL 审计日志与防重定向、严格校验响应结构的 L0 核验能力；L1–L3 深度协议与统计核验将在 M3B 交付。 | [模型核验设计](design/verification.md) · 套件 D |
+
+各阶段里程碑与具体验收条件见[路线图与验收标准](roadmap.md)。
+
+## 四层模块架构与依赖方向
+
+为了避免通用文件系统能力与 Electron 专属逻辑耦合，Rust 后端按严格的四层单向依赖划分（上层依赖下层，同层引擎互不依赖）：
+
+```text
+src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench)
+                            │
+                            ▼
+                  crates/workbench/          (第 4 层：应用编排、路径/进程守卫、审计存储)
+                   ├── crates/adapters/      (第 3 层：纯规则适配器，无写盘权，不依赖 tx-engine)
+                   │     ├── codex/
+                   │     ├── claude/
+                   │     └── antigravity/
+                   ├── crates/engines/       (第 2 层：按产品能力划分的垂直引擎，彼此独立)
+                   │     ├── electron-state/ (依赖 tx-engine + asar-core)
+                   │     ├── installer/      (仅依赖 tx-engine，不引入 asar-core)
+                   │     ├── verifier/       (独立只读，绝不依赖任何本地写入模块)
+                   │     └── connections/    [后续里程碑新建，仅依赖 tx-engine]
+                   └── crates/foundation/    (第 1 层：无业务语义的通用底座)
+                         ├── tx-engine/      (跨进程锁、重试、原子替换、通用 WAL、审计结构)
+                         ├── asar-core/      (ASAR 格式、分块哈希、可执行文件/plist 摘要槽)
+                         └── i18n-pack/      (词库格式、内置离线词库、SHA-256 校验与质检)
+```
+
+| 目录 | 核心职责 | 架构边界 |
+|---|---|---|
+| [src/app](../src/app) | 顶部栏、标签导航与跨标签会话状态 | 组合各功能页面，切换标签时保留未完成的输入和扫描状态。 |
+| [src/features](../src/features) | `localization`、`lifecycle`、`connections`、`verification`、`audit` 五个功能模块 | 通过 [src/shared/ipc](../src/shared/ipc) 调用后端；所有路径权限、锁和写入决策均由 Rust 后端最终把关。 |
+| [src-tauri](../src-tauri) | Tauri v2 桌面入口、命令注册与桌面端 IPC 集成测试 | **仅依赖 `workbench` 与 `tauri`**，不直接调用底层引擎或适配器，保证命令名与字段向后兼容。 |
+| [crates/workbench](../crates/workbench) | 本机安装扫描、路径白名单检查、进程检查、流程编排与审计账本 | 应用层唯一入口，不依赖桌面窗口环境即可运行全部核心测试。 |
+| [crates/foundation/tx-engine](../crates/foundation/tx-engine) | 跨进程路径锁、Windows 文件锁重试、原子文件/目录发布、通用写前日志与审计记录结构 | 完全不感知 Electron、ASAR 或具体客户端，供所有写入引擎复用。 |
+| [crates/foundation/asar-core](../crates/foundation/asar-core) | Electron ASAR 解析与重包、4 MiB 分块校验、PE/Mach-O/plist 摘要同步与测试构建工具 | 专注文件格式本身，不涉及磁盘事务状态。 |
+| [crates/foundation/i18n-pack](../crates/foundation/i18n-pack) | 词库格式定义、内置离线词库、外部词库 SHA-256 校验、质量检查与受保护 JS 词条清单 | 独立数据包模块，可单独构建和验证。 |
+| [crates/engines/electron-state](../crates/engines/electron-state) | Electron 应用七种状态基线分类、版本绑定备份集、版本化补丁与还原事务 | 组合 `tx-engine` 与 `asar-core`，通过提交后回调同步备份集状态。 |
+| [crates/engines/installer](../crates/engines/installer) | 开放清单校验、多源断点续传下载、防越界 ZIP 解压、两代目录切换、命令行工具与 `PATH` 引用计数、系统安装意图核对与 L1–L4 分级卸载 | **仅依赖 `tx-engine`**，不引入 `asar-core` 或各客户端规则；客户端特有的安装校验由 `workbench` 注入。 |
+| [crates/engines/verifier](../crates/engines/verifier) | 接口连通性与模型核验引擎（L0–L3） | 严格只读，仅使用本次输入的凭据；**不得依赖任何具备本地配置写入能力的模块**。 |
+| [codex](../crates/adapters/codex) · [claude](../crates/adapters/claude) · [antigravity](../crates/adapters/antigravity) | 各客户端的安装路径探测、目录校验、补丁变换规则与配置修改计划 | **纯规则层**：不直接持有锁或写入磁盘，不依赖 `tx-engine`、`electron-state` 或其他客户端。 |
+
+后续引擎将在 M3A 阶段开工时加入 `crates/engines/`：
+- **`engines/connections`**：负责多服务商配置变更预览、系统钥匙串集成、发行版端点白名单与深链解析；仅依赖 `tx-engine`，与 `verifier` 保持物理隔离。
+
+## 一次写操作如何跨越各层
+
+1. **扫描与预览**：只读扫描返回各客户端的安装位置、版本与可用操作。启动扫描可发现未完成的事务日志，但不会自动修改磁盘；只有用户主动操作后才执行恢复或写入审计记录。卸载前必须生成包含目标路径、归属权和默认保留项的预览清单。
+2. **校验与加锁**：用户确认后，`workbench` 校验目标路径是否在白名单内，按统一顺序获取目标目录及共享资源（如共用配置文件或用户 `PATH`）的跨进程独占锁，并在持锁后重新读取当前版本、事务日志与运行中的客户端进程。
+3. **执行与恢复**：
+   - 修改现有文件时，采用写前日志、单次操作前文件快照与逐文件原子替换，长期备份集仅用于用户主动发起的一键还原；
+   - 创建或替换整个便携目录时，先在同磁盘临时目录完成复制与校验，确认无误后再原子发布到目标路径；
+   - 调用系统安装程序时，先记录安装意图与目标版本；若意外丢失退出状态，重启后先查询系统实际安装结果，再决定是否重试。
+4. **结果反馈与审计**：向界面清晰展示安装、汉化、配置与核验各自的结果。如果客户端更新成功但当前词库尚未兼容新版本，应保留可正常启动的新版本客户端，单独提示汉化跳过。审计日志记录操作目标、版本、文件前后 SHA-256 摘要和结果，并支持脱敏导出。
+
+## 已知边界与演进项
+
+| 模块 | 当前边界 | 后续验收目标 |
+|---|---|---|
+| [electron-state/src/baseline.rs](../crates/engines/electron-state/src/baseline.rs) | 生产环境的默认代码签名验证器目前采取保守策略，统一返回“未验证官方来源”，七态基线分类逻辑通过测试替身验证。 | 在正式对外宣称“已验证官方原版”前，接入 Windows Authenticode 与 macOS `codesign` 实机验证。 |
+| [engines/verifier](../crates/engines/verifier) | 已覆盖 L0 传输安全（禁止跨源重定向）与响应结构严格校验。 | 在 M3B 阶段补齐 L1–L3 协议一致性、缓存计量与统计对照验证（套件 D 完整版）。 |
+| [engines/installer](../crates/engines/installer) | 核心安装、下载、两代目录切换、命令行工具与 L1–L4 卸载引擎及套件 E 已落地；系统级安装程序驱动与用户 `PATH` 存储采用可替换接口，当前测试使用隔离实现。 | 在后续阶段对接 Windows / macOS 真实系统安装程序、注册表/壳层 `PATH` 及快捷方式创建。 |
+| `engines/connections` | 尚未开始编码实现，当前已完成架构契约定义。 | 按[路线图与验收标准](roadmap.md)通过 M3A 门禁后合入。 |
+
+## 开源与发行边界
+
+公开仓库仅分发本工具的源码与词库，不附带任何第三方商业软件安装包，也不硬编码私有商业镜像域名。所有联网下载、模型核验与用户数据清理均需用户显式触发。如果下游组织需要打包带有自定义品牌、预置国内下载镜像或锁定接入地址的定制发行版，可通过外部构建参数注入，无需改动主仓库源码。目标桌面安装包体积控制在 10–15 MB，实际体积、文件校验清单与构建来源证明将在 M4 阶段统一测量并发布。

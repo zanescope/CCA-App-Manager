@@ -1,0 +1,859 @@
+//! Codex portable installation copy use case.
+//!
+//! Enforces lock-before-create, same-volume staging with SHA-256 & launchability verification,
+//! two-phase durable publish finalization (`staging` -> `published` -> registration -> idempotent
+//! audit -> marker cleanup), and persistent custom portable directory registration across refreshes
+//! and restarts.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs::OpenOptions;
+
+use super::*;
+use tx_engine::{
+    checked_path, create_synced_directories, file_sha256_hex, retry_transient_fs, sync_parent,
+    validate_id, write_atomic_json, write_synced_bytes, AuditSink,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortableCopyFault {
+    None,
+    /// Simulate process crash after files have been staged into the sibling staging directory,
+    /// leaving the durable staging marker behind without publishing to `dest_root`.
+    AfterStagingBeforePublish,
+    /// Simulate process crash immediately after renaming staging -> `dest_root`,
+    /// BEFORE updating the marker phase from `staging` to `published`.
+    AfterRenameBeforePublishedMarker,
+    /// Simulate process crash or audit failure after `dest_root` is published and marker is in
+    /// `published` phase, BEFORE registration and audit complete.
+    AfterPublishBeforeAudit,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PortableStagingPhase {
+    Staging,
+    Published,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PortableStagingRecord {
+    schema_version: u32,
+    tx_id: String,
+    phase: PortableStagingPhase,
+    staging_dir: String,
+    dest_root: String,
+    source_root: String,
+    payload_root: String,
+    app_version: String,
+    copied_file_count: usize,
+    #[serde(default)]
+    expected_asar_sha256: Option<String>,
+    #[serde(default)]
+    expected_header_sha256: Option<String>,
+    #[serde(default)]
+    expected_exe_sha256: Option<String>,
+    #[serde(default)]
+    expected_unpacked_digest: Option<String>,
+    #[serde(default)]
+    expected_full_tree_digest: Option<String>,
+    #[serde(default)]
+    registered: bool,
+    #[serde(default)]
+    audit_committed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredPortableEntry {
+    pub app: String,
+    pub install_root: String,
+    pub primary_asar: String,
+    pub exe_path: Option<String>,
+    pub registered_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisteredInstallationsRegistry {
+    schema_version: u32,
+    entries: Vec<RegisteredPortableEntry>,
+}
+
+fn staging_marker_path(lock: &TargetLockGuard) -> PathBuf {
+    lock.install_state_dir().join("portable-staging.json")
+}
+
+fn registry_file_path(shared_state: &SharedStateRoot) -> PathBuf {
+    shared_state
+        .base_dir()
+        .join("registered-installations.json")
+}
+
+fn registry_lock_path(shared_state: &SharedStateRoot) -> PathBuf {
+    shared_state
+        .base_dir()
+        .join("registered-installations.lock")
+}
+
+fn is_symlink_or_reparse(path: &Path) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(meta.file_attributes() & 0x400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
+}
+
+fn collect_relative_files(
+    base: &Path,
+    current: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(current)
+        .map_err(|e| e.to_string())?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        if is_symlink_or_reparse(&path).map_err(|e| e.to_string())? {
+            return Err(format!(
+                "拒绝复制包含符号链接或重解析点的条目: {}",
+                path.display()
+            ));
+        }
+        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            collect_relative_files(base, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|_| format!("无法计算相对路径: {}", path.display()))?;
+            out.push(rel.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+fn compute_full_tree_snapshot(root: &Path) -> Result<(BTreeMap<PathBuf, String>, String), String> {
+    let mut rel_files = Vec::new();
+    collect_relative_files(root, root, &mut rel_files)?;
+    let mut hashes = BTreeMap::new();
+    let mut digest_map = BTreeMap::new();
+    for rel in rel_files {
+        let full = root.join(&rel);
+        let sha = file_sha256_hex(&full).map_err(|e| e.to_string())?;
+        let key = rel.to_string_lossy().replace('\\', "/");
+        digest_map.insert(key, sha.clone());
+        hashes.insert(rel, sha);
+    }
+    let serialized = serde_json::to_vec(&digest_map).map_err(|e| e.to_string())?;
+    Ok((hashes, sha256_hex(&serialized)))
+}
+
+fn expected_digest_from_record(
+    record: &PortableStagingRecord,
+) -> Option<ExpectedCodexPortableDigest> {
+    Some(ExpectedCodexPortableDigest {
+        asar_sha256: record.expected_asar_sha256.clone()?,
+        asar_header_sha256: record.expected_header_sha256.clone()?,
+        exe_sha256: record.expected_exe_sha256.clone()?,
+        unpacked_tree_digest: record.expected_unpacked_digest.clone(),
+    })
+}
+
+fn cleanup_owned_staging(staging_dir: &Path, marker: &Path) {
+    if staging_dir.exists() {
+        let _ = retry_transient_fs(|| fs::remove_dir_all(staging_dir));
+    }
+    if marker.exists() {
+        let _ = retry_transient_fs(|| fs::remove_file(marker));
+    }
+}
+
+fn normalize_registry_key(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        normalized.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
+impl OperationCoordinator {
+    /// Strictly read-only load of persisted custom portable installations.
+    /// Performs ZERO disk writes and never creates directories when the file does not exist.
+    pub fn load_registered_portable_installations(&self) -> Vec<RegisteredPortableEntry> {
+        self.load_registered_portable_installations_checked()
+            .unwrap_or_default()
+    }
+
+    /// Strictly read-only discovery of all pending M2.1 `portable-staging.json` records under
+    /// `shared_state`, returning `(dest_root, staging_dir)` pairs so L4 uninstall coexisting-install
+    /// checks never delete an already-published or mid-publish portable copy before registration!
+    pub(super) fn list_pending_portable_staging_paths(
+        &self,
+    ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+        let base = self.shared_state.base_dir();
+        if !base.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(base)
+            .map_err(|e| format!("读取共享状态目录以盘点待恢复便携副本失败：{e}"))?
+        {
+            let state_dir = entry.map_err(|e| e.to_string())?.path();
+            if !state_dir.is_dir() {
+                continue;
+            }
+            let marker = state_dir.join("portable-staging.json");
+            if !marker.is_file() {
+                continue;
+            }
+            let raw = fs::read(&marker).map_err(|e| {
+                format!(
+                    "读取便携副本恢复记录 {} 失败，已中止清理以保护潜在并存安装：{e}",
+                    marker.display()
+                )
+            })?;
+            let rec: PortableStagingRecord = serde_json::from_slice(&raw).map_err(|e| {
+                format!(
+                    "便携副本恢复记录 {} 已损坏，已中止清理以保护潜在并存安装：{e}",
+                    marker.display()
+                )
+            })?;
+            out.push((PathBuf::from(rec.dest_root), PathBuf::from(rec.staging_dir)));
+        }
+        Ok(out)
+    }
+
+    /// Strictly read-only load that surfaces parse corruption errors instead of hiding them.
+    pub fn load_registered_portable_installations_checked(
+        &self,
+    ) -> Result<Vec<RegisteredPortableEntry>, String> {
+        let path = registry_file_path(&self.shared_state);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read(&path).map_err(|e| format!("读取受管安装清单失败：{e}"))?;
+        let reg = serde_json::from_slice::<RegisteredInstallationsRegistry>(&raw)
+            .map_err(|e| format!("受管安装清单 {} 已损坏：{e}", path.display()))?;
+        Ok(reg.entries)
+    }
+
+    pub(super) fn persist_registered_portable_installation(
+        &self,
+        target: &InstallTargetFiles,
+    ) -> Result<(), String> {
+        create_synced_directories(self.shared_state.base_dir()).map_err(|e| e.to_string())?;
+        let lock_path = registry_lock_path(&self.shared_state);
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("无法打开受管安装清单锁: {e}"))?;
+        lock_file
+            .lock()
+            .map_err(|e| format!("无法获取受管安装清单锁: {e}"))?;
+
+        let reg_path = registry_file_path(&self.shared_state);
+        let mut reg = if reg_path.is_file() {
+            let raw = fs::read(&reg_path).map_err(|e| e.to_string())?;
+            serde_json::from_slice::<RegisteredInstallationsRegistry>(&raw).map_err(|e| {
+                format!(
+                    "既有受管安装清单 {} 已损坏，已拒绝覆盖以保护历史自定义目录记录：{e}",
+                    reg_path.display()
+                )
+            })?
+        } else {
+            RegisteredInstallationsRegistry::default()
+        };
+        reg.schema_version = 1;
+
+        let canonical_root = checked_path(&target.install_root)
+            .map_err(|e| e.to_string())?
+            .display()
+            .to_string();
+        let canonical_asar = checked_path(&target.primary_asar)
+            .map_err(|e| e.to_string())?
+            .display()
+            .to_string();
+        let canonical_exe = match &target.exe_path {
+            Some(p) => Some(
+                checked_path(p)
+                    .map_err(|e| e.to_string())?
+                    .display()
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let key = normalize_registry_key(&canonical_root);
+        reg.entries
+            .retain(|e| !(e.app == target.app && normalize_registry_key(&e.install_root) == key));
+        reg.entries.push(RegisteredPortableEntry {
+            app: target.app.clone(),
+            install_root: canonical_root,
+            primary_asar: canonical_asar,
+            exe_path: canonical_exe,
+            registered_at: chrono::Utc::now().to_rfc3339(),
+        });
+
+        write_atomic_json(&reg_path, &reg, "reg-portable").map_err(|e| e.to_string())?;
+        drop(lock_file);
+        Ok(())
+    }
+
+    pub(super) fn remove_registered_portable_installation(
+        &self,
+        app: &str,
+        install_root: &Path,
+    ) -> Result<(), String> {
+        let reg_path = registry_file_path(&self.shared_state);
+        if !reg_path.is_file() {
+            return Ok(());
+        }
+        create_synced_directories(self.shared_state.base_dir()).map_err(|e| e.to_string())?;
+        let lock_path = registry_lock_path(&self.shared_state);
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("无法打开受管安装清单锁: {e}"))?;
+        lock_file
+            .lock()
+            .map_err(|e| format!("无法获取受管安装清单锁: {e}"))?;
+
+        let raw = fs::read(&reg_path).map_err(|e| e.to_string())?;
+        let mut reg =
+            serde_json::from_slice::<RegisteredInstallationsRegistry>(&raw).map_err(|e| {
+                format!(
+                    "既有受管安装清单 {} 已损坏，已拒绝修改以保护历史自定义目录记录：{e}",
+                    reg_path.display()
+                )
+            })?;
+        reg.schema_version = 1;
+        let normalized_root = checked_path(install_root)
+            .unwrap_or_else(|_| install_root.to_path_buf())
+            .display()
+            .to_string();
+        let key = normalize_registry_key(&normalized_root);
+        reg.entries
+            .retain(|e| !(e.app == app && normalize_registry_key(&e.install_root) == key));
+        write_atomic_json(&reg_path, &reg, "reg-portable").map_err(|e| e.to_string())?;
+        drop(lock_file);
+        Ok(())
+    }
+
+    /// Complete post-publish finalization (persistent registration + idempotent audit + marker cleanup)
+    /// for an already-renamed portable copy. Safe to re-run across crashes or transient audit errors.
+    fn finalize_published_portable(
+        &self,
+        lock: &TargetLockGuard,
+        marker_path: &Path,
+        mut record: PortableStagingRecord,
+    ) -> Result<CodexPortableCloneReport, String> {
+        let canonical_dest = checked_path(lock.install_root()).map_err(|e| e.to_string())?;
+        let expected = expected_digest_from_record(&record).ok_or_else(|| {
+            "便携发布记录缺少文件校验摘要，无法继续收尾；请检查目标目录后人工处理。".to_string()
+        })?;
+        let published =
+            verify_codex_portable_destination(&canonical_dest, &expected).map_err(|e| {
+                format!(
+                    "已发布的便携副本内容与发布记录不一致，已保留目标目录与恢复记录供人工核查：{e}"
+                )
+            })?;
+        if let Some(ref expected_tree) = record.expected_full_tree_digest {
+            let (_, actual_tree) = compute_full_tree_snapshot(&canonical_dest)?;
+            if &actual_tree != expected_tree {
+                return Err(format!(
+                    "已发布的便携副本目录 {} 在收尾前发生变化，已保留目标目录与恢复记录供人工核查。",
+                    canonical_dest.display()
+                ));
+            }
+        }
+
+        let report = CodexPortableCloneReport {
+            source_root: record.source_root.clone(),
+            payload_root: record.payload_root.clone(),
+            dest_root: canonical_dest.display().to_string(),
+            asar_path: published.asar_path.display().to_string(),
+            exe_path: Some(published.exe_path.display().to_string()),
+            app_version: record.app_version.clone(),
+            copied_file_count: record.copied_file_count,
+            asar_sha256: published.asar_sha256.clone(),
+            exe_sha256: Some(published.exe_sha256.clone()),
+            unpacked_tree_digest: published.unpacked_tree_digest.clone(),
+        };
+
+        let portable_target = InstallTargetFiles {
+            app: "codex".into(),
+            install_root: canonical_dest,
+            primary_asar: published.asar_path,
+            secondary_asar: None,
+            exe_path: Some(published.exe_path),
+            explicit_app_version: None,
+        };
+
+        if !record.registered {
+            self.persist_registered_portable_installation(&portable_target)?;
+            self.path_guard
+                .register_writable_installation(portable_target)?;
+            record.registered = true;
+            write_atomic_json(marker_path, &record, &format!("stage-{}", record.tx_id))
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.path_guard
+                .register_writable_installation(portable_target)?;
+        }
+
+        if !record.audit_committed {
+            let audit_files = vec![
+                AuditFileRecord {
+                    target_path: report.asar_path.clone(),
+                    before_sha256: None,
+                    after_sha256: Some(report.asar_sha256.clone()),
+                },
+                AuditFileRecord {
+                    target_path: report.exe_path.clone().unwrap_or_default(),
+                    before_sha256: None,
+                    after_sha256: report.exe_sha256.clone(),
+                },
+            ];
+            let audit_rec = AuditRecord {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                app: "codex".into(),
+                action: "codex-portable-clone".into(),
+                root_id: Some(lock.root_id().to_string()),
+                tx_id: Some(record.tx_id.clone()),
+                target_path: report.dest_root.clone(),
+                before_sha256: None,
+                after_sha256: Some(report.asar_sha256.clone()),
+                backup_path: None,
+                files: audit_files,
+                note: format!(
+                    "已从 {} 完整复制并校验 Codex 便携副本（版本 {}，共 {} 个文件）",
+                    report.source_root, report.app_version, report.copied_file_count
+                ),
+            };
+            self.audit_store.append_idempotent(audit_rec)?;
+            record.audit_committed = true;
+            write_atomic_json(marker_path, &record, &format!("stage-{}", record.tx_id))
+                .map_err(|e| e.to_string())?;
+        }
+
+        let _ = retry_transient_fs(|| fs::remove_file(marker_path));
+        Ok(report)
+    }
+
+    /// Reconcile any leftover `portable-staging.json` under the held `TargetLockGuard`:
+    /// - If a previous attempt already renamed into `dest_root` (either `Published` phase, or
+    ///   `Staging` phase where staging disappeared and `dest_root` cryptographically matches all
+    ///   expected hashes), finalize registration & idempotent audit and return `Ok(Some(report))`.
+    /// - Otherwise, remove ONLY our validated stale staging sibling and marker and return `Ok(None)`.
+    pub(super) fn reconcile_existing_portable_staging(
+        &self,
+        lock: &TargetLockGuard,
+    ) -> Result<Option<CodexPortableCloneReport>, String> {
+        let marker = staging_marker_path(lock);
+        if !marker.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let raw = fs::read(&marker).map_err(|e| e.to_string())?;
+        let mut record: PortableStagingRecord = serde_json::from_slice(&raw)
+            .map_err(|e| format!("无法解析残留的便携暂存记录 {}: {e}", marker.display()))?;
+        validate_id(&record.tx_id).map_err(|e| e.to_string())?;
+
+        let expected_staging = tx_scoped_sibling_path(lock.install_root(), &record.tx_id, "stage");
+        let recorded_staging =
+            checked_path(Path::new(&record.staging_dir)).map_err(|e| e.to_string())?;
+        let expected_checked = checked_path(&expected_staging).map_err(|e| e.to_string())?;
+        if recorded_staging != expected_checked {
+            return Err(format!(
+                "残留的便携暂存记录路径异常，已拒绝自动清理: {}",
+                record.staging_dir
+            ));
+        }
+
+        if record.phase == PortableStagingPhase::Published {
+            let report = self.finalize_published_portable(lock, &marker, record)?;
+            return Ok(Some(report));
+        }
+
+        // `Staging` phase: detect crash that occurred right after `fs::rename` before marker flip.
+        let staging_exists = expected_checked.try_exists().map_err(|e| e.to_string())?;
+        let dest_exists = lock
+            .install_root()
+            .try_exists()
+            .map_err(|e| e.to_string())?;
+        if !staging_exists && dest_exists {
+            let expected = expected_digest_from_record(&record).ok_or_else(|| {
+                format!(
+                    "检测到便携目录重命名后目标目录已存在，但恢复记录 {} 缺少文件摘要，已保留目标目录与恢复记录供人工核查。",
+                    marker.display()
+                )
+            })?;
+            verify_codex_portable_destination(lock.install_root(), &expected).map_err(|e| {
+                format!(
+                    "检测到便携目录重命名后目标目录已发生变化，已保留目标目录与恢复记录供人工核查：{e}"
+                )
+            })?;
+            if let Some(ref expected_tree) = record.expected_full_tree_digest {
+                let (_, actual_tree) = compute_full_tree_snapshot(lock.install_root())?;
+                if &actual_tree != expected_tree {
+                    return Err(format!(
+                        "检测到便携目录重命名后目标目录 {} 的文件集合已发生变化，已保留目标目录与恢复记录供人工核查。",
+                        lock.install_root().display()
+                    ));
+                }
+            }
+            record.phase = PortableStagingPhase::Published;
+            write_atomic_json(&marker, &record, &format!("stage-{}", record.tx_id))
+                .map_err(|e| e.to_string())?;
+            let report = self.finalize_published_portable(lock, &marker, record)?;
+            return Ok(Some(report));
+        }
+
+        if staging_exists {
+            retry_transient_fs(|| fs::remove_dir_all(&expected_checked))
+                .map_err(|e| e.to_string())?;
+        }
+        let _ = retry_transient_fs(|| fs::remove_file(&marker));
+        Ok(None)
+    }
+
+    /// Clone a read-only Windows MSIX / Store (or standard) Codex installation into a
+    /// user-writable portable directory under `TargetLockGuard`, persisting registration in
+    /// `registered-installations.json`, updating `PathGuard`, and writing an idempotent audit entry.
+    pub fn prepare_codex_portable_copy(
+        &self,
+        source_root: &Path,
+        dest_root: &Path,
+        probe: &dyn ProcessProbe,
+    ) -> Result<CodexPortableCloneReport, String> {
+        self.prepare_codex_portable_copy_with_fault(
+            source_root,
+            dest_root,
+            probe,
+            PortableCopyFault::None,
+        )
+    }
+
+    /// Same as `prepare_codex_portable_copy`, with an injectable crash point for
+    /// interrupted-staging and post-publish recovery tests.
+    pub fn prepare_codex_portable_copy_with_fault(
+        &self,
+        source_root: &Path,
+        dest_root: &Path,
+        probe: &dyn ProcessProbe,
+        fault: PortableCopyFault,
+    ) -> Result<CodexPortableCloneReport, String> {
+        self.prepare_codex_portable_copy_with_hooks(source_root, dest_root, probe, fault, None)
+    }
+
+    /// Same as `prepare_codex_portable_copy_with_fault`, additionally allowing a deterministic
+    /// mid-copy hook (`mid_copy_hook(payload_root)`) to test rejection of mixed-version copies
+    /// when a writable source directory changes while non-core files (DLL/PAK) are being copied.
+    pub fn prepare_codex_portable_copy_with_hooks(
+        &self,
+        source_root: &Path,
+        dest_root: &Path,
+        probe: &dyn ProcessProbe,
+        fault: PortableCopyFault,
+        mid_copy_hook: Option<&dyn Fn(&Path) -> Result<(), String>>,
+    ) -> Result<CodexPortableCloneReport, String> {
+        let detected = self.path_guard.install_root(source_root)?;
+        if detected.app != "codex" {
+            return Err("便携副本复制仅支持已扫描的 Codex 安装目录。".into());
+        }
+        let validated_dest = self.path_guard.validate_writable_destination(dest_root)?;
+
+        // 1. Acquire TargetLock on the normalized destination path BEFORE touching the filesystem!
+        let tx_id = Self::unique_tx_id("portable");
+        let lock = self
+            .shared_state
+            .try_acquire_lock(
+                &validated_dest,
+                &self.flavor_id,
+                &tx_id,
+                "codex-portable-clone",
+            )
+            .map_err(|e| e.to_string())?;
+
+        // If copying into a subdirectory of `codex_home` (such as `<codex_home>/zh-cn-patched`),
+        // also acquire the parent `codex_home` lock AFTER `dest` (matching fixed child -> parent
+        // lock order) so a concurrent L4 uninstall of `codex_home` can never race with this clone!
+        let _codex_home_parent_lock =
+            if let Some(codex_home) = self.codex_config_path.as_deref().and_then(Path::parent) {
+                if installer::path_contains_or_equals(codex_home, lock.install_root())
+                    && !installer::path_contains_or_equals(lock.install_root(), codex_home)
+                {
+                    Some(
+                        self.shared_state
+                            .try_acquire_lock(
+                                codex_home,
+                                &self.flavor_id,
+                                &tx_id,
+                                "codex-portable-clone-parent",
+                            )
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        // 2. Lock-inner checks: pending WAL journals, running processes, and leftover staging/publish markers.
+        let inspection =
+            reread_and_finalize_under_lock(&lock, &self.audit_store).map_err(|e| e.to_string())?;
+        if let Some(blocking) = inspection.unresolved_journals.first() {
+            return Err(format!(
+                "目标便携目录存在未完成的历史事务 {}（{:?}），请先恢复或处理后再复制。",
+                blocking.tx_id, blocking.state
+            ));
+        }
+
+        let proc_report = check_app_processes_with_probe("codex", probe);
+        if proc_report.blocking {
+            return Err(proc_report.guidance);
+        }
+
+        // If a prior attempt already published `dest_root` and crashed before registration/audit,
+        // finish that exact publish idempotently instead of failing with "non-empty directory"!
+        if let Some(finalized) = self.reconcile_existing_portable_staging(&lock)? {
+            return Ok(finalized);
+        }
+
+        let canonical_dest = lock.install_root().to_path_buf();
+        let dest_existed_empty = if canonical_dest.try_exists().map_err(|e| e.to_string())? {
+            if !canonical_dest.is_dir() {
+                return Err(format!(
+                    "目标便携路径已存在且不是目录: {}",
+                    canonical_dest.display()
+                ));
+            }
+            if fs::read_dir(&canonical_dest)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_some()
+            {
+                return Err(format!(
+                    "目标便携目录非空，已拒绝覆盖: {}",
+                    canonical_dest.display()
+                ));
+            }
+            true
+        } else {
+            false
+        };
+
+        // 3. Validate source integrity (including mandatory launchable Codex.exe) and zero overlap.
+        let validated_source =
+            validate_codex_portable_source(&detected.path).map_err(|e| e.to_string())?;
+        let canonical_source = &validated_source.canonical_source;
+        let canonical_payload = &validated_source.payload_root;
+        if canonical_dest.starts_with(canonical_source)
+            || canonical_source.starts_with(&canonical_dest)
+            || canonical_dest.starts_with(canonical_payload)
+            || canonical_payload.starts_with(&canonical_dest)
+        {
+            return Err("便携副本目标目录不能与源安装目录重叠或相互包含。".into());
+        }
+
+        // 4. Create a same-volume sibling staging directory (NEVER write partial files into dest_root).
+        let dest_parent = canonical_dest
+            .parent()
+            .ok_or_else(|| format!("无法确定目标便携目录的父目录: {}", canonical_dest.display()))?;
+        create_synced_directories(dest_parent).map_err(|e| e.to_string())?;
+        let canonical_dest = checked_path(&canonical_dest).map_err(|e| e.to_string())?;
+        let staging_dir = tx_scoped_sibling_path(&canonical_dest, &tx_id, "stage");
+        let marker_path = staging_marker_path(&lock);
+        let mut staging_record = PortableStagingRecord {
+            schema_version: 1,
+            tx_id: tx_id.clone(),
+            phase: PortableStagingPhase::Staging,
+            staging_dir: staging_dir.display().to_string(),
+            dest_root: canonical_dest.display().to_string(),
+            source_root: detected.path.display().to_string(),
+            payload_root: canonical_payload.display().to_string(),
+            app_version: validated_source.app_version.clone(),
+            copied_file_count: 0,
+            expected_asar_sha256: None,
+            expected_header_sha256: None,
+            expected_exe_sha256: None,
+            expected_unpacked_digest: None,
+            expected_full_tree_digest: None,
+            registered: false,
+            audit_committed: false,
+        };
+        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))
+            .map_err(|e| e.to_string())?;
+
+        if let Err(err) = fs::create_dir(&staging_dir) {
+            cleanup_owned_staging(&staging_dir, &marker_path);
+            return Err(format!("创建便携副本暂存目录失败: {err}"));
+        }
+
+        // Snapshot EVERY regular file's SHA-256 (including DLLs, PAKs, ASAR, EXE) BEFORE copying,
+        // so any concurrent source upgrade during copy is detected and rejected instead of
+        // producing a mixed-version directory!
+        let (pre_copy_hashes, pre_copy_tree_digest) =
+            match compute_full_tree_snapshot(canonical_payload) {
+                Ok(v) => v,
+                Err(err) => {
+                    cleanup_owned_staging(&staging_dir, &marker_path);
+                    return Err(err);
+                }
+            };
+
+        let expected_digest = validated_source.expected_digest();
+        let copy_and_verify: Result<(usize, adapter_codex::VerifiedCodexDestination), String> =
+            (|| {
+                // Verify pre-copy snapshot agrees with `validate_codex_portable_source` on core files.
+                let rel_asar = PathBuf::from("resources").join("app.asar");
+                if pre_copy_hashes.get(&rel_asar).map(String::as_str)
+                    != Some(expected_digest.asar_sha256.as_str())
+                {
+                    return Err("复制开始前检测到源目录 app.asar 已发生变化，已中止复制。".into());
+                }
+                let exe_rel = validated_source
+                    .exe_path
+                    .strip_prefix(canonical_payload)
+                    .map_err(|_| "无法定位源目录 Codex.exe 相对路径".to_string())?;
+                if pre_copy_hashes.get(exe_rel).map(String::as_str)
+                    != Some(expected_digest.exe_sha256.as_str())
+                {
+                    return Err("复制开始前检测到源目录 Codex.exe 已发生变化，已中止复制。".into());
+                }
+
+                for (rel, expected_sha) in &pre_copy_hashes {
+                    let src = canonical_payload.join(rel);
+                    let dst = staging_dir.join(rel);
+                    let bytes = retry_transient_fs(|| fs::read(&src)).map_err(|e| e.to_string())?;
+                    let read_sha = sha256_hex(&bytes);
+                    if &read_sha != expected_sha {
+                        return Err(format!(
+                            "复制期间源文件发生变化，已拒绝发布混版目录: {}",
+                            src.display()
+                        ));
+                    }
+                    write_synced_bytes(&dst, &bytes).map_err(|e| e.to_string())?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = fs::metadata(&src)
+                            .map_err(|e| e.to_string())?
+                            .permissions()
+                            .mode()
+                            & 0o7777;
+                        fs::set_permissions(&dst, fs::Permissions::from_mode(mode))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let actual_sha = file_sha256_hex(&dst).map_err(|e| e.to_string())?;
+                    if &actual_sha != expected_sha {
+                        return Err(format!(
+                            "复制文件校验失败（SHA-256 不一致）: {}",
+                            dst.display()
+                        ));
+                    }
+                }
+
+                if let Some(hook) = mid_copy_hook {
+                    hook(canonical_payload)?;
+                }
+
+                // Re-snapshot source directory AFTER copying to guarantee no DLL/PAK/binary changed
+                // or appeared/disappeared while copying, and verify staging tree digest matches!
+                let (post_copy_hashes, post_copy_tree_digest) =
+                    compute_full_tree_snapshot(canonical_payload)?;
+                if post_copy_hashes != pre_copy_hashes
+                    || post_copy_tree_digest != pre_copy_tree_digest
+                {
+                    return Err(
+                        "复制期间源安装目录发生版本变更或文件改动，已中止发布以避免生成混版副本；请重试。"
+                            .into(),
+                    );
+                }
+                let (_, staged_tree_digest) = compute_full_tree_snapshot(&staging_dir)?;
+                if staged_tree_digest != pre_copy_tree_digest {
+                    return Err("暂存目录完整文件摘要与源快照不一致，已中止发布。".into());
+                }
+
+                let verified = verify_codex_portable_destination(&staging_dir, &expected_digest)
+                    .map_err(|e| e.to_string())?;
+                Ok((pre_copy_hashes.len(), verified))
+            })();
+
+        let (copied_file_count, _) = match copy_and_verify {
+            Ok(v) => v,
+            Err(err) => {
+                cleanup_owned_staging(&staging_dir, &marker_path);
+                return Err(err);
+            }
+        };
+
+        // Persist expected hashes BEFORE rename so even a crash immediately after rename
+        // (before flipping phase to Published) can be deterministically recognized and finalized.
+        staging_record.copied_file_count = copied_file_count;
+        staging_record.expected_asar_sha256 = Some(expected_digest.asar_sha256.clone());
+        staging_record.expected_header_sha256 = Some(expected_digest.asar_header_sha256.clone());
+        staging_record.expected_exe_sha256 = Some(expected_digest.exe_sha256.clone());
+        staging_record.expected_unpacked_digest = expected_digest.unpacked_tree_digest.clone();
+        staging_record.expected_full_tree_digest = Some(pre_copy_tree_digest);
+        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))
+            .map_err(|e| e.to_string())?;
+
+        if fault == PortableCopyFault::AfterStagingBeforePublish {
+            return Err("injected fault: AfterStagingBeforePublish".into());
+        }
+
+        // 5. Atomically publish verified staging directory into `canonical_dest` while still holding lock.
+        if dest_existed_empty {
+            if let Err(err) = retry_transient_fs(|| fs::remove_dir(&canonical_dest)) {
+                cleanup_owned_staging(&staging_dir, &marker_path);
+                return Err(format!("目标便携目录在发布前不再为空，已中止覆盖: {err}"));
+            }
+        }
+        if let Err(err) = retry_transient_fs(|| fs::rename(&staging_dir, &canonical_dest)) {
+            if dest_existed_empty {
+                let _ = fs::create_dir(&canonical_dest);
+            }
+            cleanup_owned_staging(&staging_dir, &marker_path);
+            return Err(format!("发布便携副本目录失败: {err}"));
+        }
+        let _ = sync_parent(&canonical_dest);
+
+        if fault == PortableCopyFault::AfterRenameBeforePublishedMarker {
+            return Err("injected fault: AfterRenameBeforePublishedMarker".into());
+        }
+
+        // Mark durable `Published` phase BEFORE registration and audit; marker is only deleted
+        // AFTER both persistent registration and idempotent audit succeed.
+        staging_record.phase = PortableStagingPhase::Published;
+        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))
+            .map_err(|e| e.to_string())?;
+
+        if fault == PortableCopyFault::AfterPublishBeforeAudit {
+            return Err("injected fault: AfterPublishBeforeAudit".into());
+        }
+
+        self.finalize_published_portable(&lock, &marker_path, staging_record)
+    }
+}

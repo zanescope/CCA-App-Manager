@@ -1,0 +1,366 @@
+//! Filesystem write allowlist (`PathGuard`) preventing path traversal or arbitrary host writes.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use electron_state::InstallTargetFiles;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+#[derive(Clone)]
+pub struct DetectedRoot {
+    pub app: String,
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
+#[derive(Default)]
+struct ScanInventory {
+    roots: Vec<DetectedRoot>,
+    targets: Vec<InstallTargetFiles>,
+}
+
+pub struct PathGuard {
+    allowed_roots: Mutex<Vec<PathBuf>>,
+    installations: Mutex<ScanInventory>,
+}
+
+impl Default for PathGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn normalize_for_prefix(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("路径不能为空".into());
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!(
+                "拒绝包含上级跳转(..)的不安全路径: {}",
+                path.display()
+            ));
+        }
+    }
+
+    if path.exists() {
+        return path
+            .canonicalize()
+            .map_err(|e| format!("无法规范化路径 {}: {e}", path.display()));
+    }
+
+    let mut missing_tail = Vec::new();
+    let mut cursor = path.to_path_buf();
+    while !cursor.try_exists().map_err(|err| err.to_string())? {
+        if std::fs::symlink_metadata(&cursor).is_ok() {
+            return Err(format!("路径包含无法解析的链接: {}", cursor.display()));
+        }
+        let Some(name) = cursor.file_name() else {
+            return Err(format!("目标路径的上级目录不存在: {}", path.display()));
+        };
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Err(format!("无法解析目标路径父目录: {}", path.display()));
+        };
+        cursor = parent.to_path_buf();
+    }
+
+    let mut base = cursor
+        .canonicalize()
+        .map_err(|e| format!("无法规范化父目录 {}: {e}", cursor.display()))?;
+    for seg in missing_tail.into_iter().rev() {
+        base.push(seg);
+    }
+    Ok(base)
+}
+
+impl PathGuard {
+    pub fn new() -> Self {
+        let guard = Self::empty();
+        guard.register_default_user_roots();
+        guard
+    }
+
+    /// Empty PathGuard with zero pre-populated host directories (useful for isolated tests).
+    pub fn empty() -> Self {
+        Self {
+            allowed_roots: Mutex::new(Vec::new()),
+            installations: Mutex::default(),
+        }
+    }
+
+    fn register_default_user_roots(&self) {
+        if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+            let trimmed = codex_home.trim();
+            if !trimmed.is_empty() {
+                let _ = self.allow_root(&PathBuf::from(trimmed));
+            }
+        }
+        if let Some(user) = directories::UserDirs::new() {
+            let home = user.home_dir();
+            let _ = self.allow_root(&home.join(".codex"));
+            let _ = self.allow_root(&home.join(".claude"));
+        }
+        if let Some(base) = directories::BaseDirs::new() {
+            let _ = self.allow_root(&base.data_local_dir().join("CCA-App-Manager"));
+            let _ = self.allow_root(&base.data_dir().join("Antigravity"));
+            let _ = self.allow_root(&base.data_dir().join("Antigravity IDE"));
+        }
+    }
+
+    pub fn allow_root(&self, root: &Path) -> Result<PathBuf, String> {
+        let normalized = normalize_for_prefix(root)?;
+        let mut roots = self.allowed_roots.lock().map_err(|_| "PathGuard 锁异常")?;
+        if !roots.contains(&normalized) {
+            roots.push(normalized.clone());
+        }
+        Ok(normalized)
+    }
+
+    /// Only native detectors supply this snapshot. A new scan replaces stale identities.
+    pub fn set_detected_installations(
+        &self,
+        targets: Vec<InstallTargetFiles>,
+    ) -> Result<(), String> {
+        let roots = targets
+            .iter()
+            .map(|t| DetectedRoot {
+                app: t.app.clone(),
+                path: t.install_root.clone(),
+                read_only: false,
+            })
+            .collect();
+        self.set_scan(roots, targets)
+    }
+
+    pub fn set_scan(
+        &self,
+        mut roots: Vec<DetectedRoot>,
+        mut targets: Vec<InstallTargetFiles>,
+    ) -> Result<(), String> {
+        let mut inventory = self
+            .installations
+            .lock()
+            .map_err(|_| "安装目录清单锁异常")?;
+        *inventory = ScanInventory::default();
+        for root in &mut roots {
+            root.path = normalize_for_prefix(&root.path)?;
+        }
+        for target in &mut targets {
+            target.install_root = normalize_for_prefix(&target.install_root)?;
+            if !roots
+                .iter()
+                .any(|r| r.app == target.app && r.path == target.install_root)
+            {
+                return Err("此资源包没有对应的安装目录".into());
+            }
+            for path in std::iter::once(&mut target.primary_asar)
+                .chain(target.secondary_asar.iter_mut())
+                .chain(target.exe_path.iter_mut())
+            {
+                *path = normalize_for_prefix(path)?;
+                if !path.starts_with(&target.install_root) {
+                    return Err("检测到的目标文件不属于其安装目录".into());
+                }
+            }
+        }
+        *inventory = ScanInventory { roots, targets };
+        Ok(())
+    }
+
+    /// Register a newly prepared writable installation (such as a Codex portable copy cloned
+    /// inside an already-authorized allowlist root) without discarding other scanned apps.
+    pub fn register_writable_installation(
+        &self,
+        mut target: InstallTargetFiles,
+    ) -> Result<(), String> {
+        let normalized_root = self.validate_allowed(&target.install_root)?;
+        target.install_root = normalized_root.clone();
+        for path in std::iter::once(&mut target.primary_asar)
+            .chain(target.secondary_asar.iter_mut())
+            .chain(target.exe_path.iter_mut())
+        {
+            *path = normalize_for_prefix(path)?;
+            if !path.starts_with(&target.install_root) {
+                return Err("目标文件不属于所注册的安装目录".into());
+            }
+        }
+
+        let mut inventory = self
+            .installations
+            .lock()
+            .map_err(|_| "安装目录清单锁异常")?;
+        inventory
+            .roots
+            .retain(|r| !(r.app == target.app && r.path == normalized_root));
+        inventory.roots.push(DetectedRoot {
+            app: target.app.clone(),
+            path: normalized_root.clone(),
+            read_only: false,
+        });
+        inventory
+            .targets
+            .retain(|t| !(t.app == target.app && t.install_root == normalized_root));
+        inventory.targets.push(target);
+        Ok(())
+    }
+
+    /// Remove a previously registered installation root (e.g. after a managed uninstall completes).
+    pub fn unregister_installation(&self, app: &str, install_root: &Path) -> Result<(), String> {
+        let normalized_root = normalize_for_prefix(install_root)?;
+        let mut inventory = self
+            .installations
+            .lock()
+            .map_err(|_| "安装目录清单锁异常")?;
+        inventory
+            .roots
+            .retain(|r| !(r.app == app && r.path == normalized_root));
+        inventory
+            .targets
+            .retain(|t| !(t.app == app && t.install_root == normalized_root));
+        Ok(())
+    }
+
+    pub fn installation_by_asar(
+        &self,
+        app: &str,
+        asar: &Path,
+    ) -> Result<InstallTargetFiles, String> {
+        let path = normalize_for_prefix(asar)?;
+        self.installations
+            .lock()
+            .map_err(|_| "安装目录清单锁异常")?
+            .targets
+            .iter()
+            .find(|t| {
+                t.app == app && (path == t.primary_asar || t.secondary_asar.as_ref() == Some(&path))
+            })
+            .cloned()
+            .ok_or_else(|| "应用与资源包不匹配，请重新扫描已安装的客户端。".into())
+    }
+
+    pub fn install_root(&self, root: &Path) -> Result<DetectedRoot, String> {
+        let normalized = normalize_for_prefix(root)?;
+        self.installations
+            .lock()
+            .map_err(|_| "安装目录清单锁异常")?
+            .roots
+            .iter()
+            .find(|r| r.path == normalized)
+            .cloned()
+            .ok_or_else(|| "此路径并非已扫描的安装目录。".into())
+    }
+
+    pub fn writable_app(&self, root: &Path) -> Result<String, String> {
+        let root = self.install_root(root)?;
+        if root.read_only {
+            return Err("商店安装目录仅供读取，请先创建可写便携副本。".into());
+        }
+        Ok(root.app)
+    }
+
+    pub fn validate_allowed(&self, target: &Path) -> Result<PathBuf, String> {
+        let normalized = normalize_for_prefix(target)?;
+        let roots = self
+            .allowed_roots
+            .lock()
+            .map_err(|_| "PathGuard 锁异常".to_string())?;
+        let installations = self
+            .installations
+            .lock()
+            .map_err(|_| "安装目录清单锁异常")?;
+        if roots.iter().any(|root| normalized.starts_with(root))
+            || installations
+                .roots
+                .iter()
+                .any(|t| normalized.starts_with(&t.path))
+        {
+            Ok(normalized)
+        } else {
+            Err(format!(
+                "路径不在已授权白名单目录内，已拒绝操作: {}",
+                target.display()
+            ))
+        }
+    }
+
+    /// Validate a user-writable destination path (e.g. portable clone destination):
+    /// MUST reside strictly inside an authorized writable `allowed_roots` entry and NEVER
+    /// inside any read-only detected installation root (such as `WindowsApps` MSIX).
+    pub fn validate_writable_destination(&self, target: &Path) -> Result<PathBuf, String> {
+        if let Ok(meta) = std::fs::symlink_metadata(target) {
+            #[cfg(windows)]
+            let is_link = {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & 0x400 != 0
+            };
+            #[cfg(not(windows))]
+            let is_link = meta.file_type().is_symlink();
+            if is_link {
+                return Err(format!(
+                    "拒绝写入符号链接或重解析点目录: {}",
+                    target.display()
+                ));
+            }
+        }
+        let normalized = normalize_for_prefix(target)?;
+        let installations = self
+            .installations
+            .lock()
+            .map_err(|_| "安装目录清单锁异常")?;
+        if installations.roots.iter().any(|r| {
+            r.read_only && (normalized.starts_with(&r.path) || r.path.starts_with(&normalized))
+        }) {
+            return Err("目标目录与只读商店安装目录重叠，已拒绝写入。".into());
+        }
+        drop(installations);
+
+        let roots = self
+            .allowed_roots
+            .lock()
+            .map_err(|_| "PathGuard 锁异常".to_string())?;
+        if roots.iter().any(|root| normalized.starts_with(root)) {
+            Ok(normalized)
+        } else {
+            Err(format!(
+                "目标便携目录不在已授权可写白名单目录内，已拒绝操作: {}",
+                target.display()
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn path_guard_allows_registered_subtree_and_blocks_traversal_and_outside_paths() {
+        let dir = std::env::temp_dir().join("cca_m1_path_guard_test");
+        let _ = fs::remove_dir_all(&dir);
+        let allowed = dir.join("allowed_app");
+        let outside = dir.join("outside_secret");
+        fs::create_dir_all(allowed.join("resources")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let ok_file = allowed.join("resources").join("app.asar");
+        fs::write(&ok_file, b"demo").unwrap();
+        let bad_file = outside.join("secret.txt");
+        fs::write(&bad_file, b"nope").unwrap();
+
+        let guard = PathGuard::empty();
+        guard.allow_root(&allowed).unwrap();
+
+        assert!(guard.validate_allowed(&ok_file).is_ok());
+        assert!(guard
+            .validate_allowed(&allowed.join("new_sub").join("file.bin"))
+            .is_ok());
+        assert!(guard.validate_allowed(&bad_file).is_err());
+        assert!(guard
+            .validate_allowed(&allowed.join("..").join("outside_secret").join("secret.txt"))
+            .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

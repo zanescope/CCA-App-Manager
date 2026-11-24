@@ -1,0 +1,650 @@
+//! Unified localization pack schema, embedded offline baseline packs,
+//! SHA-256 manifest verification for external/hot-update packs, and automated quality linter.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Structural JS literals that must never be statically replaced in minified bundles
+/// (icons, event names, enum tokens). Referenced from `javaht/claude-desktop-zh-cn` (MIT).
+pub const PROTECTED_JS_LITERALS: &[&str] = &[
+    "Search",
+    "Add",
+    "Copy",
+    "Check",
+    "Tasks",
+    "Settings",
+    "Command",
+    "Cancel",
+    "Sort",
+    "Voice",
+    "Default",
+    "Arguments",
+    "Normal",
+    "All",
+    "Application",
+    "Medium",
+    "Motion",
+    "Thinking",
+    "Verbose",
+];
+
+const BUILTIN_CODEX_ZH_CN: &str = include_str!("../packs/codex.zh-CN.json");
+const BUILTIN_CLAUDE_ZH_CN: &str = include_str!("../packs/claude.zh-CN.json");
+const BUILTIN_ANTIGRAVITY_ZH_CN: &str = include_str!("../packs/antigravity.zh-CN.json");
+
+#[derive(Debug, thiserror::Error)]
+pub enum PackError {
+    #[error("unsupported locale '{locale}' for app '{app}'")]
+    UnsupportedPack { app: String, locale: String },
+    #[error("SHA-256 mismatch for pack file '{file}': expected {expected}, got {actual}")]
+    Sha256Mismatch {
+        file: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("manifest metadata mismatch for pack '{file}' field '{field}': expected '{expected}', got '{actual}'")]
+    ManifestMetadataMismatch {
+        file: String,
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+    #[error("pack failed quality lint with {0} error(s): {1}")]
+    LintFailed(usize, String),
+    #[error("unsafe pack file path in manifest: {0}")]
+    UnsafeManifestPath(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, PackError>;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum TargetApp {
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+impl TargetApp {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TargetApp::Codex => "codex",
+            TargetApp::Claude => "claude",
+            TargetApp::Antigravity => "antigravity",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum PackLocale {
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "zh-TW")]
+    ZhTw,
+}
+
+impl PackLocale {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PackLocale::ZhCn => "zh-CN",
+            PackLocale::ZhTw => "zh-TW",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PackEntry {
+    pub key: String,
+    pub source: String,
+    pub target: String,
+    pub scope: String,
+    #[serde(default)]
+    pub static_js: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalizationPack {
+    pub schema_version: u32,
+    pub app: TargetApp,
+    pub locale: PackLocale,
+    pub pack_version: String,
+    pub description: String,
+    #[serde(default)]
+    pub content_skip_selectors: Vec<String>,
+    pub entries: Vec<PackEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PackManifestFile {
+    pub app: TargetApp,
+    pub locale: PackLocale,
+    pub filename: String,
+    pub pack_version: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PackManifest {
+    pub schema_version: u32,
+    pub published_at: String,
+    pub files: Vec<PackManifestFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PackSummary {
+    pub app: TargetApp,
+    pub locale: PackLocale,
+    pub pack_version: String,
+    pub source_kind: String, // "builtin" | "verified-override"
+    pub entry_count: usize,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LintIssue {
+    pub severity: String, // "error" | "warning"
+    pub entry_key: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LintReport {
+    pub ok: bool,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub issues: Vec<LintIssue>,
+}
+
+impl LocalizationPack {
+    pub fn dictionary_for_scopes(&self, scopes: &[&str]) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for e in &self.entries {
+            if scopes.is_empty() || scopes.contains(&e.scope.as_str()) {
+                map.insert(e.source.clone(), e.target.clone());
+            }
+        }
+        map
+    }
+
+    pub fn fingerprint_sha256(&self) -> Result<String> {
+        let bytes = serde_json::to_vec(self)?;
+        Ok(format!("{:x}", Sha256::digest(&bytes)))
+    }
+
+    pub fn summarize(&self, source_kind: &str) -> Result<PackSummary> {
+        Ok(PackSummary {
+            app: self.app,
+            locale: self.locale,
+            pack_version: self.pack_version.clone(),
+            source_kind: source_kind.to_string(),
+            entry_count: self.entries.len(),
+            sha256: self.fingerprint_sha256()?,
+        })
+    }
+}
+
+fn extract_placeholders(text: &str) -> BTreeMap<String, usize> {
+    let re = Regex::new(r"(?:\$\{[^}]+\}|\{\{[^}]+\}\}|\{[A-Za-z0-9_]+\}|%(?:\d+\$)?[sdifuxXo])")
+        .expect("valid placeholder regex");
+    let mut counts = BTreeMap::new();
+    for m in re.find_iter(text) {
+        *counts.entry(m.as_str().to_string()).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn is_pure_lowercase_identifier(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Automated quality gate for localization packs:
+/// - Duplicate keys / conflicting translations within the same scope
+/// - Empty source or target strings
+/// - Placeholder conservation (`%s`, `{0}`, `{{var}}`, `${expr}`)
+/// - Protected structural JS literal guard for `static_js: true` entries
+pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
+    let mut issues = Vec::new();
+    let mut seen_keys = HashSet::new();
+    let mut scope_source_map: HashMap<(String, String), String> = HashMap::new();
+
+    if pack.schema_version != 1 {
+        issues.push(LintIssue {
+            severity: "error".into(),
+            entry_key: "<manifest>".into(),
+            message: format!("unsupported schemaVersion {}", pack.schema_version),
+        });
+    }
+
+    for entry in &pack.entries {
+        if entry.key.trim().is_empty() {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: "<empty>".into(),
+                message: "entry key cannot be empty".into(),
+            });
+        } else if !seen_keys.insert(entry.key.clone()) {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: entry.key.clone(),
+                message: format!("duplicate entry key '{}'", entry.key),
+            });
+        }
+
+        if entry.source.trim().is_empty() || entry.target.trim().is_empty() {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: entry.key.clone(),
+                message: "source and target text must both be non-empty".into(),
+            });
+            continue;
+        }
+
+        let scope_key = (entry.scope.clone(), entry.source.clone());
+        if let Some(prev_target) = scope_source_map.get(&scope_key) {
+            if prev_target != &entry.target {
+                issues.push(LintIssue {
+                    severity: "error".into(),
+                    entry_key: entry.key.clone(),
+                    message: format!(
+                        "conflicting translation for '{}' in scope '{}': '{}' vs '{}'",
+                        entry.source, entry.scope, prev_target, entry.target
+                    ),
+                });
+            }
+        } else {
+            scope_source_map.insert(scope_key, entry.target.clone());
+        }
+
+        let src_ph = extract_placeholders(&entry.source);
+        let dst_ph = extract_placeholders(&entry.target);
+        if src_ph != dst_ph {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: entry.key.clone(),
+                message: format!(
+                    "placeholder mismatch: source has {:?} but target has {:?}",
+                    src_ph, dst_ph
+                ),
+            });
+        }
+
+        if entry.static_js {
+            let trimmed = entry.source.trim();
+            if is_pure_lowercase_identifier(trimmed) {
+                issues.push(LintIssue {
+                    severity: "error".into(),
+                    entry_key: entry.key.clone(),
+                    message: format!(
+                        "static_js rule refuses pure lowercase identifier '{}'",
+                        trimmed
+                    ),
+                });
+            }
+            if PROTECTED_JS_LITERALS.contains(&trimmed) {
+                issues.push(LintIssue {
+                    severity: "error".into(),
+                    entry_key: entry.key.clone(),
+                    message: format!(
+                        "static_js rule refuses protected structural JS literal '{}'",
+                        trimmed
+                    ),
+                });
+            }
+            if entry.target.contains('\n')
+                || entry.target.contains('\r')
+                || entry.target.contains('\0')
+            {
+                issues.push(LintIssue {
+                    severity: "error".into(),
+                    entry_key: entry.key.clone(),
+                    message: "static_js target cannot contain raw newlines or NUL bytes".into(),
+                });
+            }
+        }
+    }
+
+    let error_count = issues.iter().filter(|i| i.severity == "error").count();
+    let warning_count = issues.iter().filter(|i| i.severity == "warning").count();
+    LintReport {
+        ok: error_count == 0,
+        error_count,
+        warning_count,
+        issues,
+    }
+}
+
+pub fn builtin_pack(app: TargetApp, locale: PackLocale) -> Result<LocalizationPack> {
+    let raw = match (app, locale) {
+        (TargetApp::Codex, PackLocale::ZhCn) => BUILTIN_CODEX_ZH_CN,
+        (TargetApp::Claude, PackLocale::ZhCn) => BUILTIN_CLAUDE_ZH_CN,
+        (TargetApp::Antigravity, PackLocale::ZhCn) => BUILTIN_ANTIGRAVITY_ZH_CN,
+        _ => {
+            return Err(PackError::UnsupportedPack {
+                app: app.as_str().into(),
+                locale: locale.as_str().into(),
+            })
+        }
+    };
+    let pack: LocalizationPack = serde_json::from_str(raw)?;
+    Ok(pack)
+}
+
+pub fn verify_pack_file_sha256(
+    file_label: &str,
+    bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<()> {
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
+        return Err(PackError::Sha256Mismatch {
+            file: file_label.to_string(),
+            expected: expected_sha256.trim().to_ascii_lowercase(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+pub fn load_verified_pack_from_dir(
+    pack_dir: &Path,
+    app: TargetApp,
+    locale: PackLocale,
+) -> Result<Option<LocalizationPack>> {
+    let manifest_path = pack_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let manifest: PackManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    if manifest.schema_version != 1 {
+        return Err(PackError::LintFailed(
+            1,
+            format!(
+                "unsupported manifest schemaVersion {}",
+                manifest.schema_version
+            ),
+        ));
+    }
+    let Some(entry) = manifest
+        .files
+        .iter()
+        .find(|f| f.app == app && f.locale == locale)
+    else {
+        return Ok(None);
+    };
+
+    if entry.filename.is_empty()
+        || entry.filename.contains('/')
+        || entry.filename.contains('\\')
+        || entry.filename.contains("..")
+        || entry.filename.contains(':')
+    {
+        return Err(PackError::UnsafeManifestPath(entry.filename.clone()));
+    }
+
+    let file_path = pack_dir.join(&entry.filename);
+    if !fs::canonicalize(&file_path)?.starts_with(fs::canonicalize(pack_dir)?) {
+        return Err(PackError::UnsafeManifestPath(entry.filename.clone()));
+    }
+    let bytes = fs::read(&file_path)?;
+    verify_pack_file_sha256(&entry.filename, &bytes, &entry.sha256)?;
+
+    let pack: LocalizationPack = serde_json::from_slice(&bytes)?;
+    if pack.app != entry.app {
+        return Err(PackError::ManifestMetadataMismatch {
+            file: entry.filename.clone(),
+            field: "app",
+            expected: entry.app.as_str().to_string(),
+            actual: pack.app.as_str().to_string(),
+        });
+    }
+    if pack.locale != entry.locale {
+        return Err(PackError::ManifestMetadataMismatch {
+            file: entry.filename.clone(),
+            field: "locale",
+            expected: entry.locale.as_str().to_string(),
+            actual: pack.locale.as_str().to_string(),
+        });
+    }
+    if pack.pack_version != entry.pack_version {
+        return Err(PackError::ManifestMetadataMismatch {
+            file: entry.filename.clone(),
+            field: "packVersion",
+            expected: entry.pack_version.clone(),
+            actual: pack.pack_version.clone(),
+        });
+    }
+    let report = lint_pack(&pack);
+    if !report.ok {
+        let first_msg = report
+            .issues
+            .first()
+            .map(|i| i.message.clone())
+            .unwrap_or_default();
+        return Err(PackError::LintFailed(report.error_count, first_msg));
+    }
+    Ok(Some(pack))
+}
+
+pub fn resolve_pack(
+    override_dir: Option<&Path>,
+    app: TargetApp,
+    locale: PackLocale,
+) -> Result<(LocalizationPack, String)> {
+    if let Some(dir) = override_dir {
+        if let Some(pack) = load_verified_pack_from_dir(dir, app, locale)? {
+            return Ok((pack, "verified-override".into()));
+        }
+    }
+    Ok((builtin_pack(app, locale)?, "builtin".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_builtin_packs_pass_quality_linter() {
+        for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
+            let pack = builtin_pack(app, PackLocale::ZhCn).expect("load builtin pack");
+            let report = lint_pack(&pack);
+            assert!(
+                report.ok,
+                "builtin pack for {:?} failed lint: {:?}",
+                app, report.issues
+            );
+            assert!(!pack.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn linter_catches_placeholder_mismatch_and_protected_js_literals() {
+        let bad = LocalizationPack {
+            schema_version: 1,
+            app: TargetApp::Claude,
+            locale: PackLocale::ZhCn,
+            pack_version: "test".into(),
+            description: "bad".into(),
+            content_skip_selectors: vec![],
+            entries: vec![
+                PackEntry {
+                    key: "bad.ph".into(),
+                    source: "Found {count} items in %s".into(),
+                    target: "找到 {count} 个项目".into(),
+                    scope: "ui".into(),
+                    static_js: false,
+                },
+                PackEntry {
+                    key: "bad.struct".into(),
+                    source: "Settings".into(),
+                    target: "设置".into(),
+                    scope: "ui".into(),
+                    static_js: true,
+                },
+                PackEntry {
+                    key: "bad.ident".into(),
+                    source: "tokens".into(),
+                    target: "令牌".into(),
+                    scope: "ui".into(),
+                    static_js: true,
+                },
+            ],
+        };
+        let report = lint_pack(&bad);
+        assert!(!report.ok);
+        assert_eq!(report.error_count, 3);
+    }
+
+    #[test]
+    fn verified_override_pack_checks_sha256_metadata_and_rejects_tampering() {
+        let dir = std::env::temp_dir().join("cca_m1_i18n_pack_override_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let builtin = builtin_pack(TargetApp::Codex, PackLocale::ZhCn).unwrap();
+        let pack_bytes = BUILTIN_CODEX_ZH_CN.as_bytes();
+        let sha = format!("{:x}", Sha256::digest(pack_bytes));
+        fs::write(dir.join("codex.zh-CN.json"), pack_bytes).unwrap();
+
+        let manifest = PackManifest {
+            schema_version: 1,
+            published_at: "2026-11-24T00:00:00Z".into(),
+            files: vec![PackManifestFile {
+                app: TargetApp::Codex,
+                locale: PackLocale::ZhCn,
+                filename: "codex.zh-CN.json".into(),
+                pack_version: builtin.pack_version.clone(),
+                sha256: sha.clone(),
+            }],
+        };
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let (loaded, kind) = resolve_pack(Some(&dir), TargetApp::Codex, PackLocale::ZhCn).unwrap();
+        assert_eq!(kind, "verified-override");
+        assert_eq!(loaded.app, TargetApp::Codex);
+        assert_eq!(loaded.pack_version, builtin.pack_version);
+
+        // SHA-256 matches, but manifest packVersion disagrees with JSON body -> ManifestMetadataMismatch!
+        let bad_version_manifest = PackManifest {
+            schema_version: 1,
+            published_at: "2026-11-24T00:00:00Z".into(),
+            files: vec![PackManifestFile {
+                app: TargetApp::Codex,
+                locale: PackLocale::ZhCn,
+                filename: "codex.zh-CN.json".into(),
+                pack_version: "9.9.9-mismatched".into(),
+                sha256: sha.clone(),
+            }],
+        };
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&bad_version_manifest).unwrap(),
+        )
+        .unwrap();
+        let err =
+            load_verified_pack_from_dir(&dir, TargetApp::Codex, PackLocale::ZhCn).unwrap_err();
+        assert!(matches!(
+            err,
+            PackError::ManifestMetadataMismatch {
+                field: "packVersion",
+                ..
+            }
+        ));
+
+        // SHA-256 matches, but manifest claims app=Claude while file body is app=Codex -> ManifestMetadataMismatch!
+        let bad_app_manifest = PackManifest {
+            schema_version: 1,
+            published_at: "2026-11-24T00:00:00Z".into(),
+            files: vec![PackManifestFile {
+                app: TargetApp::Claude,
+                locale: PackLocale::ZhCn,
+                filename: "codex.zh-CN.json".into(),
+                pack_version: builtin.pack_version.clone(),
+                sha256: sha.clone(),
+            }],
+        };
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&bad_app_manifest).unwrap(),
+        )
+        .unwrap();
+        let err =
+            load_verified_pack_from_dir(&dir, TargetApp::Claude, PackLocale::ZhCn).unwrap_err();
+        assert!(matches!(
+            err,
+            PackError::ManifestMetadataMismatch { field: "app", .. }
+        ));
+
+        // SHA-256 matches, but manifest claims locale=zh-TW while file body is zh-CN -> ManifestMetadataMismatch!
+        let bad_locale_manifest = PackManifest {
+            schema_version: 1,
+            published_at: "2026-11-24T00:00:00Z".into(),
+            files: vec![PackManifestFile {
+                app: TargetApp::Codex,
+                locale: PackLocale::ZhTw,
+                filename: "codex.zh-CN.json".into(),
+                pack_version: builtin.pack_version,
+                sha256: sha,
+            }],
+        };
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&bad_locale_manifest).unwrap(),
+        )
+        .unwrap();
+        let err =
+            load_verified_pack_from_dir(&dir, TargetApp::Codex, PackLocale::ZhTw).unwrap_err();
+        assert!(matches!(
+            err,
+            PackError::ManifestMetadataMismatch {
+                field: "locale",
+                ..
+            }
+        ));
+
+        // Restore valid manifest, tamper pack bytes -> Sha256Mismatch!
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("codex.zh-CN.json"),
+            format!("{BUILTIN_CODEX_ZH_CN} "),
+        )
+        .unwrap();
+        let err =
+            load_verified_pack_from_dir(&dir, TargetApp::Codex, PackLocale::ZhCn).unwrap_err();
+        assert!(matches!(err, PackError::Sha256Mismatch { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,30 +1,74 @@
-//! Tauri v2 application entry point and state registry.
+//! Tauri v2 application entry point and unified `OperationCoordinator` state registry.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod commands;
+pub use workbench::{
+    audit_store, coordinator, path_guard, process_guard, read_current_locale_override, AuditRecord,
+    CodexPortableCloneReport, I18nGateStatus, InstallTargetFiles, PackLocale, SharedStateRoot,
+};
 
-use std::sync::Mutex;
+use coordinator::OperationCoordinator;
 
-use asar_core::AuditRecord;
-
-#[derive(Default)]
 pub struct AppState {
-    pub audit_logs: Mutex<Vec<AuditRecord>>,
+    pub coordinator: OperationCoordinator,
+    pub process_probe: Box<dyn process_guard::ProcessProbe + Send + Sync>,
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    tauri::Builder::default()
-        .manage(AppState::default())
+impl AppState {
+    fn production() -> Result<Self, String> {
+        Ok(Self {
+            coordinator: {
+                let mut coordinator = OperationCoordinator::new(
+                    workbench::SharedStateRoot::default_persistent().map_err(|e| e.to_string())?,
+                    path_guard::PathGuard::new(),
+                    audit_store::AuditStore::open(audit_store::AuditStore::default_log_path()?),
+                    "community",
+                );
+                if let Some(path) = workbench::default_codex_config_path() {
+                    coordinator = coordinator.with_codex_config_path(path);
+                }
+                coordinator
+            },
+            process_probe: Box::new(process_guard::SystemProcessProbe),
+        })
+    }
+}
+
+pub fn configure<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    state: AppState,
+) -> tauri::Builder<R> {
+    builder
+        .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::scan_all_apps,
             commands::inspect_asar_summary,
             commands::create_asar_backup,
             commands::restore_asar_backup,
+            commands::prepare_codex_portable_copy,
+            commands::localize_codex,
+            commands::restore_codex_localization,
+            commands::resolve_codex_locale_conflict,
+            commands::discover_pending_transactions,
+            commands::recover_pending_transaction,
+            commands::resolve_blocked_transaction,
             commands::verify_endpoint_models,
             commands::get_audit_logs,
+            commands::export_audit_logs,
+            commands::check_app_processes,
+            commands::get_builtin_pack_summaries,
+            commands::list_managed_installations,
+            commands::import_local_codex_archive,
+            commands::preview_uninstall_plan,
+            commands::execute_uninstall_plan,
         ])
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let state = AppState::production().expect("unable to locate persistent CCA state directories");
+    configure(tauri::Builder::default(), state)
         .run(tauri::generate_context!())
         .expect("error while running CCA-App-Manager");
 }

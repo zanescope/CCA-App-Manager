@@ -1,0 +1,580 @@
+use std::fs;
+
+use asar_core::fixture::{build_synthetic_electron_exe, snapshot_dir_sha256, AsarFixtureBuilder};
+use electron_state::{CodeSignatureStatus, TxState};
+
+use super::*;
+
+struct StaticProbe(Vec<String>);
+impl ProcessProbe for StaticProbe {
+    fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+struct StaticSig(CodeSignatureStatus);
+impl SignatureVerifier for StaticSig {
+    fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
+        self.0.clone()
+    }
+}
+
+fn build_app_fixture(root: &Path) -> InstallTargetFiles {
+    let asar_path = root.join("resources").join("app.asar");
+    let exe_path = root.join("Claude.exe");
+    let mut b = AsarFixtureBuilder::new();
+    b.with_package_version("claude", "1.0.10")
+        .add_text("dist/main.js", "const label = 'New Conversation';")
+        .add_unpacked_file("native/mod.node", vec![1, 2, 3]);
+    let hdr = b.write_to_disk(&asar_path).unwrap();
+    fs::write(
+        &exe_path,
+        build_synthetic_electron_exe(&[("app.asar", &hdr)]),
+    )
+    .unwrap();
+
+    InstallTargetFiles {
+        app: "claude".into(),
+        install_root: root.to_path_buf(),
+        primary_asar: asar_path,
+        secondary_asar: None,
+        exe_path: Some(exe_path),
+        explicit_app_version: None,
+    }
+}
+
+#[test]
+fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end() {
+    let base = std::env::temp_dir().join("cca_m1_coordinator_e2e_test");
+    let _ = fs::remove_dir_all(&base);
+    let app_root = base.join("claude_app");
+    let target = build_app_fixture(&app_root);
+    let orig_snap = snapshot_dir_sha256(&app_root, false).unwrap();
+
+    let shared = SharedStateRoot::with_base_dir(base.join("shared_state"));
+    let audit_path = base.join("audit").join("audit.jsonl");
+    let coord = OperationCoordinator::new(
+        shared.clone(),
+        PathGuard::empty(),
+        AuditStore::open(audit_path.clone()),
+        "community",
+    );
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+    let running = StaticProbe(vec!["Claude.exe".into(), "cowork-svc.exe".into()]);
+
+    let mut spec = AsarPatchSpec::new();
+    spec.replace(
+        "dist/main.js",
+        "const label = '新建对话';".as_bytes().to_vec(),
+    );
+
+    // 1. Unauthorized path MUST be rejected before locking or touching disk!
+    let err_unauth = coord
+        .execute_guarded_patch(
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-unauth",
+            "nope",
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(err_unauth.contains("白名单"));
+
+    // Authorize app_root.
+    coord
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+
+    struct FailedProbe;
+    impl ProcessProbe for FailedProbe {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            Err("进程枚举失败".into())
+        }
+    }
+    let probe_error = coord
+        .execute_guarded_versioned_backup("claude", &target.primary_asar, &sig, &FailedProbe)
+        .unwrap_err();
+    assert!(probe_error.contains("进程枚举失败"));
+    assert!(!coord.has_compatible_backup(&target, &sig).unwrap());
+    assert!(coord
+        .execute_guarded_versioned_backup("codex", &target.primary_asar, &sig, &stopped)
+        .is_err());
+
+    // 2. Running target process MUST block mutation!
+    let err_proc = coord
+        .execute_guarded_patch(
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-proc",
+            "nope",
+            &sig,
+            &running,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(err_proc.contains("Claude.exe"));
+    assert!(err_proc.contains("cowork-svc.exe"));
+    assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
+
+    // 3. Simulate crash mid-COMMITTING while client stopped.
+    let crash_err = coord
+        .execute_guarded_patch(
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-crash-1",
+            "crash mid commit",
+            &sig,
+            &stopped,
+            CrashPoint::MidCommittingAfter(1),
+        )
+        .unwrap_err();
+    assert!(crash_err.contains("MidCommittingAfter(1)"));
+
+    // 4. Phase A read-only discovery sees COMMITTING without mutating anything!
+    // A damaged or missing ASAR can leave only the independently detected install root on restart.
+    coord
+        .path_guard
+        .set_scan(
+            vec![crate::path_guard::DetectedRoot {
+                app: "claude".into(),
+                path: app_root.clone(),
+                read_only: false,
+            }],
+            vec![],
+        )
+        .unwrap();
+    let pending = coord.discover_pending(&app_root).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, TxState::Committing);
+
+    // 5. Guarded recovery MUST STILL REFUSE while client is running!
+    assert!(coord
+        .recover_pending("codex", &app_root, "tx-crash-1", &stopped, CrashPoint::None)
+        .is_err());
+    let rec_blocked = coord
+        .recover_pending(
+            "claude",
+            &app_root,
+            "tx-crash-1",
+            &running,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(rec_blocked.contains("Claude.exe"));
+
+    // 6. Client exits -> guarded recovery rolls back cleanly & persists 1 audit record!
+    let rec_ok = coord
+        .recover_pending(
+            "claude",
+            &app_root,
+            "tx-crash-1",
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(rec_ok.final_state, TxState::RolledBack);
+    assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
+    assert!(coord.discover_pending(&app_root).unwrap().is_empty());
+
+    // Verify persisted audit log on disk has the rollback record with tx_id.
+    let reopened_audit = AuditStore::open(audit_path.clone());
+    assert!(reopened_audit
+        .list()
+        .unwrap()
+        .iter()
+        .any(|r| r.tx_id.as_deref() == Some("tx-crash-1")));
+
+    // 7. Cross-flavor visibility & blocked-state manual resolution flow:
+    // Simulate Preparing crash from flavor "community", external tampering, then flavor "custom-edition"
+    // discovers it, blocks new mutations (including legacy single-file backup!), and resolves manually.
+    let _ = coord.execute_guarded_patch(
+        &target,
+        &spec,
+        None,
+        &[],
+        "tx-cross-blk",
+        "prep crash",
+        &sig,
+        &stopped,
+        CrashPoint::AfterPreparing,
+    );
+    fs::write(&target.primary_asar, b"EXTERNAL_TAMPER").unwrap();
+
+    let coord_custom = OperationCoordinator::new(
+        shared,
+        PathGuard::empty(),
+        AuditStore::open(audit_path),
+        "custom-edition",
+    );
+    coord_custom
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+
+    let blk_err = coord_custom
+        .recover_pending(
+            "claude",
+            &app_root,
+            "tx-cross-blk",
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(blk_err.contains("受阻态"));
+
+    // Even UI backup MUST be blocked while RECOVERY_BLOCKED_EXTERNAL_CHANGE exists!
+    let backup_blk = coord_custom
+        .execute_guarded_versioned_backup("claude", &target.primary_asar, &sig, &stopped)
+        .unwrap_err();
+    assert!(backup_blk.contains("tx-cross-blk"));
+
+    // Explicit manual resolution transitions journal -> ResolvedManually and unblocks!
+    let resolved = coord_custom
+        .resolve_blocked_manually(&app_root, "tx-cross-blk", "user reinstalled clean binary")
+        .unwrap();
+    assert_eq!(resolved.state, TxState::ResolvedManually);
+    assert!(resolved.audit_committed && resolved.temp_cleaned);
+    assert!(coord_custom.discover_pending(&app_root).unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn backup_uses_the_detected_root_for_nested_installs() {
+    let base = std::env::temp_dir().join(format!("cca-nested-roots-{}", std::process::id()));
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    );
+    for prefix in ["app", "Contents"] {
+        let root = base.join(prefix).join("Client");
+        let mut target = build_app_fixture(&root.join(prefix));
+        target.install_root = root.clone();
+        coord
+            .path_guard
+            .set_detected_installations(vec![target.clone()])
+            .unwrap();
+        let lock = coord
+            .shared_state
+            .try_acquire_lock(&root, "other", "operation-1", "localize")
+            .unwrap();
+        assert!(coord
+            .execute_guarded_versioned_backup(
+                "claude",
+                &target.primary_asar,
+                &StaticSig(CodeSignatureStatus::UnsignedOrUnverified),
+                &StaticProbe(vec![])
+            )
+            .is_err());
+        let resolved = coord
+            .resolve_install_target_from_asar("claude", &target.primary_asar)
+            .unwrap();
+        assert_eq!(resolved.install_root, root.canonicalize().unwrap());
+        drop(lock);
+        let identity = crate::path_guard::DetectedRoot {
+            app: target.app.clone(),
+            path: root.clone(),
+            read_only: true,
+        };
+        coord
+            .path_guard
+            .set_scan(vec![identity.clone()], vec![target.clone()])
+            .unwrap();
+        assert!(coord
+            .execute_guarded_versioned_backup(
+                "claude",
+                &target.primary_asar,
+                &StaticSig(CodeSignatureStatus::UnsignedOrUnverified),
+                &StaticProbe(vec![])
+            )
+            .unwrap_err()
+            .contains("仅供读取"));
+        assert!(coord
+            .path_guard
+            .validate_allowed(&target.primary_asar)
+            .is_ok());
+    }
+    fs::remove_dir_all(&base).unwrap();
+}
+
+fn build_versioned_claude_fixture(
+    root: &Path,
+    version: &str,
+    js_body: &str,
+    unpacked_bytes: &[u8],
+) -> InstallTargetFiles {
+    let asar_path = root.join("resources").join("app.asar");
+    let exe_path = root.join("Claude.exe");
+    let mut b = AsarFixtureBuilder::new();
+    b.with_package_version("claude", version)
+        .add_text("dist/main.js", js_body)
+        .add_unpacked_file("native/mod.node", unpacked_bytes.to_vec());
+    let hdr = b.write_to_disk(&asar_path).unwrap();
+    fs::write(
+        &exe_path,
+        build_synthetic_electron_exe(&[("app.asar", &hdr)]),
+    )
+    .unwrap();
+
+    InstallTargetFiles {
+        app: "claude".into(),
+        install_root: root.to_path_buf(),
+        primary_asar: asar_path,
+        secondary_asar: None,
+        exe_path: Some(exe_path),
+        explicit_app_version: None,
+    }
+}
+
+/// P1-2 High-Distinguishing Regression Test:
+/// Exercises the exact Tauri UI backup & restore coordinator entry points
+/// (`execute_guarded_versioned_backup` / `execute_guarded_versioned_restore_by_asar_path`)
+/// across:
+/// 1. Valid v1.0.0 backup -> localize -> restore (restores BOTH `app.asar` and `Claude.exe` atomically)
+/// 2. In-place upgrade to v2.0.0 WITH residual legacy `app.asar.cca.bak` -> restore MUST REFUSE
+///    and leave v2.0.0 files 100% byte-identical!
+/// 3. Fresh install having ONLY a legacy `app.asar.cca.bak` (no versioned `BackupSet`) ->
+///    `has_active_versioned_backup` is false AND restore MUST REFUSE without touching disk!
+#[test]
+fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade() {
+    let base = std::env::temp_dir().join("cca_p1_tauri_versioned_restore_upgrade_test");
+    let _ = fs::remove_dir_all(&base);
+    let shared = SharedStateRoot::with_base_dir(base.join("shared_state"));
+    let audit_path = base.join("audit").join("audit.jsonl");
+    let coord = OperationCoordinator::new(
+        shared,
+        PathGuard::empty(),
+        AuditStore::open(audit_path.clone()),
+        "community",
+    );
+    let stopped = StaticProbe(vec![]);
+    let sig_unverified = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let sig_official = StaticSig(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "Official Vendor".into(),
+    });
+
+    // --- Scenario A: v1.0.0 backup -> localize -> restore works cleanly, then v2.0.0 upgrade blocks restore! ---
+    let app_root = base.join("claude_upgraded");
+    let target_v1 =
+        build_versioned_claude_fixture(&app_root, "1.0.0", "const s = 'v1-en';", &[1, 1, 1]);
+    let v1_orig_snap = snapshot_dir_sha256(&app_root, false).unwrap();
+    let v1_asar_bytes = fs::read(&target_v1.primary_asar).unwrap();
+    coord
+        .path_guard
+        .set_detected_installations(vec![target_v1.clone()])
+        .unwrap();
+
+    assert!(!coord
+        .has_compatible_backup(&target_v1, &sig_unverified)
+        .unwrap());
+
+    // 1. UI "备份原版" creates a version-bound BackupSet (binding BOTH app.asar + Claude.exe + unpacked digest).
+    let bak_rec = coord
+        .execute_guarded_versioned_backup(
+            "claude",
+            &target_v1.primary_asar,
+            &sig_unverified,
+            &stopped,
+        )
+        .unwrap();
+    assert_eq!(bak_rec.action, "backup");
+    assert!(coord
+        .has_compatible_backup(&target_v1, &sig_unverified)
+        .unwrap());
+
+    // 2. Localize v1.0.0 -> mutates BOTH app.asar and Claude.exe.
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", "const s = 'v1-zh';".as_bytes().to_vec());
+    coord
+        .execute_guarded_patch(
+            &target_v1,
+            &spec,
+            None,
+            &[],
+            "tx-v1-loc",
+            "localize v1",
+            &sig_unverified,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+    assert_ne!(v1_orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
+
+    // 3. UI "一键还原" on matching v1.0.0 restores BOTH app.asar AND Claude.exe via WAL!
+    let rst_rec = coord
+        .execute_guarded_versioned_restore_by_asar_path(
+            "claude",
+            &target_v1.primary_asar,
+            &sig_unverified,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(rst_rec.action, "restore");
+    assert_eq!(v1_orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
+
+    // Verify per-file audit log contains BOTH app.asar AND Claude.exe for the restore transaction!
+    let persisted = AuditStore::open(audit_path).list().unwrap();
+    let rst_tx = rst_rec.tx_id.as_deref().unwrap();
+    let rst_records: Vec<_> = persisted
+        .iter()
+        .filter(|r| r.tx_id.as_deref() == Some(rst_tx))
+        .collect();
+    assert_eq!(rst_records.len(), 1);
+    let files = &rst_records[0].files;
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|r| r.target_path.ends_with("app.asar")));
+    assert!(files.iter().any(|r| r.target_path.ends_with("Claude.exe")));
+
+    // 4. Now simulate official in-place upgrade to v2.0.0 AND plant a legacy stale `app.asar.cca.bak`!
+    let legacy_bak_path = electron_state::default_backup_path(&target_v1.primary_asar);
+    fs::write(&legacy_bak_path, &v1_asar_bytes).unwrap();
+    let target_v2 =
+        build_versioned_claude_fixture(&app_root, "2.0.0", "const s = 'v2-en';", &[2, 2, 2]);
+    assert!(!coord
+        .has_compatible_backup(&target_v2, &sig_unverified)
+        .unwrap());
+    let v2_snap_before = snapshot_dir_sha256(&app_root, false).unwrap();
+
+    // Calling the exact Tauri restore entry MUST FAIL both under unverified AND official signature!
+    let err_unverified = coord
+        .execute_guarded_versioned_restore_by_asar_path(
+            "claude",
+            &target_v2.primary_asar,
+            &sig_unverified,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(err_unverified.contains("不兼容"));
+    assert_eq!(
+        v2_snap_before,
+        snapshot_dir_sha256(&app_root, false).unwrap()
+    );
+
+    let err_official = coord
+        .execute_guarded_versioned_restore_by_asar_path(
+            "claude",
+            &target_v2.primary_asar,
+            &sig_official,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(err_official.contains("不兼容"));
+    assert_eq!(
+        v2_snap_before,
+        snapshot_dir_sha256(&app_root, false).unwrap()
+    );
+
+    for _ in 0..2 {
+        let err = coord
+            .execute_guarded_patch(
+                &target_v2,
+                &spec,
+                None,
+                &[],
+                "retry-version-block",
+                "fixture",
+                &sig_unverified,
+                &stopped,
+                CrashPoint::None,
+            )
+            .unwrap_err();
+        assert!(err.contains("UnverifiedVersionChange"));
+    }
+    assert!(coord
+        .execute_guarded_versioned_backup(
+            "claude",
+            &target_v2.primary_asar,
+            &sig_unverified,
+            &stopped
+        )
+        .unwrap_err()
+        .contains("UnverifiedVersionChange"));
+    let audit = coord.audit_store.list().unwrap();
+    for action in ["backup-refused", "restore-refused"] {
+        assert!(audit
+            .iter()
+            .any(|r| r.action == action && r.note.contains("UnverifiedVersionChange")));
+    }
+    let refusals: Vec<_> = audit
+        .iter()
+        .filter(|r| r.tx_id.as_deref() == Some("retry-version-block"))
+        .collect();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].action, "localize-refused");
+    assert_eq!(
+        refusals[0].root_id.as_deref(),
+        Some(
+            tx_engine::canonical_install_root_id(&app_root)
+                .unwrap()
+                .1
+                .as_str()
+        )
+    );
+    assert!(refusals[0].files.is_empty());
+    assert!(coord.discover_pending(&app_root).unwrap().is_empty());
+    let (_, state_dir) = coord.shared_state.install_dir_for(&app_root).unwrap();
+    assert!(!coord
+        .shared_state
+        .tx_dir_for(&state_dir)
+        .join("retry-version-block")
+        .exists());
+    assert_eq!(
+        v2_snap_before,
+        snapshot_dir_sha256(&app_root, false).unwrap()
+    );
+
+    // --- Scenario B: App with ONLY legacy `app.asar.cca.bak` and NO BackupSet ---
+    let legacy_only_root = base.join("claude_legacy_only");
+    let target_legacy = build_versioned_claude_fixture(
+        &legacy_only_root,
+        "2.1.0",
+        "const s = 'v2.1-en';",
+        &[3, 3, 3],
+    );
+    coord
+        .path_guard
+        .set_detected_installations(vec![target_legacy.clone()])
+        .unwrap();
+    // Plant stale v1 `.cca.bak` next to v2.1.0 `app.asar`!
+    fs::write(
+        electron_state::default_backup_path(&target_legacy.primary_asar),
+        &v1_asar_bytes,
+    )
+    .unwrap();
+    let legacy_snap_before = snapshot_dir_sha256(&legacy_only_root, false).unwrap();
+
+    assert!(!coord
+        .has_compatible_backup(&target_legacy, &sig_unverified)
+        .unwrap());
+    let err_legacy = coord
+        .execute_guarded_versioned_restore_by_asar_path(
+            "claude",
+            &target_legacy.primary_asar,
+            &sig_unverified,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(err_legacy.contains("backup") || err_legacy.contains("missing"));
+    assert_eq!(
+        legacy_snap_before,
+        snapshot_dir_sha256(&legacy_only_root, false).unwrap()
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

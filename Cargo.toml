@@ -2,11 +2,16 @@
 resolver = "2"
 members = [
     "src-tauri",
-    "crates/asar-core",
-    "crates/app-codex",
-    "crates/app-claude",
-    "crates/app-antigravity",
-    "crates/model-verifier",
+    "crates/foundation/tx-engine",
+    "crates/foundation/asar-core",
+    "crates/foundation/i18n-pack",
+    "crates/engines/electron-state",
+    "crates/engines/installer",
+    "crates/engines/verifier",
+    "crates/adapters/codex",
+    "crates/adapters/claude",
+    "crates/adapters/antigravity",
+    "crates/workbench",
 ]
 
 [workspace.package]
@@ -17,7 +22,6 @@ authors = ["CCA-App-Manager Contributors"]
 repository = "https://github.com/zanescope/CCA-App-Manager"
 
 [workspace.dependencies]
-base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 regex = "1.11"
@@ -27,6 +31,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+toml_edit = "0.25"
 url = "2.5"
 
 [profile.release]

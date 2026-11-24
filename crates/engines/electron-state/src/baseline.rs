@@ -1,0 +1,925 @@
+//! 7-state installation baseline classification and version-bound `BackupSet` management.
+//!
+//! Strictly distinguishes:
+//! - `VerifiedOfficialBaseline` (OS official code signature verified)
+//! - `RecordedLocalInitialBaseline` (self-consistent local initial state, unsigned/unverified)
+//! - `PatchedByCca` (matches active BackupSet's `last_patched_files`)
+//! - `VerifiedUpstreamUpgrade` (new version + internal integrity + OS official signature PASSED)
+//! - `UnverifiedVersionChange` (new version + internal integrity, but OS signature failed/unverified;
+//!   NEVER enters `VerifiedUpstreamUpgrade` and retains old BackupSet untouched)
+//! - `UpgradeIncomplete` (missing unpacked sidecar or mismatched ASAR/EXE embedded hash)
+//! - `UnknownModified` (tampered, third-party modified, or corrupted state)
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+use crate::{InstallStateError, Result};
+use asar_core::integrity::read_embedded_asar_hash_bytes;
+use asar_core::parser::{compute_unpacked_tree_digest, file_sha256_hex, sha256_hex};
+use tx_engine::{write_atomic_json, write_synced_bytes, TargetLockGuard};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BaselineProvenance {
+    /// Verified against platform official code signature (Authenticode / macOS codesign).
+    VerifiedOfficialBaseline,
+    /// Recorded local initial state without official signature verification.
+    RecordedLocalInitialBaseline,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstallBaselineState {
+    VerifiedOfficialBaseline,
+    RecordedLocalInitialBaseline,
+    PatchedByCca,
+    VerifiedUpstreamUpgrade,
+    UnverifiedVersionChange,
+    UpgradeIncomplete,
+    UnknownModified,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CodeSignatureStatus {
+    VerifiedOfficial { publisher: String },
+    UnsignedOrUnverified,
+    VerificationFailed { reason: String },
+}
+
+/// Injectable platform official code-signature verifier (enables deterministic testing of
+/// verified official upgrades vs failed-signature version changes).
+pub trait SignatureVerifier {
+    fn verify_installation(
+        &self,
+        install_root: &Path,
+        exe_path: Option<&Path>,
+    ) -> CodeSignatureStatus;
+}
+
+/// Conservative default verifier when platform Authenticode/codesign verification is not yet wired.
+/// Always reports `UnsignedOrUnverified` so the tool NEVER falsely claims official provenance.
+pub struct ConservativeDefaultSignatureVerifier;
+
+impl SignatureVerifier for ConservativeDefaultSignatureVerifier {
+    fn verify_installation(
+        &self,
+        _install_root: &Path,
+        _exe_path: Option<&Path>,
+    ) -> CodeSignatureStatus {
+        CodeSignatureStatus::UnsignedOrUnverified
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupFileEntry {
+    /// Logical key (e.g. `app.asar`, `ion-dist.asar`, `exe`).
+    pub role: String,
+    /// Relative path inside the installation root (POSIX slashes).
+    pub relative_path: String,
+    pub original_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_header_sha256: Option<String>,
+    /// Stored filename under `<backups>/<backup_id>/files/`.
+    pub stored_filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSetManifest {
+    pub schema_version: u32,
+    pub backup_id: String,
+    pub root_id: String,
+    pub app: String,
+    pub app_version: String,
+    pub baseline_provenance: BaselineProvenance,
+    pub signature_status: CodeSignatureStatus,
+    pub created_at: String,
+    pub archived: bool,
+    pub unpacked_tree_digest: Option<String>,
+    pub files: Vec<BackupFileEntry>,
+    /// Map of logical role (`app.asar`, `exe`, ...) -> expected SHA-256 after our latest successful patch.
+    pub last_patched_files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveBackupPointer {
+    pub active_backup_id: String,
+    pub updated_at: String,
+}
+
+/// Target files that define an Electron installation's build identity.
+#[derive(Debug, Clone)]
+pub struct InstallTargetFiles {
+    pub app: String,
+    pub install_root: PathBuf,
+    pub primary_asar: PathBuf,
+    pub secondary_asar: Option<PathBuf>,
+    pub exe_path: Option<PathBuf>,
+    /// Optional explicit version override (if ASAR has no root `package.json`).
+    pub explicit_app_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineClassification {
+    pub state: InstallBaselineState,
+    pub app_version: String,
+    pub signature_status: CodeSignatureStatus,
+    pub unpacked_tree_digest: Option<String>,
+    pub current_file_hashes: BTreeMap<String, String>,
+    pub current_header_hashes: BTreeMap<String, String>,
+    pub active_backup: Option<BackupSetManifest>,
+    pub detail: String,
+}
+
+fn relative_posix(root: &Path, path: &Path) -> Result<String> {
+    let canonical = fs::canonicalize(path)?;
+    let relative = canonical
+        .strip_prefix(fs::canonicalize(root)?)
+        .map_err(|_| InstallStateError::UnsafePath(path.display().to_string()))?;
+    Ok(relative
+        .to_str()
+        .ok_or_else(|| InstallStateError::UnsafePath(path.display().to_string()))?
+        .replace('\\', "/"))
+}
+
+fn reject_linked_members(base: &Path, path: &Path) -> Result<()> {
+    if !path.starts_with(base) {
+        return Err(InstallStateError::UnsafePath(path.display().to_string()));
+    }
+    for current in path.ancestors().take_while(|p| p.starts_with(base)) {
+        match fs::symlink_metadata(current) {
+            Ok(meta) if asar_core::parser::is_link(&meta) => {
+                return Err(InstallStateError::UnsafePath(current.display().to_string()))
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn active_pointer_path(backups_dir: &Path) -> PathBuf {
+    backups_dir.join("active.json")
+}
+
+fn backup_manifest_path(backups_dir: &Path, backup_id: &str) -> PathBuf {
+    backups_dir.join(backup_id).join("backup-manifest.json")
+}
+
+pub fn backup_stored_file_path(
+    backups_dir: &Path,
+    backup_id: &str,
+    stored_filename: &str,
+) -> PathBuf {
+    backups_dir
+        .join(backup_id)
+        .join("files")
+        .join(stored_filename)
+}
+
+pub fn load_active_backup(backups_dir: &Path) -> Result<Option<BackupSetManifest>> {
+    let ptr_path = active_pointer_path(backups_dir);
+    reject_linked_members(backups_dir, &ptr_path)?;
+    let bytes = match fs::read(&ptr_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let ptr: ActiveBackupPointer = serde_json::from_slice(&bytes)?;
+    tx_engine::validate_id(&ptr.active_backup_id)?;
+    let manifest_path = backup_manifest_path(backups_dir, &ptr.active_backup_id);
+    reject_linked_members(backups_dir, &manifest_path)?;
+    let manifest: BackupSetManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let mut roles = BTreeSet::new();
+    if manifest.schema_version != 1
+        || manifest.backup_id != ptr.active_backup_id
+        || manifest.files.is_empty()
+    {
+        return Err(InstallStateError::IncompatibleBackup(
+            "invalid active backup identity".into(),
+        ));
+    }
+    for file in &manifest.files {
+        if !matches!(
+            file.role.as_str(),
+            "primary_asar" | "secondary_asar" | "exe"
+        ) || !roles.insert(&file.role)
+            || file.stored_filename != format!("{}.bak", file.role)
+        {
+            return Err(InstallStateError::IncompatibleBackup(
+                "invalid backup file identity".into(),
+            ));
+        }
+        asar_core::parser::split_relative_path(&file.relative_path)?;
+        let stored =
+            backup_stored_file_path(backups_dir, &manifest.backup_id, &file.stored_filename);
+        reject_linked_members(backups_dir, &stored)?;
+        if !stored.is_file() {
+            return Err(InstallStateError::MissingBackup(
+                stored.display().to_string(),
+            ));
+        }
+    }
+    Ok(Some(manifest))
+}
+
+/// Check candidate ASAR header hashes against the bundle's published integrity metadata.
+/// A caller changing those hashes must supply an installer capable of updating and signing
+/// the complete bundle. Ordinary file transactions leave that metadata intact.
+pub(crate) fn verify_macos_bundle_headers(
+    target: &InstallTargetFiles,
+    header_hashes: &BTreeMap<String, String>,
+) -> Result<()> {
+    let physical_asar = fs::canonicalize(&target.primary_asar)?;
+    let Some(bundle) = physical_asar.ancestors().find(|path| {
+        path.extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("app"))
+    }) else {
+        return Ok(());
+    };
+    if bundle != fs::canonicalize(&target.install_root)? {
+        return Err(InstallStateError::IncompatibleBackup(
+            "the full .app bundle must be the installation root".into(),
+        ));
+    }
+    let contents = bundle.join("Contents");
+    let info = contents.join("Info.plist");
+    reject_linked_members(bundle, &info)?;
+    let Some(entries) = asar_core::integrity::plist_integrity_entries(&fs::read(&info)?)? else {
+        return Ok(());
+    };
+    for (role, path) in [
+        ("primary_asar", Some(&target.primary_asar)),
+        ("secondary_asar", target.secondary_asar.as_ref()),
+    ] {
+        let Some(path) = path else { continue };
+        let key = relative_posix(&contents, path)?;
+        let hash = header_hashes.get(role).ok_or_else(|| {
+            InstallStateError::InvalidArchive(format!("missing candidate hash for {key}"))
+        })?;
+        if !entries
+            .get(&key)
+            .is_some_and(|(_, published)| published.eq_ignore_ascii_case(hash))
+        {
+            return Err(InstallStateError::ValidationFailed(format!(
+                "Info.plist integrity does not match {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Inspect the current disk state of an installation and classify it into one of the
+/// 7 canonical `InstallBaselineState` values. Strictly read-only.
+pub fn classify_install_baseline(
+    target: &InstallTargetFiles,
+    backups_dir: &Path,
+    sig_verifier: &dyn SignatureVerifier,
+) -> Result<BaselineClassification> {
+    let active_backup = load_active_backup(backups_dir)?;
+    let sig_status =
+        sig_verifier.verify_installation(&target.install_root, target.exe_path.as_deref());
+
+    let mut current_file_hashes = BTreeMap::new();
+    let mut current_header_hashes = BTreeMap::new();
+
+    // 1. Parse primary ASAR & check unpacked sidecar completeness.
+    let primary_bytes = match fs::read(&target.primary_asar) {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(BaselineClassification {
+                state: InstallBaselineState::UpgradeIncomplete,
+                app_version: "unknown".into(),
+                signature_status: sig_status,
+                unpacked_tree_digest: None,
+                current_file_hashes,
+                current_header_hashes,
+                active_backup,
+                detail: format!("无法读取主 ASAR 文件: {e}"),
+            });
+        }
+    };
+    let primary_sha = sha256_hex(&primary_bytes);
+    current_file_hashes.insert("primary_asar".into(), primary_sha.clone());
+
+    let parsed_primary = match asar_core::parser::parse_asar_bytes(primary_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(BaselineClassification {
+                state: InstallBaselineState::UnknownModified,
+                app_version: "unknown".into(),
+                signature_status: sig_status,
+                unpacked_tree_digest: None,
+                current_file_hashes,
+                current_header_hashes,
+                active_backup,
+                detail: format!("主 ASAR 解析失败（可能已损坏）: {e}"),
+            });
+        }
+    };
+    let primary_header_sha = parsed_primary.header_sha256();
+    current_header_hashes.insert("primary_asar".into(), primary_header_sha.clone());
+
+    let app_version = target
+        .explicit_app_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| parsed_primary.extract_package_version())
+        .unwrap_or_else(|| "unknown".into());
+
+    if app_version.eq_ignore_ascii_case("unknown") {
+        return Ok(BaselineClassification {
+            state: InstallBaselineState::UpgradeIncomplete,
+            app_version,
+            signature_status: sig_status,
+            unpacked_tree_digest: None,
+            current_file_hashes,
+            current_header_hashes,
+            active_backup,
+            detail: "缺少可绑定的安装版本，已阻止建档。".into(),
+        });
+    }
+
+    if let Err(e) = parsed_primary.verify_unpacked_sidecar(&target.primary_asar) {
+        return Ok(BaselineClassification {
+            state: InstallBaselineState::UpgradeIncomplete,
+            app_version,
+            signature_status: sig_status,
+            unpacked_tree_digest: None,
+            current_file_hashes,
+            current_header_hashes,
+            active_backup,
+            detail: format!("外置 unpacked 目录或文件缺失/不完整: {e}"),
+        });
+    }
+    let mut unpacked_tree_digest = compute_unpacked_tree_digest(&target.primary_asar)?;
+    let mut has_patch_markers = parsed_primary.contains_known_patch_markers();
+
+    // 2. Optional secondary ASAR (e.g. Claude `ion-dist.asar`).
+    if let Some(sec_asar) = &target.secondary_asar {
+        let sec_bytes = match fs::read(sec_asar) {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(BaselineClassification {
+                    state: InstallBaselineState::UpgradeIncomplete,
+                    app_version,
+                    signature_status: sig_status,
+                    unpacked_tree_digest,
+                    current_file_hashes,
+                    current_header_hashes,
+                    active_backup,
+                    detail: format!("无法读取副 ASAR 文件: {e}"),
+                });
+            }
+        };
+        current_file_hashes.insert("secondary_asar".into(), sha256_hex(&sec_bytes));
+        let parsed_sec = match asar_core::parser::parse_asar_bytes(sec_bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(BaselineClassification {
+                    state: InstallBaselineState::UnknownModified,
+                    app_version,
+                    signature_status: sig_status,
+                    unpacked_tree_digest,
+                    current_file_hashes,
+                    current_header_hashes,
+                    active_backup,
+                    detail: format!("副 ASAR 解析失败: {e}"),
+                });
+            }
+        };
+        current_header_hashes.insert("secondary_asar".into(), parsed_sec.header_sha256());
+        if let Err(e) = parsed_sec.verify_unpacked_sidecar(sec_asar) {
+            return Ok(BaselineClassification {
+                state: InstallBaselineState::UpgradeIncomplete,
+                app_version,
+                signature_status: sig_status,
+                unpacked_tree_digest,
+                current_file_hashes,
+                current_header_hashes,
+                active_backup,
+                detail: format!("副 ASAR 外置目录或文件不完整: {e}"),
+            });
+        }
+        if let Some(secondary_digest) = compute_unpacked_tree_digest(sec_asar)? {
+            let pair = format!(
+                "primary={}\nsecondary={secondary_digest}",
+                unpacked_tree_digest.as_deref().unwrap_or("")
+            );
+            unpacked_tree_digest = Some(sha256_hex(pair.as_bytes()));
+        }
+        if parsed_sec.contains_known_patch_markers() {
+            has_patch_markers = true;
+        }
+    }
+
+    if let Err(error) = verify_macos_bundle_headers(target, &current_header_hashes) {
+        return Ok(BaselineClassification {
+            state: InstallBaselineState::UpgradeIncomplete,
+            app_version,
+            signature_status: sig_status,
+            unpacked_tree_digest,
+            current_file_hashes,
+            current_header_hashes,
+            active_backup,
+            detail: format!("应用包完整性检查失败: {error}"),
+        });
+    }
+
+    // 3. Optional executable hash consistency check.
+    let mut exe_embedded_matches = true;
+    if let Some(exe_path) = &target.exe_path {
+        let exe_bytes = match fs::read(exe_path) {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(BaselineClassification {
+                    state: InstallBaselineState::UpgradeIncomplete,
+                    app_version,
+                    signature_status: sig_status,
+                    unpacked_tree_digest,
+                    current_file_hashes,
+                    current_header_hashes,
+                    active_backup,
+                    detail: format!("无法读取主程序可执行文件: {e}"),
+                });
+            }
+        };
+        current_file_hashes.insert("exe".into(), sha256_hex(&exe_bytes));
+
+        let primary_name = target
+            .primary_asar
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("app.asar");
+        exe_embedded_matches = read_embedded_asar_hash_bytes(&exe_bytes, primary_name)
+            .is_ok_and(|embedded| embedded.eq_ignore_ascii_case(&primary_header_sha));
+        if let Some(sec_asar) = &target.secondary_asar {
+            let sec_name = sec_asar
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ion-dist.asar");
+            exe_embedded_matches &=
+                read_embedded_asar_hash_bytes(&exe_bytes, sec_name).is_ok_and(|embedded| {
+                    current_header_hashes
+                        .get("secondary_asar")
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&embedded))
+                });
+        }
+    }
+
+    // 4. If an active BackupSet exists, compare against original baseline & last patched hashes FIRST.
+    if let Some(bak) = &active_backup {
+        if !bak.app.eq_ignore_ascii_case(&target.app)
+            || bak.root_id != tx_engine::canonical_install_root_id(&target.install_root)?.1
+        {
+            return Err(InstallStateError::IncompatibleBackup(
+                "backup belongs to a different installation".into(),
+            ));
+        }
+        let targets: BTreeMap<_, _> = [
+            ("primary_asar", Some(&target.primary_asar)),
+            ("secondary_asar", target.secondary_asar.as_ref()),
+            ("exe", target.exe_path.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(role, path)| path.map(|p| (role, p)))
+        .collect();
+        let mut same_layout = bak.files.len() == targets.len();
+        for file in &bak.files {
+            same_layout &= match targets.get(file.role.as_str()) {
+                Some(path) => file.relative_path == relative_posix(&target.install_root, path)?,
+                None => false,
+            };
+        }
+        let unpacked_matches = bak.unpacked_tree_digest == unpacked_tree_digest;
+        let matches_all_originals = unpacked_matches
+            && same_layout
+            && bak.app_version == app_version
+            && bak.files.len() == current_file_hashes.len()
+            && bak.files.iter().all(|f| {
+                current_file_hashes
+                    .get(&f.role)
+                    .is_some_and(|h| h == &f.original_sha256)
+            });
+
+        if matches_all_originals && exe_embedded_matches {
+            // Preserve the exact provenance recorded in the existing BackupSet!
+            let state = match bak.baseline_provenance {
+                BaselineProvenance::VerifiedOfficialBaseline => {
+                    InstallBaselineState::VerifiedOfficialBaseline
+                }
+                BaselineProvenance::RecordedLocalInitialBaseline => {
+                    InstallBaselineState::RecordedLocalInitialBaseline
+                }
+            };
+            let detail = format!(
+                "与已有基线备份（{} / {:?}）全部指纹完全一致，允许安全汉化。",
+                bak.app_version, bak.baseline_provenance
+            );
+            return Ok(BaselineClassification {
+                state,
+                app_version,
+                signature_status: sig_status,
+                unpacked_tree_digest,
+                current_file_hashes,
+                current_header_hashes,
+                active_backup,
+                detail,
+            });
+        }
+
+        let matches_last_patched = unpacked_matches
+            && same_layout
+            && bak.app_version == app_version
+            && !bak.last_patched_files.is_empty()
+            && bak.last_patched_files.len() == current_file_hashes.len()
+            && bak
+                .last_patched_files
+                .iter()
+                .all(|(role, expected)| current_file_hashes.get(role) == Some(expected));
+
+        if matches_last_patched && exe_embedded_matches {
+            return Ok(BaselineClassification {
+                state: InstallBaselineState::PatchedByCca,
+                app_version,
+                signature_status: sig_status,
+                unpacked_tree_digest,
+                current_file_hashes,
+                current_header_hashes,
+                active_backup,
+                detail: "当前安装与最近一次 CCA 汉化指纹一致，允许幂等更新或一键还原。".into(),
+            });
+        }
+
+        // Not matching original or last_patched: check internal consistency!
+        if !exe_embedded_matches {
+            return Ok(BaselineClassification {
+                state: InstallBaselineState::UpgradeIncomplete,
+                app_version,
+                signature_status: sig_status,
+                unpacked_tree_digest,
+                current_file_hashes,
+                current_header_hashes,
+                active_backup,
+                detail: "检测到主程序内嵌 ASAR 哈希与当前 app.asar 不一致（可能更新未完成），已拒绝操作。".into(),
+            });
+        }
+
+        // Version changed AND internally self-consistent AND no known patch markers:
+        // ONLY enters VerifiedUpstreamUpgrade when OS official signature verification PASSED!
+        let version_strictly_changed = app_version != "unknown"
+            && bak.app_version != "unknown"
+            && app_version != bak.app_version;
+        if version_strictly_changed && !has_patch_markers {
+            return match &sig_status {
+                CodeSignatureStatus::VerifiedOfficial { publisher } => Ok(BaselineClassification {
+                    state: InstallBaselineState::VerifiedUpstreamUpgrade,
+                    app_version,
+                    signature_status: sig_status.clone(),
+                    unpacked_tree_digest,
+                    current_file_hashes,
+                    current_header_hashes,
+                    active_backup,
+                    detail: format!(
+                        "检测到已通过官方签名验真（{publisher}）的上游版本升级，可封存旧基线并建立新官方基线。"
+                    ),
+                }),
+                CodeSignatureStatus::UnsignedOrUnverified
+                | CodeSignatureStatus::VerificationFailed { .. } => Ok(BaselineClassification {
+                    state: InstallBaselineState::UnverifiedVersionChange,
+                    app_version,
+                    signature_status: sig_status,
+                    unpacked_tree_digest,
+                    current_file_hashes,
+                    current_header_hashes,
+                    active_backup,
+                    detail: "检测到新版本且内部结构自洽，但未通过官方来源验签；已保留旧基线并默认阻断自动升级，仅在显式接纳后可建档为本机基线。".into(),
+                }),
+            };
+        }
+
+        // Same version or contains unrecognized changes -> UnknownModified!
+        return Ok(BaselineClassification {
+            state: InstallBaselineState::UnknownModified,
+            app_version,
+            signature_status: sig_status,
+            unpacked_tree_digest,
+            current_file_hashes,
+            current_header_hashes,
+            active_backup,
+            detail: "文件与已有原版基线及最近补丁均不匹配（可能被第三方工具修改或损坏），已拒绝自动建新基线。".into(),
+        });
+    }
+
+    // 5. No active BackupSet yet (first-time installation).
+    if !exe_embedded_matches {
+        return Ok(BaselineClassification {
+            state: InstallBaselineState::UpgradeIncomplete,
+            app_version,
+            signature_status: sig_status,
+            unpacked_tree_digest,
+            current_file_hashes,
+            current_header_hashes,
+            active_backup: None,
+            detail: "首次探测发现主程序内嵌 ASAR 哈希与当前 ASAR 不一致，安装不完整。".into(),
+        });
+    }
+    if has_patch_markers {
+        return Ok(BaselineClassification {
+            state: InstallBaselineState::UnknownModified,
+            app_version,
+            signature_status: sig_status,
+            unpacked_tree_digest,
+            current_file_hashes,
+            current_header_hashes,
+            active_backup: None,
+            detail: "首次探测发现 ASAR 内已包含既有补丁标记且缺少原始备份，已拒绝建档。".into(),
+        });
+    }
+
+    match &sig_status {
+        CodeSignatureStatus::VerifiedOfficial { publisher } => Ok(BaselineClassification {
+            state: InstallBaselineState::VerifiedOfficialBaseline,
+            app_version,
+            signature_status: sig_status.clone(),
+            unpacked_tree_digest,
+            current_file_hashes,
+            current_header_hashes,
+            active_backup: None,
+            detail: format!("首次探测通过官方代码签名验真（{publisher}），可建立「已验证官方原版」基线。"),
+        }),
+        CodeSignatureStatus::UnsignedOrUnverified
+        | CodeSignatureStatus::VerificationFailed { .. } => Ok(BaselineClassification {
+            state: InstallBaselineState::RecordedLocalInitialBaseline,
+            app_version,
+            signature_status: sig_status,
+            unpacked_tree_digest,
+            current_file_hashes,
+            current_header_hashes,
+            active_backup: None,
+            detail: "首次探测内部结构自洽但未通过官方签名验真，可建立「已记录本机初始状态」基线（仅承诺还原至首次操作前状态）。".into(),
+        }),
+    }
+}
+
+/// Create and persist a new version-bound `BackupSet` under the held `TargetLockGuard`.
+/// If `archive_previous` is true and an active backup exists, marks the old backup archived
+/// (kept on disk for audit history, never overwritten).
+pub fn create_versioned_backup_set(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    classification: &BaselineClassification,
+    provenance: BaselineProvenance,
+    backup_id: &str,
+    archive_previous: bool,
+) -> Result<BackupSetManifest> {
+    let backups_dir = lock.backups_dir();
+    tx_engine::validate_id(backup_id)?;
+    verify_macos_bundle_headers(target, &classification.current_header_hashes)?;
+    let allowed_provenance = match classification.state {
+        InstallBaselineState::VerifiedOfficialBaseline
+        | InstallBaselineState::VerifiedUpstreamUpgrade => {
+            Some(BaselineProvenance::VerifiedOfficialBaseline)
+        }
+        InstallBaselineState::RecordedLocalInitialBaseline
+        | InstallBaselineState::UnverifiedVersionChange => {
+            Some(BaselineProvenance::RecordedLocalInitialBaseline)
+        }
+        _ => None,
+    };
+    if allowed_provenance != Some(provenance) {
+        return Err(InstallStateError::BaselineBlocked {
+            state: format!("{:?}", classification.state),
+            detail: "备份来源与基线分类不一致".into(),
+        });
+    }
+    if lock.root_id() != tx_engine::canonical_install_root_id(&target.install_root)?.1 {
+        return Err(InstallStateError::IncompatibleBackup(
+            "lock is for another installation".into(),
+        ));
+    }
+    let previous = load_active_backup(&backups_dir)?;
+    if previous.is_some() != archive_previous {
+        return Err(InstallStateError::IncompatibleBackup(
+            "unexpected active backup during creation".into(),
+        ));
+    }
+    fs::create_dir_all(&backups_dir)?;
+    fs::create_dir(backups_dir.join(backup_id))?;
+    fs::create_dir(backups_dir.join(backup_id).join("files"))?;
+
+    let mut entries = Vec::new();
+    let mut store_one = |role: &str, path: &Path, header_sha: Option<String>| -> Result<()> {
+        let bytes = fs::read(path)?;
+        let sha = sha256_hex(&bytes);
+        if classification.current_file_hashes.get(role) != Some(&sha) {
+            return Err(InstallStateError::ValidationFailed(format!(
+                "{role} changed since baseline classification"
+            )));
+        }
+        let stored_filename = format!("{role}.bak");
+        let dst = backup_stored_file_path(&backups_dir, backup_id, &stored_filename);
+        write_synced_bytes(&dst, &bytes)?;
+        let verify_sha = file_sha256_hex(&dst)?;
+        if verify_sha != sha {
+            return Err(InstallStateError::BackupIntegrityMismatch {
+                path: dst.display().to_string(),
+                expected: sha,
+                actual: verify_sha,
+            });
+        }
+        entries.push(BackupFileEntry {
+            role: role.to_string(),
+            relative_path: relative_posix(&target.install_root, path)?,
+            original_sha256: sha,
+            original_header_sha256: header_sha,
+            stored_filename,
+        });
+        Ok(())
+    };
+
+    store_one(
+        "primary_asar",
+        &target.primary_asar,
+        classification
+            .current_header_hashes
+            .get("primary_asar")
+            .cloned(),
+    )?;
+    if let Some(sec) = &target.secondary_asar {
+        store_one(
+            "secondary_asar",
+            sec,
+            classification
+                .current_header_hashes
+                .get("secondary_asar")
+                .cloned(),
+        )?;
+    }
+    if let Some(exe) = &target.exe_path {
+        store_one("exe", exe, None)?;
+    }
+
+    let manifest = BackupSetManifest {
+        schema_version: 1,
+        backup_id: backup_id.to_string(),
+        root_id: lock.root_id().to_string(),
+        app: target.app.clone(),
+        app_version: classification.app_version.clone(),
+        baseline_provenance: provenance,
+        signature_status: classification.signature_status.clone(),
+        created_at: Utc::now().to_rfc3339(),
+        archived: false,
+        unpacked_tree_digest: classification.unpacked_tree_digest.clone(),
+        files: entries,
+        last_patched_files: BTreeMap::new(),
+    };
+
+    let manifest_path = backup_manifest_path(&backups_dir, backup_id);
+    write_atomic_json(&manifest_path, &manifest, &format!("bak-{backup_id}"))?;
+
+    let ptr = ActiveBackupPointer {
+        active_backup_id: backup_id.to_string(),
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    write_atomic_json(
+        &active_pointer_path(&backups_dir),
+        &ptr,
+        &format!("ptr-{backup_id}"),
+    )?;
+    if let Some(mut previous) = previous {
+        previous.archived = true;
+        let path = backup_manifest_path(&backups_dir, &previous.backup_id);
+        write_atomic_json(&path, &previous, &format!("archive-{}", previous.backup_id))?;
+    }
+    Ok(manifest)
+}
+
+/// Explicitly accept an `UnverifiedVersionChange` as a new `RecordedLocalInitialBaseline`
+/// (NEVER `VerifiedOfficialBaseline`), archiving the old BackupSet for audit history.
+pub fn accept_unverified_version_as_local_baseline(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    sig_verifier: &dyn SignatureVerifier,
+    backup_id: &str,
+) -> Result<BackupSetManifest> {
+    let classification = classify_install_baseline(target, &lock.backups_dir(), sig_verifier)?;
+    if classification.state != InstallBaselineState::UnverifiedVersionChange {
+        return Err(InstallStateError::BaselineBlocked {
+            state: format!("{:?}", classification.state),
+            detail: "仅 UnverifiedVersionChange 状态允许通过显式确认建档为本机基线".into(),
+        });
+    }
+    create_versioned_backup_set(
+        lock,
+        target,
+        &classification,
+        BaselineProvenance::RecordedLocalInitialBaseline,
+        backup_id,
+        true,
+    )
+}
+
+/// Record the post-patch SHA-256 hashes on the active `BackupSet` inside `backups_dir`.
+pub fn record_last_patched_hashes_in_dir(
+    backups_dir: &Path,
+    patched_hashes: BTreeMap<String, String>,
+) -> Result<BackupSetManifest> {
+    let mut manifest = load_active_backup(backups_dir)?.ok_or_else(|| {
+        InstallStateError::MissingBackup(active_pointer_path(backups_dir).display().to_string())
+    })?;
+    manifest.last_patched_files = patched_hashes;
+    let path = backup_manifest_path(backups_dir, &manifest.backup_id);
+    write_atomic_json(&path, &manifest, &format!("patched-{}", manifest.backup_id))?;
+    Ok(manifest)
+}
+
+/// Record the post-patch SHA-256 hashes on the active `BackupSet` after a successful commit.
+pub fn record_last_patched_hashes(
+    lock: &TargetLockGuard,
+    patched_hashes: BTreeMap<String, String>,
+) -> Result<BackupSetManifest> {
+    record_last_patched_hashes_in_dir(&lock.backups_dir(), patched_hashes)
+}
+
+/// Verify that the active `BackupSet` is structurally intact and compatible with the current
+/// on-disk installation (`unpacked_tree_digest` and current files match either original or last_patched).
+pub fn verify_backup_compatible_for_restore(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    sig_verifier: &dyn SignatureVerifier,
+) -> Result<BackupSetManifest> {
+    verified_restore_basis(lock, target, sig_verifier).map(|(manifest, _)| manifest)
+}
+
+pub(crate) fn verified_restore_basis(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    sig_verifier: &dyn SignatureVerifier,
+) -> Result<(BackupSetManifest, BaselineClassification)> {
+    let backups_dir = lock.backups_dir();
+    let classification = classify_install_baseline(target, &backups_dir, sig_verifier)?;
+    let manifest = classification.active_backup.clone().ok_or_else(|| {
+        InstallStateError::MissingBackup(active_pointer_path(&backups_dir).display().to_string())
+    })?;
+
+    if !matches!(
+        classification.state,
+        InstallBaselineState::PatchedByCca
+            | InstallBaselineState::VerifiedOfficialBaseline
+            | InstallBaselineState::RecordedLocalInitialBaseline
+    ) {
+        return Err(InstallStateError::IncompatibleBackup(format!(
+            "当前安装状态为 {:?}（{}），与已存备份集（版本 {}）不兼容，已阻止盲目还原。",
+            classification.state, classification.detail, manifest.app_version
+        )));
+    }
+
+    if classification.unpacked_tree_digest != manifest.unpacked_tree_digest {
+        return Err(InstallStateError::IncompatibleBackup(
+            "当前 app.asar.unpacked 树摘要与备份集不一致，已阻止还原。".into(),
+        ));
+    }
+
+    verify_backup_contents(&backups_dir, &manifest)?;
+    Ok((manifest, classification))
+}
+
+/// Verify the files on disk before reusing an existing BackupSet.
+pub fn verify_backup_contents(backups_dir: &Path, manifest: &BackupSetManifest) -> Result<()> {
+    tx_engine::validate_id(&manifest.backup_id)?;
+    for f in &manifest.files {
+        asar_core::parser::validate_entry_name(&f.stored_filename)?;
+        let bak_file =
+            backup_stored_file_path(backups_dir, &manifest.backup_id, &f.stored_filename);
+        reject_linked_members(backups_dir, &bak_file)?;
+        if !bak_file.is_file() {
+            return Err(InstallStateError::MissingBackup(
+                bak_file.display().to_string(),
+            ));
+        }
+        let actual = file_sha256_hex(&bak_file)?;
+        if actual != f.original_sha256 {
+            return Err(InstallStateError::BackupIntegrityMismatch {
+                path: bak_file.display().to_string(),
+                expected: f.original_sha256.clone(),
+                actual,
+            });
+        }
+    }
+
+    Ok(())
+}

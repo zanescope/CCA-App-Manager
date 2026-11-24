@@ -1,0 +1,14 @@
+[package]
+name = "adapter-antigravity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Antigravity Desktop detector, ASAR layout validator, and multi-level cache directory finder."
+
+[dependencies]
+asar-core = { path = "../../foundation/asar-core" }
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+directories.workspace = true

@@ -21,13 +21,12 @@ test = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-app-antigravity = { path = "../crates/app-antigravity" }
-app-claude = { path = "../crates/app-claude" }
-app-codex = { path = "../crates/app-codex" }
-asar-core = { path = "../crates/asar-core" }
+workbench = { path = "../crates/workbench" }
 chrono.workspace = true
-model-verifier = { path = "../crates/model-verifier" }
-serde.workspace = true
-serde_json.workspace = true
 tauri = { version = "2", features = [] }
-tokio.workspace = true
+
+[dev-dependencies]
+asar-core = { path = "../crates/foundation/asar-core" }
+installer = { path = "../crates/engines/installer" }
+serde_json.workspace = true
+tauri = { version = "2", features = ["test"] }

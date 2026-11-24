@@ -1,0 +1,13 @@
+[package]
+name = "i18n-pack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified localization pack schema, offline baseline dictionaries, SHA-256 manifest verifier, and automated quality linter for CCA-App-Manager."
+
+[dependencies]
+sha2.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
