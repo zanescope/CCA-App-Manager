@@ -1,18 +1,18 @@
 //! Operation lifecycle phase tracking, point-of-no-return quit gating (`QuitPolicy`),
 //! and stable backend error-code classification for dual-layer UI messaging.
 //!
-//! Long-running install, localization, restore, and uninstall operations progress through
-//! explicit phases. Safe phases remain interruptible; once destructive file replacement or
-//! post-commit finalization begins (`Committing` / `Finishing`), `QuitPolicy` blocks window
-//! closure until the critical window completes or crash recovery takes over on next launch.
+//! Tracks ALL concurrently/nested active operations by unique `guard_id` so an inner operation
+//! entering `Preparing` or dropping can NEVER mask or clear an outer operation's `Committing`
+//! or `Finishing` quit protection.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-/// Lifecycle phase of the active mutating operation in this workbench process.
+/// Lifecycle phase of an active mutating operation in this workbench process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum OperationPhase {
@@ -35,6 +35,18 @@ impl OperationPhase {
 
     pub fn interruptible(self) -> bool {
         !self.is_point_of_no_return()
+    }
+
+    fn severity_rank(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Preparing => 1,
+            Self::Downloading => 2,
+            Self::Verifying => 3,
+            Self::Applying => 4,
+            Self::Finishing => 5,
+            Self::Committing => 6,
+        }
     }
 
     pub fn reason_code(self) -> &'static str {
@@ -63,7 +75,7 @@ impl OperationPhase {
     }
 }
 
-/// Serializable snapshot of the currently active operation (read-only query for UI / window close).
+/// Serializable snapshot of the highest-severity active operation (read-only query for UI / close).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveOperationSnapshot {
@@ -73,9 +85,11 @@ pub struct ActiveOperationSnapshot {
     pub operation_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_id: Option<String>,
+    #[serde(default)]
+    pub active_count: usize,
 }
 
-/// Backend裁决 for window close / app quit requests.
+/// Backend decision for window close / app quit requests (`CloseRequested` & `ExitRequested`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "decision")]
 pub enum QuitPolicy {
@@ -118,10 +132,21 @@ impl QuitPolicy {
     }
 }
 
-/// Thread-safe tracker for the currently executing workbench operation phase.
+#[derive(Debug, Clone)]
+struct TrackedOperation {
+    guard_id: u64,
+    phase: OperationPhase,
+    operation_kind: String,
+    tx_id: String,
+}
+
+/// Thread-safe multi-entry tracker supporting nested and concurrent operations.
+/// Every live `OperationPhaseGuard` owns a distinct slot; `snapshot()` and `evaluate_quit_policy()`
+/// always evaluate ALL live operations and select the highest-severity phase.
 #[derive(Debug, Default)]
 pub struct OperationStateTracker {
-    state: Mutex<ActiveOperationSnapshot>,
+    next_guard_id: AtomicU64,
+    active: Mutex<Vec<TrackedOperation>>,
 }
 
 impl OperationStateTracker {
@@ -129,38 +154,50 @@ impl OperationStateTracker {
         Self::default()
     }
 
-    /// Enter a tracked operation scope. The returned RAII guard automatically resets the tracker
-    /// back to `Idle` on normal return, early `?`, or unwind — unless a newer operation took over.
+    /// Enter a tracked operation scope. The returned RAII guard tracks ONLY its own `guard_id`
+    /// and removes ONLY its own entry on drop — never overwriting or clearing outer operations.
     pub fn enter<'a>(
         &'a self,
         operation_kind: impl Into<String>,
         tx_id: impl Into<String>,
         initial_phase: OperationPhase,
     ) -> OperationPhaseGuard<'a> {
-        let tx = tx_id.into();
-        let kind = operation_kind.into();
-        let mut guard = self
-            .state
+        let guard_id = self.next_guard_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut active = self
+            .active
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        *guard = ActiveOperationSnapshot {
-            busy: initial_phase != OperationPhase::Idle,
+        active.push(TrackedOperation {
+            guard_id,
             phase: initial_phase,
-            operation_kind: Some(kind),
-            tx_id: Some(tx.clone()),
-        };
-        drop(guard);
+            operation_kind: operation_kind.into(),
+            tx_id: tx_id.into(),
+        });
+        drop(active);
         OperationPhaseGuard {
             tracker: self,
-            tx_id: tx,
+            guard_id,
         }
     }
 
     pub fn snapshot(&self) -> ActiveOperationSnapshot {
-        self.state
+        let active = self
+            .active
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(top) = active
+            .iter()
+            .max_by_key(|op| (op.phase.severity_rank(), op.guard_id))
+        else {
+            return ActiveOperationSnapshot::default();
+        };
+        ActiveOperationSnapshot {
+            busy: top.phase != OperationPhase::Idle,
+            phase: top.phase,
+            operation_kind: Some(top.operation_kind.clone()),
+            tx_id: Some(top.tx_id.clone()),
+            active_count: active.len(),
+        }
     }
 
     pub fn evaluate_quit_policy(&self, force_quit: bool, confirm_close: bool) -> QuitPolicy {
@@ -168,56 +205,57 @@ impl OperationStateTracker {
         QuitPolicy::evaluate(force_quit, confirm_close, &snap)
     }
 
-    fn set_phase_if_owner(&self, tx_id: &str, phase: OperationPhase) {
-        let mut guard = self
-            .state
+    fn set_phase_by_guard_id(&self, guard_id: u64, phase: OperationPhase) {
+        let mut active = self
+            .active
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if guard.tx_id.as_deref() == Some(tx_id) {
-            guard.phase = phase;
-            guard.busy = phase != OperationPhase::Idle;
+        if let Some(entry) = active.iter_mut().find(|op| op.guard_id == guard_id) {
+            entry.phase = phase;
         }
     }
 
-    fn clear_if_owner(&self, tx_id: &str) {
-        let mut guard = self
-            .state
+    fn remove_by_guard_id(&self, guard_id: u64) {
+        let mut active = self
+            .active
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if guard.tx_id.as_deref() == Some(tx_id) {
-            *guard = ActiveOperationSnapshot::default();
-        }
+        active.retain(|op| op.guard_id != guard_id);
     }
 }
 
 /// RAII scope guard for an active operation's lifecycle phase.
 pub struct OperationPhaseGuard<'a> {
     tracker: &'a OperationStateTracker,
-    tx_id: String,
+    guard_id: u64,
 }
 
 impl OperationPhaseGuard<'_> {
     pub fn transition(&self, phase: OperationPhase) {
-        self.tracker.set_phase_if_owner(&self.tx_id, phase);
+        self.tracker.set_phase_by_guard_id(self.guard_id, phase);
     }
 }
 
 impl Drop for OperationPhaseGuard<'_> {
     fn drop(&mut self) {
-        self.tracker.clear_if_owner(&self.tx_id);
+        self.tracker.remove_by_guard_id(self.guard_id);
     }
 }
 
-/// Classify a backend error string into a stable machine code for frontend dual-layer copy.
+/// Classify a backend error string (including native English `tx-engine` / `installer` /
+/// `electron-state` errors as well as Chinese coordinator messages) into a stable machine code
+/// for frontend dual-layer copy.
 pub fn classify_error_code(raw: &str) -> &'static str {
     let lower = raw.to_ascii_lowercase();
     if raw.contains("正在运行")
         || raw.contains("请先完全退出")
-        || lower.contains("process") && raw.contains("退出")
+        || (lower.contains("process") && raw.contains("退出"))
     {
         "process_running"
     } else if raw.contains("被占用")
         || raw.contains("目标目录已锁定")
+        || lower.contains("target directory is locked")
+        || lower.contains("locked by another process")
         || lower.contains("targetlocked")
     {
         "operation_busy"
@@ -226,38 +264,90 @@ pub fn classify_error_code(raw: &str) -> &'static str {
         "install_id_conflict"
     } else if raw.contains("L4") && (raw.contains("二次确认") || raw.contains("确认")) {
         "l4_confirmation_required"
-    } else if raw.contains("人工核查") || raw.contains("人工处理") || raw.contains("未解决事务")
+    } else if raw.contains("人工核查")
+        || raw.contains("人工处理")
+        || raw.contains("未解决事务")
+        || lower.contains("recovery_blocked")
+        || lower.contains("manualreview")
     {
         "manual_review_required"
     } else if raw.contains("Authenticode")
         || raw.contains("Gatekeeper")
         || raw.contains("codesign")
         || raw.contains("签名")
+        || lower.contains("signature")
     {
         "signature_failed"
     } else if raw.contains("SHA-256")
         || raw.contains("摘要不匹配")
         || raw.contains("完整性校验失败")
+        || lower.contains("integrity mismatch")
+        || lower.contains("checksum")
     {
         "integrity_mismatch"
-    } else if raw.contains("符号链接") || raw.contains("白名单") || raw.contains("路径越界")
+    } else if raw.contains("符号链接")
+        || raw.contains("重解析点")
+        || raw.contains("白名单")
+        || raw.contains("路径越界")
+        || lower.contains("unsafe path")
+        || lower.contains("symlink")
     {
         "unsafe_path"
     } else if lower.contains("permission denied")
+        || lower.contains("access is denied")
         || raw.contains("权限")
         || raw.contains("拒绝访问")
     {
         "permission"
-    } else if lower.contains("timed out") || raw.contains("超时") {
+    } else if lower.contains("timed out")
+        || lower.contains("exceeded total timeout")
+        || lower.contains("stalled")
+        || raw.contains("超时")
+    {
         "timeout"
-    } else if lower.contains("reqwest") || raw.contains("网络") || raw.contains("重定向被拦截")
+    } else if lower.contains("reqwest")
+        || lower.contains("redirect")
+        || raw.contains("网络")
+        || raw.contains("重定向被拦截")
     {
         "network"
-    } else if raw.contains("前置条件") || raw.contains("已拒绝") || raw.contains("已阻止")
+    } else if raw.contains("前置条件")
+        || raw.contains("已拒绝")
+        || raw.contains("已阻止")
+        || lower.contains("unverifiedversionchange")
+        || lower.contains("baselineblocked")
     {
         "precondition_failed"
     } else {
         "unknown"
+    }
+}
+
+/// Structured IPC failure payload carrying a stable machine `code` alongside the diagnostic `message`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcError {
+    pub code: String,
+    pub message: String,
+}
+
+impl IpcError {
+    pub fn from_message(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let code = classify_error_code(&message).to_string();
+        Self { code, message }
+    }
+}
+
+impl From<String> for IpcError {
+    fn from(message: String) -> Self {
+        Self::from_message(message)
+    }
+}
+
+impl std::fmt::Display for IpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
     }
 }
 
@@ -266,59 +356,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quit_policy_blocks_only_committing_and_finishing_and_raii_resets_to_idle() {
+    fn quit_policy_preserves_outer_committing_block_across_nested_operations() {
         let tracker = OperationStateTracker::new();
         assert_eq!(
             tracker.evaluate_quit_policy(false, false),
             QuitPolicy::Allow
         );
-        assert_eq!(
-            tracker.evaluate_quit_policy(false, true),
-            QuitPolicy::Confirm
+
+        let outer = tracker.enter(
+            "codex-archive-install",
+            "tx-outer",
+            OperationPhase::Preparing,
         );
+        outer.transition(OperationPhase::Committing);
+        assert!(matches!(
+            tracker.evaluate_quit_policy(false, false),
+            QuitPolicy::Block {
+                phase: OperationPhase::Committing,
+                ..
+            }
+        ));
 
         {
-            let guard = tracker.enter("codex-localize", "tx-1", OperationPhase::Preparing);
-            assert_eq!(
-                tracker.evaluate_quit_policy(false, false),
-                QuitPolicy::Allow
-            );
-            assert_eq!(
-                tracker.evaluate_quit_policy(false, true),
-                QuitPolicy::Confirm
-            );
-
-            guard.transition(OperationPhase::Committing);
-            match tracker.evaluate_quit_policy(false, false) {
-                QuitPolicy::Block {
-                    phase,
-                    reason_code,
-                    operation_kind,
-                    ..
-                } => {
-                    assert_eq!(phase, OperationPhase::Committing);
-                    assert_eq!(reason_code, "committing");
-                    assert_eq!(operation_kind.as_deref(), Some("codex-localize"));
-                }
-                other => panic!("expected QuitPolicy::Block during Committing, got {other:?}"),
-            }
-
-            guard.transition(OperationPhase::Finishing);
+            // Nested inner operation entering Preparing MUST NOT relax outer Committing block!
+            let inner = tracker.enter("codex-localize", "tx-inner", OperationPhase::Preparing);
+            let snap = tracker.snapshot();
+            assert_eq!(snap.phase, OperationPhase::Committing);
+            assert_eq!(snap.active_count, 2);
             assert!(matches!(
                 tracker.evaluate_quit_policy(false, false),
                 QuitPolicy::Block {
-                    phase: OperationPhase::Finishing,
+                    phase: OperationPhase::Committing,
                     ..
                 }
             ));
-            // Explicit force-quit still overrides.
-            assert_eq!(tracker.evaluate_quit_policy(true, true), QuitPolicy::Allow);
+            inner.transition(OperationPhase::Finishing);
+            assert!(matches!(
+                tracker.evaluate_quit_policy(false, false),
+                QuitPolicy::Block {
+                    phase: OperationPhase::Committing,
+                    ..
+                }
+            ));
         }
 
-        // Guard dropped -> tracker cleanly returns to Idle.
-        let snap = tracker.snapshot();
-        assert!(!snap.busy);
-        assert_eq!(snap.phase, OperationPhase::Idle);
+        // After inner drops, outer is STILL tracked; transitioning outer to Finishing stays Blocked!
+        outer.transition(OperationPhase::Finishing);
+        let snap_after_inner = tracker.snapshot();
+        assert!(snap_after_inner.busy);
+        assert_eq!(snap_after_inner.phase, OperationPhase::Finishing);
+        assert_eq!(snap_after_inner.active_count, 1);
+        assert!(matches!(
+            tracker.evaluate_quit_policy(false, false),
+            QuitPolicy::Block {
+                phase: OperationPhase::Finishing,
+                ..
+            }
+        ));
+        assert_eq!(tracker.evaluate_quit_policy(true, true), QuitPolicy::Allow);
+
+        drop(outer);
+        let final_snap = tracker.snapshot();
+        assert!(!final_snap.busy);
+        assert_eq!(final_snap.phase, OperationPhase::Idle);
+        assert_eq!(final_snap.active_count, 0);
         assert_eq!(
             tracker.evaluate_quit_policy(false, false),
             QuitPolicy::Allow
@@ -326,9 +427,15 @@ mod tests {
     }
 
     #[test]
-    fn error_code_classifier_maps_known_failure_classes_stably() {
+    fn error_code_classifier_maps_real_tx_engine_and_chinese_failure_classes_stably() {
         assert_eq!(
-            classify_error_code("检测到 Codex.exe 正在运行，请先完全退出后再试"),
+            classify_error_code(
+                "target directory is locked by another process (flavor=community, tx=tx-1)"
+            ),
+            "operation_busy"
+        );
+        assert_eq!(
+            classify_error_code("检测到 ChatGPT.exe 正在运行，请先完全退出后再试"),
             "process_running"
         );
         assert_eq!(

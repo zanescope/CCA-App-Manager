@@ -259,6 +259,18 @@ impl PathGuard {
             .unwrap_or_default()
     }
 
+    /// Look up the scanned/registered `InstallTargetFiles` bound to a specific `(app, install_root)`.
+    pub fn installation_by_root(&self, app: &str, root: &Path) -> Option<InstallTargetFiles> {
+        let normalized = normalize_for_prefix(root).ok()?;
+        self.installations
+            .lock()
+            .ok()?
+            .targets
+            .iter()
+            .find(|t| t.app == app && t.install_root == normalized)
+            .cloned()
+    }
+
     pub fn writable_app(&self, root: &Path) -> Result<String, String> {
         let root = self.install_root(root)?;
         if root.read_only {

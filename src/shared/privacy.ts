@@ -19,8 +19,8 @@ export function maskSensitive(
   }
 
   return masked
-    .replace(/([A-Za-z]:\\Users\\)[^\\\s"']+/gi, "$1***")
-    .replace(/(\/(?:Users|home)\/)[^/\s"']+/gi, "$1***")
+    .replace(/([A-Za-z]:\\{1,2}Users\\{1,2})[^\\\s"']+/gi, "$1***")
+    .replace(/(\\{0,1}\/(?:Users|home)\\{0,1}\/)[^/\\\s"']+/gi, "$1***")
     .replace(/https?:\/\/[^\s"'<>()（）【】，,;；]+/gi, "https://***")
     .replace(
       /([?&](?:key|api_key|apikey|token|secret|auth|signature|password)=)[^&\s"'<>()（）]+/gi,

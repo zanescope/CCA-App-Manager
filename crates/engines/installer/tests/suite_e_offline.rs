@@ -3218,3 +3218,210 @@ fn portable_upgrade_preserves_unowned_user_files_via_owned_files_manifest_across
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m2_2h_p1_legacy_no_manifest_upgrade_interrupted_preservation_retry_and_preexisting_manifest_zip()
+{
+    let dir = fresh_temp_dir("m2_2h_p1_preserve_regressions");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let audit = MemoryAuditSink::new();
+    let dest = dir.join("codex-legacy");
+
+    // 1. ZIP already containing a stale `cca-owned-files.txt` must import cleanly without Win32 80!
+    let zip_with_manifest = dir.join("with_manifest_v1.zip");
+    let v1_bytes = zip_from_pairs(&[
+        ("app/Codex.exe", b"EXE-V1" as &[u8]),
+        ("app/resources/app.asar", b"ASAR-V1" as &[u8]),
+        (
+            installer::OWNED_FILES_MANIFEST_NAME,
+            b"stale-entry\n" as &[u8],
+        ),
+    ]);
+    let zip_v2 = dir.join("v2.zip");
+    let v2_bytes = zip_from_pairs(&[
+        ("app/Codex.exe", b"EXE-V2" as &[u8]),
+        ("app/resources/app.asar", b"ASAR-V2" as &[u8]),
+    ]);
+    let zip_v3 = dir.join("v3.zip");
+    let v3_bytes = zip_from_pairs(&[
+        ("app/Codex.exe", b"EXE-V3" as &[u8]),
+        ("app/resources/app.asar", b"ASAR-V3" as &[u8]),
+    ]);
+    fs::write(&zip_with_manifest, &v1_bytes).unwrap();
+    fs::write(&zip_v2, &v2_bytes).unwrap();
+    fs::write(&zip_v3, &v3_bytes).unwrap();
+    let sha_v1 = sha256_hex(&v1_bytes);
+    let sha_v2 = sha256_hex(&v2_bytes);
+    let sha_v3 = sha256_hex(&v3_bytes);
+
+    publish_portable_zip_install(
+        &shared,
+        "legacy-id",
+        "codex",
+        "1.0.0",
+        &zip_with_manifest,
+        &sha_v1,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_with_manifest.clone(),
+            manifest_sha256: sha_v1.clone(),
+        },
+        &dest,
+        &[],
+        "pub-v1",
+        "community",
+        &audit,
+        None,
+        DirPublishFault::None,
+    )
+    .unwrap();
+    let manifest_after =
+        fs::read_to_string(dest.join(installer::OWNED_FILES_MANIFEST_NAME)).unwrap();
+    assert!(manifest_after.contains("app/Codex.exe"));
+    assert!(!manifest_after.contains("stale-entry"));
+
+    // 2. Simulate legacy M2.2-L install by deleting `cca-owned-files.txt`, then add a user note.
+    fs::remove_file(dest.join(installer::OWNED_FILES_MANIFEST_NAME)).unwrap();
+    fs::write(dest.join("user-note.txt"), b"DO-NOT-LOSE-LEGACY-NOTE").unwrap();
+
+    let out2 = publish_portable_zip_install(
+        &shared,
+        "legacy-id",
+        "codex",
+        "2.0.0",
+        &zip_v2,
+        &sha_v2,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_v2.clone(),
+            manifest_sha256: sha_v2.clone(),
+        },
+        &dest,
+        &[],
+        "pub-v2",
+        "community",
+        &audit,
+        None,
+        DirPublishFault::None,
+    )
+    .unwrap();
+    let legacy_preserved = out2
+        .preserved_user_files_dir
+        .expect("legacy install without manifest MUST preserve files instead of silently deleting");
+    assert_eq!(
+        fs::read(legacy_preserved.join("user-note.txt")).unwrap(),
+        b"DO-NOT-LOSE-LEGACY-NOTE"
+    );
+    assert_eq!(fs::read(dest.join("app/Codex.exe")).unwrap(), b"EXE-V2");
+
+    // 3. Simulate interrupted preservation copy with TWO user files:
+    //    File 1 already copied (and even partially torn in another run!), File 2 locked by Windows
+    //    share-mode=0 handle on first recovery attempt, then unlocked -> subsequent retries MUST succeed!
+    fs::write(dest.join("note-a.txt"), b"USER-FILE-A").unwrap();
+    fs::write(dest.join("note-b.txt"), b"USER-FILE-B").unwrap();
+
+    let err_v3 = publish_portable_zip_install(
+        &shared,
+        "legacy-id",
+        "codex",
+        "3.0.0",
+        &zip_v3,
+        &sha_v3,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_v3.clone(),
+            manifest_sha256: sha_v3.clone(),
+        },
+        &dest,
+        &[],
+        "pub-v3",
+        "community",
+        &audit,
+        None,
+        DirPublishFault::AfterNewPublishedBeforeAudit,
+    )
+    .unwrap_err();
+    assert!(err_v3.to_string().contains("AfterNewPublishedBeforeAudit"));
+
+    // Lock `note-b.txt` inside `.old` exclusively on Windows so recovery copies `note-a.txt`
+    // and fails mid-preservation on `note-b.txt`!
+    let old_dir = tx_engine::tx_scoped_sibling_path(&dest, "pub-v3", "old");
+    assert!(old_dir.is_dir());
+    let preserved_expected = dir.join("codex-legacy-Preserved-Files-pub-v3");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(old_dir.join("note-b.txt"))
+            .unwrap();
+        let lock = shared
+            .try_acquire_lock(&dest, "community", "rec-v3-a", "recover-publish")
+            .unwrap();
+        let blocked = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit);
+        assert!(
+            blocked.is_err(),
+            "locked second file must abort preservation before removing old dir"
+        );
+        drop(lock);
+        assert!(
+            preserved_expected.join("note-a.txt").is_file(),
+            "first file was already copied before failure on second file"
+        );
+        assert!(
+            old_dir.is_dir(),
+            "old backup dir must remain until all files preserved"
+        );
+        drop(locked_file);
+    }
+    #[cfg(not(windows))]
+    {
+        fs::create_dir_all(&preserved_expected).unwrap();
+        fs::write(preserved_expected.join("note-a.txt"), b"PARTIAL-TORN").unwrap();
+    }
+
+    // Retry recovery after unlocking -> must cleanly overwrite/skip file 1, copy file 2, remove .old,
+    // clear marker, and record exactly ONE `app-update` audit for pub-v3!
+    let lock = shared
+        .try_acquire_lock(&dest, "community", "rec-v3-b", "recover-publish")
+        .unwrap();
+    let rec = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
+        .unwrap()
+        .expect("second recovery must complete cleanly without AlreadyExists");
+    // Repeated recovery call is an idempotent no-op.
+    assert!(
+        recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
+            .unwrap()
+            .is_none()
+    );
+    drop(lock);
+
+    let preserved_v3 = rec.preserved_user_files_dir.unwrap();
+    assert_eq!(
+        fs::canonicalize(&preserved_v3).unwrap(),
+        fs::canonicalize(&preserved_expected).unwrap()
+    );
+    assert_eq!(
+        fs::read(preserved_v3.join("note-a.txt")).unwrap(),
+        b"USER-FILE-A"
+    );
+    assert_eq!(
+        fs::read(preserved_v3.join("note-b.txt")).unwrap(),
+        b"USER-FILE-B"
+    );
+    assert!(!old_dir.exists());
+    assert_eq!(
+        get_managed_install(&shared, "legacy-id")
+            .unwrap()
+            .unwrap()
+            .version,
+        "3.0.0"
+    );
+    let v3_audits = audit
+        .snapshot()
+        .into_iter()
+        .filter(|r| r.tx_id.as_deref() == Some("pub-v3") && r.action == "app-update")
+        .count();
+    assert_eq!(v3_audits, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

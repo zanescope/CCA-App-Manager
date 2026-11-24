@@ -1,5 +1,7 @@
 //! Typed IPC commands exposed to the React frontend.
-//! All mutating and recovery operations route through `OperationCoordinator`.
+//! All mutating and recovery operations route through `OperationCoordinator`, run on Tauri's
+//! async worker pool (`#[tauri::command(async)]`) so window/app quit gating stays responsive,
+//! and return structured `IpcError { code, message }` values directly consumable by the UI.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
@@ -10,7 +12,7 @@ use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
     default_codex_portable_dir, ActiveOperationSnapshot, AuditRecord, BrandTitleMode,
-    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, CrashPoint,
+    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, CrashPoint, IpcError,
     ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome, TxJournal,
     UninstallExecutionReport, UninstallPlan, UninstallSelection,
 };
@@ -26,43 +28,49 @@ use crate::AppState;
 
 pub use workbench::scan::AllAppsScanReport;
 
+pub type IpcResult<T> = Result<T, IpcError>;
+
 #[tauri::command(async)]
 pub fn scan_all_apps(
     state: State<'_, AppState>,
     manual: Option<bool>,
-) -> Result<AllAppsScanReport, String> {
-    workbench::scan::scan_all_apps(&state.coordinator, manual.unwrap_or(false))
+) -> IpcResult<AllAppsScanReport> {
+    workbench::scan::scan_all_apps(&state.coordinator, manual.unwrap_or(false)).map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn inspect_asar_summary(
     asar_path: String,
     state: State<'_, AppState>,
-) -> Result<AsarSummary, String> {
+) -> IpcResult<AsarSummary> {
     workbench::queries::inspect_asar_summary(&state.coordinator, &PathBuf::from(&asar_path))
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_asar_backup(
     app: String,
     asar_path: String,
     state: State<'_, AppState>,
-) -> Result<AuditRecord, String> {
+) -> IpcResult<AuditRecord> {
     let verifier = state.coordinator.signature_verifier_for(&app);
-    state.coordinator.execute_guarded_versioned_backup(
-        &app,
-        &PathBuf::from(&asar_path),
-        verifier.as_ref(),
-        state.process_probe.as_ref(),
-    )
+    state
+        .coordinator
+        .execute_guarded_versioned_backup(
+            &app,
+            &PathBuf::from(&asar_path),
+            verifier.as_ref(),
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn restore_asar_backup(
     app: String,
     asar_path: String,
     state: State<'_, AppState>,
-) -> Result<AuditRecord, String> {
+) -> IpcResult<AuditRecord> {
     let verifier = state.coordinator.signature_verifier_for(&app);
     state
         .coordinator
@@ -73,27 +81,31 @@ pub fn restore_asar_backup(
             state.process_probe.as_ref(),
             CrashPoint::None,
         )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn prepare_codex_portable_copy(
     source_root: String,
     dest_root: Option<String>,
     state: State<'_, AppState>,
-) -> Result<CodexPortableCloneReport, String> {
+) -> IpcResult<CodexPortableCloneReport> {
     let dest = match dest_root.filter(|s| !s.trim().is_empty()) {
         Some(path) => PathBuf::from(path),
         None => default_codex_portable_dir()
             .ok_or_else(|| "无法确定默认 Codex 便携副本目录，请手动指定目标路径。".to_string())?,
     };
-    state.coordinator.prepare_codex_portable_copy(
-        &PathBuf::from(&source_root),
-        &dest,
-        state.process_probe.as_ref(),
-    )
+    state
+        .coordinator
+        .prepare_codex_portable_copy(
+            &PathBuf::from(&source_root),
+            &dest,
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn localize_codex(
     asar_path: String,
     locale: Option<String>,
@@ -101,11 +113,11 @@ pub fn localize_codex(
     patch_config_toml: Option<bool>,
     override_pack_dir: Option<String>,
     state: State<'_, AppState>,
-) -> Result<CodexLocalizeResult, String> {
+) -> IpcResult<CodexLocalizeResult> {
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
-        other => return Err(format!("不支持的 Codex 语言标识: {other}")),
+        other => return Err(format!("不支持的 Codex 语言标识: {other}").into()),
     };
     let target = state
         .coordinator
@@ -125,21 +137,24 @@ pub fn localize_codex(
         patch_config_toml: patch_config_toml.unwrap_or(true),
     };
     let verifier = state.coordinator.signature_verifier_for("codex");
-    state.coordinator.execute_guarded_codex_localize(
-        &target,
-        &options,
-        &tx_id,
-        verifier.as_ref(),
-        state.process_probe.as_ref(),
-        CrashPoint::None,
-    )
+    state
+        .coordinator
+        .execute_guarded_codex_localize(
+            &target,
+            &options,
+            &tx_id,
+            verifier.as_ref(),
+            state.process_probe.as_ref(),
+            CrashPoint::None,
+        )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn restore_codex_localization(
     asar_path: String,
     state: State<'_, AppState>,
-) -> Result<CodexRestoreResult, String> {
+) -> IpcResult<CodexRestoreResult> {
     let target = state
         .coordinator
         .resolve_install_target_from_asar("codex", &PathBuf::from(&asar_path))?;
@@ -150,64 +165,71 @@ pub fn restore_codex_localization(
             .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
     );
     let verifier = state.coordinator.signature_verifier_for("codex");
-    state.coordinator.execute_guarded_codex_restore(
-        &target,
-        &tx_id,
-        verifier.as_ref(),
-        state.process_probe.as_ref(),
-        CrashPoint::None,
-    )
+    state
+        .coordinator
+        .execute_guarded_codex_restore(
+            &target,
+            &tx_id,
+            verifier.as_ref(),
+            state.process_probe.as_ref(),
+            CrashPoint::None,
+        )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn resolve_codex_locale_conflict(
     install_root: String,
     resolution_note: String,
     state: State<'_, AppState>,
-) -> Result<AuditRecord, String> {
+) -> IpcResult<AuditRecord> {
     state
         .coordinator
         .resolve_codex_locale_conflict(&PathBuf::from(&install_root), &resolution_note)
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn discover_pending_transactions(
     install_root: String,
     state: State<'_, AppState>,
-) -> Result<Vec<TxJournal>, String> {
+) -> IpcResult<Vec<TxJournal>> {
     state
         .coordinator
         .discover_pending(&PathBuf::from(&install_root))
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn recover_pending_transaction(
     app: String,
     install_root: String,
     tx_id: String,
     state: State<'_, AppState>,
-) -> Result<RecoveryOutcome, String> {
-    state.coordinator.recover_pending(
-        &app,
-        &PathBuf::from(&install_root),
-        &tx_id,
-        state.process_probe.as_ref(),
-        CrashPoint::None,
-    )
+) -> IpcResult<RecoveryOutcome> {
+    state
+        .coordinator
+        .recover_pending(
+            &app,
+            &PathBuf::from(&install_root),
+            &tx_id,
+            state.process_probe.as_ref(),
+            CrashPoint::None,
+        )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn resolve_blocked_transaction(
     install_root: String,
     tx_id: String,
     resolution_note: String,
     state: State<'_, AppState>,
-) -> Result<TxJournal, String> {
-    state.coordinator.resolve_blocked_manually(
-        &PathBuf::from(&install_root),
-        &tx_id,
-        &resolution_note,
-    )
+) -> IpcResult<TxJournal> {
+    state
+        .coordinator
+        .resolve_blocked_manually(&PathBuf::from(&install_root), &tx_id, &resolution_note)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -216,39 +238,47 @@ pub async fn verify_endpoint_models(
     api_key: String,
     protocol: String,
     state: State<'_, AppState>,
-) -> Result<ModelsCheckReport, String> {
+) -> IpcResult<ModelsCheckReport> {
     workbench::verification::verify_endpoint_models(base_url, api_key, protocol, &state.coordinator)
         .await
+        .map_err(Into::into)
 }
 
-#[tauri::command]
-pub fn get_audit_logs(state: State<'_, AppState>) -> Result<Vec<AuditRecord>, String> {
-    state.coordinator.audit_store.list()
+#[tauri::command(async)]
+pub fn get_audit_logs(state: State<'_, AppState>) -> IpcResult<Vec<AuditRecord>> {
+    state.coordinator.audit_store.list().map_err(Into::into)
 }
 
-#[tauri::command]
-pub fn export_audit_logs(privacy_mode: bool, state: State<'_, AppState>) -> Result<String, String> {
-    state.coordinator.audit_store.export_json(privacy_mode)
+#[tauri::command(async)]
+pub fn export_audit_logs(privacy_mode: bool, state: State<'_, AppState>) -> IpcResult<String> {
+    state
+        .coordinator
+        .audit_store
+        .export_json(privacy_mode)
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn check_app_processes(app: String) -> ProcessCheckReport {
     run_process_check(&app)
 }
 
 #[tauri::command]
-pub fn get_builtin_pack_summaries() -> Result<Vec<PackSummary>, String> {
-    workbench::queries::get_builtin_pack_summaries()
+pub fn get_builtin_pack_summaries() -> IpcResult<Vec<PackSummary>> {
+    workbench::queries::get_builtin_pack_summaries().map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_managed_installations(
     state: State<'_, AppState>,
-) -> Result<Vec<ManagedInstallRecord>, String> {
-    state.coordinator.list_managed_installations()
+) -> IpcResult<Vec<ManagedInstallRecord>> {
+    state
+        .coordinator
+        .list_managed_installations()
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn import_local_codex_archive(
     archive_path: String,
@@ -258,11 +288,11 @@ pub fn import_local_codex_archive(
     accept_unverified_upgrade: Option<bool>,
     locale: Option<String>,
     state: State<'_, AppState>,
-) -> Result<CodexArchiveInstallResult, String> {
+) -> IpcResult<CodexArchiveInstallResult> {
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
-        other => return Err(format!("不支持的 Codex 语言标识: {other}")),
+        other => return Err(format!("不支持的 Codex 语言标识: {other}").into()),
     };
     let dest = match dest_root.filter(|s| !s.trim().is_empty()) {
         Some(path) => PathBuf::from(path),
@@ -291,34 +321,39 @@ pub fn import_local_codex_archive(
             verifier.as_ref(),
             state.process_probe.as_ref(),
         )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn preview_uninstall_plan(
     install_id: String,
     selection: UninstallSelection,
     state: State<'_, AppState>,
-) -> Result<UninstallPlan, String> {
+) -> IpcResult<UninstallPlan> {
     state
         .coordinator
         .preview_managed_uninstall(&install_id, &selection, &[], &[])
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn execute_uninstall_plan(
     install_id: String,
     expected_plan: UninstallPlan,
     selection: UninstallSelection,
     state: State<'_, AppState>,
-) -> Result<UninstallExecutionReport, String> {
-    state.coordinator.execute_managed_uninstall(
-        &install_id,
-        &expected_plan,
-        &selection,
-        &[],
-        &[],
-        state.process_probe.as_ref(),
-    )
+) -> IpcResult<UninstallExecutionReport> {
+    state
+        .coordinator
+        .execute_managed_uninstall(
+            &install_id,
+            &expected_plan,
+            &selection,
+            &[],
+            &[],
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -337,37 +372,39 @@ pub fn evaluate_quit_policy(
         .evaluate_quit_policy(force_quit.unwrap_or(false), confirm_close.unwrap_or(false))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn plan_codex_portable_launch(
     install_root: String,
     state: State<'_, AppState>,
-) -> Result<CodexPortableLaunchSpec, String> {
+) -> IpcResult<CodexPortableLaunchSpec> {
     state
         .coordinator
         .plan_codex_portable_launch(&PathBuf::from(&install_root))
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn launch_codex_portable(
     install_root: String,
     state: State<'_, AppState>,
-) -> Result<CodexPortableLaunchSpec, String> {
+) -> IpcResult<CodexPortableLaunchSpec> {
     state
         .coordinator
         .launch_codex_portable(&PathBuf::from(&install_root))
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn localize_claude(
     asar_path: String,
     locale: Option<String>,
     override_pack_dir: Option<String>,
     state: State<'_, AppState>,
-) -> Result<ClaudeLocalizeResult, String> {
+) -> IpcResult<ClaudeLocalizeResult> {
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
-        other => return Err(format!("不支持的 Claude 语言标识: {other}")),
+        other => return Err(format!("不支持的 Claude 语言标识: {other}").into()),
     };
     let target = state
         .coordinator
@@ -385,21 +422,24 @@ pub fn localize_claude(
             .map(PathBuf::from),
     };
     let verifier = state.coordinator.signature_verifier_for("claude");
-    state.coordinator.execute_guarded_claude_localize(
-        &target,
-        &options,
-        &tx_id,
-        verifier.as_ref(),
-        state.process_probe.as_ref(),
-        CrashPoint::None,
-    )
+    state
+        .coordinator
+        .execute_guarded_claude_localize(
+            &target,
+            &options,
+            &tx_id,
+            verifier.as_ref(),
+            state.process_probe.as_ref(),
+            CrashPoint::None,
+        )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn restore_claude_localization(
     asar_path: String,
     state: State<'_, AppState>,
-) -> Result<TxJournal, String> {
+) -> IpcResult<TxJournal> {
     let target = state
         .coordinator
         .resolve_install_target_from_asar("claude", &PathBuf::from(&asar_path))?;
@@ -410,16 +450,19 @@ pub fn restore_claude_localization(
             .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
     );
     let verifier = state.coordinator.signature_verifier_for("claude");
-    state.coordinator.execute_guarded_claude_restore(
-        &target,
-        &tx_id,
-        verifier.as_ref(),
-        state.process_probe.as_ref(),
-        CrashPoint::None,
-    )
+    state
+        .coordinator
+        .execute_guarded_claude_restore(
+            &target,
+            &tx_id,
+            verifier.as_ref(),
+            state.process_probe.as_ref(),
+            CrashPoint::None,
+        )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn localize_antigravity(
     asar_path: String,
     locale: Option<String>,
@@ -427,11 +470,11 @@ pub fn localize_antigravity(
     clear_caches: Option<bool>,
     override_pack_dir: Option<String>,
     state: State<'_, AppState>,
-) -> Result<AntigravityLocalizeResult, String> {
+) -> IpcResult<AntigravityLocalizeResult> {
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
-        other => return Err(format!("不支持的 Antigravity 语言标识: {other}")),
+        other => return Err(format!("不支持的 Antigravity 语言标识: {other}").into()),
     };
     let target = state
         .coordinator
@@ -452,22 +495,25 @@ pub fn localize_antigravity(
         cache_data_roots: None,
     };
     let verifier = state.coordinator.signature_verifier_for("antigravity");
-    state.coordinator.execute_guarded_antigravity_localize(
-        &target,
-        &options,
-        &tx_id,
-        verifier.as_ref(),
-        state.process_probe.as_ref(),
-        CrashPoint::None,
-    )
+    state
+        .coordinator
+        .execute_guarded_antigravity_localize(
+            &target,
+            &options,
+            &tx_id,
+            verifier.as_ref(),
+            state.process_probe.as_ref(),
+            CrashPoint::None,
+        )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn restore_antigravity_localization(
     asar_path: String,
     clear_caches: Option<bool>,
     state: State<'_, AppState>,
-) -> Result<AntigravityRestoreResult, String> {
+) -> IpcResult<AntigravityRestoreResult> {
     let target = state
         .coordinator
         .resolve_install_target_from_asar("antigravity", &PathBuf::from(&asar_path))?;
@@ -478,23 +524,26 @@ pub fn restore_antigravity_localization(
             .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
     );
     let verifier = state.coordinator.signature_verifier_for("antigravity");
-    state.coordinator.execute_guarded_antigravity_restore(
-        &target,
-        &tx_id,
-        clear_caches.unwrap_or(true),
-        None,
-        verifier.as_ref(),
-        state.process_probe.as_ref(),
-        CrashPoint::None,
-    )
+    state
+        .coordinator
+        .execute_guarded_antigravity_restore(
+            &target,
+            &tx_id,
+            clear_caches.unwrap_or(true),
+            None,
+            verifier.as_ref(),
+            state.process_probe.as_ref(),
+            CrashPoint::None,
+        )
+        .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_config_health(state: State<'_, AppState>) -> ConfigHealthReport {
     workbench::inspect_config_health(&state.coordinator)
 }
 
-#[tauri::command]
-pub fn collect_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
-    workbench::export_diagnostics_json(&state.coordinator)
+#[tauri::command(async)]
+pub fn collect_diagnostics(state: State<'_, AppState>) -> IpcResult<String> {
+    workbench::export_diagnostics_json(&state.coordinator).map_err(Into::into)
 }

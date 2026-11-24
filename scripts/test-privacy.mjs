@@ -2,11 +2,38 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
 import {
   formatVerifyReportForDisplay,
   maskSensitive,
   scrubReportEchoedSecret,
 } from "../src/shared/privacy.ts";
+import * as errorCopy from "../src/shared/errorCopy.ts";
+
+function loadTsxComponent(relPath, moduleName, extraRequires = {}) {
+  const raw = fs.readFileSync(path.resolve(relPath), "utf8");
+  const { outputText } = ts.transpileModule(raw, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.React,
+      target: ts.ScriptTarget.ES2022,
+    },
+  });
+  const mod = { exports: {} };
+  const fakeRequire = (id) => {
+    if (id === "react") return React;
+    if (id === "../../shared/privacy") return { maskSensitive };
+    if (id === "../../shared/errorCopy") return errorCopy;
+    if (id === "../../shared/ipc") return {};
+    if (id in extraRequires) return extraRequires[id];
+    throw new Error(`Unexpected require in ${relPath}: ${id}`);
+  };
+  const fn = new Function("exports", "require", "module", "React", outputText);
+  fn(mod.exports, fakeRequire, mod, React);
+  return mod.exports[moduleName];
+}
 
 test("privacy mode masks redirect URLs, query parameters, user paths, and echoed API keys", () => {
   const secret = "sk-live-secret-987654321";
@@ -113,4 +140,135 @@ test("Tab 1, ConfigHealthBanner, and AuditLogPanel enforce privacy masking and w
   assert.equal(auditPanelSource.includes("onExportAuditLogs"), true);
   assert.equal(auditPanelSource.includes("onCollectDiagnostics"), true);
   assert.equal(auditPanelSource.includes("maskSensitive(exportPreview.content, privacyMode)"), true);
+});
+
+test("privacy mode masks JSON-escaped Windows usernames in exported audit JSON preview", () => {
+  const exportedJson = JSON.stringify(
+    [
+      {
+        targetPath: "C:\\Users\\alice_json_secret\\AppData\\Local\\Codex\\app.asar",
+        backupPath: "D:\\Users\\bob_backup_secret\\CCA\\bak",
+        note: "endpoint https://private.relay.test/v1/models",
+      },
+    ],
+    null,
+    2,
+  );
+  // Sanity-check that JSON serialization indeed double-escaped backslashes (`\\Users\\`).
+  assert.equal(exportedJson.includes("C:\\\\Users\\\\alice_json_secret"), true);
+
+  const masked = maskSensitive(exportedJson, true);
+  assert.equal(masked.includes("alice_json_secret"), false, `leaked alice: ${masked}`);
+  assert.equal(masked.includes("bob_backup_secret"), false, `leaked bob: ${masked}`);
+  assert.equal(masked.includes("private.relay.test"), false, `leaked host: ${masked}`);
+  assert.equal(masked.includes("C:\\\\Users\\\\***\\\\AppData"), true, `expected masked path: ${masked}`);
+});
+
+test("fault-tolerant lifecycle refresh still loads ConfigHealthBanner when managed-installs and audit logs fail", async () => {
+  const runLifecycleRefresh = loadTsxComponent(
+    "src/features/lifecycle/useLifecycle.ts",
+    "runLifecycleRefresh",
+    {
+      "./uninstallState": {},
+    },
+  );
+  const ConfigHealthBanner = loadTsxComponent(
+    "src/features/localization/ConfigHealthBanner.tsx",
+    "ConfigHealthBanner",
+  );
+
+  let capturedScan = null;
+  let capturedManaged = null;
+  let capturedHealth = null;
+  let capturedStatus = null;
+
+  const degradedHealth = {
+    checkedAt: "2026-11-25T00:00:00Z",
+    status: "degraded",
+    issueCount: 2,
+    pendingTransactionCount: 0,
+    issues: [
+      {
+        code: "corrupt_managed_installs",
+        severity: "error",
+        component: "managed-installs.json",
+        summary: "受管安装台账损坏或无法解析",
+        guidance: "已暂停自动改写受管台账以保护现有记录",
+      },
+      {
+        code: "corrupt_audit_log",
+        severity: "error",
+        component: "audit.jsonl",
+        summary: "审计日志包含无法解析的完整行",
+        guidance: "已保留原始审计日志未截断",
+      },
+    ],
+    pendingTransactions: [],
+  };
+
+  await runLifecycleRefresh({
+    scanAllApps: async () => ({ os: "windows", arch: "x86_64" }),
+    listManagedInstallations: async () => {
+      throw { code: "manual_review_required", message: "受管台账已损坏" };
+    },
+    getConfigHealth: async () => degradedHealth,
+    refreshAuditLogs: async () => {
+      throw new Error("audit.jsonl parse error");
+    },
+    setScan: (r) => {
+      capturedScan = r;
+    },
+    setManagedInstalls: (m) => {
+      capturedManaged = m;
+    },
+    setConfigHealth: (h) => {
+      capturedHealth = h;
+    },
+    setStatusMessage: (msg) => {
+      capturedStatus = msg;
+    },
+  });
+
+  assert.ok(capturedScan, "scanAllApps result should still be committed");
+  assert.deepEqual(capturedManaged, []);
+  assert.deepEqual(capturedHealth, degradedHealth, "getConfigHealth MUST still populate on sibling failures");
+  assert.ok(capturedStatus && !capturedStatus.includes("[object Object]"), `bad status: ${capturedStatus}`);
+
+  const degradedHtml = renderToStaticMarkup(
+    React.createElement(ConfigHealthBanner, {
+      health: capturedHealth,
+      privacyMode: true,
+      onRecoverPending: async () => {},
+      onResolveBlocked: async () => {},
+    }),
+  );
+  assert.equal(degradedHtml.includes("检测到 2 项配置/备份健康异常"), true);
+  assert.equal(degradedHtml.includes("受管安装台账损坏或无法解析"), true);
+
+  // Warning with pendingTransactionCount === 0 (e.g. interrupted publish marker) must NOT display "0 项待恢复事务"!
+  const warningHtml = renderToStaticMarkup(
+    React.createElement(ConfigHealthBanner, {
+      health: {
+        checkedAt: "2026-11-25T00:00:00Z",
+        status: "warning",
+        issueCount: 1,
+        pendingTransactionCount: 0,
+        issues: [
+          {
+            code: "interrupted_publish_marker",
+            severity: "warning",
+            component: "dir-publish.json",
+            summary: "检测到未完成的便携压缩包安装/升级发布记录（阶段：Staging）",
+            guidance: "下次执行对应操作时将自动收尾。",
+          },
+        ],
+        pendingTransactions: [],
+      },
+      privacyMode: true,
+      onRecoverPending: async () => {},
+      onResolveBlocked: async () => {},
+    }),
+  );
+  assert.equal(warningHtml.includes("检测到 0 项"), false, `must never display 0 items: ${warningHtml}`);
+  assert.equal(warningHtml.includes("检测到 1 项待收尾的发布/恢复提示"), true);
 });

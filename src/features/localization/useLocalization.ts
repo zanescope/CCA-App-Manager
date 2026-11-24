@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { formatFailureBanner } from "../../shared/errorCopy";
 import {
   AsarSummary,
   BrandTitleMode,
@@ -29,7 +30,7 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
       setAsarPreview(summary);
       setStatusMessage(`ASAR 检查通过：包含 ${summary.fileCount} 个内嵌文件、${summary.unpackedCount} 个外置解包文件。`);
     } catch (err) {
-      setStatusMessage(`ASAR 检查失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("ASAR 检查失败", err));
     }
   }
 
@@ -40,7 +41,7 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
       setStatusMessage(`已确认版本绑定备份，SHA-256: ${rec.beforeSha256?.slice(0, 16)}…`);
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`备份失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("备份失败", err));
     }
   }
 
@@ -51,7 +52,7 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
       setStatusMessage(`已从匹配的版本绑定备份还原：${rec.note}`);
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`还原失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("还原失败", err));
     }
   }
 
@@ -64,7 +65,7 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
       );
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`Codex 汉化失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("Codex 汉化失败", err));
     }
   }
 
@@ -77,7 +78,7 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
       );
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`Claude 汉化失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("Claude 汉化失败", err));
     }
   }
 
@@ -93,7 +94,7 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
       );
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`Antigravity 汉化失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("Antigravity 汉化失败", err));
     }
   }
 
@@ -108,7 +109,7 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
           : "传统免 CLI 模式";
       setStatusMessage(`已安全启动便携版 Codex（${cliDetail}，已禁用后台自更新）。`);
     } catch (err) {
-      setStatusMessage(`启动便携版 Codex 失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("启动便携版 Codex 失败", err));
     }
   }
 
@@ -118,7 +119,7 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
       setStatusMessage(`受控恢复完成（${outcome.txId} -> ${outcome.finalState}）：${outcome.detail}`);
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`受控恢复失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("受控恢复失败", err));
     }
   }
 
@@ -128,7 +129,7 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
       setStatusMessage(`已将阻塞事务 ${txId} 标记为人工处理完成。`);
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`标记人工处理失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("标记人工处理失败", err));
     }
   }
 

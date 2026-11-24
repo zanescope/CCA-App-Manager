@@ -122,6 +122,19 @@ impl OperationCoordinator {
         lock: &TargetLockGuard,
         app: &str,
     ) -> Result<PublishRecoveryOutcome, String> {
+        let has_pending_marker = (app == "codex"
+            && lock
+                .install_state_dir()
+                .join("portable-staging.json")
+                .is_file())
+            || lock.install_state_dir().join("dir-publish.json").is_file();
+        let _recovery_phase_guard = has_pending_marker.then(|| {
+            self.operation_tracker.enter(
+                format!("{app}-publish-recovery"),
+                lock.owner().tx_id.clone(),
+                OperationPhase::Committing,
+            )
+        });
         let mut recovered_any = false;
         let mut refreshed_codex_target: Option<InstallTargetFiles> = None;
         if app == "codex" {
@@ -496,7 +509,12 @@ impl OperationCoordinator {
             .ok_or_else(|| format!("未找到受管安装记录：{install_id}"))?;
 
         let _ = self.path_guard.validate_allowed(&record.install_root)?;
-        let proc_report = check_app_processes_with_probe(&record.app_id, probe);
+        let proc_report = check_app_processes_for_target_with_probe(
+            &record.app_id,
+            Some(&record.install_root),
+            record.binary_path.as_deref(),
+            probe,
+        );
         if proc_report.blocking {
             return Err(proc_report.guidance);
         }
@@ -803,7 +821,8 @@ impl OperationCoordinator {
     ) -> Result<CodexArchiveInstallResult, String> {
         let validated_dest = self.path_guard.validate_writable_destination(dest_root)?;
 
-        let proc_report = check_app_processes_with_probe("codex", probe);
+        let proc_report =
+            check_app_processes_for_target_with_probe("codex", Some(&validated_dest), None, probe);
         if proc_report.blocking {
             return Err(proc_report.guidance);
         }
@@ -887,12 +906,19 @@ impl OperationCoordinator {
             OperationPhase::Preparing,
         );
 
-        // Validate Codex payload layout & launchability in staging AND return the real detected
-        // version from `app.asar` `package.json` BEFORE swapping or writing audit/registry!
+        // Validate Codex payload layout, integrity AND launch readiness (including mandatory
+        // bundled CLI when `codexWindowsAppContainedCore` is enabled) BEFORE swapping directories!
         let validator = |staging_dir: &Path| -> installer::Result<Option<String>> {
             let validated = validate_codex_portable_source(staging_dir).map_err(|e| {
                 InstallerError::PreconditionFailed(format!("安装包不是有效的 Codex 便携目录：{e}"))
             })?;
+            adapter_codex::plan_codex_portable_launch_with_process_env(staging_dir).map_err(
+                |e| {
+                    InstallerError::PreconditionFailed(format!(
+                        "新版本安装包未满足便携启动前提（已保留旧版不动）：{e}"
+                    ))
+                },
+            )?;
             Ok(Some(validated.app_version))
         };
 

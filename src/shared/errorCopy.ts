@@ -51,28 +51,89 @@ const NON_RECOVERABLE_BY_RETRY = new Set<FailureCode>([
   "unsafe_path",
 ]);
 
-function extractRawText(cause: unknown): string {
+const KNOWN_FAILURE_CODES = new Set<FailureCode>(Object.keys(FAILURE_COPY) as FailureCode[]);
+
+function extractStructuredError(cause: unknown): { code: FailureCode | null; raw: string } {
   if (typeof cause === "string") {
-    return cause.trim();
+    const trimmed = cause.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(trimmed) as { code?: unknown; message?: unknown };
+        if (typeof parsed.message === "string") {
+          const code =
+            typeof parsed.code === "string" && KNOWN_FAILURE_CODES.has(parsed.code as FailureCode)
+              ? (parsed.code as FailureCode)
+              : null;
+          return { code, raw: parsed.message.trim() };
+        }
+      } catch {
+        // Fall through to plain string.
+      }
+    }
+    return { code: null, raw: trimmed };
   }
   if (cause instanceof Error) {
-    return cause.message.trim();
+    return { code: null, raw: cause.message.trim() };
   }
-  if (cause && typeof cause === "object" && "message" in cause) {
-    const msg = (cause as { message?: unknown }).message;
-    if (typeof msg === "string") {
-      return msg.trim();
+  if (cause && typeof cause === "object") {
+    const obj = cause as { code?: unknown; message?: unknown };
+    const code =
+      typeof obj.code === "string" && KNOWN_FAILURE_CODES.has(obj.code as FailureCode)
+        ? (obj.code as FailureCode)
+        : null;
+    if (typeof obj.message === "string") {
+      return { code, raw: obj.message.trim() };
     }
+  }
+  return { code: null, raw: String(cause ?? "").trim() };
+}
+
+/**
+ * Serialize any thrown Tauri IPC error (including structured `{ code, message }` `IpcError`
+ * objects, `Error` instances, or plain strings) into a loss-free string for status banners so
+ * structured backend error codes are preserved and objects NEVER stringify as `[object Object]`.
+ */
+export function serializeErrorForBanner(cause: unknown): string {
+  if (cause && typeof cause === "object" && !(cause instanceof Error)) {
+    const obj = cause as { code?: unknown; message?: unknown };
+    if (typeof obj.message === "string") {
+      if (typeof obj.code === "string" && KNOWN_FAILURE_CODES.has(obj.code as FailureCode)) {
+        return JSON.stringify({ code: obj.code, message: obj.message });
+      }
+      return obj.message.trim();
+    }
+    try {
+      return JSON.stringify(cause);
+    } catch {
+      return String(cause);
+    }
+  }
+  if (cause instanceof Error) {
+    return cause.message.trim() || cause.name;
   }
   return String(cause ?? "").trim();
 }
 
+export function formatFailureBanner(actionPrefix: string, cause: unknown): string {
+  return `${actionPrefix}：${serializeErrorForBanner(cause)}`;
+}
+
 export function classifyFailureCode(raw: string): FailureCode {
   const lower = raw.toLowerCase();
-  if (raw.includes("正在运行") || raw.includes("请先完全退出") || (lower.includes("process") && raw.includes("退出"))) {
+  if (
+    raw.includes("正在运行") ||
+    raw.includes("请先完全退出") ||
+    (lower.includes("process") && raw.includes("退出"))
+  ) {
     return "process_running";
   }
-  if (raw.includes("被占用") || raw.includes("目标目录已锁定") || lower.includes("targetlocked")) {
+  if (
+    raw.includes("被占用") ||
+    raw.includes("目标目录已锁定") ||
+    lower.includes("target directory is locked") ||
+    lower.includes("locked by another process") ||
+    lower.includes("targetlocked")
+  ) {
     return "operation_busy";
   }
   if (raw.includes("安装标识") && (raw.includes("已绑定到其他") || raw.includes("复用"))) {
@@ -81,41 +142,82 @@ export function classifyFailureCode(raw: string): FailureCode {
   if (raw.includes("L4") && (raw.includes("二次确认") || raw.includes("确认"))) {
     return "l4_confirmation_required";
   }
-  if (raw.includes("人工核查") || raw.includes("人工处理") || raw.includes("未解决事务")) {
+  if (
+    raw.includes("人工核查") ||
+    raw.includes("人工处理") ||
+    raw.includes("未解决事务") ||
+    lower.includes("recovery_blocked") ||
+    lower.includes("manualreview")
+  ) {
     return "manual_review_required";
   }
   if (
     raw.includes("Authenticode") ||
     raw.includes("Gatekeeper") ||
     raw.includes("codesign") ||
-    raw.includes("签名")
+    raw.includes("签名") ||
+    lower.includes("signature")
   ) {
     return "signature_failed";
   }
-  if (raw.includes("SHA-256") || raw.includes("摘要不匹配") || raw.includes("完整性校验失败")) {
+  if (
+    raw.includes("SHA-256") ||
+    raw.includes("摘要不匹配") ||
+    raw.includes("完整性校验失败") ||
+    lower.includes("integrity mismatch") ||
+    lower.includes("checksum")
+  ) {
     return "integrity_mismatch";
   }
-  if (raw.includes("符号链接") || raw.includes("白名单") || raw.includes("路径越界")) {
+  if (
+    raw.includes("符号链接") ||
+    raw.includes("重解析点") ||
+    raw.includes("白名单") ||
+    raw.includes("路径越界") ||
+    lower.includes("unsafe path") ||
+    lower.includes("symlink")
+  ) {
     return "unsafe_path";
   }
-  if (lower.includes("permission denied") || raw.includes("权限") || raw.includes("拒绝访问")) {
+  if (
+    lower.includes("permission denied") ||
+    lower.includes("access is denied") ||
+    raw.includes("权限") ||
+    raw.includes("拒绝访问")
+  ) {
     return "permission";
   }
-  if (lower.includes("timed out") || raw.includes("超时")) {
+  if (
+    lower.includes("timed out") ||
+    lower.includes("exceeded total timeout") ||
+    lower.includes("stalled") ||
+    raw.includes("超时")
+  ) {
     return "timeout";
   }
-  if (lower.includes("reqwest") || raw.includes("网络") || raw.includes("重定向被拦截")) {
+  if (
+    lower.includes("reqwest") ||
+    lower.includes("redirect") ||
+    raw.includes("网络") ||
+    raw.includes("重定向被拦截")
+  ) {
     return "network";
   }
-  if (raw.includes("前置条件") || raw.includes("已拒绝") || raw.includes("已阻止")) {
+  if (
+    raw.includes("前置条件") ||
+    raw.includes("已拒绝") ||
+    raw.includes("已阻止") ||
+    lower.includes("unverifiedversionchange") ||
+    lower.includes("baselineblocked")
+  ) {
     return "precondition_failed";
   }
   return "unknown";
 }
 
 export function resolveFailure(cause: unknown, actionPrefix?: string): FailureSurface {
-  const raw = extractRawText(cause);
-  const code = classifyFailureCode(raw);
+  const { code: structuredCode, raw } = extractStructuredError(cause);
+  const code = structuredCode ?? classifyFailureCode(raw);
   const baseMessage = FAILURE_COPY[code];
   const message = actionPrefix ? `${actionPrefix}：${baseMessage}` : baseMessage;
   const detail = raw && raw !== baseMessage && raw !== message ? raw : null;

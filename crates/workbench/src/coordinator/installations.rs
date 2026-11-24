@@ -1,5 +1,6 @@
 //! Installation baseline, backup and restore use cases.
 
+use super::antigravity::ReadOnlyExeFallbackVerifier;
 use super::*;
 
 impl OperationCoordinator {
@@ -14,10 +15,11 @@ impl OperationCoordinator {
             .shared_state
             .install_dir_for(&target.install_root)
             .map_err(|e| e.to_string())?;
+        let verifier = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
         classify_install_baseline(
             target,
             &self.shared_state.backups_dir_for(&state_dir),
-            sig_verifier,
+            &verifier,
         )
         .map_err(|e| e.to_string())
     }
@@ -49,7 +51,12 @@ impl OperationCoordinator {
             ));
         }
 
-        let proc_report = check_app_processes_with_probe(&target.app, probe);
+        let proc_report = check_app_processes_for_target_with_probe(
+            &target.app,
+            Some(&target.install_root),
+            target.exe_path.as_deref(),
+            probe,
+        );
         if proc_report.blocking {
             return Err(proc_report.guidance);
         }
@@ -61,8 +68,15 @@ impl OperationCoordinator {
         };
         let target = &target_owned;
 
-        accept_unverified_version_as_local_baseline(lock, target, sig_verifier, backup_id)
-            .map_err(|e| self.baseline_error(lock, target, e))
+        let verifier = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
+        accept_unverified_version_as_local_baseline_with_bundle_sync(
+            lock,
+            target,
+            &verifier,
+            backup_id,
+            macos_bundle_sync_mode_for(&target.app),
+        )
+        .map_err(|e| self.baseline_error(lock, target, e))
     }
     /// Execute a guarded versioned ASAR + EXE patch through the full unified safety pipeline.
     #[allow(clippy::too_many_arguments)]
@@ -103,7 +117,12 @@ impl OperationCoordinator {
             ));
         }
 
-        let proc_report = check_app_processes_with_probe(&target.app, probe);
+        let proc_report = check_app_processes_for_target_with_probe(
+            &target.app,
+            Some(&target.install_root),
+            target.exe_path.as_deref(),
+            probe,
+        );
         if proc_report.blocking {
             return Err(proc_report.guidance);
         }
@@ -170,7 +189,12 @@ impl OperationCoordinator {
             ));
         }
 
-        let proc_report = check_app_processes_with_probe(&target.app, probe);
+        let proc_report = check_app_processes_for_target_with_probe(
+            &target.app,
+            Some(&target.install_root),
+            target.exe_path.as_deref(),
+            probe,
+        );
         if proc_report.blocking {
             return Err(proc_report.guidance);
         }
@@ -182,6 +206,7 @@ impl OperationCoordinator {
         };
         let target = &target_owned;
 
+        let verifier = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
         phase_guard.transition(OperationPhase::Committing);
         let res = execute_versioned_restore(
             lock,
@@ -189,7 +214,7 @@ impl OperationCoordinator {
             extra_writes,
             tx_id,
             &self.flavor_id,
-            sig_verifier,
+            &verifier,
             &self.audit_store,
             crash_point,
         )
@@ -305,7 +330,12 @@ impl OperationCoordinator {
             ));
         }
 
-        let proc_report = check_app_processes_with_probe(app, probe);
+        let proc_report = check_app_processes_for_target_with_probe(
+            app,
+            Some(&target.install_root),
+            target.exe_path.as_deref(),
+            probe,
+        );
         if proc_report.blocking {
             return Err(proc_report.guidance);
         }
@@ -317,7 +347,9 @@ impl OperationCoordinator {
         };
 
         let backups_dir = lock.backups_dir();
-        let classification = classify_install_baseline(&target, &backups_dir, sig_verifier)
+        let verifier = ReadOnlyExeFallbackVerifier::for_target(&target, sig_verifier);
+        let bundle_sync = macos_bundle_sync_mode_for(&target.app);
+        let classification = classify_install_baseline(&target, &backups_dir, &verifier)
             .map_err(|e| self.baseline_error(lock, &target, e))?;
 
         phase_guard.transition(OperationPhase::Committing);
@@ -344,13 +376,14 @@ impl OperationCoordinator {
             InstallBaselineState::VerifiedOfficialBaseline => match &classification.active_backup {
                 Some(existing) => (existing.clone(), false),
                 None => (
-                    create_versioned_backup_set(
+                    create_versioned_backup_set_with_bundle_sync(
                         lock,
                         &target,
                         &classification,
                         BaselineProvenance::VerifiedOfficialBaseline,
                         &tx_id,
                         false,
+                        bundle_sync,
                     )
                     .map_err(|e| e.to_string())?,
                     true,
@@ -360,13 +393,14 @@ impl OperationCoordinator {
                 match &classification.active_backup {
                     Some(existing) => (existing.clone(), false),
                     None => (
-                        create_versioned_backup_set(
+                        create_versioned_backup_set_with_bundle_sync(
                             lock,
                             &target,
                             &classification,
                             BaselineProvenance::RecordedLocalInitialBaseline,
                             &tx_id,
                             false,
+                            bundle_sync,
                         )
                         .map_err(|e| e.to_string())?,
                         true,
@@ -374,13 +408,14 @@ impl OperationCoordinator {
                 }
             }
             InstallBaselineState::VerifiedUpstreamUpgrade => (
-                create_versioned_backup_set(
+                create_versioned_backup_set_with_bundle_sync(
                     lock,
                     &target,
                     &classification,
                     BaselineProvenance::VerifiedOfficialBaseline,
                     &tx_id,
                     true,
+                    bundle_sync,
                 )
                 .map_err(|e| e.to_string())?,
                 true,

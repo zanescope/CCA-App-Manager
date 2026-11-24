@@ -24,6 +24,8 @@ pub enum AntigravityError {
     InvalidPack(String),
     #[error("目标 app.asar 中未找到 preload.js 入口，已中止注入以防版本不兼容。")]
     MissingPreloadEntrypoint,
+    #[error("目标 app.asar 中存在多个无法唯一判定的 preload.js 入口（{0}），已中止注入以防误改非主窗口。")]
+    AmbiguousPreloadEntrypoints(String),
     #[error("检测到损坏的汉化哨兵块：{0}")]
     CorruptSentinelBlock(String),
     #[error("ASAR 解析或打包失败：{0}")]

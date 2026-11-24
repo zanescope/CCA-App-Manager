@@ -10,12 +10,17 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::baseline::{
-    backup_stored_file_path, classify_install_baseline, create_versioned_backup_set,
-    record_last_patched_hashes_in_dir, verified_restore_basis, BaselineClassification,
-    BaselineProvenance, InstallBaselineState, InstallTargetFiles, SignatureVerifier,
+    backup_stored_file_path, classify_install_baseline,
+    create_versioned_backup_set_with_bundle_sync, discover_macos_bundle_sync_targets,
+    record_last_patched_hashes_in_dir, verified_restore_basis,
+    verify_macos_bundle_headers_from_plist_bytes, BaselineClassification, BaselineProvenance,
+    InstallBaselineState, InstallTargetFiles, MacosBundleSyncMode, SignatureVerifier,
 };
 use crate::{InstallStateError, Result};
-use asar_core::integrity::sync_embedded_asar_hash_bytes;
+use asar_core::integrity::{
+    compute_macos_integrity_dictionary_digest, sync_electron_framework_digest_slots,
+    sync_embedded_asar_hash_bytes, sync_macos_plist_bytes_asar_integrity,
+};
 use asar_core::parser::{parse_asar_bytes, sha256_hex};
 use asar_core::patcher::{patch_asar_with_spec, AsarPatchSpec};
 use tx_engine::{
@@ -228,10 +233,49 @@ pub fn execute_versioned_asar_patch_with_expected_extras(
     audit_sink: &dyn AuditSink,
     crash_point: CrashPoint,
 ) -> Result<VersionedPatchResult> {
+    execute_versioned_asar_patch_with_bundle_sync(
+        lock,
+        target,
+        primary_spec,
+        secondary_spec,
+        extra_writes,
+        extra_expected_before,
+        MacosBundleSyncMode::Disabled,
+        tx_id,
+        flavor_id,
+        note,
+        sig_verifier,
+        audit_sink,
+        crash_point,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_versioned_asar_patch_with_bundle_sync(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    primary_spec: &AsarPatchSpec,
+    secondary_spec: Option<&AsarPatchSpec>,
+    extra_writes: &[StagedFileWrite],
+    extra_expected_before: Option<&std::collections::BTreeMap<String, Option<String>>>,
+    bundle_sync: MacosBundleSyncMode,
+    tx_id: &str,
+    flavor_id: &str,
+    note: &str,
+    sig_verifier: &dyn SignatureVerifier,
+    audit_sink: &dyn AuditSink,
+    crash_point: CrashPoint,
+) -> Result<VersionedPatchResult> {
     validate_start(lock, target, tx_id, extra_writes, audit_sink)?;
     let backups_dir = lock.backups_dir();
     let classification: BaselineClassification =
         classify_install_baseline(target, &backups_dir, sig_verifier)?;
+
+    let bundle_targets = match bundle_sync {
+        MacosBundleSyncMode::Disabled => None,
+        MacosBundleSyncMode::PlistOnly => discover_macos_bundle_sync_targets(target, false)?,
+        MacosBundleSyncMode::PlistAndFramework => discover_macos_bundle_sync_targets(target, true)?,
+    };
 
     let backup_manifest = match classification.state {
         InstallBaselineState::UnknownModified
@@ -244,34 +288,39 @@ pub fn execute_versioned_asar_patch_with_expected_extras(
         }
         InstallBaselineState::VerifiedOfficialBaseline => match &classification.active_backup {
             Some(existing) => existing.clone(),
-            None => create_versioned_backup_set(
+            None => create_versioned_backup_set_with_bundle_sync(
                 lock,
                 target,
                 &classification,
                 BaselineProvenance::VerifiedOfficialBaseline,
                 &format!("bak-{tx_id}"),
                 false,
+                bundle_sync,
             )?,
         },
         InstallBaselineState::RecordedLocalInitialBaseline => match &classification.active_backup {
             Some(existing) => existing.clone(),
-            None => create_versioned_backup_set(
+            None => create_versioned_backup_set_with_bundle_sync(
                 lock,
                 target,
                 &classification,
                 BaselineProvenance::RecordedLocalInitialBaseline,
                 &format!("bak-{tx_id}"),
                 false,
+                bundle_sync,
             )?,
         },
-        InstallBaselineState::VerifiedUpstreamUpgrade => create_versioned_backup_set(
-            lock,
-            target,
-            &classification,
-            BaselineProvenance::VerifiedOfficialBaseline,
-            &format!("bak-{tx_id}"),
-            true,
-        )?,
+        InstallBaselineState::VerifiedUpstreamUpgrade => {
+            create_versioned_backup_set_with_bundle_sync(
+                lock,
+                target,
+                &classification,
+                BaselineProvenance::VerifiedOfficialBaseline,
+                &format!("bak-{tx_id}"),
+                true,
+                bundle_sync,
+            )?
+        }
         InstallBaselineState::PatchedByCca => {
             classification.active_backup.clone().ok_or_else(|| {
                 InstallStateError::MissingBackup("active BackupSet missing for PatchedByCca".into())
@@ -282,6 +331,25 @@ pub fn execute_versioned_asar_patch_with_expected_extras(
     if classification.active_backup.as_ref() == Some(&backup_manifest) {
         crate::baseline::verify_backup_contents(&backups_dir, &backup_manifest)?;
     }
+    if let Some(ref bundle) = bundle_targets {
+        if !backup_manifest.files.iter().any(|f| f.role == "info_plist") {
+            return Err(InstallStateError::IncompatibleBackup(
+                "已有备份集缺少 Contents/Info.plist 原版备份，已拒绝修改 macOS 应用包完整性元数据。".into(),
+            ));
+        }
+        if bundle.electron_framework.is_some()
+            && !backup_manifest
+                .files
+                .iter()
+                .any(|f| f.role == "electron_framework")
+        {
+            return Err(InstallStateError::IncompatibleBackup(
+                "已有备份集缺少 Electron Framework 原版备份，已拒绝修改 macOS 框架完整性哈希。"
+                    .into(),
+            ));
+        }
+    }
+
     // Patch primary ASAR in memory (self-verifying).
     let primary_src = read_patch_source(&target.primary_asar, &classification, "primary_asar")?;
     let primary_outcome = patch_asar_with_spec(primary_src, primary_spec)?;
@@ -342,10 +410,107 @@ pub fn execute_versioned_asar_patch_with_expected_extras(
         });
     }
 
+    let mut candidate_headers = classification.current_header_hashes.clone();
+    candidate_headers.insert("primary_asar".into(), primary_outcome.header_sha256.clone());
+    if let Some(ref secondary) = secondary_header_sha {
+        candidate_headers.insert("secondary_asar".into(), secondary.clone());
+    }
+
+    let mut expected_sources: std::collections::BTreeMap<String, Option<String>> = classification
+        .current_file_hashes
+        .iter()
+        .map(|(k, v)| (k.clone(), Some(v.clone())))
+        .collect();
+
+    if let Some(bundle) = &bundle_targets {
+        lock.validate_target(&bundle.info_plist)?;
+        let orig_plist_bytes = fs::read(&bundle.info_plist)?;
+        let orig_plist_sha = sha256_hex(&orig_plist_bytes);
+        if let Some(classified_sha) = classification.current_file_hashes.get("info_plist") {
+            if classified_sha != &orig_plist_sha {
+                return Err(InstallStateError::RecoveryBlockedExternalChange(format!(
+                    "Target changed after baseline inspection: {}",
+                    bundle.info_plist.display()
+                )));
+            }
+        }
+        expected_sources.insert("info_plist".into(), Some(orig_plist_sha));
+
+        let contents_canon = fs::canonicalize(&bundle.contents_dir)?;
+        let mut plist_updates = BTreeMap::new();
+        let primary_rel = fs::canonicalize(&target.primary_asar)?
+            .strip_prefix(&contents_canon)
+            .map_err(|_| InstallStateError::UnsafePath(target.primary_asar.display().to_string()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        plist_updates.insert(primary_rel, primary_outcome.header_sha256.clone());
+        if let (Some(sec_path), Some(sec_hash)) = (&target.secondary_asar, &secondary_header_sha) {
+            let sec_rel = fs::canonicalize(sec_path)?
+                .strip_prefix(&contents_canon)
+                .map_err(|_| InstallStateError::UnsafePath(sec_path.display().to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            plist_updates.insert(sec_rel, sec_hash.clone());
+        }
+        let (new_plist_bytes, updated_entries) =
+            sync_macos_plist_bytes_asar_integrity(&orig_plist_bytes, &plist_updates)?;
+        verify_macos_bundle_headers_from_plist_bytes(
+            target,
+            &bundle.bundle_root,
+            &new_plist_bytes,
+            &candidate_headers,
+        )?;
+        writes.push(StagedFileWrite {
+            role: "info_plist".into(),
+            target_path: bundle.info_plist.clone(),
+            new_bytes: Some(new_plist_bytes),
+        });
+
+        if let Some(fw_path) = &bundle.electron_framework {
+            lock.validate_target(fw_path)?;
+            let mut fw_bytes = fs::read(fw_path)?;
+            let orig_fw_sha = sha256_hex(&fw_bytes);
+            if let Some(classified_sha) =
+                classification.current_file_hashes.get("electron_framework")
+            {
+                if classified_sha != &orig_fw_sha {
+                    return Err(InstallStateError::RecoveryBlockedExternalChange(format!(
+                        "Target changed after baseline inspection: {}",
+                        fw_path.display()
+                    )));
+                }
+            }
+            expected_sources.insert("electron_framework".into(), Some(orig_fw_sha));
+
+            let orig_len = fw_bytes.len();
+            let new_digest = compute_macos_integrity_dictionary_digest(&updated_entries);
+            let _ = sync_electron_framework_digest_slots(&mut fw_bytes, &new_digest)?;
+            if fw_bytes.len() != orig_len {
+                return Err(InstallStateError::ValidationFailed(
+                    "Electron Framework size changed during IntegrityDictionaryDigestSlot sync"
+                        .into(),
+                ));
+            }
+            writes.push(StagedFileWrite {
+                role: "electron_framework".into(),
+                target_path: fw_path.clone(),
+                new_bytes: Some(fw_bytes),
+            });
+        }
+    } else {
+        crate::baseline::verify_macos_bundle_headers(target, &candidate_headers)?;
+    }
+
     // Compute expected post-commit core file hashes so `BackupSet.last_patched_files` is synced
     // durably inside terminal finalization even if the process crashes right after `COMMITTED`!
     let mut expected_core_patched = std::collections::BTreeMap::new();
-    for role in ["primary_asar", "secondary_asar", "exe"] {
+    for role in [
+        "primary_asar",
+        "secondary_asar",
+        "exe",
+        "info_plist",
+        "electron_framework",
+    ] {
         if let Some(w) = writes.iter().find(|w| w.role == role) {
             if let Some(ref b) = w.new_bytes {
                 expected_core_patched.insert(role.to_string(), sha256_hex(b));
@@ -355,19 +520,8 @@ pub fn execute_versioned_asar_patch_with_expected_extras(
         }
     }
 
-    let mut candidate_headers = classification.current_header_hashes.clone();
-    candidate_headers.insert("primary_asar".into(), primary_outcome.header_sha256.clone());
-    if let Some(secondary) = secondary_header_sha {
-        candidate_headers.insert("secondary_asar".into(), secondary);
-    }
-    crate::baseline::verify_macos_bundle_headers(target, &candidate_headers)?;
     writes.extend(extra_writes.iter().cloned());
 
-    let mut expected_sources: std::collections::BTreeMap<String, Option<String>> = classification
-        .current_file_hashes
-        .iter()
-        .map(|(k, v)| (k.clone(), Some(v.clone())))
-        .collect();
     if let Some(extras) = extra_expected_before {
         for (role, hash) in extras {
             expected_sources.insert(role.clone(), hash.clone());
@@ -443,6 +597,7 @@ pub fn execute_versioned_restore_with_expected_extras(
     let (manifest, classification) = verified_restore_basis(lock, target, sig_verifier)?;
     let backups_dir = lock.backups_dir();
     let mut writes = Vec::new();
+    let mut restored_plist_bytes: Option<Vec<u8>> = None;
     for f in &manifest.files {
         let bak_path =
             backup_stored_file_path(&backups_dir, &manifest.backup_id, &f.stored_filename);
@@ -471,6 +626,10 @@ pub fn execute_versioned_restore_with_expected_extras(
                 .unwrap_or_else(|| target.install_root.join(&f.relative_path)),
             _ => target.install_root.join(&f.relative_path),
         };
+        lock.validate_target(&target_path)?;
+        if f.role == "info_plist" {
+            restored_plist_bytes = Some(bak_bytes.clone());
+        }
         writes.push(StagedFileWrite {
             role: f.role.clone(),
             target_path,
@@ -486,7 +645,17 @@ pub fn execute_versioned_restore_with_expected_extras(
                 .map(|hash| (f.role.clone(), hash.clone()))
         })
         .collect();
-    crate::baseline::verify_macos_bundle_headers(target, &restore_headers)?;
+    if let Some(ref plist_bytes) = restored_plist_bytes {
+        let bundle_root = fs::canonicalize(&target.install_root)?;
+        verify_macos_bundle_headers_from_plist_bytes(
+            target,
+            &bundle_root,
+            plist_bytes,
+            &restore_headers,
+        )?;
+    } else {
+        crate::baseline::verify_macos_bundle_headers(target, &restore_headers)?;
+    }
     writes.extend(extra_writes.iter().cloned());
 
     let note = format!(

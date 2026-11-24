@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { formatFailureBanner } from "../../shared/errorCopy";
 import { ModelsCheckReport, verifyEndpointModels } from "../../shared/ipc";
 import { scrubReportEchoedSecret } from "../../shared/privacy";
 
@@ -25,7 +26,7 @@ export function useVerification({ onStatus: setStatusMessage, refreshAuditLogs }
       setVerifyReport(scrubReportEchoedSecret(rep, requestKey));
       await refreshAuditLogs();
     } catch (err) {
-      setStatusMessage(`接口核验失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("接口核验失败", err));
     } finally {
       setChecking(false);
     }

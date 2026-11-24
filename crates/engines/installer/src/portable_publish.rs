@@ -21,10 +21,10 @@ use std::path::{Component, Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tx_engine::{
-    checked_path, create_synced_directories, discover_pending_journals_readonly, file_sha256_hex,
-    retry_transient_fs, sha256_hex, sync_parent, tx_scoped_sibling_path, validate_id,
-    write_atomic_json, write_synced_bytes, AuditRecord, AuditSink, SharedStateRoot,
-    TargetLockGuard, TxJournal, TxState,
+    atomic_replace_file_with_tx_id, checked_path, create_synced_directories,
+    discover_pending_journals_readonly, file_sha256_hex, retry_transient_fs, sha256_hex,
+    sync_parent, tx_scoped_sibling_path, validate_id, write_atomic_json, write_synced_bytes,
+    AuditRecord, AuditSink, SharedStateRoot, TargetLockGuard, TxJournal, TxState,
 };
 
 use crate::archive::{extract_zip_file_safely, ExtractLimits};
@@ -210,6 +210,15 @@ fn normalize_manifest_key(rel: &str) -> String {
 }
 
 fn write_owned_files_manifest(staging_dir: &Path) -> Result<()> {
+    let manifest_path = staging_dir.join(OWNED_FILES_MANIFEST_NAME);
+    if fs::symlink_metadata(&manifest_path).is_ok() {
+        if is_symlink_or_reparse(&manifest_path)? || manifest_path.is_dir() {
+            return Err(InstallerError::UnsafePath(format!(
+                "暂存目录中的 {OWNED_FILES_MANIFEST_NAME} 不是安全普通文件: {}",
+                manifest_path.display()
+            )));
+        }
+    }
     let mut files = Vec::new();
     collect_relative_regular_files(staging_dir, staging_dir, &mut files)?;
     files.retain(|rel| {
@@ -220,16 +229,21 @@ fn write_owned_files_manifest(staging_dir: &Path) -> Result<()> {
     files.dedup();
     let mut content = files.join("\n");
     content.push('\n');
-    write_synced_bytes(
-        &staging_dir.join(OWNED_FILES_MANIFEST_NAME),
-        content.as_bytes(),
-    )?;
+    let tmp = tx_scoped_sibling_path(&manifest_path, "owned", "tmp");
+    if fs::symlink_metadata(&tmp).is_ok() {
+        if is_symlink_or_reparse(&tmp)? {
+            return Err(InstallerError::UnsafePath(tmp.display().to_string()));
+        }
+        let _ = retry_transient_fs(|| fs::remove_file(&tmp));
+    }
+    write_synced_bytes(&tmp, content.as_bytes())?;
+    atomic_replace_file_with_tx_id(&tmp, &manifest_path, "owned")?;
     Ok(())
 }
 
 fn load_owned_files_manifest(dir: &Path) -> Result<Option<BTreeSet<String>>> {
     let manifest_path = dir.join(OWNED_FILES_MANIFEST_NAME);
-    if !manifest_path.is_file() {
+    if fs::symlink_metadata(&manifest_path).is_err() {
         return Ok(None);
     }
     if is_symlink_or_reparse(&manifest_path)? {
@@ -237,6 +251,9 @@ fn load_owned_files_manifest(dir: &Path) -> Result<Option<BTreeSet<String>>> {
             "受管文件清单为符号链接，已拒绝读取: {}",
             manifest_path.display()
         )));
+    }
+    if !manifest_path.is_file() {
+        return Ok(None);
     }
     let raw = fs::read_to_string(&manifest_path)?;
     let mut set = BTreeSet::new();
@@ -260,25 +277,42 @@ fn load_owned_files_manifest(dir: &Path) -> Result<Option<BTreeSet<String>>> {
     Ok(Some(set))
 }
 
+fn reject_symlink_chain_within(base: &Path, target: &Path) -> Result<()> {
+    for ancestor in target.ancestors().take_while(|p| p.starts_with(base)) {
+        if fs::symlink_metadata(ancestor).is_ok() && is_symlink_or_reparse(ancestor)? {
+            return Err(InstallerError::UnsafePath(format!(
+                "保全目录路径包含符号链接或重解析点，已拒绝写入: {}",
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Before removing `old_backup_dir` after a successful upgrade, inspect `cca-owned-files.txt`
 /// and copy any user-added files (not owned by the managed package) into a sibling directory
 /// `<dest>-Preserved-Files-<tx_id>/` so user data placed inside a portable folder is never lost
 /// and the newly published `dest` directory fingerprint remains untouched across crash recovery.
+///
+/// - When upgrading a legacy installation that lacks `cca-owned-files.txt`, ownership cannot be
+///   proven, so ALL non-link regular files in `old_backup_dir` are conservatively preserved instead
+///   of being silently deleted.
+/// - Every file copy is atomic and hash-idempotent, so interruption mid-copy (e.g. file lock or
+///   crash after preserving 1 of N files) recovers cleanly on subsequent retries without hitting
+///   `AlreadyExists`.
 fn preserve_unowned_user_files_before_cleanup(
     dest: &Path,
     old_backup_dir: &Path,
     tx_id: &str,
 ) -> Result<Option<PathBuf>> {
-    let Some(owned) = load_owned_files_manifest(old_backup_dir)? else {
-        return Ok(None);
-    };
+    let owned = load_owned_files_manifest(old_backup_dir)?.unwrap_or_default();
     let mut all_files = Vec::new();
     collect_relative_regular_files(old_backup_dir, old_backup_dir, &mut all_files)?;
-    let unowned: Vec<String> = all_files
+    let to_preserve: Vec<String> = all_files
         .into_iter()
         .filter(|rel| !owned.contains(&normalize_manifest_key(rel)))
         .collect();
-    if unowned.is_empty() {
+    if to_preserve.is_empty() {
         return Ok(None);
     }
     let parent = dest
@@ -290,15 +324,42 @@ fn preserve_unowned_user_files_before_cleanup(
         .filter(|s| !s.is_empty())
         .unwrap_or("app");
     let preserved_root = parent.join(format!("{dest_name}-Preserved-Files-{tx_id}"));
+    if fs::symlink_metadata(&preserved_root).is_ok() && is_symlink_or_reparse(&preserved_root)? {
+        return Err(InstallerError::UnsafePath(format!(
+            "保全目录本身为符号链接或重解析点，已拒绝写入: {}",
+            preserved_root.display()
+        )));
+    }
     create_synced_directories(&preserved_root)?;
-    for rel in unowned {
+    for rel in to_preserve {
         let src = old_backup_dir.join(&rel);
         let dst = preserved_root.join(&rel);
+        reject_symlink_chain_within(&preserved_root, &dst)?;
         if let Some(dst_parent) = dst.parent() {
             create_synced_directories(dst_parent)?;
         }
         let bytes = fs::read(&src)?;
-        write_synced_bytes(&dst, &bytes)?;
+        let src_sha = sha256_hex(&bytes);
+        if fs::symlink_metadata(&dst).is_ok() {
+            if is_symlink_or_reparse(&dst)? || !dst.is_file() {
+                return Err(InstallerError::UnsafePath(format!(
+                    "保全目标路径不是安全普通文件: {}",
+                    dst.display()
+                )));
+            }
+            if file_sha256_hex(&dst)? == src_sha {
+                continue;
+            }
+        }
+        let tmp = tx_scoped_sibling_path(&dst, tx_id, "prsv.tmp");
+        if fs::symlink_metadata(&tmp).is_ok() {
+            if is_symlink_or_reparse(&tmp)? {
+                return Err(InstallerError::UnsafePath(tmp.display().to_string()));
+            }
+            let _ = retry_transient_fs(|| fs::remove_file(&tmp));
+        }
+        write_synced_bytes(&tmp, &bytes)?;
+        atomic_replace_file_with_tx_id(&tmp, &dst, tx_id)?;
     }
     Ok(Some(preserved_root))
 }

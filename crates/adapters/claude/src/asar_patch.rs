@@ -142,9 +142,29 @@ fn peek_next_non_ws_non_comment(bytes: &[u8], mut idx: usize) -> Option<(u8, Opt
     None
 }
 
+fn is_expr_prefix_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "case"
+            | "throw"
+            | "in"
+            | "of"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "await"
+            | "yield"
+            | "else"
+            | "do"
+    )
+}
+
 fn should_skip_by_context(history: &[SimpleTok], next_pair: Option<(u8, Option<u8>)>) -> bool {
     let last = history.last();
     let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
+    let prev2 = history.len().checked_sub(3).and_then(|i| history.get(i));
 
     if let Some(l) = last {
         if l.kind == TokKind::Ident
@@ -164,6 +184,21 @@ fn should_skip_by_context(history: &[SimpleTok], next_pair: Option<(u8, Option<u
         }
     }
 
+    // Skip computed property subscripts `items["Quit Claude"]`, `getMap()["Quit Claude"]`,
+    // `arr[0]["Quit Claude"]` while still allowing genuine array literals `const a = ["Quit Claude"]`.
+    if let (Some(l), Some(p)) = (last, prev) {
+        if l.kind == TokKind::Punct && l.text == "[" {
+            let is_member_subscript = match p.kind {
+                TokKind::Ident => !is_expr_prefix_keyword(&p.text),
+                TokKind::Literal => true,
+                TokKind::Punct => matches!(p.text.as_str(), ")" | "]" | "}"),
+            };
+            if is_member_subscript {
+                return true;
+            }
+        }
+    }
+
     // Preceding equality/inequality comparison (`x === "New Conversation"`).
     if let Some(l) = last {
         if l.kind == TokKind::Punct && matches!(l.text.as_str(), "===" | "!==" | "==" | "!=") {
@@ -178,12 +213,26 @@ fn should_skip_by_context(history: &[SimpleTok], next_pair: Option<(u8, Option<u
         }
     }
 
-    // Structural property / JSX attribute assignment (`{ icon: "...", role: "..." }`, `icon="..."`).
+    // Structural property / JSX attribute assignment — covering BOTH unquoted (`{ icon: "..." }`,
+    // `role="..."`) AND quoted JSON/object keys (`{ "icon": "...", "role": "..." }`)!
     if let (Some(l), Some(p)) = (last, prev) {
         if l.kind == TokKind::Punct
             && matches!(l.text.as_str(), ":" | "=")
-            && p.kind == TokKind::Ident
+            && matches!(p.kind, TokKind::Ident | TokKind::Literal)
             && is_structural_property_name(&p.text)
+        {
+            return true;
+        }
+    }
+
+    // Bracket assignment to structural property (`obj["icon"] = "New Conversation"`).
+    if let (Some(l), Some(p), Some(p2)) = (last, prev, prev2) {
+        if l.kind == TokKind::Punct
+            && l.text == "="
+            && p.kind == TokKind::Punct
+            && p.text == "]"
+            && p2.kind == TokKind::Literal
+            && is_structural_property_name(&p2.text)
         {
             return true;
         }
@@ -373,9 +422,13 @@ pub fn patch_claude_js_literals(
 
             let raw_slice = &source[start..i];
             let mut replaced = false;
+            let mut decoded_for_history = String::new();
             if closed && !has_interpolation && raw_slice.len() >= 2 {
                 let inner = &raw_slice[1..raw_slice.len() - 1];
                 if let Some(decoded) = decode_simple_js_string(inner) {
+                    if decoded.len() <= 64 {
+                        decoded_for_history = decoded.clone();
+                    }
                     let next_sig = peek_next_non_ws_non_comment(bytes, i);
                     if let Some(translation) = dictionary.get(&decoded) {
                         let ctx_start = start.saturating_sub(64);
@@ -405,7 +458,7 @@ pub fn patch_claude_js_literals(
             if !replaced {
                 out.push_str(raw_slice);
             }
-            push_tok(&mut history, TokKind::Literal, "\"\"".into());
+            push_tok(&mut history, TokKind::Literal, decoded_for_history);
             continue;
         }
 
@@ -613,6 +666,49 @@ const jsx = <Btn icon="New Conversation" title="New Conversation" />;
         assert!(patched.contains(r#"{ "New Conversation": "Copy", caption: "退出 Claude" }"#));
         assert!(patched.contains(r#"<Btn icon="New Conversation" title="新建对话" />"#));
         assert!(patched.contains(r#"log("tokens")"#));
+    }
+
+    #[test]
+    fn claude_js_scanner_preserves_computed_subscript_and_quoted_structural_keys_at_runtime() {
+        let mut dict = BTreeMap::new();
+        dict.insert("Quit Claude".into(), "退出 Claude".into());
+        dict.insert("New Conversation".into(), "新建对话".into());
+
+        let js = r#"
+const items = { "Quit Claude": 7 };
+const val = items["Quit Claude"];
+const mapFn = () => items;
+const val2 = mapFn()["Quit Claude"];
+const obj = { "role": "Quit Claude", "icon": "New Conversation", "label": "Quit Claude" };
+obj["icon"] = "New Conversation";
+const list = ["Quit Claude"];
+if (val !== 7 || val2 !== 7) throw new Error("broken subscript lookup: " + val + "," + val2);
+if (obj.role !== "Quit Claude") throw new Error("mutated quoted role: " + obj.role);
+if (obj.icon !== "New Conversation") throw new Error("mutated quoted icon: " + obj.icon);
+if (obj.label !== "退出 Claude") throw new Error("label not translated: " + obj.label);
+if (list[0] !== "退出 Claude") throw new Error("array literal not translated: " + list[0]);
+"#;
+        let (stats, patched) = patch_claude_js_literals(js, &dict);
+        assert_eq!(stats.replaced_count, 2, "patched:\n{patched}");
+        assert!(patched.contains(r#"items["Quit Claude"]"#));
+        assert!(patched.contains(r#"mapFn()["Quit Claude"]"#));
+        assert!(patched.contains(r#""role": "Quit Claude""#));
+        assert!(patched.contains(r#""icon": "New Conversation""#));
+        assert!(patched.contains(r#"obj["icon"] = "New Conversation""#));
+        assert!(patched.contains(r#""label": "退出 Claude""#));
+        assert!(patched.contains(r#"const list = ["退出 Claude"]"#));
+
+        // Execute the patched JS directly in Node.js to prove runtime semantics are preserved!
+        if let Ok(out) = std::process::Command::new("node")
+            .args(["-e", &patched])
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "Node runtime execution failed:\nstderr={}\npatched:\n{patched}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

@@ -32,9 +32,10 @@ pub use locale_toml::{
     read_current_locale_override, LocaleApplyPlan, LocaleFieldPatch, LocaleRevertPlan,
 };
 pub use portable::{
-    find_codex_exe, resolve_codex_payload_root, validate_codex_portable_source,
-    verify_codex_portable_destination, CodexPortableCloneReport, ExpectedCodexPortableDigest,
-    ValidatedCodexSource, VerifiedCodexDestination,
+    find_codex_exe, parse_appx_manifest_main_executable, resolve_codex_main_exe,
+    resolve_codex_payload_root, validate_codex_portable_source, verify_codex_portable_destination,
+    CodexPortableCloneReport, ExpectedCodexPortableDigest, ValidatedCodexSource,
+    VerifiedCodexDestination,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -154,7 +155,7 @@ pub fn detect_codex_installation_in_home(
         for root in portable_candidates {
             let payload = resolve_codex_payload_root(&root).unwrap_or_else(|_| root.clone());
             let asar = payload.join("resources").join("app.asar");
-            let exe = find_codex_exe(&payload);
+            let exe = resolve_codex_main_exe(&root, &payload);
             if asar.is_file() || exe.is_some() {
                 notes.push("已检测到可写便携目录，可直接进行汉化与一键还原。".into());
                 return CodexInstallation {
@@ -171,42 +172,51 @@ pub fn detect_codex_installation_in_home(
             }
         }
 
-        // Check protected WindowsApps directory (best effort read-only probe)
+        // Check protected WindowsApps directory (best effort read-only probe):
+        // Filter out runtime helper packages (e.g. `OpenAI.CodexPrimaryRuntime.*`) that lack
+        // `resources/app.asar`, and use `resolve_codex_main_exe` so `AppxManifest.xml`
+        // (`Executable="app/ChatGPT.exe"`) takes precedence over the ~20 KB `Codex.exe` shim!
         let win_apps = PathBuf::from(r"C:\Program Files\WindowsApps");
         if let Ok(entries) = fs::read_dir(&win_apps) {
+            let mut store_candidates: Vec<(bool, String, PathBuf, PathBuf)> = Vec::new();
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.to_ascii_lowercase().contains("openai.codex")
-                    || name.to_ascii_lowercase().starts_with("codex_")
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("openai.codexprimaryruntime") {
+                    continue;
+                }
+                if lower.starts_with("openai.codex_")
+                    || lower.contains("openai.codex")
+                    || lower.starts_with("codex_")
                 {
                     let root = entry.path();
-                    let asar = root.join("app").join("resources").join("app.asar");
-                    let alt_asar = root.join("resources").join("app.asar");
-                    let (resolved_asar, resolved_exe) = if asar.is_file() {
-                        let exe = root.join("app").join("Codex.exe");
-                        (Some(asar), exe.is_file().then_some(exe))
-                    } else if alt_asar.is_file() {
-                        let exe = root.join("Codex.exe");
-                        (Some(alt_asar), exe.is_file().then_some(exe))
-                    } else {
-                        (None, None)
-                    };
-                    notes.push(
-                        "检测到微软商店 (MSIX) 版 Codex：WindowsApps 受系统保护，建议采用副本模式解包至用户目录再汉化。"
-                            .into(),
-                    );
-                    return CodexInstallation {
-                        detected: true,
-                        install_kind: "msix-store".into(),
-                        install_root: Some(root.display().to_string()),
-                        asar_path: resolved_asar.map(|p| p.display().to_string()),
-                        exe_path: resolved_exe.map(|p| p.display().to_string()),
-                        has_backup: false,
-                        cli_detected,
-                        portable_recommended: true,
-                        notes,
-                    };
+                    if let Ok(payload) = resolve_codex_payload_root(&root) {
+                        let is_primary_pkg = lower.starts_with("openai.codex_");
+                        store_candidates.push((is_primary_pkg, name, root, payload));
+                    }
                 }
+            }
+            store_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            if let Some((_, _, root, payload)) = store_candidates.into_iter().next() {
+                let resolved_asar = payload.join("resources").join("app.asar");
+                let resolved_exe = resolve_codex_main_exe(&root, &payload);
+                notes.push(
+                    "检测到微软商店 (MSIX) 版 Codex：WindowsApps 受系统保护，建议采用副本模式解包至用户目录再汉化。"
+                        .into(),
+                );
+                return CodexInstallation {
+                    detected: true,
+                    install_kind: "msix-store".into(),
+                    install_root: Some(root.display().to_string()),
+                    asar_path: resolved_asar
+                        .is_file()
+                        .then(|| resolved_asar.display().to_string()),
+                    exe_path: resolved_exe.map(|p| p.display().to_string()),
+                    has_backup: false,
+                    cli_detected,
+                    portable_recommended: true,
+                    notes,
+                };
             }
         }
     }

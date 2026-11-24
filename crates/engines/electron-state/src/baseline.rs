@@ -20,7 +20,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::{InstallStateError, Result};
-use asar_core::integrity::read_embedded_asar_hash_bytes;
+use asar_core::integrity::{
+    compute_macos_integrity_dictionary_digest, read_electron_framework_active_digests,
+    read_embedded_asar_hash_bytes,
+};
 use asar_core::parser::{compute_unpacked_tree_digest, file_sha256_hex, sha256_hex};
 use tx_engine::{write_atomic_json, write_synced_bytes, TargetLockGuard};
 
@@ -212,7 +215,7 @@ pub fn load_active_backup(backups_dir: &Path) -> Result<Option<BackupSetManifest
     for file in &manifest.files {
         if !matches!(
             file.role.as_str(),
-            "primary_asar" | "secondary_asar" | "exe"
+            "primary_asar" | "secondary_asar" | "exe" | "info_plist" | "electron_framework"
         ) || !roles.insert(&file.role)
             || file.stored_filename != format!("{}.bak", file.role)
         {
@@ -231,6 +234,123 @@ pub fn load_active_backup(backups_dir: &Path) -> Result<Option<BackupSetManifest
         }
     }
     Ok(Some(manifest))
+}
+
+/// Controls whether macOS `.app` bundle integrity metadata (`Contents/Info.plist`'s
+/// `ElectronAsarIntegrity` and optional `Electron Framework` embedded ASAR hash slot) are
+/// transactionally backed up, synced, and restored alongside ASAR archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosBundleSyncMode {
+    /// Do not touch `.app` bundle metadata; mutations that alter ASAR header hashes when
+    /// `Info.plist` publishes `ElectronAsarIntegrity` are rejected.
+    Disabled,
+    /// Transactionally back up and sync `Contents/Info.plist` (`ElectronAsarIntegrity`) without
+    /// modifying any executable or framework binary (pure-ASAR apps such as Antigravity).
+    PlistOnly,
+    /// Transactionally back up and sync `Contents/Info.plist` (`ElectronAsarIntegrity`) AND
+    /// in-place sync `Electron Framework` embedded ASAR hash slots when present.
+    PlistAndFramework,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MacosBundleSyncTargets {
+    pub bundle_root: PathBuf,
+    pub contents_dir: PathBuf,
+    pub info_plist: PathBuf,
+    pub electron_framework: Option<PathBuf>,
+}
+
+/// Discover macOS `.app` bundle integrity targets if `target.primary_asar` resides inside a
+/// `.app` bundle whose `Contents/Info.plist` declares `ElectronAsarIntegrity`.
+pub(crate) fn discover_macos_bundle_sync_targets(
+    target: &InstallTargetFiles,
+    include_framework: bool,
+) -> Result<Option<MacosBundleSyncTargets>> {
+    let physical_asar = fs::canonicalize(&target.primary_asar)?;
+    let Some(bundle) = physical_asar.ancestors().find(|path| {
+        path.extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("app"))
+    }) else {
+        return Ok(None);
+    };
+    if bundle != fs::canonicalize(&target.install_root)? {
+        return Err(InstallStateError::IncompatibleBackup(
+            "the full .app bundle must be the installation root".into(),
+        ));
+    }
+    let bundle_root = target.install_root.clone();
+    let contents = bundle_root.join("Contents");
+    let info = contents.join("Info.plist");
+    reject_linked_members(&bundle_root, &info)?;
+    let info_bytes = fs::read(&info)?;
+    if asar_core::integrity::plist_integrity_entries(&info_bytes)?.is_none() {
+        return Ok(None);
+    }
+
+    let electron_framework = if include_framework {
+        let fw = contents
+            .join("Frameworks")
+            .join("Electron Framework.framework")
+            .join("Versions")
+            .join("A")
+            .join("Electron Framework");
+        if fw.try_exists()? {
+            reject_linked_members(&bundle_root, &fw)?;
+            if fw.is_file() {
+                let fw_bytes = fs::read(&fw)?;
+                if read_electron_framework_active_digests(&fw_bytes)?.is_some() {
+                    Some(fw)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(Some(MacosBundleSyncTargets {
+        bundle_root,
+        contents_dir: contents,
+        info_plist: info,
+        electron_framework,
+    }))
+}
+
+pub(crate) fn verify_macos_bundle_headers_from_plist_bytes(
+    target: &InstallTargetFiles,
+    bundle_root: &Path,
+    plist_bytes: &[u8],
+    header_hashes: &BTreeMap<String, String>,
+) -> Result<()> {
+    let Some(entries) = asar_core::integrity::plist_integrity_entries(plist_bytes)? else {
+        return Ok(());
+    };
+    let contents = bundle_root.join("Contents");
+    for (role, path) in [
+        ("primary_asar", Some(&target.primary_asar)),
+        ("secondary_asar", target.secondary_asar.as_ref()),
+    ] {
+        let Some(path) = path else { continue };
+        let key = relative_posix(&contents, path)?;
+        let hash = header_hashes.get(role).ok_or_else(|| {
+            InstallStateError::InvalidArchive(format!("missing candidate hash for {key}"))
+        })?;
+        if !entries
+            .get(&key)
+            .is_some_and(|(_, published)| published.eq_ignore_ascii_case(hash))
+        {
+            return Err(InstallStateError::ValidationFailed(format!(
+                "Info.plist integrity does not match {key}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Check candidate ASAR header hashes against the bundle's published integrity metadata.
@@ -256,28 +376,8 @@ pub(crate) fn verify_macos_bundle_headers(
     let contents = bundle.join("Contents");
     let info = contents.join("Info.plist");
     reject_linked_members(bundle, &info)?;
-    let Some(entries) = asar_core::integrity::plist_integrity_entries(&fs::read(&info)?)? else {
-        return Ok(());
-    };
-    for (role, path) in [
-        ("primary_asar", Some(&target.primary_asar)),
-        ("secondary_asar", target.secondary_asar.as_ref()),
-    ] {
-        let Some(path) = path else { continue };
-        let key = relative_posix(&contents, path)?;
-        let hash = header_hashes.get(role).ok_or_else(|| {
-            InstallStateError::InvalidArchive(format!("missing candidate hash for {key}"))
-        })?;
-        if !entries
-            .get(&key)
-            .is_some_and(|(_, published)| published.eq_ignore_ascii_case(hash))
-        {
-            return Err(InstallStateError::ValidationFailed(format!(
-                "Info.plist integrity does not match {key}"
-            )));
-        }
-    }
-    Ok(())
+    let info_bytes = fs::read(&info)?;
+    verify_macos_bundle_headers_from_plist_bytes(target, bundle, &info_bytes, header_hashes)
 }
 
 /// Inspect the current disk state of an installation and classify it into one of the
@@ -489,7 +589,49 @@ pub fn classify_install_baseline(
                 "backup belongs to a different installation".into(),
             ));
         }
-        let targets: BTreeMap<_, _> = [
+        let mut owned_bundle_paths: Vec<(&'static str, PathBuf)> = Vec::new();
+        for role_name in ["info_plist", "electron_framework"] {
+            if let Some(bak_entry) = bak.files.iter().find(|f| f.role == role_name) {
+                let path = target.install_root.join(&bak_entry.relative_path);
+                reject_linked_members(&target.install_root, &path)?;
+                let bytes = match fs::read(&path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return Ok(BaselineClassification {
+                            state: InstallBaselineState::UpgradeIncomplete,
+                            app_version,
+                            signature_status: sig_status,
+                            unpacked_tree_digest,
+                            current_file_hashes,
+                            current_header_hashes,
+                            active_backup,
+                            detail: format!("无法读取 macOS 应用包元数据文件 {role_name}: {e}"),
+                        });
+                    }
+                };
+                if role_name == "electron_framework" {
+                    let info_path = target.install_root.join("Contents").join("Info.plist");
+                    let expected_digest = fs::read(&info_path)
+                        .ok()
+                        .and_then(|b| asar_core::integrity::plist_integrity_entries(&b).ok())
+                        .flatten()
+                        .map(|entries| compute_macos_integrity_dictionary_digest(&entries));
+                    let fw_matches = match (
+                        expected_digest,
+                        read_electron_framework_active_digests(&bytes),
+                    ) {
+                        (Some(expected), Ok(Some(active))) => {
+                            active.iter().all(|slot| slot == &expected)
+                        }
+                        _ => false,
+                    };
+                    exe_embedded_matches &= fw_matches;
+                }
+                current_file_hashes.insert(role_name.into(), sha256_hex(&bytes));
+                owned_bundle_paths.push((role_name, path));
+            }
+        }
+        let mut targets: BTreeMap<&str, &PathBuf> = [
             ("primary_asar", Some(&target.primary_asar)),
             ("secondary_asar", target.secondary_asar.as_ref()),
             ("exe", target.exe_path.as_ref()),
@@ -497,6 +639,9 @@ pub fn classify_install_baseline(
         .into_iter()
         .filter_map(|(role, path)| path.map(|p| (role, p)))
         .collect();
+        for (role_name, path) in &owned_bundle_paths {
+            targets.insert(role_name, path);
+        }
         let mut same_layout = bak.files.len() == targets.len();
         for file in &bak.files {
             same_layout &= match targets.get(file.role.as_str()) {
@@ -686,9 +831,37 @@ pub fn create_versioned_backup_set(
     backup_id: &str,
     archive_previous: bool,
 ) -> Result<BackupSetManifest> {
+    create_versioned_backup_set_with_bundle_sync(
+        lock,
+        target,
+        classification,
+        provenance,
+        backup_id,
+        archive_previous,
+        MacosBundleSyncMode::Disabled,
+    )
+}
+
+/// Same as `create_versioned_backup_set`, optionally including macOS `.app` bundle integrity
+/// files (`Contents/Info.plist` and optional `Electron Framework`) so transactional `.app`
+/// patching and byte-identical restore stay consistent.
+pub fn create_versioned_backup_set_with_bundle_sync(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    classification: &BaselineClassification,
+    provenance: BaselineProvenance,
+    backup_id: &str,
+    archive_previous: bool,
+    bundle_sync: MacosBundleSyncMode,
+) -> Result<BackupSetManifest> {
     let backups_dir = lock.backups_dir();
     tx_engine::validate_id(backup_id)?;
     verify_macos_bundle_headers(target, &classification.current_header_hashes)?;
+    let bundle_targets = match bundle_sync {
+        MacosBundleSyncMode::Disabled => None,
+        MacosBundleSyncMode::PlistOnly => discover_macos_bundle_sync_targets(target, false)?,
+        MacosBundleSyncMode::PlistAndFramework => discover_macos_bundle_sync_targets(target, true)?,
+    };
     let allowed_provenance = match classification.state {
         InstallBaselineState::VerifiedOfficialBaseline
         | InstallBaselineState::VerifiedUpstreamUpgrade => {
@@ -722,12 +895,23 @@ pub fn create_versioned_backup_set(
     fs::create_dir(backups_dir.join(backup_id).join("files"))?;
 
     let mut entries = Vec::new();
-    let mut store_one = |role: &str, path: &Path, header_sha: Option<String>| -> Result<()> {
+    let mut store_one = |role: &str,
+                         path: &Path,
+                         header_sha: Option<String>,
+                         require_classified_hash: bool|
+     -> Result<()> {
+        reject_linked_members(&target.install_root, path)?;
         let bytes = fs::read(path)?;
         let sha = sha256_hex(&bytes);
-        if classification.current_file_hashes.get(role) != Some(&sha) {
+        if let Some(expected_sha) = classification.current_file_hashes.get(role) {
+            if expected_sha != &sha {
+                return Err(InstallStateError::ValidationFailed(format!(
+                    "{role} changed since baseline classification"
+                )));
+            }
+        } else if require_classified_hash {
             return Err(InstallStateError::ValidationFailed(format!(
-                "{role} changed since baseline classification"
+                "{role} missing from baseline classification"
             )));
         }
         let stored_filename = format!("{role}.bak");
@@ -758,6 +942,7 @@ pub fn create_versioned_backup_set(
             .current_header_hashes
             .get("primary_asar")
             .cloned(),
+        true,
     )?;
     if let Some(sec) = &target.secondary_asar {
         store_one(
@@ -767,10 +952,39 @@ pub fn create_versioned_backup_set(
                 .current_header_hashes
                 .get("secondary_asar")
                 .cloned(),
+            true,
         )?;
     }
     if let Some(exe) = &target.exe_path {
-        store_one("exe", exe, None)?;
+        store_one("exe", exe, None, true)?;
+    }
+    if let Some(bundle) = &bundle_targets {
+        store_one("info_plist", &bundle.info_plist, None, false)?;
+        if let Some(fw) = &bundle.electron_framework {
+            // Verify Electron Framework active 66-byte IntegrityDictionaryDigestSlot(s) match
+            // current Info.plist ElectronAsarIntegrity digest before backing up!
+            let info_bytes = fs::read(&bundle.info_plist)?;
+            let entries =
+                asar_core::integrity::plist_integrity_entries(&info_bytes)?.ok_or_else(|| {
+                    InstallStateError::ValidationFailed(
+                        "Info.plist missing ElectronAsarIntegrity".into(),
+                    )
+                })?;
+            let expected_digest = compute_macos_integrity_dictionary_digest(&entries);
+            let fw_bytes = fs::read(fw)?;
+            let active = read_electron_framework_active_digests(&fw_bytes)?.ok_or_else(|| {
+                InstallStateError::ValidationFailed(
+                    "Electron Framework missing active IntegrityDictionaryDigestSlot".into(),
+                )
+            })?;
+            if !active.iter().all(|slot| slot == &expected_digest) {
+                return Err(InstallStateError::ValidationFailed(
+                    "Electron Framework IntegrityDictionaryDigestSlot does not match Info.plist"
+                        .into(),
+                ));
+            }
+            store_one("electron_framework", fw, None, false)?;
+        }
     }
 
     let manifest = BackupSetManifest {
@@ -816,6 +1030,24 @@ pub fn accept_unverified_version_as_local_baseline(
     sig_verifier: &dyn SignatureVerifier,
     backup_id: &str,
 ) -> Result<BackupSetManifest> {
+    accept_unverified_version_as_local_baseline_with_bundle_sync(
+        lock,
+        target,
+        sig_verifier,
+        backup_id,
+        MacosBundleSyncMode::Disabled,
+    )
+}
+
+/// Same as `accept_unverified_version_as_local_baseline`, optionally preserving macOS `.app`
+/// bundle integrity metadata in the new version-bound BackupSet.
+pub fn accept_unverified_version_as_local_baseline_with_bundle_sync(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    sig_verifier: &dyn SignatureVerifier,
+    backup_id: &str,
+    bundle_sync: MacosBundleSyncMode,
+) -> Result<BackupSetManifest> {
     let classification = classify_install_baseline(target, &lock.backups_dir(), sig_verifier)?;
     if classification.state != InstallBaselineState::UnverifiedVersionChange {
         return Err(InstallStateError::BaselineBlocked {
@@ -823,13 +1055,14 @@ pub fn accept_unverified_version_as_local_baseline(
             detail: "仅 UnverifiedVersionChange 状态允许通过显式确认建档为本机基线".into(),
         });
     }
-    create_versioned_backup_set(
+    create_versioned_backup_set_with_bundle_sync(
         lock,
         target,
         &classification,
         BaselineProvenance::RecordedLocalInitialBaseline,
         backup_id,
         true,
+        bundle_sync,
     )
 }
 

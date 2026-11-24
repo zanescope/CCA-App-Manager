@@ -30,7 +30,9 @@ export function ConfigHealthBanner({
       <div style={{ fontWeight: 600 }}>
         {isDegraded
           ? `检测到 ${health.issueCount} 项配置/备份健康异常（已保留现场未自动覆盖）`
-          : `检测到 ${health.pendingTransactionCount} 项待恢复事务或发布收尾项`}
+          : health.pendingTransactionCount > 0
+            ? `检测到 ${health.pendingTransactionCount} 项待恢复事务（共 ${health.issueCount} 项状态提示）`
+            : `检测到 ${health.issueCount} 项待收尾的发布/恢复提示`}
       </div>
       {health.issues.map((issue, idx) => (
         <div key={`${issue.code}-${idx}`} style={{ marginTop: 6, fontSize: 13 }}>

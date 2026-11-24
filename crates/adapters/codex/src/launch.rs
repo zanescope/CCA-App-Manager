@@ -24,7 +24,7 @@ use asar_core::{parse_asar_file, ParsedAsar};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::portable::{find_codex_exe, resolve_codex_payload_root};
+use crate::portable::{resolve_codex_main_exe, resolve_codex_payload_root};
 use crate::{CodexError, Result};
 
 /// Stable marker embedded in CCA's own portable launcher PE section (`.ccalnch`).
@@ -194,25 +194,85 @@ fn has_non_empty_env_override(val: Option<&OsStr>) -> bool {
     val.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & 0x400 != 0
+            }
+            #[cfg(not(windows))]
+            {
+                meta.file_type().is_symlink()
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+fn ensure_contained_non_link(root: &Path, target: &Path, label: &str) -> Result<PathBuf> {
+    if is_symlink_or_reparse(target) {
+        return Err(CodexError::InvalidPortableDestination(format!(
+            "便携启动拒绝通过符号链接或重解析点访问{label}: {}",
+            target.display()
+        )));
+    }
+    for ancestor in target.ancestors().take_while(|p| p.starts_with(root)) {
+        if is_symlink_or_reparse(ancestor) {
+            return Err(CodexError::InvalidPortableDestination(format!(
+                "便携启动路径中包含符号链接或重解析点（{label}）: {}",
+                ancestor.display()
+            )));
+        }
+    }
+    let canonical = target.canonicalize()?;
+    if !canonical.starts_with(root) {
+        return Err(CodexError::InvalidPortableDestination(format!(
+            "{label} 实际路径越出已授权的便携安装目录: {}",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
 /// Build a read-only launch specification for a portable Codex installation without mutating
-/// disk or process-global environment variables.
+/// disk or process-global environment variables. Strictly verifies that the payload directory,
+/// GUI executable, `app.asar`, and bundled CLI contain no symlinks/reparse points and stay
+/// contained inside `install_root`.
 pub fn plan_codex_portable_launch(
     install_root: &Path,
     user_cli_override: Option<&OsStr>,
     user_profile: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<CodexPortableLaunchSpec> {
+    if is_symlink_or_reparse(install_root) {
+        return Err(CodexError::InvalidPortableDestination(format!(
+            "拒绝启动符号链接或重解析点安装目录: {}",
+            install_root.display()
+        )));
+    }
     let canonical_root = install_root.canonicalize()?;
-    let payload_root = resolve_codex_payload_root(&canonical_root)?.canonicalize()?;
-    let exe_path = find_codex_exe(&payload_root).ok_or_else(|| {
+    let raw_payload = resolve_codex_payload_root(&canonical_root)?;
+    let payload_root = ensure_contained_non_link(&canonical_root, &raw_payload, "应用负载目录")?;
+    let raw_exe = resolve_codex_main_exe(&canonical_root, &payload_root).ok_or_else(|| {
         CodexError::InvalidPortableDestination(format!(
             "便携目录 {} 中未找到有效的 Codex/ChatGPT 主程序（已跳过启动器包装文件）。",
             payload_root.display()
         ))
     })?;
-    let asar_path = payload_root.join("resources").join("app.asar");
+    let exe_path = ensure_contained_non_link(&canonical_root, &raw_exe, "主程序文件")?;
+    let raw_asar = payload_root.join("resources").join("app.asar");
+    let asar_path = ensure_contained_non_link(&canonical_root, &raw_asar, "app.asar")?;
     let requires_bundled_cli = detect_app_contained_core(&asar_path)?;
-    let bundled_cli_path = find_bundled_codex_cli(&payload_root);
+    let bundled_cli_path = match find_bundled_codex_cli(&payload_root) {
+        Some(cli) => Some(ensure_contained_non_link(
+            &canonical_root,
+            &cli,
+            "随包 Codex CLI",
+        )?),
+        None => None,
+    };
     let uses_user_cli_override = has_non_empty_env_override(user_cli_override);
 
     if requires_bundled_cli && !uses_user_cli_override && bundled_cli_path.is_none() {
@@ -374,6 +434,7 @@ pub fn plan_codex_portable_launch_with_process_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::find_codex_exe;
     use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -416,7 +477,16 @@ mod tests {
         assert!(is_portable_launcher_wrapper(&dir.join("Codex.exe")));
         assert!(find_codex_exe(&dir).is_none());
 
-        // Real nested `app/ChatGPT.exe` (no wrapper section) IS detected!
+        // Upstream `.camlnch` PE wrapper section must also be detected and skipped!
+        let cam_wrapper_bytes = build_synthetic_pe_with_section(b".camlnch");
+        fs::write(dir.join("ChatGPT.exe"), &cam_wrapper_bytes).unwrap();
+        assert!(is_portable_launcher_wrapper(&dir.join("ChatGPT.exe")));
+        assert!(find_codex_exe(&dir).is_none());
+        fs::remove_file(dir.join("ChatGPT.exe")).unwrap();
+
+        // Real nested `app/ChatGPT.exe` + 20 KB auxiliary `app/Codex.exe` (dual-EXE layout):
+        // AppxManifest.xml AND ASAR hash tie-break MUST both select `app/ChatGPT.exe`!
+        fs::write(nested_app.join("Codex.exe"), b"20KB-AUX-SHIM-NO-ASAR-HASH").unwrap();
         let mut builder = AsarFixtureBuilder::new();
         builder
             .with_package_version("codex-desktop", "26.930.3930")

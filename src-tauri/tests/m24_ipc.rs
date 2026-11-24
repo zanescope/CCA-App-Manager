@@ -224,3 +224,136 @@ fn m24_ipc_exercises_claude_antigravity_localization_config_health_and_privacy_d
     drop(app);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn m24_ipc_returns_structured_ipc_error_corrupt_publish_marker_and_nested_quit_block() {
+    use workbench::{IpcError, OperationPhase, QuitPolicy};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "cca_m24_ipc_errors_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+
+    let claude_root = tmp.join("Claude");
+    let claude_primary = claude_root.join("resources").join("app.asar");
+    let claude_exe = claude_root.join("Claude.exe");
+    let mut cb = AsarFixtureBuilder::new();
+    cb.with_package_version("claude", "1.0.10")
+        .add_text("main.js", r#"const q = { label: "Quit Claude" };"#);
+    let h1 = cb.write_to_disk(&claude_primary).unwrap();
+    fs::write(
+        &claude_exe,
+        build_synthetic_electron_exe(&[("app.asar", &h1)]),
+    )
+    .unwrap();
+
+    let guard = PathGuard::empty();
+    guard
+        .set_detected_installations(vec![InstallTargetFiles {
+            app: "claude".into(),
+            install_root: claude_root.clone(),
+            primary_asar: claude_primary.clone(),
+            secondary_asar: None,
+            exe_path: Some(claude_exe),
+            explicit_app_version: None,
+        }])
+        .unwrap();
+
+    let shared_dir = tmp.join("shared");
+    let shared = SharedStateRoot::with_base_dir(shared_dir.clone());
+    let state = AppState {
+        coordinator: OperationCoordinator::new(
+            shared.clone(),
+            guard,
+            AuditStore::open(tmp.join("audit.jsonl")),
+            "community",
+        ),
+        process_probe: Box::new(Stopped),
+    };
+
+    // 1. Nested QuitPolicy check via `evaluate_quit_block` (outer Committing + inner Preparing dropped)
+    {
+        let outer = state.coordinator.operation_tracker.enter(
+            "outer-upgrade",
+            "tx-outer",
+            OperationPhase::Committing,
+        );
+        {
+            let _inner = state.coordinator.operation_tracker.enter(
+                "inner-reconcile",
+                "tx-inner",
+                OperationPhase::Preparing,
+            );
+            assert!(matches!(
+                cca_app_manager_lib::evaluate_quit_block(&state),
+                Some(QuitPolicy::Block { .. })
+            ));
+        }
+        // After inner guard drops, outer Committing MUST still block quit!
+        assert!(matches!(
+            cca_app_manager_lib::evaluate_quit_block(&state),
+            Some(QuitPolicy::Block { .. })
+        ));
+        drop(outer);
+        assert!(cca_app_manager_lib::evaluate_quit_block(&state).is_none());
+    }
+
+    // 2. Write semantically empty `{}` dir-publish.json and hold TargetLock on Claude root!
+    let (_, claude_state_dir) = shared.install_dir_for(&claude_root).unwrap();
+    fs::create_dir_all(&claude_state_dir).unwrap();
+    fs::write(claude_state_dir.join("dir-publish.json"), b"{}").unwrap();
+    let held_lock = shared
+        .try_acquire_lock(&claude_root, "peer", "tx-held", "localize")
+        .unwrap();
+
+    let app = configure(mock_builder(), state)
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+
+    // A. `get_config_health` MUST classify `{}` dir-publish.json as `corrupt_publish_marker` error (Degraded)!
+    let health: ConfigHealthReport = call_ipc(&webview, "get_config_health", serde_json::json!({}))
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    assert_eq!(health.status, ConfigHealthStatus::Degraded);
+    assert!(health
+        .issues
+        .iter()
+        .any(|i| i.code == "corrupt_publish_marker" && i.severity == "error"));
+
+    // B. Calling `localize_claude` while `TargetLock` is held MUST return structured `IpcError`
+    //    carrying exact `code = "operation_busy"`!
+    let err_body = get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: "localize_claude".into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
+            body: InvokeBody::Json(serde_json::json!({ "asarPath": claude_primary })),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        },
+    )
+    .expect_err("locked directory must reject IPC localization");
+    let ipc_err: IpcError = serde_json::from_value(err_body)
+        .expect("IPC error body must deserialize into structured IpcError { code, message }");
+    assert_eq!(ipc_err.code, "operation_busy");
+    assert!(!ipc_err.message.is_empty());
+
+    drop(held_lock);
+    drop(webview);
+    drop(app);
+    let _ = fs::remove_dir_all(&tmp);
+}

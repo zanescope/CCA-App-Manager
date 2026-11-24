@@ -67,7 +67,12 @@ impl OperationCoordinator {
             if journal.app != expected_app {
                 return Err("事务记录的应用与安装目录不匹配。".into());
             }
-            let report = check_app_processes_with_probe(&journal.app, probe);
+            let report = check_app_processes_for_target_with_probe(
+                &journal.app,
+                Some(install_root),
+                None,
+                probe,
+            );
             if report.blocking {
                 return Err(report.guidance);
             }

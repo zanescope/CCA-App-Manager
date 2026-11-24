@@ -441,7 +441,12 @@ impl OperationCoordinator {
             ));
         }
 
-        let proc_report = check_app_processes_with_probe("codex", probe);
+        let proc_report = check_app_processes_for_target_with_probe(
+            "codex",
+            Some(&target.install_root),
+            target.exe_path.as_deref(),
+            probe,
+        );
         if proc_report.blocking {
             return Err(proc_report.guidance);
         }
@@ -644,13 +649,14 @@ impl OperationCoordinator {
             self.record_shared_codex_claim(&locks, tx_id, "localize")?;
         }
 
-        let patch_result = execute_versioned_asar_patch_with_expected_extras(
+        let patch_result = execute_versioned_asar_patch_with_bundle_sync(
             lock,
             target,
             &plan.spec,
             None,
             &extra_writes,
             Some(&extra_expected_before),
+            macos_bundle_sync_mode_for("codex"),
             tx_id,
             &self.flavor_id,
             &note,
@@ -721,7 +727,12 @@ impl OperationCoordinator {
             ));
         }
 
-        let proc_report = check_app_processes_with_probe("codex", probe);
+        let proc_report = check_app_processes_for_target_with_probe(
+            "codex",
+            Some(&target.install_root),
+            target.exe_path.as_deref(),
+            probe,
+        );
         if proc_report.blocking {
             return Err(proc_report.guidance);
         }

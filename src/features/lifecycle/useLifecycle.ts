@@ -14,6 +14,7 @@ import {
   previewUninstallPlan,
   scanAllApps,
 } from "../../shared/ipc";
+import { formatFailureBanner, serializeErrorForBanner } from "../../shared/errorCopy";
 import {
   DEFAULT_UNINSTALL_SELECTION,
   UninstallPreviewState,
@@ -26,6 +27,60 @@ import {
 } from "./uninstallState";
 
 export { DEFAULT_UNINSTALL_SELECTION };
+
+export interface LifecycleRefreshDeps {
+  scanAllApps: (manual?: boolean) => Promise<AllAppsScanReport>;
+  listManagedInstallations: () => Promise<ManagedInstallRecord[]>;
+  getConfigHealth: () => Promise<ConfigHealthReport>;
+  refreshAuditLogs: () => Promise<void>;
+  setScan: (report: AllAppsScanReport) => void;
+  setManagedInstalls: (records: ManagedInstallRecord[]) => void;
+  setConfigHealth: (health: ConfigHealthReport) => void;
+  setStatusMessage: (message: string) => void;
+}
+
+/**
+ * Fault-tolerant refresh orchestrator: runs `scanAllApps` first (updating `PathGuard`), then
+ * settles `listManagedInstallations`, `getConfigHealth`, and `refreshAuditLogs` independently so
+ * a corrupt `managed-installs.json` or `audit.jsonl` NEVER suppresses `ConfigHealthBanner`!
+ */
+export async function runLifecycleRefresh(deps: LifecycleRefreshDeps, manual = false): Promise<void> {
+  const failures: unknown[] = [];
+
+  try {
+    const report = await deps.scanAllApps(manual);
+    deps.setScan(report);
+  } catch (err) {
+    failures.push(err);
+  }
+
+  const [managedRes, healthRes, auditRes] = await Promise.allSettled([
+    deps.listManagedInstallations(),
+    deps.getConfigHealth(),
+    deps.refreshAuditLogs(),
+  ]);
+
+  if (managedRes.status === "fulfilled") {
+    deps.setManagedInstalls(managedRes.value);
+  } else {
+    deps.setManagedInstalls([]);
+    failures.push(managedRes.reason);
+  }
+
+  if (healthRes.status === "fulfilled") {
+    deps.setConfigHealth(healthRes.value);
+  } else {
+    failures.push(healthRes.reason);
+  }
+
+  if (auditRes.status === "rejected") {
+    failures.push(auditRes.reason);
+  }
+
+  if (failures.length > 0) {
+    deps.setStatusMessage(formatFailureBanner("扫描失败", failures[0]));
+  }
+}
 
 interface LifecycleDependencies {
   onStatus: (message: string) => void;
@@ -60,13 +115,19 @@ export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: L
   async function refreshAll(manual = false) {
     setScanning(true);
     try {
-      const [report, managed] = await Promise.all([scanAllApps(manual), listManagedInstallations()]);
-      setScan(report);
-      setManagedInstalls(managed);
-      const [health] = await Promise.all([getConfigHealth(), refreshAuditLogs()]);
-      setConfigHealth(health);
-    } catch (err) {
-      setStatusMessage(`扫描失败：${String(err)}`);
+      await runLifecycleRefresh(
+        {
+          scanAllApps,
+          listManagedInstallations,
+          getConfigHealth,
+          refreshAuditLogs,
+          setScan,
+          setManagedInstalls,
+          setConfigHealth,
+          setStatusMessage,
+        },
+        manual,
+      );
     } finally {
       setScanning(false);
     }
@@ -86,7 +147,7 @@ export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: L
       );
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`创建 Codex 便携副本失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("创建 Codex 便携副本失败", err));
     } finally {
       setBusyAction(false);
     }
@@ -112,7 +173,7 @@ export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: L
       setStatusMessage(res.relocalizeDetail);
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`导入并安装 Codex 便携包失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("导入并安装 Codex 便携包失败", err));
     } finally {
       setBusyAction(false);
     }
@@ -128,10 +189,11 @@ export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: L
         applyUninstallPreviewResult(uninstallStateRef.current, transition.requestSeq, plan),
       );
     } catch (err) {
+      const serialized = serializeErrorForBanner(err);
       commitUninstallState(
-        applyUninstallPreviewError(uninstallStateRef.current, transition.requestSeq, String(err)),
+        applyUninstallPreviewError(uninstallStateRef.current, transition.requestSeq, serialized),
       );
-      setStatusMessage(`生成卸载预览失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("生成卸载预览失败", err));
     }
   }
 
@@ -158,7 +220,7 @@ export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: L
       );
       await refreshAll();
     } catch (err) {
-      setStatusMessage(`执行安全卸载失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("执行安全卸载失败", err));
     } finally {
       setBusyAction(false);
     }

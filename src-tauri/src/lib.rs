@@ -37,6 +37,15 @@ impl AppState {
     }
 }
 
+pub fn evaluate_quit_block(state: &AppState) -> Option<workbench::QuitPolicy> {
+    let policy = state.coordinator.evaluate_quit_policy(false, false);
+    if matches!(policy, workbench::QuitPolicy::Block { .. }) {
+        Some(policy)
+    } else {
+        None
+    }
+}
+
 pub fn configure<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
     state: AppState,
@@ -46,8 +55,7 @@ pub fn configure<R: tauri::Runtime>(
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                let policy = state.coordinator.evaluate_quit_policy(false, false);
-                if matches!(policy, workbench::QuitPolicy::Block { .. }) {
+                if let Some(policy) = evaluate_quit_block(&state) {
                     api.prevent_close();
                     let _ = window.emit("cca://quit-blocked", &policy);
                 }
@@ -90,7 +98,16 @@ pub fn configure<R: tauri::Runtime>(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::production().expect("unable to locate persistent CCA state directories");
-    configure(tauri::Builder::default(), state)
-        .run(tauri::generate_context!())
-        .expect("error while running CCA-App-Manager");
+    let app = configure(tauri::Builder::default(), state)
+        .build(tauri::generate_context!())
+        .expect("error while building CCA-App-Manager");
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            let state = app_handle.state::<AppState>();
+            if let Some(policy) = evaluate_quit_block(&state) {
+                api.prevent_exit();
+                let _ = app_handle.emit("cca://quit-blocked", &policy);
+            }
+        }
+    });
 }

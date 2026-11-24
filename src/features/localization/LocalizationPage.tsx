@@ -88,13 +88,15 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
                 >
                   一键还原
                 </button>
-                <button
-                  className="btn"
-                  disabled={!scan?.codex.detected || !scan?.codex.installRoot}
-                  onClick={() => void handleLaunchCodexPortable(scan?.codex.installRoot ?? null)}
-                >
-                  安全启动便携版
-                </button>
+                {scan?.os === "windows" && scan.codex.installKind === "portable" && (
+                  <button
+                    className="btn"
+                    disabled={!scan.codex.detected || !scan.codex.installRoot}
+                    onClick={() => void handleLaunchCodexPortable(scan.codex.installRoot ?? null)}
+                  >
+                    安全启动便携版
+                  </button>
+                )}
               </>
             )}
           </div>

@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use tx_engine::AuditRecord;
 
 use crate::audit_store::mask_sensitive;
-use crate::config_health::{inspect_config_health, ConfigHealthReport, ConfigHealthStatus};
+use crate::config_health::{
+    inspect_config_health_with_audit_limit, ConfigHealthReport, ConfigHealthStatus,
+};
 use crate::coordinator::OperationCoordinator;
 use crate::operation_guard::ActiveOperationSnapshot;
 use crate::signature_registry::SignatureVerifierPolicy;
@@ -154,6 +156,43 @@ fn sanitize_app_token(app: &str) -> String {
     }
 }
 
+/// Strictly allowlist version strings to short ASCII semver/build tokens (`[A-Za-z0-9._+-]`,
+/// <= 32 chars) so free-form text, local paths, or secrets injected into package metadata can
+/// NEVER leak into exported diagnostics.
+fn sanitize_version_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return "<redacted>".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn sanitize_safe_id_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 48
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return "<redacted>".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn sanitize_sha_prefix(raw: &str) -> String {
+    let prefix: String = raw.trim().chars().take(12).collect();
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return "<redacted>".to_string();
+    }
+    prefix
+}
+
 /// Read at most the last `MAX_AUDIT_TAIL_BYTES` (16 KiB) of `audit_path` and parse only
 /// allowlisted event metadata (never copying raw paths, URLs, or free-form notes).
 fn read_bounded_audit_tail(audit_path: &Path) -> (usize, bool, Vec<DiagnosticAuditEvent>) {
@@ -220,7 +259,7 @@ fn summarize_health_for_diagnostics(report: &ConfigHealthReport) -> Vec<Diagnost
             severity: issue.severity.clone(),
             component: issue.component.clone(),
             app: issue.app.as_deref().map(sanitize_app_token),
-            tx_id: issue.tx_id.clone(),
+            tx_id: issue.tx_id.as_deref().map(sanitize_safe_id_token),
         })
         .collect()
 }
@@ -228,7 +267,7 @@ fn summarize_health_for_diagnostics(report: &ConfigHealthReport) -> Vec<Diagnost
 /// Assemble a strictly privacy-safe, read-only diagnostic snapshot containing zero raw paths,
 /// zero usernames, zero API keys, and zero user chat content.
 pub fn collect_diagnostics(coordinator: &OperationCoordinator) -> DiagnosticReport {
-    let health = inspect_config_health(coordinator);
+    let health = inspect_config_health_with_audit_limit(coordinator, Some(MAX_AUDIT_TAIL_BYTES));
 
     let mut scanned_roots = Vec::new();
     for root in coordinator
@@ -266,8 +305,8 @@ pub fn collect_diagnostics(coordinator: &OperationCoordinator) -> DiagnosticRepo
             app_id: sanitize_app_token(&rec.app_id),
             kind: format!("{:?}", rec.kind).to_ascii_lowercase(),
             install_method: format!("{:?}", rec.install_method).to_ascii_lowercase(),
-            version: rec.version,
-            artifact_sha256_prefix: rec.artifact_sha256.chars().take(12).collect(),
+            version: sanitize_version_token(&rec.version),
+            artifact_sha256_prefix: sanitize_sha_prefix(&rec.artifact_sha256),
         })
         .collect();
 
@@ -292,7 +331,7 @@ pub fn collect_diagnostics(coordinator: &OperationCoordinator) -> DiagnosticRepo
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        flavor_id: coordinator.flavor_id.clone(),
+        flavor_id: sanitize_safe_id_token(&coordinator.flavor_id),
         signature_policy,
         pinned_apps,
         operation_snapshot: coordinator.operation_snapshot(),
@@ -336,8 +375,9 @@ mod tests {
         let audit_path = base.join("audit.jsonl");
         let store = AuditStore::open(audit_path.clone());
 
-        // Write >40 KiB of audit records containing sensitive usernames, API keys, URLs, and chat text.
-        let mut raw_jsonl = String::new();
+        // Prepend a corrupt line at byte 0 (OUTSIDE the last 16 KiB window) to prove diagnostics
+        // strictly enforces the 16 KiB tail read and never scans earlier bytes of `audit.jsonl`.
+        let mut raw_jsonl = String::from("{corrupt_head_outside_16kib_window\n");
         for i in 0..160 {
             let rec = AuditRecord {
                 timestamp: format!("2026-11-24T12:{:02}:{:02}Z", (i / 60) % 60, i % 60),
@@ -362,12 +402,35 @@ mod tests {
         assert!(raw_jsonl.len() > MAX_AUDIT_TAIL_BYTES * 2);
         fs::write(&audit_path, raw_jsonl).unwrap();
 
-        let coord = OperationCoordinator::new(
-            SharedStateRoot::with_base_dir(base.join("shared")),
-            PathGuard::empty(),
-            store,
-            "community",
-        );
+        let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+        // Persist a managed install with a hostile free-form customer path inside `version`
+        // to prove diagnostics strictly allowlists `version` tokens!
+        installer::upsert_managed_install(
+            &shared,
+            installer::ManagedInstallRecord {
+                install_id: "codex-hostile-ver".into(),
+                app_id: "codex".into(),
+                kind: installer::CatalogAppKind::Desktop,
+                scope: "user".into(),
+                install_method: installer::InstallerKind::PortableZip,
+                version: r"1.0.0-C:\Users\bob_hostile\secret".into(),
+                artifact_sha256: "abcdef0123456789".into(),
+                install_root: secret_user_dir.clone(),
+                binary_path: None,
+                system_product_id: None,
+                owned_shortcuts: vec![],
+                owned_path_entries: vec![],
+                provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                    source_path: secret_user_dir.clone(),
+                    manifest_sha256: "abcdef0123456789".into(),
+                },
+                installed_at: "2026-11-24T00:00:00Z".into(),
+                updated_at: "2026-11-24T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        let coord = OperationCoordinator::new(shared, PathGuard::empty(), store, "community");
         coord
             .path_guard
             .set_scan(
@@ -383,13 +446,24 @@ mod tests {
         let report = collect_diagnostics(&coord);
         assert!(report.audit_tail_truncated);
         assert!(report.audit_tail_bytes_read <= MAX_AUDIT_TAIL_BYTES);
+        assert!(
+            !report
+                .health_issues
+                .iter()
+                .any(|i| i.code == "corrupt_audit_log"),
+            "diagnostics must NOT scan audit.jsonl bytes outside the 16 KiB tail: {:?}",
+            report.health_issues
+        );
         assert!(!report.recent_audit_events.is_empty());
         assert_eq!(report.scanned_roots.len(), 1);
         assert_eq!(report.scanned_roots[0].app, "codex");
+        assert_eq!(report.managed_installs.len(), 1);
+        assert_eq!(report.managed_installs[0].version, "<redacted>");
 
         let json = export_diagnostics_json(&coord).unwrap();
         for forbidden in [
             "alice_super_secret",
+            "bob_hostile",
             "PRIVATE_CHAT_CONTENT_DO_NOT_LEAK",
             "sk-live-topsecret-99999",
             "AIzaSySecretKey123456",

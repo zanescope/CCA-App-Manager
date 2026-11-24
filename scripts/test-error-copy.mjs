@@ -22,7 +22,9 @@ async function loadTsModule(relPath) {
 }
 
 test("resolveFailure maps raw backend failures to localized primary copy and collapsible detail", async () => {
-  const { resolveFailure, parseStatusBanner } = await loadTsModule("src/shared/errorCopy.ts");
+  const { resolveFailure, parseStatusBanner, formatFailureBanner } = await loadTsModule(
+    "src/shared/errorCopy.ts",
+  );
 
   const proc = resolveFailure("检测到 Codex.exe 正在运行，请先完全退出后再试", "Codex 汉化失败");
   assert.equal(proc.code, "process_running");
@@ -35,6 +37,28 @@ test("resolveFailure maps raw backend failures to localized primary copy and col
   assert.equal(sig.recoverable, false);
   assert.ok(sig.message.includes("签名校验未通过"));
   assert.ok(sig.detail?.includes("HashMismatch"));
+
+  // Real English tx-engine TargetLocked error must map to `operation_busy`!
+  const locked = resolveFailure(
+    "target directory is locked by another process (pid=4242, operation=localize)",
+    "Codex 汉化失败",
+  );
+  assert.equal(locked.code, "operation_busy");
+  assert.equal(locked.recoverable, true);
+  assert.ok(locked.message.includes("另一个操作正在占用该安装目录"));
+  assert.ok(locked.detail?.includes("pid=4242"));
+
+  // Structured Tauri IPC `{ code, message }` error must preserve exact code and NEVER produce `[object Object]`.
+  const bannerStr = formatFailureBanner("Codex 汉化失败", {
+    code: "operation_busy",
+    message: "target directory is locked by another process (pid=999)",
+  });
+  assert.equal(bannerStr.includes("[object Object]"), false);
+  const parsedStructured = parseStatusBanner(bannerStr);
+  assert.equal(parsedStructured.isError, true);
+  assert.equal(parsedStructured.code, "operation_busy");
+  assert.ok(parsedStructured.primary.includes("另一个操作正在占用该安装目录"));
+  assert.ok(parsedStructured.detail?.includes("pid=999"));
 
   const idConflict = parseStatusBanner(
     "安装包导入失败：安装标识 shared-id 已绑定到其他安装目录（C:\\apps\\a），拒绝在 C:\\apps\\b 复用同一标识。",

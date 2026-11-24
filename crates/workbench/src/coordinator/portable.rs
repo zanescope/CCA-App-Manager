@@ -403,7 +403,7 @@ impl OperationCoordinator {
 
         let portable_target = InstallTargetFiles {
             app: "codex".into(),
-            install_root: canonical_dest,
+            install_root: canonical_dest.clone(),
             primary_asar: published.asar_path,
             secondary_asar: None,
             exe_path: Some(published.exe_path),
@@ -412,6 +412,33 @@ impl OperationCoordinator {
 
         if !record.registered {
             self.persist_registered_portable_installation(&portable_target)?;
+            let now = chrono::Utc::now().to_rfc3339();
+            let root_id = lock.root_id();
+            let install_id = format!("codex-portable-{}", &root_id[..12.min(root_id.len())]);
+            installer::upsert_managed_install(
+                &self.shared_state,
+                installer::ManagedInstallRecord {
+                    install_id,
+                    app_id: "codex".into(),
+                    kind: installer::CatalogAppKind::Desktop,
+                    scope: "user".into(),
+                    install_method: installer::InstallerKind::PortableZip,
+                    version: record.app_version.clone(),
+                    artifact_sha256: published.asar_sha256.clone(),
+                    install_root: canonical_dest,
+                    binary_path: None,
+                    system_product_id: None,
+                    owned_shortcuts: Vec::new(),
+                    owned_path_entries: Vec::new(),
+                    provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                        source_path: PathBuf::from(&record.source_root),
+                        manifest_sha256: published.asar_sha256.clone(),
+                    },
+                    installed_at: now.clone(),
+                    updated_at: now,
+                },
+            )
+            .map_err(|e| e.to_string())?;
             self.path_guard
                 .register_writable_installation(portable_target)?;
             record.registered = true;
@@ -633,9 +660,19 @@ impl OperationCoordinator {
             ));
         }
 
-        let proc_report = check_app_processes_with_probe("codex", probe);
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        let proc_report_src =
+            check_app_processes_for_target_with_probe("codex", Some(&detected.path), None, probe);
+        if proc_report_src.blocking {
+            return Err(proc_report_src.guidance);
+        }
+        let proc_report_dst = check_app_processes_for_target_with_probe(
+            "codex",
+            Some(lock.install_root()),
+            None,
+            probe,
+        );
+        if proc_report_dst.blocking {
+            return Err(proc_report_dst.guidance);
         }
 
         // If a prior attempt already published `dest_root` and crashed before registration/audit,
@@ -800,6 +837,22 @@ impl OperationCoordinator {
                 return Err("暂存目录完整文件摘要与源快照不一致，已中止发布。".into());
             }
 
+            // If cloning from an MSIX Store package, preserve verbatim `AppxBlockMap.xml` inside
+            // the cloned root so Store-resigned unpacked PE binaries (e.g. `bindings.node`) remain
+            // cryptographically verifiable during post-copy validation and subsequent localization!
+            let mut copied_blockmap = false;
+            let src_blockmap = validated_source.canonical_source.join("AppxBlockMap.xml");
+            let dst_blockmap = staging_dir.join("AppxBlockMap.xml");
+            if src_blockmap.is_file()
+                && !is_symlink_or_reparse(&src_blockmap).unwrap_or(true)
+                && !dst_blockmap.exists()
+            {
+                let bm_bytes = fs::read(&src_blockmap).map_err(|e| e.to_string())?;
+                tx_engine::write_synced_bytes(&dst_blockmap, &bm_bytes)
+                    .map_err(|e| e.to_string())?;
+                copied_blockmap = true;
+            }
+
             let verified = verify_codex_portable_destination(&staging_dir, &expected_digest)
                 .map_err(|e| e.to_string())?;
 
@@ -810,16 +863,33 @@ impl OperationCoordinator {
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .filter(|rel| !rel.eq_ignore_ascii_case(installer::OWNED_FILES_MANIFEST_NAME))
                 .collect();
+            if copied_blockmap {
+                owned_rels.push("AppxBlockMap.xml".to_string());
+            }
             owned_rels.push(installer::OWNED_FILES_MANIFEST_NAME.to_string());
             owned_rels.sort();
             owned_rels.dedup();
             let mut manifest_body = owned_rels.join("\n");
             manifest_body.push('\n');
-            tx_engine::write_synced_bytes(
-                &staging_dir.join(installer::OWNED_FILES_MANIFEST_NAME),
-                manifest_body.as_bytes(),
-            )
-            .map_err(|e| e.to_string())?;
+            let manifest_path = staging_dir.join(installer::OWNED_FILES_MANIFEST_NAME);
+            if fs::symlink_metadata(&manifest_path).is_ok()
+                && (is_symlink_or_reparse(&manifest_path).map_err(|e| e.to_string())?
+                    || manifest_path.is_dir())
+            {
+                return Err(format!(
+                    "暂存目录中已存在不安全的 {}: {}",
+                    installer::OWNED_FILES_MANIFEST_NAME,
+                    manifest_path.display()
+                ));
+            }
+            let manifest_tmp = tx_scoped_sibling_path(&manifest_path, &tx_id, "owned.tmp");
+            if fs::symlink_metadata(&manifest_tmp).is_ok() {
+                let _ = retry_transient_fs(|| fs::remove_file(&manifest_tmp));
+            }
+            tx_engine::write_synced_bytes(&manifest_tmp, manifest_body.as_bytes())
+                .map_err(|e| e.to_string())?;
+            tx_engine::atomic_replace_file_with_tx_id(&manifest_tmp, &manifest_path, &tx_id)
+                .map_err(|e| e.to_string())?;
             let (_, published_tree_digest) = compute_full_tree_snapshot(&staging_dir)?;
             Ok((pre_copy_hashes.len(), verified, published_tree_digest))
         })();

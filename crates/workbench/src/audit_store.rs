@@ -250,20 +250,24 @@ fn sanitize_record(record: &mut AuditRecord) {
     }
 }
 
-/// Mask Windows/macOS/Linux usernames and HTTP(S) hostnames for livestream-safe export.
+/// Mask Windows/macOS/Linux usernames (including JSON-escaped `\\Users\\`) and HTTP(S) hostnames
+/// for livestream-safe export.
 pub fn mask_sensitive(input: &str) -> String {
     let mut out = input.to_string();
-    for prefix in ["\\Users\\", "/Users/", "/home/"] {
+    for prefix in ["\\\\Users\\\\", "\\Users\\", "/Users/", "/home/"] {
         let mut start = 0usize;
+        let sep = if prefix.starts_with('\\') { '\\' } else { '/' };
         while let Some(rel) = out[start..].find(prefix) {
             let abs = start + rel + prefix.len();
-            let sep = if prefix.starts_with('\\') { '\\' } else { '/' };
-            let end = out[abs..].find(sep).map(|o| abs + o).unwrap_or(out.len());
+            let end = out[abs..]
+                .find(|c: char| c == sep || c.is_whitespace() || c == '"' || c == '\'')
+                .map(|o| abs + o)
+                .unwrap_or(out.len());
             if end > abs {
                 out.replace_range(abs..end, "***");
                 start = abs + 3;
             } else {
-                break;
+                start = abs;
             }
         }
     }
@@ -279,7 +283,7 @@ pub fn mask_sensitive(input: &str) -> String {
                 out.replace_range(abs..end, "***");
                 start = abs + 3;
             } else {
-                break;
+                start = abs;
             }
         }
     }

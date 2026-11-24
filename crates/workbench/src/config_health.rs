@@ -4,16 +4,68 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use chrono::Utc;
 use electron_state::{discover_pending_journals_readonly, load_active_backup, TxState};
 use serde::{Deserialize, Serialize};
+use tx_engine::AuditRecord;
 
 use crate::coordinator::OperationCoordinator;
 
 const MAX_SHARED_STATE_DIRS_SCAN: usize = 64;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PortableStagingHealthView {
+    schema_version: u32,
+    tx_id: String,
+    phase: String,
+    staging_dir: String,
+    dest_root: String,
+}
+
+fn validate_audit_tail_readonly(audit_path: &Path, max_tail_bytes: usize) -> Result<(), String> {
+    let mut file = match File::open(audit_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let truncated = file_len > max_tail_bytes as u64;
+    let start_offset = file_len.saturating_sub(max_tail_bytes as u64);
+    file.seek(SeekFrom::Start(start_offset))
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::with_capacity((file_len - start_offset) as usize);
+    file.take(max_tail_bytes as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    let mut slice = buf.as_slice();
+    if truncated {
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            slice = &slice[nl + 1..];
+        } else {
+            return Ok(());
+        }
+    }
+    let lines: Vec<&[u8]> = slice.split(|&b| b == b'\n').collect();
+    let last_idx = lines.len().saturating_sub(1);
+    let ends_with_newline = slice.ends_with(b"\n");
+    for (idx, line) in lines.into_iter().enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let complete = idx < last_idx || ends_with_newline;
+        match serde_json::from_slice::<AuditRecord>(line) {
+            Ok(_) => {}
+            Err(_) if !complete => break,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -109,47 +161,89 @@ fn inspect_state_dir_backups_and_markers(
         }
     }
 
-    for (marker_name, label) in [
-        ("portable-staging.json", "便携副本克隆发布"),
-        ("dir-publish.json", "便携压缩包安装/升级发布"),
-    ] {
-        let marker = state_dir.join(marker_name);
-        if marker.is_file() {
-            match fs::read(&marker)
-                .ok()
-                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
-            {
-                Some(val) => {
-                    let tx_id = val.get("txId").and_then(|v| v.as_str()).map(str::to_string);
-                    let phase = val
-                        .get("phase")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
-                    issues.push(ConfigHealthIssue {
-                        code: "interrupted_publish_marker".into(),
-                        severity: "warning".into(),
-                        component: marker_name.into(),
-                        summary: format!("检测到未完成的{label}记录（阶段：{phase}）"),
-                        guidance: "下次执行对应应用的汉化、备份、安装或卸载时会自动校验现场并完成收尾，无需手动删除该文件。".into(),
-                        app: app_hint.map(str::to_string),
-                        install_root: root_hint.map(str::to_string),
-                        tx_id,
-                    });
-                }
-                None => {
-                    issues.push(ConfigHealthIssue {
-                        code: "corrupt_publish_marker".into(),
-                        severity: "error".into(),
-                        component: marker_name.into(),
-                        summary: format!("{label}恢复日志损坏或无法解析"),
-                        guidance:
-                            "已保留现场未做覆盖，请先人工核对目标安装目录和共享状态目录后再重试。"
-                                .into(),
-                        app: app_hint.map(str::to_string),
-                        install_root: root_hint.map(str::to_string),
-                        tx_id: None,
-                    });
-                }
+    let portable_marker = state_dir.join("portable-staging.json");
+    if portable_marker.is_file() {
+        let parsed = fs::read(&portable_marker)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<PortableStagingHealthView>(&raw).ok())
+            .filter(|rec| {
+                rec.schema_version == 1
+                    && matches!(rec.phase.as_str(), "staging" | "published")
+                    && !rec.staging_dir.trim().is_empty()
+                    && !rec.dest_root.trim().is_empty()
+                    && tx_engine::validate_id(&rec.tx_id).is_ok()
+            });
+        match parsed {
+            Some(rec) => {
+                issues.push(ConfigHealthIssue {
+                    code: "interrupted_publish_marker".into(),
+                    severity: "warning".into(),
+                    component: "portable-staging.json".into(),
+                    summary: format!("检测到未完成的便携副本克隆发布记录（阶段：{}）", rec.phase),
+                    guidance: "下次执行对应应用的汉化、备份、安装或卸载时会自动校验现场并完成收尾，无需手动删除该文件。".into(),
+                    app: app_hint.map(str::to_string),
+                    install_root: root_hint.map(str::to_string),
+                    tx_id: Some(rec.tx_id),
+                });
+            }
+            None => {
+                issues.push(ConfigHealthIssue {
+                    code: "corrupt_publish_marker".into(),
+                    severity: "error".into(),
+                    component: "portable-staging.json".into(),
+                    summary: "便携副本克隆发布恢复日志损坏或缺少必需字段".into(),
+                    guidance:
+                        "已保留现场未做覆盖，请先人工核对目标安装目录和共享状态目录后再重试。"
+                            .into(),
+                    app: app_hint.map(str::to_string),
+                    install_root: root_hint.map(str::to_string),
+                    tx_id: None,
+                });
+            }
+        }
+    }
+
+    let dir_publish_marker = state_dir.join("dir-publish.json");
+    if dir_publish_marker.is_file() {
+        let parsed = fs::read(&dir_publish_marker)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<installer::DirPublishJournal>(&raw).ok())
+            .filter(|jrn| {
+                jrn.schema_version == 1
+                    && !jrn.tx_id.trim().is_empty()
+                    && !jrn.dest_root.trim().is_empty()
+                    && !jrn.staging_dir.trim().is_empty()
+                    && tx_engine::validate_id(&jrn.tx_id).is_ok()
+            });
+        match parsed {
+            Some(jrn) => {
+                issues.push(ConfigHealthIssue {
+                    code: "interrupted_publish_marker".into(),
+                    severity: "warning".into(),
+                    component: "dir-publish.json".into(),
+                    summary: format!(
+                        "检测到未完成的便携压缩包安装/升级发布记录（阶段：{:?}）",
+                        jrn.phase
+                    ),
+                    guidance: "下次执行对应应用的汉化、备份、安装或卸载时会自动校验现场并完成收尾，无需手动删除该文件。".into(),
+                    app: app_hint.map(str::to_string).or_else(|| Some(jrn.app_id)),
+                    install_root: root_hint.map(str::to_string),
+                    tx_id: Some(jrn.tx_id),
+                });
+            }
+            None => {
+                issues.push(ConfigHealthIssue {
+                    code: "corrupt_publish_marker".into(),
+                    severity: "error".into(),
+                    component: "dir-publish.json".into(),
+                    summary: "便携压缩包安装/升级发布恢复日志损坏或缺少必需字段".into(),
+                    guidance:
+                        "已保留现场未做覆盖，请先人工核对目标安装目录和共享状态目录后再重试。"
+                            .into(),
+                    app: app_hint.map(str::to_string),
+                    install_root: root_hint.map(str::to_string),
+                    tx_id: None,
+                });
             }
         }
     }
@@ -158,6 +252,15 @@ fn inspect_state_dir_backups_and_markers(
 /// Pure read-only health audit across registries, audit ledger, backup manifests,
 /// interrupted publish markers, and pending WAL journals. Performs ZERO disk writes.
 pub fn inspect_config_health(coordinator: &OperationCoordinator) -> ConfigHealthReport {
+    inspect_config_health_with_audit_limit(coordinator, None)
+}
+
+/// Same as `inspect_config_health`, optionally bounding the `audit.jsonl` inspection to at most
+/// the trailing `max_audit_tail_bytes` bytes (used by diagnostics to strictly enforce the 16 KiB cap).
+pub fn inspect_config_health_with_audit_limit(
+    coordinator: &OperationCoordinator,
+    max_audit_tail_bytes: Option<usize>,
+) -> ConfigHealthReport {
     let mut issues = Vec::new();
     let mut pending_transactions = Vec::new();
 
@@ -193,8 +296,12 @@ pub fn inspect_config_health(coordinator: &OperationCoordinator) -> ConfigHealth
         });
     }
 
-    // 3. Check persistent audit ledger (`audit.jsonl`).
-    if let Err(err) = coordinator.audit_store.list() {
+    // 3. Check persistent audit ledger (`audit.jsonl`) — bounded to tail when requested.
+    let audit_check = match max_audit_tail_bytes {
+        Some(limit) => validate_audit_tail_readonly(coordinator.audit_store.log_path(), limit),
+        None => coordinator.audit_store.list().map(|_| ()),
+    };
+    if let Err(err) = audit_check {
         issues.push(ConfigHealthIssue {
             code: "corrupt_audit_log".into(),
             severity: "error".into(),
@@ -411,6 +518,12 @@ mod tests {
         fs::create_dir_all(&backups_dir).unwrap();
         let active_path = backups_dir.join("active.json");
         fs::write(&active_path, b"{ not valid").unwrap();
+        // Semantically empty `{}` publish markers MUST be classified as `corrupt_publish_marker`
+        // (severity="error"), NEVER misclassified as a valid warning with `phase="unknown"`.
+        let empty_dir_publish = state_dir.join("dir-publish.json");
+        let empty_staging = state_dir.join("portable-staging.json");
+        fs::write(&empty_dir_publish, b"{}").unwrap();
+        fs::write(&empty_staging, b"{}").unwrap();
 
         coord
             .path_guard
@@ -433,11 +546,27 @@ mod tests {
         );
         assert!(codes.contains(&"corrupt_managed_installs"), "{codes:?}");
         assert!(codes.contains(&"corrupt_backup_manifest"), "{codes:?}");
+        assert_eq!(
+            degraded
+                .issues
+                .iter()
+                .filter(|i| i.code == "corrupt_publish_marker" && i.severity == "error")
+                .count(),
+            2,
+            "both empty {{}} publish markers must be reported as corrupt_publish_marker errors: {:?}",
+            degraded.issues
+        );
+        assert!(
+            !codes.contains(&"interrupted_publish_marker"),
+            "empty {{}} markers must never be reported as valid interrupted_publish_marker: {codes:?}"
+        );
 
         // Crucial invariant: corrupt files remain untouched byte-for-byte!
         assert_eq!(fs::read(&reg_path).unwrap(), b"{ broken json");
         assert_eq!(fs::read(&managed_path).unwrap(), b"[corrupt");
         assert_eq!(fs::read(&active_path).unwrap(), b"{ not valid");
+        assert_eq!(fs::read(&empty_dir_publish).unwrap(), b"{}");
+        assert_eq!(fs::read(&empty_staging).unwrap(), b"{}");
 
         let _ = fs::remove_dir_all(&base);
     }

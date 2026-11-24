@@ -24,15 +24,16 @@ use adapter_codex::{
 };
 use asar_core::AsarPatchSpec;
 use electron_state::{
-    accept_unverified_version_as_local_baseline, classify_install_baseline,
-    create_versioned_backup_set, discover_pending_journals_readonly, execute_versioned_asar_patch,
-    execute_versioned_asar_patch_with_expected_extras, execute_versioned_restore,
-    execute_versioned_restore_with_expected_extras, load_active_backup, load_journal_under_lock,
-    recover_journal_under_lock, reread_and_finalize_under_lock,
+    accept_unverified_version_as_local_baseline_with_bundle_sync, classify_install_baseline,
+    create_versioned_backup_set_with_bundle_sync, discover_pending_journals_readonly,
+    execute_versioned_asar_patch, execute_versioned_asar_patch_with_bundle_sync,
+    execute_versioned_restore, execute_versioned_restore_with_expected_extras, load_active_backup,
+    load_journal_under_lock, recover_journal_under_lock, reread_and_finalize_under_lock,
     resolve_blocked_journal_manually_under_lock, tx_scoped_sibling_path, AuditFileRecord,
     AuditRecord, BackupSetManifest, BaselineClassification, BaselineProvenance, CrashPoint,
-    InstallBaselineState, InstallTargetFiles, RecoveryOutcome, SharedStateRoot, SignatureVerifier,
-    StagedFileWrite, TargetLockGuard, TxJournal, TxState, VersionedPatchResult,
+    InstallBaselineState, InstallTargetFiles, MacosBundleSyncMode, RecoveryOutcome,
+    SharedStateRoot, SignatureVerifier, StagedFileWrite, TargetLockGuard, TxJournal, TxState,
+    VersionedPatchResult,
 };
 use i18n_pack::{resolve_pack, PackLocale, TargetApp};
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,9 @@ use crate::operation_guard::{
     ActiveOperationSnapshot, OperationPhase, OperationStateTracker, QuitPolicy,
 };
 use crate::path_guard::PathGuard;
-use crate::process_guard::{check_app_processes_with_probe, ProcessProbe};
+use crate::process_guard::{
+    check_app_processes_for_target_with_probe, check_app_processes_with_probe, ProcessProbe,
+};
 use crate::signature_registry::SignatureVerifierRegistry;
 
 mod antigravity;
@@ -70,6 +73,14 @@ pub use lifecycle::{
     RelocalizeHandoffStatus,
 };
 pub use portable::{PortableCopyFault, RegisteredPortableEntry};
+
+pub(super) fn macos_bundle_sync_mode_for(app: &str) -> MacosBundleSyncMode {
+    match app {
+        "antigravity" => MacosBundleSyncMode::PlistOnly,
+        "claude" | "codex" => MacosBundleSyncMode::PlistAndFramework,
+        _ => MacosBundleSyncMode::Disabled,
+    }
+}
 
 pub(super) struct GuardedTargetLocks {
     pub(super) install: TargetLockGuard,
@@ -149,8 +160,41 @@ impl OperationCoordinator {
         if detected.app != "codex" {
             return Err("便携启动规划仅适用于已扫描授权的 Codex 安装目录。".into());
         }
-        adapter_codex::plan_codex_portable_launch_with_process_env(&detected.path)
-            .map_err(|e| e.to_string())
+        if detected.read_only {
+            return Err("只读商店目录请先创建便携副本后再使用便携启动。".into());
+        }
+        let spec = adapter_codex::plan_codex_portable_launch_with_process_env(&detected.path)
+            .map_err(|e| e.to_string())?;
+        // Verify resolved executable & bundled CLI strictly reside inside the authorized install_root
+        // AND match any exe_path bound during scan/registration (preventing post-scan binary swap/drift).
+        let canonical_root = self.path_guard.validate_allowed(&detected.path)?;
+        let canonical_exe = self.path_guard.validate_allowed(&spec.exe_path)?;
+        if !canonical_exe.starts_with(&canonical_root) {
+            return Err("解析出的 Codex 主程序越出已授权的安装目录，已拒绝启动。".into());
+        }
+        if let Some(ref cli) = spec.bundled_cli_path {
+            let canonical_cli = self.path_guard.validate_allowed(cli)?;
+            if !canonical_cli.starts_with(&canonical_root) {
+                return Err("随包 CLI 路径越出已授权的安装目录，已拒绝启动。".into());
+            }
+        }
+        if let Some(recorded) = self
+            .path_guard
+            .installation_by_root("codex", &detected.path)
+        {
+            if let Some(ref recorded_exe) = recorded.exe_path {
+                if let Ok(canonical_recorded) = recorded_exe.canonicalize() {
+                    if canonical_recorded != canonical_exe {
+                        return Err(format!(
+                            "便携目录主程序已发生变化（登记：{}，当前：{}），请重新扫描确认后再启动。",
+                            canonical_recorded.display(),
+                            canonical_exe.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(spec)
     }
     /// Safely spawn a scanned portable Codex copy with child-only `CODEX_CLI_PATH`,
     /// `CODEX_SPARKLE_ENABLED=false`, removed `CODEX_WINDOWS_REGISTERED_CORE`, and user-home CWD.

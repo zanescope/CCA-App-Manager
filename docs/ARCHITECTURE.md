@@ -70,7 +70,7 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
 
 | 模块 | 当前边界 | 后续验收目标 |
 |---|---|---|
-| [electron-state/src/baseline.rs](../crates/engines/electron-state/src/baseline.rs) | 生产环境的默认代码签名验证器目前采取保守策略，统一返回“未验证官方来源”，七态基线分类逻辑通过测试替身验证。 | 在正式对外宣称“已验证官方原版”前，接入 Windows Authenticode 与 macOS `codesign` 实机验证。 |
+| [electron-state/src/platform_signature.rs](../crates/engines/electron-state/src/platform_signature.rs) | 桌面生产入口默认启用 `SignatureVerifierRegistry::production()`：Codex 已接入 Windows Authenticode（兼容商店 MSIX 包发布者与官方 `OpenAI OpCo, LLC` PE 签名及产品身份防混判）与 macOS `codesign`/`spctl`；Claude 与 Antigravity 在 M4 真机取证前保持保守未验证。 | 在 M4 真机采集并核验 Claude / Antigravity 官方证书与 macOS 公证链后补齐默认生产锚点。 |
 | [engines/verifier](../crates/engines/verifier) | 已覆盖 L0 传输安全（禁止跨源重定向）与响应结构严格校验。 | 在 M3B 阶段补齐 L1–L3 协议一致性、缓存计量与统计对照验证（套件 D 完整版）。 |
 | [engines/installer](../crates/engines/installer) | 核心安装、下载、两代目录切换、命令行工具与 L1–L4 卸载引擎及套件 E 已落地；系统级安装程序驱动与用户 `PATH` 存储采用可替换接口，当前测试使用隔离实现。 | 在后续阶段对接 Windows / macOS 真实系统安装程序、注册表/壳层 `PATH` 及快捷方式创建。 |
 | `engines/connections` | 尚未开始编码实现，当前已完成架构契约定义。 | 按[路线图与验收标准](roadmap.md)通过 M3A 门禁后合入。 |

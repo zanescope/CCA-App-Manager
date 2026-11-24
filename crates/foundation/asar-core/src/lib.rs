@@ -10,14 +10,17 @@ pub mod patcher;
 
 pub use integrity::{
     compute_macos_integrity_dictionary_digest, parse_macos_plist_asar_integrity,
-    read_embedded_asar_hash_bytes, sync_electron_framework_digest_slots,
-    sync_embedded_asar_hash_bytes, sync_macos_plist_asar_hash, ELECTRON_37_MACOS_SENTINEL,
+    plist_integrity_entries, read_electron_framework_active_digests, read_embedded_asar_hash_bytes,
+    read_macos_plist_bundle_id, sync_electron_framework_digest_slots,
+    sync_embedded_asar_hash_bytes, sync_macos_plist_asar_hash,
+    sync_macos_plist_bytes_asar_integrity, ELECTRON_37_MACOS_SENTINEL,
     ELECTRON_MACOS_DIGEST_SLOT_LEN,
 };
 pub use parser::{
     compute_file_integrity, compute_unpacked_tree_digest, encode_asar_header, file_sha256_hex,
-    parse_asar_bytes, parse_asar_file, sha256_hex, unpacked_sidecar_dir, AsarEntryMeta, AsarError,
-    AsarFileIntegrity, AsarSummary, ParsedAsar, Result, ASAR_BLOCK_SIZE,
+    parse_asar_bytes, parse_asar_file, sha256_hex, unpacked_sidecar_dir,
+    verify_file_against_appx_blockmap, AsarEntryMeta, AsarError, AsarFileIntegrity, AsarSummary,
+    ParsedAsar, Result, ASAR_BLOCK_SIZE,
 };
 pub use patcher::{
     build_asar_from_files, patch_asar_bytes, patch_asar_with_spec, AsarPatchOutcome, AsarPatchSpec,

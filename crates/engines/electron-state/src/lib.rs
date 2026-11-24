@@ -9,22 +9,24 @@ pub mod platform_signature;
 pub mod tx;
 
 pub use baseline::{
-    accept_unverified_version_as_local_baseline, classify_install_baseline,
-    create_versioned_backup_set, load_active_backup, record_last_patched_hashes,
-    verify_backup_compatible_for_restore, BackupFileEntry, BackupSetManifest,
-    BaselineClassification, BaselineProvenance, CodeSignatureStatus,
+    accept_unverified_version_as_local_baseline,
+    accept_unverified_version_as_local_baseline_with_bundle_sync, classify_install_baseline,
+    create_versioned_backup_set, create_versioned_backup_set_with_bundle_sync, load_active_backup,
+    record_last_patched_hashes, verify_backup_compatible_for_restore, BackupFileEntry,
+    BackupSetManifest, BaselineClassification, BaselineProvenance, CodeSignatureStatus,
     ConservativeDefaultSignatureVerifier, InstallBaselineState, InstallTargetFiles,
-    SignatureVerifier,
+    MacosBundleSyncMode, SignatureVerifier,
 };
 pub use error::{InstallStateError, Result};
 pub use platform_signature::{
     build_windows_authenticode_ps_script, evaluate_authenticode_report,
     evaluate_macos_codesign_gate, parse_authenticode_json, parse_macos_team_identifier,
-    parse_xml_bundle_identifier, AuthenticodeProbeOutput, OfficialPublisherPin,
-    PlatformSignatureVerifier,
+    parse_plist_bundle_identifier, parse_xml_bundle_identifier, AuthenticodeProbeOutput,
+    OfficialPublisherPin, PlatformSignatureVerifier,
 };
 pub use tx::{
     default_backup_path, execute_versioned_asar_patch,
+    execute_versioned_asar_patch_with_bundle_sync,
     execute_versioned_asar_patch_with_expected_extras, execute_versioned_restore,
     execute_versioned_restore_with_expected_extras, recover_journal_under_lock,
     reread_and_finalize_under_lock, resolve_blocked_journal_manually_under_lock,

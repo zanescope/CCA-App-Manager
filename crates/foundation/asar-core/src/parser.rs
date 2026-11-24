@@ -456,6 +456,170 @@ pub fn compute_unpacked_tree_digest(asar_path: &Path) -> Result<Option<String>> 
     Ok(Some(out))
 }
 
+const APPX_BLOCKMAP_CHUNK_SIZE: usize = 64 * 1024;
+
+fn base64_encode_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn xml_attr_value<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = tag[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let boundary_ok = pos == 0
+            || tag.as_bytes()[pos - 1].is_ascii_whitespace()
+            || tag.as_bytes()[pos - 1] == b'<';
+        if boundary_ok {
+            let val_start = pos + needle.len();
+            let val_end = tag[val_start..].find('"')? + val_start;
+            return Some(&tag[val_start..val_end]);
+        }
+        search_from = pos + 1;
+    }
+    None
+}
+
+/// Verify an on-disk MSIX Store file against `AppxBlockMap.xml` 64 KiB SHA-256 block hashes.
+///
+/// Returns `Some(true)` ONLY when an entry matching one of `candidate_rel_paths` exists, its
+/// declared `Size` equals `file_bytes.len()`, AND 100% of its 64 KiB block SHA-256 digests match.
+/// Returns `Some(false)` when the entry exists but size or any block hash disagrees, and `None`
+/// when no matching `<File>` entry exists in `blockmap_xml`.
+pub fn verify_file_against_appx_blockmap(
+    blockmap_xml: &str,
+    candidate_rel_paths: &[&str],
+    file_bytes: &[u8],
+) -> Option<bool> {
+    let targets: Vec<String> = candidate_rel_paths
+        .iter()
+        .map(|p| {
+            p.replace('\\', "/")
+                .trim_start_matches('/')
+                .to_ascii_lowercase()
+        })
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut cursor = 0usize;
+    while let Some(rel_start) = blockmap_xml[cursor..].find("<File") {
+        let start = cursor + rel_start;
+        let after_tag_name = start + 5;
+        if blockmap_xml
+            .as_bytes()
+            .get(after_tag_name)
+            .is_none_or(|b| !b.is_ascii_whitespace())
+        {
+            cursor = after_tag_name;
+            continue;
+        }
+        let open_end = blockmap_xml[start..].find('>')? + start;
+        let open_tag = &blockmap_xml[start..=open_end];
+        let close_rel = blockmap_xml[open_end + 1..].find("</File>")?;
+        let body = &blockmap_xml[open_end + 1..open_end + 1 + close_rel];
+        cursor = open_end + 1 + close_rel + "</File>".len();
+
+        let Some(name_attr) = xml_attr_value(open_tag, "Name") else {
+            continue;
+        };
+        let norm_name = name_attr
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if !targets.iter().any(|t| t == &norm_name) {
+            continue;
+        }
+
+        let Some(declared_size) =
+            xml_attr_value(open_tag, "Size").and_then(|s| s.parse::<usize>().ok())
+        else {
+            return Some(false);
+        };
+        if declared_size != file_bytes.len() {
+            return Some(false);
+        }
+
+        let mut expected_hashes = Vec::new();
+        let mut bcur = 0usize;
+        while let Some(b_rel) = body[bcur..].find("<Block") {
+            let b_start = bcur + b_rel;
+            let b_end = body[b_start..].find('>')? + b_start;
+            let b_tag = &body[b_start..=b_end];
+            bcur = b_end + 1;
+            if let Some(hash) = xml_attr_value(b_tag, "Hash") {
+                expected_hashes.push(hash.trim().to_string());
+            } else {
+                return Some(false);
+            }
+        }
+
+        let chunks: Vec<&[u8]> = if file_bytes.is_empty() {
+            Vec::new()
+        } else {
+            file_bytes.chunks(APPX_BLOCKMAP_CHUNK_SIZE).collect()
+        };
+        if chunks.len() != expected_hashes.len() {
+            return Some(false);
+        }
+        for (chunk, expected_b64) in chunks.iter().zip(expected_hashes.iter()) {
+            let digest = Sha256::digest(chunk);
+            if base64_encode_standard(&digest) != *expected_b64 {
+                return Some(false);
+            }
+        }
+        return Some(true);
+    }
+
+    None
+}
+
+fn load_nearby_appx_blockmap(asar_path: &Path) -> Option<(PathBuf, String)> {
+    let resources_dir = asar_path.parent()?;
+    for candidate_root in [
+        resources_dir.parent(),
+        resources_dir.parent().and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let blockmap = candidate_root.join("AppxBlockMap.xml");
+        if blockmap.is_file() {
+            if let Ok(meta) = fs::symlink_metadata(&blockmap) {
+                if !is_link(&meta) {
+                    if let Ok(xml) = fs::read_to_string(&blockmap) {
+                        if let Ok(canon_root) = fs::canonicalize(candidate_root) {
+                            return Some((canon_root, xml));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 impl ParsedAsar {
     pub fn header_sha256(&self) -> String {
         sha256_hex(self.header_json_raw.as_bytes())
@@ -556,6 +720,7 @@ impl ParsedAsar {
             return Err(AsarError::UnsafePath(sidecar.display().to_string()));
         }
         let physical = fs::canonicalize(&sidecar)?;
+        let nearby_blockmap = load_nearby_appx_blockmap(asar_path);
         for meta in &unpacked_files {
             let full = physical.join(&meta.relative_path);
             if !full.is_file() {
@@ -568,17 +733,54 @@ impl ParsedAsar {
                 return Err(AsarError::UnsafePath(full.display().to_string()));
             }
             let disk_len = fs::metadata(&full)?.len() as usize;
-            if meta.integrity.is_some() {
-                verify_entry_integrity(meta, &fs::read(&full)?)?;
+            let bytes = fs::read(&full)?;
+            let asar_integrity_ok = if meta.integrity.is_some() {
+                verify_entry_integrity(meta, &bytes).is_ok()
+            } else {
+                true
+            };
+            if disk_len == meta.size && asar_integrity_ok {
+                continue;
             }
-            if disk_len != meta.size {
-                return Err(AsarError::UnpackedSidecarMissing(format!(
-                    "{} (size mismatch: expected {}, actual {})",
-                    full.display(),
-                    meta.size,
-                    disk_len
-                )));
+
+            // Microsoft Store (MSIX) re-signs native PE binaries (`.node`/`.dll`/`.exe`) inside
+            // `app.asar.unpacked/` AFTER Electron builds `app.asar`, appending an Authenticode
+            // signature table that grows the PE file beyond `meta.size`. Accept ONLY when:
+            // 1. File strictly grew (`disk_len > meta.size`) and is a Windows PE (`MZ`), AND
+            // 2. An adjacent `AppxBlockMap.xml` cryptographically verifies exact size + 100% of
+            //    64 KiB SHA-256 blocks! Ordinary ZIPs without `AppxBlockMap.xml` stay strict.
+            let verified_store_resigned = if disk_len > meta.size && bytes.starts_with(b"MZ") {
+                if let Some((ref bm_root, ref bm_xml)) = nearby_blockmap {
+                    let mut rel_candidates: Vec<String> = Vec::new();
+                    if let Ok(rel_from_bm) = full.strip_prefix(bm_root) {
+                        let posix = rel_from_bm.to_string_lossy().replace('\\', "/");
+                        rel_candidates.push(posix.clone());
+                        if !posix.to_ascii_lowercase().starts_with("app/") {
+                            rel_candidates.push(format!("app/{posix}"));
+                        }
+                    }
+                    let refs: Vec<&str> = rel_candidates.iter().map(String::as_str).collect();
+                    verify_file_against_appx_blockmap(bm_xml, &refs, &bytes) == Some(true)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if verified_store_resigned {
+                continue;
             }
+
+            if !asar_integrity_ok {
+                verify_entry_integrity(meta, &bytes)?;
+            }
+            return Err(AsarError::UnpackedSidecarMissing(format!(
+                "{} (size mismatch: expected {}, actual {})",
+                full.display(),
+                meta.size,
+                disk_len
+            )));
         }
         Ok(unpacked_files.len())
     }

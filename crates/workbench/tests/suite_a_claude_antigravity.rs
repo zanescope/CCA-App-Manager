@@ -494,3 +494,333 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn m22_m23_macos_app_bundles_sync_bplist_and_framework_digest_and_restore_byte_identical() {
+    use asar_core::{
+        compute_macos_integrity_dictionary_digest, plist_integrity_entries,
+        read_electron_framework_active_digests, ELECTRON_37_MACOS_SENTINEL,
+    };
+
+    fn build_framework_with_two_active_slots(digest: [u8; 32]) -> Vec<u8> {
+        let mut slot = Vec::with_capacity(66);
+        slot.extend_from_slice(ELECTRON_37_MACOS_SENTINEL.as_bytes());
+        slot.push(1); // used = 1
+        slot.push(1); // version = 1
+        slot.extend_from_slice(&digest);
+
+        let mut fw = b"FAKE-UNIVERSAL-MACHO-HEADER".to_vec();
+        fw.extend_from_slice(&slot); // arm64 slice
+        fw.extend_from_slice(b"---SLICE-GAP---");
+        fw.extend_from_slice(&slot); // x86_64 slice
+        fw.extend_from_slice(b"TAIL-BYTES");
+        fw
+    }
+
+    fn write_binary_info_plist(
+        path: &Path,
+        bundle_id: &str,
+        integrity_pairs: &[(&str, &str)],
+    ) -> std::collections::BTreeMap<String, (String, String)> {
+        let mut expected_map = std::collections::BTreeMap::new();
+        for (rel, hash) in integrity_pairs {
+            expected_map.insert((*rel).to_string(), ("SHA256".into(), (*hash).to_string()));
+        }
+        let bytes = asar_core::fixture::build_binary_info_plist(bundle_id, integrity_pairs);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        expected_map
+    }
+
+    let base = temp_case_dir("macos_app_bundles");
+
+    // 1. Build synthetic macOS `Claude.app` with dual ASARs, binary `bplist00` `Info.plist`,
+    //    and Universal `Electron Framework` carrying two active 66-byte digest slots!
+    let claude_app = base.join("Claude.app");
+    let claude_primary = claude_app.join("Contents/Resources/app.asar");
+    let claude_secondary = claude_app.join("Contents/Resources/ion-dist.asar");
+    let claude_plist = claude_app.join("Contents/Info.plist");
+    let claude_fw = claude_app
+        .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
+
+    let mut cb1 = AsarFixtureBuilder::new();
+    cb1.with_package_version("claude", "1.0.10")
+        .add_text("dist/main.js", r#"const m = { label: "Quit Claude" };"#);
+    let c_h1 = cb1.write_to_disk(&claude_primary).unwrap();
+
+    let mut cb2 = AsarFixtureBuilder::new();
+    cb2.add_text(
+        "assets/ui.js",
+        r#"const b = { title: "New Conversation" };"#,
+    );
+    let c_h2 = cb2.write_to_disk(&claude_secondary).unwrap();
+
+    let c_entries = write_binary_info_plist(
+        &claude_plist,
+        "com.anthropic.claudefordesktop",
+        &[
+            ("Resources/app.asar", &c_h1),
+            ("Resources/ion-dist.asar", &c_h2),
+        ],
+    );
+    let orig_fw_bytes = build_framework_with_two_active_slots(
+        compute_macos_integrity_dictionary_digest(&c_entries),
+    );
+    fs::create_dir_all(claude_fw.parent().unwrap()).unwrap();
+    fs::write(&claude_fw, &orig_fw_bytes).unwrap();
+    let claude_orig_snap = snapshot_dir_sha256(&claude_app, false).unwrap();
+
+    // 2. Build synthetic macOS `Antigravity.app` (pure-ASAR: binary `Info.plist` synced,
+    //    while `Electron Framework` binary stays 100% UNTOUCHED!).
+    let ag_app = base.join("Antigravity.app");
+    let ag_primary = ag_app.join("Contents/Resources/app.asar");
+    let ag_plist = ag_app.join("Contents/Info.plist");
+    let ag_fw = ag_app
+        .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
+
+    let mut ab = AsarFixtureBuilder::new();
+    ab.with_package_version("antigravity", "0.9.5")
+        .add_text("dist/preload.js", "window.__ag = true;\n");
+    let a_h1 = ab.write_to_disk(&ag_primary).unwrap();
+    let _ = write_binary_info_plist(
+        &ag_plist,
+        "com.antigravity.desktop",
+        &[("Resources/app.asar", &a_h1)],
+    );
+    fs::create_dir_all(ag_fw.parent().unwrap()).unwrap();
+    fs::write(&ag_fw, b"UNTOUCHED-ANTIGRAVITY-MACOS-FRAMEWORK").unwrap();
+    let ag_orig_snap = snapshot_dir_sha256(&ag_app, false).unwrap();
+
+    let claude_target = InstallTargetFiles {
+        app: "claude".into(),
+        install_root: claude_app.clone(),
+        primary_asar: claude_primary.clone(),
+        secondary_asar: Some(claude_secondary.clone()),
+        exe_path: None,
+        explicit_app_version: None,
+    };
+    let ag_target = InstallTargetFiles {
+        app: "antigravity".into(),
+        install_root: ag_app.clone(),
+        primary_asar: ag_primary.clone(),
+        secondary_asar: None,
+        exe_path: None,
+        explicit_app_version: None,
+    };
+
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    );
+    coord
+        .path_guard
+        .set_detected_installations(vec![claude_target.clone(), ag_target.clone()])
+        .unwrap();
+
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+
+    // A. Claude.app localize -> binary Info.plist & both Electron Framework slots updated cleanly!
+    let c_loc1 = coord
+        .execute_guarded_claude_localize(
+            &claude_target,
+            &ClaudeLocalizeOptions::default(),
+            "tx-mac-claude-1",
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(c_loc1.total_stats.replaced_count, 2);
+
+    let patched_plist_bytes = fs::read(&claude_plist).unwrap();
+    assert!(
+        patched_plist_bytes.starts_with(b"bplist"),
+        "binary Info.plist encoding must be preserved"
+    );
+    let patched_entries = plist_integrity_entries(&patched_plist_bytes)
+        .unwrap()
+        .unwrap();
+    let expected_new_p = parse_asar_file(&claude_primary).unwrap().header_sha256();
+    let expected_new_s = parse_asar_file(&claude_secondary).unwrap().header_sha256();
+    assert_eq!(patched_entries["Resources/app.asar"].1, expected_new_p);
+    assert_eq!(patched_entries["Resources/ion-dist.asar"].1, expected_new_s);
+
+    let patched_fw_bytes = fs::read(&claude_fw).unwrap();
+    assert_eq!(patched_fw_bytes.len(), orig_fw_bytes.len());
+    let expected_fw_digest = compute_macos_integrity_dictionary_digest(&patched_entries);
+    let active_digests = read_electron_framework_active_digests(&patched_fw_bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(active_digests, vec![expected_fw_digest, expected_fw_digest]);
+
+    // Idempotent second localize performs zero rewrites!
+    let c_patched_snap = snapshot_dir_sha256(&claude_app, false).unwrap();
+    let c_loc2 = coord
+        .execute_guarded_claude_localize(
+            &claude_target,
+            &ClaudeLocalizeOptions::default(),
+            "tx-mac-claude-2",
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(c_loc2.patch.replaced_count, 0);
+    assert_eq!(
+        c_patched_snap,
+        snapshot_dir_sha256(&claude_app, false).unwrap()
+    );
+
+    // Restore returns EVERY file in Claude.app 100% byte-identical!
+    coord
+        .execute_guarded_claude_restore(
+            &claude_target,
+            "tx-mac-claude-rst",
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(
+        claude_orig_snap,
+        snapshot_dir_sha256(&claude_app, false).unwrap(),
+        "macOS Claude.app restore must be 100% byte-identical including binary Info.plist and Electron Framework"
+    );
+
+    // B. Antigravity.app localize -> updates app.asar + binary Info.plist while keeping Framework untouched!
+    coord
+        .execute_guarded_antigravity_localize(
+            &ag_target,
+            &AntigravityLocalizeOptions {
+                clear_caches: false,
+                ..AntigravityLocalizeOptions::default()
+            },
+            "tx-mac-ag-1",
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(&ag_fw).unwrap(),
+        b"UNTOUCHED-ANTIGRAVITY-MACOS-FRAMEWORK"
+    );
+    let ag_plist_after = fs::read(&ag_plist).unwrap();
+    assert!(ag_plist_after.starts_with(b"bplist"));
+    let ag_entries_after = plist_integrity_entries(&ag_plist_after).unwrap().unwrap();
+    assert_eq!(
+        ag_entries_after["Resources/app.asar"].1,
+        parse_asar_file(&ag_primary).unwrap().header_sha256()
+    );
+
+    coord
+        .execute_guarded_antigravity_restore(
+            &ag_target,
+            "tx-mac-ag-rst",
+            false,
+            None,
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(
+        ag_orig_snap,
+        snapshot_dir_sha256(&ag_app, false).unwrap(),
+        "macOS Antigravity.app restore must be 100% byte-identical"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m23_antigravity_passes_read_only_exe_to_signature_verifier_without_mutating_binary() {
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingExeSig {
+        seen_exes: Arc<Mutex<Vec<Option<PathBuf>>>>,
+    }
+    impl SignatureVerifier for RecordingExeSig {
+        fn verify_installation(
+            &self,
+            _install_root: &Path,
+            exe_path: Option<&Path>,
+        ) -> CodeSignatureStatus {
+            self.seen_exes
+                .lock()
+                .unwrap()
+                .push(exe_path.map(Path::to_path_buf));
+            if exe_path.is_some_and(|p| p.is_file()) {
+                CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "Antigravity Official Test".into(),
+                }
+            } else {
+                CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+    }
+
+    let base = temp_case_dir("ag_readonly_sig");
+    let app_root = base.join("Antigravity");
+    let (target, exe_path) = build_antigravity_fixture(&app_root);
+    assert!(target.exe_path.is_none());
+    let orig_exe = fs::read(&exe_path).unwrap();
+
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    );
+    coord
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sig = RecordingExeSig {
+        seen_exes: Arc::clone(&seen),
+    };
+    let stopped = StaticProbe(vec![]);
+
+    let cls = coord.inspect_baseline(&target, &sig).unwrap();
+    assert_eq!(
+        cls.state,
+        electron_state::InstallBaselineState::VerifiedOfficialBaseline
+    );
+
+    let res = coord
+        .execute_guarded_antigravity_localize(
+            &target,
+            &AntigravityLocalizeOptions {
+                clear_caches: false,
+                ..AntigravityLocalizeOptions::default()
+            },
+            "tx-ag-verified-sig",
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(
+        res.patch.baseline_provenance,
+        electron_state::BaselineProvenance::VerifiedOfficialBaseline
+    );
+    // Antigravity.exe remained 100% untouched AND was passed read-only to the verifier!
+    assert_eq!(fs::read(&exe_path).unwrap(), orig_exe);
+    let recorded = seen.lock().unwrap();
+    assert!(!recorded.is_empty());
+    let canon_exe = fs::canonicalize(&exe_path).unwrap();
+    assert!(
+        recorded
+            .iter()
+            .all(|p| p.as_deref().and_then(|x| fs::canonicalize(x).ok()) == Some(canon_exe.clone())),
+        "expected read-only Antigravity.exe to be passed on every signature check, got: {:?}",
+        *recorded
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

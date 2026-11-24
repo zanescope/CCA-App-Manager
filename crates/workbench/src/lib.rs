@@ -40,7 +40,8 @@ pub use installer::{
     OWNED_FILES_MANIFEST_NAME,
 };
 pub use operation_guard::{
-    classify_error_code, ActiveOperationSnapshot, OperationPhase, OperationStateTracker, QuitPolicy,
+    classify_error_code, ActiveOperationSnapshot, IpcError, OperationPhase, OperationStateTracker,
+    QuitPolicy,
 };
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
 pub use tx_engine::{AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal};

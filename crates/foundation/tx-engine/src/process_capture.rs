@@ -10,8 +10,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,7 +20,7 @@ const DEFAULT_MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_BYTES: usize = 512 * 1024;
 const DEFAULT_TOTAL_TIMEOUT_SECS: u64 = 30;
 const READ_CHUNK_SIZE: usize = 8192;
-const POST_KILL_DRAIN_GRACE_MS: u64 = 500;
+const POST_KILL_DRAIN_GRACE_MAX_MS: u64 = 150;
 
 #[derive(Debug, Error)]
 pub enum ProcessCaptureError {
@@ -104,21 +103,59 @@ impl ProcessCaptureOutput {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct StreamCapture {
     bytes: Vec<u8>,
     truncated: bool,
     total_bytes: usize,
+    eof: bool,
+}
+
+#[derive(Clone)]
+struct SharedPipeState {
+    inner: Arc<(Mutex<StreamCapture>, Condvar)>,
+}
+
+impl SharedPipeState {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(StreamCapture::default()), Condvar::new())),
+        }
+    }
+
+    fn wait_until(&self, deadline: Instant) -> StreamCapture {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !guard.eof {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, wait_res) = match cvar.wait_timeout(guard, remaining) {
+                Ok(v) => v,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        guard.clone()
+    }
 }
 
 fn spawn_pipe_drainer<R: Read + Send + 'static>(
     mut reader: R,
     max_bytes: usize,
     last_activity: Arc<Mutex<Instant>>,
-) -> Receiver<StreamCapture> {
-    let (tx, rx) = mpsc::channel();
+) -> SharedPipeState {
+    let state = SharedPipeState::new();
+    let shared = state.clone();
     thread::spawn(move || {
-        let mut capture = StreamCapture::default();
         let mut chunk = [0u8; READ_CHUNK_SIZE];
         loop {
             match reader.read(&mut chunk) {
@@ -127,6 +164,11 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
                     if let Ok(mut ts) = last_activity.lock() {
                         *ts = Instant::now();
                     }
+                    let (lock, _) = &*shared.inner;
+                    let mut capture = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
                     capture.total_bytes = capture.total_bytes.saturating_add(n);
                     let remaining = max_bytes.saturating_sub(capture.bytes.len());
                     if remaining > 0 {
@@ -143,13 +185,36 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        let _ = tx.send(capture);
+        let (lock, cvar) = &*shared.inner;
+        let mut capture = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        capture.eof = true;
+        cvar.notify_all();
     });
-    rx
+    state
 }
 
-fn collect_drainer_gracefully(rx: Receiver<StreamCapture>, grace: Duration) -> StreamCapture {
-    rx.recv_timeout(grace).unwrap_or_default()
+fn wait_for_pipes_until(
+    stdout: Option<&SharedPipeState>,
+    stderr: Option<&SharedPipeState>,
+    deadline: Instant,
+) -> (StreamCapture, StreamCapture, bool) {
+    let out = stdout
+        .map(|s| s.wait_until(deadline))
+        .unwrap_or(StreamCapture {
+            eof: true,
+            ..StreamCapture::default()
+        });
+    let err = stderr
+        .map(|s| s.wait_until(deadline))
+        .unwrap_or(StreamCapture {
+            eof: true,
+            ..StreamCapture::default()
+        });
+    let all_eof = out.eof && err.eof;
+    (out, err, all_eof)
 }
 
 /// Spawn `cmd` with piped stdout/stderr, continuously drain both pipes on concurrent threads
@@ -162,33 +227,35 @@ pub fn run_command_captured(
     let mut child = cmd.spawn().map_err(ProcessCaptureError::SpawnFailed)?;
 
     let started = Instant::now();
+    let total_deadline = started + cfg.total_timeout;
     let last_activity = Arc::new(Mutex::new(started));
 
-    let stdout_rx = child
+    let stdout_pipe = child
         .stdout
         .take()
         .map(|pipe| spawn_pipe_drainer(pipe, cfg.max_stdout_bytes, Arc::clone(&last_activity)));
-    let stderr_rx = child
+    let stderr_pipe = child
         .stderr
         .take()
         .map(|pipe| spawn_pipe_drainer(pipe, cfg.max_stderr_bytes, Arc::clone(&last_activity)));
 
     let poll_step = cfg.poll_interval.max(Duration::from_millis(5));
+    let kill_drain_grace = Duration::from_millis(
+        ((cfg.total_timeout.as_millis() as u64) / 4).clamp(25, POST_KILL_DRAIN_GRACE_MAX_MS),
+    );
     let exit_status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 let now = Instant::now();
-                if now.saturating_duration_since(started) >= cfg.total_timeout {
+                if now >= total_deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let grace = Duration::from_millis(POST_KILL_DRAIN_GRACE_MS);
-                    let out = stdout_rx
-                        .map(|rx| collect_drainer_gracefully(rx, grace))
-                        .unwrap_or_default();
-                    let err = stderr_rx
-                        .map(|rx| collect_drainer_gracefully(rx, grace))
-                        .unwrap_or_default();
+                    let (out, err, _) = wait_for_pipes_until(
+                        stdout_pipe.as_ref(),
+                        stderr_pipe.as_ref(),
+                        Instant::now() + kill_drain_grace,
+                    );
                     return Err(ProcessCaptureError::TimedOut {
                         timeout_ms: cfg.total_timeout.as_millis() as u64,
                         stdout: decode_process_output(&out.bytes),
@@ -203,13 +270,11 @@ pub fn run_command_captured(
                     if idle >= stall {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let grace = Duration::from_millis(POST_KILL_DRAIN_GRACE_MS);
-                        let out = stdout_rx
-                            .map(|rx| collect_drainer_gracefully(rx, grace))
-                            .unwrap_or_default();
-                        let err = stderr_rx
-                            .map(|rx| collect_drainer_gracefully(rx, grace))
-                            .unwrap_or_default();
+                        let (out, err, _) = wait_for_pipes_until(
+                            stdout_pipe.as_ref(),
+                            stderr_pipe.as_ref(),
+                            Instant::now() + kill_drain_grace,
+                        );
                         return Err(ProcessCaptureError::Stalled {
                             stall_ms: stall.as_millis() as u64,
                             stdout: decode_process_output(&out.bytes),
@@ -227,19 +292,17 @@ pub fn run_command_captured(
         }
     };
 
-    // Wait bounded grace for reader threads to flush final pipe bytes after process exit
-    // (protects against rare Windows grandchild handle inheritance hanging forever).
-    let remaining_grace = cfg
-        .total_timeout
-        .saturating_sub(started.elapsed())
-        .max(Duration::from_millis(POST_KILL_DRAIN_GRACE_MS))
-        .min(Duration::from_secs(5));
-    let out = stdout_rx
-        .map(|rx| collect_drainer_gracefully(rx, remaining_grace))
-        .unwrap_or_default();
-    let err = stderr_rx
-        .map(|rx| collect_drainer_gracefully(rx, remaining_grace))
-        .unwrap_or_default();
+    // Wait strictly up to the shared `total_deadline` (never extending past `cfg.total_timeout`
+    // and never discarding already-captured bytes if a grandchild keeps an inherited pipe open).
+    let (out, err, all_eof) =
+        wait_for_pipes_until(stdout_pipe.as_ref(), stderr_pipe.as_ref(), total_deadline);
+    if !all_eof {
+        return Err(ProcessCaptureError::TimedOut {
+            timeout_ms: cfg.total_timeout.as_millis() as u64,
+            stdout: decode_process_output(&out.bytes),
+            stderr: decode_process_output(&err.bytes),
+        });
+    }
 
     Ok(ProcessCaptureOutput {
         exit_code: exit_status.code(),
@@ -366,6 +429,32 @@ mod tests {
             "utf8-output" => {
                 print!("你好 UTF-8 输出");
             }
+            "exit-with-grandchild" => {
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(b"LINE_ONE_BEFORE_EXIT\nLINE_TWO_BEFORE_EXIT\n")
+                    .unwrap();
+                stdout.flush().unwrap();
+                // Spawn a short-lived grandchild that inherits stdout/stderr pipes and holds them
+                // open past the caller's 350ms total timeout before exiting cleanly.
+                let mut grandchild =
+                    Command::new(std::env::current_exe().expect("resolve current test exe"));
+                grandchild
+                    .args([
+                        "--exact",
+                        "process_capture::tests::child_process_capture_helper",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env("CCA_CAPTURE_TEST_MODE", "grandchild-hold-pipe")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                let _ = grandchild.spawn().expect("spawn grandchild holding pipes");
+            }
+            "grandchild-hold-pipe" => {
+                thread::sleep(Duration::from_millis(1400));
+            }
             _ => {}
         }
     }
@@ -420,6 +509,31 @@ mod tests {
             .with_stall_timeout(Duration::from_millis(250));
         let err2 = run_command_captured(&mut cmd2, &cfg2).expect_err("silent child must stall");
         assert!(matches!(err2, ProcessCaptureError::Stalled { .. }));
+    }
+
+    #[test]
+    fn parent_exit_with_grandchild_holding_pipe_respects_total_timeout_and_preserves_output() {
+        let mut cmd = helper_command("exit-with-grandchild");
+        let cfg = ProcessCaptureConfig::default().with_total_timeout(Duration::from_millis(350));
+        let started = Instant::now();
+        let err = run_command_captured(&mut cmd, &cfg)
+            .expect_err("grandchild holding pipe past total_timeout must report TimedOut");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(950),
+            "total_timeout=350ms was exceeded dramatically (elapsed {:?})",
+            elapsed
+        );
+        match err {
+            ProcessCaptureError::TimedOut { stdout, .. } => {
+                assert!(
+                    stdout.contains("LINE_ONE_BEFORE_EXIT")
+                        && stdout.contains("LINE_TWO_BEFORE_EXIT"),
+                    "bytes written by exited parent must NEVER be discarded on drain timeout; got stdout={stdout:?}"
+                );
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
     }
 
     #[test]

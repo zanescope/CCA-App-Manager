@@ -192,9 +192,29 @@ fn prev_allows_regex(prev: Option<&SimpleTok>) -> bool {
     }
 }
 
+fn is_expr_prefix_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "case"
+            | "throw"
+            | "in"
+            | "of"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "await"
+            | "yield"
+            | "else"
+            | "do"
+    )
+}
+
 fn should_skip_by_context(history: &[SimpleTok], next_non_ws: Option<u8>) -> bool {
     let last = history.last();
     let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
+    let prev2 = history.len().checked_sub(3).and_then(|i| history.get(i));
 
     // Skip `import "..."`, `from "..."`, `case "..."`, `export ... from "..."`.
     if let Some(l) = last {
@@ -216,6 +236,20 @@ fn should_skip_by_context(history: &[SimpleTok], next_non_ws: Option<u8>) -> boo
         }
     }
 
+    // Skip computed property subscripts `items["Quit Codex"]`.
+    if let (Some(l), Some(p)) = (last, prev) {
+        if l.kind == TokKind::Punct && l.text == "[" {
+            let is_member_subscript = match p.kind {
+                TokKind::Ident => !is_expr_prefix_keyword(&p.text),
+                TokKind::Literal => true,
+                TokKind::Punct => matches!(p.text.as_str(), ")" | "]" | "}"),
+            };
+            if is_member_subscript {
+                return true;
+            }
+        }
+    }
+
     // Skip equality/inequality logic comparisons (`x === "Quit Codex"`, `role !== "New Thread"`).
     if let Some(l) = last {
         if l.kind == TokKind::Punct && matches!(l.text.as_str(), "===" | "!==" | "==" | "!=") {
@@ -223,12 +257,24 @@ fn should_skip_by_context(history: &[SimpleTok], next_non_ws: Option<u8>) -> boo
         }
     }
 
-    // Skip structural property assignments like `{ role: "...", icon: "...", type: "..." }`.
+    // Skip structural property assignments — both unquoted (`role: "..."`) and quoted (`"role": "..."`).
     if let (Some(l), Some(p)) = (last, prev) {
         if l.kind == TokKind::Punct
             && matches!(l.text.as_str(), ":" | "=")
-            && p.kind == TokKind::Ident
+            && matches!(p.kind, TokKind::Ident | TokKind::Literal)
             && is_structural_property_name(&p.text)
+        {
+            return true;
+        }
+    }
+
+    if let (Some(l), Some(p), Some(p2)) = (last, prev, prev2) {
+        if l.kind == TokKind::Punct
+            && l.text == "="
+            && p.kind == TokKind::Punct
+            && p.text == "]"
+            && p2.kind == TokKind::Literal
+            && is_structural_property_name(&p2.text)
         {
             return true;
         }
@@ -448,9 +494,13 @@ pub fn patch_js_menu_literals(
 
             let raw_slice = &source[start..i];
             let mut replaced = false;
+            let mut decoded_for_history = String::new();
             if closed && !has_interpolation && raw_slice.len() >= 2 {
                 let inner = &raw_slice[1..raw_slice.len() - 1];
                 if let Some(decoded) = decode_simple_js_string(inner) {
+                    if decoded.len() <= 64 {
+                        decoded_for_history = decoded.clone();
+                    }
                     if let Some(translation) = dictionary.get(&decoded) {
                         let next_sig = peek_next_non_ws_non_comment(bytes, i);
                         let is_protected = is_pure_lowercase_identifier(&decoded)
@@ -474,7 +524,7 @@ pub fn patch_js_menu_literals(
             if !replaced {
                 out.push_str(raw_slice);
             }
-            push_tok(&mut history, TokKind::Literal, "\"\"".into());
+            push_tok(&mut history, TokKind::Literal, decoded_for_history);
             continue;
         }
 

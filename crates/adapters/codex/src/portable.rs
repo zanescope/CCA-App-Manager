@@ -91,14 +91,177 @@ pub fn resolve_codex_payload_root(source_root: &Path) -> Result<PathBuf> {
     )))
 }
 
-pub fn find_codex_exe(root: &Path) -> Option<PathBuf> {
-    for name in ["Codex.exe", "codex.exe", "ChatGPT.exe"] {
-        let candidate = root.join(name);
-        if candidate.is_file() && !crate::launch::is_portable_launcher_wrapper(&candidate) {
-            return Some(candidate);
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & 0x400 != 0
+            }
+            #[cfg(not(windows))]
+            {
+                meta.file_type().is_symlink()
+            }
         }
+        Err(_) => false,
+    }
+}
+
+fn xml_attr_value<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let mut from = 0usize;
+    while let Some(rel) = tag[from..].find(&needle) {
+        let pos = from + rel;
+        let ok = pos == 0
+            || tag.as_bytes()[pos - 1].is_ascii_whitespace()
+            || tag.as_bytes()[pos - 1] == b'<';
+        if ok {
+            let start = pos + needle.len();
+            let end = tag[start..].find('"')? + start;
+            return Some(&tag[start..end]);
+        }
+        from = pos + 1;
     }
     None
+}
+
+/// Extract the primary `<Application Executable="..."/>` path from an MSIX `AppxManifest.xml`,
+/// preferring `Id="App"` over auxiliary helper executables (`CodexChromeNativeHost`,
+/// `CodexCoreCommandRunner`, etc.). Rejects path traversal and absolute paths.
+pub fn parse_appx_manifest_main_executable(manifest_xml: &str) -> Option<PathBuf> {
+    let mut app_id_exec: Option<PathBuf> = None;
+    let mut fallback_exec: Option<PathBuf> = None;
+    let mut cursor = 0usize;
+
+    while let Some(rel) = manifest_xml[cursor..].find("<Application") {
+        let start = cursor + rel;
+        let after = start + "<Application".len();
+        if manifest_xml
+            .as_bytes()
+            .get(after)
+            .is_none_or(|b| !b.is_ascii_whitespace())
+        {
+            cursor = after;
+            continue;
+        }
+        let end = manifest_xml[start..].find('>')? + start;
+        let tag = &manifest_xml[start..=end];
+        cursor = end + 1;
+
+        let Some(raw_exec) = xml_attr_value(tag, "Executable") else {
+            continue;
+        };
+        let normalized = raw_exec.trim().replace('\\', "/");
+        if normalized.is_empty() || normalized.starts_with('/') || normalized.contains(':') {
+            continue;
+        }
+        let mut safe = PathBuf::new();
+        let mut valid = true;
+        for seg in normalized.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                valid = false;
+                break;
+            }
+            safe.push(seg);
+        }
+        if !valid {
+            continue;
+        }
+        let is_main_id = xml_attr_value(tag, "Id").is_some_and(|id| id.eq_ignore_ascii_case("App"));
+        if is_main_id {
+            app_id_exec = Some(safe);
+            break;
+        }
+        let lower = normalized.to_ascii_lowercase();
+        if fallback_exec.is_none()
+            && !lower.contains("/resources/")
+            && (lower.ends_with("chatgpt.exe") || lower.ends_with("codex.exe"))
+        {
+            fallback_exec = Some(safe);
+        }
+    }
+
+    app_id_exec.or(fallback_exec)
+}
+
+fn validate_candidate_exe_within(base: &Path, candidate: &Path) -> Option<PathBuf> {
+    if !candidate.is_file() || is_symlink_or_reparse(candidate) {
+        return None;
+    }
+    let canon_base = base.canonicalize().ok()?;
+    let canon_exe = candidate.canonicalize().ok()?;
+    if !canon_exe.starts_with(&canon_base) {
+        return None;
+    }
+    if crate::launch::is_portable_launcher_wrapper(&canon_exe) {
+        return None;
+    }
+    Some(candidate.to_path_buf())
+}
+
+/// Authoritative Codex main GUI executable resolver shared across scanning, cloning, signature
+/// verification, and safe portable launch:
+/// 1. Honors MSIX `AppxManifest.xml` `<Application Id="App" Executable="..."/>` when present.
+/// 2. Otherwise searches `["ChatGPT.exe", "Codex.exe", "codex.exe"]` (skipping `.ccalnch`/`.camlnch`
+///    wrapper launchers and symlinks). When multiple candidates exist (e.g. dual-EXE layout with
+///    both `ChatGPT.exe` GUI and ~20 KB `Codex.exe` shim), prefers the binary whose embedded ASAR
+///    integrity slot matches `resources/app.asar`, then prefers `ChatGPT.exe` over `Codex.exe`.
+pub fn resolve_codex_main_exe(install_root: &Path, payload_root: &Path) -> Option<PathBuf> {
+    // 1. Check AppxManifest.xml at install_root (or payload_root).
+    for manifest_base in [install_root, payload_root] {
+        let manifest_path = manifest_base.join("AppxManifest.xml");
+        if manifest_path.is_file() && !is_symlink_or_reparse(&manifest_path) {
+            if let Ok(xml) = fs::read_to_string(&manifest_path) {
+                if let Some(rel_exec) = parse_appx_manifest_main_executable(&xml) {
+                    let candidate = manifest_base.join(&rel_exec);
+                    if let Some(valid) = validate_candidate_exe_within(manifest_base, &candidate) {
+                        return Some(valid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback candidate list: prefer ChatGPT.exe before Codex.exe (matching 26.915+ layout).
+    let mut candidates = Vec::new();
+    for name in ["ChatGPT.exe", "Codex.exe", "codex.exe"] {
+        let candidate = payload_root.join(name);
+        if let Some(valid) = validate_candidate_exe_within(payload_root, &candidate) {
+            if !candidates
+                .iter()
+                .any(|c: &PathBuf| c.canonicalize().ok() == valid.canonicalize().ok())
+            {
+                candidates.push(valid);
+            }
+        }
+    }
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
+    }
+
+    // 3. When multiple candidates coexist (dual-EXE), prefer the binary carrying a valid embedded
+    //    `app.asar` header hash matching `payload_root/resources/app.asar`!
+    let asar_path = payload_root.join("resources").join("app.asar");
+    if let Ok(parsed) = parse_asar_file(&asar_path) {
+        let expected_hdr = parsed.header_sha256();
+        for cand in &candidates {
+            if let Ok(bytes) = fs::read(cand) {
+                if let Ok(embedded) = read_embedded_asar_hash_bytes(&bytes, "app.asar") {
+                    if embedded.eq_ignore_ascii_case(&expected_hdr) {
+                        return Some(cand.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.into_iter().next()
+}
+
+pub fn find_codex_exe(root: &Path) -> Option<PathBuf> {
+    let payload = resolve_codex_payload_root(root).unwrap_or_else(|_| root.to_path_buf());
+    resolve_codex_main_exe(root, &payload)
 }
 
 /// Verify a Codex source installation before creating a portable copy:
@@ -125,9 +288,10 @@ pub fn validate_codex_portable_source(source_root: &Path) -> Result<ValidatedCod
     let unpacked_tree_digest = compute_unpacked_tree_digest(&src_asar)?;
     let requires_bundled_cli = crate::launch::detect_app_contained_core_in_parsed(&parsed_src);
 
-    let exe_path = find_codex_exe(&payload_root).ok_or_else(|| {
+    let exe_path = resolve_codex_main_exe(&canonical_source, &payload_root).ok_or_else(|| {
         CodexError::InvalidPortableSource(
-            "源安装目录缺少可启动的 Codex.exe，复制后的便携副本无法启动，已拒绝复制。".into(),
+            "源安装目录缺少可启动的 Codex.exe / ChatGPT.exe 主程序，复制后的便携副本无法启动，已拒绝复制。"
+                .into(),
         )
     })?;
     let exe_bytes = fs::read(&exe_path)?;
@@ -184,9 +348,9 @@ pub fn verify_codex_portable_destination(
         ));
     }
 
-    let exe_path = find_codex_exe(dest_root).ok_or_else(|| {
+    let exe_path = resolve_codex_main_exe(dest_root, dest_root).ok_or_else(|| {
         CodexError::InvalidPortableDestination(
-            "便携副本缺少可启动的 Codex.exe，已判定校验失败。".into(),
+            "便携副本缺少可启动的 Codex.exe / ChatGPT.exe 主程序，已判定校验失败。".into(),
         )
     })?;
     let exe_bytes = fs::read(&exe_path)?;

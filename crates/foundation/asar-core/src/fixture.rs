@@ -175,6 +175,34 @@ pub fn build_synthetic_electron_exe(slots: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
+/// Build a synthetic binary (`bplist00`) macOS `Info.plist` containing `CFBundleIdentifier` and
+/// `ElectronAsarIntegrity` SHA-256 entries for deterministic cross-platform `.app` bundle tests.
+pub fn build_binary_info_plist(bundle_id: &str, integrity_pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut integrity_dict = plist::Dictionary::new();
+    for (rel, hash) in integrity_pairs {
+        let entry = plist::Dictionary::from_iter([
+            ("algorithm", plist::Value::String("SHA256".into())),
+            ("hash", plist::Value::String((*hash).to_string())),
+        ]);
+        integrity_dict.insert((*rel).to_string(), plist::Value::Dictionary(entry));
+    }
+    let root = plist::Dictionary::from_iter([
+        (
+            "CFBundleIdentifier",
+            plist::Value::String(bundle_id.to_string()),
+        ),
+        (
+            "ElectronAsarIntegrity",
+            plist::Value::Dictionary(integrity_dict),
+        ),
+    ]);
+    let mut out = Vec::new();
+    plist::Value::Dictionary(root)
+        .to_writer_binary(&mut out)
+        .expect("encode synthetic binary Info.plist");
+    out
+}
+
 /// Recursively compute SHA-256 hashes of every file under `root` for byte-exact golden assertions.
 pub fn snapshot_dir_sha256(
     root: &Path,

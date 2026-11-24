@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { formatFailureBanner } from "../../shared/errorCopy";
 import {
   AuditRecord,
   collectDiagnostics,
@@ -44,7 +45,7 @@ export function useAuditLogs({ onStatus: setStatusMessage }: AuditDependencies) 
           : `已导出${modeLabel}（${json.length} 字符），可在下方折叠框中复制。`,
       );
     } catch (err) {
-      setStatusMessage(`导出审计日志失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("导出审计日志失败", err));
     }
   }
 
@@ -59,7 +60,7 @@ export function useAuditLogs({ onStatus: setStatusMessage }: AuditDependencies) 
           : `已生成隐私安全诊断包（${json.length} 字符），可在下方折叠框中复制。`,
       );
     } catch (err) {
-      setStatusMessage(`生成诊断包失败：${String(err)}`);
+      setStatusMessage(formatFailureBanner("生成诊断包失败", err));
     }
   }
 

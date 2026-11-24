@@ -192,6 +192,84 @@ pub fn sync_macos_plist_asar_hash(
     Ok((updated, true))
 }
 
+/// Read `CFBundleIdentifier` from either an XML or binary (`bplist00`) macOS `Info.plist`.
+pub fn read_macos_plist_bundle_id(bytes: &[u8]) -> Result<Option<String>> {
+    let plist = plist::Value::from_reader(std::io::Cursor::new(bytes))
+        .map_err(|e| AsarError::InvalidArchive(format!("invalid Info.plist: {e}")))?;
+    let dict = plist
+        .as_dictionary()
+        .ok_or_else(|| AsarError::InvalidArchive("Info.plist must be a dictionary".into()))?;
+    Ok(dict
+        .get("CFBundleIdentifier")
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
+}
+
+/// Update one or more `ElectronAsarIntegrity` SHA-256 entries inside either a binary (`bplist00`)
+/// or XML macOS `Info.plist`, preserving the original file encoding and returning both the new
+/// plist bytes and the updated integrity dictionary (ready for `Electron Framework` digest sync).
+pub fn sync_macos_plist_bytes_asar_integrity(
+    bytes: &[u8],
+    updates: &BTreeMap<String, String>,
+) -> Result<(Vec<u8>, BTreeMap<String, (String, String)>)> {
+    if updates.is_empty() {
+        let entries = plist_integrity_entries(bytes)?.unwrap_or_default();
+        return Ok((bytes.to_vec(), entries));
+    }
+    for hash in updates.values() {
+        validate_sha256_hex(hash)?;
+    }
+
+    if bytes.starts_with(b"bplist") {
+        let mut root = plist::Value::from_reader(std::io::Cursor::new(bytes))
+            .map_err(|e| AsarError::InvalidArchive(format!("invalid binary Info.plist: {e}")))?;
+        let dict = root
+            .as_dictionary_mut()
+            .ok_or_else(|| AsarError::InvalidArchive("Info.plist must be a dictionary".into()))?;
+        let integrity = dict
+            .get_mut("ElectronAsarIntegrity")
+            .and_then(plist::Value::as_dictionary_mut)
+            .ok_or_else(|| AsarError::IntegrityMarkerNotFound("ElectronAsarIntegrity".into()))?;
+        for (rel_key, new_hash) in updates {
+            let entry = integrity
+                .get_mut(rel_key)
+                .and_then(plist::Value::as_dictionary_mut)
+                .ok_or_else(|| AsarError::IntegrityMarkerNotFound(rel_key.clone()))?;
+            let algo = entry.get("algorithm").and_then(plist::Value::as_string);
+            if algo != Some("SHA256") {
+                return Err(AsarError::InvalidArchive(format!(
+                    "unknown digest algorithm for {rel_key}"
+                )));
+            }
+            entry.insert(
+                "hash".into(),
+                plist::Value::String(new_hash.to_ascii_lowercase()),
+            );
+        }
+        let mut out = Vec::new();
+        root.to_writer_binary(&mut out).map_err(|e| {
+            AsarError::InvalidArchive(format!("failed to encode binary Info.plist: {e}"))
+        })?;
+        let verified = plist_integrity_entries(&out)?
+            .ok_or_else(|| AsarError::IntegrityMarkerNotFound("ElectronAsarIntegrity".into()))?;
+        return Ok((out, verified));
+    }
+
+    let xml = std::str::from_utf8(bytes)
+        .map_err(|_| AsarError::InvalidArchive("XML Info.plist is not valid UTF-8".into()))?;
+    let mut working = xml.to_string();
+    for (rel_key, new_hash) in updates {
+        let (next, _) = sync_macos_plist_asar_hash(&working, rel_key, new_hash)?;
+        working = next;
+    }
+    let out = working.into_bytes();
+    let verified = plist_integrity_entries(&out)?
+        .ok_or_else(|| AsarError::IntegrityMarkerNotFound("ElectronAsarIntegrity".into()))?;
+    Ok((out, verified))
+}
+
 /// Decode the integrity dictionary with the same property-list semantics for XML and binary plists.
 pub fn plist_integrity_entries(bytes: &[u8]) -> Result<Option<BTreeMap<String, (String, String)>>> {
     let plist = plist::Value::from_reader(std::io::Cursor::new(bytes))
@@ -253,6 +331,59 @@ pub fn compute_macos_integrity_dictionary_digest(
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&out);
     digest
+}
+
+/// Read all active (`used == 1`) 66-byte `IntegrityDictionaryDigestSlot` 32-byte digests from a
+/// macOS `Electron Framework` binary (across all Mach-O slices). Returns `Ok(None)` when the
+/// sentinel is absent or every slot is unused (`used == 0`, fail-open in Electron).
+pub fn read_electron_framework_active_digests(
+    framework_bytes: &[u8],
+) -> Result<Option<Vec<[u8; 32]>>> {
+    let sentinel = ELECTRON_37_MACOS_SENTINEL.as_bytes();
+    let mut cursor = 0usize;
+    let mut active = Vec::new();
+    while cursor + sentinel.len() <= framework_bytes.len() {
+        let Some(rel_pos) = framework_bytes[cursor..]
+            .windows(sentinel.len())
+            .position(|w| w == sentinel)
+        else {
+            break;
+        };
+        let pos = cursor + rel_pos;
+        if pos + ELECTRON_MACOS_DIGEST_SLOT_LEN > framework_bytes.len() {
+            return Err(AsarError::InvalidArchive(
+                "Electron Framework IntegrityDictionaryDigestSlot truncated at EOF".into(),
+            ));
+        }
+        let used = framework_bytes[pos + SLOT_OFFSET_USED];
+        let version = framework_bytes[pos + SLOT_OFFSET_VERSION];
+        match used {
+            0 => {}
+            1 => {
+                if version != SUPPORTED_DIGEST_SLOT_VERSION {
+                    return Err(AsarError::InvalidArchive(format!(
+                        "unsupported Electron IntegrityDictionaryDigestSlot version {version} (expected {SUPPORTED_DIGEST_SLOT_VERSION})"
+                    )));
+                }
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(
+                    &framework_bytes[pos + SLOT_OFFSET_DIGEST_START..pos + SLOT_OFFSET_DIGEST_END],
+                );
+                active.push(digest);
+            }
+            other => {
+                return Err(AsarError::InvalidArchive(format!(
+                    "unexpected IntegrityDictionaryDigestSlot.used byte {other:#x}"
+                )));
+            }
+        }
+        cursor = pos + ELECTRON_MACOS_DIGEST_SLOT_LEN;
+    }
+    if active.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(active))
+    }
 }
 
 /// Update Electron's 66-byte `IntegrityDictionaryDigestSlot` inside macOS `Electron Framework`

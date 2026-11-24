@@ -28,11 +28,21 @@ const DEFAULT_CONTENT_SKIP_SELECTORS: &[&str] = &[
     "samp",
     "textarea",
     "input",
+    "[contenteditable='']",
     "[contenteditable='true']",
+    "[contenteditable='plaintext-only']",
+    "[contenteditable]:not([contenteditable='false'])",
+    "[role='textbox']",
     ".monaco-editor",
     ".xterm",
     ".cm-editor",
     "[data-message-content]",
+    "[data-message-id]",
+    "[data-message-role]",
+    ".message-content",
+    ".chat-message",
+    ".prose",
+    ".markdown-body",
     "[data-file-tree]",
     "[data-breadcrumb]",
     "[data-cca-no-i18n]",
@@ -111,6 +121,17 @@ pub fn render_antigravity_i18n_runtime(
       while (cur) {{
         if (cur.nodeType === 1) {{
           try {{
+            if (cur.isContentEditable === true) return true;
+            if (typeof cur.getAttribute === "function") {{
+              const ce = cur.getAttribute("contenteditable");
+              if (ce !== null && String(ce).trim().toLowerCase() !== "false") {{
+                return true;
+              }}
+              const role = cur.getAttribute("role");
+              if (role && String(role).trim().toLowerCase() === "textbox") {{
+                return true;
+              }}
+            }}
             if (SKIP_QUERY && typeof cur.closest === "function" && cur.closest(SKIP_QUERY)) {{
               return true;
             }}
@@ -145,7 +166,11 @@ pub fn render_antigravity_i18n_runtime(
     }}
 
     function applyTextNode(node) {{
-      if (!node || !node.parentElement || isSkippedElement(node.parentElement)) return;
+      if (!node || !node.parentNode) return;
+      // Direct text children of an open ShadowRoot have `parentElement === null` and
+      // `parentNode.host` pointing to the host element; check the host/parent skip chain!
+      const ownerEl = node.parentElement || (node.parentNode && node.parentNode.host) || null;
+      if (ownerEl && isSkippedElement(ownerEl)) return;
       const next = translateValue(node.nodeValue);
       if (next !== null && next !== node.nodeValue) {{
         node.nodeValue = next;
@@ -294,8 +319,52 @@ fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)> {
     if candidates.is_empty() {
         return Err(AntigravityError::MissingPreloadEntrypoint);
     }
-    candidates.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-    let chosen = candidates.remove(0);
+    candidates.sort();
+
+    let chosen = if candidates.len() == 1 {
+        candidates.remove(0)
+    } else if let Some(root_preload) = candidates
+        .iter()
+        .find(|p| p.eq_ignore_ascii_case("preload.js"))
+        .cloned()
+    {
+        root_preload
+    } else {
+        // Disambiguate using `package.json` `"main"` entrypoint directory when multiple
+        // `preload.js` files exist; refuse to guess blindly if still ambiguous!
+        let main_dir = parsed
+            .read_entry_utf8("package.json")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|json| {
+                json.get("main")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().trim_start_matches("./").replace('\\', "/"))
+            })
+            .and_then(|main_rel| {
+                main_rel
+                    .rsplit_once('/')
+                    .map(|(dir, _)| dir.to_ascii_lowercase())
+            });
+        let matched: Vec<String> = if let Some(ref dir) = main_dir {
+            let expected = format!("{dir}/preload.js");
+            candidates
+                .iter()
+                .filter(|c| c.to_ascii_lowercase() == expected)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if matched.len() == 1 {
+            matched[0].clone()
+        } else {
+            return Err(AntigravityError::AmbiguousPreloadEntrypoints(
+                candidates.join(", "),
+            ));
+        }
+    };
+
     let source = parsed.read_entry_utf8(&chosen)?;
     Ok((chosen, source))
 }
@@ -426,5 +495,232 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, AntigravityError::CorruptSentinelBlock(_)));
+    }
+
+    #[test]
+    fn rejects_ambiguous_multiple_preload_entrypoints_and_disambiguates_via_package_main() {
+        let pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+
+        // Ambiguous: two sibling preload.js files with no root preload.js and no package.json main.
+        let mut ambiguous = AsarFixtureBuilder::new();
+        ambiguous
+            .add_text("alpha/preload.js", "console.log('alpha');")
+            .add_text("beta/preload.js", "console.log('beta');");
+        let (ambig_bytes, _) = ambiguous.build_bytes().unwrap();
+        let err = build_antigravity_asar_patch_plan(&ambig_bytes, &pack, BrandTitleMode::English)
+            .unwrap_err();
+        assert!(
+            matches!(err, AntigravityError::AmbiguousPreloadEntrypoints(_)),
+            "expected AmbiguousPreloadEntrypoints, got {err:?}"
+        );
+
+        // Disambiguated via package.json `"main": "beta/main.js"`.
+        let mut disambiguated = AsarFixtureBuilder::new();
+        disambiguated
+            .add_text(
+                "package.json",
+                r#"{"name":"antigravity","version":"1.2.3","main":"beta/main.js"}"#,
+            )
+            .add_text("alpha/preload.js", "console.log('alpha');")
+            .add_text("beta/preload.js", "console.log('beta');");
+        let (disambig_bytes, _) = disambiguated.build_bytes().unwrap();
+        let plan =
+            build_antigravity_asar_patch_plan(&disambig_bytes, &pack, BrandTitleMode::English)
+                .unwrap();
+        assert_eq!(plan.preload_entry_path, "beta/preload.js");
+    }
+
+    #[test]
+    fn injected_preload_script_runs_in_real_node_dom_with_shadow_root_contenteditable_and_chat_exclusions(
+    ) {
+        let pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+        let mut builder = AsarFixtureBuilder::new();
+        builder
+            .with_package_version("antigravity", "1.4.0")
+            .add_text("dist/preload.js", "/* orig preload */\n");
+        let (orig_bytes, _) = builder.build_bytes().unwrap();
+        let plan =
+            build_antigravity_asar_patch_plan(&orig_bytes, &pack, BrandTitleMode::English).unwrap();
+        let patched = asar_core::patch_asar_with_spec(orig_bytes, &plan.spec).unwrap();
+        let parsed = parse_asar_bytes(patched.bytes).unwrap();
+        let preload_js = parsed.read_entry_utf8("dist/preload.js").unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cca-ag-dom-node-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script_path = tmp.join("run_dom_test.mjs");
+
+        let harness = format!(
+            r#"import assert from "node:assert/strict";
+
+class MockNode {{
+  constructor(nodeType, tagName = null, attrs = {{}}) {{
+    this.nodeType = nodeType;
+    this.tagName = tagName ? tagName.toUpperCase() : null;
+    this.attrs = {{ ...attrs }};
+    this.childNodes = [];
+    this.parentNode = null;
+    this.parentElement = null;
+    this.shadowRoot = null;
+    this.host = null;
+    this.nodeValue = null;
+  }}
+  appendChild(child) {{
+    child.parentNode = this;
+    child.parentElement = this.nodeType === 1 ? this : null;
+    this.childNodes.push(child);
+    return child;
+  }}
+  getAttribute(name) {{
+    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+  }}
+  setAttribute(name, val) {{
+    this.attrs[name] = String(val);
+  }}
+  get isContentEditable() {{
+    const ce = this.getAttribute("contenteditable");
+    return ce !== null && String(ce).trim().toLowerCase() !== "false";
+  }}
+  getRootNode() {{
+    let cur = this;
+    while (cur.parentNode) cur = cur.parentNode;
+    return cur;
+  }}
+  matchesSingle(sel) {{
+    const s = sel.trim();
+    if (!s || this.nodeType !== 1) return false;
+    if (s.startsWith(".")) {{
+      const cls = (this.getAttribute("class") || "").split(/\s+/);
+      return cls.includes(s.slice(1));
+    }}
+    const attrEq = s.match(/^\[([a-zA-Z0-9_-]+)=['"]([^'"]*)['"]\]$/);
+    if (attrEq) {{
+      return this.getAttribute(attrEq[1]) === attrEq[2];
+    }}
+    const attrHas = s.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+    if (attrHas) {{
+      return this.getAttribute(attrHas[1]) !== null;
+    }}
+    if (s === "[contenteditable]:not([contenteditable='false'])") {{
+      const ce = this.getAttribute("contenteditable");
+      return ce !== null && ce !== "false";
+    }}
+    return this.tagName === s.toUpperCase();
+  }}
+  closest(query) {{
+    const selectors = query.split(",").map((x) => x.trim()).filter(Boolean);
+    let cur = this;
+    while (cur && cur.nodeType === 1) {{
+      if (selectors.some((sel) => cur.matchesSingle(sel))) return cur;
+      cur = cur.parentElement;
+    }}
+    return null;
+  }}
+  attachShadow() {{
+    const sr = new MockNode(11);
+    sr.host = this;
+    this.shadowRoot = sr;
+    return sr;
+  }}
+}}
+
+function text(val) {{
+  const n = new MockNode(3);
+  n.nodeValue = val;
+  return n;
+}}
+
+const root = new MockNode(1, "html");
+const uiButton = root.appendChild(new MockNode(1, "button", {{ title: "Agent Manager" }}));
+const uiText = uiButton.appendChild(text("Agent Manager"));
+
+// Direct Text node inside open ShadowRoot (parentElement === null, parentNode.host === hostEl)
+const uiHost = root.appendChild(new MockNode(1, "x-toolbar"));
+const uiShadow = uiHost.attachShadow();
+const shadowDirectText = uiShadow.appendChild(text("Agent Manager"));
+
+// Direct Text node inside open ShadowRoot whose host is a chat message container -> MUST stay untouched!
+const msgHost = root.appendChild(new MockNode(1, "x-msg", {{ "data-message-role": "assistant" }}));
+const msgShadow = msgHost.attachShadow();
+const msgShadowText = msgShadow.appendChild(text("Agent Manager"));
+
+// Bare `contenteditable=""` & `contenteditable="plaintext-only"` & `role="textbox"`
+const ceEmpty = root.appendChild(new MockNode(1, "div", {{ contenteditable: "" }}));
+const ceEmptyText = ceEmpty.appendChild(new MockNode(1, "span")).appendChild(text("Agent Manager"));
+
+const cePlain = root.appendChild(new MockNode(1, "div", {{ contenteditable: "plaintext-only" }}));
+const cePlainText = cePlain.appendChild(new MockNode(1, "span")).appendChild(text("Agent Manager"));
+
+const roleTextbox = root.appendChild(new MockNode(1, "div", {{ role: "textbox" }}));
+const roleTextboxText = roleTextbox.appendChild(new MockNode(1, "span")).appendChild(text("Agent Manager"));
+
+// Chat message / markdown containers
+const msgId = root.appendChild(new MockNode(1, "div", {{ "data-message-id": "m1" }}));
+const msgIdText = msgId.appendChild(new MockNode(1, "p")).appendChild(text("Agent Manager"));
+
+const chatMsg = root.appendChild(new MockNode(1, "div", {{ class: "chat-message prose" }}));
+const chatMsgText = chatMsg.appendChild(new MockNode(1, "p")).appendChild(text("Agent Manager"));
+
+const monaco = root.appendChild(new MockNode(1, "div", {{ class: "monaco-editor" }}));
+const monacoText = monaco.appendChild(new MockNode(1, "span")).appendChild(text("Agent Manager"));
+
+// Brand title mode = english must preserve "Antigravity"
+const brandSpan = root.appendChild(new MockNode(1, "span")).appendChild(text("Antigravity"));
+
+globalThis.Element = MockNode;
+globalThis.window = globalThis;
+globalThis.document = {{
+  readyState: "complete",
+  documentElement: root,
+  createTreeWalker(start) {{
+    const list = [];
+    const walk = (n) => {{
+      for (const c of n.childNodes) {{
+        list.push(c);
+        walk(c);
+      }}
+    }};
+    walk(start);
+    let idx = 0;
+    return {{ nextNode: () => (idx < list.length ? list[idx++] : null) }};
+  }},
+}};
+
+{preload_js}
+
+assert.equal(uiText.nodeValue, "智能体管理", "normal UI label should translate");
+assert.equal(uiButton.getAttribute("title"), "智能体管理", "normal UI title attr should translate");
+assert.equal(shadowDirectText.nodeValue, "智能体管理", "direct Text child of open ShadowRoot should translate");
+assert.equal(msgShadowText.nodeValue, "Agent Manager", "ShadowRoot under data-message-role host must stay untouched");
+assert.equal(ceEmptyText.nodeValue, "Agent Manager", "contenteditable='' must stay untouched");
+assert.equal(cePlainText.nodeValue, "Agent Manager", "contenteditable='plaintext-only' must stay untouched");
+assert.equal(roleTextboxText.nodeValue, "Agent Manager", "role='textbox' must stay untouched");
+assert.equal(msgIdText.nodeValue, "Agent Manager", "data-message-id must stay untouched");
+assert.equal(chatMsgText.nodeValue, "Agent Manager", "chat-message/prose must stay untouched");
+assert.equal(monacoText.nodeValue, "Agent Manager", "monaco-editor must stay untouched");
+assert.equal(brandSpan.nodeValue, "Antigravity", "BrandTitleMode::English must preserve Antigravity");
+console.log("ANTIGRAVITY_DOM_RUNTIME_OK");
+"#
+        );
+
+        std::fs::write(&script_path, harness).unwrap();
+        let out = std::process::Command::new("node")
+            .arg(&script_path)
+            .output()
+            .expect("node executable must be available for Antigravity DOM runtime test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            out.status.success(),
+            "Node.js Antigravity DOM runtime check failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ANTIGRAVITY_DOM_RUNTIME_OK"));
     }
 }

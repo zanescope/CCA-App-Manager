@@ -3,7 +3,7 @@
 use adapter_antigravity::{detect_antigravity_installation, AntigravityInstallation};
 use adapter_claude::{detect_claude_installation, ClaudeInstallation};
 use adapter_codex::{
-    detect_codex_installation_in_home, find_codex_exe, resolve_codex_payload_root,
+    detect_codex_installation_in_home, resolve_codex_main_exe, resolve_codex_payload_root,
     CodexInstallation,
 };
 use chrono::Utc;
@@ -34,7 +34,7 @@ fn detect_codex_relative_layout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     let payload = resolve_codex_payload_root(dir).ok()?;
-    let exe = find_codex_exe(&payload)?;
+    let exe = resolve_codex_main_exe(dir, &payload)?;
     let asar = payload.join("resources").join("app.asar");
     if !asar.is_file() || !exe.is_file() {
         return None;
@@ -135,9 +135,9 @@ fn scan_results(
                     .or_else(|| {
                         resolve_codex_payload_root(&root)
                             .ok()
-                            .and_then(|payload| find_codex_exe(&payload))
+                            .and_then(|payload| resolve_codex_main_exe(&root, &payload))
                     })
-                    .or_else(|| find_codex_exe(&root));
+                    .or_else(|| resolve_codex_main_exe(&root, &root));
                 if !root.is_dir() || !asar.is_file() || exe.is_none() {
                     continue;
                 }

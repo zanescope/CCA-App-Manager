@@ -1,13 +1,23 @@
-//! Read-only process guard detecting running Codex / Claude / cowork-svc / Antigravity processes
-//! before mutating archives, executables, or running crash recovery.
+//! Read-only process guard detecting running Codex (including 26.915+ `ChatGPT.exe` scoped
+//! to the target installation root), Claude (`Claude.exe` + `cowork-svc.exe`), and Antigravity
+//! processes before mutating archives, executables, or running crash recovery.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tx_engine::{run_command_captured, ProcessCaptureConfig, ProcessCaptureOutput};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveProcessInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -19,9 +29,21 @@ pub struct ProcessCheckReport {
 }
 
 /// Injectable process listing trait so `OperationCoordinator` tests can deterministically
-/// simulate running vs stopped clients without launching real host processes.
+/// simulate running vs stopped clients (by process name or full executable path) without
+/// launching real host processes.
 pub trait ProcessProbe {
     fn list_active_process_names(&self) -> Result<Vec<String>, String>;
+
+    fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+        Ok(self
+            .list_active_process_names()?
+            .into_iter()
+            .map(|name| ActiveProcessInfo {
+                name,
+                executable_path: None,
+            })
+            .collect())
+    }
 }
 
 pub struct SystemProcessProbe;
@@ -29,6 +51,10 @@ pub struct SystemProcessProbe;
 impl ProcessProbe for SystemProcessProbe {
     fn list_active_process_names(&self) -> Result<Vec<String>, String> {
         list_system_process_names()
+    }
+
+    fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+        list_system_processes_with_paths()
     }
 }
 
@@ -58,19 +84,116 @@ pub fn parse_windows_tasklist_csv(stdout: &str) -> Vec<String> {
     names
 }
 
-pub fn evaluate_running_processes(app: &str, active_names: &[String]) -> ProcessCheckReport {
-    let targets = expected_process_names(app);
-    let mut running = Vec::new();
+fn normalize_path_cmp(path: &Path) -> String {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy().replace('\\', "/");
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    #[cfg(windows)]
+    {
+        stripped.trim_end_matches('/').to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.trim_end_matches('/').to_string()
+    }
+}
 
-    for target in targets {
-        if active_names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(target))
-            && !running
-                .iter()
-                .any(|r: &String| r.eq_ignore_ascii_case(target))
+fn path_is_inside_or_equal(candidate: &Path, root: &Path) -> bool {
+    let c = normalize_path_cmp(candidate);
+    let r = normalize_path_cmp(root);
+    c == r || c.starts_with(&format!("{r}/"))
+}
+
+fn target_uses_chatgpt_exe(install_root: Option<&Path>, target_exe_path: Option<&Path>) -> bool {
+    if let Some(exe) = target_exe_path {
+        if exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("ChatGPT.exe"))
         {
-            running.push((*target).to_string());
+            return true;
+        }
+    }
+    if let Some(root) = install_root {
+        if root.join("ChatGPT.exe").is_file() || root.join("app").join("ChatGPT.exe").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn evaluate_running_processes(app: &str, active_names: &[String]) -> ProcessCheckReport {
+    let active: Vec<ActiveProcessInfo> = active_names
+        .iter()
+        .map(|name| ActiveProcessInfo {
+            name: name.clone(),
+            executable_path: None,
+        })
+        .collect();
+    evaluate_running_processes_for_target(app, None, None, &active)
+}
+
+/// Evaluate running processes scoped to `(app, install_root, target_exe_path)`:
+/// - Matches any process executing directly inside `install_root` (catching `app/ChatGPT.exe`,
+///   `Codex.exe`, bundled `codex.exe`, and Electron helper processes belonging to THIS copy).
+/// - For Codex's `ChatGPT.exe` GUI: when the process's full path is known, blocks ONLY if it
+///   belongs to `install_root` / `target_exe_path` (never falsely blocking standalone ChatGPT
+///   Desktop running from a different folder). When the path is unavailable (e.g. elevated
+///   process or name-only probe), blocks conservatively whenever this installation uses `ChatGPT.exe`.
+pub fn evaluate_running_processes_for_target(
+    app: &str,
+    install_root: Option<&Path>,
+    target_exe_path: Option<&Path>,
+    active: &[ActiveProcessInfo],
+) -> ProcessCheckReport {
+    let targets = expected_process_names(app);
+    let mut running: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, label: String| {
+        if !list
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&label))
+        {
+            list.push(label);
+        }
+    };
+
+    // 1. Standard app process name checks.
+    for target in targets {
+        if active.iter().any(|p| p.name.eq_ignore_ascii_case(target)) {
+            push_unique(&mut running, (*target).to_string());
+        }
+    }
+
+    // 2. Target-root executable path matching (covers `ChatGPT.exe` GUI + bundled CLI/helpers
+    //    belonging specifically to `install_root` without colliding with unrelated apps).
+    if let Some(root) = install_root {
+        for proc_info in active {
+            if let Some(ref exe) = proc_info.executable_path {
+                if path_is_inside_or_equal(exe, root) {
+                    push_unique(&mut running, proc_info.name.clone());
+                }
+            }
+        }
+    }
+    if let Some(target_exe) = target_exe_path {
+        for proc_info in active {
+            if let Some(ref exe) = proc_info.executable_path {
+                if normalize_path_cmp(exe) == normalize_path_cmp(target_exe) {
+                    push_unique(&mut running, proc_info.name.clone());
+                }
+            }
+        }
+    }
+
+    // 3. Codex 26.915+ `ChatGPT.exe` conservative fallback when a process's path cannot be queried
+    //    (e.g. elevated process or name-only probe) and this installation actually uses `ChatGPT.exe`.
+    if app == "codex" && target_uses_chatgpt_exe(install_root, target_exe_path) {
+        for proc_info in active {
+            if proc_info.name.eq_ignore_ascii_case("ChatGPT.exe")
+                && proc_info.executable_path.is_none()
+            {
+                push_unique(&mut running, "ChatGPT.exe".to_string());
+            }
         }
     }
 
@@ -98,6 +221,150 @@ fn process_list_capture_config() -> ProcessCaptureConfig {
     ProcessCaptureConfig::default()
         .with_total_timeout(Duration::from_secs(15))
         .with_max_bytes(4 * 1024 * 1024, 256 * 1024)
+}
+
+#[cfg(target_os = "windows")]
+fn list_system_processes_with_paths() -> Result<Vec<ActiveProcessInfo>, String> {
+    if let Ok(list) = enumerate_windows_processes_win32() {
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+    Ok(list_system_process_names()?
+        .into_iter()
+        .map(|name| ActiveProcessInfo {
+            name,
+            executable_path: None,
+        })
+        .collect())
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_windows_processes_win32() -> Result<Vec<ActiveProcessInfo>, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            h_process: isize,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    // SAFETY: Standard Win32 Toolhelp32 snapshot & limited-info query handles, always closed.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
+        return Err("CreateToolhelp32Snapshot 调用失败".into());
+    }
+
+    let mut entry = ProcessEntry32W {
+        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; 260],
+    };
+
+    let mut out = Vec::new();
+    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while ok != 0 {
+        let name_len = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        let name = OsString::from_wide(&entry.sz_exe_file[..name_len])
+            .to_string_lossy()
+            .into_owned();
+
+        let executable_path = if entry.th32_process_id != 0 {
+            let proc_handle =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id) };
+            if proc_handle != 0 {
+                let mut buf = vec![0u16; 1024];
+                let mut size = buf.len() as u32;
+                let queried = unsafe {
+                    QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut size)
+                };
+                unsafe { CloseHandle(proc_handle) };
+                if queried != 0 && size > 0 {
+                    buf.truncate(size as usize);
+                    Some(PathBuf::from(OsString::from_wide(&buf)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if !name.is_empty() {
+            out.push(ActiveProcessInfo {
+                name,
+                executable_path,
+            });
+        }
+        ok = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    unsafe { CloseHandle(snapshot) };
+    Ok(out)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn list_system_processes_with_paths() -> Result<Vec<ActiveProcessInfo>, String> {
+    let mut cmd = Command::new("ps");
+    cmd.args(["-A", "-o", "comm="]).stdin(Stdio::null());
+    let output = run_command_captured(&mut cmd, &process_list_capture_config())
+        .map_err(|err| err.to_string())?;
+    let stdout = checked_stdout(output)?;
+    Ok(stdout
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
+            let executable_path = trimmed.starts_with('/').then(|| PathBuf::from(trimmed));
+            Some(ActiveProcessInfo {
+                name,
+                executable_path,
+            })
+        })
+        .collect())
 }
 
 #[cfg(target_os = "windows")]
@@ -154,8 +421,19 @@ fn checked_stdout(output: ProcessCaptureOutput) -> Result<String, String> {
 }
 
 pub fn check_app_processes_with_probe(app: &str, probe: &dyn ProcessProbe) -> ProcessCheckReport {
-    match probe.list_active_process_names() {
-        Ok(active) => evaluate_running_processes(app, &active),
+    check_app_processes_for_target_with_probe(app, None, None, probe)
+}
+
+pub fn check_app_processes_for_target_with_probe(
+    app: &str,
+    install_root: Option<&Path>,
+    target_exe_path: Option<&Path>,
+    probe: &dyn ProcessProbe,
+) -> ProcessCheckReport {
+    match probe.list_active_processes() {
+        Ok(active) => {
+            evaluate_running_processes_for_target(app, install_root, target_exe_path, &active)
+        }
         Err(err) => ProcessCheckReport {
             app: app.into(),
             running_processes: vec![],
@@ -188,5 +466,56 @@ mod tests {
             vec!["Claude.exe", "cowork-svc.exe"]
         );
         assert!(!evaluate_running_processes("codex", &parsed).blocking);
+    }
+
+    #[test]
+    fn blocks_codex_chatgpt_exe_inside_target_root_without_falsely_blocking_standalone_chatgpt() {
+        let codex_root = PathBuf::from(r"C:\Managed\CodexPortable");
+        let codex_gui = codex_root.join("app").join("ChatGPT.exe");
+        let standalone_chatgpt = PathBuf::from(r"C:\Program Files\ChatGPT\ChatGPT.exe");
+
+        // Running standalone ChatGPT Desktop in another directory must NOT block Codex!
+        let standalone_only = vec![ActiveProcessInfo {
+            name: "ChatGPT.exe".into(),
+            executable_path: Some(standalone_chatgpt),
+        }];
+        let rep_standalone = evaluate_running_processes_for_target(
+            "codex",
+            Some(&codex_root),
+            Some(&codex_gui),
+            &standalone_only,
+        );
+        assert!(
+            !rep_standalone.blocking,
+            "standalone ChatGPT must not block Codex"
+        );
+
+        // Running Codex's own `app/ChatGPT.exe` MUST block!
+        let codex_running = vec![ActiveProcessInfo {
+            name: "ChatGPT.exe".into(),
+            executable_path: Some(codex_gui.clone()),
+        }];
+        let rep_codex = evaluate_running_processes_for_target(
+            "codex",
+            Some(&codex_root),
+            Some(&codex_gui),
+            &codex_running,
+        );
+        assert!(rep_codex.blocking);
+        assert_eq!(rep_codex.running_processes, vec!["ChatGPT.exe"]);
+
+        // Name-only fallback (e.g. elevated process with unknown path) still blocks conservatively
+        // when this Codex install uses `ChatGPT.exe`.
+        let unknown_path = vec![ActiveProcessInfo {
+            name: "ChatGPT.exe".into(),
+            executable_path: None,
+        }];
+        let rep_fallback = evaluate_running_processes_for_target(
+            "codex",
+            Some(&codex_root),
+            Some(&codex_gui),
+            &unknown_path,
+        );
+        assert!(rep_fallback.blocking);
     }
 }

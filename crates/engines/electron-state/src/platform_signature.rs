@@ -14,35 +14,55 @@ use serde::{Deserialize, Serialize};
 
 use crate::baseline::{CodeSignatureStatus, SignatureVerifier};
 
+/// Single Windows Authenticode signer profile (e.g. Microsoft Store MSIX re-signing CA vs
+/// direct vendor EV/Trusted Signing PE certificate).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsPublisherProfile {
+    pub label: String,
+    #[serde(default)]
+    pub subject_exact: Vec<String>,
+    #[serde(default)]
+    pub subject_required_components: Vec<String>,
+    #[serde(default)]
+    pub issuer_required_prefixes: Vec<String>,
+    #[serde(default)]
+    pub issuer_required_exact: Vec<String>,
+    #[serde(default)]
+    pub require_product_identity: bool,
+}
+
 /// Pinned official publisher identity for a managed desktop application.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OfficialPublisherPin {
     pub display_name: String,
-    /// Exact Windows certificate Subject strings (matched case-insensitively after trim).
-    /// Used for Store/MSIX GUID subjects (e.g. `cn=50bdfd77-...`).
     #[serde(default)]
     pub windows_subject_exact: Vec<String>,
-    /// Required Windows Subject DN components (all must appear in the normalized DN, e.g.
-    /// `o=anthropic, pbc` or `cn=google llc`). Allows matching standard EV/OV signing certs.
     #[serde(default)]
     pub windows_subject_required_components: Vec<String>,
-    /// Required Windows Issuer DN component prefixes (e.g. `cn=microsoft marketplace ca`).
     #[serde(default)]
     pub windows_issuer_required_prefixes: Vec<String>,
-    /// Required Windows Issuer DN exact components (e.g. `o=microsoft corporation`).
     #[serde(default)]
     pub windows_issuer_required_exact: Vec<String>,
-    /// Pinned Apple Developer Team Identifier (e.g. `2DC432GLL2`).
+    #[serde(default)]
+    pub windows_additional_profiles: Vec<WindowsPublisherProfile>,
+    #[serde(default)]
+    pub windows_expected_appx_identity: Option<String>,
+    #[serde(default)]
+    pub windows_expected_package_marker: Option<String>,
     pub macos_team_id: Option<String>,
-    /// Allowed macOS `CFBundleIdentifier` values (checked AFTER `codesign --verify` seals Info.plist).
     #[serde(default)]
     pub macos_bundle_ids: Vec<String>,
 }
 
 impl OfficialPublisherPin {
     /// Pinned official publisher anchor for OpenAI Codex Desktop:
-    /// - Windows Store/Marketplace re-signed MSIX publisher GUID + Microsoft Marketplace CA issuer.
+    /// - Windows Store MSIX package publisher GUID (`CN=50BDFD77-...` / `Microsoft Marketplace CA`)
+    /// - Windows official OpenAI Codex PE binary (`CN="OpenAI OpCo, LLC"`, `O="OpenAI OpCo, LLC"`,
+    ///   issued by `Microsoft ID Verified CS AOC CA*` / `O=Microsoft Corporation`), corroborated
+    ///   with product identity (`OpenAI.Codex` / `codex` package metadata) so ChatGPT Classic
+    ///   cannot spoof Codex.
     /// - macOS Apple Developer Team `2DC432GLL2` + `com.openai.codex` (explicitly excluding
     ///   ChatGPT Classic `com.openai.chat` which shares the same Team ID).
     pub fn openai_codex() -> Self {
@@ -52,6 +72,19 @@ impl OfficialPublisherPin {
             windows_subject_required_components: vec![],
             windows_issuer_required_prefixes: vec!["cn=microsoft marketplace ca".into()],
             windows_issuer_required_exact: vec!["o=microsoft corporation".into()],
+            windows_additional_profiles: vec![WindowsPublisherProfile {
+                label: "OpenAI OpCo, LLC (Microsoft Trusted Signing)".into(),
+                subject_exact: vec![],
+                subject_required_components: vec![
+                    "cn=openai opco, llc".into(),
+                    "o=openai opco, llc".into(),
+                ],
+                issuer_required_prefixes: vec!["cn=microsoft id verified cs aoc ca".into()],
+                issuer_required_exact: vec!["o=microsoft corporation".into()],
+                require_product_identity: true,
+            }],
+            windows_expected_appx_identity: Some("OpenAI.Codex".into()),
+            windows_expected_package_marker: Some("codex".into()),
             macos_team_id: Some("2DC432GLL2".into()),
             macos_bundle_ids: vec!["com.openai.codex".into()],
         }
@@ -71,6 +104,9 @@ impl OfficialPublisherPin {
             windows_subject_required_components,
             windows_issuer_required_prefixes: vec![],
             windows_issuer_required_exact,
+            windows_additional_profiles: vec![],
+            windows_expected_appx_identity: None,
+            windows_expected_package_marker: Some("claude".into()),
             macos_team_id,
             macos_bundle_ids: vec!["com.anthropic.claudefordesktop".into()],
         }
@@ -90,6 +126,9 @@ impl OfficialPublisherPin {
             windows_subject_required_components,
             windows_issuer_required_prefixes: vec![],
             windows_issuer_required_exact,
+            windows_additional_profiles: vec![],
+            windows_expected_appx_identity: None,
+            windows_expected_package_marker: Some("antigravity".into()),
             macos_team_id,
             macos_bundle_ids,
         }
@@ -99,6 +138,7 @@ impl OfficialPublisherPin {
     pub fn has_windows_pin(&self) -> bool {
         !self.windows_subject_exact.is_empty()
             || !self.windows_subject_required_components.is_empty()
+            || !self.windows_additional_profiles.is_empty()
     }
 }
 
@@ -112,11 +152,157 @@ pub struct AuthenticodeProbeOutput {
     pub thumbprint: String,
 }
 
+/// Parse an X.500 / RFC 4514 Distinguished Name respecting quoted values containing commas
+/// (such as `CN="OpenAI OpCo, LLC", O="OpenAI OpCo, LLC", L=San Francisco, S=California, C=US`),
+/// returning normalized lowercase `key=value` components with surrounding quotes stripped.
 fn normalized_dn_components(dn: &str) -> Vec<String> {
-    dn.split(',')
-        .map(|part| part.trim().to_ascii_lowercase())
-        .filter(|part| !part.is_empty())
-        .collect()
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = dn.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if !in_quotes => {
+                if let Some(escaped) = chars.next() {
+                    cur.push(escaped);
+                }
+            }
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                let item = normalize_dn_pair(&cur);
+                if !item.is_empty() {
+                    parts.push(item);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let item = normalize_dn_pair(&cur);
+    if !item.is_empty() {
+        parts.push(item);
+    }
+    parts
+}
+
+fn normalize_dn_pair(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((k, v)) = trimmed.split_once('=') {
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').trim().to_ascii_lowercase();
+        format!("{key}={val}")
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn matches_windows_profile(
+    subject_norm: &str,
+    subject_parts: &[String],
+    issuer_parts: &[String],
+    subject_exact: &[String],
+    subject_required_components: &[String],
+    issuer_required_prefixes: &[String],
+    issuer_required_exact: &[String],
+) -> bool {
+    if subject_exact.is_empty() && subject_required_components.is_empty() {
+        return false;
+    }
+    let subject_exact_ok = subject_exact.is_empty()
+        || subject_exact
+            .iter()
+            .any(|expected| subject_norm == expected.trim().to_ascii_lowercase());
+    let subject_components_ok = subject_required_components.iter().all(|req| {
+        let r = normalize_dn_pair(req);
+        subject_parts.iter().any(|comp| comp == &r)
+    });
+    let issuer_prefixes_ok = issuer_required_prefixes.iter().all(|prefix| {
+        let p = normalize_dn_pair(prefix);
+        issuer_parts.iter().any(|comp| comp.starts_with(&p))
+    });
+    let issuer_exact_ok = issuer_required_exact.iter().all(|req| {
+        let r = normalize_dn_pair(req);
+        issuer_parts.iter().any(|comp| comp == &r)
+    });
+    subject_exact_ok && subject_components_ok && issuer_prefixes_ok && issuer_exact_ok
+}
+
+fn extract_xml_identity_name(manifest_xml: &str) -> Option<String> {
+    let start = manifest_xml.find("<Identity")?;
+    let end = manifest_xml[start..].find('>')? + start;
+    let tag = &manifest_xml[start..=end];
+    let needle = "Name=\"";
+    let name_pos = tag.find(needle)? + needle.len();
+    let name_end = tag[name_pos..].find('"')? + name_pos;
+    let val = tag[name_pos..name_end].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+/// Verify that an installation root belongs to the pinned Windows product (defending against
+/// cross-product confusion when one publisher like `OpenAI OpCo, LLC` signs multiple products).
+pub fn verify_windows_product_identity(
+    install_root: &Path,
+    pin: &OfficialPublisherPin,
+) -> std::result::Result<(), String> {
+    let manifest_path = install_root.join("AppxManifest.xml");
+    if manifest_path.is_file() {
+        if let Some(ref expected_id) = pin.windows_expected_appx_identity {
+            let xml = std::fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("无法读取 AppxManifest.xml 以核验产品身份：{e}"))?;
+            let actual = extract_xml_identity_name(&xml)
+                .ok_or_else(|| "AppxManifest.xml 缺少 Identity Name 字段".to_string())?;
+            if !actual.eq_ignore_ascii_case(expected_id) {
+                return Err(format!(
+                    "Windows 包产品身份不匹配：实际 {actual}，期望 {expected_id}"
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    if let Some(ref expected_marker) = pin.windows_expected_package_marker {
+        let asar_candidates = [
+            install_root.join("resources").join("app.asar"),
+            install_root.join("app").join("resources").join("app.asar"),
+        ];
+        if let Some(asar_path) = asar_candidates.into_iter().find(|p| p.is_file()) {
+            let parsed = asar_core::parse_asar_file(&asar_path)
+                .map_err(|e| format!("无法解析 app.asar 以核验产品身份：{e}"))?;
+            let pkg_raw = parsed
+                .read_entry_utf8("package.json")
+                .map_err(|e| format!("app.asar 缺少 package.json 以核验产品身份：{e}"))?;
+            let pkg: serde_json::Value = serde_json::from_str(&pkg_raw)
+                .map_err(|e| format!("无法解析 package.json：{e}"))?;
+            let name = pkg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let product = pkg
+                .get("productName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let marker = expected_marker.to_ascii_lowercase();
+            if !name.contains(&marker) && !product.contains(&marker) {
+                return Err(format!(
+                    "产品元数据与受信锚点不匹配（name='{name}', productName='{product}', 期望包含 '{marker}'）"
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Parse JSON output emitted by `build_windows_authenticode_ps_script`.
@@ -139,10 +325,12 @@ pub fn parse_authenticode_json(json: &str) -> std::result::Result<AuthenticodePr
     })
 }
 
-/// Evaluate a Windows Authenticode probe result against a pinned `OfficialPublisherPin`.
-pub fn evaluate_authenticode_report(
+/// Evaluate a Windows Authenticode probe result against a pinned `OfficialPublisherPin`,
+/// optionally corroborating installation product identity when a shared-vendor profile matches.
+pub fn evaluate_authenticode_report_with_root(
     report: &AuthenticodeProbeOutput,
     pin: &OfficialPublisherPin,
+    install_root: Option<&Path>,
 ) -> CodeSignatureStatus {
     if report.status.eq_ignore_ascii_case("NotSigned") {
         return CodeSignatureStatus::UnsignedOrUnverified;
@@ -164,39 +352,62 @@ pub fn evaluate_authenticode_report(
 
     let subject_norm = report.subject.trim().to_ascii_lowercase();
     let subject_parts = normalized_dn_components(&report.subject);
-    let subject_exact_ok = pin.windows_subject_exact.is_empty()
-        || pin
-            .windows_subject_exact
-            .iter()
-            .any(|expected| subject_norm == expected.trim().to_ascii_lowercase());
-    let subject_components_ok = pin.windows_subject_required_components.iter().all(|req| {
-        let r = req.trim().to_ascii_lowercase();
-        subject_parts.iter().any(|comp| comp == &r)
-    });
-    let subject_ok = subject_exact_ok && subject_components_ok;
-
     let issuer_parts = normalized_dn_components(&report.issuer);
-    let issuer_prefixes_ok = pin.windows_issuer_required_prefixes.iter().all(|prefix| {
-        let p = prefix.trim().to_ascii_lowercase();
-        issuer_parts.iter().any(|comp| comp.starts_with(&p))
-    });
-    let issuer_exact_ok = pin.windows_issuer_required_exact.iter().all(|req| {
-        let r = req.trim().to_ascii_lowercase();
-        issuer_parts.iter().any(|comp| comp == &r)
-    });
 
-    if subject_ok && issuer_prefixes_ok && issuer_exact_ok {
-        CodeSignatureStatus::VerifiedOfficial {
+    if matches_windows_profile(
+        &subject_norm,
+        &subject_parts,
+        &issuer_parts,
+        &pin.windows_subject_exact,
+        &pin.windows_subject_required_components,
+        &pin.windows_issuer_required_prefixes,
+        &pin.windows_issuer_required_exact,
+    ) {
+        return CodeSignatureStatus::VerifiedOfficial {
             publisher: format!("{} ({})", pin.display_name, report.subject),
-        }
-    } else {
-        CodeSignatureStatus::VerificationFailed {
-            reason: format!(
-                "签名有效但发行者不在受信锚点内（subject='{}', issuer='{}'）",
-                report.subject, report.issuer
-            ),
+        };
+    }
+
+    for profile in &pin.windows_additional_profiles {
+        if matches_windows_profile(
+            &subject_norm,
+            &subject_parts,
+            &issuer_parts,
+            &profile.subject_exact,
+            &profile.subject_required_components,
+            &profile.issuer_required_prefixes,
+            &profile.issuer_required_exact,
+        ) {
+            if profile.require_product_identity {
+                if let Some(root) = install_root {
+                    if let Err(reason) = verify_windows_product_identity(root, pin) {
+                        return CodeSignatureStatus::VerificationFailed { reason };
+                    }
+                }
+            }
+            return CodeSignatureStatus::VerifiedOfficial {
+                publisher: format!(
+                    "{} - {} ({})",
+                    pin.display_name, profile.label, report.subject
+                ),
+            };
         }
     }
+
+    CodeSignatureStatus::VerificationFailed {
+        reason: format!(
+            "签名有效但发行者不在受信锚点内（subject='{}', issuer='{}'）",
+            report.subject, report.issuer
+        ),
+    }
+}
+
+/// Evaluate a Windows Authenticode probe result against a pinned `OfficialPublisherPin`.
+pub fn evaluate_authenticode_report(
+    report: &AuthenticodeProbeOutput,
+    pin: &OfficialPublisherPin,
+) -> CodeSignatureStatus {
+    evaluate_authenticode_report_with_root(report, pin, None)
 }
 
 fn ps_single_quote(value: &str) -> String {
@@ -309,15 +520,24 @@ pub fn parse_macos_team_identifier(codesign_dv_stderr: &str) -> Option<String> {
         .filter(|val| !val.is_empty() && val != "not set")
 }
 
+/// Extract `CFBundleIdentifier` from either a binary (`bplist00`) or XML macOS `Info.plist`.
+pub fn parse_plist_bundle_identifier(plist_bytes: &[u8]) -> Option<String> {
+    asar_core::read_macos_plist_bundle_id(plist_bytes)
+        .ok()
+        .flatten()
+}
+
 /// Extract `<key>CFBundleIdentifier</key><string>...</string>` from an XML `Info.plist`.
 pub fn parse_xml_bundle_identifier(plist_xml: &str) -> Option<String> {
-    let key_pos = plist_xml.find("<key>CFBundleIdentifier</key>")?;
-    let after_key = &plist_xml[key_pos + "<key>CFBundleIdentifier</key>".len()..];
-    let start = after_key.find("<string>")? + "<string>".len();
-    let rest = &after_key[start..];
-    let end = rest.find("</string>")?;
-    let id = rest[..end].trim();
-    (!id.is_empty()).then(|| id.to_string())
+    parse_plist_bundle_identifier(plist_xml.as_bytes()).or_else(|| {
+        let key_pos = plist_xml.find("<key>CFBundleIdentifier</key>")?;
+        let after_key = &plist_xml[key_pos + "<key>CFBundleIdentifier</key>".len()..];
+        let start = after_key.find("<string>")? + "<string>".len();
+        let rest = &after_key[start..];
+        let end = rest.find("</string>")?;
+        let id = rest[..end].trim();
+        (!id.is_empty()).then(|| id.to_string())
+    })
 }
 
 /// Production platform `SignatureVerifier` backed by Windows Authenticode and macOS
@@ -352,7 +572,11 @@ fn powershell_executable() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
-fn verify_windows_authenticode(path: &Path, pin: &OfficialPublisherPin) -> CodeSignatureStatus {
+fn verify_windows_authenticode(
+    install_root: &Path,
+    path: &Path,
+    pin: &OfficialPublisherPin,
+) -> CodeSignatureStatus {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Duration;
@@ -384,7 +608,7 @@ fn verify_windows_authenticode(path: &Path, pin: &OfficialPublisherPin) -> CodeS
     }
     let stdout = output.stdout_text().trim().to_string();
     match parse_authenticode_json(&stdout) {
-        Ok(report) => evaluate_authenticode_report(&report, pin),
+        Ok(report) => evaluate_authenticode_report_with_root(&report, pin, Some(install_root)),
         Err(err) => CodeSignatureStatus::VerificationFailed { reason: err },
     }
 }
@@ -451,9 +675,9 @@ fn verify_macos_bundle(bundle_root: &Path, pin: &OfficialPublisherPin) -> CodeSi
     }
 
     let plist_path = bundle_root.join("Contents").join("Info.plist");
-    let bundle_id = std::fs::read_to_string(&plist_path)
+    let bundle_id = std::fs::read(&plist_path)
         .ok()
-        .and_then(|xml| parse_xml_bundle_identifier(&xml));
+        .and_then(|bytes| parse_plist_bundle_identifier(&bytes));
 
     let mut dv_cmd = Command::new("/usr/bin/codesign");
     dv_cmd
@@ -500,9 +724,10 @@ impl SignatureVerifier for PlatformSignatureVerifier {
     ) -> CodeSignatureStatus {
         #[cfg(windows)]
         {
-            let _ = install_root;
             match exe_path {
-                Some(exe) if exe.is_file() => verify_windows_authenticode(exe, &self.pin),
+                Some(exe) if exe.is_file() => {
+                    verify_windows_authenticode(install_root, exe, &self.pin)
+                }
                 _ => CodeSignatureStatus::UnsignedOrUnverified,
             }
         }
@@ -629,6 +854,64 @@ mod tests {
             ),
             Some("com.openai.codex".to_string())
         );
+
+        // Real binary (`bplist00`) Info.plist must ALSO parse cleanly!
+        let mut bplist_bytes = Vec::new();
+        let dict = plist::Dictionary::from_iter([(
+            "CFBundleIdentifier",
+            plist::Value::String("com.openai.codex".into()),
+        )]);
+        plist::Value::Dictionary(dict)
+            .to_writer_binary(&mut bplist_bytes)
+            .unwrap();
+        assert!(bplist_bytes.starts_with(b"bplist"));
+        assert_eq!(
+            parse_plist_bundle_identifier(&bplist_bytes),
+            Some("com.openai.codex".to_string())
+        );
+    }
+
+    #[test]
+    fn windows_authenticode_accepts_official_openai_opco_exe_and_blocks_wrong_product() {
+        let pin = OfficialPublisherPin::openai_codex();
+        let openai_exe = parse_authenticode_json(
+            r#"{
+              "status":"Valid",
+              "statusMessage":"Signature verified.",
+              "subject":"CN=\"OpenAI OpCo, LLC\", O=\"OpenAI OpCo, LLC\", L=San Francisco, S=California, C=US",
+              "issuer":"CN=Microsoft ID Verified CS AOC CA 04, O=Microsoft Corporation, C=US",
+              "thumbprint":"ABCDEF"
+            }"#,
+        )
+        .unwrap();
+
+        let tmp =
+            std::env::temp_dir().join(format!("cca_sig_product_check_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let codex_dir = tmp.join("codex");
+        let chatgpt_dir = tmp.join("chatgpt");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&chatgpt_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("AppxManifest.xml"),
+            r#"<Package><Identity Name="OpenAI.Codex" Version="26.1120.5083.0" /></Package>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            chatgpt_dir.join("AppxManifest.xml"),
+            r#"<Package><Identity Name="OpenAI.ChatGPT-Desktop" Version="1.2026.1.0" /></Package>"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            evaluate_authenticode_report_with_root(&openai_exe, &pin, Some(&codex_dir)),
+            CodeSignatureStatus::VerifiedOfficial { .. }
+        ));
+        assert!(matches!(
+            evaluate_authenticode_report_with_root(&openai_exe, &pin, Some(&chatgpt_dir)),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(windows)]

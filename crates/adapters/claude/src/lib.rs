@@ -222,7 +222,7 @@ pub fn select_latest_claude_app_dir(base_dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let entries = fs::read_dir(base_dir).ok()?;
-    let mut candidates: Vec<(String, PathBuf)> = entries
+    let mut candidates: Vec<(bool, String, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
@@ -237,11 +237,18 @@ pub fn select_latest_claude_app_dir(base_dir: &Path) -> Option<PathBuf> {
             if !resources.join("app.asar").is_file() && !resources.join("ion-dist.asar").is_file() {
                 return None;
             }
-            Some((name, path))
+            // Prefer complete Windows installations that include `Claude.exe` over partial/leftover
+            // version directories that contain only ASAR files without an executable!
+            let has_exe = path.join("Claude.exe").is_file();
+            Some((has_exe, name, path))
         })
         .collect();
-    candidates.sort_by(|(a, _), (b, _)| compare_app_dir_names(a, b));
-    candidates.pop().map(|(_, path)| path)
+    candidates.sort_by(|(has_a, name_a, _), (has_b, name_b, _)| {
+        has_a
+            .cmp(has_b)
+            .then_with(|| compare_app_dir_names(name_a, name_b))
+    });
+    candidates.pop().map(|(_, _, path)| path)
 }
 
 /// Inspect a Squirrel `AnthropicClaude` base directory and build a `ClaudeInstallation`
@@ -446,8 +453,13 @@ mod tests {
         fs::write(v10.join("ion-dist.asar"), b"new-ui").unwrap();
         fs::write(v10_root.join("Claude.exe"), b"exe").unwrap();
 
-        // Incomplete leftover 1.0.11 without any ASAR must be ignored!
-        fs::create_dir_all(base.join("app-1.0.11").join("resources")).unwrap();
+        // Incomplete leftover 1.0.11 with ASAR ONLY (missing Claude.exe) must NOT shadow complete 1.0.10!
+        let v11 = base.join("app-1.0.11").join("resources");
+        fs::create_dir_all(&v11).unwrap();
+        fs::write(v11.join("app.asar"), b"partial-no-exe").unwrap();
+
+        // Completely empty 1.0.12 without any ASAR must also be ignored!
+        fs::create_dir_all(base.join("app-1.0.12").join("resources")).unwrap();
 
         // Prerelease 1.0.10-beta.1 must rank lower than stable 1.0.10!
         let v10_beta = base.join("app-1.0.10-beta.1").join("resources");

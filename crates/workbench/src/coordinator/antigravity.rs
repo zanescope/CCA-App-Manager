@@ -77,6 +77,67 @@ fn is_symlink_or_reparse(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Read-only `SignatureVerifier` decorator for Antigravity Desktop:
+/// preserves the pure-ASAR zero-binary-mutation invariant (`InstallTargetFiles.exe_path = None`
+/// so `electron-state` NEVER touches `Antigravity.exe`), while still supplying the read-only
+/// `Antigravity.exe` path to the underlying `SignatureVerifier` on Windows for Authenticode
+/// official baseline & upgrade provenance verification.
+pub(super) struct ReadOnlyExeFallbackVerifier<'a> {
+    inner: &'a dyn SignatureVerifier,
+    read_only_exe: Option<PathBuf>,
+}
+
+impl<'a> ReadOnlyExeFallbackVerifier<'a> {
+    pub(super) fn for_target(
+        target: &InstallTargetFiles,
+        inner: &'a dyn SignatureVerifier,
+    ) -> Self {
+        let read_only_exe = if target.app == "antigravity" && target.exe_path.is_none() {
+            discover_antigravity_read_only_exe(target)
+        } else {
+            None
+        };
+        Self {
+            inner,
+            read_only_exe,
+        }
+    }
+}
+
+impl SignatureVerifier for ReadOnlyExeFallbackVerifier<'_> {
+    fn verify_installation(
+        &self,
+        install_root: &Path,
+        exe_path: Option<&Path>,
+    ) -> electron_state::CodeSignatureStatus {
+        self.inner
+            .verify_installation(install_root, exe_path.or(self.read_only_exe.as_deref()))
+    }
+}
+
+fn discover_antigravity_read_only_exe(target: &InstallTargetFiles) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(&target.install_root).ok()?;
+    let mut candidates = Vec::new();
+    if let Some(ref explicit) = target.exe_path {
+        candidates.push(explicit.clone());
+    }
+    candidates.push(target.install_root.join("Antigravity.exe"));
+    if let Some(app_parent) = target.primary_asar.parent().and_then(Path::parent) {
+        candidates.push(app_parent.join("Antigravity.exe"));
+    }
+    for cand in candidates {
+        if !cand.is_file() || is_symlink_or_reparse(&cand).unwrap_or(true) {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(&cand) {
+            if canon.starts_with(&canonical_root) {
+                return Some(canon);
+            }
+        }
+    }
+    None
+}
+
 /// Recursively remove a cache directory tree while strictly refusing to traverse or delete
 /// through any symlink or Windows reparse point inside it.
 fn remove_dir_tree_no_links(dir: &Path) -> Result<(), String> {
@@ -234,6 +295,9 @@ impl OperationCoordinator {
             plan.brand_title_mode,
         );
 
+        let sig_verifier_owned = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
+        let sig_verifier: &dyn SignatureVerifier = &sig_verifier_owned;
+
         // True zero-rewrite idempotent fast path when preload sentinel block already matches!
         if plan.already_up_to_date && crash_point == CrashPoint::None {
             let backups_dir = lock.backups_dir();
@@ -320,12 +384,14 @@ impl OperationCoordinator {
         }
 
         phase_guard.transition(OperationPhase::Committing);
-        let patch = execute_versioned_asar_patch(
+        let patch = execute_versioned_asar_patch_with_bundle_sync(
             lock,
             &pure_target,
             &plan.spec,
             None,
             &[],
+            None,
+            macos_bundle_sync_mode_for("antigravity"),
             tx_id,
             &self.flavor_id,
             &note,
@@ -381,11 +447,12 @@ impl OperationCoordinator {
             exe_path: None,
             explicit_app_version: target.explicit_app_version.clone(),
         };
+        let sig_verifier_owned = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
         let journal = self.execute_guarded_restore(
             &pure_target,
             &[],
             tx_id,
-            sig_verifier,
+            &sig_verifier_owned,
             probe,
             crash_point,
         )?;

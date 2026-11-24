@@ -200,12 +200,14 @@ impl OperationCoordinator {
         }
 
         phase_guard.transition(OperationPhase::Committing);
-        let patch = execute_versioned_asar_patch(
+        let patch = execute_versioned_asar_patch_with_bundle_sync(
             lock,
             target,
             &plan.primary_spec,
             secondary_spec_for_tx,
             &[],
+            None,
+            macos_bundle_sync_mode_for("claude"),
             tx_id,
             &self.flavor_id,
             &note,
