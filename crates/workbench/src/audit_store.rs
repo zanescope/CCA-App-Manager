@@ -382,7 +382,7 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
             Some((idx, c))
                 if idx > 0
                     && !single_quoted_start
-                    && (matches!(c, '\r' | '\n' | '，' | '；' | '。' | '：')
+                    && (matches!(c, '\r' | '\n' | ',' | ';' | '，' | '；' | '。' | '：')
                         || (c == ':'
                             && !matches!(
                                 tail[idx + c.len_utf8()..].chars().next(),
@@ -391,6 +391,53 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
             {
                 let mut end_rel = idx;
                 let mut iter = tail[..idx].char_indices().peekable();
+                while let Some((ci, ch)) = iter.next() {
+                    if ch == '\''
+                        && !iter
+                            .peek()
+                            .is_some_and(|(_, next_c)| next_c.is_alphanumeric())
+                    {
+                        end_rel = ci;
+                        break;
+                    }
+                }
+                abs + end_rel
+            }
+            // Pass 2d: Unquoted path followed by whitespace and an HTTP(S) URL
+            // (`C:\Users\Test Surname https://example.com/v1/test`): stop right before
+            // the whitespace preceding `http://` / `https://`.
+            Some((idx, ':'))
+                if idx > 0 && !single_quoted_start && tail[idx..].starts_with("://") && {
+                    let before_colon = &tail[..idx];
+                    let scheme_len = if before_colon.len() >= 5
+                        && before_colon[before_colon.len() - 5..].eq_ignore_ascii_case("https")
+                    {
+                        Some(5)
+                    } else if before_colon.len() >= 4
+                        && before_colon[before_colon.len() - 4..].eq_ignore_ascii_case("http")
+                    {
+                        Some(4)
+                    } else {
+                        None
+                    };
+                    scheme_len.is_some_and(|slen| {
+                        let before_scheme = &before_colon[..before_colon.len() - slen];
+                        before_scheme.ends_with(char::is_whitespace)
+                            && !before_scheme.trim_end().is_empty()
+                    })
+                } =>
+            {
+                let before_colon = &tail[..idx];
+                let slen = if before_colon.len() >= 5
+                    && before_colon[before_colon.len() - 5..].eq_ignore_ascii_case("https")
+                {
+                    5
+                } else {
+                    4
+                };
+                let user_slice = before_colon[..before_colon.len() - slen].trim_end();
+                let mut end_rel = user_slice.len();
+                let mut iter = user_slice.char_indices().peekable();
                 while let Some((ci, ch)) = iter.next() {
                     if ch == '\''
                         && !iter
@@ -757,6 +804,26 @@ mod tests {
                 r"C:\Users\alice https://example.com/v1/test",
                 r"C:\Users\*** https://***/v1/test",
                 vec!["alice", "example.com"],
+            ),
+            (
+                r"C:\Users\Test Surname https://example.com/v1/test",
+                r"C:\Users\*** https://***/v1/test",
+                vec!["Test", "Surname", "example.com"],
+            ),
+            (
+                "/Users/Test Surname http://example.com/v1/test",
+                "/Users/*** http://***/v1/test",
+                vec!["Test", "Surname", "example.com"],
+            ),
+            (
+                r"failed to open C:\Users\Test Surname, retry",
+                r"failed to open C:\Users\***, retry",
+                vec!["Test", "Surname"],
+            ),
+            (
+                r"failed to open C:\Users\D'Élodie Martin; retry",
+                r"failed to open C:\Users\***; retry",
+                vec!["Élodie", "Martin"],
             ),
         ];
 

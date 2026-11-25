@@ -247,6 +247,26 @@ test("privacy mode masks usernames containing spaces and apostrophes without lea
       "C:\\Users\\*** https://***",
       ["alice", "example.com"],
     ],
+    [
+      "C:\\Users\\Test Surname https://example.com/v1/test",
+      "C:\\Users\\*** https://***",
+      ["Test", "Surname", "example.com"],
+    ],
+    [
+      "/Users/Test Surname http://example.com/v1/test",
+      "/Users/*** https://***",
+      ["Test", "Surname", "example.com"],
+    ],
+    [
+      "failed to open C:\\Users\\Test Surname, retry",
+      "failed to open C:\\Users\\***, retry",
+      ["Test", "Surname"],
+    ],
+    [
+      "failed to open C:\\Users\\D'Élodie Martin; retry",
+      "failed to open C:\\Users\\***; retry",
+      ["Élodie", "Martin"],
+    ],
   ];
 
   for (const [raw, expected, forbidden] of cases) {

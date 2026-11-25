@@ -733,7 +733,8 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
             i = (i + 2).min(bytes.len());
             continue;
         }
-        // Quoted key (`"preload": ...` or `'preload': ...`) or ordinary string literal
+        // Quoted key (`"preload": ...` / `'preload': ...`) or bracket property assignment
+        // (`opts["preload"] = ...`, `Reflect.set(opts, "preload", ...)`, `Object.defineProperty(opts, "preload", ...)`)
         if b == b'\'' || b == b'"' || b == b'`' {
             let q = b;
             let start = i;
@@ -763,6 +764,37 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
                     prev_non_ws = None;
                     continue;
                 }
+                if prev_non_ws == Some(b'[') && bytes.get(j) == Some(&b']') {
+                    let mut k = j + 1;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if bytes.get(k) == Some(&b'=') && !matches!(bytes.get(k + 1), Some(b'=' | b'>'))
+                    {
+                        let rhs_start = k + 1;
+                        let rhs_end = find_js_expr_end(bytes, rhs_start);
+                        record_preload_rhs(&source[rhs_start..rhs_end], main_dir, &mut scan);
+                        i = rhs_end;
+                        prev_non_ws = None;
+                        continue;
+                    }
+                    if matches!(
+                        (bytes.get(k), bytes.get(k + 1), bytes.get(k + 2)),
+                        (Some(b'?'), Some(b'?'), Some(b'='))
+                            | (Some(b'|'), Some(b'|'), Some(b'='))
+                            | (Some(b'&'), Some(b'&'), Some(b'='))
+                    ) {
+                        scan.saw_unresolvable = true;
+                        i = k + 3;
+                        prev_non_ws = None;
+                        continue;
+                    }
+                }
+                if prev_non_ws == Some(b',') && bytes.get(j) == Some(&b',') {
+                    // Reflective property mutation (`Object.defineProperty(opts, "preload", ...)` /
+                    // `Reflect.set(opts, "preload", ...)`): refuse to guess final runtime preload.
+                    scan.saw_unresolvable = true;
+                }
             }
             prev_non_ws = Some(q);
             continue;
@@ -776,18 +808,51 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
                 i += 1;
             }
             let ident = &source[start..i];
-            if ident == "preload" && prev_non_ws != Some(b'.') {
+            if ident == "preload" {
                 let mut j = i;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if bytes.get(j) == Some(&b':') && bytes.get(j + 1) != Some(&b':') {
+                if prev_non_ws != Some(b'.')
+                    && bytes.get(j) == Some(&b':')
+                    && bytes.get(j + 1) != Some(&b':')
+                {
                     let rhs_start = j + 1;
                     let rhs_end = find_js_expr_end(bytes, rhs_start);
                     record_preload_rhs(&source[rhs_start..rhs_end], main_dir, &mut scan);
                     i = rhs_end;
                     prev_non_ws = None;
                     continue;
+                }
+                if prev_non_ws == Some(b'.') {
+                    if bytes.get(j) == Some(&b'=') && !matches!(bytes.get(j + 1), Some(b'=' | b'>'))
+                    {
+                        // Subsequent assignment (`webPreferences.preload = ...`): record its target
+                        // so any reassignment to a different or dynamic preload triggers ambiguity!
+                        let rhs_start = j + 1;
+                        let rhs_end = find_js_expr_end(bytes, rhs_start);
+                        record_preload_rhs(&source[rhs_start..rhs_end], main_dir, &mut scan);
+                        i = rhs_end;
+                        prev_non_ws = None;
+                        continue;
+                    }
+                    if matches!(
+                        (bytes.get(j), bytes.get(j + 1), bytes.get(j + 2)),
+                        (Some(b'?'), Some(b'?'), Some(b'='))
+                            | (Some(b'|'), Some(b'|'), Some(b'='))
+                            | (Some(b'&'), Some(b'&'), Some(b'='))
+                    ) {
+                        scan.saw_unresolvable = true;
+                        i = j + 3;
+                        prev_non_ws = None;
+                        continue;
+                    }
+                }
+                if matches!(prev_non_ws, Some(b'{' | b','))
+                    && matches!(bytes.get(j), Some(b',' | b'}'))
+                {
+                    // ES6 shorthand `{ preload }`: cannot statically guarantee single target.
+                    scan.saw_unresolvable = true;
                 }
             }
             prev_non_ws = Some(b'a');
@@ -1257,6 +1322,46 @@ mod tests {
             ),
             Err(AntigravityError::AmbiguousPreloadEntrypoints(_))
         ));
+
+        // 8. When `webPreferences` starts with a default `dist/preload.js` and is subsequently
+        //    reassigned (via `.preload = ...` or `["preload"] = ...`) to `ui/preload.js` before
+        //    creating `BrowserWindow`, the planner MUST refuse to guess and return ambiguity!
+        for reassign_stmt in [
+            r#"webPreferences.preload = path.join(__dirname, "../ui/preload.js");"#,
+            r#"webPreferences["preload"] = path.join(__dirname, "../ui/preload.js");"#,
+            r#"webPreferences.preload = getRuntimePreload();"#,
+        ] {
+            let mut reassigned = AsarFixtureBuilder::new();
+            reassigned
+                .add_text(
+                    "package.json",
+                    r#"{"name":"antigravity","version":"1.2.9","main":"dist/main.js"}"#,
+                )
+                .add_text(
+                    "dist/main.js",
+                    &format!(
+                        r#"
+                        const webPreferences = {{ preload: path.join(__dirname, "./preload.js") }};
+                        {reassign_stmt}
+                        new BrowserWindow({{ webPreferences }});
+                        "#
+                    ),
+                )
+                .add_text("dist/preload.js", "console.log('default dist');")
+                .add_text("ui/preload.js", "console.log('reassigned ui');");
+            let (reassigned_bytes, _) = reassigned.build_bytes().unwrap();
+            assert!(
+                matches!(
+                    build_antigravity_asar_patch_plan(
+                        &reassigned_bytes,
+                        &pack,
+                        BrandTitleMode::English
+                    ),
+                    Err(AntigravityError::AmbiguousPreloadEntrypoints(_))
+                ),
+                "subsequent preload reassignment `{reassign_stmt}` MUST return AmbiguousPreloadEntrypoints"
+            );
+        }
     }
 
     #[test]

@@ -44,15 +44,16 @@ export function maskSensitive(
       "$1***",
     )
     // Pass 2c: unquoted path ending directly at the username at end-of-line / end-of-string,
-    // Chinese clause punctuation (`，；。：`), or error-reason colon (`:` NOT followed by `\` or `/`,
-    // e.g. `无法规范化路径 C:\Users\Test Surname: Access is denied.`,
-    // `failed to open /Users/Test Surname: Permission denied`) without crossing another drive path or URL.
+    // clause punctuation (`,`, `;`, `，；。：`), whitespace before an HTTP(S) URL (`\s+https?://`),
+    // or error-reason colon (`:` NOT followed by `\` or `/`, e.g. `无法规范化路径 C:\Users\Test Surname: Access is denied.`,
+    // `failed to open C:\Users\Test Surname, retry`, `C:\Users\Test Surname https://example.com/v1/test`)
+    // without crossing into another drive path or URL.
     .replace(
-      /([A-Za-z]:\\{1,2}Users\\{1,2})(?:[^\\/:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+(?=(?:[，；。：]|:(?![\\/])|\r?\n|$))/giu,
+      /([A-Za-z]:\\{1,2}Users\\{1,2})(?:[^\\/:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+?(?=(?:[,;，；。：]|:(?![\\/])|\s+https?:\/\/|\r?\n|$))/giu,
       "$1***",
     )
     .replace(
-      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+(?=(?:[，；。：]|:(?![\\/])|\r?\n|$))/giu,
+      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+?(?=(?:[,;，；。：]|:(?![\\/])|\s+https?:\/\/|\r?\n|$))/giu,
       "$1***",
     )
     // Pass 3: unquoted trailing fallback (preserves Unicode inner apostrophes like `O'Connor` / `D'Élodie`
