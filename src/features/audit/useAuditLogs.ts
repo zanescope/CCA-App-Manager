@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { formatFailureBanner } from "../../shared/errorCopy";
-import { maskSensitive } from "../../shared/privacy";
+import { maskSensitiveJson } from "../../shared/privacy";
 import {
   AuditRecord,
   collectDiagnostics,
@@ -37,7 +37,7 @@ export function useAuditLogs({ onStatus: setStatusMessage }: AuditDependencies) 
   async function handleExportAuditLogs(privacyMode: boolean) {
     try {
       const rawJson = await exportAuditLogs(privacyMode);
-      const json = privacyMode ? maskSensitive(rawJson, true) : rawJson;
+      const json = privacyMode ? maskSensitiveJson(rawJson, true) : rawJson;
       const copied = await copyTextSafe(json);
       const modeLabel = privacyMode ? "脱敏审计日志" : "完整审计日志";
       setExportPreview({ label: modeLabel, content: json });

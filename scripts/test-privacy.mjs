@@ -8,6 +8,7 @@ import ts from "typescript";
 import {
   formatVerifyReportForDisplay,
   maskSensitive,
+  maskSensitiveJson,
   scrubReportEchoedSecret,
 } from "../src/shared/privacy.ts";
 import * as errorCopy from "../src/shared/errorCopy.ts";
@@ -23,11 +24,11 @@ function loadTsxComponent(relPath, moduleName, extraRequires = {}) {
   });
   const mod = { exports: {} };
   const fakeRequire = (id) => {
+    if (id in extraRequires) return extraRequires[id];
     if (id === "react") return React;
-    if (id === "../../shared/privacy") return { maskSensitive };
+    if (id === "../../shared/privacy") return { maskSensitive, maskSensitiveJson };
     if (id === "../../shared/errorCopy") return errorCopy;
     if (id === "../../shared/ipc") return {};
-    if (id in extraRequires) return extraRequires[id];
     throw new Error(`Unexpected require in ${relPath}: ${id}`);
   };
   const fn = new Function("exports", "require", "module", "React", outputText);
@@ -139,13 +140,117 @@ test("Tab 1, ConfigHealthBanner, and AuditLogPanel enforce privacy masking and w
   );
   assert.equal(auditPanelSource.includes("onExportAuditLogs"), true);
   assert.equal(auditPanelSource.includes("onCollectDiagnostics"), true);
-  assert.equal(auditPanelSource.includes("maskSensitive(exportPreview.content, privacyMode)"), true);
+  assert.equal(auditPanelSource.includes("maskSensitiveJson(exportPreview.content, privacyMode)"), true);
 
   const auditHookSource = fs.readFileSync(
     path.resolve("src/features/audit/useAuditLogs.ts"),
     "utf8",
   );
-  assert.equal(auditHookSource.includes("maskSensitive(rawJson, true)"), true);
+  assert.equal(auditHookSource.includes("maskSensitiveJson(rawJson, true)"), true);
+});
+
+test("useAuditLogs handleExportAuditLogs produces valid JSON on clipboard and redacts RFC 3986 credentials", async () => {
+  let previewState = null;
+  let clipboardText = null;
+  let statusText = "";
+
+  const mockRecords = [
+    {
+      timestamp: "2026-11-25T08:00:00Z",
+      app: "codex",
+      action: "verify-models",
+      targetPath: "C:\\Users\\John O'Connor\\AppData\\Local\\Codex\\app.asar",
+      note: 'GET "https://service.example/v1" failed; retry https://user:p\'w@secret-sq.example/v1 and https://token.example?token=x,FICTITIOUS_SUFFIX and https://proxy1.example/v1/https://proxy2.example/v1',
+    },
+  ];
+  const backendRawJson = JSON.stringify(mockRecords, null, 2);
+
+  let stateIdx = 0;
+  const fakeReact = {
+    useState(initial) {
+      const slot = stateIdx++;
+      if (slot === 0) return [initial, () => {}];
+      return [
+        previewState,
+        (next) => {
+          previewState = next;
+        },
+      ];
+    },
+  };
+
+  const useAuditLogs = loadTsxComponent("src/features/audit/useAuditLogs.ts", "useAuditLogs", {
+    react: fakeReact,
+    "../../shared/ipc": {
+      exportAuditLogs: async () => backendRawJson,
+      getAuditLogs: async () => [],
+      collectDiagnostics: async () => "{}",
+    },
+  });
+
+  const origDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async (text) => {
+          clipboardText = text;
+        },
+      },
+    },
+  });
+  try {
+    const controller = useAuditLogs({
+      onStatus: (msg) => {
+        statusText = msg;
+      },
+    });
+    await controller.handleExportAuditLogs(true);
+  } finally {
+    if (origDescriptor) {
+      Object.defineProperty(globalThis, "navigator", origDescriptor);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+
+  assert.ok(clipboardText, "clipboard must receive exported JSON");
+  assert.ok(previewState?.content, "preview must receive exported JSON");
+  assert.equal(clipboardText, previewState.content);
+  assert.equal(statusText.includes("已导出脱敏审计日志并复制到剪贴板"), true);
+
+  // CRITICAL: Copied & previewed JSON MUST remain strictly parseable by JSON.parse!
+  const parsedClipboard = JSON.parse(clipboardText);
+  assert.equal(Array.isArray(parsedClipboard), true);
+  assert.equal(parsedClipboard.length, 1);
+  assert.equal(parsedClipboard[0].note.includes('GET "https://***" failed'), true);
+
+  for (const leak of [
+    "John",
+    "Connor",
+    "service.example",
+    "p'w",
+    "secret-sq.example",
+    "token.example",
+    "FICTITIOUS_SUFFIX",
+    "proxy1.example",
+    "proxy2.example",
+  ]) {
+    assert.equal(
+      clipboardText.includes(leak),
+      false,
+      `clipboard exported JSON leaked '${leak}': ${clipboardText}`,
+    );
+  }
+
+  // Even calling raw `maskSensitive` directly on serialized JSON containing `\"https://...\"`
+  // MUST NOT swallow the backslash before `"` or corrupt JSON syntax!
+  const rawMaskedJson = maskSensitive(
+    JSON.stringify([{ note: 'GET "https://service.example/v1" failed' }]),
+    true,
+  );
+  const parsedRaw = JSON.parse(rawMaskedJson);
+  assert.equal(parsedRaw[0].note, 'GET "https://***" failed');
 });
 
 test("privacy mode masks JSON-escaped Windows usernames in exported audit JSON preview", () => {
@@ -307,6 +412,36 @@ test("privacy mode masks usernames containing spaces and apostrophes without lea
       "https://u:p,w@first.example,https://u2:p2;w2@second.example/v1?token=s2",
       "https://***,https://***",
       ["p,w", "first.example", "p2;w2", "second.example", "s2"],
+    ],
+    [
+      "https://user:p'w@service.example/v1",
+      "https://***",
+      ["user", "p'w", "service.example"],
+    ],
+    [
+      "error for 'https://user:p'w@service.example/v1?token=a'b,FICTITIOUS_SUFFIX', retry",
+      "error for 'https://***', retry",
+      ["user", "p'w", "service.example", "FICTITIOUS_SUFFIX"],
+    ],
+    [
+      "https://service.example?token=x,FICTITIOUS_SUFFIX",
+      "https://***",
+      ["service.example", "FICTITIOUS_SUFFIX"],
+    ],
+    [
+      "standalone ?token=x,FICTITIOUS_SUFFIX&ok=1 and Bearer tok,suffix;part2",
+      "standalone ?token=***&ok=1 and Bearer ***",
+      ["FICTITIOUS_SUFFIX", "tok,suffix", "part2"],
+    ],
+    [
+      "https://first.example/v1/https://second.example/v1",
+      "https://***https://***",
+      ["first.example", "second.example"],
+    ],
+    [
+      'GET "https://service.example/v1" failed',
+      'GET "https://***" failed',
+      ["service.example"],
     ],
   ];
 

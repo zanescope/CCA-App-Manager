@@ -1,5 +1,5 @@
 import { AuditRecord } from "../../shared/ipc";
-import { maskSensitive } from "../../shared/privacy";
+import { maskSensitive, maskSensitiveJson } from "../../shared/privacy";
 
 interface AuditLogPanelProps {
   auditLogs: AuditRecord[];
@@ -51,7 +51,7 @@ export function AuditLogPanel({
               borderRadius: 6,
             }}
           >
-            {maskSensitive(exportPreview.content, privacyMode)}
+            {maskSensitiveJson(exportPreview.content, privacyMode)}
           </pre>
         </details>
       )}

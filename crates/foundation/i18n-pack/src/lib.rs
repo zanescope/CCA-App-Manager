@@ -11,6 +11,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod js_lexer;
+pub mod js_patch;
+
 /// Structural JS literals that must never be statically replaced in minified bundles
 /// (icons, event names, enum tokens). Referenced from `javaht/claude-desktop-zh-cn` (MIT).
 pub const PROTECTED_JS_LITERALS: &[&str] = &[

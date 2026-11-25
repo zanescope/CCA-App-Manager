@@ -10,9 +10,10 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use asar_core::{parse_asar_bytes, AsarPatchSpec};
+use i18n_pack::js_lexer::{decode_js_string_token, tokenize_js, JsTok, JsTokKind};
 use i18n_pack::{lint_pack, LocalizationPack, TargetApp};
 use serde::{Deserialize, Serialize};
 
@@ -708,70 +709,159 @@ struct ObjId(usize);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PreloadValue {
-    None,
+    Absent,
     Known(String),
     Unknown,
 }
 
-#[derive(Debug, Clone)]
-struct ObjState {
-    preload: PreloadValue,
-    web_prefs: Option<ObjId>,
-    web_prefs_opaque: bool,
-    is_web_prefs_target: bool,
-    consumed_as_source: bool,
+impl PreloadValue {
+    fn join(&self, other: &Self) -> Self {
+        if self == other {
+            self.clone()
+        } else {
+            PreloadValue::Unknown
+        }
+    }
+
+    fn merge_strong(&mut self, src: &Self) {
+        match src {
+            PreloadValue::Absent => {}
+            PreloadValue::Known(p) => *self = PreloadValue::Known(p.clone()),
+            PreloadValue::Unknown => *self = PreloadValue::Unknown,
+        }
+    }
+
+    fn merge_weak(&mut self, src: &Self) {
+        match src {
+            PreloadValue::Absent => {}
+            PreloadValue::Known(_) | PreloadValue::Unknown => {
+                *self = self.join(src);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExprVal {
+enum WebPrefsVal {
+    Absent,
     Obj(ObjId),
+    Unknown,
+}
+
+impl WebPrefsVal {
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else {
+            WebPrefsVal::Unknown
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ObjState {
+    created_region_id: usize,
+    preload: PreloadValue,
+    web_prefs: WebPrefsVal,
+    /// When `webPreferences` was populated from an outer variable binding inside a deferred
+    /// function/callback, keep `(scope_idx, var_name)` so end-of-file rebinding is also checked.
+    web_prefs_var_ref: Option<(usize, String)>,
+    nested_objs: Vec<ObjId>,
+    escaped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Val {
+    Obj(ObjId),
+    WindowCtor,
     Opaque,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MainCallKind {
-    Other,
-    ReflectivePropWrite { key_arg: usize },
-    ObjectAssign,
-    BrowserWindow,
+#[derive(Debug, Clone, Copy)]
+struct Binding {
+    val: Val,
+    created_region_id: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BindingKind {
-    Assign,
-    Prop,
+struct ScopeFrame {
+    region_id: usize,
+    is_function_boundary: bool,
+    bindings: HashMap<String, Binding>,
 }
 
 #[derive(Debug, Clone)]
-enum MainScanDelim {
-    Brace {
-        obj_id: ObjId,
-        binding_name: Option<String>,
-        binding_kind: Option<BindingKind>,
-        destruct_bindings: Vec<(String, String)>,
-    },
-    Bracket,
-    Paren {
-        call_kind: MainCallKind,
-        assigned_to: Option<String>,
-        assigned_kind: Option<BindingKind>,
-        arg_index: usize,
-        arg_is_spread: bool,
-        first_spread_arg: Option<usize>,
-        cur_arg_val: Option<ExprVal>,
-        cur_arg_saw_token: bool,
-        cur_arg_member_base: Option<ObjId>,
-        args: Vec<ExprVal>,
-        reflective_hits_preload: bool,
-    },
+enum MemberProp {
+    Static(String),
+    Dynamic,
 }
 
-fn merge_preload(dst: &mut PreloadValue, src: &PreloadValue) {
-    match src {
-        PreloadValue::None => {}
-        PreloadValue::Known(p) => *dst = PreloadValue::Known(p.clone()),
-        PreloadValue::Unknown => *dst = PreloadValue::Unknown,
+#[derive(Debug, Clone)]
+enum LhsTarget {
+    None,
+    Ident(String),
+    Member { base: Val, prop: MemberProp },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallTarget {
+    Other,
+    BrowserWindow,
+    ObjectAssign,
+    ObjectCreate,
+    ObjectDefineProperty { key_arg: usize },
+    ObjectMutateFirstArg,
+    ConsoleReadOnly,
+}
+
+#[derive(Debug, Clone)]
+struct EvalResult {
+    val: Val,
+    lhs: LhsTarget,
+    call_target: CallTarget,
+    /// If the expression evaluated directly from a lexical variable lookup, its `(scope_idx, name)`.
+    var_ref: Option<(usize, String)>,
+}
+
+impl EvalResult {
+    fn opaque() -> Self {
+        Self {
+            val: Val::Opaque,
+            lhs: LhsTarget::None,
+            call_target: CallTarget::Other,
+            var_ref: None,
+        }
     }
+
+    fn obj(id: ObjId) -> Self {
+        Self {
+            val: Val::Obj(id),
+            lhs: LhsTarget::None,
+            call_target: CallTarget::Other,
+            var_ref: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DeferredObservation {
+    ObjPreload {
+        obj_id: ObjId,
+        snapshot: PreloadValue,
+    },
+    ObjWinOpts {
+        obj_id: ObjId,
+        snapshot: PreloadValue,
+    },
+    VarWinOpts {
+        scope_idx: usize,
+        name: String,
+        snapshot: PreloadValue,
+    },
+    VarWebPrefs {
+        scope_idx: usize,
+        name: String,
+        snapshot: PreloadValue,
+    },
 }
 
 fn eval_preload_rhs(rhs: &str, main_dir: &str) -> PreloadValue {
@@ -781,1085 +871,2312 @@ fn eval_preload_rhs(rhs: &str, main_dir: &str) -> PreloadValue {
     }
 }
 
-fn is_ignored_binding_ident(ident: &str) -> bool {
+fn is_tok_punct(tok: &JsTok, source: &str, text: &str) -> bool {
+    tok.kind == JsTokKind::Punct && tok.text(source) == text
+}
+
+fn is_tok_ident(tok: &JsTok, source: &str, text: &str) -> bool {
+    tok.kind == JsTokKind::Ident && tok.text(source) == text
+}
+
+fn is_assign_op(text: &str) -> bool {
     matches!(
-        ident,
-        "true"
-            | "false"
-            | "null"
-            | "undefined"
-            | "this"
-            | "super"
-            | "typeof"
-            | "void"
-            | "await"
-            | "yield"
-            | "new"
-            | "in"
-            | "of"
-            | "instanceof"
-            | "return"
-            | "const"
-            | "let"
-            | "var"
-            | "if"
-            | "else"
-            | "function"
-            | "class"
-            | "Object"
-            | "Reflect"
-            | "Array"
-            | "String"
-            | "BrowserWindow"
-            | "BrowserView"
-            | "WebContentsView"
-            | "require"
-            | "module"
-            | "exports"
-            | "process"
-            | "globalThis"
-            | "window"
-            | "__dirname"
-            | "path"
+        text,
+        "=" | "??="
+            | "||="
+            | "&&="
+            | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "**="
+            | "<<="
+            | ">>="
+            | ">>>="
+            | "&="
+            | "|="
+            | "^="
     )
 }
 
-fn is_simple_js_ident(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    !bytes.is_empty()
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_' || bytes[0] == b'$')
-        && bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+fn is_window_ctor_name(name: &str) -> bool {
+    matches!(name, "BrowserWindow" | "BrowserView" | "WebContentsView")
 }
 
-/// Resolve a simple object expression (`prefs`, `(prefs)`, `cfg.webPreferences`) against the
-/// current variable environment `env` and abstract object heap `objects`.
-fn resolve_simple_expr_obj(
-    expr: &str,
-    env: &std::collections::HashMap<String, ObjId>,
-    objects: &[ObjState],
-) -> Option<ObjId> {
-    let mut s = expr.trim();
-    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
-        let mut depth = 0usize;
-        let mut wraps_all = true;
-        for (idx, b) in s.bytes().enumerate() {
-            if b == b'(' {
-                depth += 1;
-            } else if b == b')' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 && idx + 1 < s.len() {
-                    wraps_all = false;
-                    break;
-                }
-            }
+/// Sound scope- and control-flow-aware abstract interpreter over the `i18n_pack::js_lexer`
+/// token stream for disambiguating multi-`preload.js` Electron `main.js` bundles:
+/// - Tracks lexical scopes (`const`/`let`/params/blocks/functions) and `var` hoisting so inner
+///   shadowed bindings in unused functions NEVER overwrite outer window config variables.
+/// - Enforces region discipline: in-place mutations (`Object.assign`, `cfg.webPreferences = ...`,
+///   variable rebinding) perform strong updates ONLY in the same straight-line execution region
+///   as object/binding creation, and mandatory over-approximating weak joins inside conditional
+///   branches (`if`/`else`, braceless `if`, `switch`, loops, `try`/`catch`, `&&`/`||`/`??`, `? :`)
+///   or deferred functions.
+/// - Never falls back to loose/log-only objects: every `BrowserWindow`/`BrowserView`/
+///   `WebContentsView` call (including opaque `new BrowserWindow(buildOpts())`) contributes
+///   directly to `window_preloads`, and deferred windows inside functions/callbacks also check
+///   end-of-file state of captured outer objects/bindings.
+struct MainPreloadInterpreter<'a> {
+    source: &'a str,
+    tokens: &'a [JsTok],
+    main_dir: &'a str,
+    objects: Vec<ObjState>,
+    scopes: Vec<ScopeFrame>,
+    next_region_id: usize,
+    function_depth: usize,
+    window_preloads: Vec<PreloadValue>,
+    deferred_observations: Vec<DeferredObservation>,
+    saw_global_unresolvable: bool,
+}
+
+impl<'a> MainPreloadInterpreter<'a> {
+    fn new(source: &'a str, tokens: &'a [JsTok], main_dir: &'a str) -> Self {
+        Self {
+            source,
+            tokens,
+            main_dir,
+            objects: Vec::new(),
+            scopes: vec![ScopeFrame {
+                region_id: 0,
+                is_function_boundary: true,
+                bindings: HashMap::new(),
+            }],
+            next_region_id: 1,
+            function_depth: 0,
+            window_preloads: Vec::new(),
+            deferred_observations: Vec::new(),
+            saw_global_unresolvable: false,
         }
-        if wraps_all {
-            s = s[1..s.len() - 1].trim();
+    }
+
+    fn cur_region(&self) -> usize {
+        self.scopes.last().map(|s| s.region_id).unwrap_or(0)
+    }
+
+    fn push_scope(&mut self, is_function_boundary: bool, new_region: bool) {
+        let region_id = if new_region {
+            let id = self.next_region_id;
+            self.next_region_id += 1;
+            id
         } else {
-            break;
-        }
+            self.cur_region()
+        };
+        self.scopes.push(ScopeFrame {
+            region_id,
+            is_function_boundary,
+            bindings: HashMap::new(),
+        });
     }
-    if is_simple_js_ident(s) {
-        return env.get(s).copied();
-    }
-    if let Some((base_raw, prop_raw)) = s.rsplit_once('.') {
-        let prop = prop_raw.trim();
-        if prop == "webPreferences" {
-            let base = base_raw.trim().trim_end_matches('?').trim();
-            if let Some(base_id) = resolve_simple_expr_obj(base, env, objects) {
-                return objects[base_id.0].web_prefs;
-            }
-        }
-    }
-    None
-}
 
-fn find_matching_bracket_in_main(bytes: &[u8], lbracket_idx: usize) -> Option<usize> {
-    let mut i = lbracket_idx + 1;
-    let limit = (lbracket_idx + 512).min(bytes.len());
-    let mut depth = 1usize;
-    while i < limit {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+    }
+
+    fn alloc_obj(&mut self, preload: PreloadValue, web_prefs: WebPrefsVal) -> ObjId {
+        let id = ObjId(self.objects.len());
+        self.objects.push(ObjState {
+            created_region_id: self.cur_region(),
+            preload,
+            web_prefs,
+            web_prefs_var_ref: None,
+            nested_objs: Vec::new(),
+            escaped: false,
+        });
+        id
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<(usize, Binding)> {
+        for (idx, frame) in self.scopes.iter().enumerate().rev() {
+            if let Some(&b) = frame.bindings.get(name) {
+                return Some((idx, b));
             }
-            i = (i + 2).min(bytes.len());
-            continue;
         }
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let q = b;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+        None
+    }
+
+    fn extract_win_opts_preload(&self, win_opts_id: ObjId) -> PreloadValue {
+        let obj = &self.objects[win_opts_id.0];
+        match obj.web_prefs {
+            WebPrefsVal::Obj(wp_id) => self.objects[wp_id.0].preload.clone(),
+            WebPrefsVal::Unknown => PreloadValue::Unknown,
+            WebPrefsVal::Absent => obj.preload.clone(),
+        }
+    }
+
+    fn join_vals(&mut self, a: Val, b: Val) -> Val {
+        if a == b {
+            return a;
+        }
+        match (a, b) {
+            (Val::Obj(id_a), Val::Obj(id_b)) => {
+                let p = self.objects[id_a.0]
+                    .preload
+                    .join(&self.objects[id_b.0].preload);
+                let wp = self.objects[id_a.0]
+                    .web_prefs
+                    .join(self.objects[id_b.0].web_prefs);
+                Val::Obj(self.alloc_obj(p, wp))
+            }
+            _ => Val::Opaque,
+        }
+    }
+
+    fn taint_obj_transitive(&mut self, root: ObjId) {
+        let mut stack = vec![root];
+        let mut visited = Vec::new();
+        while let Some(id) = stack.pop() {
+            if visited.contains(&id) {
+                continue;
+            }
+            visited.push(id);
+            let wp = self.objects[id.0].web_prefs;
+            let nested = self.objects[id.0].nested_objs.clone();
+            self.objects[id.0].preload = PreloadValue::Unknown;
+            self.objects[id.0].web_prefs = WebPrefsVal::Unknown;
+            if let WebPrefsVal::Obj(wp_id) = wp {
+                stack.push(wp_id);
+            }
+            stack.extend(nested);
+        }
+    }
+
+    fn mark_obj_escaped_transitive(&mut self, root: ObjId) {
+        let mut stack = vec![root];
+        let mut visited = Vec::new();
+        while let Some(id) = stack.pop() {
+            if visited.contains(&id) {
+                continue;
+            }
+            visited.push(id);
+            self.objects[id.0].escaped = true;
+            if let WebPrefsVal::Obj(wp_id) = self.objects[id.0].web_prefs {
+                stack.push(wp_id);
+            }
+            let nested = self.objects[id.0].nested_objs.clone();
+            stack.extend(nested);
+        }
+    }
+
+    fn taint_all_escaped(&mut self) {
+        let escaped_ids: Vec<ObjId> = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.escaped)
+            .map(|(i, _)| ObjId(i))
+            .collect();
+        for id in escaped_ids {
+            self.taint_obj_transitive(id);
+        }
+    }
+
+    fn bind_lexical(&mut self, name: String, val: Val) {
+        let region_id = self.cur_region();
+        if let Some(frame) = self.scopes.last_mut() {
+            frame.bindings.insert(
+                name,
+                Binding {
+                    val,
+                    created_region_id: region_id,
+                },
+            );
+        }
+    }
+
+    fn bind_var_hoisted(&mut self, name: String, val: Val) {
+        let cur_region = self.cur_region();
+        let fn_scope_idx = self
+            .scopes
+            .iter()
+            .rposition(|s| s.is_function_boundary)
+            .unwrap_or(0);
+        let fn_region = self.scopes[fn_scope_idx].region_id;
+        if let Some(existing) = self.scopes[fn_scope_idx].bindings.get(&name).copied() {
+            if cur_region == fn_region {
+                self.scopes[fn_scope_idx].bindings.insert(
+                    name,
+                    Binding {
+                        val,
+                        created_region_id: fn_region,
+                    },
+                );
+            } else {
+                let joined = self.join_vals(existing.val, val);
+                self.scopes[fn_scope_idx].bindings.insert(
+                    name,
+                    Binding {
+                        val: joined,
+                        created_region_id: existing.created_region_id,
+                    },
+                );
+            }
+        } else if cur_region == fn_region {
+            self.scopes[fn_scope_idx].bindings.insert(
+                name,
+                Binding {
+                    val,
+                    created_region_id: fn_region,
+                },
+            );
+        } else {
+            // Conditional first `var` declaration: could be undefined or `val` at runtime.
+            let joined = self.join_vals(Val::Opaque, val);
+            self.scopes[fn_scope_idx].bindings.insert(
+                name,
+                Binding {
+                    val: joined,
+                    created_region_id: fn_region,
+                },
+            );
+        }
+    }
+
+    fn assign_var(&mut self, name: &str, rhs_val: Val, is_simple_eq: bool) {
+        let cur_region = self.cur_region();
+        if let Some((scope_idx, existing)) = self.lookup_var(name) {
+            if is_simple_eq && existing.created_region_id == cur_region {
+                self.scopes[scope_idx].bindings.insert(
+                    name.to_string(),
+                    Binding {
+                        val: rhs_val,
+                        created_region_id: existing.created_region_id,
+                    },
+                );
+            } else {
+                let joined = self.join_vals(existing.val, rhs_val);
+                self.scopes[scope_idx].bindings.insert(
+                    name.to_string(),
+                    Binding {
+                        val: joined,
+                        created_region_id: existing.created_region_id,
+                    },
+                );
+            }
+        } else if is_simple_eq && cur_region == 0 {
+            self.bind_lexical(name.to_string(), rhs_val);
+        }
+    }
+
+    fn bind_param_pattern(&mut self, start: usize, end: usize) {
+        let mut i = start;
+        while i < end {
+            let t = &self.tokens[i];
+            if t.kind == JsTokKind::Punct {
+                if is_tok_punct(t, self.source, "=") {
+                    // Default parameter expression: skip to next top-level `,` / `}` / `]`
+                    i += 1;
+                    while i < end {
+                        let nt = &self.tokens[i];
+                        if nt.kind == JsTokKind::Punct {
+                            if let Some(close) = nt.match_idx {
+                                if close > i && close < end {
+                                    i = close + 1;
+                                    continue;
+                                }
+                            }
+                            if matches!(nt.text(self.source), "," | "}" | "]") {
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
                     continue;
                 }
-                if bytes[i] == q {
-                    i += 1;
+                i += 1;
+                continue;
+            }
+            if t.kind == JsTokKind::Ident {
+                let next_is_colon =
+                    i + 1 < end && is_tok_punct(&self.tokens[i + 1], self.source, ":");
+                if !next_is_colon {
+                    self.bind_lexical(t.text(self.source).to_string(), Val::Opaque);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn eval_statements(&mut self, start: usize, end: usize) {
+        let mut pos = start;
+        while pos < end {
+            let next = self.eval_stmt(pos, end);
+            pos = if next > pos { next } else { pos + 1 };
+        }
+    }
+
+    fn eval_stmt(&mut self, pos: usize, end: usize) -> usize {
+        if pos >= end {
+            return end;
+        }
+        let tok = &self.tokens[pos];
+        if is_tok_punct(tok, self.source, ";") {
+            return pos + 1;
+        }
+
+        // Block statement `{ ... }`
+        if is_tok_punct(tok, self.source, "{") && tok.is_block_brace {
+            if let Some(close) = tok.match_idx {
+                if close < end {
+                    self.push_scope(false, false);
+                    self.eval_statements(pos + 1, close);
+                    self.pop_scope();
+                    return close + 1;
+                }
+            }
+            return pos + 1;
+        }
+
+        if tok.kind == JsTokKind::Ident {
+            match tok.text(self.source) {
+                "const" | "let" | "var" => {
+                    let is_var = tok.text(self.source) == "var";
+                    return self.eval_var_decl(pos + 1, end, is_var);
+                }
+                "if" => return self.eval_if_stmt(pos + 1, end),
+                "else" => {
+                    self.push_scope(false, true);
+                    let next = self.eval_stmt(pos + 1, end);
+                    self.pop_scope();
+                    return next;
+                }
+                "while" | "with" => {
+                    let mut p = pos + 1;
+                    if p < end && is_tok_punct(&self.tokens[p], self.source, "(") {
+                        if let Some(rp) = self.tokens[p].match_idx {
+                            if rp < end {
+                                self.eval_comma_expr(p + 1, rp);
+                                p = rp + 1;
+                            }
+                        }
+                    }
+                    self.push_scope(false, true);
+                    let next = self.eval_stmt(p, end);
+                    self.pop_scope();
+                    return next;
+                }
+                "do" => {
+                    self.push_scope(false, true);
+                    let mut p = self.eval_stmt(pos + 1, end);
+                    self.pop_scope();
+                    if p < end && is_tok_ident(&self.tokens[p], self.source, "while") {
+                        p += 1;
+                        if p < end && is_tok_punct(&self.tokens[p], self.source, "(") {
+                            if let Some(rp) = self.tokens[p].match_idx {
+                                if rp < end {
+                                    self.eval_comma_expr(p + 1, rp);
+                                    p = rp + 1;
+                                }
+                            }
+                        }
+                        if p < end && is_tok_punct(&self.tokens[p], self.source, ";") {
+                            p += 1;
+                        }
+                    }
+                    return p;
+                }
+                "for" => return self.eval_for_stmt(pos + 1, end),
+                "switch" => return self.eval_switch_stmt(pos + 1, end),
+                "try" => return self.eval_try_stmt(pos + 1, end),
+                "function" => return self.eval_function_decl_or_expr(pos, end, true).1,
+                "async"
+                    if pos + 1 < end
+                        && is_tok_ident(&self.tokens[pos + 1], self.source, "function")
+                        && !self.tokens[pos + 1].preceded_by_newline =>
+                {
+                    return self.eval_function_decl_or_expr(pos + 1, end, true).1;
+                }
+                "class" => return self.eval_class_decl_or_expr(pos, end).1,
+                "import" => return self.eval_import_stmt(pos + 1, end),
+                "export" => {
+                    let mut p = pos + 1;
+                    if p < end && is_tok_ident(&self.tokens[p], self.source, "default") {
+                        p += 1;
+                    }
+                    return self.eval_stmt(p, end);
+                }
+                "return" | "throw" => {
+                    let p = pos + 1;
+                    if p >= end
+                        || self.tokens[p].preceded_by_newline
+                        || is_tok_punct(&self.tokens[p], self.source, ";")
+                        || is_tok_punct(&self.tokens[p], self.source, "}")
+                    {
+                        return if p < end && is_tok_punct(&self.tokens[p], self.source, ";") {
+                            p + 1
+                        } else {
+                            p
+                        };
+                    }
+                    let stmt_end = self.find_expr_stmt_end(p, end);
+                    self.eval_comma_expr(p, stmt_end);
+                    return if stmt_end < end
+                        && is_tok_punct(&self.tokens[stmt_end], self.source, ";")
+                    {
+                        stmt_end + 1
+                    } else {
+                        stmt_end
+                    };
+                }
+                "break" | "continue" | "debugger" => {
+                    let mut p = pos + 1;
+                    if p < end
+                        && !self.tokens[p].preceded_by_newline
+                        && self.tokens[p].kind == JsTokKind::Ident
+                    {
+                        p += 1;
+                    }
+                    if p < end && is_tok_punct(&self.tokens[p], self.source, ";") {
+                        p += 1;
+                    }
+                    return p;
+                }
+                "case" => {
+                    // Inside switch body: skip `case <expr>:`
+                    let mut p = pos + 1;
+                    while p < end && !is_tok_punct(&self.tokens[p], self.source, ":") {
+                        if let Some(close) = self.tokens[p].match_idx {
+                            if close > p && close < end {
+                                p = close + 1;
+                                continue;
+                            }
+                        }
+                        p += 1;
+                    }
+                    return (p + 1).min(end);
+                }
+                "default"
+                    if pos + 1 < end && is_tok_punct(&self.tokens[pos + 1], self.source, ":") =>
+                {
+                    return pos + 2;
+                }
+                _ => {
+                    // Labeled statement `label: stmt`
+                    if pos + 1 < end && is_tok_punct(&self.tokens[pos + 1], self.source, ":") {
+                        return self.eval_stmt(pos + 2, end);
+                    }
+                }
+            }
+        }
+
+        // Expression statement (until `;` or ASI newline)
+        let stmt_end = self.find_expr_stmt_end(pos, end);
+        self.eval_comma_expr(pos, stmt_end);
+        if stmt_end < end && is_tok_punct(&self.tokens[stmt_end], self.source, ";") {
+            stmt_end + 1
+        } else {
+            stmt_end
+        }
+    }
+
+    fn eval_import_stmt(&mut self, mut pos: usize, end: usize) -> usize {
+        // Recognize `import { BrowserWindow, BrowserWindow as BW } from "electron";`
+        let stmt_end = self.find_expr_stmt_end(pos, end);
+        if pos < stmt_end && is_tok_punct(&self.tokens[pos], self.source, "{") {
+            if let Some(close) = self.tokens[pos].match_idx {
+                if close < stmt_end {
+                    let mut i = pos + 1;
+                    while i < close {
+                        if self.tokens[i].kind == JsTokKind::Ident {
+                            let orig = self.tokens[i].text(self.source);
+                            let local = if i + 2 < close
+                                && is_tok_ident(&self.tokens[i + 1], self.source, "as")
+                                && self.tokens[i + 2].kind == JsTokKind::Ident
+                            {
+                                let l = self.tokens[i + 2].text(self.source);
+                                i += 2;
+                                l
+                            } else {
+                                orig
+                            };
+                            if is_window_ctor_name(orig) {
+                                self.bind_lexical(local.to_string(), Val::WindowCtor);
+                            }
+                        }
+                        i += 1;
+                    }
+                    pos = close + 1;
+                }
+            }
+        }
+        let _ = pos;
+        if stmt_end < end && is_tok_punct(&self.tokens[stmt_end], self.source, ";") {
+            stmt_end + 1
+        } else {
+            stmt_end
+        }
+    }
+
+    fn eval_if_stmt(&mut self, mut pos: usize, end: usize) -> usize {
+        if pos < end && is_tok_punct(&self.tokens[pos], self.source, "(") {
+            if let Some(rp) = self.tokens[pos].match_idx {
+                if rp < end {
+                    self.eval_comma_expr(pos + 1, rp);
+                    pos = rp + 1;
+                }
+            }
+        }
+        self.push_scope(false, true);
+        pos = self.eval_stmt(pos, end);
+        self.pop_scope();
+        if pos < end && is_tok_ident(&self.tokens[pos], self.source, "else") {
+            self.push_scope(false, true);
+            pos = self.eval_stmt(pos + 1, end);
+            self.pop_scope();
+        }
+        pos
+    }
+
+    fn eval_for_stmt(&mut self, mut pos: usize, end: usize) -> usize {
+        if pos < end && is_tok_ident(&self.tokens[pos], self.source, "await") {
+            pos += 1;
+        }
+        self.push_scope(false, true);
+        if pos < end && is_tok_punct(&self.tokens[pos], self.source, "(") {
+            if let Some(rp) = self.tokens[pos].match_idx {
+                if rp < end {
+                    self.eval_statements(pos + 1, rp);
+                    pos = rp + 1;
+                }
+            }
+        }
+        pos = self.eval_stmt(pos, end);
+        self.pop_scope();
+        pos
+    }
+
+    fn eval_switch_stmt(&mut self, mut pos: usize, end: usize) -> usize {
+        if pos < end && is_tok_punct(&self.tokens[pos], self.source, "(") {
+            if let Some(rp) = self.tokens[pos].match_idx {
+                if rp < end {
+                    self.eval_comma_expr(pos + 1, rp);
+                    pos = rp + 1;
+                }
+            }
+        }
+        if pos < end && is_tok_punct(&self.tokens[pos], self.source, "{") {
+            if let Some(rb) = self.tokens[pos].match_idx {
+                if rb < end {
+                    self.push_scope(false, true);
+                    self.eval_statements(pos + 1, rb);
+                    self.pop_scope();
+                    return rb + 1;
+                }
+            }
+        }
+        pos
+    }
+
+    fn eval_try_stmt(&mut self, mut pos: usize, end: usize) -> usize {
+        if pos < end && is_tok_punct(&self.tokens[pos], self.source, "{") {
+            if let Some(rb) = self.tokens[pos].match_idx {
+                if rb < end {
+                    self.push_scope(false, true);
+                    self.eval_statements(pos + 1, rb);
+                    self.pop_scope();
+                    pos = rb + 1;
+                }
+            }
+        }
+        if pos < end && is_tok_ident(&self.tokens[pos], self.source, "catch") {
+            pos += 1;
+            self.push_scope(false, true);
+            if pos < end && is_tok_punct(&self.tokens[pos], self.source, "(") {
+                if let Some(rp) = self.tokens[pos].match_idx {
+                    if rp < end {
+                        self.bind_param_pattern(pos + 1, rp);
+                        pos = rp + 1;
+                    }
+                }
+            }
+            if pos < end && is_tok_punct(&self.tokens[pos], self.source, "{") {
+                if let Some(rb) = self.tokens[pos].match_idx {
+                    if rb < end {
+                        self.eval_statements(pos + 1, rb);
+                        pos = rb + 1;
+                    }
+                }
+            }
+            self.pop_scope();
+        }
+        if pos < end && is_tok_ident(&self.tokens[pos], self.source, "finally") {
+            pos += 1;
+            if pos < end && is_tok_punct(&self.tokens[pos], self.source, "{") {
+                if let Some(rb) = self.tokens[pos].match_idx {
+                    if rb < end {
+                        self.push_scope(false, true);
+                        self.eval_statements(pos + 1, rb);
+                        self.pop_scope();
+                        pos = rb + 1;
+                    }
+                }
+            }
+        }
+        pos
+    }
+
+    fn eval_function_decl_or_expr(
+        &mut self,
+        pos: usize,
+        end: usize,
+        is_decl: bool,
+    ) -> (Val, usize) {
+        let mut p = pos + 1; // skip `function`
+        if p < end && is_tok_punct(&self.tokens[p], self.source, "*") {
+            p += 1;
+        }
+        let mut fn_name: Option<String> = None;
+        if p < end && self.tokens[p].kind == JsTokKind::Ident {
+            fn_name = Some(self.tokens[p].text(self.source).to_string());
+            p += 1;
+        }
+        if is_decl {
+            if let Some(ref name) = fn_name {
+                self.bind_lexical(name.clone(), Val::Opaque);
+            }
+        }
+        let mut param_span = None;
+        if p < end && is_tok_punct(&self.tokens[p], self.source, "(") {
+            if let Some(rp) = self.tokens[p].match_idx {
+                if rp < end {
+                    param_span = Some((p + 1, rp));
+                    p = rp + 1;
+                }
+            }
+        }
+        if p < end && is_tok_punct(&self.tokens[p], self.source, "{") {
+            if let Some(rb) = self.tokens[p].match_idx {
+                if rb < end {
+                    self.push_scope(true, true);
+                    self.function_depth += 1;
+                    if let Some((ps, pe)) = param_span {
+                        self.bind_param_pattern(ps, pe);
+                    }
+                    self.eval_statements(p + 1, rb);
+                    self.function_depth -= 1;
+                    self.pop_scope();
+                    return (Val::Opaque, rb + 1);
+                }
+            }
+        }
+        (Val::Opaque, p)
+    }
+
+    fn eval_class_decl_or_expr(&mut self, pos: usize, end: usize) -> (Val, usize) {
+        let mut p = pos + 1; // skip `class`
+        while p < end && !is_tok_punct(&self.tokens[p], self.source, "{") {
+            p += 1;
+        }
+        if p < end && is_tok_punct(&self.tokens[p], self.source, "{") {
+            if let Some(rb) = self.tokens[p].match_idx {
+                if rb < end {
+                    let mut m = p + 1;
+                    while m < rb {
+                        let t = &self.tokens[m];
+                        if is_tok_punct(t, self.source, "(") {
+                            if let Some(rp) = t.match_idx {
+                                if rp + 1 < rb
+                                    && is_tok_punct(&self.tokens[rp + 1], self.source, "{")
+                                {
+                                    if let Some(mb) = self.tokens[rp + 1].match_idx {
+                                        if mb < rb {
+                                            self.push_scope(true, true);
+                                            self.function_depth += 1;
+                                            self.bind_param_pattern(m + 1, rp);
+                                            self.eval_statements(rp + 2, mb);
+                                            self.function_depth -= 1;
+                                            self.pop_scope();
+                                            m = mb + 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if is_tok_punct(t, self.source, "=") {
+                            let expr_end = self.find_expr_stmt_end(m + 1, rb);
+                            self.eval_comma_expr(m + 1, expr_end);
+                            m = expr_end;
+                            continue;
+                        }
+                        m += 1;
+                    }
+                    return (Val::Opaque, rb + 1);
+                }
+            }
+        }
+        (Val::Opaque, p)
+    }
+
+    fn eval_var_decl(&mut self, mut pos: usize, end: usize, is_var: bool) -> usize {
+        loop {
+            if pos >= end {
+                break;
+            }
+            let t = &self.tokens[pos];
+            // Pattern: `{ ... }`, `[ ... ]`, or `ident`
+            if is_tok_punct(t, self.source, "{") {
+                if let Some(rb) = t.match_idx {
+                    if rb < end {
+                        let pat_start = pos + 1;
+                        let pat_end = rb;
+                        pos = rb + 1;
+                        let mut init_val = Val::Opaque;
+                        if pos < end && is_tok_punct(&self.tokens[pos], self.source, "=") {
+                            let rhs_start = pos + 1;
+                            let rhs_end = self.find_declarator_rhs_end(rhs_start, end);
+                            init_val = self.eval_assign_expr(rhs_start, rhs_end).val;
+                            pos = rhs_end;
+                        }
+                        self.apply_object_destructuring(pat_start, pat_end, init_val, is_var);
+                    } else {
+                        break;
+                    }
+                } else {
                     break;
+                }
+            } else if is_tok_punct(t, self.source, "[") {
+                if let Some(rb) = t.match_idx {
+                    if rb < end {
+                        let pat_start = pos + 1;
+                        let pat_end = rb;
+                        pos = rb + 1;
+                        if pos < end && is_tok_punct(&self.tokens[pos], self.source, "=") {
+                            let rhs_start = pos + 1;
+                            let rhs_end = self.find_declarator_rhs_end(rhs_start, end);
+                            let _ = self.eval_assign_expr(rhs_start, rhs_end);
+                            pos = rhs_end;
+                        }
+                        self.bind_param_pattern(pat_start, pat_end);
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            } else if t.kind == JsTokKind::Ident {
+                let name = t.text(self.source).to_string();
+                pos += 1;
+                let mut init_val = Val::Opaque;
+                if pos < end && is_tok_punct(&self.tokens[pos], self.source, "=") {
+                    let rhs_start = pos + 1;
+                    let rhs_end = self.find_declarator_rhs_end(rhs_start, end);
+                    init_val = self.eval_assign_expr(rhs_start, rhs_end).val;
+                    pos = rhs_end;
+                }
+                if is_var {
+                    self.bind_var_hoisted(name, init_val);
+                } else {
+                    self.bind_lexical(name, init_val);
+                }
+            } else {
+                break;
+            }
+
+            if pos < end && is_tok_punct(&self.tokens[pos], self.source, ",") {
+                pos += 1;
+                continue;
+            }
+            if pos < end && is_tok_punct(&self.tokens[pos], self.source, ";") {
+                pos += 1;
+            }
+            break;
+        }
+        pos
+    }
+
+    fn apply_object_destructuring(
+        &mut self,
+        pat_start: usize,
+        pat_end: usize,
+        src_val: Val,
+        is_var: bool,
+    ) {
+        let mut i = pat_start;
+        while i < pat_end {
+            if is_tok_punct(&self.tokens[i], self.source, "...") {
+                i += 1;
+                if i < pat_end && self.tokens[i].kind == JsTokKind::Ident {
+                    let name = self.tokens[i].text(self.source).to_string();
+                    if is_var {
+                        self.bind_var_hoisted(name, Val::Opaque);
+                    } else {
+                        self.bind_lexical(name, Val::Opaque);
+                    }
+                }
+                break;
+            }
+            let prop_name = if self.tokens[i].kind == JsTokKind::Ident {
+                Some(self.tokens[i].text(self.source).to_string())
+            } else {
+                decode_js_string_token(&self.tokens[i], self.source)
+            };
+            let Some(prop) = prop_name else {
+                i += 1;
+                continue;
+            };
+            i += 1;
+            let mut local_name: Option<String> = Some(prop.clone());
+            if i < pat_end && is_tok_punct(&self.tokens[i], self.source, ":") {
+                i += 1;
+                if i < pat_end && self.tokens[i].kind == JsTokKind::Ident {
+                    local_name = Some(self.tokens[i].text(self.source).to_string());
+                    i += 1;
+                } else if i < pat_end
+                    && (is_tok_punct(&self.tokens[i], self.source, "{")
+                        || is_tok_punct(&self.tokens[i], self.source, "["))
+                {
+                    if let Some(close) = self.tokens[i].match_idx {
+                        self.bind_param_pattern(i + 1, close.min(pat_end));
+                        i = (close + 1).min(pat_end);
+                    }
+                    local_name = None;
+                } else {
+                    local_name = None;
+                }
+            }
+            let mut has_default = false;
+            if i < pat_end && is_tok_punct(&self.tokens[i], self.source, "=") {
+                has_default = true;
+                let def_start = i + 1;
+                let mut def_end = def_start;
+                while def_end < pat_end {
+                    let nt = &self.tokens[def_end];
+                    if nt.kind == JsTokKind::Punct {
+                        if let Some(close) = nt.match_idx {
+                            if close > def_end && close < pat_end {
+                                def_end = close + 1;
+                                continue;
+                            }
+                        }
+                        if nt.text(self.source) == "," {
+                            break;
+                        }
+                    }
+                    def_end += 1;
+                }
+                self.push_scope(false, true);
+                let _ = self.eval_assign_expr(def_start, def_end);
+                self.pop_scope();
+                i = def_end;
+            }
+
+            if let Some(local) = local_name {
+                let bound_val = if has_default {
+                    Val::Opaque
+                } else if prop == "webPreferences" {
+                    if let Val::Obj(src_id) = src_val {
+                        match self.objects[src_id.0].web_prefs {
+                            WebPrefsVal::Obj(wp_id) => Val::Obj(wp_id),
+                            WebPrefsVal::Absent | WebPrefsVal::Unknown => Val::Opaque,
+                        }
+                    } else {
+                        Val::Opaque
+                    }
+                } else if is_window_ctor_name(&prop) {
+                    Val::WindowCtor
+                } else {
+                    Val::Opaque
+                };
+                if is_var {
+                    self.bind_var_hoisted(local, bound_val);
+                } else {
+                    self.bind_lexical(local, bound_val);
+                }
+            }
+
+            if i < pat_end && is_tok_punct(&self.tokens[i], self.source, ",") {
+                i += 1;
+            }
+        }
+    }
+
+    fn find_declarator_rhs_end(&self, start: usize, end: usize) -> usize {
+        let mut i = start;
+        while i < end {
+            let t = &self.tokens[i];
+            if i > start && self.is_asi_break(i) {
+                return i;
+            }
+            if t.kind == JsTokKind::TemplateHead {
+                if let Some(close) = t.match_idx {
+                    if close > i && close < end {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            if t.kind == JsTokKind::Punct {
+                if let Some(close) = t.match_idx {
+                    if close > i && close < end {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                if matches!(t.text(self.source), "," | ";" | "}") {
+                    return i;
+                }
+            }
+            i += 1;
+        }
+        end
+    }
+
+    fn find_expr_stmt_end(&self, start: usize, end: usize) -> usize {
+        let mut i = start;
+        while i < end {
+            let t = &self.tokens[i];
+            if i > start && self.is_asi_break(i) {
+                return i;
+            }
+            if t.kind == JsTokKind::TemplateHead {
+                if let Some(close) = t.match_idx {
+                    if close > i && close < end {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            if t.kind == JsTokKind::Punct {
+                if let Some(close) = t.match_idx {
+                    if close > i && close < end {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                if matches!(t.text(self.source), ";" | "}") {
+                    return i;
+                }
+            }
+            i += 1;
+        }
+        end
+    }
+
+    fn is_asi_break(&self, idx: usize) -> bool {
+        let cur = &self.tokens[idx];
+        if !cur.preceded_by_newline || idx == 0 {
+            return false;
+        }
+        let prev = &self.tokens[idx - 1];
+        // Previous token ended a complete expression value (not an infix/prefix operator).
+        let prev_ended_expr = match prev.kind {
+            JsTokKind::Number
+            | JsTokKind::String
+            | JsTokKind::TemplateNoSub
+            | JsTokKind::TemplateTail
+            | JsTokKind::Regex => true,
+            JsTokKind::Ident => !matches!(
+                prev.text(self.source),
+                "return"
+                    | "throw"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "in"
+                    | "of"
+                    | "instanceof"
+                    | "await"
+                    | "yield"
+                    | "case"
+                    | "else"
+                    | "do"
+            ),
+            JsTokKind::Punct => matches!(prev.text(self.source), ")" | "]" | "}" | "++" | "--"),
+            JsTokKind::TemplateHead | JsTokKind::TemplateMid => false,
+        };
+        if !prev_ended_expr {
+            return false;
+        }
+        // Current token does NOT continue an expression (not an operator / `.` / `?.` / `(` / `[` / `?` / `:`).
+        match cur.kind {
+            JsTokKind::Ident
+            | JsTokKind::Number
+            | JsTokKind::String
+            | JsTokKind::TemplateNoSub
+            | JsTokKind::TemplateHead
+            | JsTokKind::Regex => true,
+            JsTokKind::Punct => matches!(cur.text(self.source), "{" | ";" | "}"),
+            JsTokKind::TemplateMid | JsTokKind::TemplateTail => false,
+        }
+    }
+
+    fn split_top_level(&self, start: usize, end: usize, sep: &str) -> Vec<(usize, usize)> {
+        let mut parts = Vec::new();
+        if start >= end {
+            return parts;
+        }
+        let mut cur = start;
+        let mut i = start;
+        while i < end {
+            let t = &self.tokens[i];
+            if t.kind == JsTokKind::TemplateHead {
+                if let Some(close) = t.match_idx {
+                    if close > i && close < end {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            if t.kind == JsTokKind::Punct {
+                if let Some(close) = t.match_idx {
+                    if close > i && close < end {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                if t.text(self.source) == sep {
+                    parts.push((cur, i));
+                    cur = i + 1;
+                }
+            }
+            i += 1;
+        }
+        parts.push((cur, end));
+        parts
+    }
+
+    fn eval_comma_expr(&mut self, start: usize, end: usize) -> EvalResult {
+        let parts = self.split_top_level(start, end, ",");
+        let mut last = EvalResult::opaque();
+        for (s, e) in parts {
+            if s < e {
+                last = self.eval_assign_expr(s, e);
+            }
+        }
+        last
+    }
+
+    /// Find the first top-level operator matching `pred` in `tokens[start..end]`.
+    fn find_top_level_punct(
+        &self,
+        start: usize,
+        end: usize,
+        pred: impl Fn(&str) -> bool,
+    ) -> Option<usize> {
+        let mut i = start;
+        while i < end {
+            let t = &self.tokens[i];
+            if t.kind == JsTokKind::TemplateHead {
+                if let Some(close) = t.match_idx {
+                    if close > i && close < end {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            if t.kind == JsTokKind::Punct {
+                if let Some(close) = t.match_idx {
+                    if close > i && close < end {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                if pred(t.text(self.source)) {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn detect_arrow_fn_at_start(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<(Option<(usize, usize)>, Option<String>, usize)> {
+        let mut p = start;
+        if p < end && is_tok_ident(&self.tokens[p], self.source, "async") {
+            p += 1;
+        }
+        if p >= end {
+            return None;
+        }
+        if is_tok_punct(&self.tokens[p], self.source, "(") {
+            let rp = self.tokens[p].match_idx?;
+            if rp + 1 < end && is_tok_punct(&self.tokens[rp + 1], self.source, "=>") {
+                return Some((Some((p + 1, rp)), None, rp + 1));
+            }
+        } else if self.tokens[p].kind == JsTokKind::Ident
+            && p + 1 < end
+            && is_tok_punct(&self.tokens[p + 1], self.source, "=>")
+        {
+            return Some((
+                None,
+                Some(self.tokens[p].text(self.source).to_string()),
+                p + 1,
+            ));
+        }
+        None
+    }
+
+    fn eval_assign_expr(&mut self, start: usize, end: usize) -> EvalResult {
+        if start >= end {
+            return EvalResult::opaque();
+        }
+
+        // Arrow function ONLY when `=>` immediately follows `[async] ident` or `[async] (params)`
+        // at `start` (never stealing `=>` from inside a ternary `flag ? () => a : () => b` or `f = () => ...`!).
+        if let Some((param_span, single_param, arrow_idx)) =
+            self.detect_arrow_fn_at_start(start, end)
+        {
+            self.push_scope(true, true);
+            self.function_depth += 1;
+            if let Some((ps, pe)) = param_span {
+                self.bind_param_pattern(ps, pe);
+            } else if let Some(name) = single_param {
+                self.bind_lexical(name, Val::Opaque);
+            }
+            let body_start = arrow_idx + 1;
+            if body_start < end && is_tok_punct(&self.tokens[body_start], self.source, "{") {
+                if let Some(rb) = self.tokens[body_start].match_idx {
+                    if rb < end {
+                        self.eval_statements(body_start + 1, rb);
+                    }
+                }
+            } else {
+                self.eval_assign_expr(body_start, end);
+            }
+            self.function_depth -= 1;
+            self.pop_scope();
+            return EvalResult::opaque();
+        }
+
+        // Assignment `lhs (= | ??= | ||= | &&= | ...) rhs` — ONLY when no conditional/logical
+        // operator (`?`, `&&`, `||`, `??`) precedes `op_idx` (so `flag ? a = 1 : b = 2` parses
+        // as a ternary with two conditional assignments!).
+        if let Some(op_idx) = self.find_top_level_punct(start, end, is_assign_op) {
+            let has_cond_before_assign = self
+                .find_top_level_punct(start, op_idx, |op| matches!(op, "?" | "&&" | "||" | "??"))
+                .is_some();
+            if !has_cond_before_assign {
+                let op = self.tokens[op_idx].text(self.source);
+                let is_simple_eq = op == "=";
+                let rhs_start = op_idx + 1;
+
+                // Destructuring assignment `({ webPreferences: wp } = cfg)` or `{ webPreferences: wp } = cfg`
+                if is_simple_eq
+                    && start < op_idx
+                    && is_tok_punct(&self.tokens[start], self.source, "{")
+                    && self.tokens[start].match_idx == Some(op_idx - 1)
+                {
+                    let rhs = self.eval_assign_expr(rhs_start, end);
+                    self.apply_destructuring_reassign(start + 1, op_idx - 1, rhs.val);
+                    return rhs;
+                }
+
+                let lhs_res = self.eval_conditional_expr(start, op_idx);
+                let rhs_res = self.eval_assign_expr(rhs_start, end);
+                let rhs_src = if rhs_start < end {
+                    &self.source[self.tokens[rhs_start].start..self.tokens[end - 1].end]
+                } else {
+                    ""
+                };
+
+                match lhs_res.lhs {
+                    LhsTarget::Ident(name) => {
+                        self.assign_var(&name, rhs_res.val, is_simple_eq);
+                    }
+                    LhsTarget::Member { base, prop } => {
+                        self.apply_member_assignment(
+                            base,
+                            prop,
+                            rhs_res.val,
+                            rhs_src,
+                            is_simple_eq,
+                        );
+                    }
+                    LhsTarget::None => {}
+                }
+                return rhs_res;
+            }
+        }
+
+        self.eval_conditional_expr(start, end)
+    }
+
+    fn apply_destructuring_reassign(&mut self, pat_start: usize, pat_end: usize, src_val: Val) {
+        let mut i = pat_start;
+        while i < pat_end {
+            let prop_name = if self.tokens[i].kind == JsTokKind::Ident {
+                Some(self.tokens[i].text(self.source).to_string())
+            } else {
+                decode_js_string_token(&self.tokens[i], self.source)
+            };
+            let Some(prop) = prop_name else {
+                i += 1;
+                continue;
+            };
+            i += 1;
+            let mut local = prop.clone();
+            if i < pat_end && is_tok_punct(&self.tokens[i], self.source, ":") {
+                i += 1;
+                if i < pat_end && self.tokens[i].kind == JsTokKind::Ident {
+                    local = self.tokens[i].text(self.source).to_string();
+                    i += 1;
+                }
+            }
+            let val = if prop == "webPreferences" {
+                if let Val::Obj(src_id) = src_val {
+                    match self.objects[src_id.0].web_prefs {
+                        WebPrefsVal::Obj(wp_id) => Val::Obj(wp_id),
+                        _ => Val::Opaque,
+                    }
+                } else {
+                    Val::Opaque
+                }
+            } else if is_window_ctor_name(&prop) {
+                Val::WindowCtor
+            } else {
+                Val::Opaque
+            };
+            self.assign_var(&local, val, true);
+            if i < pat_end && is_tok_punct(&self.tokens[i], self.source, ",") {
+                i += 1;
+            }
+        }
+    }
+
+    fn apply_member_assignment(
+        &mut self,
+        base: Val,
+        prop: MemberProp,
+        rhs_val: Val,
+        rhs_src: &str,
+        is_simple_eq: bool,
+    ) {
+        let cur_region = self.cur_region();
+        match prop {
+            MemberProp::Static(ref name) if name == "preload" => {
+                let rhs_preload = if is_simple_eq {
+                    eval_preload_rhs(rhs_src, self.main_dir)
+                } else {
+                    PreloadValue::Unknown
+                };
+                if let Val::Obj(obj_id) = base {
+                    let obj = &mut self.objects[obj_id.0];
+                    if is_simple_eq
+                        && obj.created_region_id == cur_region
+                        && obj.preload == PreloadValue::Absent
+                    {
+                        obj.preload = rhs_preload;
+                    } else {
+                        // Overwriting an existing `.preload` via later statement or conditional
+                        // mutation fails closed (join -> Unknown if values differ).
+                        obj.preload = obj.preload.join(&rhs_preload);
+                    }
+                } else {
+                    self.saw_global_unresolvable = true;
+                }
+            }
+            MemberProp::Static(ref name) if name == "webPreferences" => {
+                let new_wp = if is_simple_eq {
+                    match rhs_val {
+                        Val::Obj(wp_id) => WebPrefsVal::Obj(wp_id),
+                        Val::Opaque | Val::WindowCtor => WebPrefsVal::Unknown,
+                    }
+                } else {
+                    WebPrefsVal::Unknown
+                };
+                if let Val::Obj(obj_id) = base {
+                    let obj = &mut self.objects[obj_id.0];
+                    if is_simple_eq && obj.created_region_id == cur_region {
+                        // Unconditional straight-line replacement `cfg.webPreferences = { preload: ui }`
+                        // accurately tracks the new `webPreferences` object!
+                        obj.web_prefs = new_wp;
+                        obj.web_prefs_var_ref = None;
+                    } else {
+                        // Conditional / function / loop replacement MUST weak-join!
+                        obj.web_prefs = obj.web_prefs.join(new_wp);
+                    }
+                } else {
+                    self.saw_global_unresolvable = true;
+                }
+            }
+            MemberProp::Static(_) => {
+                if let (Val::Obj(base_id), Val::Obj(child_id)) = (base, rhs_val) {
+                    self.objects[base_id.0].nested_objs.push(child_id);
+                }
+            }
+            MemberProp::Dynamic => {
+                if let Val::Obj(obj_id) = base {
+                    self.objects[obj_id.0].preload = PreloadValue::Unknown;
+                    self.objects[obj_id.0].web_prefs = WebPrefsVal::Unknown;
+                }
+            }
+        }
+    }
+
+    fn eval_conditional_expr(&mut self, start: usize, end: usize) -> EvalResult {
+        // Ternary `cond ? then_expr : else_expr`
+        if let Some(q_idx) = self.find_top_level_punct(start, end, |op| op == "?") {
+            // Find matching top-level `:` accounting for nested `? ... :`
+            let mut colon_idx = None;
+            let mut q_depth = 1usize;
+            let mut i = q_idx + 1;
+            while i < end {
+                let t = &self.tokens[i];
+                if t.kind == JsTokKind::TemplateHead {
+                    if let Some(close) = t.match_idx {
+                        if close > i && close < end {
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                }
+                if t.kind == JsTokKind::Punct {
+                    if let Some(close) = t.match_idx {
+                        if close > i && close < end {
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                    match t.text(self.source) {
+                        "?" => q_depth += 1,
+                        ":" => {
+                            q_depth -= 1;
+                            if q_depth == 0 {
+                                colon_idx = Some(i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 i += 1;
             }
-            continue;
-        }
-        if b == b'[' {
-            depth += 1;
-        } else if b == b']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
+            if let Some(c_idx) = colon_idx {
+                let _ = self.eval_logical_expr(start, q_idx);
+                self.push_scope(false, true);
+                let then_v = self.eval_assign_expr(q_idx + 1, c_idx).val;
+                self.pop_scope();
+                self.push_scope(false, true);
+                let else_v = self.eval_assign_expr(c_idx + 1, end).val;
+                self.pop_scope();
+                let joined = self.join_vals(then_v, else_v);
+                return EvalResult {
+                    val: joined,
+                    lhs: LhsTarget::None,
+                    call_target: CallTarget::Other,
+                    var_ref: None,
+                };
             }
         }
-        i += 1;
+        self.eval_logical_expr(start, end)
     }
-    None
-}
 
-fn decode_static_quoted_key(inner: &str) -> Option<String> {
-    let mut s = inner.trim();
-    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
-        s = s[1..s.len() - 1].trim();
-    }
-    let bytes = s.as_bytes();
-    if bytes.len() < 2 {
-        return None;
-    }
-    let q = bytes[0];
-    if !matches!(q, b'"' | b'\'' | b'`') || bytes[bytes.len() - 1] != q {
-        return None;
-    }
-    let mut i = 1usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\\' && i + 2 < bytes.len() {
-            i += 2;
-            continue;
+    fn eval_logical_expr(&mut self, start: usize, end: usize) -> EvalResult {
+        // Short-circuit `&&`, `||`, `??`: RHS executes conditionally -> new region!
+        if let Some(op_idx) =
+            self.find_top_level_punct(start, end, |op| matches!(op, "&&" | "||" | "??"))
+        {
+            let lhs = self.eval_binary_expr(start, op_idx).val;
+            self.push_scope(false, true);
+            let rhs = self.eval_logical_expr(op_idx + 1, end).val;
+            self.pop_scope();
+            let joined = self.join_vals(lhs, rhs);
+            return EvalResult {
+                val: joined,
+                lhs: LhsTarget::None,
+                call_target: CallTarget::Other,
+                var_ref: None,
+            };
         }
-        if bytes[i] == q {
-            return None;
-        }
-        if q == b'`' && bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
-            return None;
-        }
-        i += 1;
+        self.eval_binary_expr(start, end)
     }
-    decode_js_string_literal(&s[1..s.len() - 1])
-}
 
-fn expr_starts_with_object_or_assign(rhs: &str) -> bool {
-    let mut s = rhs.trim();
-    while s.starts_with('(') {
-        s = s[1..].trim_start();
+    fn eval_binary_expr(&mut self, start: usize, end: usize) -> EvalResult {
+        if let Some(op_idx) = self.find_top_level_punct(start, end, |op| {
+            matches!(
+                op,
+                "==="
+                    | "!=="
+                    | "=="
+                    | "!="
+                    | "<="
+                    | ">="
+                    | "<"
+                    | ">"
+                    | "+"
+                    | "-"
+                    | "*"
+                    | "/"
+                    | "%"
+                    | "**"
+                    | "|"
+                    | "&"
+                    | "^"
+                    | "<<"
+                    | ">>"
+                    | ">>>"
+            )
+        }) {
+            if op_idx > start {
+                let _ = self.eval_unary_expr(start, op_idx);
+                let _ = self.eval_binary_expr(op_idx + 1, end);
+                return EvalResult::opaque();
+            }
+        }
+        self.eval_unary_expr(start, end)
     }
-    s.starts_with('{') || s.starts_with("Object.assign") || s.starts_with("Object .assign")
-}
 
-fn record_arg_value(stack: &mut [MainScanDelim], val: ExprVal) {
-    if let Some(MainScanDelim::Paren {
-        cur_arg_val,
-        cur_arg_saw_token,
-        cur_arg_member_base,
-        ..
-    }) = stack.last_mut()
-    {
-        *cur_arg_saw_token = true;
-        *cur_arg_member_base = None;
-        if cur_arg_val.is_none() {
-            *cur_arg_val = Some(val);
+    fn eval_unary_expr(&mut self, start: usize, end: usize) -> EvalResult {
+        if start >= end {
+            return EvalResult::opaque();
+        }
+        let first = &self.tokens[start];
+        if first.kind == JsTokKind::Ident {
+            match first.text(self.source) {
+                "new" => return self.eval_postfix_expr(start + 1, end),
+                "delete" => {
+                    let target = self.eval_unary_expr(start + 1, end);
+                    if let LhsTarget::Member { base, prop } = target.lhs {
+                        match prop {
+                            MemberProp::Static(ref name)
+                                if name == "preload" || name == "webPreferences" =>
+                            {
+                                if let Val::Obj(id) = base {
+                                    if name == "preload" {
+                                        self.objects[id.0].preload = PreloadValue::Unknown;
+                                    } else {
+                                        self.objects[id.0].web_prefs = WebPrefsVal::Unknown;
+                                    }
+                                } else {
+                                    self.saw_global_unresolvable = true;
+                                }
+                            }
+                            MemberProp::Dynamic => {
+                                if let Val::Obj(id) = base {
+                                    self.objects[id.0].preload = PreloadValue::Unknown;
+                                    self.objects[id.0].web_prefs = WebPrefsVal::Unknown;
+                                }
+                            }
+                            MemberProp::Static(_) => {}
+                        }
+                    }
+                    return EvalResult::opaque();
+                }
+                "typeof" | "void" | "await" | "yield" => {
+                    let _ = self.eval_unary_expr(start + 1, end);
+                    return EvalResult::opaque();
+                }
+                _ => {}
+            }
+        }
+        if first.kind == JsTokKind::Punct
+            && matches!(first.text(self.source), "!" | "~" | "+" | "-" | "++" | "--")
+        {
+            let _ = self.eval_unary_expr(start + 1, end);
+            return EvalResult::opaque();
+        }
+        self.eval_postfix_expr(start, end)
+    }
+
+    fn eval_postfix_expr(&mut self, start: usize, end: usize) -> EvalResult {
+        if start >= end {
+            return EvalResult::opaque();
+        }
+        let (mut res, mut pos) = self.eval_primary(start, end);
+        let mut last_ident_name: Option<String> =
+            if self.tokens[start].kind == JsTokKind::Ident && pos == start + 1 {
+                Some(self.tokens[start].text(self.source).to_string())
+            } else {
+                None
+            };
+        let mut prev_ident_name: Option<String> = None;
+
+        while pos < end {
+            let t = &self.tokens[pos];
+            // Member dot `.prop` / `?.prop`
+            if t.kind == JsTokKind::Punct && matches!(t.text(self.source), "." | "?.") {
+                if pos + 1 < end && self.tokens[pos + 1].kind == JsTokKind::Ident {
+                    let prop_name = self.tokens[pos + 1].text(self.source).to_string();
+                    let base_val = res.val;
+                    let next_call_target = self.classify_member_call_target(
+                        prev_ident_name.as_deref(),
+                        last_ident_name.as_deref(),
+                        &prop_name,
+                    );
+                    let next_val = if prop_name == "webPreferences" {
+                        if let Val::Obj(base_id) = base_val {
+                            match self.objects[base_id.0].web_prefs {
+                                WebPrefsVal::Obj(wp_id) => Val::Obj(wp_id),
+                                _ => Val::Opaque,
+                            }
+                        } else {
+                            Val::Opaque
+                        }
+                    } else if is_window_ctor_name(&prop_name) {
+                        Val::WindowCtor
+                    } else {
+                        Val::Opaque
+                    };
+                    prev_ident_name = last_ident_name.take();
+                    last_ident_name = Some(prop_name.clone());
+                    res = EvalResult {
+                        val: next_val,
+                        lhs: LhsTarget::Member {
+                            base: base_val,
+                            prop: MemberProp::Static(prop_name),
+                        },
+                        call_target: next_call_target,
+                        var_ref: None,
+                    };
+                    pos += 2;
+                    continue;
+                }
+                // Optional call `?.(...)` or optional subscript `?.[...]`
+                pos += 1;
+                continue;
+            }
+
+            // Bracket member access `base[expr]`
+            if is_tok_punct(t, self.source, "[") {
+                if let Some(rb) = t.match_idx {
+                    if rb < end {
+                        let base_val = res.val;
+                        let static_key = self.extract_static_string_expr(pos + 1, rb);
+                        if static_key.is_none() {
+                            let _ = self.eval_comma_expr(pos + 1, rb);
+                        }
+                        let (prop, next_val, next_call_target) = match static_key {
+                            Some(k) => {
+                                let ct = self.classify_member_call_target(
+                                    prev_ident_name.as_deref(),
+                                    last_ident_name.as_deref(),
+                                    &k,
+                                );
+                                let v = if k == "webPreferences" {
+                                    if let Val::Obj(base_id) = base_val {
+                                        match self.objects[base_id.0].web_prefs {
+                                            WebPrefsVal::Obj(wp_id) => Val::Obj(wp_id),
+                                            _ => Val::Opaque,
+                                        }
+                                    } else {
+                                        Val::Opaque
+                                    }
+                                } else if is_window_ctor_name(&k) {
+                                    Val::WindowCtor
+                                } else {
+                                    Val::Opaque
+                                };
+                                prev_ident_name = last_ident_name.take();
+                                last_ident_name = Some(k.clone());
+                                (MemberProp::Static(k), v, ct)
+                            }
+                            None => {
+                                prev_ident_name = None;
+                                last_ident_name = None;
+                                (MemberProp::Dynamic, Val::Opaque, CallTarget::Other)
+                            }
+                        };
+                        res = EvalResult {
+                            val: next_val,
+                            lhs: LhsTarget::Member {
+                                base: base_val,
+                                prop,
+                            },
+                            call_target: next_call_target,
+                            var_ref: None,
+                        };
+                        pos = rb + 1;
+                        continue;
+                    }
+                }
+            }
+
+            // Call `callee(args...)`
+            if is_tok_punct(t, self.source, "(") {
+                if let Some(rp) = t.match_idx {
+                    if rp < end {
+                        let effective_target = if res.val == Val::WindowCtor {
+                            CallTarget::BrowserWindow
+                        } else {
+                            res.call_target
+                        };
+                        let call_val = self.eval_call(effective_target, pos + 1, rp);
+                        prev_ident_name = None;
+                        last_ident_name = None;
+                        res = EvalResult {
+                            val: call_val,
+                            lhs: LhsTarget::None,
+                            call_target: CallTarget::Other,
+                            var_ref: None,
+                        };
+                        pos = rp + 1;
+                        continue;
+                    }
+                }
+            }
+
+            // Postfix `++` / `--`
+            if t.kind == JsTokKind::Punct && matches!(t.text(self.source), "++" | "--") {
+                pos += 1;
+                continue;
+            }
+
+            break;
+        }
+
+        res
+    }
+
+    fn classify_member_call_target(
+        &self,
+        prev_ident: Option<&str>,
+        last_ident: Option<&str>,
+        prop: &str,
+    ) -> CallTarget {
+        if is_window_ctor_name(prop) {
+            return CallTarget::BrowserWindow;
+        }
+        match (prev_ident, last_ident, prop) {
+            (_, Some("Object"), "assign") => CallTarget::ObjectAssign,
+            (_, Some("Object"), "create") => CallTarget::ObjectCreate,
+            (_, Some("Object" | "Reflect"), "defineProperty") => {
+                CallTarget::ObjectDefineProperty { key_arg: 1 }
+            }
+            (_, Some("Reflect"), "set") => CallTarget::ObjectDefineProperty { key_arg: 1 },
+            (_, Some("defineProperty"), "call") => CallTarget::ObjectDefineProperty { key_arg: 2 },
+            (Some("Reflect"), Some("set"), "call") => {
+                CallTarget::ObjectDefineProperty { key_arg: 2 }
+            }
+            (_, Some("Object"), "defineProperties" | "setPrototypeOf") => {
+                CallTarget::ObjectMutateFirstArg
+            }
+            (_, Some("Reflect"), "setPrototypeOf") => CallTarget::ObjectMutateFirstArg,
+            (_, Some("console"), "log" | "info" | "warn" | "error" | "debug" | "trace" | "dir") => {
+                CallTarget::ConsoleReadOnly
+            }
+            _ => CallTarget::Other,
+        }
+    }
+
+    fn eval_primary(&mut self, pos: usize, end: usize) -> (EvalResult, usize) {
+        let tok = &self.tokens[pos];
+
+        // Parenthesized expression `( ... )`
+        if is_tok_punct(tok, self.source, "(") {
+            if let Some(rp) = tok.match_idx {
+                if rp < end {
+                    let inner = self.eval_comma_expr(pos + 1, rp);
+                    return (inner, rp + 1);
+                }
+            }
+            return (EvalResult::opaque(), pos + 1);
+        }
+
+        // Object literal `{ ... }`
+        if is_tok_punct(tok, self.source, "{") {
+            if let Some(rb) = tok.match_idx {
+                if rb < end {
+                    let obj_id = self.eval_object_literal(pos + 1, rb);
+                    return (EvalResult::obj(obj_id), rb + 1);
+                }
+            }
+            return (EvalResult::opaque(), pos + 1);
+        }
+
+        // Array literal `[ ... ]`
+        if is_tok_punct(tok, self.source, "[") {
+            if let Some(rb) = tok.match_idx {
+                if rb < end {
+                    let elems = self.split_top_level(pos + 1, rb, ",");
+                    for (es, ee) in elems {
+                        if es < ee {
+                            let s = if is_tok_punct(&self.tokens[es], self.source, "...") {
+                                es + 1
+                            } else {
+                                es
+                            };
+                            let ev = self.eval_assign_expr(s, ee).val;
+                            if let Val::Obj(id) = ev {
+                                self.mark_obj_escaped_transitive(id);
+                            }
+                        }
+                    }
+                    return (EvalResult::opaque(), rb + 1);
+                }
+            }
+            return (EvalResult::opaque(), pos + 1);
+        }
+
+        // Function expression / async function expression / class expression
+        if is_tok_ident(tok, self.source, "function") {
+            let (v, next) = self.eval_function_decl_or_expr(pos, end, false);
+            return (
+                EvalResult {
+                    val: v,
+                    lhs: LhsTarget::None,
+                    call_target: CallTarget::Other,
+                    var_ref: None,
+                },
+                next,
+            );
+        }
+        if is_tok_ident(tok, self.source, "async")
+            && pos + 1 < end
+            && is_tok_ident(&self.tokens[pos + 1], self.source, "function")
+            && !self.tokens[pos + 1].preceded_by_newline
+        {
+            let (v, next) = self.eval_function_decl_or_expr(pos + 1, end, false);
+            return (
+                EvalResult {
+                    val: v,
+                    lhs: LhsTarget::None,
+                    call_target: CallTarget::Other,
+                    var_ref: None,
+                },
+                next,
+            );
+        }
+        if is_tok_ident(tok, self.source, "class") {
+            let (v, next) = self.eval_class_decl_or_expr(pos, end);
+            return (
+                EvalResult {
+                    val: v,
+                    lhs: LhsTarget::None,
+                    call_target: CallTarget::Other,
+                    var_ref: None,
+                },
+                next,
+            );
+        }
+
+        // Interpolated template literal: evaluate inner `${...}` expressions safely
+        if tok.kind == JsTokKind::TemplateHead {
+            if let Some(tail) = tok.match_idx {
+                if tail < end {
+                    let mut p = pos + 1;
+                    let mut seg_start = p;
+                    while p <= tail {
+                        if matches!(
+                            self.tokens[p].kind,
+                            JsTokKind::TemplateMid | JsTokKind::TemplateTail
+                        ) {
+                            if seg_start < p {
+                                let _ = self.eval_comma_expr(seg_start, p);
+                            }
+                            seg_start = p + 1;
+                        }
+                        p += 1;
+                    }
+                    return (EvalResult::opaque(), tail + 1);
+                }
+            }
+            return (EvalResult::opaque(), pos + 1);
+        }
+
+        // Identifier lookup
+        if tok.kind == JsTokKind::Ident {
+            let name = tok.text(self.source);
+            let (val, var_ref) = if let Some((scope_idx, binding)) = self.lookup_var(name) {
+                (binding.val, Some((scope_idx, name.to_string())))
+            } else if is_window_ctor_name(name) {
+                (Val::WindowCtor, None)
+            } else {
+                (Val::Opaque, None)
+            };
+            let call_target = if val == Val::WindowCtor || is_window_ctor_name(name) {
+                CallTarget::BrowserWindow
+            } else {
+                CallTarget::Other
+            };
+            return (
+                EvalResult {
+                    val,
+                    lhs: LhsTarget::Ident(name.to_string()),
+                    call_target,
+                    var_ref,
+                },
+                pos + 1,
+            );
+        }
+
+        (EvalResult::opaque(), pos + 1)
+    }
+
+    fn extract_static_string_expr(&self, mut start: usize, mut end: usize) -> Option<String> {
+        while start + 1 < end
+            && is_tok_punct(&self.tokens[start], self.source, "(")
+            && self.tokens[start].match_idx == Some(end - 1)
+        {
+            start += 1;
+            end -= 1;
+        }
+        if start + 1 == end {
+            decode_js_string_token(&self.tokens[start], self.source)
         } else {
-            *cur_arg_val = Some(ExprVal::Opaque);
+            None
         }
     }
-}
 
-fn apply_preload_mutation(
-    recv: Option<&str>,
-    rhs_val: PreloadValue,
-    env: &std::collections::HashMap<String, ObjId>,
-    objects: &mut [ObjState],
-    saw_global_unresolvable: &mut bool,
-) {
-    if let Some(obj_id) = recv.and_then(|name| env.get(name).copied()) {
-        let cur = &mut objects[obj_id.0].preload;
-        if *cur == PreloadValue::None {
-            *cur = rhs_val;
-        } else if *cur != rhs_val {
-            // Reassigning an already-initialized preload via a later statement (`.preload = ...`
-            // or `["preload"] = ...`) could be conditional or overwrite defaults — fail closed!
-            *cur = PreloadValue::Unknown;
+    fn eval_object_literal(&mut self, start: usize, end: usize) -> ObjId {
+        let obj_id = self.alloc_obj(PreloadValue::Absent, WebPrefsVal::Absent);
+        let props = self.split_top_level(start, end, ",");
+        for (ps, pe) in props {
+            if ps >= pe {
+                continue;
+            }
+            // Spread `...src`
+            if is_tok_punct(&self.tokens[ps], self.source, "...") {
+                let spread_val = self.eval_assign_expr(ps + 1, pe).val;
+                match spread_val {
+                    Val::Obj(src_id) => {
+                        let src_p = self.objects[src_id.0].preload.clone();
+                        let src_wp = self.objects[src_id.0].web_prefs;
+                        let src_wp_ref = self.objects[src_id.0].web_prefs_var_ref.clone();
+                        let src_nested = self.objects[src_id.0].nested_objs.clone();
+                        self.objects[obj_id.0].preload.merge_strong(&src_p);
+                        if src_wp != WebPrefsVal::Absent {
+                            self.objects[obj_id.0].web_prefs = src_wp;
+                            self.objects[obj_id.0].web_prefs_var_ref = src_wp_ref;
+                        }
+                        self.objects[obj_id.0].nested_objs.extend(src_nested);
+                    }
+                    Val::Opaque | Val::WindowCtor => {
+                        self.objects[obj_id.0].preload = PreloadValue::Unknown;
+                        self.objects[obj_id.0].web_prefs = WebPrefsVal::Unknown;
+                    }
+                }
+                continue;
+            }
+
+            // Skip method prefixes (`async`, `get`, `set`, `*`) when followed by method header
+            let mut key_pos = ps;
+            if key_pos + 1 < pe
+                && ((self.tokens[key_pos].kind == JsTokKind::Ident
+                    && matches!(
+                        self.tokens[key_pos].text(self.source),
+                        "async" | "get" | "set"
+                    )
+                    && !is_tok_punct(&self.tokens[key_pos + 1], self.source, ":")
+                    && !is_tok_punct(&self.tokens[key_pos + 1], self.source, "("))
+                    || is_tok_punct(&self.tokens[key_pos], self.source, "*"))
+            {
+                key_pos += 1;
+                if key_pos < pe && is_tok_punct(&self.tokens[key_pos], self.source, "*") {
+                    key_pos += 1;
+                }
+            }
+            if key_pos >= pe {
+                continue;
+            }
+
+            // Parse key: computed `[expr]`, static string, or identifier
+            let (prop_key, after_key) = if is_tok_punct(&self.tokens[key_pos], self.source, "[") {
+                if let Some(rb) = self.tokens[key_pos].match_idx {
+                    if rb < pe {
+                        let static_k = self.extract_static_string_expr(key_pos + 1, rb);
+                        if static_k.is_none() {
+                            let _ = self.eval_comma_expr(key_pos + 1, rb);
+                        }
+                        (
+                            match static_k {
+                                Some(k) => MemberProp::Static(k),
+                                None => MemberProp::Dynamic,
+                            },
+                            rb + 1,
+                        )
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            } else if let Some(s) = decode_js_string_token(&self.tokens[key_pos], self.source) {
+                (MemberProp::Static(s), key_pos + 1)
+            } else if self.tokens[key_pos].kind == JsTokKind::Ident {
+                (
+                    MemberProp::Static(self.tokens[key_pos].text(self.source).to_string()),
+                    key_pos + 1,
+                )
+            } else {
+                continue;
+            };
+
+            // Method syntax `{ foo(params) { body } }`
+            if after_key < pe && is_tok_punct(&self.tokens[after_key], self.source, "(") {
+                if let Some(rp) = self.tokens[after_key].match_idx {
+                    if rp + 1 < pe && is_tok_punct(&self.tokens[rp + 1], self.source, "{") {
+                        if let Some(mb) = self.tokens[rp + 1].match_idx {
+                            if mb < pe {
+                                self.push_scope(true, true);
+                                self.function_depth += 1;
+                                self.bind_param_pattern(after_key + 1, rp);
+                                self.eval_statements(rp + 2, mb);
+                                self.function_depth -= 1;
+                                self.pop_scope();
+                                match prop_key {
+                                    MemberProp::Static(ref k) if k == "preload" => {
+                                        self.objects[obj_id.0].preload = PreloadValue::Unknown;
+                                    }
+                                    MemberProp::Static(ref k) if k == "webPreferences" => {
+                                        self.objects[obj_id.0].web_prefs = WebPrefsVal::Unknown;
+                                    }
+                                    MemberProp::Dynamic => {
+                                        self.objects[obj_id.0].preload = PreloadValue::Unknown;
+                                        self.objects[obj_id.0].web_prefs = WebPrefsVal::Unknown;
+                                    }
+                                    MemberProp::Static(_) => {}
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Key-value `key: expr`
+            if after_key < pe && is_tok_punct(&self.tokens[after_key], self.source, ":") {
+                let val_start = after_key + 1;
+                let rhs_res = self.eval_assign_expr(val_start, pe);
+                match prop_key {
+                    MemberProp::Static(ref k) if k == "preload" => {
+                        let rhs_src = if val_start < pe {
+                            &self.source[self.tokens[val_start].start..self.tokens[pe - 1].end]
+                        } else {
+                            ""
+                        };
+                        self.objects[obj_id.0].preload = eval_preload_rhs(rhs_src, self.main_dir);
+                    }
+                    MemberProp::Static(ref k) if k == "webPreferences" => match rhs_res.val {
+                        Val::Obj(wp_id) => {
+                            self.objects[obj_id.0].web_prefs = WebPrefsVal::Obj(wp_id);
+                            self.objects[obj_id.0].web_prefs_var_ref = rhs_res.var_ref;
+                        }
+                        Val::Opaque | Val::WindowCtor => {
+                            self.objects[obj_id.0].web_prefs = WebPrefsVal::Unknown;
+                            self.objects[obj_id.0].web_prefs_var_ref = rhs_res.var_ref;
+                        }
+                    },
+                    MemberProp::Static(_) => {
+                        if let Val::Obj(child_id) = rhs_res.val {
+                            self.objects[obj_id.0].nested_objs.push(child_id);
+                        }
+                    }
+                    MemberProp::Dynamic => {
+                        self.objects[obj_id.0].preload = PreloadValue::Unknown;
+                        self.objects[obj_id.0].web_prefs = WebPrefsVal::Unknown;
+                    }
+                }
+                continue;
+            }
+
+            // Shorthand `{ preload }` / `{ webPreferences }` / `{ other }`
+            if after_key == pe {
+                if let MemberProp::Static(ref k) = prop_key {
+                    if k == "preload" {
+                        self.objects[obj_id.0].preload = PreloadValue::Unknown;
+                    } else if k == "webPreferences" {
+                        if let Some((scope_idx, binding)) = self.lookup_var("webPreferences") {
+                            self.objects[obj_id.0].web_prefs_var_ref =
+                                Some((scope_idx, "webPreferences".to_string()));
+                            match binding.val {
+                                Val::Obj(wp_id) => {
+                                    self.objects[obj_id.0].web_prefs = WebPrefsVal::Obj(wp_id);
+                                }
+                                _ => {
+                                    self.objects[obj_id.0].web_prefs = WebPrefsVal::Unknown;
+                                }
+                            }
+                        } else {
+                            self.objects[obj_id.0].web_prefs = WebPrefsVal::Unknown;
+                        }
+                    } else if let Some((_, binding)) = self.lookup_var(k) {
+                        if let Val::Obj(child_id) = binding.val {
+                            self.objects[obj_id.0].nested_objs.push(child_id);
+                        }
+                    }
+                }
+            }
         }
-    } else {
-        *saw_global_unresolvable = true;
+        obj_id
+    }
+
+    fn eval_call(&mut self, target: CallTarget, args_start: usize, args_end: usize) -> Val {
+        let mut raw_args = self.split_top_level(args_start, args_end, ",");
+        // Drop single trailing comma empty arg (`Object.assign({}, a, b,)`)
+        if raw_args.len() > 1 && raw_args.last().is_some_and(|&(s, e)| s == e) {
+            raw_args.pop();
+        }
+        let mut arg_results: Vec<(EvalResult, bool, usize, usize)> =
+            Vec::with_capacity(raw_args.len());
+        let mut any_spread = false;
+        for (as_, ae) in raw_args {
+            if as_ >= ae {
+                continue;
+            }
+            let is_spread = is_tok_punct(&self.tokens[as_], self.source, "...");
+            if is_spread {
+                any_spread = true;
+            }
+            let expr_s = if is_spread { as_ + 1 } else { as_ };
+            let res = self.eval_assign_expr(expr_s, ae);
+            arg_results.push((res, is_spread, expr_s, ae));
+        }
+
+        match target {
+            CallTarget::BrowserWindow => {
+                if arg_results.is_empty() {
+                    return Val::Opaque;
+                }
+                let (ref first_res, first_spread, _, _) = arg_results[0];
+                if first_spread {
+                    self.window_preloads.push(PreloadValue::Unknown);
+                    return Val::Opaque;
+                }
+                match first_res.val {
+                    Val::Obj(win_opts_id) => {
+                        let snap = self.extract_win_opts_preload(win_opts_id);
+                        self.window_preloads.push(snap.clone());
+                        // If inside a deferred function/callback, record outer dependencies so
+                        // mutations or rebindings later in `main.js` are also joined!
+                        if self.function_depth > 0 {
+                            let cur_region = self.cur_region();
+                            if self.objects[win_opts_id.0].created_region_id != cur_region {
+                                self.deferred_observations
+                                    .push(DeferredObservation::ObjWinOpts {
+                                        obj_id: win_opts_id,
+                                        snapshot: snap.clone(),
+                                    });
+                            }
+                            if let Some((scope_idx, ref name)) = first_res.var_ref {
+                                if self.scopes[scope_idx].region_id != cur_region {
+                                    self.deferred_observations.push(
+                                        DeferredObservation::VarWinOpts {
+                                            scope_idx,
+                                            name: name.clone(),
+                                            snapshot: snap.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            if let WebPrefsVal::Obj(wp_id) = self.objects[win_opts_id.0].web_prefs {
+                                if self.objects[wp_id.0].created_region_id != cur_region {
+                                    self.deferred_observations.push(
+                                        DeferredObservation::ObjPreload {
+                                            obj_id: wp_id,
+                                            snapshot: snap.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            if let Some((scope_idx, ref name)) =
+                                self.objects[win_opts_id.0].web_prefs_var_ref
+                            {
+                                if self.scopes[scope_idx].region_id != cur_region {
+                                    self.deferred_observations.push(
+                                        DeferredObservation::VarWebPrefs {
+                                            scope_idx,
+                                            name: name.clone(),
+                                            snapshot: snap,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Val::Opaque | Val::WindowCtor => {
+                        // CRITICAL: An unresolvable window options argument (`new BrowserWindow(buildOpts())`)
+                        // MUST record `PreloadValue::Unknown` so it NEVER silently skips to another object!
+                        self.window_preloads.push(PreloadValue::Unknown);
+                    }
+                }
+                Val::Opaque
+            }
+            CallTarget::ObjectAssign => {
+                if arg_results.is_empty() {
+                    return Val::Opaque;
+                }
+                if any_spread {
+                    if let Val::Obj(tid) = arg_results[0].0.val {
+                        self.taint_obj_transitive(tid);
+                        return Val::Obj(tid);
+                    }
+                    self.taint_all_escaped();
+                    return Val::Opaque;
+                }
+                match arg_results[0].0.val {
+                    Val::Obj(target_id) => {
+                        let is_strong =
+                            self.objects[target_id.0].created_region_id == self.cur_region();
+                        for (src_res, _, _, _) in &arg_results[1..] {
+                            match src_res.val {
+                                Val::Obj(src_id) => {
+                                    let src_p = self.objects[src_id.0].preload.clone();
+                                    let src_wp = self.objects[src_id.0].web_prefs;
+                                    let src_nested = self.objects[src_id.0].nested_objs.clone();
+                                    if is_strong {
+                                        self.objects[target_id.0].preload.merge_strong(&src_p);
+                                        if src_wp != WebPrefsVal::Absent {
+                                            self.objects[target_id.0].web_prefs = src_wp;
+                                            self.objects[target_id.0].web_prefs_var_ref = None;
+                                        }
+                                    } else {
+                                        // Conditional / function / loop mutation -> WEAK UPDATE!
+                                        self.objects[target_id.0].preload.merge_weak(&src_p);
+                                        if src_wp != WebPrefsVal::Absent {
+                                            let joined_wp =
+                                                self.objects[target_id.0].web_prefs.join(src_wp);
+                                            self.objects[target_id.0].web_prefs = joined_wp;
+                                        }
+                                    }
+                                    self.objects[target_id.0].nested_objs.extend(src_nested);
+                                }
+                                Val::Opaque | Val::WindowCtor => {
+                                    self.objects[target_id.0].preload = PreloadValue::Unknown;
+                                    self.objects[target_id.0].web_prefs = WebPrefsVal::Unknown;
+                                }
+                            }
+                        }
+                        Val::Obj(target_id)
+                    }
+                    Val::Opaque | Val::WindowCtor => {
+                        let touches_relevant =
+                            arg_results[1..].iter().any(|(r, _, _, _)| match r.val {
+                                Val::Obj(sid) => {
+                                    self.objects[sid.0].preload != PreloadValue::Absent
+                                        || self.objects[sid.0].web_prefs != WebPrefsVal::Absent
+                                }
+                                Val::Opaque | Val::WindowCtor => true,
+                            });
+                        if touches_relevant {
+                            self.taint_all_escaped();
+                        }
+                        Val::Opaque
+                    }
+                }
+            }
+            CallTarget::ObjectCreate => {
+                if !any_spread && arg_results.len() == 1 {
+                    if let Val::Obj(proto_id) = arg_results[0].0.val {
+                        let p = self.objects[proto_id.0].preload.clone();
+                        let wp = self.objects[proto_id.0].web_prefs;
+                        let nested = self.objects[proto_id.0].nested_objs.clone();
+                        let created = self.alloc_obj(p, wp);
+                        self.objects[created.0].nested_objs = nested;
+                        return Val::Obj(created);
+                    }
+                }
+                Val::Opaque
+            }
+            CallTarget::ObjectDefineProperty { key_arg } => {
+                let key_may_hit = if any_spread {
+                    true
+                } else if let Some((_, _, ks, ke)) = arg_results.get(key_arg) {
+                    match self.extract_static_string_expr(*ks, *ke) {
+                        Some(ref k) if k != "preload" && k != "webPreferences" => false,
+                        _ => true,
+                    }
+                } else {
+                    false
+                };
+                if key_may_hit {
+                    let target_idx = key_arg.saturating_sub(1);
+                    if let Some((t_res, false, _, _)) = arg_results.get(target_idx) {
+                        if let Val::Obj(tid) = t_res.val {
+                            self.objects[tid.0].preload = PreloadValue::Unknown;
+                            self.objects[tid.0].web_prefs = WebPrefsVal::Unknown;
+                        } else {
+                            self.saw_global_unresolvable = true;
+                        }
+                    } else {
+                        self.saw_global_unresolvable = true;
+                    }
+                }
+                Val::Opaque
+            }
+            CallTarget::ObjectMutateFirstArg => {
+                if let Some((t_res, false, _, _)) = arg_results.first() {
+                    if let Val::Obj(tid) = t_res.val {
+                        self.taint_obj_transitive(tid);
+                    }
+                }
+                Val::Opaque
+            }
+            CallTarget::ConsoleReadOnly => Val::Opaque,
+            CallTarget::Other => {
+                // Passing a tracked object into an unknown function call (`mutate(prefs)`,
+                // `configure(cfg)`) may mutate it in-place -> transitively taint!
+                for (r, _, _, _) in &arg_results {
+                    if let Val::Obj(id) = r.val {
+                        self.taint_obj_transitive(id);
+                    }
+                }
+                Val::Opaque
+            }
+        }
+    }
+
+    fn finish(mut self) -> MainPreloadScan {
+        // Re-check every deferred window observation against the end-of-file state of captured
+        // outer objects / variable bindings so late mutations after `function createWindow()`
+        // are NEVER missed!
+        let mut saw_unresolvable = self.saw_global_unresolvable;
+        for obs in &self.deferred_observations {
+            let final_val = match obs {
+                DeferredObservation::ObjPreload { obj_id, .. } => {
+                    self.objects[obj_id.0].preload.clone()
+                }
+                DeferredObservation::ObjWinOpts { obj_id, .. } => {
+                    self.extract_win_opts_preload(*obj_id)
+                }
+                DeferredObservation::VarWinOpts {
+                    scope_idx, name, ..
+                } => match self.scopes[*scope_idx].bindings.get(name).map(|b| b.val) {
+                    Some(Val::Obj(id)) => self.extract_win_opts_preload(id),
+                    _ => PreloadValue::Unknown,
+                },
+                DeferredObservation::VarWebPrefs {
+                    scope_idx, name, ..
+                } => match self.scopes[*scope_idx].bindings.get(name).map(|b| b.val) {
+                    Some(Val::Obj(id)) => self.objects[id.0].preload.clone(),
+                    _ => PreloadValue::Unknown,
+                },
+            };
+            let snapshot = match obs {
+                DeferredObservation::ObjPreload { snapshot, .. }
+                | DeferredObservation::ObjWinOpts { snapshot, .. }
+                | DeferredObservation::VarWinOpts { snapshot, .. }
+                | DeferredObservation::VarWebPrefs { snapshot, .. } => snapshot,
+            };
+            if snapshot.join(&final_val) == PreloadValue::Unknown {
+                saw_unresolvable = true;
+            }
+        }
+
+        let mut scan = MainPreloadScan {
+            resolved_targets: Vec::new(),
+            saw_unresolvable,
+        };
+        for val in self.window_preloads.drain(..) {
+            match val {
+                PreloadValue::Absent => {}
+                PreloadValue::Unknown => scan.saw_unresolvable = true,
+                PreloadValue::Known(path) => {
+                    if !scan
+                        .resolved_targets
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&path))
+                    {
+                        scan.resolved_targets.push(path);
+                    }
+                }
+            }
+        }
+        scan
     }
 }
 
 fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadScan {
-    let bytes = source.as_bytes();
-    let mut i = 0usize;
-    let mut prev_non_ws: Option<u8> = None;
-    let mut last_ident: Option<String> = None;
-    let mut prev_ident: Option<String> = None;
-    let mut prev2_ident: Option<String> = None;
-    let mut last_ident_before_sep: Option<String> = None;
-    let mut pending_assign_lhs: Option<String> = None;
-    let mut pending_assign_kind: Option<BindingKind> = None;
-    let mut stack: Vec<MainScanDelim> = Vec::new();
-    let mut objects: Vec<ObjState> = Vec::new();
-    let mut env: std::collections::HashMap<String, ObjId> = std::collections::HashMap::new();
-    let mut window_preloads: Vec<PreloadValue> = Vec::new();
-    let mut saw_global_unresolvable = false;
-
-    let alloc_obj = |objects: &mut Vec<ObjState>, preload: PreloadValue, is_wp: bool| -> ObjId {
-        let id = ObjId(objects.len());
-        objects.push(ObjState {
-            preload,
-            web_prefs: None,
-            web_prefs_opaque: false,
-            is_web_prefs_target: is_wp,
-            consumed_as_source: false,
-        });
-        id
-    };
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-
-        // Spread operator `...expr` inside object literals or call arguments.
-        if b == b'.' && i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
-            let rhs_start = i + 3;
-            let rhs_end = find_js_expr_end(bytes, rhs_start);
-            let spread_expr = &source[rhs_start..rhs_end];
-            match stack.last_mut() {
-                Some(MainScanDelim::Brace { obj_id, .. }) => {
-                    let cur_id = *obj_id;
-                    if let Some(src_id) = resolve_simple_expr_obj(spread_expr, &env, &objects) {
-                        let src_preload = objects[src_id.0].preload.clone();
-                        let src_wp = objects[src_id.0].web_prefs;
-                        let src_wp_opaque = objects[src_id.0].web_prefs_opaque;
-                        merge_preload(&mut objects[cur_id.0].preload, &src_preload);
-                        objects[src_id.0].consumed_as_source = true;
-                        if src_wp.is_some() {
-                            objects[cur_id.0].web_prefs = src_wp;
-                        } else if src_wp_opaque {
-                            objects[cur_id.0].web_prefs_opaque = true;
-                        }
-                    } else {
-                        merge_preload(&mut objects[cur_id.0].preload, &PreloadValue::Unknown);
-                    }
-                    i = rhs_end;
-                    prev_non_ws = None;
-                    continue;
-                }
-                Some(MainScanDelim::Paren {
-                    arg_index,
-                    arg_is_spread,
-                    first_spread_arg,
-                    cur_arg_val,
-                    cur_arg_saw_token,
-                    ..
-                }) => {
-                    *arg_is_spread = true;
-                    if first_spread_arg.is_none() {
-                        *first_spread_arg = Some(*arg_index);
-                    }
-                    *cur_arg_val = Some(ExprVal::Opaque);
-                    *cur_arg_saw_token = true;
-                }
-                _ => {}
-            }
-            i += 3;
-            prev_non_ws = Some(b'.');
-            continue;
-        }
-
-        // Quoted key (`"preload": ...` / `'preload': ...`), bracket property assignment
-        // (`opts["preload"] = ...`), or reflective property-key write at key_arg of
-        // `defineProperty(...)` / `Reflect.set(...)`.
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let q = b;
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            let lit = &source[start..i];
-            if q != b'`' && (lit == "\"preload\"" || lit == "'preload'") {
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b':') && bytes.get(j + 1) != Some(&b':') {
-                    let rhs_start = j + 1;
-                    let rhs_end = find_js_expr_end(bytes, rhs_start);
-                    let val = eval_preload_rhs(&source[rhs_start..rhs_end], main_dir);
-                    if let Some(MainScanDelim::Brace { obj_id, .. }) = stack.last() {
-                        objects[obj_id.0].preload = val;
-                    } else {
-                        let _ = alloc_obj(&mut objects, val, false);
-                    }
-                    i = rhs_end;
-                    prev_non_ws = None;
-                    continue;
-                }
-                if prev_non_ws == Some(b'[') && bytes.get(j) == Some(&b']') {
-                    let mut k = j + 1;
-                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if bytes.get(k) == Some(&b'=') && !matches!(bytes.get(k + 1), Some(b'=' | b'>'))
-                    {
-                        let rhs_start = k + 1;
-                        let rhs_end = find_js_expr_end(bytes, rhs_start);
-                        let val = eval_preload_rhs(&source[rhs_start..rhs_end], main_dir);
-                        apply_preload_mutation(
-                            last_ident.as_deref(),
-                            val,
-                            &env,
-                            &mut objects,
-                            &mut saw_global_unresolvable,
-                        );
-                        if matches!(stack.last(), Some(MainScanDelim::Bracket)) {
-                            stack.pop();
-                        }
-                        i = rhs_end;
-                        prev_non_ws = None;
-                        continue;
-                    }
-                    if matches!(
-                        (bytes.get(k), bytes.get(k + 1), bytes.get(k + 2)),
-                        (Some(b'?'), Some(b'?'), Some(b'='))
-                            | (Some(b'|'), Some(b'|'), Some(b'='))
-                            | (Some(b'&'), Some(b'&'), Some(b'='))
-                    ) {
-                        apply_preload_mutation(
-                            last_ident.as_deref(),
-                            PreloadValue::Unknown,
-                            &env,
-                            &mut objects,
-                            &mut saw_global_unresolvable,
-                        );
-                        if matches!(stack.last(), Some(MainScanDelim::Bracket)) {
-                            stack.pop();
-                        }
-                        i = k + 3;
-                        prev_non_ws = None;
-                        continue;
-                    }
-                }
-                // ONLY mark `"preload"` as a reflective property write when inside the
-                // property-key argument (`arg_index == key_arg`, e.g., arg 1 of
-                // `Object.defineProperty(target, "preload", desc)` or `Reflect.set(target, "preload", val)`),
-                // NOT when `"preload"` appears in descriptor/value arg 2 (e.g.,
-                // `Object.defineProperty(config, "channel", { value: "preload" })`) or ordinary arrays!
-                for frame in stack.iter_mut() {
-                    if let MainScanDelim::Paren {
-                        call_kind: MainCallKind::ReflectivePropWrite { key_arg },
-                        arg_index,
-                        first_spread_arg,
-                        reflective_hits_preload,
-                        ..
-                    } = frame
-                    {
-                        if *arg_index == *key_arg || first_spread_arg.is_some_and(|s| s <= *key_arg)
-                        {
-                            *reflective_hits_preload = true;
-                        }
-                    }
-                }
-            }
-            record_arg_value(&mut stack, ExprVal::Opaque);
-            prev_non_ws = Some(q);
-            continue;
-        }
-
-        // Identifiers
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            let ident = &source[start..i];
-            let mut after_ident = i;
-            while after_ident < bytes.len() && bytes[after_ident].is_ascii_whitespace() {
-                after_ident += 1;
-            }
-            let next_after_ident = bytes.get(after_ident).copied();
-            let followed_by_member_dot = next_after_ident == Some(b'.')
-                || (next_after_ident == Some(b'?') && bytes.get(after_ident + 1) == Some(&b'.'));
-            let followed_by_call = next_after_ident == Some(b'(');
-
-            // Handle `preload: <rhs>`, `obj.preload = <rhs>`, `{ preload }` shorthand.
-            if ident == "preload" {
-                if prev_non_ws != Some(b'.')
-                    && next_after_ident == Some(b':')
-                    && bytes.get(after_ident + 1) != Some(&b':')
-                {
-                    let rhs_start = after_ident + 1;
-                    let rhs_end = find_js_expr_end(bytes, rhs_start);
-                    let val = eval_preload_rhs(&source[rhs_start..rhs_end], main_dir);
-                    if let Some(MainScanDelim::Brace { obj_id, .. }) = stack.last() {
-                        objects[obj_id.0].preload = val;
-                    } else {
-                        let _ = alloc_obj(&mut objects, val, false);
-                    }
-                    i = rhs_end;
-                    prev_non_ws = None;
-                    continue;
-                }
-                if prev_non_ws == Some(b'.') {
-                    if next_after_ident == Some(b'=')
-                        && !matches!(bytes.get(after_ident + 1), Some(b'=' | b'>'))
-                    {
-                        let rhs_start = after_ident + 1;
-                        let rhs_end = find_js_expr_end(bytes, rhs_start);
-                        let val = eval_preload_rhs(&source[rhs_start..rhs_end], main_dir);
-                        apply_preload_mutation(
-                            last_ident.as_deref(),
-                            val,
-                            &env,
-                            &mut objects,
-                            &mut saw_global_unresolvable,
-                        );
-                        i = rhs_end;
-                        prev_non_ws = None;
-                        continue;
-                    }
-                    if matches!(
-                        (
-                            bytes.get(after_ident),
-                            bytes.get(after_ident + 1),
-                            bytes.get(after_ident + 2)
-                        ),
-                        (Some(b'?'), Some(b'?'), Some(b'='))
-                            | (Some(b'|'), Some(b'|'), Some(b'='))
-                            | (Some(b'&'), Some(b'&'), Some(b'='))
-                    ) {
-                        apply_preload_mutation(
-                            last_ident.as_deref(),
-                            PreloadValue::Unknown,
-                            &env,
-                            &mut objects,
-                            &mut saw_global_unresolvable,
-                        );
-                        i = after_ident + 3;
-                        prev_non_ws = None;
-                        continue;
-                    }
-                }
-                if matches!(prev_non_ws, Some(b'{' | b','))
-                    && matches!(next_after_ident, Some(b',' | b'}'))
-                {
-                    if let Some(MainScanDelim::Brace { obj_id, .. }) = stack.last() {
-                        objects[obj_id.0].preload = PreloadValue::Unknown;
-                    }
-                }
-            }
-
-            // Handle `webPreferences: <expr>` and `{ webPreferences }` shorthand inside a `Brace`.
-            if ident == "webPreferences" && prev_non_ws != Some(b'.') {
-                if next_after_ident == Some(b':') && bytes.get(after_ident + 1) != Some(&b':') {
-                    let rhs_start = after_ident + 1;
-                    let rhs_end = find_js_expr_end(bytes, rhs_start);
-                    let rhs = source[rhs_start..rhs_end].trim();
-                    if !expr_starts_with_object_or_assign(rhs) {
-                        if let Some(MainScanDelim::Brace {
-                            obj_id,
-                            destruct_bindings,
-                            ..
-                        }) = stack.last_mut()
-                        {
-                            let cur_id = *obj_id;
-                            if is_simple_js_ident(rhs) && !is_ignored_binding_ident(rhs) {
-                                destruct_bindings
-                                    .push(("webPreferences".to_string(), rhs.to_string()));
-                            }
-                            if let Some(wp_id) = resolve_simple_expr_obj(rhs, &env, &objects) {
-                                objects[cur_id.0].web_prefs = Some(wp_id);
-                                objects[wp_id.0].is_web_prefs_target = true;
-                            } else {
-                                objects[cur_id.0].web_prefs_opaque = true;
-                            }
-                        }
-                        i = rhs_end;
-                        prev_non_ws = None;
-                        continue;
-                    }
-                } else if matches!(prev_non_ws, Some(b'{' | b','))
-                    && matches!(next_after_ident, Some(b',' | b'}'))
-                {
-                    if let Some(MainScanDelim::Brace {
-                        obj_id,
-                        destruct_bindings,
-                        ..
-                    }) = stack.last_mut()
-                    {
-                        let cur_id = *obj_id;
-                        destruct_bindings
-                            .push(("webPreferences".to_string(), "webPreferences".to_string()));
-                        if let Some(&wp_id) = env.get("webPreferences") {
-                            objects[cur_id.0].web_prefs = Some(wp_id);
-                            objects[wp_id.0].is_web_prefs_target = true;
-                        } else {
-                            objects[cur_id.0].web_prefs_opaque = true;
-                        }
-                    }
-                }
-            }
-
-            // Track argument expressions when directly inside a `Paren`.
-            if let Some(MainScanDelim::Paren {
-                cur_arg_val,
-                cur_arg_saw_token,
-                cur_arg_member_base,
-                ..
-            }) = stack.last_mut()
-            {
-                *cur_arg_saw_token = true;
-                if followed_by_call {
-                    *cur_arg_member_base = None;
-                } else if followed_by_member_dot {
-                    if prev_non_ws != Some(b'.') {
-                        *cur_arg_member_base = env.get(ident).copied();
-                    } else if ident == "webPreferences" {
-                        *cur_arg_member_base =
-                            cur_arg_member_base.and_then(|base_id| objects[base_id.0].web_prefs);
-                    } else {
-                        *cur_arg_member_base = None;
-                    }
-                } else if prev_non_ws == Some(b'.') {
-                    let resolved = if ident == "webPreferences" {
-                        cur_arg_member_base
-                            .take()
-                            .and_then(|base_id| objects[base_id.0].web_prefs)
-                            .map(ExprVal::Obj)
-                            .unwrap_or(ExprVal::Opaque)
-                    } else {
-                        *cur_arg_member_base = None;
-                        ExprVal::Opaque
-                    };
-                    if cur_arg_val.is_none() {
-                        *cur_arg_val = Some(resolved);
-                    } else {
-                        *cur_arg_val = Some(ExprVal::Opaque);
-                    }
-                } else if !matches!(ident, "new" | "typeof" | "void" | "await") {
-                    *cur_arg_member_base = None;
-                    let val = env
-                        .get(ident)
-                        .copied()
-                        .map(ExprVal::Obj)
-                        .unwrap_or(ExprVal::Opaque);
-                    if cur_arg_val.is_none() {
-                        *cur_arg_val = Some(val);
-                    } else {
-                        *cur_arg_val = Some(ExprVal::Opaque);
-                    }
-                }
-            }
-
-            prev2_ident = prev_ident.take();
-            prev_ident = last_ident.take();
-            last_ident = Some(ident.to_string());
-            prev_non_ws = Some(b'a');
-            continue;
-        }
-
-        match b {
-            b'=' => {
-                let is_simple_assign = !matches!(bytes.get(i + 1), Some(b'=' | b'>'))
-                    && !matches!(
-                        prev_non_ws,
-                        Some(b'=' | b'!' | b'<' | b'>' | b'?' | b'|' | b'&')
-                    );
-                if is_simple_assign {
-                    last_ident_before_sep = last_ident.clone();
-                    pending_assign_lhs = last_ident.clone();
-                    pending_assign_kind = Some(BindingKind::Assign);
-                    if let Some(lhs) = last_ident.clone() {
-                        if lhs != "preload" && !is_ignored_binding_ident(&lhs) {
-                            let rhs_end = find_js_expr_end(bytes, i + 1);
-                            let rhs = source[i + 1..rhs_end].trim();
-                            if !expr_starts_with_object_or_assign(rhs) {
-                                if let Some(obj_id) = resolve_simple_expr_obj(rhs, &env, &objects) {
-                                    env.insert(lhs, obj_id);
-                                } else {
-                                    // Rebinding `wp = getOther()` / `wp = null` cleanly severs
-                                    // any previous alias!
-                                    env.remove(&lhs);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            b':' => {
-                last_ident_before_sep = last_ident.clone();
-                pending_assign_lhs = last_ident.clone();
-                pending_assign_kind = Some(BindingKind::Prop);
-            }
-            b',' => {
-                pending_assign_lhs = None;
-                pending_assign_kind = None;
-                if let Some(MainScanDelim::Paren {
-                    arg_index,
-                    arg_is_spread,
-                    cur_arg_val,
-                    cur_arg_saw_token,
-                    cur_arg_member_base,
-                    args,
-                    ..
-                }) = stack.last_mut()
-                {
-                    args.push(cur_arg_val.take().unwrap_or(ExprVal::Opaque));
-                    *cur_arg_saw_token = false;
-                    *cur_arg_member_base = None;
-                    *arg_is_spread = false;
-                    *arg_index += 1;
-                }
-            }
-            b';' => {
-                pending_assign_lhs = None;
-                pending_assign_kind = None;
-            }
-            b'{' => {
-                let (binding_name, binding_kind) = match prev_non_ws {
-                    Some(b'=') => (last_ident_before_sep.clone(), Some(BindingKind::Assign)),
-                    Some(b':') => (last_ident_before_sep.clone(), Some(BindingKind::Prop)),
-                    Some(b'(') if pending_assign_lhs.is_some() => {
-                        (pending_assign_lhs.clone(), pending_assign_kind)
-                    }
-                    _ => (None, None),
-                };
-                pending_assign_lhs = None;
-                pending_assign_kind = None;
-                let obj_id = alloc_obj(
-                    &mut objects,
-                    PreloadValue::None,
-                    binding_name.as_deref() == Some("webPreferences"),
-                );
-                stack.push(MainScanDelim::Brace {
-                    obj_id,
-                    binding_name,
-                    binding_kind,
-                    destruct_bindings: Vec::new(),
-                });
-            }
-            b'}' => {
-                pending_assign_lhs = None;
-                pending_assign_kind = None;
-                if let Some(MainScanDelim::Brace {
-                    obj_id,
-                    binding_name,
-                    binding_kind,
-                    destruct_bindings,
-                }) = stack.pop()
-                {
-                    // Check for destructuring assignment `const { webPreferences: wp } = cfg;`!
-                    let mut after_brace = i + 1;
-                    while after_brace < bytes.len() && bytes[after_brace].is_ascii_whitespace() {
-                        after_brace += 1;
-                    }
-                    if bytes.get(after_brace) == Some(&b'=')
-                        && !matches!(bytes.get(after_brace + 1), Some(b'=' | b'>'))
-                    {
-                        objects[obj_id.0].consumed_as_source = true;
-                        let rhs_start = after_brace + 1;
-                        let rhs_end = find_js_expr_end(bytes, rhs_start);
-                        let rhs = source[rhs_start..rhs_end].trim();
-                        if let Some(src_id) = resolve_simple_expr_obj(rhs, &env, &objects) {
-                            for (prop, local_var) in destruct_bindings {
-                                if prop == "webPreferences" {
-                                    if let Some(wp_id) = objects[src_id.0].web_prefs {
-                                        env.insert(local_var, wp_id);
-                                    } else {
-                                        env.remove(&local_var);
-                                    }
-                                }
-                            }
-                        } else {
-                            for (_, local_var) in destruct_bindings {
-                                env.remove(&local_var);
-                            }
-                        }
-                        i = rhs_end;
-                        prev_non_ws = None;
-                        continue;
-                    }
-
-                    // Normal object literal `{ ... }` binding / propagation.
-                    match binding_kind {
-                        Some(BindingKind::Assign) => {
-                            if let Some(name) = binding_name {
-                                if !is_ignored_binding_ident(&name) {
-                                    env.insert(name, obj_id);
-                                }
-                            }
-                        }
-                        Some(BindingKind::Prop) => {
-                            if binding_name.as_deref() == Some("webPreferences") {
-                                if let Some(MainScanDelim::Brace {
-                                    obj_id: parent_id, ..
-                                }) = stack.last()
-                                {
-                                    objects[parent_id.0].web_prefs = Some(obj_id);
-                                    objects[obj_id.0].is_web_prefs_target = true;
-                                }
-                            }
-                        }
-                        None => {}
-                    }
-                    record_arg_value(&mut stack, ExprVal::Obj(obj_id));
-                }
-            }
-            b'[' => {
-                // Check for computed object property key `{ ["preload"]: ui }` or `{ [dynKey]: ui }`!
-                if matches!(prev_non_ws, Some(b'{' | b','))
-                    && matches!(stack.last(), Some(MainScanDelim::Brace { .. }))
-                {
-                    if let Some(rbracket) = find_matching_bracket_in_main(bytes, i) {
-                        let mut k = rbracket + 1;
-                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        if bytes.get(k) == Some(&b':') && bytes.get(k + 1) != Some(&b':') {
-                            let key_expr = &source[i + 1..rbracket];
-                            let rhs_start = k + 1;
-                            let rhs_end = find_js_expr_end(bytes, rhs_start);
-                            if let Some(MainScanDelim::Brace { obj_id, .. }) = stack.last() {
-                                match decode_static_quoted_key(key_expr) {
-                                    Some(static_key) if static_key == "preload" => {
-                                        objects[obj_id.0].preload =
-                                            eval_preload_rhs(&source[rhs_start..rhs_end], main_dir);
-                                        i = rhs_end;
-                                        prev_non_ws = None;
-                                        continue;
-                                    }
-                                    Some(_) => {
-                                        // Static non-preload computed key (e.g. `["title"]: "App"`).
-                                        i = rbracket + 1;
-                                        prev_non_ws = Some(b']');
-                                        continue;
-                                    }
-                                    None => {
-                                        // Dynamic computed key (`[keyVar]: ...`) could overwrite `preload`!
-                                        objects[obj_id.0].preload = PreloadValue::Unknown;
-                                        i = rhs_end;
-                                        prev_non_ws = None;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                record_arg_value(&mut stack, ExprVal::Opaque);
-                stack.push(MainScanDelim::Bracket);
-            }
-            b']' => {
-                if matches!(stack.last(), Some(MainScanDelim::Bracket)) {
-                    stack.pop();
-                }
-            }
-            b'(' => {
-                let call_kind = match last_ident.as_deref() {
-                    Some("defineProperty") => MainCallKind::ReflectivePropWrite { key_arg: 1 },
-                    Some("set") if prev_ident.as_deref() == Some("Reflect") => {
-                        MainCallKind::ReflectivePropWrite { key_arg: 1 }
-                    }
-                    Some("call") if prev_ident.as_deref() == Some("defineProperty") => {
-                        MainCallKind::ReflectivePropWrite { key_arg: 2 }
-                    }
-                    Some("call")
-                        if prev_ident.as_deref() == Some("set")
-                            && prev2_ident.as_deref() == Some("Reflect") =>
-                    {
-                        MainCallKind::ReflectivePropWrite { key_arg: 2 }
-                    }
-                    Some("assign") if prev_ident.as_deref() == Some("Object") => {
-                        MainCallKind::ObjectAssign
-                    }
-                    Some("BrowserWindow" | "BrowserView" | "WebContentsView") => {
-                        MainCallKind::BrowserWindow
-                    }
-                    _ => MainCallKind::Other,
-                };
-                let (assigned_to, assigned_kind) = if call_kind == MainCallKind::ObjectAssign {
-                    (pending_assign_lhs.take(), pending_assign_kind.take())
-                } else {
-                    (None, None)
-                };
-                stack.push(MainScanDelim::Paren {
-                    call_kind,
-                    assigned_to,
-                    assigned_kind,
-                    arg_index: 0,
-                    arg_is_spread: false,
-                    first_spread_arg: None,
-                    cur_arg_val: None,
-                    cur_arg_saw_token: false,
-                    cur_arg_member_base: None,
-                    args: Vec::new(),
-                    reflective_hits_preload: false,
-                });
-            }
-            b')' => {
-                pending_assign_lhs = None;
-                pending_assign_kind = None;
-                if let Some(MainScanDelim::Paren {
-                    call_kind,
-                    assigned_to,
-                    assigned_kind,
-                    mut cur_arg_val,
-                    cur_arg_saw_token,
-                    mut args,
-                    reflective_hits_preload,
-                    ..
-                }) = stack.pop()
-                {
-                    // Ignore trailing commas (`Object.assign({}, a, b,)`) — only push a final
-                    // argument when at least one token appeared after the last comma!
-                    if cur_arg_saw_token || cur_arg_val.is_some() {
-                        args.push(cur_arg_val.take().unwrap_or(ExprVal::Opaque));
-                    }
-                    match call_kind {
-                        MainCallKind::ObjectAssign => {
-                            if !args.is_empty() {
-                                let target_id = match args[0] {
-                                    ExprVal::Obj(id) => id,
-                                    ExprVal::Opaque => {
-                                        alloc_obj(&mut objects, PreloadValue::Unknown, false)
-                                    }
-                                };
-                                for &src in &args[1..] {
-                                    match src {
-                                        ExprVal::Obj(src_id) => {
-                                            let src_p = objects[src_id.0].preload.clone();
-                                            let src_wp = objects[src_id.0].web_prefs;
-                                            let src_wp_op = objects[src_id.0].web_prefs_opaque;
-                                            merge_preload(
-                                                &mut objects[target_id.0].preload,
-                                                &src_p,
-                                            );
-                                            objects[src_id.0].consumed_as_source = true;
-                                            if src_wp.is_some() {
-                                                objects[target_id.0].web_prefs = src_wp;
-                                            } else if src_wp_op {
-                                                objects[target_id.0].web_prefs_opaque = true;
-                                            }
-                                        }
-                                        ExprVal::Opaque => {
-                                            merge_preload(
-                                                &mut objects[target_id.0].preload,
-                                                &PreloadValue::Unknown,
-                                            );
-                                        }
-                                    }
-                                }
-                                match assigned_kind {
-                                    Some(BindingKind::Assign) => {
-                                        if let Some(name) = assigned_to {
-                                            if !is_ignored_binding_ident(&name) {
-                                                env.insert(name, target_id);
-                                            }
-                                        }
-                                    }
-                                    Some(BindingKind::Prop) => {
-                                        if assigned_to.as_deref() == Some("webPreferences") {
-                                            if let Some(MainScanDelim::Brace {
-                                                obj_id: parent_id,
-                                                ..
-                                            }) = stack.last()
-                                            {
-                                                objects[parent_id.0].web_prefs = Some(target_id);
-                                                objects[target_id.0].is_web_prefs_target = true;
-                                            }
-                                        }
-                                    }
-                                    None => {}
-                                }
-                                record_arg_value(&mut stack, ExprVal::Obj(target_id));
-                            } else {
-                                record_arg_value(&mut stack, ExprVal::Opaque);
-                            }
-                        }
-                        MainCallKind::BrowserWindow => {
-                            if let Some(ExprVal::Obj(win_opts_id)) = args.first().copied() {
-                                if let Some(wp_id) = objects[win_opts_id.0].web_prefs {
-                                    window_preloads.push(objects[wp_id.0].preload.clone());
-                                } else if objects[win_opts_id.0].web_prefs_opaque {
-                                    window_preloads.push(PreloadValue::Unknown);
-                                } else if objects[win_opts_id.0].preload != PreloadValue::None {
-                                    window_preloads.push(objects[win_opts_id.0].preload.clone());
-                                }
-                                objects[win_opts_id.0].consumed_as_source = true;
-                            }
-                            record_arg_value(&mut stack, ExprVal::Opaque);
-                        }
-                        MainCallKind::ReflectivePropWrite { key_arg } => {
-                            if reflective_hits_preload {
-                                let target_arg = key_arg.saturating_sub(1);
-                                if let Some(ExprVal::Obj(target_id)) = args.get(target_arg).copied()
-                                {
-                                    objects[target_id.0].preload = PreloadValue::Unknown;
-                                } else {
-                                    saw_global_unresolvable = true;
-                                }
-                            }
-                            record_arg_value(&mut stack, ExprVal::Opaque);
-                        }
-                        MainCallKind::Other => {
-                            record_arg_value(&mut stack, ExprVal::Opaque);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        prev_non_ws = Some(b);
-        i += 1;
-    }
-
-    let mut scan = MainPreloadScan {
-        resolved_targets: Vec::new(),
-        saw_unresolvable: saw_global_unresolvable,
-    };
-
-    let effective_preloads: Vec<PreloadValue> = if !window_preloads.is_empty() {
-        window_preloads
-    } else {
-        objects
-            .iter()
-            .filter(|o| {
-                o.is_web_prefs_target || (!o.consumed_as_source && o.preload != PreloadValue::None)
-            })
-            .map(|o| o.preload.clone())
-            .collect()
-    };
-
-    for val in effective_preloads {
-        match val {
-            PreloadValue::None => {}
-            PreloadValue::Unknown => scan.saw_unresolvable = true,
-            PreloadValue::Known(path) => {
-                if !scan
-                    .resolved_targets
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&path))
-                {
-                    scan.resolved_targets.push(path);
-                }
-            }
-        }
-    }
-
-    scan
-}
-
-fn find_js_expr_end(bytes: &[u8], mut i: usize) -> usize {
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut brace = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let q = b;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        match b {
-            b'(' => paren += 1,
-            b')' => {
-                if paren == 0 {
-                    break;
-                }
-                paren -= 1;
-            }
-            b'[' => bracket += 1,
-            b']' => {
-                if bracket == 0 {
-                    break;
-                }
-                bracket -= 1;
-            }
-            b'{' => brace += 1,
-            b'}' => {
-                if brace == 0 {
-                    break;
-                }
-                brace -= 1;
-            }
-            b',' | b';' if paren == 0 && bracket == 0 && brace == 0 => break,
-            _ => {}
-        }
-        i += 1;
-    }
-    i
+    let tokens = tokenize_js(source);
+    let mut interp = MainPreloadInterpreter::new(source, &tokens, main_dir);
+    interp.eval_statements(0, tokens.len());
+    interp.finish()
 }
 
 fn resolve_main_js_entry(parsed: &asar_core::ParsedAsar) -> Option<(String, String)> {
@@ -2348,6 +3665,77 @@ mod tests {
               ),
             });
             "#,
+            r#"
+            const prefs = { preload: path.join(__dirname, "./preload.js") };
+            const flag = false;
+            if (flag) {
+              Object.assign(prefs, { preload: path.join(__dirname, "../ui/preload.js") });
+            }
+            new BrowserWindow({ webPreferences: prefs });
+            "#,
+            r#"
+            const prefs = { preload: path.join(__dirname, "./preload.js") };
+            if (flag) Object.assign(prefs, { preload: path.join(__dirname, "../ui/preload.js") });
+            new BrowserWindow({ webPreferences: prefs });
+            "#,
+            r#"
+            const prefs = { preload: path.join(__dirname, "./preload.js") };
+            flag && Object.assign(prefs, { preload: path.join(__dirname, "../ui/preload.js") });
+            new BrowserWindow({ webPreferences: prefs });
+            "#,
+            r#"
+            const cfg = { webPreferences: { preload: path.join(__dirname, "./preload.js") } };
+            if (flag) {
+              cfg.webPreferences = { preload: path.join(__dirname, "../ui/preload.js") };
+            }
+            new BrowserWindow(cfg);
+            "#,
+            r#"
+            const defaults = { preload: path.join(__dirname, "./preload.js") };
+            console.log(defaults);
+            new BrowserWindow(buildOpts());
+            "#,
+            r#"
+            const prefs = { preload: path.join(__dirname, "./preload.js") };
+            function createWindow() {
+              new BrowserWindow({ webPreferences: prefs });
+            }
+            Object.assign(prefs, { preload: path.join(__dirname, "../ui/preload.js") });
+            createWindow();
+            "#,
+            r#"
+            const prefs = { preload: path.join(__dirname, "./preload.js") };
+            mutatePrefs(prefs);
+            new BrowserWindow({ webPreferences: prefs });
+            "#,
+            r#"
+            const cfg = { webPreferences: { preload: path.join(__dirname, "./preload.js") } };
+            delete cfg.webPreferences;
+            new BrowserWindow(cfg);
+            "#,
+            r#"
+            const wp = flag
+              ? { preload: path.join(__dirname, "./preload.js") }
+              : { preload: path.join(__dirname, "../ui/preload.js") };
+            new BrowserWindow({ webPreferences: wp });
+            "#,
+            r#"
+            let prefs = { preload: path.join(__dirname, "./preload.js") };
+            flag ? (prefs = { preload: path.join(__dirname, "../ui/preload.js") }) : null;
+            new BrowserWindow({ webPreferences: prefs });
+            "#,
+            r#"
+            let prefs = { preload: path.join(__dirname, "./preload.js") };
+            flag ? prefs = { preload: path.join(__dirname, "../ui/preload.js") } : null;
+            new BrowserWindow({ webPreferences: prefs });
+            "#,
+            r#"
+            let prefs = { preload: path.join(__dirname, "./preload.js") };
+            let maker;
+            maker = () => new BrowserWindow({ webPreferences: prefs });
+            prefs = { preload: path.join(__dirname, "../ui/preload.js") };
+            maker();
+            "#,
         ] {
             let mut merged = AsarFixtureBuilder::new();
             merged
@@ -2454,6 +3842,43 @@ mod tests {
                 wp = {};
                 Object.assign(wp, getOverrides());
                 new BrowserWindow({ webPreferences: prefs });
+                "#,
+            ),
+            (
+                "dist/preload.js",
+                r#"
+                const prefs = { preload: path.join(__dirname, "./preload.js") };
+                function unused() {
+                  const prefs = { preload: path.join(__dirname, "../ui/preload.js") };
+                  return prefs;
+                }
+                new BrowserWindow({ webPreferences: prefs });
+                "#,
+            ),
+            (
+                "dist/preload.js",
+                r#"
+                const prefs = { preload: path.join(__dirname, "./preload.js") };
+                function helper(prefs) {
+                  Object.assign(prefs, { preload: path.join(__dirname, "../ui/preload.js") });
+                }
+                new BrowserWindow({ webPreferences: prefs });
+                "#,
+            ),
+            (
+                "ui/preload.js",
+                r#"
+                const cfg = { webPreferences: { preload: path.join(__dirname, "./preload.js") } };
+                cfg.webPreferences = { preload: path.join(__dirname, "../ui/preload.js") };
+                new BrowserWindow(cfg);
+                "#,
+            ),
+            (
+                "ui/preload.js",
+                r#"
+                const cfg = { webPreferences: { preload: path.join(__dirname, "./preload.js") } };
+                cfg["webPreferences"] = { preload: path.join(__dirname, "../ui/preload.js") };
+                new BrowserWindow(cfg);
                 "#,
             ),
         ] {

@@ -487,15 +487,11 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
 }
 
 /// Mask Windows/macOS/Linux usernames (including spaces, apostrophes, and JSON-escaped
-fn is_url_hard_boundary(c: char) -> bool {
+fn is_hard_url_stop(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            '/' | '?'
-                | '#'
-                | '\\'
-                | '"'
-                | '\''
+            '"' | '\\'
                 | '<'
                 | '>'
                 | '{'
@@ -511,8 +507,105 @@ fn is_url_hard_boundary(c: char) -> bool {
         )
 }
 
-fn is_url_list_delim(c: char) -> bool {
-    matches!(c, ',' | ';' | '(' | ')' | ']')
+fn starts_with_http_scheme(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://") {
+        Some(8)
+    } else if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn find_next_http_scheme(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    for idx in 0..bytes.len() {
+        if (bytes[idx] == b'h' || bytes[idx] == b'H') && bytes.len() - idx >= 7 {
+            if bytes.len() - idx >= 8 && bytes[idx..idx + 8].eq_ignore_ascii_case(b"https://") {
+                return Some((idx, 8));
+            }
+            if bytes[idx..idx + 7].eq_ignore_ascii_case(b"http://") {
+                return Some((idx, 7));
+            }
+        }
+    }
+    None
+}
+
+/// True when a punctuation character (`,`, `;`, `'`, unbalanced `)` / `]`) is immediately
+/// followed by EOF, whitespace/hard stop, another closing wrapper, or the next `http(s)://` URL.
+/// Keeps RFC 3986 sub-delims inside tokens (`?token=x,FICTITIOUS_SUFFIX`, `?a=1;b=2`, `p'w`)
+/// from truncating redaction while preserving comma-separated URLs and sentence punctuation.
+fn is_trailing_boundary_after_punct(rest_after_punct: &str) -> bool {
+    if rest_after_punct.is_empty() || starts_with_http_scheme(rest_after_punct).is_some() {
+        return true;
+    }
+    let Some(next_c) = rest_after_punct.chars().next() else {
+        return true;
+    };
+    if is_hard_url_stop(next_c) || matches!(next_c, '\'' | ')' | ']' | '}' | '>') {
+        return true;
+    }
+    if matches!(next_c, ',' | ';') {
+        let after_delim = &rest_after_punct[next_c.len_utf8()..];
+        return after_delim.is_empty()
+            || starts_with_http_scheme(after_delim).is_some()
+            || after_delim.chars().next().is_some_and(is_hard_url_stop);
+    }
+    false
+}
+
+fn is_host_terminator(c: char) -> bool {
+    matches!(c, ',' | ';' | '(' | ')' | ']' | '\'')
+}
+
+fn find_sensitive_value_end(
+    tail: &str,
+    stop_at_amp_or_hash: bool,
+    opening_single_quote: bool,
+) -> usize {
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for (idx, c) in tail.char_indices() {
+        if is_hard_url_stop(c) {
+            return idx;
+        }
+        if stop_at_amp_or_hash && (c == '&' || c == '#') {
+            return idx;
+        }
+        let after = &tail[idx + c.len_utf8()..];
+        match c {
+            '\'' => {
+                if opening_single_quote && is_trailing_boundary_after_punct(after) {
+                    return idx;
+                }
+            }
+            ',' | ';' => {
+                if is_trailing_boundary_after_punct(after) {
+                    return idx;
+                }
+            }
+            '(' => paren_depth += 1,
+            ')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                } else if is_trailing_boundary_after_punct(after) {
+                    return idx;
+                }
+            }
+            '[' => bracket_depth += 1,
+            ']' => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                } else if is_trailing_boundary_after_punct(after) {
+                    return idx;
+                }
+            }
+            _ => {}
+        }
+    }
+    tail.len()
 }
 
 fn mask_token_prefix(out: &mut String, prefix: &str, min_tail_len: usize) {
@@ -538,20 +631,15 @@ fn mask_token_prefix(out: &mut String, prefix: &str, min_tail_len: usize) {
 }
 
 fn mask_sensitive_query_and_bearer_tokens(out: &mut String) {
-    // 1. Mask `Bearer <token>` headers / notes (case-insensitive).
+    // 1. Mask `Bearer <token>` headers / notes (case-insensitive, RFC 3986 / multi-space safe).
     let mut start = 0usize;
     while let Some(rel) = find_ascii_case_insensitive(&out[start..], "bearer ") {
-        let abs = start + rel + "bearer ".len();
-        let end = out[abs..]
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '，' | '；' | '）'
-                    )
-            })
-            .map(|o| abs + o)
-            .unwrap_or(out.len());
+        let mut abs = start + rel + "bearer ".len();
+        let opening_sq = out[..start + rel].ends_with('\'');
+        while out[abs..].starts_with(' ') || out[abs..].starts_with('\t') {
+            abs += 1;
+        }
+        let end = abs + find_sensitive_value_end(&out[abs..], false, opening_sq);
         if end > abs {
             out.replace_range(abs..end, "***");
             start = abs + 3;
@@ -560,7 +648,8 @@ fn mask_sensitive_query_and_bearer_tokens(out: &mut String) {
         }
     }
 
-    // 2. Mask standalone sensitive query/form parameters (`?token=...`, `&api_key=...`, etc.).
+    // 2. Mask standalone sensitive query/form parameters (`?token=...`, `&api_key=...`, etc.),
+    // preserving internal RFC 3986 sub-delims (`,`, `;`, `'`, balanced `()`/`[]`) inside values.
     for param in [
         "access_token=",
         "api_key=",
@@ -579,30 +668,8 @@ fn mask_sensitive_query_and_bearer_tokens(out: &mut String) {
             let preceded_by_sep = abs > 0 && matches!(out.as_bytes()[abs - 1], b'?' | b'&' | b'#');
             let val_start = abs + param.len();
             if preceded_by_sep {
-                let end = out[val_start..]
-                    .find(|c: char| {
-                        c.is_whitespace()
-                            || matches!(
-                                c,
-                                '&' | '#'
-                                    | '"'
-                                    | '\''
-                                    | ','
-                                    | ';'
-                                    | '<'
-                                    | '>'
-                                    | '('
-                                    | ')'
-                                    | ']'
-                                    | '}'
-                                    | '，'
-                                    | '；'
-                                    | '）'
-                                    | '】'
-                            )
-                    })
-                    .map(|o| val_start + o)
-                    .unwrap_or(out.len());
+                let opening_sq = abs >= 2 && out.as_bytes()[abs - 2] == b'\'';
+                let end = val_start + find_sensitive_value_end(&out[val_start..], true, opening_sq);
                 if end > val_start {
                     out.replace_range(val_start..end, "***");
                     start = val_start + 3;
@@ -619,8 +686,9 @@ fn mask_sensitive_query_and_bearer_tokens(out: &mut String) {
 }
 
 /// Redact local user home directory segments (both plain `\Users\` and JSON-escaped
-/// `\\Users\\`), HTTP(S) authorities (including RFC 3986 userinfo with `,`/`;` in passwords),
-/// URL query/fragment credentials (`?token=...`, `#...`), and echoed API keys for livestream-safe export.
+/// `\\Users\\`), HTTP(S) authorities (including full RFC 3986 userinfo with `'`, `,`, `;`, `()`),
+/// nested proxy-path URLs (`https://a/v1/https://b/v1`), URL query/fragment credentials
+/// (`?token=x,suffix`, `#...`), and echoed API keys for livestream-safe export.
 pub fn mask_sensitive(input: &str) -> String {
     let mut out = input.to_string();
     for (prefix, sep, is_windows) in [
@@ -633,90 +701,131 @@ pub fn mask_sensitive(input: &str) -> String {
     ] {
         mask_user_path_segments(&mut out, prefix, sep, is_windows);
     }
-    for scheme in ["https://", "http://"] {
-        let mut start = 0usize;
-        while let Some(rel) = find_ascii_case_insensitive(&out[start..], scheme) {
-            let abs = start + rel + scheme.len();
-            let rest = &out[abs..];
-            // Step 1: Bound authority before hard URL boundaries (`/`, `?`, `#`, whitespace,
-            // quotes, CJK punctuation). Because `/` stops before any following `http://`,
-            // an `@` inside `cand` belongs to THIS URL's `userinfo` — allowing RFC 3986
-            // sub-delims such as `,` or `;` inside passwords (`https://u:p,w@host/v1`)
-            // without bleeding across comma-separated URL lists (`HTTPS://a,https://b/v1`).
-            let hard_end = rest.find(is_url_hard_boundary).unwrap_or(rest.len());
-            let cand = &rest[..hard_end];
-            let auth_rel_end = if let Some(at_pos) = cand.find('@') {
-                let after_at = &cand[at_pos + 1..];
-                let ipv6_skip = if after_at.starts_with('[') {
-                    after_at.find(']').map(|p| p + 1).unwrap_or(0)
-                } else {
-                    0
-                };
-                after_at[ipv6_skip..]
-                    .find(is_url_list_delim)
-                    .map(|o| at_pos + 1 + ipv6_skip + o)
-                    .unwrap_or(hard_end)
-            } else {
-                let ipv6_skip = if cand.starts_with('[') {
-                    cand.find(']').map(|p| p + 1).unwrap_or(0)
-                } else {
-                    0
-                };
-                cand[ipv6_skip..]
-                    .find(is_url_list_delim)
-                    .map(|o| ipv6_skip + o)
-                    .unwrap_or(hard_end)
-            };
-            let auth_end = abs + auth_rel_end;
-            let after_auth = if auth_end > abs {
-                out.replace_range(abs..auth_end, "***");
-                abs + 3
-            } else {
-                abs
-            };
 
-            // Step 2: Scrub any `?query` or `#fragment` attached to this URL so query/fragment
-            // credentials (`https://service.example?token=...`, `/v1?api_key=...#secret`) can
-            // NEVER leak into privacy exports or clipboard copies.
-            let url_tail_end = out[after_auth..]
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '"' | '\''
-                                | ','
-                                | ';'
-                                | '<'
-                                | '>'
-                                | '('
-                                | ')'
-                                | ']'
-                                | '{'
-                                | '}'
-                                | '，'
-                                | '；'
-                                | '。'
-                                | '：'
-                                | '（'
-                                | '）'
-                                | '【'
-                                | '】'
-                        )
-                })
-                .map(|o| after_auth + o)
-                .unwrap_or(out.len());
-            if let Some(qf_rel) = out[after_auth..url_tail_end].find(|c: char| c == '?' || c == '#')
-            {
-                let qf_abs = after_auth + qf_rel + 1;
-                if url_tail_end > qf_abs {
-                    out.replace_range(qf_abs..url_tail_end, "***");
-                    start = qf_abs + 3;
-                } else {
-                    start = qf_abs;
-                }
-            } else {
-                start = url_tail_end;
+    // Single left-to-right pass over the earliest `http://` or `https://` occurrence so mixed
+    // schemes and proxy-path nested URLs (`https://first/v1/http://second/v1`) are always caught.
+    let mut start = 0usize;
+    while let Some((rel, scheme_len)) = find_next_http_scheme(&out[start..]) {
+        let scheme_start = start + rel;
+        let opening_sq = out[..scheme_start].ends_with('\'');
+        let abs = scheme_start + scheme_len;
+        let rest = &out[abs..];
+
+        // Step 1: Bound authority candidate before `/`, `?`, `#`, hard URL stops (including `\`,
+        // `"`, whitespace, CJK), or list-separated next URL (`,` / `;` followed by `http(s)://`).
+        // Notice `'` and `,` / `;` / `(` / `)` are NOT stopped here so RFC 3986 userinfo
+        // passwords like `user:p'w@host` or `user:p,w@host` are captured in full up to `@`.
+        let mut auth_limit = rest.len();
+        for (idx, c) in rest.char_indices() {
+            if matches!(c, '/' | '?' | '#') || is_hard_url_stop(c) {
+                auth_limit = idx;
+                break;
             }
+            if (c == ',' || c == ';')
+                && starts_with_http_scheme(&rest[idx + c.len_utf8()..]).is_some()
+            {
+                auth_limit = idx;
+                break;
+            }
+        }
+        let cand = &rest[..auth_limit];
+        let auth_rel_end = if let Some(at_pos) = cand.rfind('@') {
+            let after_at = &cand[at_pos + 1..];
+            let ipv6_skip = if after_at.starts_with('[') {
+                after_at.find(']').map(|p| p + 1).unwrap_or(0)
+            } else {
+                0
+            };
+            after_at[ipv6_skip..]
+                .find(is_host_terminator)
+                .map(|o| at_pos + 1 + ipv6_skip + o)
+                .unwrap_or(auth_limit)
+        } else {
+            let ipv6_skip = if cand.starts_with('[') {
+                cand.find(']').map(|p| p + 1).unwrap_or(0)
+            } else {
+                0
+            };
+            cand[ipv6_skip..]
+                .find(is_host_terminator)
+                .map(|o| ipv6_skip + o)
+                .unwrap_or(auth_limit)
+        };
+        let auth_end = abs + auth_rel_end;
+        let after_auth = if auth_end > abs {
+            out.replace_range(abs..auth_end, "***");
+            abs + 3
+        } else {
+            abs
+        };
+
+        // Step 2: Scan path + `?query` / `#fragment` with RFC 3986 sub-delim awareness,
+        // stopping before any nested `http(s)://` embedded in the path (e.g. proxy URLs
+        // `https://first/v1/https://second/v1`) so the loop immediately redacts the inner URL too.
+        let tail = &out[after_auth..];
+        let mut first_qf: Option<usize> = None;
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut rel_end = tail.len();
+        for (idx, c) in tail.char_indices() {
+            if first_qf.is_none() && starts_with_http_scheme(&tail[idx..]).is_some() {
+                rel_end = idx;
+                break;
+            }
+            if is_hard_url_stop(c) {
+                rel_end = idx;
+                break;
+            }
+            if first_qf.is_none() && (c == '?' || c == '#') {
+                first_qf = Some(idx);
+                continue;
+            }
+            let after = &tail[idx + c.len_utf8()..];
+            match c {
+                '\'' => {
+                    if opening_sq && is_trailing_boundary_after_punct(after) {
+                        rel_end = idx;
+                        break;
+                    }
+                }
+                ',' | ';' => {
+                    if is_trailing_boundary_after_punct(after) {
+                        rel_end = idx;
+                        break;
+                    }
+                }
+                '(' => paren_depth += 1,
+                ')' => {
+                    if paren_depth > 0 {
+                        paren_depth -= 1;
+                    } else if is_trailing_boundary_after_punct(after) {
+                        rel_end = idx;
+                        break;
+                    }
+                }
+                '[' => bracket_depth += 1,
+                ']' => {
+                    if bracket_depth > 0 {
+                        bracket_depth -= 1;
+                    } else if is_trailing_boundary_after_punct(after) {
+                        rel_end = idx;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let url_tail_end = after_auth + rel_end;
+        if let Some(qf_rel) = first_qf {
+            let qf_abs = after_auth + qf_rel + 1;
+            if url_tail_end > qf_abs {
+                out.replace_range(qf_abs..url_tail_end, "***");
+                start = qf_abs + 3;
+            } else {
+                start = qf_abs;
+            }
+        } else {
+            start = url_tail_end;
         }
     }
     mask_sensitive_query_and_bearer_tokens(&mut out);
@@ -1098,6 +1207,46 @@ mod tests {
                 "Authorization: Bearer *** and ***",
                 vec!["super_secret_jwt", "sk-live-secret-987654"],
             ),
+            (
+                "https://user:p'w@service.example/v1",
+                "https://***/v1",
+                vec!["user", "p'w", "service.example"],
+            ),
+            (
+                "error for 'https://user:p'w@service.example/v1?token=a'b,FICTITIOUS_SUFFIX', retry",
+                "error for 'https://***/v1?***', retry",
+                vec!["user", "p'w", "service.example", "FICTITIOUS_SUFFIX"],
+            ),
+            (
+                "https://service.example?token=x,FICTITIOUS_SUFFIX",
+                "https://***?***",
+                vec!["service.example", "token", "FICTITIOUS_SUFFIX"],
+            ),
+            (
+                "https://service.example/v1?token=a;b=c(d)'e,FICTITIOUS_SUFFIX",
+                "https://***/v1?***",
+                vec!["service.example", "FICTITIOUS_SUFFIX"],
+            ),
+            (
+                "standalone ?token=x,FICTITIOUS_SUFFIX&ok=1 and Bearer tok,suffix;part2",
+                "standalone ?token=***&ok=1 and Bearer ***",
+                vec!["FICTITIOUS_SUFFIX", "tok,suffix", "part2"],
+            ),
+            (
+                "https://first.example/v1/https://second.example/v1",
+                "https://***/v1/https://***/v1",
+                vec!["first.example", "second.example"],
+            ),
+            (
+                "https://first.example/v1/http://second.example/v1?token=s1,FICTITIOUS_SUFFIX",
+                "https://***/v1/http://***/v1?***",
+                vec!["first.example", "second.example", "FICTITIOUS_SUFFIX"],
+            ),
+            (
+                r#"GET "https://service.example/v1" failed"#,
+                r#"GET "https://***/v1" failed"#,
+                vec!["service.example"],
+            ),
         ];
 
         for (raw, expected, forbidden) in samples {
@@ -1112,18 +1261,20 @@ mod tests {
         }
 
         // Also exercise real `AuditStore::export_json(true)` end-to-end with U+3000 + tab + HTTP://,
-        // query tokens, comma-containing URL passwords, and comma-separated mixed-case URLs!
+        // query tokens with commas, single-quoted/comma passwords, proxy-path nested URLs, and
+        // quoted URLs (verifying valid JSON output!).
         let log_path = temp_log("privacy_export_multibyte");
         let base = log_path.parent().unwrap().to_path_buf();
         let _ = fs::remove_dir_all(&base);
         let store = AuditStore::open(log_path);
         let mut rec = event();
         rec.target_path = "C:\\Users\\Test Surname\u{3000}HTTP://example.test/v1".into();
-        rec.note =
-            "failed\tC:\\Users\\Test Surname\tHTTPS://first.example,https://second.example/v1 https://service.example?token=clip_secret_99 https://user:pass,word@secret.host/v1"
-                .into();
+        rec.note = "failed\tC:\\Users\\Test Surname\tHTTPS://first.example,https://second.example/v1 https://service.example?token=x,FICTITIOUS_SUFFIX https://user:p'w@secret-sq.host/v1 https://user:pass,word@secret.host/v1 https://proxy1.example/v1/https://proxy2.example/v1 GET \"https://quoted.example/v1\" failed".into();
         store.try_push(rec).unwrap();
         let exported = store.export_json(true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&exported)
+            .expect("AuditStore::export_json(true) must produce valid JSON");
+        assert_eq!(parsed.as_array().map(Vec::len), Some(1));
         for leak in [
             "Test",
             "Surname",
@@ -1131,10 +1282,15 @@ mod tests {
             "first.example",
             "second.example",
             "service.example",
-            "clip_secret_99",
+            "FICTITIOUS_SUFFIX",
+            "p'w",
+            "secret-sq.host",
             "pass",
             "word",
             "secret.host",
+            "proxy1.example",
+            "proxy2.example",
+            "quoted.example",
         ] {
             assert!(
                 !exported.contains(leak),
@@ -1144,6 +1300,7 @@ mod tests {
         assert!(exported.contains("HTTP://***/v1"));
         assert!(exported.contains("HTTPS://***,https://***/v1"));
         assert!(exported.contains("https://***?***"));
+        assert!(exported.contains("https://***/v1/https://***/v1"));
         let _ = fs::remove_dir_all(&base);
     }
 
