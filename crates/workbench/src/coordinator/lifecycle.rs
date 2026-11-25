@@ -538,8 +538,10 @@ impl OperationCoordinator {
                 &tx_id,
                 "uninstall-precheck",
             )?;
-            let inspection = reread_and_finalize_under_lock(&pre_locks.install, &self.audit_store)
-                .map_err(|e| e.to_string())?;
+            let inspection = self.finalize_terminal_journals_under_lock(
+                &pre_locks.install,
+                "uninstall-install-wal-finalize",
+            )?;
             self.check_and_reconcile_shared_codex_claim(&pre_locks, None, Some(probe))?;
             if let Some(blocking) = inspection.unresolved_journals.first() {
                 return Err(format!(
@@ -974,9 +976,10 @@ impl OperationCoordinator {
                     &pre_tx_id,
                     "install-precheck",
                 )?;
-                let inspection =
-                    reread_and_finalize_under_lock(&pre_locks.install, &self.audit_store)
-                        .map_err(|e| e.to_string())?;
+                let inspection = self.finalize_terminal_journals_under_lock(
+                    &pre_locks.install,
+                    "install-wal-finalize",
+                )?;
                 self.check_and_reconcile_shared_codex_claim(&pre_locks, None, Some(probe))?;
                 if let Some(blocking) = inspection.unresolved_journals.first() {
                     return Err(format!(

@@ -315,13 +315,75 @@ fn classify_lbracket(history: &[SimpleTok], bytes: &[u8], lbracket_idx: usize) -
     DelimKind::ArrayLiteral
 }
 
+fn is_prop_lookup_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "hasOwn"
+            | "hasOwnProperty"
+            | "getOwnPropertyDescriptor"
+            | "defineProperty"
+            | "propertyIsEnumerable"
+    )
+}
+
+fn is_reflect_prop_method_name(name: &str) -> bool {
+    matches!(name, "has" | "get" | "set" | "deleteProperty")
+}
+
+/// Extract the property/callee name ending at `idx` (handling both `.foo` / `foo` identifiers
+/// and bracketed `["foo"]` literals), returning `(name, token_index_immediately_before_access)`.
+fn extract_callee_name_at(history: &[SimpleTok], idx: usize) -> Option<(&str, Option<usize>)> {
+    let tok = history.get(idx)?;
+    if tok.kind == TokKind::Ident {
+        return Some((tok.text.as_str(), idx.checked_sub(1)));
+    }
+    if tok.kind == TokKind::Punct && tok.text == "]" && idx >= 2 {
+        let lit = history.get(idx - 1)?;
+        let lb = history.get(idx - 2)?;
+        if lit.kind == TokKind::Literal && lb.kind == TokKind::Punct && lb.text == "[" {
+            let before = if idx >= 3
+                && history
+                    .get(idx - 3)
+                    .is_some_and(|t| t.kind == TokKind::Punct && t.text == "?.")
+            {
+                idx.checked_sub(4)
+            } else {
+                idx.checked_sub(3)
+            };
+            return Some((lit.text.as_str(), before));
+        }
+    }
+    None
+}
+
+fn step_before_member_op(history: &[SimpleTok], idx: Option<usize>) -> Option<usize> {
+    let i = idx?;
+    if history
+        .get(i)
+        .is_some_and(|t| t.kind == TokKind::Punct && matches!(t.text.as_str(), "." | "?."))
+    {
+        i.checked_sub(1)
+    } else {
+        Some(i)
+    }
+}
+
 fn classify_lparen(history: &[SimpleTok]) -> DelimKind {
-    let Some(last) = history.last() else {
+    let Some(mut callee_idx) = history.len().checked_sub(1) else {
         return DelimKind::GroupingParen;
     };
-    let is_call = match last.kind {
+    // Optional call `fn?.(...)` or `Object.hasOwn?.(...)`: inspect callee before `?.`.
+    if history[callee_idx].kind == TokKind::Punct && history[callee_idx].text == "?." {
+        let Some(prev_idx) = callee_idx.checked_sub(1) else {
+            return DelimKind::GroupingParen;
+        };
+        callee_idx = prev_idx;
+    }
+
+    let callee = &history[callee_idx];
+    let is_call = match callee.kind {
         TokKind::Ident => !matches!(
-            last.text.as_str(),
+            callee.text.as_str(),
             "if" | "for"
                 | "while"
                 | "switch"
@@ -341,47 +403,31 @@ fn classify_lparen(history: &[SimpleTok]) -> DelimKind {
                 | "else"
                 | "do"
         ),
-        TokKind::Punct => matches!(last.text.as_str(), ")" | "]"),
+        TokKind::Punct => matches!(callee.text.as_str(), ")" | "]"),
         TokKind::Literal => false,
     };
     if !is_call {
         return DelimKind::GroupingParen;
     }
 
-    let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
-    let prev2 = history.len().checked_sub(3).and_then(|i| history.get(i));
-    let is_prop_lookup_call = if last.kind == TokKind::Ident {
-        if matches!(
-            last.text.as_str(),
-            "hasOwn"
-                | "hasOwnProperty"
-                | "getOwnPropertyDescriptor"
-                | "defineProperty"
-                | "propertyIsEnumerable"
-        ) {
-            true
-        } else if matches!(last.text.as_str(), "has" | "get" | "set" | "deleteProperty") {
-            prev.is_some_and(|p| p.kind == TokKind::Punct && matches!(p.text.as_str(), "." | "?."))
-                && prev2.is_some_and(|p2| p2.kind == TokKind::Ident && p2.text == "Reflect")
-        } else if matches!(last.text.as_str(), "call" | "apply") {
-            prev.is_some_and(|p| p.kind == TokKind::Punct && matches!(p.text.as_str(), "." | "?."))
-                && prev2.is_some_and(|p2| {
-                    p2.kind == TokKind::Ident
-                        && matches!(
-                            p2.text.as_str(),
-                            "hasOwn"
-                                | "hasOwnProperty"
-                                | "getOwnPropertyDescriptor"
-                                | "defineProperty"
-                                | "propertyIsEnumerable"
-                        )
-                })
+    let is_prop_lookup_call =
+        if let Some((name, before_name)) = extract_callee_name_at(history, callee_idx) {
+            if is_prop_lookup_method_name(name) {
+                true
+            } else if is_reflect_prop_method_name(name) {
+                step_before_member_op(history, before_name)
+                    .and_then(|recv_idx| history.get(recv_idx))
+                    .is_some_and(|recv| recv.kind == TokKind::Ident && recv.text == "Reflect")
+            } else if matches!(name, "call" | "apply") {
+                step_before_member_op(history, before_name)
+                    .and_then(|target_idx| extract_callee_name_at(history, target_idx))
+                    .is_some_and(|(target_name, _)| is_prop_lookup_method_name(target_name))
+            } else {
+                false
+            }
         } else {
             false
-        }
-    } else {
-        false
-    };
+        };
 
     DelimKind::CallParen {
         is_prop_lookup_call,
@@ -404,18 +450,16 @@ fn pop_matching_delim(stack: &mut Vec<DelimKind>, close: u8) {
 }
 
 fn is_protected_by_delim_stack(delim_stack: &[DelimKind]) -> bool {
-    for frame in delim_stack.iter().rev() {
-        match frame {
-            DelimKind::GroupingParen => continue,
+    delim_stack.iter().any(|frame| {
+        matches!(
+            frame,
             DelimKind::MemberSubscript
-            | DelimKind::ComputedKey
-            | DelimKind::CallParen {
-                is_prop_lookup_call: true,
-            } => return true,
-            _ => return false,
-        }
-    }
-    false
+                | DelimKind::ComputedKey
+                | DelimKind::CallParen {
+                    is_prop_lookup_call: true,
+                }
+        )
+    })
 }
 
 fn should_skip_by_context(
@@ -985,12 +1029,19 @@ const val = items["Quit Codex"];
 const optVal = items?.["Quit Codex"];
 const parenOptVal = items?.[("Quit Codex")];
 const hasOwnCheck = Object.hasOwn(items, "Quit Codex");
+const hasOwnOptCallCheck = Object.hasOwn?.(items, "Quit Codex");
+const hasOwnNestedStringCheck = Object.hasOwn(items, String("Quit Codex"));
+const hasOwnOptNestedStringCheck = Object.hasOwn?.(items, String("Quit Codex"));
+const hasOwnBracketOptCheck = Object["hasOwn"]?.(items, String("Quit Codex"));
 const hasOwnProtoCheck = Object.prototype.hasOwnProperty.call(items, "Quit Codex");
+const hasOwnProtoOptCheck = Object.prototype.hasOwnProperty?.call?.(items, String("Quit Codex"));
 const hasOwnMethodCheck = items.hasOwnProperty("Quit Codex");
 const reflectHasCheck = Reflect.has(items, "Quit Codex");
+const reflectOptNestedCheck = Reflect.has?.(items, String("Quit Codex"));
 const reflectGetVal = Reflect.get(items, "Quit Codex");
 const condLookupVal = items[flag ? "Quit Codex" : "Other"];
 const condOptLookupVal = items?.[flag ? ("Quit Codex") : "Other"];
+const nestedCallLookupVal = items[String("Quit Codex")];
 const condComputedDef = { [flag ? "Quit Codex" : "Other"]: 7 };
 const condComputedVal = condComputedDef["Quit Codex"];
 class UninitField {
@@ -1001,23 +1052,39 @@ const uninitOwnKey = Object.keys(new UninitField())[0];
 const uninitStaticKey = Object.keys(UninitField)[0];
 const uiTernary = flag ? "Quit Codex" : "New Thread";
 const uiArrTernary = [flag ? "Quit Codex" : "New Thread"];
+const uiTopString = String("Quit Codex");
+const renderLabel = (s) => s;
+const uiOptCallLabel = renderLabel?.("New Thread");
 const obj = { "role": "Quit Codex", "icon": "New Thread", "label": "Quit Codex" };
 console.log(JSON.stringify({
-  val, optVal, parenOptVal, hasOwnCheck, hasOwnProtoCheck, hasOwnMethodCheck,
-  reflectHasCheck, reflectGetVal, condLookupVal, condOptLookupVal, condComputedVal,
+  val, optVal, parenOptVal, hasOwnCheck, hasOwnOptCallCheck, hasOwnNestedStringCheck,
+  hasOwnOptNestedStringCheck, hasOwnBracketOptCheck, hasOwnProtoCheck, hasOwnProtoOptCheck,
+  hasOwnMethodCheck, reflectHasCheck, reflectOptNestedCheck, reflectGetVal,
+  condLookupVal, condOptLookupVal, nestedCallLookupVal, condComputedVal,
   uninitOwnKey, uninitStaticKey, uiTernary, firstArrTernary: uiArrTernary[0],
+  uiTopString, uiOptCallLabel,
   role: obj.role, icon: obj.icon, label: obj.label,
 }));
 "#;
         let (stats, patched) = patch_js_menu_literals(js, &dict);
-        assert_eq!(stats.replaced_count, 5, "patched:\n{patched}");
+        assert_eq!(stats.replaced_count, 7, "patched:\n{patched}");
         assert!(patched.contains(r#"Object.hasOwn(items, "Quit Codex")"#));
+        assert!(patched.contains(r#"Object.hasOwn?.(items, "Quit Codex")"#));
+        assert!(patched.contains(r#"Object.hasOwn(items, String("Quit Codex"))"#));
+        assert!(patched.contains(r#"Object.hasOwn?.(items, String("Quit Codex"))"#));
+        assert!(patched.contains(r#"Object["hasOwn"]?.(items, String("Quit Codex"))"#));
         assert!(patched.contains(r#"Object.prototype.hasOwnProperty.call(items, "Quit Codex")"#));
+        assert!(patched
+            .contains(r#"Object.prototype.hasOwnProperty?.call?.(items, String("Quit Codex"))"#));
+        assert!(patched.contains(r#"Reflect.has?.(items, String("Quit Codex"))"#));
         assert!(patched.contains(r#"items[flag ? "Quit Codex" : "Other"]"#));
         assert!(patched.contains(r#"items?.[flag ? ("Quit Codex") : "Other"]"#));
+        assert!(patched.contains(r#"items[String("Quit Codex")]"#));
         assert!(patched.contains(r#"{ [flag ? "Quit Codex" : "Other"]: 7 }"#));
         assert!(patched.contains(r#"const uiTernary = flag ? "退出 Codex" : "新建对话";"#));
         assert!(patched.contains(r#"const uiArrTernary = [flag ? "退出 Codex" : "新建对话"];"#));
+        assert!(patched.contains(r#"const uiTopString = String("退出 Codex");"#));
+        assert!(patched.contains(r#"const uiOptCallLabel = renderLabel?.("新建对话");"#));
 
         let run_node = |code: &str| -> serde_json::Value {
             let out = std::process::Command::new("node")
@@ -1040,6 +1107,7 @@ console.log(JSON.stringify({
             "reflectGetVal",
             "condLookupVal",
             "condOptLookupVal",
+            "nestedCallLookupVal",
             "condComputedVal",
         ] {
             assert_eq!(before[key], 7);
@@ -1050,17 +1118,28 @@ console.log(JSON.stringify({
         }
         for bool_key in [
             "hasOwnCheck",
+            "hasOwnOptCallCheck",
+            "hasOwnNestedStringCheck",
+            "hasOwnOptNestedStringCheck",
+            "hasOwnBracketOptCheck",
             "hasOwnProtoCheck",
+            "hasOwnProtoOptCheck",
             "hasOwnMethodCheck",
             "reflectHasCheck",
+            "reflectOptNestedCheck",
         ] {
             assert_eq!(before[bool_key], true);
-            assert_eq!(after[bool_key], true);
+            assert_eq!(
+                after[bool_key], true,
+                "patched {bool_key} broke runtime property existence check! before={before}, after={after}"
+            );
         }
         assert_eq!(after["uninitOwnKey"], "Quit Codex");
         assert_eq!(after["uninitStaticKey"], "Quit Codex");
         assert_eq!(after["uiTernary"], "退出 Codex");
         assert_eq!(after["firstArrTernary"], "退出 Codex");
+        assert_eq!(after["uiTopString"], "退出 Codex");
+        assert_eq!(after["uiOptCallLabel"], "新建对话");
         assert_eq!(after["role"], "Quit Codex");
         assert_eq!(after["icon"], "New Thread");
         assert_eq!(after["label"], "退出 Codex");

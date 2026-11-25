@@ -316,6 +316,7 @@ fn is_hard_path_segment_boundary(c: char) -> bool {
             | '，'
             | '；'
             | '。'
+            | '：'
             | '（'
             | '）'
             | '【'
@@ -381,7 +382,12 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
             Some((idx, c))
                 if idx > 0
                     && !single_quoted_start
-                    && matches!(c, '\r' | '\n' | '，' | '；' | '。') =>
+                    && (matches!(c, '\r' | '\n' | '，' | '；' | '。' | '：')
+                        || (c == ':'
+                            && !matches!(
+                                tail[idx + c.len_utf8()..].chars().next(),
+                                Some('\\' | '/')
+                            ))) =>
             {
                 let mut end_rel = idx;
                 let mut iter = tail[..idx].char_indices().peekable();
@@ -731,6 +737,26 @@ mod tests {
                 r"无法打开 C:\Users\D'Élodie Martin。",
                 r"无法打开 C:\Users\***。",
                 vec!["Élodie", "Martin"],
+            ),
+            (
+                r"无法规范化路径 C:\Users\Test Surname: Access is denied.",
+                r"无法规范化路径 C:\Users\***: Access is denied.",
+                vec!["Test", "Surname"],
+            ),
+            (
+                r"无法规范化路径 C:\Users\D'Élodie Martin：拒绝访问",
+                r"无法规范化路径 C:\Users\***：拒绝访问",
+                vec!["Élodie", "Martin"],
+            ),
+            (
+                "failed to open /Users/Test Surname: Permission denied",
+                "failed to open /Users/***: Permission denied",
+                vec!["Test", "Surname"],
+            ),
+            (
+                r"C:\Users\alice https://example.com/v1/test",
+                r"C:\Users\*** https://***/v1/test",
+                vec!["alice", "example.com"],
             ),
         ];
 

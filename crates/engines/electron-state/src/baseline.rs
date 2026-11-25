@@ -76,6 +76,13 @@ pub trait SignatureVerifier {
     ) -> CodeSignatureStatus {
         CodeSignatureStatus::UnsignedOrUnverified
     }
+
+    /// Discover OS-registered Windows Store / MSIX `InstallLocation` roots for
+    /// `expected_package_name` (e.g. via `Get-AppxPackage`) without needing directory-listing
+    /// permission on the protected `WindowsApps` parent folder.
+    fn discover_store_package_roots(&self, _expected_package_name: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 /// Conservative default verifier when platform Authenticode/codesign verification is not yet wired.

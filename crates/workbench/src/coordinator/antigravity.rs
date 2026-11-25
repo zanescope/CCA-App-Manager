@@ -122,6 +122,11 @@ impl SignatureVerifier for ReadOnlyExeFallbackVerifier<'_> {
         self.inner
             .verify_store_package_provenance(package_root, expected_package_name)
     }
+
+    fn discover_store_package_roots(&self, expected_package_name: &str) -> Vec<PathBuf> {
+        self.inner
+            .discover_store_package_roots(expected_package_name)
+    }
 }
 
 fn discover_antigravity_read_only_exe(target: &InstallTargetFiles) -> Option<PathBuf> {

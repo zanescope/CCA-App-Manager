@@ -276,13 +276,75 @@ fn classify_lbracket(history: &[SimpleTok], bytes: &[u8], lbracket_idx: usize) -
     DelimKind::ArrayLiteral
 }
 
+fn is_prop_lookup_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "hasOwn"
+            | "hasOwnProperty"
+            | "getOwnPropertyDescriptor"
+            | "defineProperty"
+            | "propertyIsEnumerable"
+    )
+}
+
+fn is_reflect_prop_method_name(name: &str) -> bool {
+    matches!(name, "has" | "get" | "set" | "deleteProperty")
+}
+
+/// Extract the property/callee name ending at `idx` (handling both `.foo` / `foo` identifiers
+/// and bracketed `["foo"]` literals), returning `(name, token_index_immediately_before_access)`.
+fn extract_callee_name_at(history: &[SimpleTok], idx: usize) -> Option<(&str, Option<usize>)> {
+    let tok = history.get(idx)?;
+    if tok.kind == TokKind::Ident {
+        return Some((tok.text.as_str(), idx.checked_sub(1)));
+    }
+    if tok.kind == TokKind::Punct && tok.text == "]" && idx >= 2 {
+        let lit = history.get(idx - 1)?;
+        let lb = history.get(idx - 2)?;
+        if lit.kind == TokKind::Literal && lb.kind == TokKind::Punct && lb.text == "[" {
+            let before = if idx >= 3
+                && history
+                    .get(idx - 3)
+                    .is_some_and(|t| t.kind == TokKind::Punct && t.text == "?.")
+            {
+                idx.checked_sub(4)
+            } else {
+                idx.checked_sub(3)
+            };
+            return Some((lit.text.as_str(), before));
+        }
+    }
+    None
+}
+
+fn step_before_member_op(history: &[SimpleTok], idx: Option<usize>) -> Option<usize> {
+    let i = idx?;
+    if history
+        .get(i)
+        .is_some_and(|t| t.kind == TokKind::Punct && matches!(t.text.as_str(), "." | "?."))
+    {
+        i.checked_sub(1)
+    } else {
+        Some(i)
+    }
+}
+
 fn classify_lparen(history: &[SimpleTok]) -> DelimKind {
-    let Some(last) = history.last() else {
+    let Some(mut callee_idx) = history.len().checked_sub(1) else {
         return DelimKind::GroupingParen;
     };
-    let is_call = match last.kind {
+    // Optional call `fn?.(...)` or `Object.hasOwn?.(...)`: inspect callee before `?.`.
+    if history[callee_idx].kind == TokKind::Punct && history[callee_idx].text == "?." {
+        let Some(prev_idx) = callee_idx.checked_sub(1) else {
+            return DelimKind::GroupingParen;
+        };
+        callee_idx = prev_idx;
+    }
+
+    let callee = &history[callee_idx];
+    let is_call = match callee.kind {
         TokKind::Ident => !matches!(
-            last.text.as_str(),
+            callee.text.as_str(),
             "if" | "for"
                 | "while"
                 | "switch"
@@ -302,47 +364,31 @@ fn classify_lparen(history: &[SimpleTok]) -> DelimKind {
                 | "else"
                 | "do"
         ),
-        TokKind::Punct => matches!(last.text.as_str(), ")" | "]"),
+        TokKind::Punct => matches!(callee.text.as_str(), ")" | "]"),
         TokKind::Literal => false,
     };
     if !is_call {
         return DelimKind::GroupingParen;
     }
 
-    let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
-    let prev2 = history.len().checked_sub(3).and_then(|i| history.get(i));
-    let is_prop_lookup_call = if last.kind == TokKind::Ident {
-        if matches!(
-            last.text.as_str(),
-            "hasOwn"
-                | "hasOwnProperty"
-                | "getOwnPropertyDescriptor"
-                | "defineProperty"
-                | "propertyIsEnumerable"
-        ) {
-            true
-        } else if matches!(last.text.as_str(), "has" | "get" | "set" | "deleteProperty") {
-            prev.is_some_and(|p| p.kind == TokKind::Punct && matches!(p.text.as_str(), "." | "?."))
-                && prev2.is_some_and(|p2| p2.kind == TokKind::Ident && p2.text == "Reflect")
-        } else if matches!(last.text.as_str(), "call" | "apply") {
-            prev.is_some_and(|p| p.kind == TokKind::Punct && matches!(p.text.as_str(), "." | "?."))
-                && prev2.is_some_and(|p2| {
-                    p2.kind == TokKind::Ident
-                        && matches!(
-                            p2.text.as_str(),
-                            "hasOwn"
-                                | "hasOwnProperty"
-                                | "getOwnPropertyDescriptor"
-                                | "defineProperty"
-                                | "propertyIsEnumerable"
-                        )
-                })
+    let is_prop_lookup_call =
+        if let Some((name, before_name)) = extract_callee_name_at(history, callee_idx) {
+            if is_prop_lookup_method_name(name) {
+                true
+            } else if is_reflect_prop_method_name(name) {
+                step_before_member_op(history, before_name)
+                    .and_then(|recv_idx| history.get(recv_idx))
+                    .is_some_and(|recv| recv.kind == TokKind::Ident && recv.text == "Reflect")
+            } else if matches!(name, "call" | "apply") {
+                step_before_member_op(history, before_name)
+                    .and_then(|target_idx| extract_callee_name_at(history, target_idx))
+                    .is_some_and(|(target_name, _)| is_prop_lookup_method_name(target_name))
+            } else {
+                false
+            }
         } else {
             false
-        }
-    } else {
-        false
-    };
+        };
 
     DelimKind::CallParen {
         is_prop_lookup_call,
@@ -365,18 +411,16 @@ fn pop_matching_delim(stack: &mut Vec<DelimKind>, close: u8) {
 }
 
 fn is_protected_by_delim_stack(delim_stack: &[DelimKind]) -> bool {
-    for frame in delim_stack.iter().rev() {
-        match frame {
-            DelimKind::GroupingParen => continue,
+    delim_stack.iter().any(|frame| {
+        matches!(
+            frame,
             DelimKind::MemberSubscript
-            | DelimKind::ComputedKey
-            | DelimKind::CallParen {
-                is_prop_lookup_call: true,
-            } => return true,
-            _ => return false,
-        }
-    }
-    false
+                | DelimKind::ComputedKey
+                | DelimKind::CallParen {
+                    is_prop_lookup_call: true,
+                }
+        )
+    })
 }
 
 fn should_skip_by_context(
@@ -951,17 +995,27 @@ const uninitStaticKey = Object.keys(UninitField)[0];
 const uninitAsiKey = Object.keys(new UninitAsiField())[0];
 const uninitInCheck = "Quit Claude" in new UninitField();
 const hasOwnCheck = Object.hasOwn(items, "Quit Claude");
+const hasOwnOptCallCheck = Object.hasOwn?.(items, "Quit Claude");
+const hasOwnNestedStringCheck = Object.hasOwn(items, String("Quit Claude"));
+const hasOwnOptNestedStringCheck = Object.hasOwn?.(items, String("Quit Claude"));
+const hasOwnBracketOptCheck = Object["hasOwn"]?.(items, String("Quit Claude"));
 const hasOwnProtoCheck = Object.prototype.hasOwnProperty.call(items, "Quit Claude");
+const hasOwnProtoOptCheck = Object.prototype.hasOwnProperty?.call?.(items, String("Quit Claude"));
 const hasOwnMethodCheck = items.hasOwnProperty("Quit Claude");
 const reflectHasCheck = Reflect.has(items, "Quit Claude");
+const reflectOptNestedCheck = Reflect.has?.(items, String("Quit Claude"));
 const reflectGetVal = Reflect.get(items, "Quit Claude");
 const flag = true;
 const condLookupVal = items[flag ? "Quit Claude" : "Other"];
 const condOptLookupVal = items?.[flag ? ("Quit Claude") : "Other"];
+const nestedCallLookupVal = items[String("Quit Claude")];
 const condComputedDef = { [flag ? "Quit Claude" : "Other"]: 7 };
 const condComputedVal = condComputedDef["Quit Claude"];
 const uiTernary = flag ? "Quit Claude" : "New Conversation";
 const uiArrTernary = [flag ? "Quit Claude" : "New Conversation"];
+const uiTopString = String("Quit Claude");
+const renderLabel = (s) => s;
+const uiOptCallLabel = renderLabel?.("New Conversation");
 const obj = { "role": "Quit Claude", "icon": "New Conversation", "label": "Quit Claude" };
 obj["icon"] = "New Conversation";
 const list = ["Quit Claude"];
@@ -969,13 +1023,16 @@ console.log(JSON.stringify({
   val, optVal, parenOptVal, nestedParenVal, val2, optVal2,
   computedLookup, parenComputedLookup, destructured, methodVal, fieldVal,
   uninitOwnKey, uninitStaticKey, uninitAsiKey, uninitInCheck,
-  hasOwnCheck, hasOwnProtoCheck, hasOwnMethodCheck, reflectHasCheck, reflectGetVal,
-  condLookupVal, condOptLookupVal, condComputedVal, uiTernary, firstArrTernary: uiArrTernary[0],
+  hasOwnCheck, hasOwnOptCallCheck, hasOwnNestedStringCheck, hasOwnOptNestedStringCheck,
+  hasOwnBracketOptCheck, hasOwnProtoCheck, hasOwnProtoOptCheck, hasOwnMethodCheck,
+  reflectHasCheck, reflectOptNestedCheck, reflectGetVal,
+  condLookupVal, condOptLookupVal, nestedCallLookupVal, condComputedVal,
+  uiTernary, firstArrTernary: uiArrTernary[0], uiTopString, uiOptCallLabel,
   role: obj.role, icon: obj.icon, label: obj.label, firstList: list[0],
 }));
 "#;
         let (stats, patched) = patch_claude_js_literals(js, &dict);
-        assert_eq!(stats.replaced_count, 6, "patched:\n{patched}");
+        assert_eq!(stats.replaced_count, 8, "patched:\n{patched}");
         assert!(patched.contains(r#"items["Quit Claude"]"#));
         assert!(patched.contains(r#"items?.["Quit Claude"]"#));
         assert!(patched.contains(r#"items?.[("Quit Claude")]"#));
@@ -989,15 +1046,25 @@ console.log(JSON.stringify({
         assert!(patched.contains(r#"["Quit Claude"];"#));
         assert!(patched.contains(r#"static [("Quit Claude")];"#));
         assert!(patched.contains(r#"Object.hasOwn(items, "Quit Claude")"#));
+        assert!(patched.contains(r#"Object.hasOwn?.(items, "Quit Claude")"#));
+        assert!(patched.contains(r#"Object.hasOwn(items, String("Quit Claude"))"#));
+        assert!(patched.contains(r#"Object.hasOwn?.(items, String("Quit Claude"))"#));
+        assert!(patched.contains(r#"Object["hasOwn"]?.(items, String("Quit Claude"))"#));
         assert!(patched.contains(r#"Object.prototype.hasOwnProperty.call(items, "Quit Claude")"#));
+        assert!(patched
+            .contains(r#"Object.prototype.hasOwnProperty?.call?.(items, String("Quit Claude"))"#));
         assert!(patched.contains(r#"items.hasOwnProperty("Quit Claude")"#));
         assert!(patched.contains(r#"Reflect.has(items, "Quit Claude")"#));
+        assert!(patched.contains(r#"Reflect.has?.(items, String("Quit Claude"))"#));
         assert!(patched.contains(r#"Reflect.get(items, "Quit Claude")"#));
         assert!(patched.contains(r#"items[flag ? "Quit Claude" : "Other"]"#));
         assert!(patched.contains(r#"items?.[flag ? ("Quit Claude") : "Other"]"#));
+        assert!(patched.contains(r#"items[String("Quit Claude")]"#));
         assert!(patched.contains(r#"{ [flag ? "Quit Claude" : "Other"]: 7 }"#));
         assert!(patched.contains(r#"const uiTernary = flag ? "退出 Claude" : "新建对话";"#));
         assert!(patched.contains(r#"const uiArrTernary = [flag ? "退出 Claude" : "新建对话"];"#));
+        assert!(patched.contains(r#"const uiTopString = String("退出 Claude");"#));
+        assert!(patched.contains(r#"const uiOptCallLabel = renderLabel?.("新建对话");"#));
         assert!(patched.contains(r#""role": "Quit Claude""#));
         assert!(patched.contains(r#""icon": "New Conversation""#));
         assert!(patched.contains(r#"obj["icon"] = "New Conversation""#));
@@ -1035,6 +1102,7 @@ console.log(JSON.stringify({
             "reflectGetVal",
             "condLookupVal",
             "condOptLookupVal",
+            "nestedCallLookupVal",
             "condComputedVal",
         ] {
             assert_eq!(before[key], 7, "unpatched {key} should be 7");
@@ -1056,9 +1124,15 @@ console.log(JSON.stringify({
         for bool_key in [
             "uninitInCheck",
             "hasOwnCheck",
+            "hasOwnOptCallCheck",
+            "hasOwnNestedStringCheck",
+            "hasOwnOptNestedStringCheck",
+            "hasOwnBracketOptCheck",
             "hasOwnProtoCheck",
+            "hasOwnProtoOptCheck",
             "hasOwnMethodCheck",
             "reflectHasCheck",
+            "reflectOptNestedCheck",
         ] {
             assert_eq!(before[bool_key], true);
             assert_eq!(
@@ -1068,6 +1142,8 @@ console.log(JSON.stringify({
         }
         assert_eq!(after["uiTernary"], "退出 Claude");
         assert_eq!(after["firstArrTernary"], "退出 Claude");
+        assert_eq!(after["uiTopString"], "退出 Claude");
+        assert_eq!(after["uiOptCallLabel"], "新建对话");
         assert_eq!(after["role"], "Quit Claude");
         assert_eq!(after["icon"], "New Conversation");
         assert_eq!(after["label"], "退出 Claude");

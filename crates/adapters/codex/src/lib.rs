@@ -105,20 +105,46 @@ fn find_on_path(binary: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Read-only discovery of installed Windows Microsoft Store (MSIX) `OpenAI.Codex_*` package roots
-/// under `%ProgramFiles%\WindowsApps`, independent of whether a default portable copy exists.
-/// Filters out auxiliary runtime helper packages (`OpenAI.CodexPrimaryRuntime.*`).
-pub fn discover_codex_msix_store_roots() -> Vec<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let program_files = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        let win_apps = program_files.join("WindowsApps");
-        let Ok(entries) = fs::read_dir(&win_apps) else {
-            return Vec::new();
-        };
-        let mut store_candidates: Vec<(bool, String, PathBuf)> = Vec::new();
+/// Discover valid Windows Microsoft Store (MSIX) `OpenAI.Codex_*` package roots from BOTH:
+/// 1. OS-registered `InstallLocation` roots (queried via `Get-AppxPackage`, readable even when
+///    listing the protected `WindowsApps` parent directory is denied under standard user accounts), AND
+/// 2. Best-effort enumeration of `parent_dir` (e.g. `%ProgramFiles%\WindowsApps`).
+///
+/// Filters out auxiliary runtime helper packages (`OpenAI.CodexPrimaryRuntime.*`) and non-Codex
+/// directories that lack a valid Codex payload layout.
+pub fn discover_codex_msix_store_roots_in_dir(
+    parent_dir: &std::path::Path,
+    registered_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut store_candidates: Vec<(bool, String, PathBuf)> = Vec::new();
+    let mut consider = |root: PathBuf| {
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("openai.codexprimaryruntime") {
+            return;
+        }
+        if resolve_codex_payload_root(&root).is_ok() {
+            let is_primary_pkg = lower.starts_with("openai.codex_");
+            if !store_candidates
+                .iter()
+                .any(|(_, _, existing)| existing == &root)
+            {
+                store_candidates.push((is_primary_pkg, name, root));
+            }
+        }
+    };
+
+    // 1. Direct probe of OS-registered `InstallLocation` paths works even when `parent_dir`
+    //    cannot be listed (`Access is denied` on `C:\Program Files\WindowsApps`).
+    for reg in registered_roots {
+        consider(reg.clone());
+    }
+
+    // 2. Best-effort fallback enumeration of `parent_dir` when directory listing is permitted.
+    if let Ok(entries) = fs::read_dir(parent_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             let lower = name.to_ascii_lowercase();
@@ -129,23 +155,43 @@ pub fn discover_codex_msix_store_roots() -> Vec<PathBuf> {
                 || lower.contains("openai.codex")
                 || lower.starts_with("codex_")
             {
-                let root = entry.path();
-                if resolve_codex_payload_root(&root).is_ok() {
-                    let is_primary_pkg = lower.starts_with("openai.codex_");
-                    store_candidates.push((is_primary_pkg, name, root));
-                }
+                consider(entry.path());
             }
         }
-        store_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        store_candidates
-            .into_iter()
-            .map(|(_, _, root)| root)
-            .collect()
+    }
+
+    store_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    store_candidates
+        .into_iter()
+        .map(|(_, _, root)| root)
+        .collect()
+}
+
+/// Read-only discovery of installed Windows Microsoft Store (MSIX) `OpenAI.Codex_*` package roots
+/// combining optional OS-registered `InstallLocation` roots and best-effort `%ProgramFiles%\WindowsApps`
+/// enumeration, independent of whether a default portable copy exists.
+pub fn discover_codex_msix_store_roots_with_registered(
+    registered_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        let win_apps = program_files.join("WindowsApps");
+        discover_codex_msix_store_roots_in_dir(&win_apps, registered_roots)
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = registered_roots;
         Vec::new()
     }
+}
+
+/// Read-only discovery of installed Windows Microsoft Store (MSIX) `OpenAI.Codex_*` package roots
+/// under `%ProgramFiles%\WindowsApps`, independent of whether a default portable copy exists.
+pub fn discover_codex_msix_store_roots() -> Vec<PathBuf> {
+    discover_codex_msix_store_roots_with_registered(&[])
 }
 
 /// Detect local Codex Desktop (portable, MSIX/Store, or macOS app) and Codex CLI installations.
@@ -157,6 +203,16 @@ pub fn detect_codex_installation() -> CodexInstallation {
 /// custom or isolated `CODEX_HOME` directory is configured.
 pub fn detect_codex_installation_in_home(
     codex_home: Option<&std::path::Path>,
+) -> CodexInstallation {
+    detect_codex_installation_in_home_with_registered_store_roots(codex_home, &[])
+}
+
+/// Same as `detect_codex_installation_in_home`, additionally accepting OS-registered Store
+/// `InstallLocation` paths (e.g. from `Get-AppxPackage`) so Store discovery succeeds even when
+/// `C:\Program Files\WindowsApps` parent directory listing is denied under a standard user account.
+pub fn detect_codex_installation_in_home_with_registered_store_roots(
+    codex_home: Option<&std::path::Path>,
+    registered_store_roots: &[PathBuf],
 ) -> CodexInstallation {
     let cli_detected = find_on_path("codex");
     let mut notes = Vec::new();
@@ -216,32 +272,12 @@ pub fn detect_codex_installation_in_home(
             }
         }
 
-        // Check protected WindowsApps directory (best effort read-only probe):
+        // Check protected WindowsApps directory + OS-registered Store InstallLocations:
         // Filter out runtime helper packages (e.g. `OpenAI.CodexPrimaryRuntime.*`) that lack
         // `resources/app.asar`, and use `resolve_codex_main_exe` so `AppxManifest.xml`
         // (`Executable="app/ChatGPT.exe"`) takes precedence over the ~20 KB `Codex.exe` shim!
-        let win_apps = PathBuf::from(r"C:\Program Files\WindowsApps");
-        if let Ok(entries) = fs::read_dir(&win_apps) {
-            let mut store_candidates: Vec<(bool, String, PathBuf, PathBuf)> = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let lower = name.to_ascii_lowercase();
-                if lower.starts_with("openai.codexprimaryruntime") {
-                    continue;
-                }
-                if lower.starts_with("openai.codex_")
-                    || lower.contains("openai.codex")
-                    || lower.starts_with("codex_")
-                {
-                    let root = entry.path();
-                    if let Ok(payload) = resolve_codex_payload_root(&root) {
-                        let is_primary_pkg = lower.starts_with("openai.codex_");
-                        store_candidates.push((is_primary_pkg, name, root, payload));
-                    }
-                }
-            }
-            store_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            if let Some((_, _, root, payload)) = store_candidates.into_iter().next() {
+        for root in discover_codex_msix_store_roots_with_registered(registered_store_roots) {
+            if let Ok(payload) = resolve_codex_payload_root(&root) {
                 let resolved_asar = payload.join("resources").join("app.asar");
                 let resolved_exe = resolve_codex_main_exe(&root, &payload);
                 notes.push(
@@ -317,5 +353,42 @@ mod tests {
         assert_eq!(res2.status, I18nGateStatus::Ambiguous);
         assert_eq!(res2.ambiguous_count, 1);
         assert_eq!(out2, ambiguous);
+    }
+
+    #[test]
+    fn discover_store_roots_uses_readable_registered_location_even_when_parent_dir_is_unenumerable()
+    {
+        let base = std::env::temp_dir().join(format!(
+            "cca_codex_reg_store_disc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let unenumerable_parent = base.join("not_a_listable_dir");
+        fs::create_dir_all(&base).unwrap();
+        // A regular file cannot be enumerated with `fs::read_dir` (simulating `WindowsApps` Access Denied).
+        fs::write(&unenumerable_parent, b"blocked").unwrap();
+        assert!(fs::read_dir(&unenumerable_parent).is_err());
+
+        let pkg_root = base.join("OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0");
+        let runtime_root = base.join("OpenAI.CodexPrimaryRuntime_1.0.0_x64__2p2nqsd0c76g0");
+        fs::create_dir_all(pkg_root.join("app").join("resources")).unwrap();
+        fs::write(
+            pkg_root.join("app").join("resources").join("app.asar"),
+            b"dummy",
+        )
+        .unwrap();
+        fs::create_dir_all(runtime_root.join("resources")).unwrap();
+        fs::write(runtime_root.join("resources").join("app.asar"), b"dummy").unwrap();
+
+        let found = discover_codex_msix_store_roots_in_dir(
+            &unenumerable_parent,
+            &[runtime_root, pkg_root.clone()],
+        );
+        assert_eq!(found, vec![pkg_root]);
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -23,11 +23,11 @@ export function maskSensitive(
     // e.g. `C:\Users\John O'Connor\AppData`, JSON-escaped `C:\\Users\\John Doe\\AppData`,
     // `/Users/Jane O'Neill/Library`) without crossing into another path or clause.
     .replace(
-      /([A-Za-z]:\\{1,2}Users\\{1,2})[^\\/:"*?<>|\r\n\t;,，；。（）【】]+(?=\\)/gi,
+      /([A-Za-z]:\\{1,2}Users\\{1,2})[^\\/:"*?<>|\r\n\t;,，；。：（）【】]+(?=\\)/gi,
       "$1***",
     )
     .replace(
-      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)[^/\\:"*?<>|\r\n\t;,，；。（）【】]+(?=(?:\\)?\/)/gi,
+      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)[^/\\:"*?<>|\r\n\t;,，；。：（）【】]+(?=(?:\\)?\/)/gi,
       "$1***",
     )
     // Pass 2a: double-quoted paths ending directly at the username (`"C:\\Users\\John Doe"`).
@@ -43,25 +43,26 @@ export function maskSensitive(
       /('\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\:"*?<>|\r\n\t']|'(?=[\p{L}\p{N}]))+(?=')/giu,
       "$1***",
     )
-    // Pass 2c: unquoted path ending directly at the username at end-of-line / end-of-string or
-    // Chinese clause punctuation (e.g. `failed to open C:\Users\Test Surname`, `无法打开 C:\Users\D'Élodie Martin。`)
-    // without crossing into another path (`:` / `\` / `/`) or quotes.
+    // Pass 2c: unquoted path ending directly at the username at end-of-line / end-of-string,
+    // Chinese clause punctuation (`，；。：`), or error-reason colon (`:` NOT followed by `\` or `/`,
+    // e.g. `无法规范化路径 C:\Users\Test Surname: Access is denied.`,
+    // `failed to open /Users/Test Surname: Permission denied`) without crossing another drive path or URL.
     .replace(
-      /([A-Za-z]:\\{1,2}Users\\{1,2})(?:[^\\/:"*?<>|\r\n\t;,，；。（）【】']|'(?=[\p{L}\p{N}]))+(?=(?:[，；。]|\r?\n|$))/giu,
+      /([A-Za-z]:\\{1,2}Users\\{1,2})(?:[^\\/:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+(?=(?:[，；。：]|:(?![\\/])|\r?\n|$))/giu,
       "$1***",
     )
     .replace(
-      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\:"*?<>|\r\n\t;,，；。（）【】']|'(?=[\p{L}\p{N}]))+(?=(?:[，；。]|\r?\n|$))/giu,
+      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+(?=(?:[，；。：]|:(?![\\/])|\r?\n|$))/giu,
       "$1***",
     )
     // Pass 3: unquoted trailing fallback (preserves Unicode inner apostrophes like `O'Connor` / `D'Élodie`
     // while stopping at whitespace, closing single quotes, or punctuation).
     .replace(
-      /([A-Za-z]:\\{1,2}Users\\{1,2})(?:[^\\/\s:"*?<>|，,;；)）\]}'\r\n]|'(?=[\p{L}\p{N}]))+/giu,
+      /([A-Za-z]:\\{1,2}Users\\{1,2})(?:[^\\/\s:"*?<>|，,;；：)）\]}'\r\n]|'(?=[\p{L}\p{N}]))+/giu,
       "$1***",
     )
     .replace(
-      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\\s:"*?<>|，,;；)）\]}'\r\n]|'(?=[\p{L}\p{N}]))+/giu,
+      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\\s:"*?<>|，,;；：)）\]}'\r\n]|'(?=[\p{L}\p{N}]))+/giu,
       "$1***",
     )
     .replace(/https?:\/\/[^\s"'<>()（）【】，,;；]+/gi, "https://***")

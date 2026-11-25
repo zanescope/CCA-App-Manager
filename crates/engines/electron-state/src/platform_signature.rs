@@ -8,7 +8,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -795,6 +795,51 @@ pub fn parse_windows_store_package_json(stdout: &str) -> Result<WindowsStorePack
         .map_err(|e| format!("解析 Windows Store 包来源输出失败：{e}"))
 }
 
+/// Build a PowerShell 5.1 script that loads the system `Appx` module by explicit absolute path
+/// (immune to inherited PowerShell 7 `PSModulePath`) and returns OS-registered `InstallLocation`
+/// directories for healthy Store packages matching `expected_package_name`. Works even under
+/// standard user accounts where listing `C:\Program Files\WindowsApps` returns Access Denied.
+pub fn build_windows_store_discovery_ps_script(expected_package_name: &str) -> String {
+    let escaped_name = expected_package_name.replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $appxModule = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; \
+         Import-Module $appxModule -ErrorAction Stop; \
+         $locs = @(Get-AppxPackage -Name '{escaped_name}' | Where-Object {{ $_.InstallLocation -and ([string]$_.SignatureKind -ieq 'Store' -or [string]$_.SignatureKind -eq '3') -and ([string]$_.Status -ieq 'Ok' -or [string]$_.Status -eq '0') }} | ForEach-Object {{ [string]$_.InstallLocation }}); \
+         @{{ Locations = $locs }} | ConvertTo-Json -Compress"
+    )
+}
+
+pub fn parse_windows_store_discovery_json(stdout: &str) -> Result<Vec<PathBuf>, String> {
+    let trimmed = stdout.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("解析 Windows Store 安装路径列表失败：{e}"))?;
+    let mut out = Vec::new();
+    match val.get("Locations") {
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if !t.is_empty() {
+                out.push(PathBuf::from(t));
+            }
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let p = PathBuf::from(s);
+                    if !out.iter().any(|existing| existing == &p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
 /// Evaluate OS-registered Store package metadata AND `AppxMetadata\CodeIntegrity.cat`
 /// Marketplace signature against `pin`.
 ///
@@ -985,6 +1030,33 @@ fn verify_windows_store_package_provenance(
     }
 }
 
+#[cfg(windows)]
+fn discover_windows_store_package_roots(expected_package_name: &str) -> Vec<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use tx_engine::{run_command_captured, ProcessCaptureConfig};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = build_windows_store_discovery_ps_script(expected_package_name);
+    let mut cmd = Command::new(powershell_executable());
+    cmd.env_remove("PSModulePath")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let cfg = ProcessCaptureConfig::default()
+        .with_total_timeout(Duration::from_secs(15))
+        .with_max_bytes(128 * 1024, 128 * 1024);
+    let Ok(output) = run_command_captured(&mut cmd, &cfg) else {
+        return Vec::new();
+    };
+    if !output.success {
+        return Vec::new();
+    }
+    parse_windows_store_discovery_json(output.stdout_text().trim()).unwrap_or_default()
+}
+
 impl SignatureVerifier for PlatformSignatureVerifier {
     fn verify_installation(
         &self,
@@ -1025,6 +1097,18 @@ impl SignatureVerifier for PlatformSignatureVerifier {
         {
             let _ = (package_root, expected_package_name);
             CodeSignatureStatus::UnsignedOrUnverified
+        }
+    }
+
+    fn discover_store_package_roots(&self, expected_package_name: &str) -> Vec<PathBuf> {
+        #[cfg(windows)]
+        {
+            discover_windows_store_package_roots(expected_package_name)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = expected_package_name;
+            Vec::new()
         }
     }
 }
@@ -1289,6 +1373,37 @@ mod tests {
             ),
             CodeSignatureStatus::UnsignedOrUnverified
         ));
+
+        // 5. OS-registered Store InstallLocation discovery script & parser handle single string,
+        //    array, and empty outputs, and load Appx via explicit system path.
+        let disc_script = build_windows_store_discovery_ps_script("OpenAI.Codex");
+        assert!(
+            disc_script.contains(r"System32\WindowsPowerShell\v1.0\Modules\Appx\Appx.psd1")
+                && !disc_script.contains("Import-Module Appx"),
+            "Store discovery script must use explicit system Appx.psd1 path: {disc_script}"
+        );
+        assert_eq!(
+            parse_windows_store_discovery_json(
+                r#"{"Locations":"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0"}"#
+            )
+            .unwrap(),
+            vec![PathBuf::from(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0"
+            )]
+        );
+        assert_eq!(
+            parse_windows_store_discovery_json(
+                r#"{"Locations":["C:\\Program Files\\WindowsApps\\A","C:\\Program Files\\WindowsApps\\B","C:\\Program Files\\WindowsApps\\A"]}"#
+            )
+            .unwrap(),
+            vec![
+                PathBuf::from(r"C:\Program Files\WindowsApps\A"),
+                PathBuf::from(r"C:\Program Files\WindowsApps\B"),
+            ]
+        );
+        assert!(parse_windows_store_discovery_json(r#"{"Locations":[]}"#)
+            .unwrap()
+            .is_empty());
     }
 
     #[cfg(windows)]

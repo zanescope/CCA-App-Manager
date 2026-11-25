@@ -779,11 +779,17 @@ impl OperationCoordinator {
                 push_candidate(det.path);
             }
         }
+        let default_verifier = self.signature_verifier_for("codex");
+        for store_root in sig_verifier.discover_store_package_roots("OpenAI.Codex") {
+            push_candidate(store_root);
+        }
+        for store_root in default_verifier.discover_store_package_roots("OpenAI.Codex") {
+            push_candidate(store_root);
+        }
         for store_root in adapter_codex::discover_codex_msix_store_roots() {
             push_candidate(store_root);
         }
 
-        let default_verifier = self.signature_verifier_for("codex");
         for store_root in candidate_store_roots {
             let Ok(canonical_store) = store_root.canonicalize() else {
                 continue;
@@ -961,9 +967,9 @@ impl OperationCoordinator {
                 None
             };
 
-        // 2. Lock-inner checks: pending WAL journals, running processes, and leftover staging/publish markers.
+        // 2. Lock-inner checks: pending WAL journals (under Finishing quit guard), running processes, and leftover staging/publish markers.
         let inspection =
-            reread_and_finalize_under_lock(&lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(&lock, "portable-install-wal-finalize")?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(
                 "目标便携目录存在未完成的历史事务 {}（{:?}），请先恢复或处理后再复制。",

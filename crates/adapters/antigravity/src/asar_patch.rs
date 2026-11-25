@@ -366,6 +366,557 @@ pub fn upsert_sentinel_block(preload_source: &str, runtime_block: &str) -> Resul
     Ok((updated, changed))
 }
 
+fn normalize_archive_rel_path(base_dir: &str, raw_rel: &str) -> Option<String> {
+    let cleaned = raw_rel.trim().replace('\\', "/");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !base_dir.is_empty() {
+        for seg in base_dir.split('/').filter(|s| !s.is_empty()) {
+            parts.push(seg.to_string());
+        }
+    }
+    for seg in cleaned.trim_start_matches('/').split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RhsTok {
+    Ident(String),
+    Str(String),
+    DirnameTemplate(String),
+    Punct(char),
+}
+
+fn decode_js_string_literal(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                '\'' => out.push('\''),
+                '"' => out.push('"'),
+                '`' => out.push('`'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn tokenize_preload_rhs(rhs: &str) -> Option<Vec<RhsTok>> {
+    let bytes = rhs.as_bytes();
+    let mut i = 0usize;
+    let mut toks = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            let decoded = decode_js_string_literal(&rhs[start..i])?;
+            toks.push(RhsTok::Str(decoded));
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'`' {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            let inner = &rhs[start..i];
+            i += 1;
+            if !inner.contains("${") {
+                toks.push(RhsTok::Str(decode_js_string_literal(inner)?));
+            } else if let Some(rest) = inner
+                .strip_prefix("${__dirname}")
+                .or_else(|| inner.strip_prefix("${import.meta.dirname}"))
+            {
+                if rest.contains("${") {
+                    return None;
+                }
+                toks.push(RhsTok::DirnameTemplate(decode_js_string_literal(rest)?));
+            } else {
+                return None;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            toks.push(RhsTok::Ident(rhs[start..i].to_string()));
+            continue;
+        }
+        if matches!(b, b'?' | b'|' | b'&') {
+            return None;
+        }
+        toks.push(RhsTok::Punct(b as char));
+        i += 1;
+    }
+    Some(toks)
+}
+
+fn is_dirname_expr(toks: &[RhsTok]) -> bool {
+    matches!(toks, [RhsTok::Ident(id)] if id == "__dirname")
+        || matches!(
+            toks,
+            [
+                RhsTok::Ident(a),
+                RhsTok::Punct('.'),
+                RhsTok::Ident(b),
+                RhsTok::Punct('.'),
+                RhsTok::Ident(c)
+            ] if a == "import" && b == "meta" && c == "dirname"
+        )
+}
+
+fn is_import_meta_url_expr(toks: &[RhsTok]) -> bool {
+    matches!(
+        toks,
+        [
+            RhsTok::Ident(a),
+            RhsTok::Punct('.'),
+            RhsTok::Ident(b),
+            RhsTok::Punct('.'),
+            RhsTok::Ident(c)
+        ] if a == "import" && b == "meta" && c == "url"
+    )
+}
+
+fn split_top_level_comma_args(toks: &[RhsTok]) -> Vec<&[RhsTok]> {
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok {
+            RhsTok::Punct('(' | '[' | '{') => depth += 1,
+            RhsTok::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+            RhsTok::Punct(',') if depth == 0 => {
+                args.push(&toks[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= toks.len() {
+        args.push(&toks[start..]);
+    }
+    args
+}
+
+fn resolve_preload_tokens(mut toks: &[RhsTok], main_dir: &str) -> Option<String> {
+    // Strip matching outer parentheses.
+    while toks.len() >= 2
+        && toks.first() == Some(&RhsTok::Punct('('))
+        && toks.last() == Some(&RhsTok::Punct(')'))
+    {
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (idx, t) in toks.iter().enumerate() {
+            match t {
+                RhsTok::Punct('(') => depth += 1,
+                RhsTok::Punct(')') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < toks.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all {
+            toks = &toks[1..toks.len() - 1];
+        } else {
+            break;
+        }
+    }
+
+    // Strip trailing `.pathname` (e.g. `new URL('../ui/preload.js', import.meta.url).pathname`).
+    if toks.len() >= 3
+        && toks[toks.len() - 2] == RhsTok::Punct('.')
+        && matches!(&toks[toks.len() - 1], RhsTok::Ident(id) if id == "pathname")
+    {
+        return resolve_preload_tokens(&toks[..toks.len() - 2], main_dir);
+    }
+
+    // 1. Direct string literal or `` `${__dirname}/../ui/preload.js` ``
+    match toks {
+        [RhsTok::Str(s)] | [RhsTok::DirnameTemplate(s)] => {
+            return normalize_archive_rel_path(main_dir, s);
+        }
+        _ => {}
+    }
+
+    // 2. `__dirname + '/../ui/preload.js'` or `import.meta.dirname + '/../ui/preload.js'`
+    if let Some(plus_pos) = toks.iter().position(|t| t == &RhsTok::Punct('+')) {
+        if is_dirname_expr(&toks[..plus_pos]) {
+            if let [RhsTok::Str(s)] = &toks[plus_pos + 1..] {
+                return normalize_archive_rel_path(main_dir, s);
+            }
+        }
+        return None;
+    }
+
+    // 3. `new URL('../ui/preload.js', import.meta.url)`
+    if toks.len() >= 4
+        && matches!(&toks[0], RhsTok::Ident(k) if k == "new")
+        && matches!(&toks[1], RhsTok::Ident(c) if c == "URL")
+        && toks[2] == RhsTok::Punct('(')
+        && toks.last() == Some(&RhsTok::Punct(')'))
+    {
+        let args = split_top_level_comma_args(&toks[3..toks.len() - 1]);
+        if args.len() == 2 && is_import_meta_url_expr(args[1]) {
+            if let [RhsTok::Str(s)] = args[0] {
+                return normalize_archive_rel_path(main_dir, s);
+            }
+        }
+        return None;
+    }
+
+    // 4. Function calls: `fileURLToPath(...)`, `require.resolve(...)`, `(path.)?(join|resolve)(...)`
+    let Some(lparen) = toks.iter().position(|t| t == &RhsTok::Punct('(')) else {
+        return None;
+    };
+    if toks.last() != Some(&RhsTok::Punct(')')) {
+        return None;
+    }
+    let callee = &toks[..lparen];
+    let inner = &toks[lparen + 1..toks.len() - 1];
+
+    // `fileURLToPath(...)` / `url.fileURLToPath(...)`
+    let callee_is_file_url_to_path = match callee {
+        [RhsTok::Ident(f)] => f == "fileURLToPath",
+        [RhsTok::Ident(_), RhsTok::Punct('.'), RhsTok::Ident(f)] => f == "fileURLToPath",
+        _ => false,
+    };
+    if callee_is_file_url_to_path {
+        return resolve_preload_tokens(inner, main_dir);
+    }
+
+    // `require.resolve('../ui/preload.js')`
+    if matches!(
+        callee,
+        [RhsTok::Ident(r), RhsTok::Punct('.'), RhsTok::Ident(m)] if r == "require" && m == "resolve"
+    ) {
+        if let [RhsTok::Str(s)] = inner {
+            return normalize_archive_rel_path(main_dir, s);
+        }
+        return None;
+    }
+
+    // `join(__dirname, ...)` / `resolve(__dirname, ...)` / `path.join(__dirname, ...)` / `r.resolve(__dirname, ...)`
+    let callee_is_path_join = match callee {
+        [RhsTok::Ident(m)] => matches!(m.as_str(), "join" | "resolve"),
+        [RhsTok::Ident(_), RhsTok::Punct('.'), RhsTok::Ident(m)] => {
+            matches!(m.as_str(), "join" | "resolve")
+        }
+        _ => false,
+    };
+    if callee_is_path_join {
+        let args = split_top_level_comma_args(inner);
+        if args.len() >= 2 && is_dirname_expr(args[0]) {
+            let mut segs = Vec::with_capacity(args.len() - 1);
+            for arg in &args[1..] {
+                match arg {
+                    [RhsTok::Str(s)] => segs.push(s.as_str()),
+                    _ => return None,
+                }
+            }
+            return normalize_archive_rel_path(main_dir, &segs.join("/"));
+        }
+    }
+
+    None
+}
+
+struct MainPreloadScan {
+    resolved_targets: Vec<String>,
+    saw_unresolvable: bool,
+}
+
+fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadScan {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut prev_non_ws: Option<u8> = None;
+    let mut scan = MainPreloadScan {
+        resolved_targets: Vec::new(),
+        saw_unresolvable: false,
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Quoted key (`"preload": ...` or `'preload': ...`) or ordinary string literal
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let lit = &source[start..i];
+            if q != b'`' && (lit == "\"preload\"" || lit == "'preload'") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') && bytes.get(j + 1) != Some(&b':') {
+                    let rhs_start = j + 1;
+                    let rhs_end = find_js_expr_end(bytes, rhs_start);
+                    record_preload_rhs(&source[rhs_start..rhs_end], main_dir, &mut scan);
+                    i = rhs_end;
+                    prev_non_ws = None;
+                    continue;
+                }
+            }
+            prev_non_ws = Some(q);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            if ident == "preload" && prev_non_ws != Some(b'.') {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') && bytes.get(j + 1) != Some(&b':') {
+                    let rhs_start = j + 1;
+                    let rhs_end = find_js_expr_end(bytes, rhs_start);
+                    record_preload_rhs(&source[rhs_start..rhs_end], main_dir, &mut scan);
+                    i = rhs_end;
+                    prev_non_ws = None;
+                    continue;
+                }
+            }
+            prev_non_ws = Some(b'a');
+            continue;
+        }
+        prev_non_ws = Some(b);
+        i += 1;
+    }
+
+    scan
+}
+
+fn find_js_expr_end(bytes: &[u8], mut i: usize) -> usize {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            b',' | b';' if paren == 0 && bracket == 0 && brace == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+fn record_preload_rhs(rhs: &str, main_dir: &str, scan: &mut MainPreloadScan) {
+    let resolved =
+        tokenize_preload_rhs(rhs).and_then(|toks| resolve_preload_tokens(&toks, main_dir));
+    match resolved {
+        Some(path) => {
+            if !scan
+                .resolved_targets
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&path))
+            {
+                scan.resolved_targets.push(path);
+            }
+        }
+        None => {
+            scan.saw_unresolvable = true;
+        }
+    }
+}
+
+fn resolve_main_js_entry(parsed: &asar_core::ParsedAsar) -> Option<(String, String)> {
+    let declared_main = parsed
+        .read_entry_utf8("package.json")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|json| {
+            json.get("main")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().trim_start_matches("./").replace('\\', "/"))
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut probe_paths: Vec<String> = Vec::new();
+    if let Some(m) = declared_main {
+        probe_paths.push(m.clone());
+        if !m.ends_with(".js") && !m.ends_with(".cjs") && !m.ends_with(".mjs") {
+            probe_paths.push(format!("{m}.js"));
+            probe_paths.push(format!("{m}/index.js"));
+        }
+    } else {
+        probe_paths.push("index.js".into());
+    }
+
+    for rel in probe_paths {
+        if let Ok(src) = parsed.read_entry_utf8(&rel) {
+            return Some((rel, src));
+        }
+    }
+    None
+}
+
 fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)> {
     let parsed = parse_asar_bytes(asar_bytes.to_vec())?;
     let mut candidates: Vec<String> = parsed
@@ -389,41 +940,29 @@ fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)> {
     let chosen = if candidates.len() == 1 {
         candidates.remove(0)
     } else {
-        // When multiple `preload.js` files exist (including root `preload.js` + `dist/preload.js`),
-        // ALWAYS disambiguate using `package.json` `"main"` entrypoint directory FIRST so a root
-        // helper file never shadows `dist/preload.js` when `"main"` is `"dist/main.js"`.
-        let main_field = parsed
-            .read_entry_utf8("package.json")
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|json| {
-                json.get("main")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().trim_start_matches("./").replace('\\', "/"))
-            })
-            .filter(|s| !s.is_empty());
-
-        // Only disambiguate when `package.json` `"main"` lives inside a dedicated non-root
-        // subdirectory (e.g. `"main": "dist/main.js"` -> `dist/preload.js`). Root `"main": "index.js"`
-        // carries no stronger signal than omitting `"main"` (it commonly opens `dist/preload.js`
-        // while keeping an auxiliary root `preload.js`), so multiple candidates MUST fail closed
-        // as `AmbiguousPreloadEntrypoints` instead of guessing the root file!
-        let expected_from_main = main_field.as_deref().and_then(|main_rel| {
-            main_rel.rsplit_once('/').and_then(|(dir, _)| {
-                (!dir.is_empty()).then(|| format!("{}/preload.js", dir.to_ascii_lowercase()))
-            })
-        });
-
-        let matched: Vec<String> = if let Some(ref expected) = expected_from_main {
-            candidates
-                .iter()
-                .filter(|c| c.to_ascii_lowercase() == *expected)
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
+        // When multiple `preload.js` files exist, NEVER guess by directory name alone (e.g.
+        // `dist/main.js` may open `../ui/preload.js` while an auxiliary `dist/preload.js` sits
+        // alongside it). Inspect the resolved main entrypoint JS for explicit `preload:` window
+        // references and require a single, statically unambiguous match among `candidates`;
+        // fail closed with `AmbiguousPreloadEntrypoints` whenever uncertain!
+        let Some((main_rel, main_src)) = resolve_main_js_entry(&parsed) else {
+            return Err(AntigravityError::AmbiguousPreloadEntrypoints(
+                candidates.join(", "),
+            ));
         };
-
+        let main_dir = main_rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+        let scan = scan_main_js_preload_references(&main_src, main_dir);
+        if scan.saw_unresolvable || scan.resolved_targets.len() != 1 {
+            return Err(AntigravityError::AmbiguousPreloadEntrypoints(
+                candidates.join(", "),
+            ));
+        }
+        let target = &scan.resolved_targets[0];
+        let matched: Vec<String> = candidates
+            .iter()
+            .filter(|c| c.eq_ignore_ascii_case(target))
+            .cloned()
+            .collect();
         if matched.len() == 1 {
             matched[0].clone()
         } else {
@@ -569,7 +1108,7 @@ mod tests {
     fn rejects_ambiguous_multiple_preload_entrypoints_and_disambiguates_via_package_main() {
         let pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
 
-        // Ambiguous: two sibling preload.js files with no root preload.js and no package.json main.
+        // 1. Ambiguous: two sibling preload.js files with no package.json main / main JS entry.
         let mut ambiguous = AsarFixtureBuilder::new();
         ambiguous
             .add_text("alpha/preload.js", "console.log('alpha');")
@@ -582,28 +1121,72 @@ mod tests {
             "expected AmbiguousPreloadEntrypoints, got {err:?}"
         );
 
-        // Disambiguated via package.json `"main": "beta/main.js"`.
-        let mut disambiguated = AsarFixtureBuilder::new();
-        disambiguated
+        // 2. Directory match alone (without verifying window preload reference in `dist/main.js`)
+        //    MUST fail closed instead of guessing `dist/preload.js`!
+        let mut dir_only_no_main_js = AsarFixtureBuilder::new();
+        dir_only_no_main_js
             .add_text(
                 "package.json",
                 r#"{"name":"antigravity","version":"1.2.3","main":"beta/main.js"}"#,
             )
             .add_text("alpha/preload.js", "console.log('alpha');")
             .add_text("beta/preload.js", "console.log('beta');");
-        let (disambig_bytes, _) = disambiguated.build_bytes().unwrap();
-        let plan =
-            build_antigravity_asar_patch_plan(&disambig_bytes, &pack, BrandTitleMode::English)
-                .unwrap();
-        assert_eq!(plan.preload_entry_path, "beta/preload.js");
+        let (dir_only_bytes, _) = dir_only_no_main_js.build_bytes().unwrap();
+        assert!(matches!(
+            build_antigravity_asar_patch_plan(&dir_only_bytes, &pack, BrandTitleMode::English),
+            Err(AntigravityError::AmbiguousPreloadEntrypoints(_))
+        ));
 
-        // When BOTH root `preload.js` AND `dist/preload.js` exist and package.json declares
-        // `"main": "dist/main.js"`, `dist/preload.js` MUST win over the root helper!
+        // 3. CRITICAL: When `dist/main.js` explicitly points its BrowserWindow to `../ui/preload.js`
+        //    while an auxiliary `dist/preload.js` sits in the same directory as `dist/main.js`,
+        //    the planner MUST pick `ui/preload.js` (NEVER the auxiliary `dist/preload.js`)!
+        let mut cross_dir_preload = AsarFixtureBuilder::new();
+        cross_dir_preload
+            .add_text(
+                "package.json",
+                r#"{"name":"antigravity","version":"1.2.4","main":"dist/main.js"}"#,
+            )
+            .add_text(
+                "dist/main.js",
+                r#"const w = new BrowserWindow({ webPreferences: { preload: path.join(__dirname, "../ui/preload.js") } });"#,
+            )
+            .add_text("dist/preload.js", "console.log('auxiliary dist helper');")
+            .add_text("ui/preload.js", "console.log('real ui preload');");
+        let (cross_dir_bytes, _) = cross_dir_preload.build_bytes().unwrap();
+        let plan_ui =
+            build_antigravity_asar_patch_plan(&cross_dir_bytes, &pack, BrandTitleMode::English)
+                .unwrap();
+        assert_eq!(plan_ui.preload_entry_path, "ui/preload.js");
+
+        // 3b. Multi-segment `path.join(__dirname, '..', 'ui', 'preload.js')` resolves identically.
+        let mut multi_seg = AsarFixtureBuilder::new();
+        multi_seg
+            .add_text(
+                "package.json",
+                r#"{"name":"antigravity","version":"1.2.4","main":"dist/main.js"}"#,
+            )
+            .add_text(
+                "dist/main.js",
+                r#"new BrowserWindow({ webPreferences: { preload: path.join(__dirname, '..', 'ui', 'preload.js') } });"#,
+            )
+            .add_text("dist/preload.js", "console.log('auxiliary dist helper');")
+            .add_text("ui/preload.js", "console.log('real ui preload');");
+        let (multi_seg_bytes, _) = multi_seg.build_bytes().unwrap();
+        let plan_multi =
+            build_antigravity_asar_patch_plan(&multi_seg_bytes, &pack, BrandTitleMode::English)
+                .unwrap();
+        assert_eq!(plan_multi.preload_entry_path, "ui/preload.js");
+
+        // 4. Same-directory explicit reference (`dist/main.js` -> `./preload.js`) beats root helper.
         let mut root_and_dist = AsarFixtureBuilder::new();
         root_and_dist
             .add_text(
                 "package.json",
-                r#"{"name":"antigravity","version":"1.2.4","main":"dist/main.js"}"#,
+                r#"{"name":"antigravity","version":"1.2.5","main":"dist/main.js"}"#,
+            )
+            .add_text(
+                "dist/main.js",
+                r#"new BrowserWindow({ webPreferences: { preload: path.resolve(__dirname, "./preload.js") } });"#,
             )
             .add_text("preload.js", "console.log('root helper');")
             .add_text("dist/preload.js", "console.log('real dist preload');");
@@ -613,56 +1196,67 @@ mod tests {
                 .unwrap();
         assert_eq!(plan_dist.preload_entry_path, "dist/preload.js");
 
-        // When `package.json` OMITS `"main"` (e.g. default `index.js` loads `dist/preload.js`)
-        // AND both root `preload.js` and `dist/preload.js` exist, there is insufficient entrypoint
-        // evidence — MUST fail closed with `AmbiguousPreloadEntrypoints` instead of guessing root!
-        let mut no_main_ambig = AsarFixtureBuilder::new();
-        no_main_ambig
+        // 5. Dynamic/unresolvable `preload:` expression in `dist/main.js` MUST fail closed!
+        let mut dynamic_preload = AsarFixtureBuilder::new();
+        dynamic_preload
             .add_text(
                 "package.json",
-                r#"{"name":"antigravity","version":"1.2.5"}"#,
+                r#"{"name":"antigravity","version":"1.2.6","main":"dist/main.js"}"#,
             )
             .add_text(
-                "index.js",
-                "new BrowserWindow({ webPreferences: { preload: path.join(__dirname, 'dist/preload.js') } });",
+                "dist/main.js",
+                r#"new BrowserWindow({ webPreferences: { preload: resolveWindowPreload() } });"#,
             )
-            .add_text("preload.js", "console.log('root helper');")
-            .add_text("dist/preload.js", "console.log('real dist preload');");
-        let (no_main_bytes, _) = no_main_ambig.build_bytes().unwrap();
-        let no_main_err =
-            build_antigravity_asar_patch_plan(&no_main_bytes, &pack, BrandTitleMode::English)
-                .unwrap_err();
-        assert!(
-            matches!(no_main_err, AntigravityError::AmbiguousPreloadEntrypoints(_)),
-            "missing package.json main with multiple preload.js must return AmbiguousPreloadEntrypoints, got: {no_main_err:?}"
-        );
+            .add_text("dist/preload.js", "console.log('dist');")
+            .add_text("ui/preload.js", "console.log('ui');");
+        let (dyn_bytes, _) = dynamic_preload.build_bytes().unwrap();
+        assert!(matches!(
+            build_antigravity_asar_patch_plan(&dyn_bytes, &pack, BrandTitleMode::English),
+            Err(AntigravityError::AmbiguousPreloadEntrypoints(_))
+        ));
 
-        // Explicitly declaring `"main": "index.js"` (in archive root, identical to omitting `"main"`)
-        // when `index.js` loads `dist/preload.js` and an auxiliary root `preload.js` also exists
-        // MUST ALSO fail closed with `AmbiguousPreloadEntrypoints` instead of picking root `preload.js`!
-        let mut root_main_ambig = AsarFixtureBuilder::new();
-        root_main_ambig
+        // 6. Multiple distinct `preload:` references in `dist/main.js` MUST fail closed!
+        let mut two_windows = AsarFixtureBuilder::new();
+        two_windows
             .add_text(
                 "package.json",
-                r#"{"name":"antigravity","version":"1.2.6","main":"index.js"}"#,
+                r#"{"name":"antigravity","version":"1.2.7","main":"dist/main.js"}"#,
             )
             .add_text(
-                "index.js",
-                "new BrowserWindow({ webPreferences: { preload: path.join(__dirname, 'dist/preload.js') } });",
+                "dist/main.js",
+                r#"
+                new BrowserWindow({ webPreferences: { preload: path.join(__dirname, "./preload.js") } });
+                new BrowserWindow({ webPreferences: { preload: path.join(__dirname, "../ui/preload.js") } });
+                "#,
             )
+            .add_text("dist/preload.js", "console.log('dist');")
+            .add_text("ui/preload.js", "console.log('ui');");
+        let (two_win_bytes, _) = two_windows.build_bytes().unwrap();
+        assert!(matches!(
+            build_antigravity_asar_patch_plan(&two_win_bytes, &pack, BrandTitleMode::English),
+            Err(AntigravityError::AmbiguousPreloadEntrypoints(_))
+        ));
+
+        // 7. Root `"main": "index.js"` (or omitted `"main"`) without a resolvable `preload:`
+        //    reference MUST fail closed instead of picking root `preload.js`!
+        let mut root_main_unverified = AsarFixtureBuilder::new();
+        root_main_unverified
+            .add_text(
+                "package.json",
+                r#"{"name":"antigravity","version":"1.2.8","main":"index.js"}"#,
+            )
+            .add_text("index.js", "require('./bootstrap');")
             .add_text("preload.js", "console.log('root helper');")
             .add_text("dist/preload.js", "console.log('real dist preload');");
-        let (root_main_bytes, _) = root_main_ambig.build_bytes().unwrap();
-        let root_main_err =
-            build_antigravity_asar_patch_plan(&root_main_bytes, &pack, BrandTitleMode::English)
-                .unwrap_err();
-        assert!(
-            matches!(
-                root_main_err,
-                AntigravityError::AmbiguousPreloadEntrypoints(_)
+        let (root_unverified_bytes, _) = root_main_unverified.build_bytes().unwrap();
+        assert!(matches!(
+            build_antigravity_asar_patch_plan(
+                &root_unverified_bytes,
+                &pack,
+                BrandTitleMode::English
             ),
-            "root package.json main='index.js' with multiple preload.js must return AmbiguousPreloadEntrypoints, got: {root_main_err:?}"
-        );
+            Err(AntigravityError::AmbiguousPreloadEntrypoints(_))
+        ));
     }
 
     #[test]

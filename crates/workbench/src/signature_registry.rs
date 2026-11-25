@@ -4,7 +4,7 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use electron_state::{
@@ -30,6 +30,10 @@ impl SignatureVerifier for ArcSignatureVerifier {
     ) -> CodeSignatureStatus {
         self.0
             .verify_store_package_provenance(package_root, expected_package_name)
+    }
+
+    fn discover_store_package_roots(&self, expected_package_name: &str) -> Vec<PathBuf> {
+        self.0.discover_store_package_roots(expected_package_name)
     }
 }
 

@@ -3,8 +3,9 @@
 use adapter_antigravity::{detect_antigravity_installation, AntigravityInstallation};
 use adapter_claude::{detect_claude_installation, ClaudeInstallation};
 use adapter_codex::{
-    detect_codex_installation_in_home, resolve_codex_main_exe, resolve_codex_payload_root,
-    CodexInstallation,
+    detect_codex_installation_in_home,
+    detect_codex_installation_in_home_with_registered_store_roots, resolve_codex_main_exe,
+    resolve_codex_payload_root, CodexInstallation,
 };
 use chrono::Utc;
 use electron_state::{default_backup_path, AuditRecord, InstallTargetFiles};
@@ -100,10 +101,22 @@ pub fn scan_all_apps(
         .codex_config_path
         .as_deref()
         .and_then(|p| p.parent());
+    let mut codex = detect_codex_installation_in_home(codex_home);
+    if !codex.detected {
+        let registered_store_roots = coordinator
+            .signature_verifier_for("codex")
+            .discover_store_package_roots("OpenAI.Codex");
+        if !registered_store_roots.is_empty() {
+            codex = detect_codex_installation_in_home_with_registered_store_roots(
+                codex_home,
+                &registered_store_roots,
+            );
+        }
+    }
     scan_results(
         coordinator,
         manual,
-        detect_codex_installation_in_home(codex_home),
+        codex,
         detect_claude_installation(),
         detect_antigravity_installation(),
     )

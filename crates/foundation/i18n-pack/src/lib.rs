@@ -304,47 +304,32 @@ fn is_valid_attr_selector_inner(inner: &str) -> bool {
 /// Conservative CSS selector syntax validator used by `lint_pack` and Antigravity's runtime
 /// renderer so malformed external `contentSkipSelectors` are rejected early before reaching
 /// browser DOM `Element.closest(...)`.
+///
+/// Properly distinguishes characters inside quoted attribute values (e.g.
+/// `[data-description="Notes; Draft"]`, `[data-list="a, b; c"]`) from outer CSS syntax!
 pub fn is_valid_css_selector(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() || s.len() > 256 {
         return false;
     }
-    if s.chars()
-        .any(|c| c.is_control() || matches!(c, '{' | '}' | ';' | '@' | '\\'))
-    {
-        return false;
-    }
-    if s.starts_with(',')
-        || s.ends_with(',')
-        || s.starts_with('>')
-        || s.ends_with('>')
-        || s.starts_with('+')
-        || s.ends_with('+')
-        || s.starts_with('~')
-        || s.ends_with('~')
-        || s.ends_with('.')
-        || s.ends_with('#')
-        || s.ends_with(':')
-        || s.contains(":::")
-        || s.contains(",,")
-        || s.contains(">>")
-        || s.contains("++")
-        || s.contains("~~")
-        || s.contains("[]")
-        || s.contains("()")
-    {
+    if s.chars().any(char::is_control) {
         return false;
     }
 
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut paren_depth = 0usize;
+    let mut unquoted = String::with_capacity(s.len());
 
     while i < bytes.len() {
         let b = bytes[i];
         match b {
             b'\'' | b'"' => {
                 // Quotes are only legal inside attribute selectors `[...]`
+                return false;
+            }
+            b'{' | b'}' | b';' | b'@' | b'\\' => {
+                // Disallowed outside quoted attribute values
                 return false;
             }
             b'.' | b'#' => {
@@ -355,10 +340,12 @@ pub fn is_valid_css_selector(raw: &str) -> bool {
                 {
                     return false;
                 }
+                unquoted.push(b as char);
                 i += 1;
             }
             b'(' => {
                 paren_depth += 1;
+                unquoted.push('(');
                 i += 1;
             }
             b')' => {
@@ -366,6 +353,7 @@ pub fn is_valid_css_selector(raw: &str) -> bool {
                     return false;
                 }
                 paren_depth -= 1;
+                unquoted.push(')');
                 i += 1;
             }
             b'[' => {
@@ -376,6 +364,10 @@ pub fn is_valid_css_selector(raw: &str) -> bool {
                 while i < bytes.len() {
                     let c = bytes[i];
                     if let Some(q) = inner_quote {
+                        if c == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
                         if c == q {
                             inner_quote = None;
                         }
@@ -399,10 +391,15 @@ pub fn is_valid_css_selector(raw: &str) -> bool {
                 if inner_quote.is_some() || !is_valid_attr_selector_inner(&s[start..end]) {
                     return false;
                 }
+                // Replace validated `[...]` with a benign placeholder so punctuation inside
+                // quoted attribute values (`;`, `,`, `::`, `()`, etc.) never triggers outer syntax checks.
+                unquoted.push_str("[a]");
             }
             b']' => return false,
             _ => {
-                i += 1;
+                let ch = s[i..].chars().next().unwrap();
+                unquoted.push(ch);
+                i += ch.len_utf8();
             }
         }
     }
@@ -410,8 +407,31 @@ pub fn is_valid_css_selector(raw: &str) -> bool {
     if paren_depth != 0 {
         return false;
     }
-    // Reject empty selector segments separated by commas, e.g. `div, , span`
-    s.split(',').all(|part| !part.trim().is_empty())
+
+    let u = unquoted.trim();
+    if u.is_empty()
+        || u.starts_with(',')
+        || u.ends_with(',')
+        || u.starts_with('>')
+        || u.ends_with('>')
+        || u.starts_with('+')
+        || u.ends_with('+')
+        || u.starts_with('~')
+        || u.ends_with('~')
+        || u.ends_with('.')
+        || u.ends_with('#')
+        || u.ends_with(':')
+        || u.contains(":::")
+        || u.contains(",,")
+        || u.contains(">>")
+        || u.contains("++")
+        || u.contains("~~")
+        || u.contains("()")
+    {
+        return false;
+    }
+    // Reject empty selector segments separated by top-level commas, e.g. `div, , span`
+    u.split(',').all(|part| !part.trim().is_empty())
 }
 
 /// Automated quality gate for localization packs:
@@ -860,6 +880,9 @@ mod tests {
             "[data-testid*='planner-response-text']",
             "[contenteditable]:not([contenteditable='false'])",
             "div > p, span + code",
+            r#"[data-description="Notes; Draft"]"#,
+            r#"[data-list="a, b; c {d} (e) ::: @x"]"#,
+            r#"[data-x="a\"b]c"]"#,
         ] {
             assert!(
                 is_valid_css_selector(valid),
@@ -876,12 +899,25 @@ mod tests {
             "div:not(",
             "div..bad",
             ".foo,",
+            "div; color: red",
+            "div { color: red }",
         ] {
             assert!(
                 !is_valid_css_selector(invalid),
                 "expected malformed CSS selector to fail: {invalid}"
             );
         }
+
+        let mut valid_override = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+        valid_override
+            .content_skip_selectors
+            .push(r#"[data-description="Notes; Draft"]"#.into());
+        let ok_report = lint_pack(&valid_override);
+        assert!(
+            ok_report.ok,
+            "legal quoted semicolon in attribute selector must pass lint: {:?}",
+            ok_report.issues
+        );
 
         let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
         pack.content_skip_selectors.push("div[broken".into());

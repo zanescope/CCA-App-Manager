@@ -23,10 +23,11 @@ pub use baseline::{
 };
 pub use error::{InstallStateError, Result};
 pub use platform_signature::{
-    build_windows_authenticode_ps_script, build_windows_store_package_ps_script,
-    evaluate_authenticode_report, evaluate_macos_codesign_gate,
-    evaluate_windows_store_package_provenance, parse_authenticode_json,
-    parse_macos_team_identifier, parse_plist_bundle_identifier, parse_windows_store_package_json,
+    build_windows_authenticode_ps_script, build_windows_store_discovery_ps_script,
+    build_windows_store_package_ps_script, evaluate_authenticode_report,
+    evaluate_macos_codesign_gate, evaluate_windows_store_package_provenance,
+    parse_authenticode_json, parse_macos_team_identifier, parse_plist_bundle_identifier,
+    parse_windows_store_discovery_json, parse_windows_store_package_json,
     parse_xml_bundle_identifier, AuthenticodeProbeOutput, OfficialPublisherPin,
     PlatformSignatureVerifier, WindowsStorePackageProbe,
 };

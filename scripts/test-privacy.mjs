@@ -227,6 +227,26 @@ test("privacy mode masks usernames containing spaces and apostrophes without lea
       "无法打开 C:\\Users\\***。",
       ["Élodie", "Martin"],
     ],
+    [
+      "无法规范化路径 C:\\Users\\Test Surname: Access is denied.",
+      "无法规范化路径 C:\\Users\\***: Access is denied.",
+      ["Test", "Surname"],
+    ],
+    [
+      "无法规范化路径 C:\\Users\\D'Élodie Martin：拒绝访问",
+      "无法规范化路径 C:\\Users\\***：拒绝访问",
+      ["Élodie", "Martin"],
+    ],
+    [
+      "failed to open /Users/Test Surname: Permission denied",
+      "failed to open /Users/***: Permission denied",
+      ["Test", "Surname"],
+    ],
+    [
+      "C:\\Users\\alice https://example.com/v1/test",
+      "C:\\Users\\*** https://***",
+      ["alice", "example.com"],
+    ],
   ];
 
   for (const [raw, expected, forbidden] of cases) {

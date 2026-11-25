@@ -3915,3 +3915,332 @@ fn m2_2h_p2_install_root_terminal_wal_audit_replay_holds_finishing_quit_block() 
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn m2_2h_p2_legacy_287e3b8_store_clone_recovers_via_registered_install_location_when_parent_unenumerable(
+) {
+    struct RegisteredOnlyStoreVerifier(PathBuf);
+    impl electron_state::SignatureVerifier for RegisteredOnlyStoreVerifier {
+        fn verify_installation(
+            &self,
+            _install_root: &Path,
+            _exe_path: Option<&Path>,
+        ) -> electron_state::CodeSignatureStatus {
+            electron_state::CodeSignatureStatus::UnsignedOrUnverified
+        }
+        fn verify_store_package_provenance(
+            &self,
+            package_root: &Path,
+            expected_package_name: &str,
+        ) -> electron_state::CodeSignatureStatus {
+            if expected_package_name.eq_ignore_ascii_case("OpenAI.Codex")
+                && fs::canonicalize(package_root).ok() == fs::canonicalize(&self.0).ok()
+            {
+                electron_state::CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "OpenAI Codex Official".into(),
+                }
+            } else {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+        fn discover_store_package_roots(&self, expected_package_name: &str) -> Vec<PathBuf> {
+            if expected_package_name.eq_ignore_ascii_case("OpenAI.Codex") {
+                vec![self.0.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    let base = fresh_base("m2_2h_reg_install_loc_unenumerable");
+    // Store package lives under a hidden directory NOT registered in PathGuard and NOT in WindowsApps
+    // (simulating standard Windows user where `read_dir(WindowsApps)` returns Access Denied while
+    // `Get-AppxPackage` still returns the directly readable `InstallLocation`).
+    let msix_src = base
+        .join("opaque_parent")
+        .join("OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0");
+    let msix_app = msix_src.join("app");
+    let legacy_clone = base.join("default_portable_clone");
+    let codex_home = base.join("codex-home");
+    fs::create_dir_all(msix_app.join("resources")).unwrap();
+    fs::create_dir_all(legacy_clone.join("resources")).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
+
+    let mut orig_bindings = b"MZ\x90\x00".to_vec();
+    orig_bindings.resize(70_000, 0x41);
+    let mut resigned_bindings = orig_bindings.clone();
+    resigned_bindings.extend_from_slice(&vec![0x5A; 15_664]);
+    let mut b1 = AsarFixtureBuilder::new();
+    b1.add_text(
+        "package.json",
+        r#"{"name":"openai-codex-electron","version":"26.1120.41243","codexWindowsAppContainedCore":"1"}"#,
+    )
+    .add_text("dist/main.js", VALID_CODEX_MAIN_JS)
+    .add_unpacked_file("node_modules/native/bindings.node", orig_bindings);
+    let h1 = b1
+        .write_to_disk(&msix_app.join("resources").join("app.asar"))
+        .unwrap();
+    let exe_bytes = build_synthetic_electron_exe(&[("app.asar", &h1)]);
+    let blockmap_xml = build_appx_blockmap_xml(
+        r"app\resources\app.asar.unpacked\node_modules\native\bindings.node",
+        &resigned_bindings,
+    );
+    fs::write(
+        msix_app
+            .join("resources")
+            .join("app.asar.unpacked")
+            .join("node_modules")
+            .join("native")
+            .join("bindings.node"),
+        &resigned_bindings,
+    )
+    .unwrap();
+    fs::write(msix_src.join("AppxBlockMap.xml"), &blockmap_xml).unwrap();
+    fs::write(
+        msix_src.join("AppxManifest.xml"),
+        r#"<Package><Identity Name="OpenAI.Codex" Version="26.1120.5083.0"/><Applications><Application Id="App" Executable="app/ChatGPT.exe"/></Applications></Package>"#,
+    )
+    .unwrap();
+    fs::write(msix_app.join("ChatGPT.exe"), &exe_bytes).unwrap();
+    fs::write(msix_app.join("resources").join("codex.exe"), b"BUNDLED-CLI").unwrap();
+
+    // Populate the `287e3b8` clone directory WITHOUT `store-provenance.json`.
+    let orig_store_asar = fs::read(msix_app.join("resources").join("app.asar")).unwrap();
+    fs::write(
+        legacy_clone.join("resources").join("app.asar"),
+        &orig_store_asar,
+    )
+    .unwrap();
+    let legacy_unpacked = legacy_clone
+        .join("resources")
+        .join("app.asar.unpacked")
+        .join("node_modules")
+        .join("native");
+    fs::create_dir_all(&legacy_unpacked).unwrap();
+    fs::write(legacy_unpacked.join("bindings.node"), &resigned_bindings).unwrap();
+    fs::write(legacy_clone.join("ChatGPT.exe"), &exe_bytes).unwrap();
+    fs::write(
+        legacy_clone.join("resources").join("codex.exe"),
+        b"BUNDLED-CLI",
+    )
+    .unwrap();
+    fs::write(legacy_clone.join("AppxBlockMap.xml"), &blockmap_xml).unwrap();
+
+    let target = electron_state::InstallTargetFiles {
+        app: "codex".into(),
+        install_root: legacy_clone.clone(),
+        primary_asar: legacy_clone.join("resources").join("app.asar"),
+        secondary_asar: None,
+        exe_path: Some(legacy_clone.join("ChatGPT.exe")),
+        explicit_app_version: None,
+    };
+    let stopped = StaticProbe(vec![]);
+
+    // PathGuard knows ONLY the portable clone (NOT `msix_src`!), simulating a default portable
+    // installation on a host where `WindowsApps` parent enumeration fails!
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    guard
+        .set_scan(
+            vec![workbench::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: legacy_clone.clone(),
+                read_only: false,
+            }],
+            vec![target.clone()],
+        )
+        .unwrap();
+
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(codex_home.join("config.toml"))
+    .with_signature_verifiers(
+        workbench::SignatureVerifierRegistry::conservative().with_verifier_override(
+            "codex",
+            std::sync::Arc::new(RegisteredOnlyStoreVerifier(msix_src)),
+        ),
+    );
+
+    // 1. Localize discovers the registered Store InstallLocation, backfills provenance, creates backup.
+    let loc = coord
+        .execute_guarded_codex_localize(
+            &target,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-reg-only-loc",
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            electron_state::CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(loc.menu_stats.replaced_count, 3);
+
+    // 2. Remove `store-provenance.json` to simulate a `287e3b8` localized clone with backup but no provenance.
+    let (_, state_dir) = coord.shared_state.install_dir_for(&legacy_clone).unwrap();
+    let prov_path = electron_state::store_provenance_path_for_state_dir(&state_dir);
+    fs::remove_file(&prov_path).unwrap();
+
+    // Read-only `has_compatible_backup` MUST find the registered InstallLocation and return `Ok(true)`
+    // WITHOUT writing `store-provenance.json`!
+    assert!(coord
+        .has_compatible_backup(&target, &ConservativeDefaultSignatureVerifier)
+        .unwrap());
+    assert!(!prov_path.exists());
+
+    // First restore MUST backfill `store-provenance.json` and restore original Store `app.asar` byte-for-byte!
+    coord
+        .execute_guarded_codex_restore(
+            &target,
+            "tx-reg-only-rst",
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            electron_state::CrashPoint::None,
+        )
+        .unwrap();
+    assert!(prov_path.is_file());
+    assert_eq!(fs::read(&target.primary_asar).unwrap(), orig_store_asar);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m2_2h_p2_zip_upgrade_preflight_wal_audit_replay_holds_finishing_quit_block() {
+    let base = fresh_base("m2_2h_zip_upgrade_wal_finishing_guard");
+    let portable_dir = base.join("codex-portable");
+    let codex_home = base.join("codex-home");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
+
+    let zip_v1 = base.join("codex-v1.zip");
+    let zip_v2 = base.join("codex-v2.zip");
+    build_codex_portable_zip(&zip_v1, "1.5.0", VALID_CODEX_MAIN_JS);
+    build_codex_portable_zip(&zip_v2, "1.6.0", VALID_CODEX_MAIN_JS);
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    let shared_root = SharedStateRoot::with_base_dir(base.join("shared"));
+    let coord = OperationCoordinator::new(
+        shared_root.clone(),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(codex_home.join("config.toml"));
+    let stopped = StaticProbe(vec![]);
+
+    // 1. Install v1 without auto-localize, then crash localize at `AfterTerminalBeforeAudit`
+    //    so a `Committed` + `audit_committed=false` WAL sits on the install root.
+    let v1 = coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_v1,
+            &portable_dir,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+        )
+        .unwrap();
+    let target = coord
+        .resolve_install_target_from_asar("codex", Path::new(&v1.asar_path))
+        .unwrap();
+    let crash = coord
+        .execute_guarded_codex_localize(
+            &target,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-crash-before-upgrade-preflight",
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            electron_state::CrashPoint::AfterTerminalBeforeAudit,
+        )
+        .unwrap_err();
+    assert!(crash.contains("AfterTerminalBeforeAudit"));
+
+    let (_, install_state_dir) = shared_root.install_dir_for(&portable_dir).unwrap();
+    let pending = tx_engine::discover_pending_journals_readonly(&install_state_dir).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, tx_engine::TxState::Committed);
+    assert!(!pending[0].audit_committed);
+
+    // 2. Attach phase observer and run a normal ZIP upgrade: the preflight terminal WAL audit
+    //    replay MUST enter `OperationPhase::Finishing` + `QuitPolicy::Block` (NOT `Idle / Allow`)
+    //    while `audit_committed == false` and release only after the journal clears!
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+        Option<String>,
+        workbench::OperationPhase,
+        bool,
+        Vec<(tx_engine::TxState, bool)>,
+    )>::new()));
+    let obs_clone = std::sync::Arc::clone(&observed);
+    let state_for_obs = install_state_dir.clone();
+    coord.operation_tracker.set_phase_observer(Some(
+        move |snap: &workbench::ActiveOperationSnapshot, policy: &workbench::QuitPolicy| {
+            let wal_summary = tx_engine::discover_pending_journals_readonly(&state_for_obs)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|j| (j.state, j.audit_committed))
+                .collect();
+            let is_blocked = matches!(policy, workbench::QuitPolicy::Block { .. });
+            obs_clone.lock().unwrap().push((
+                snap.operation_kind.clone(),
+                snap.phase,
+                is_blocked,
+                wal_summary,
+            ));
+        },
+    ));
+
+    coord
+        .install_or_update_codex_portable_from_archive(
+            &zip_v2,
+            &portable_dir,
+            &CodexArchiveInstallOptions {
+                install_id: Some(v1.publish.install_id),
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+        )
+        .unwrap();
+    coord
+        .operation_tracker
+        .set_phase_observer::<fn(&workbench::ActiveOperationSnapshot, &workbench::QuitPolicy)>(
+            None,
+        );
+
+    let events = observed.lock().unwrap();
+    let enter_idx = events
+        .iter()
+        .position(|(kind, phase, blocked, wal)| {
+            kind.as_deref() == Some("install-wal-finalize")
+                && *phase == workbench::OperationPhase::Finishing
+                && *blocked
+                && wal.contains(&(tx_engine::TxState::Committed, false))
+        })
+        .expect("ZIP upgrade preflight terminal WAL finalization MUST arm OperationPhase::Finishing + QuitPolicy::Block BEFORE audit replay completes");
+    let after_exit = events
+        .iter()
+        .skip(enter_idx + 1)
+        .find(|(kind, _, _, _)| kind.as_deref() != Some("install-wal-finalize"))
+        .expect(
+            "ZIP upgrade preflight WAL finalization guard must exit after finalization completes",
+        );
+    assert!(
+        after_exit.3.is_empty(),
+        "QuitPolicy::Block for ZIP upgrade preflight WAL finalization must stay held until pending journal clears, observed: {:?}",
+        *events
+    );
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&install_state_dir)
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
