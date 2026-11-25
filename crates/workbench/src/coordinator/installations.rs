@@ -4,7 +4,31 @@ use super::antigravity::ReadOnlyExeFallbackVerifier;
 use super::*;
 
 impl OperationCoordinator {
-    /// Read-only 7-state baseline inspection for `target`.
+    /// Re-read & finalize any terminal WAL journals (`Committed` / `RolledBack` with pending
+    /// audit, temp cleanup, or backup state sync) under `OperationPhase::Finishing` quit
+    /// protection so closing the app can NEVER interrupt install-root audit replay!
+    pub(super) fn finalize_terminal_journals_under_lock(
+        &self,
+        lock: &TargetLockGuard,
+        operation_label: &str,
+    ) -> Result<electron_state::LockInspectionSummary, String> {
+        let has_terminal_pending = discover_pending_journals_readonly(lock.install_state_dir())
+            .map(|list| list.iter().any(|j| j.state.is_terminal()))
+            .unwrap_or(false);
+        let _finalize_guard = has_terminal_pending.then(|| {
+            self.operation_tracker.enter(
+                operation_label,
+                lock.owner().tx_id.clone(),
+                OperationPhase::Finishing,
+            )
+        });
+        reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())
+    }
+
+    /// Read-only 7-state baseline inspection for `target` (ZERO disk writes).
+    /// For legacy `287e3b8` Codex Store clones lacking `store-provenance.json`, performs a
+    /// strictly read-only byte-for-byte SHA-256 check against live package-level verified
+    /// official Store packages so `has_compatible_backup` accurately enables the Restore button.
     pub fn inspect_baseline(
         &self,
         target: &InstallTargetFiles,
@@ -16,10 +40,24 @@ impl OperationCoordinator {
             .install_dir_for(&target.install_root)
             .map_err(|e| e.to_string())?;
         let verifier = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
-        classify_install_baseline(
+        let fallback_store_bm = if target.app == "codex"
+            && !electron_state::store_provenance_path_for_state_dir(&state_dir).exists()
+        {
+            self.find_verified_matching_store_blockmap_readonly(&target.install_root, &verifier)
+                .ok()
+                .flatten()
+                .map(|(_, xml, _, _)| (target.install_root.clone(), xml))
+        } else {
+            None
+        };
+        let fallback_ref = fallback_store_bm
+            .as_ref()
+            .map(|(root, xml)| (root.as_path(), xml.as_str()));
+        electron_state::classify_install_baseline_with_verified_blockmap(
             target,
             &self.shared_state.backups_dir_for(&state_dir),
             &verifier,
+            fallback_ref,
         )
         .map_err(|e| e.to_string())
     }
@@ -42,7 +80,7 @@ impl OperationCoordinator {
         let lock = &locks.install;
 
         let inspection =
-            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(lock, "install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(
@@ -108,7 +146,7 @@ impl OperationCoordinator {
 
         // Lock-inner re-read & post-terminal finalization; block immediately if unresolved journals exist!
         let inspection =
-            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(lock, "install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(
@@ -180,7 +218,7 @@ impl OperationCoordinator {
         let lock = &locks.install;
 
         let inspection =
-            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(lock, "install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(
@@ -200,7 +238,13 @@ impl OperationCoordinator {
         }
         let target_owned = if target.app == "codex" {
             let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
-            Self::apply_recovered_codex_target(target, recovery)
+            let refreshed = Self::apply_recovered_codex_target(target, recovery);
+            let _ = self.try_backfill_legacy_store_provenance_under_lock(
+                lock,
+                &refreshed,
+                sig_verifier,
+            )?;
+            refreshed
         } else {
             target.clone()
         };
@@ -335,7 +379,7 @@ impl OperationCoordinator {
         let lock = &locks.install;
 
         let inspection =
-            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(lock, "install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(

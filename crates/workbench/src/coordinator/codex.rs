@@ -270,20 +270,8 @@ impl OperationCoordinator {
     ) -> Result<bool, String> {
         // Protect terminal-but-unfinalized WAL audit/cleanup under `Finishing` quit gating
         // whenever terminal pending journals exist under the shared Codex config lock.
-        let has_pending_terminal_shared_journals =
-            discover_pending_journals_readonly(cfg_lock.install_state_dir())
-                .map(|list| list.iter().any(|j| j.state.is_terminal()))
-                .unwrap_or(false);
-        let _finalize_guard = has_pending_terminal_shared_journals.then(|| {
-            self.operation_tracker.enter(
-                "codex-shared-wal-finalize",
-                cfg_lock.owner().tx_id.clone(),
-                OperationPhase::Finishing,
-            )
-        });
-        let inspection = reread_and_finalize_under_lock(cfg_lock, &self.audit_store)
-            .map_err(|e| e.to_string())?;
-        drop(_finalize_guard);
+        let inspection =
+            self.finalize_terminal_journals_under_lock(cfg_lock, "codex-shared-wal-finalize")?;
         let mut recovered_any = false;
         for jrn in inspection.unresolved_journals {
             if allow_self_tx_id == Some(jrn.tx_id.as_str()) {
@@ -531,17 +519,18 @@ impl OperationCoordinator {
         let lock = &locks.install;
         let external_codex_files = locks.codex_external_files.clone();
 
-        // Lock-inner re-read & post-terminal finalization, plus cross-install shared-config check.
+        // Lock-inner re-read & post-terminal finalization (under Finishing quit guard!),
+        // plus cross-install shared-config check.
         let mut inspection =
-            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if inspection
             .unresolved_journals
             .iter()
             .any(|j| j.action == "uninstall-locale-revert")
         {
-            inspection = reread_and_finalize_under_lock(lock, &self.audit_store)
-                .map_err(|e| e.to_string())?;
+            inspection =
+                self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
         }
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(
@@ -822,15 +811,15 @@ impl OperationCoordinator {
         let external_codex_files = locks.codex_external_files.clone();
 
         let mut inspection =
-            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if inspection
             .unresolved_journals
             .iter()
             .any(|j| j.action == "uninstall-locale-revert")
         {
-            inspection = reread_and_finalize_under_lock(lock, &self.audit_store)
-                .map_err(|e| e.to_string())?;
+            inspection =
+                self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
         }
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(
@@ -852,6 +841,9 @@ impl OperationCoordinator {
         let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
         let target_owned = Self::apply_recovered_codex_target(target, recovery);
         let target = &target_owned;
+        // Backfill `store-provenance.json` for legacy `287e3b8` Store clones before restore
+        // ONLY when their `AppxBlockMap.xml` matches a live package-level verified official Store package!
+        let _ = self.try_backfill_legacy_store_provenance_under_lock(lock, target, sig_verifier)?;
 
         let mut extra_writes: Vec<StagedFileWrite> = Vec::new();
         let mut extra_expected_before: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -1021,15 +1013,15 @@ impl OperationCoordinator {
             return Err("未配置 Codex config.toml 路径。".into());
         };
         let mut inspection =
-            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, None)?;
         if inspection
             .unresolved_journals
             .iter()
             .any(|j| j.action == "uninstall-locale-revert")
         {
-            inspection = reread_and_finalize_under_lock(lock, &self.audit_store)
-                .map_err(|e| e.to_string())?;
+            inspection =
+                self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
         }
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(

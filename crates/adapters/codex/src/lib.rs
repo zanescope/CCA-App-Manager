@@ -105,6 +105,49 @@ fn find_on_path(binary: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Read-only discovery of installed Windows Microsoft Store (MSIX) `OpenAI.Codex_*` package roots
+/// under `%ProgramFiles%\WindowsApps`, independent of whether a default portable copy exists.
+/// Filters out auxiliary runtime helper packages (`OpenAI.CodexPrimaryRuntime.*`).
+pub fn discover_codex_msix_store_roots() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        let win_apps = program_files.join("WindowsApps");
+        let Ok(entries) = fs::read_dir(&win_apps) else {
+            return Vec::new();
+        };
+        let mut store_candidates: Vec<(bool, String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("openai.codexprimaryruntime") {
+                continue;
+            }
+            if lower.starts_with("openai.codex_")
+                || lower.contains("openai.codex")
+                || lower.starts_with("codex_")
+            {
+                let root = entry.path();
+                if resolve_codex_payload_root(&root).is_ok() {
+                    let is_primary_pkg = lower.starts_with("openai.codex_");
+                    store_candidates.push((is_primary_pkg, name, root));
+                }
+            }
+        }
+        store_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        store_candidates
+            .into_iter()
+            .map(|(_, _, root)| root)
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Detect local Codex Desktop (portable, MSIX/Store, or macOS app) and Codex CLI installations.
 pub fn detect_codex_installation() -> CodexInstallation {
     detect_codex_installation_in_home(None)

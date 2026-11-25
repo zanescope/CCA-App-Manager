@@ -211,87 +211,216 @@ fn is_expr_prefix_keyword(ident: &str) -> bool {
     )
 }
 
-fn is_computed_bracket_context(history: &[SimpleTok], bytes: &[u8], after_lit_idx: usize) -> bool {
-    let mut paren_depth = 0usize;
-    let mut cursor = history.len();
-    while cursor > 0 {
-        let tok = &history[cursor - 1];
-        if tok.kind == TokKind::Punct && tok.text == "(" {
-            paren_depth += 1;
-            cursor -= 1;
-        } else {
-            break;
-        }
-    }
-    if cursor == 0 {
-        return false;
-    }
-    let bracket_tok = &history[cursor - 1];
-    if bracket_tok.kind != TokKind::Punct || bracket_tok.text != "[" {
-        return false;
-    }
-    let before_bracket = cursor.checked_sub(2).and_then(|idx| history.get(idx));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DelimKind {
+    MemberSubscript,
+    ComputedKey,
+    ArrayLiteral,
+    GroupingParen,
+    CallParen { is_prop_lookup_call: bool },
+    Brace,
+}
 
-    let mut pos = after_lit_idx;
-    for _ in 0..paren_depth {
-        match peek_next_non_ws_non_comment_with_pos(bytes, pos) {
-            Some((p, b')')) => pos = p + 1,
-            _ => return false,
+fn find_matching_rbracket(bytes: &[u8], lbracket_idx: usize) -> Option<usize> {
+    let mut i = lbracket_idx + 1;
+    let limit = (lbracket_idx + 512).min(bytes.len());
+    let mut depth = 1usize;
+    while i < limit {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
         }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
     }
-    let (rbracket_pos, has_rbracket) = match peek_next_non_ws_non_comment_with_pos(bytes, pos) {
-        Some((p, b']')) => (p, true),
-        _ => (pos, false),
-    };
+    None
+}
 
-    if let Some(prev_tok) = before_bracket {
+fn classify_lbracket(history: &[SimpleTok], bytes: &[u8], lbracket_idx: usize) -> DelimKind {
+    if let Some(prev_tok) = history.last() {
         let is_member_subscript = match prev_tok.kind {
             TokKind::Ident => !is_expr_prefix_keyword(&prev_tok.text),
             TokKind::Literal => true,
             TokKind::Punct => matches!(prev_tok.text.as_str(), ")" | "]" | "}" | "." | "?."),
         };
         if is_member_subscript {
-            return true;
+            return DelimKind::MemberSubscript;
         }
     }
 
-    if !has_rbracket {
-        return false;
+    if let Some(rbracket_pos) = find_matching_rbracket(bytes, lbracket_idx) {
+        let after_rbracket = peek_next_non_ws_non_comment_with_pos(bytes, rbracket_pos + 1);
+        let after_byte = after_rbracket.map(|(_, b)| b);
+        if matches!(after_byte, Some(b':' | b'(' | b'=')) {
+            return DelimKind::ComputedKey;
+        }
+        let in_class_member_start = match history.last() {
+            Some(prev_tok) => match prev_tok.kind {
+                TokKind::Punct => matches!(prev_tok.text.as_str(), "{" | ";" | "}"),
+                TokKind::Ident => matches!(
+                    prev_tok.text.as_str(),
+                    "static" | "accessor" | "get" | "set" | "async"
+                ),
+                TokKind::Literal => false,
+            },
+            None => false,
+        };
+        if in_class_member_start {
+            let has_newline_after = after_rbracket.is_some_and(|(next_pos, _)| {
+                bytes[rbracket_pos + 1..next_pos]
+                    .iter()
+                    .any(|&c| c == b'\n' || c == b'\r')
+            });
+            if matches!(after_byte, Some(b';' | b'}')) || has_newline_after {
+                return DelimKind::ComputedKey;
+            }
+        }
     }
 
-    let after_rbracket = peek_next_non_ws_non_comment_with_pos(bytes, rbracket_pos + 1);
-    let after_byte = after_rbracket.map(|(_, b)| b);
-    if matches!(after_byte, Some(b':' | b'(' | b'=')) {
-        return true;
-    }
+    DelimKind::ArrayLiteral
+}
 
-    let in_class_member_start = match before_bracket {
-        Some(prev_tok) => match prev_tok.kind {
-            TokKind::Punct => matches!(prev_tok.text.as_str(), "{" | ";" | "}"),
-            TokKind::Ident => matches!(
-                prev_tok.text.as_str(),
-                "static" | "accessor" | "get" | "set" | "async"
-            ),
-            TokKind::Literal => false,
-        },
-        None => false,
+fn classify_lparen(history: &[SimpleTok]) -> DelimKind {
+    let Some(last) = history.last() else {
+        return DelimKind::GroupingParen;
     };
-    if in_class_member_start {
-        let has_newline_after = after_rbracket.is_some_and(|(next_pos, _)| {
-            bytes[rbracket_pos + 1..next_pos]
-                .iter()
-                .any(|&c| c == b'\n' || c == b'\r')
-        });
-        if matches!(after_byte, Some(b';' | b'}')) || has_newline_after {
-            return true;
-        }
+    let is_call = match last.kind {
+        TokKind::Ident => !matches!(
+            last.text.as_str(),
+            "if" | "for"
+                | "while"
+                | "switch"
+                | "catch"
+                | "with"
+                | "return"
+                | "throw"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "in"
+                | "of"
+                | "case"
+                | "await"
+                | "yield"
+                | "new"
+                | "else"
+                | "do"
+        ),
+        TokKind::Punct => matches!(last.text.as_str(), ")" | "]"),
+        TokKind::Literal => false,
+    };
+    if !is_call {
+        return DelimKind::GroupingParen;
     }
 
+    let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
+    let prev2 = history.len().checked_sub(3).and_then(|i| history.get(i));
+    let is_prop_lookup_call = if last.kind == TokKind::Ident {
+        if matches!(
+            last.text.as_str(),
+            "hasOwn"
+                | "hasOwnProperty"
+                | "getOwnPropertyDescriptor"
+                | "defineProperty"
+                | "propertyIsEnumerable"
+        ) {
+            true
+        } else if matches!(last.text.as_str(), "has" | "get" | "set" | "deleteProperty") {
+            prev.is_some_and(|p| p.kind == TokKind::Punct && matches!(p.text.as_str(), "." | "?."))
+                && prev2.is_some_and(|p2| p2.kind == TokKind::Ident && p2.text == "Reflect")
+        } else if matches!(last.text.as_str(), "call" | "apply") {
+            prev.is_some_and(|p| p.kind == TokKind::Punct && matches!(p.text.as_str(), "." | "?."))
+                && prev2.is_some_and(|p2| {
+                    p2.kind == TokKind::Ident
+                        && matches!(
+                            p2.text.as_str(),
+                            "hasOwn"
+                                | "hasOwnProperty"
+                                | "getOwnPropertyDescriptor"
+                                | "defineProperty"
+                                | "propertyIsEnumerable"
+                        )
+                })
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    DelimKind::CallParen {
+        is_prop_lookup_call,
+    }
+}
+
+fn pop_matching_delim(stack: &mut Vec<DelimKind>, close: u8) {
+    let matches_kind = |k: &DelimKind| match close {
+        b']' => matches!(
+            k,
+            DelimKind::MemberSubscript | DelimKind::ComputedKey | DelimKind::ArrayLiteral
+        ),
+        b')' => matches!(k, DelimKind::GroupingParen | DelimKind::CallParen { .. }),
+        b'}' => matches!(k, DelimKind::Brace),
+        _ => false,
+    };
+    if let Some(pos) = stack.iter().rposition(matches_kind) {
+        stack.truncate(pos);
+    }
+}
+
+fn is_protected_by_delim_stack(delim_stack: &[DelimKind]) -> bool {
+    for frame in delim_stack.iter().rev() {
+        match frame {
+            DelimKind::GroupingParen => continue,
+            DelimKind::MemberSubscript
+            | DelimKind::ComputedKey
+            | DelimKind::CallParen {
+                is_prop_lookup_call: true,
+            } => return true,
+            _ => return false,
+        }
+    }
     false
 }
 
 fn should_skip_by_context(
     history: &[SimpleTok],
+    delim_stack: &[DelimKind],
     next_non_ws: Option<u8>,
     bytes: &[u8],
     after_lit_idx: usize,
@@ -299,6 +428,10 @@ fn should_skip_by_context(
     let last = history.last();
     let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
     let prev2 = history.len().checked_sub(3).and_then(|i| history.get(i));
+
+    if is_protected_by_delim_stack(delim_stack) {
+        return true;
+    }
 
     // Skip `import "..."`, `from "..."`, `case "..."`, `export ... from "..."`.
     if let Some(l) = last {
@@ -318,10 +451,6 @@ fn should_skip_by_context(
         {
             return true;
         }
-    }
-
-    if is_computed_bracket_context(history, bytes, after_lit_idx) {
-        return true;
     }
 
     // Skip equality/inequality logic comparisons (`x === "Quit Codex"`, `role !== "New Thread"`).
@@ -464,6 +593,7 @@ pub fn patch_js_menu_literals(
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
     let mut history: Vec<SimpleTok> = Vec::with_capacity(16);
+    let mut delim_stack: Vec<DelimKind> = Vec::with_capacity(16);
     let mut i = 0usize;
 
     let push_tok = |hist: &mut Vec<SimpleTok>, kind: TokKind, text: String| {
@@ -596,7 +726,7 @@ pub fn patch_js_menu_literals(
                         let (next_sig, _) = peek_next_two_non_ws_non_comment(bytes, i);
                         let is_protected = is_pure_lowercase_identifier(&decoded)
                             || PROTECTED_JS_LITERALS.contains(&decoded.trim())
-                            || should_skip_by_context(&history, next_sig, bytes, i);
+                            || should_skip_by_context(&history, &delim_stack, next_sig, bytes, i);
                         if is_protected {
                             stats.skipped_trap_count += 1;
                         } else if let Some(encoded) = encode_js_string(translation, quote) {
@@ -606,7 +736,7 @@ pub fn patch_js_menu_literals(
                         }
                     } else if target_values.contains(decoded.as_str()) {
                         let (next_sig, _) = peek_next_two_non_ws_non_comment(bytes, i);
-                        if !should_skip_by_context(&history, next_sig, bytes, i) {
+                        if !should_skip_by_context(&history, &delim_stack, next_sig, bytes, i) {
                             stats.already_localized_count += 1;
                         }
                     }
@@ -657,10 +787,29 @@ pub fn patch_js_menu_literals(
             continue;
         }
 
+        // Optional chaining operator `?.` (unless followed by a digit, e.g. `cond ? .5 : 1`)
+        if b == b'?'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'.'
+            && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
+        {
+            out.push_str("?.");
+            push_tok(&mut history, TokKind::Punct, "?.".into());
+            i += 2;
+            continue;
+        }
+
         // UTF-8 multi-byte character or ASCII punctuation/digit
         let ch = source[i..].chars().next().unwrap();
         let ch_len = ch.len_utf8();
         out.push(ch);
+        match b {
+            b'[' => delim_stack.push(classify_lbracket(&history, bytes, i)),
+            b'(' => delim_stack.push(classify_lparen(&history)),
+            b'{' => delim_stack.push(DelimKind::Brace),
+            b']' | b')' | b'}' => pop_matching_delim(&mut delim_stack, b),
+            _ => {}
+        }
         if b.is_ascii_digit() {
             push_tok(&mut history, TokKind::Literal, ch.to_string());
         } else {
@@ -821,5 +970,99 @@ const menu = [
         assert!(patched.contains(r#"role: "Quit Codex", icon: "New Thread", label: "新建对话""#));
         assert!(patched.contains(r#"type: "Quit Codex", label: cond ? "新建对话" : "退出 Codex""#));
         assert!(patched.contains(r#"{ "New Thread": "Settings", title: "退出 Codex" }"#));
+    }
+
+    #[test]
+    fn codex_js_scanner_preserves_property_lookups_and_conditional_subscripts_at_runtime() {
+        let mut dict = BTreeMap::new();
+        dict.insert("Quit Codex".into(), "退出 Codex".into());
+        dict.insert("New Thread".into(), "新建对话".into());
+
+        let js = r#"
+const items = { "Quit Codex": 7 };
+const flag = true;
+const val = items["Quit Codex"];
+const optVal = items?.["Quit Codex"];
+const parenOptVal = items?.[("Quit Codex")];
+const hasOwnCheck = Object.hasOwn(items, "Quit Codex");
+const hasOwnProtoCheck = Object.prototype.hasOwnProperty.call(items, "Quit Codex");
+const hasOwnMethodCheck = items.hasOwnProperty("Quit Codex");
+const reflectHasCheck = Reflect.has(items, "Quit Codex");
+const reflectGetVal = Reflect.get(items, "Quit Codex");
+const condLookupVal = items[flag ? "Quit Codex" : "Other"];
+const condOptLookupVal = items?.[flag ? ("Quit Codex") : "Other"];
+const condComputedDef = { [flag ? "Quit Codex" : "Other"]: 7 };
+const condComputedVal = condComputedDef["Quit Codex"];
+class UninitField {
+  ["Quit Codex"];
+  static [("Quit Codex")];
+}
+const uninitOwnKey = Object.keys(new UninitField())[0];
+const uninitStaticKey = Object.keys(UninitField)[0];
+const uiTernary = flag ? "Quit Codex" : "New Thread";
+const uiArrTernary = [flag ? "Quit Codex" : "New Thread"];
+const obj = { "role": "Quit Codex", "icon": "New Thread", "label": "Quit Codex" };
+console.log(JSON.stringify({
+  val, optVal, parenOptVal, hasOwnCheck, hasOwnProtoCheck, hasOwnMethodCheck,
+  reflectHasCheck, reflectGetVal, condLookupVal, condOptLookupVal, condComputedVal,
+  uninitOwnKey, uninitStaticKey, uiTernary, firstArrTernary: uiArrTernary[0],
+  role: obj.role, icon: obj.icon, label: obj.label,
+}));
+"#;
+        let (stats, patched) = patch_js_menu_literals(js, &dict);
+        assert_eq!(stats.replaced_count, 5, "patched:\n{patched}");
+        assert!(patched.contains(r#"Object.hasOwn(items, "Quit Codex")"#));
+        assert!(patched.contains(r#"Object.prototype.hasOwnProperty.call(items, "Quit Codex")"#));
+        assert!(patched.contains(r#"items[flag ? "Quit Codex" : "Other"]"#));
+        assert!(patched.contains(r#"items?.[flag ? ("Quit Codex") : "Other"]"#));
+        assert!(patched.contains(r#"{ [flag ? "Quit Codex" : "Other"]: 7 }"#));
+        assert!(patched.contains(r#"const uiTernary = flag ? "退出 Codex" : "新建对话";"#));
+        assert!(patched.contains(r#"const uiArrTernary = [flag ? "退出 Codex" : "新建对话"];"#));
+
+        let run_node = |code: &str| -> serde_json::Value {
+            let out = std::process::Command::new("node")
+                .args(["-e", code])
+                .output()
+                .expect("node executable must be available for Codex JS runtime test");
+            assert!(
+                out.status.success(),
+                "Node runtime execution failed:\nstderr={}\ncode:\n{code}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).expect("parse JSON output from node")
+        };
+        let before = run_node(js);
+        let after = run_node(&patched);
+        for key in [
+            "val",
+            "optVal",
+            "parenOptVal",
+            "reflectGetVal",
+            "condLookupVal",
+            "condOptLookupVal",
+            "condComputedVal",
+        ] {
+            assert_eq!(before[key], 7);
+            assert_eq!(
+                after[key], 7,
+                "patched {key} changed runtime result! before={before}, after={after}"
+            );
+        }
+        for bool_key in [
+            "hasOwnCheck",
+            "hasOwnProtoCheck",
+            "hasOwnMethodCheck",
+            "reflectHasCheck",
+        ] {
+            assert_eq!(before[bool_key], true);
+            assert_eq!(after[bool_key], true);
+        }
+        assert_eq!(after["uninitOwnKey"], "Quit Codex");
+        assert_eq!(after["uninitStaticKey"], "Quit Codex");
+        assert_eq!(after["uiTernary"], "退出 Codex");
+        assert_eq!(after["firstArrTernary"], "退出 Codex");
+        assert_eq!(after["role"], "Quit Codex");
+        assert_eq!(after["icon"], "New Thread");
+        assert_eq!(after["label"], "退出 Codex");
     }
 }

@@ -264,7 +264,7 @@ impl OperationCoordinator {
         let lock = &locks.install;
 
         let inspection =
-            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(lock, "antigravity-install-wal-finalize")?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(
                 "存在未解决事务 {}（{:?}），已阻止 Antigravity 汉化；请先执行受控恢复。",

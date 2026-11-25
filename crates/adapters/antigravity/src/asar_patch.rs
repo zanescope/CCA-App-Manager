@@ -95,23 +95,35 @@ pub fn render_antigravity_i18n_runtime(
     for entry in &pack.entries {
         dict.insert(entry.source.clone(), entry.target.clone());
     }
-    // Always enforce mandatory built-in user-content exclusions (including `user-input-step` and
-    // `planner-response-text`), unioned with any additional pack-defined selectors so an override
-    // pack can NEVER drop or weaken core content-zone isolation!
-    let mut skip_selectors: Vec<String> = DEFAULT_CONTENT_SKIP_SELECTORS
+    // Keep mandatory built-in user-content exclusions (including `[data-testid='user-input-step']`
+    // and `[data-testid='planner-response-text']`) STRICTLY SEPARATE from external pack selectors!
+    // Even if an external pack passes or bypasses syntax checks with a browser-unsupported selector,
+    // mandatory built-in protection ALWAYS executes independently and can NEVER be broken.
+    let mandatory_selectors: Vec<String> = DEFAULT_CONTENT_SKIP_SELECTORS
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    let mut extra_selectors: Vec<String> = Vec::new();
     for sel in &pack.content_skip_selectors {
         let trimmed = sel.trim();
-        if !trimmed.is_empty() && !skip_selectors.iter().any(|existing| existing == trimmed) {
-            skip_selectors.push(trimmed.to_string());
+        if trimmed.is_empty()
+            || !i18n_pack::is_valid_css_selector(trimmed)
+            || mandatory_selectors
+                .iter()
+                .any(|existing| existing == trimmed)
+            || extra_selectors.iter().any(|existing| existing == trimmed)
+        {
+            continue;
         }
+        extra_selectors.push(trimmed.to_string());
     }
+    let total_skip_count = mandatory_selectors.len() + extra_selectors.len();
 
     let dict_json =
         serde_json::to_string(&dict).map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
-    let skip_json = serde_json::to_string(&skip_selectors)
+    let mandatory_json = serde_json::to_string(&mandatory_selectors)
+        .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
+    let extra_json = serde_json::to_string(&extra_selectors)
         .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
     let version_json = serde_json::to_string(&pack.pack_version)
         .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
@@ -126,12 +138,28 @@ pub fn render_antigravity_i18n_runtime(
     const CCA_PACK_VERSION = {version_json};
     const CCA_BRAND_MODE = {mode_json};
     const CCA_DICT = {dict_json};
-    const CCA_SKIP_SELECTORS = {skip_json};
+    const CCA_MANDATORY_SKIP_SELECTORS = {mandatory_json};
+    const CCA_EXTRA_SKIP_SELECTORS = {extra_json};
     if (typeof globalThis === "undefined") return;
     if (globalThis.__CCA_AG_I18N_KEY__ === CCA_PACK_VERSION + ":" + CCA_BRAND_MODE) return;
     globalThis.__CCA_AG_I18N_KEY__ = CCA_PACK_VERSION + ":" + CCA_BRAND_MODE;
 
-    const SKIP_QUERY = CCA_SKIP_SELECTORS.join(",");
+    const MANDATORY_SKIP_QUERY = CCA_MANDATORY_SKIP_SELECTORS.join(",");
+    const VALID_EXTRA_SKIP_SELECTORS = CCA_EXTRA_SKIP_SELECTORS.filter((sel) => {{
+      if (typeof sel !== "string" || !sel.trim()) return false;
+      try {{
+        if (typeof document !== "undefined" && document.documentElement) {{
+          if (typeof document.documentElement.matches === "function") {{
+            document.documentElement.matches(sel);
+          }} else if (typeof document.documentElement.closest === "function") {{
+            document.documentElement.closest(sel);
+          }}
+        }}
+        return true;
+      }} catch (_) {{
+        return false;
+      }}
+    }});
     const BRAND_TEXT = "Antigravity";
     const BRAND_ZH = "\u53cd\u91cd\u529b IDE";
 
@@ -151,10 +179,28 @@ pub fn render_antigravity_i18n_runtime(
                 return true;
               }}
             }}
-            if (SKIP_QUERY && typeof cur.closest === "function" && cur.closest(SKIP_QUERY)) {{
-              return true;
-            }}
           }} catch (_) {{}}
+          // 1. Mandatory built-in content-zone protection runs INDEPENDENTLY of external selectors.
+          if (MANDATORY_SKIP_QUERY && typeof cur.closest === "function") {{
+            try {{
+              if (cur.closest(MANDATORY_SKIP_QUERY)) return true;
+            }} catch (_) {{
+              for (let i = 0; i < CCA_MANDATORY_SKIP_SELECTORS.length; i++) {{
+                try {{
+                  if (cur.closest(CCA_MANDATORY_SKIP_SELECTORS[i])) return true;
+                }} catch (__) {{}}
+              }}
+            }}
+          }}
+          // 2. External pack selectors are queried individually so one unsupported selector can
+          //    NEVER disrupt built-in isolation or other valid external selectors.
+          if (typeof cur.closest === "function") {{
+            for (let i = 0; i < VALID_EXTRA_SKIP_SELECTORS.length; i++) {{
+              try {{
+                if (cur.closest(VALID_EXTRA_SKIP_SELECTORS[i])) return true;
+              }} catch (_) {{}}
+            }}
+          }}
         }}
         if (cur.parentElement) {{
           cur = cur.parentElement;
@@ -278,7 +324,7 @@ pub fn render_antigravity_i18n_runtime(
         end = CCA_I18N_END,
     );
 
-    Ok((script, dict.len(), skip_selectors.len()))
+    Ok((script, dict.len(), total_skip_count))
 }
 
 /// Idempotently insert or replace the sentinel-delimited runtime block in `preload_source`.
@@ -357,15 +403,16 @@ fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)> {
             })
             .filter(|s| !s.is_empty());
 
-        let expected_from_main =
-            main_field
-                .as_deref()
-                .map(|main_rel| match main_rel.rsplit_once('/') {
-                    Some((dir, _)) if !dir.is_empty() => {
-                        format!("{}/preload.js", dir.to_ascii_lowercase())
-                    }
-                    _ => "preload.js".to_string(),
-                });
+        // Only disambiguate when `package.json` `"main"` lives inside a dedicated non-root
+        // subdirectory (e.g. `"main": "dist/main.js"` -> `dist/preload.js`). Root `"main": "index.js"`
+        // carries no stronger signal than omitting `"main"` (it commonly opens `dist/preload.js`
+        // while keeping an auxiliary root `preload.js`), so multiple candidates MUST fail closed
+        // as `AmbiguousPreloadEntrypoints` instead of guessing the root file!
+        let expected_from_main = main_field.as_deref().and_then(|main_rel| {
+            main_rel.rsplit_once('/').and_then(|(dir, _)| {
+                (!dir.is_empty()).then(|| format!("{}/preload.js", dir.to_ascii_lowercase()))
+            })
+        });
 
         let matched: Vec<String> = if let Some(ref expected) = expected_from_main {
             candidates
@@ -588,6 +635,33 @@ mod tests {
         assert!(
             matches!(no_main_err, AntigravityError::AmbiguousPreloadEntrypoints(_)),
             "missing package.json main with multiple preload.js must return AmbiguousPreloadEntrypoints, got: {no_main_err:?}"
+        );
+
+        // Explicitly declaring `"main": "index.js"` (in archive root, identical to omitting `"main"`)
+        // when `index.js` loads `dist/preload.js` and an auxiliary root `preload.js` also exists
+        // MUST ALSO fail closed with `AmbiguousPreloadEntrypoints` instead of picking root `preload.js`!
+        let mut root_main_ambig = AsarFixtureBuilder::new();
+        root_main_ambig
+            .add_text(
+                "package.json",
+                r#"{"name":"antigravity","version":"1.2.6","main":"index.js"}"#,
+            )
+            .add_text(
+                "index.js",
+                "new BrowserWindow({ webPreferences: { preload: path.join(__dirname, 'dist/preload.js') } });",
+            )
+            .add_text("preload.js", "console.log('root helper');")
+            .add_text("dist/preload.js", "console.log('real dist preload');");
+        let (root_main_bytes, _) = root_main_ambig.build_bytes().unwrap();
+        let root_main_err =
+            build_antigravity_asar_patch_plan(&root_main_bytes, &pack, BrandTitleMode::English)
+                .unwrap_err();
+        assert!(
+            matches!(
+                root_main_err,
+                AntigravityError::AmbiguousPreloadEntrypoints(_)
+            ),
+            "root package.json main='index.js' with multiple preload.js must return AmbiguousPreloadEntrypoints, got: {root_main_err:?}"
         );
     }
 
@@ -821,5 +895,208 @@ console.log("ANTIGRAVITY_DOM_RUNTIME_OK");
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("ANTIGRAVITY_DOM_RUNTIME_OK"));
+    }
+
+    #[test]
+    fn invalid_or_unsupported_external_skip_selector_cannot_disable_builtin_message_protection() {
+        let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+        // 1. A syntactically broken selector MUST be rejected by `build_antigravity_asar_patch_plan` (via `lint_pack`).
+        let mut broken_pack = pack.clone();
+        broken_pack.content_skip_selectors.push("div[broken".into());
+        let mut builder = AsarFixtureBuilder::new();
+        builder
+            .with_package_version("antigravity", "1.4.1")
+            .add_text("dist/preload.js", "/* orig preload */\n");
+        let (orig_bytes, _) = builder.build_bytes().unwrap();
+        let err =
+            build_antigravity_asar_patch_plan(&orig_bytes, &broken_pack, BrandTitleMode::English)
+                .unwrap_err();
+        assert!(
+            matches!(err, AntigravityError::InvalidPack(_)),
+            "malformed external CSS selector must fail pack lint, got: {err:?}"
+        );
+
+        // 2. Even when `render_antigravity_i18n_runtime` is handed BOTH a malformed selector
+        //    (`div[broken`, filtered in Rust) AND a browser-unsupported pseudo selector
+        //    (`:cca-unsupported-pseudo(div)`, passes static syntax lint, reaches JS `CCA_EXTRA_SKIP_SELECTORS`,
+        //    and throws DOM SyntaxError at runtime) alongside a valid custom selector (`.custom-user-note`),
+        //    ALL mandatory built-in message protections (`[data-testid='user-input-step']`,
+        //    `[data-testid='planner-response-text']`) AND the valid custom selector MUST continue
+        //    protecting user/assistant text!
+        pack.content_skip_selectors.push("div[broken".into());
+        pack.content_skip_selectors
+            .push(":cca-unsupported-pseudo(div)".into());
+        pack.content_skip_selectors.push(".custom-user-note".into());
+        let (runtime_js, _, _) =
+            render_antigravity_i18n_runtime(&pack, BrandTitleMode::English).unwrap();
+        assert!(
+            !runtime_js.contains("div[broken"),
+            "malformed selector must be filtered out before JS codegen"
+        );
+        assert!(
+            runtime_js.contains(":cca-unsupported-pseudo(div)"),
+            "browser-unsupported pseudo selector must reach JS runtime to prove runtime DOM isolation"
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cca-ag-bad-sel-node-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script_path = tmp.join("run_bad_sel_test.mjs");
+
+        let harness = format!(
+            r#"import assert from "node:assert/strict";
+
+class MockNode {{
+  constructor(nodeType, tagName = null, attrs = {{}}) {{
+    this.nodeType = nodeType;
+    this.tagName = tagName ? tagName.toUpperCase() : null;
+    this.attrs = {{ ...attrs }};
+    this.childNodes = [];
+    this.parentNode = null;
+    this.parentElement = null;
+    this.nodeValue = null;
+  }}
+  appendChild(child) {{
+    child.parentNode = this;
+    child.parentElement = this.nodeType === 1 ? this : null;
+    this.childNodes.push(child);
+    return child;
+  }}
+  getAttribute(name) {{
+    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+  }}
+  setAttribute(name, val) {{
+    this.attrs[name] = String(val);
+  }}
+  get isContentEditable() {{
+    const ce = this.getAttribute("contenteditable");
+    return ce !== null && String(ce).trim().toLowerCase() !== "false";
+  }}
+  getRootNode() {{
+    let cur = this;
+    while (cur.parentNode) cur = cur.parentNode;
+    return cur;
+  }}
+  matchesSingle(sel) {{
+    const s = sel.trim();
+    if (!s) throw new SyntaxError("Empty selector");
+    if (s.includes("cca-unsupported-pseudo") || s.includes("[broken")) {{
+      throw new SyntaxError("Failed to execute selector: " + s);
+    }}
+    if (this.nodeType !== 1) return false;
+    if (s.startsWith(".")) {{
+      const cls = (this.getAttribute("class") || "").split(/\s+/);
+      return cls.includes(s.slice(1));
+    }}
+    const attrEq = s.match(/^\[([a-zA-Z0-9_-]+)=['"]([^'"]*)['"]\]$/);
+    if (attrEq) return this.getAttribute(attrEq[1]) === attrEq[2];
+    const attrContains = s.match(/^\[([a-zA-Z0-9_-]+)\*=['"]([^'"]*)['"]\]$/);
+    if (attrContains) {{
+      const v = this.getAttribute(attrContains[1]);
+      return v !== null && v.includes(attrContains[2]);
+    }}
+    const attrHas = s.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+    if (attrHas) return this.getAttribute(attrHas[1]) !== null;
+    if (s === "[contenteditable]:not([contenteditable='false'])") {{
+      const ce = this.getAttribute("contenteditable");
+      return ce !== null && ce !== "false";
+    }}
+    return this.tagName === s.toUpperCase();
+  }}
+  matches(query) {{
+    const selectors = query.split(",").map((x) => x.trim());
+    let hit = false;
+    for (const sel of selectors) {{
+      if (this.matchesSingle(sel)) hit = true;
+    }}
+    return hit;
+  }}
+  closest(query) {{
+    const selectors = query.split(",").map((x) => x.trim());
+    // Mirror real browser behavior: validate EVERY selector in a comma-separated list first;
+    // a single invalid selector throws SyntaxError for the whole query!
+    for (const sel of selectors) {{
+      this.matchesSingle(sel);
+    }}
+    let cur = this;
+    while (cur && cur.nodeType === 1) {{
+      if (selectors.some((sel) => cur.matchesSingle(sel))) return cur;
+      cur = cur.parentElement;
+    }}
+    return null;
+  }}
+}}
+
+function text(val) {{
+  const n = new MockNode(3);
+  n.nodeValue = val;
+  return n;
+}}
+
+const root = new MockNode(1, "html");
+const uiBtnText = root.appendChild(new MockNode(1, "button")).appendChild(text("Settings"));
+const userStepText = root
+  .appendChild(new MockNode(1, "div", {{ "data-testid": "user-input-step" }}))
+  .appendChild(new MockNode(1, "p"))
+  .appendChild(text("Settings"));
+const plannerText = root
+  .appendChild(new MockNode(1, "div", {{ "data-testid": "planner-response-text" }}))
+  .appendChild(new MockNode(1, "p"))
+  .appendChild(text("Settings"));
+const customSkipText = root
+  .appendChild(new MockNode(1, "div", {{ class: "custom-user-note" }}))
+  .appendChild(new MockNode(1, "span"))
+  .appendChild(text("Settings"));
+
+globalThis.Element = MockNode;
+globalThis.window = globalThis;
+globalThis.document = {{
+  readyState: "complete",
+  documentElement: root,
+  createTreeWalker(start) {{
+    const list = [];
+    const walk = (n) => {{
+      for (const c of n.childNodes) {{
+        list.push(c);
+        walk(c);
+      }}
+    }};
+    walk(start);
+    let idx = 0;
+    return {{ nextNode: () => (idx < list.length ? list[idx++] : null) }};
+  }},
+}};
+
+{runtime_js}
+
+assert.equal(uiBtnText.nodeValue, "设置", "normal UI button must still translate");
+assert.equal(userStepText.nodeValue, "Settings", "mandatory [data-testid='user-input-step'] must NEVER be disabled by bad external selector");
+assert.equal(plannerText.nodeValue, "Settings", "mandatory [data-testid='planner-response-text'] must NEVER be disabled by bad external selector");
+assert.equal(customSkipText.nodeValue, "Settings", "valid external selector must still work alongside an unsupported external selector");
+console.log("ANTIGRAVITY_BAD_SELECTOR_ISOLATION_OK");
+"#
+        );
+
+        std::fs::write(&script_path, harness).unwrap();
+        let out = std::process::Command::new("node")
+            .arg(&script_path)
+            .output()
+            .expect("node executable must be available");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            out.status.success(),
+            "Node.js selector isolation check failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("ANTIGRAVITY_BAD_SELECTOR_ISOLATION_OK")
+        );
     }
 }

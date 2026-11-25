@@ -75,9 +75,9 @@ impl OperationCoordinator {
         )?;
         let lock = &locks.install;
 
-        // Lock-inner re-read & post-terminal finalization; block immediately if unresolved journals exist.
+        // Lock-inner re-read & post-terminal finalization (under Finishing quit guard); block if unresolved.
         let inspection =
-            reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())?;
+            self.finalize_terminal_journals_under_lock(lock, "claude-install-wal-finalize")?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
             return Err(format!(
                 "存在未解决事务 {}（{:?}），已阻止 Claude 汉化；请先执行受控恢复。",

@@ -297,20 +297,6 @@ fn find_closing_single_quote_end(tail: &str) -> Option<usize> {
     None
 }
 
-fn is_standalone_path_start(text: &str, prefix_start: usize, is_windows: bool) -> bool {
-    let before = &text[..prefix_start];
-    if before.is_empty() {
-        return true;
-    }
-    if is_windows {
-        let bytes = before.as_bytes();
-        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_hard_path_segment_boundary(c: char) -> bool {
     matches!(
         c,
@@ -345,7 +331,6 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
         let tail = &out[abs..];
         let double_quoted_start = is_preceded_by_quote(out, prefix_start, is_windows, '"');
         let single_quoted_start = is_preceded_by_quote(out, prefix_start, is_windows, '\'');
-        let standalone_start = is_standalone_path_start(out, prefix_start, is_windows);
 
         // Pass 1: Separator-terminated path segment (`C:\Users\John O'Connor\AppData`,
         // `/Users/Jane Doe/Library`, JSON-escaped `C:\\Users\\John Doe\\AppData`).
@@ -371,12 +356,49 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
             // Pass 2a: Double-quoted path ending directly at the username (`"C:\\Users\\John Doe"`).
             Some((idx, '"')) if double_quoted_start && idx > 0 => abs + idx,
             // Pass 2b: Single-quoted path ending directly at the username (`'C:\Users\Test Surname'`,
-            // `'C:\Users\John O'Connor'`, `'C:\Users\alice' and 'D:\Users\Bob Smith'`).
+            // `'C:\Users\D'Élodie Martin'`, `'C:\Users\alice' and 'D:\Users\Bob Smith'`).
             _ if single_quote_end.is_some() => abs + single_quote_end.unwrap(),
-            // Pass 2c: Bare standalone home directory path (`C:\Users\John Doe`, `/Users/Jane Doe`).
-            None if standalone_start && !tail.is_empty() => abs + tail.len(),
-            // Pass 3: Unquoted trailing path fallback — preserve inner apostrophes (`O'Connor`)
-            // while stopping at whitespace, closing quotes, or punctuation.
+            // Pass 2c: Unquoted path ending directly at the username at end-of-string / end-of-line
+            // or Chinese clause punctuation (`failed to open C:\Users\Test Surname`, `无法打开 C:\Users\D'Élodie Martin。`)
+            // without crossing another path (`:` / `\` / `/`) or quotes.
+            None if !tail.is_empty() && !tail.contains('\'') => abs + tail.len(),
+            None if !tail.is_empty() && !single_quoted_start => {
+                // Allow Unicode inner apostrophes (`D'Élodie Martin`) right up to end-of-string.
+                let mut end_rel = tail.len();
+                let mut iter = tail.char_indices().peekable();
+                while let Some((idx, c)) = iter.next() {
+                    if c == '\''
+                        && !iter
+                            .peek()
+                            .is_some_and(|(_, next_c)| next_c.is_alphanumeric())
+                    {
+                        end_rel = idx;
+                        break;
+                    }
+                }
+                abs + end_rel
+            }
+            Some((idx, c))
+                if idx > 0
+                    && !single_quoted_start
+                    && matches!(c, '\r' | '\n' | '，' | '；' | '。') =>
+            {
+                let mut end_rel = idx;
+                let mut iter = tail[..idx].char_indices().peekable();
+                while let Some((ci, ch)) = iter.next() {
+                    if ch == '\''
+                        && !iter
+                            .peek()
+                            .is_some_and(|(_, next_c)| next_c.is_alphanumeric())
+                    {
+                        end_rel = ci;
+                        break;
+                    }
+                }
+                abs + end_rel
+            }
+            // Pass 3: Unquoted trailing path fallback — preserve Unicode inner apostrophes (`O'Connor`,
+            // `D'Élodie`) while stopping at whitespace, closing quotes, or punctuation.
             _ => {
                 let mut end_rel = tail.len();
                 let mut iter = tail.char_indices().peekable();
@@ -694,6 +716,21 @@ mod tests {
                 "failed to open '/Users/Jane O'Neill'",
                 "failed to open '/Users/***'",
                 vec!["Jane", "Neill"],
+            ),
+            (
+                r"failed to open 'C:\Users\D'Élodie Martin'",
+                r"failed to open 'C:\Users\***'",
+                vec!["Élodie", "Martin"],
+            ),
+            (
+                r"failed to open C:\Users\Test Surname",
+                r"failed to open C:\Users\***",
+                vec!["Test", "Surname"],
+            ),
+            (
+                r"无法打开 C:\Users\D'Élodie Martin。",
+                r"无法打开 C:\Users\***。",
+                vec!["Élodie", "Martin"],
             ),
         ];
 

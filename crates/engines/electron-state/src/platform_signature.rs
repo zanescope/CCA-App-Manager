@@ -585,7 +585,8 @@ fn verify_windows_authenticode(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = build_windows_authenticode_ps_script(path);
     let mut cmd = Command::new(powershell_executable());
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    cmd.env_remove("PSModulePath")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
 
@@ -747,9 +748,11 @@ fn normalize_windows_location_key(path_str: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Build a PowerShell `ConstrainedLanguage`-compatible script that queries OS-registered
-/// AppX/Store package metadata (`Get-AppxPackage`) for `expected_package_name` matching
-/// `package_root` AND runs Authenticode verification on `AppxMetadata\CodeIntegrity.cat`.
+/// Build a PowerShell `ConstrainedLanguage`-compatible script that loads Windows PowerShell 5.1's
+/// built-in `Microsoft.PowerShell.Security` and `Appx` modules by explicit system absolute paths
+/// (immune to inherited PowerShell 7 `PSModulePath` `FormatXmlUpdateException`), queries
+/// OS-registered AppX/Store package metadata (`Get-AppxPackage`) for `expected_package_name`
+/// matching `package_root`, AND runs Authenticode verification on `AppxMetadata\CodeIntegrity.cat`.
 pub fn build_windows_store_package_ps_script(
     expected_package_name: &str,
     package_root: &Path,
@@ -761,8 +764,10 @@ pub fn build_windows_store_package_ps_script(
     let escaped_cat = cat_path.replace('\'', "''");
     format!(
         "$ErrorActionPreference = 'Stop'; \
-         Import-Module Microsoft.PowerShell.Security -ErrorAction SilentlyContinue; \
-         Import-Module Appx -ErrorAction SilentlyContinue; \
+         $securityModule = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1'; \
+         $appxModule = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; \
+         Import-Module $securityModule -ErrorAction Stop; \
+         Import-Module $appxModule -ErrorAction Stop; \
          $target = '{escaped_root}'; \
          $targetSlash = $target + '\\'; \
          $pkg = Get-AppxPackage -Name '{escaped_name}' | Where-Object {{ $_.InstallLocation -and ($_.InstallLocation -ieq $target -or $_.InstallLocation -ieq $targetSlash) }} | Select-Object -First 1; \
@@ -946,7 +951,8 @@ fn verify_windows_store_package_provenance(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = build_windows_store_package_ps_script(expected_package_name, package_root);
     let mut cmd = Command::new(powershell_executable());
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    cmd.env_remove("PSModulePath")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
 
@@ -1283,5 +1289,83 @@ mod tests {
             ),
             CodeSignatureStatus::UnsignedOrUnverified
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_and_authenticode_scripts_survive_inherited_ps7_module_path() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let exe = std::env::current_exe().expect("resolve current test binary");
+        let store_script =
+            build_windows_store_package_ps_script("OpenAI.Codex", Path::new(r"C:\Fake\Pkg"));
+        assert!(
+            store_script.contains(r"System32\WindowsPowerShell\v1.0\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1"),
+            "Store probe script must load Microsoft.PowerShell.Security via explicit system path: {store_script}"
+        );
+        assert!(
+            store_script.contains(r"System32\WindowsPowerShell\v1.0\Modules\Appx\Appx.psd1"),
+            "Store probe script must load Appx via explicit system path: {store_script}"
+        );
+        assert!(
+            !store_script.contains("Import-Module Microsoft.PowerShell.Security")
+                && !store_script.contains("Import-Module Appx"),
+            "Store probe script must NEVER import modules by bare name: {store_script}"
+        );
+
+        // Simulate an inherited PowerShell 7 `PSModulePath` containing incompatible/corrupt
+        // manifests for BOTH `Microsoft.PowerShell.Security` and `Appx` that would throw
+        // `FormatXmlUpdateException` / load failure if imported by bare name.
+        let tmp = std::env::temp_dir().join(format!(
+            "cca_ps7_modpath_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fake_sec = tmp.join("Microsoft.PowerShell.Security");
+        let fake_appx = tmp.join("Appx");
+        std::fs::create_dir_all(&fake_sec).unwrap();
+        std::fs::create_dir_all(&fake_appx).unwrap();
+        std::fs::write(
+            fake_sec.join("Microsoft.PowerShell.Security.psd1"),
+            "@{ ModuleVersion = '9.9.9'; FormatsToProcess = @('broken.ps1xml') }",
+        )
+        .unwrap();
+        std::fs::write(fake_sec.join("broken.ps1xml"), "<Configuration><BROKEN").unwrap();
+        std::fs::write(
+            fake_appx.join("Appx.psd1"),
+            "@{ ModuleVersion = '9.9.9'; FormatsToProcess = @('broken.ps1xml') }",
+        )
+        .unwrap();
+        std::fs::write(fake_appx.join("broken.ps1xml"), "<Configuration><BROKEN").unwrap();
+
+        // 1. Even with a poisoned `PSModulePath` explicitly injected into the child process,
+        //    explicit system-path imports of BOTH `Microsoft.PowerShell.Security.psd1` and
+        //    `Appx.psd1` plus Authenticode probing MUST succeed cleanly!
+        let auth_script = build_windows_authenticode_ps_script(&exe);
+        let probe_both = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $appxModule = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; \
+             Import-Module $appxModule -ErrorAction Stop; \
+             {auth_script}"
+        );
+        let out = Command::new(powershell_executable())
+            .env("PSModulePath", &tmp)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &probe_both])
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("spawn powershell with poisoned PSModulePath");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            out.status.success(),
+            "Explicit system module imports must survive poisoned PSModulePath! stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report = parse_authenticode_json(String::from_utf8_lossy(&out.stdout).trim())
+            .expect("parse Authenticode JSON under poisoned PSModulePath");
+        assert!(!report.status.is_empty());
     }
 }

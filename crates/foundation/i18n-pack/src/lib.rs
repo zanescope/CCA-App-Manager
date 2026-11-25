@@ -222,11 +222,204 @@ fn is_pure_lowercase_identifier(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn is_valid_attr_selector_inner(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'-') {
+        return false;
+    }
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b':'))
+    {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return true;
+    }
+    // Expect operator: `=`, `~=`, `|=`, `^=`, `$=`, `*=`
+    if matches!(bytes[i], b'~' | b'|' | b'^' | b'$' | b'*') {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'=' {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    if bytes[i] == b'\'' || bytes[i] == b'"' {
+        let quote = bytes[i];
+        i += 1;
+        let mut closed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote {
+                i += 1;
+                closed = true;
+                break;
+            }
+            i += 1;
+        }
+        if !closed {
+            return false;
+        }
+    } else {
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            if matches!(
+                bytes[i],
+                b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'\'' | b'"'
+            ) {
+                return false;
+            }
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return true;
+    }
+    // Optional CSS case-sensitivity flag (`i` or `s`)
+    i + 1 == bytes.len() && matches!(bytes[i], b'i' | b'I' | b's' | b'S')
+}
+
+/// Conservative CSS selector syntax validator used by `lint_pack` and Antigravity's runtime
+/// renderer so malformed external `contentSkipSelectors` are rejected early before reaching
+/// browser DOM `Element.closest(...)`.
+pub fn is_valid_css_selector(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 256 {
+        return false;
+    }
+    if s.chars()
+        .any(|c| c.is_control() || matches!(c, '{' | '}' | ';' | '@' | '\\'))
+    {
+        return false;
+    }
+    if s.starts_with(',')
+        || s.ends_with(',')
+        || s.starts_with('>')
+        || s.ends_with('>')
+        || s.starts_with('+')
+        || s.ends_with('+')
+        || s.starts_with('~')
+        || s.ends_with('~')
+        || s.ends_with('.')
+        || s.ends_with('#')
+        || s.ends_with(':')
+        || s.contains(":::")
+        || s.contains(",,")
+        || s.contains(">>")
+        || s.contains("++")
+        || s.contains("~~")
+        || s.contains("[]")
+        || s.contains("()")
+    {
+        return false;
+    }
+
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' | b'"' => {
+                // Quotes are only legal inside attribute selectors `[...]`
+                return false;
+            }
+            b'.' | b'#' => {
+                let Some(&next) = bytes.get(i + 1) else {
+                    return false;
+                };
+                if !(next.is_ascii_alphabetic() || next == b'_' || next == b'-' || !next.is_ascii())
+                {
+                    return false;
+                }
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+                i += 1;
+            }
+            b'[' => {
+                let start = i + 1;
+                i += 1;
+                let mut inner_quote: Option<u8> = None;
+                let mut found_end = None;
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if let Some(q) = inner_quote {
+                        if c == q {
+                            inner_quote = None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if c == b'\'' || c == b'"' {
+                        inner_quote = Some(c);
+                    } else if c == b'[' {
+                        return false;
+                    } else if c == b']' {
+                        found_end = Some(i);
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                let Some(end) = found_end else {
+                    return false;
+                };
+                if inner_quote.is_some() || !is_valid_attr_selector_inner(&s[start..end]) {
+                    return false;
+                }
+            }
+            b']' => return false,
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if paren_depth != 0 {
+        return false;
+    }
+    // Reject empty selector segments separated by commas, e.g. `div, , span`
+    s.split(',').all(|part| !part.trim().is_empty())
+}
+
 /// Automated quality gate for localization packs:
 /// - Duplicate keys / conflicting translations within the same scope
 /// - Empty source or target strings
 /// - Placeholder conservation (`%s`, `{0}`, `{{var}}`, `${expr}`)
 /// - Protected structural JS literal guard for `static_js: true` entries
+/// - Valid CSS selector syntax for `contentSkipSelectors`
 pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
     let mut issues = Vec::new();
     let mut seen_keys = HashSet::new();
@@ -238,6 +431,16 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
             entry_key: "<manifest>".into(),
             message: format!("unsupported schemaVersion {}", pack.schema_version),
         });
+    }
+
+    for (idx, selector) in pack.content_skip_selectors.iter().enumerate() {
+        if !is_valid_css_selector(selector) {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: format!("<contentSkipSelectors[{idx}]>"),
+                message: format!("invalid CSS selector in contentSkipSelectors: '{selector}'"),
+            });
+        }
     }
 
     for entry in &pack.entries {
@@ -646,5 +849,45 @@ mod tests {
         assert!(matches!(err, PackError::Sha256Mismatch { .. }));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linter_validates_content_skip_selectors_and_rejects_malformed_css() {
+        for valid in [
+            "pre",
+            ".chat-message",
+            "[data-testid='user-input-step']",
+            "[data-testid*='planner-response-text']",
+            "[contenteditable]:not([contenteditable='false'])",
+            "div > p, span + code",
+        ] {
+            assert!(
+                is_valid_css_selector(valid),
+                "expected valid CSS selector to pass: {valid}"
+            );
+        }
+        for invalid in [
+            "",
+            "   ",
+            "div[broken",
+            "[data-x='unclosed]",
+            ":::bad",
+            "div, , span",
+            "div:not(",
+            "div..bad",
+            ".foo,",
+        ] {
+            assert!(
+                !is_valid_css_selector(invalid),
+                "expected malformed CSS selector to fail: {invalid}"
+            );
+        }
+
+        let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+        pack.content_skip_selectors.push("div[broken".into());
+        let report = lint_pack(&pack);
+        assert!(!report.ok);
+        assert_eq!(report.error_count, 1);
+        assert!(report.issues[0].message.contains("invalid CSS selector"));
     }
 }

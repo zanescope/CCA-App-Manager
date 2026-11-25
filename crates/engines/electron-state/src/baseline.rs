@@ -432,10 +432,12 @@ pub(crate) fn discover_macos_bundle_sync_targets(
     let info = contents.join("Info.plist");
     reject_linked_members(&bundle_root, &info)?;
     let info_bytes = fs::read(&info)?;
-    if asar_core::integrity::plist_integrity_entries(&info_bytes)?.is_none() {
-        return Ok(None);
-    }
+    let has_plist_integrity = asar_core::integrity::plist_integrity_entries(&info_bytes)?.is_some();
 
+    // ALWAYS inspect `Electron Framework` BEFORE returning early when `Info.plist` omits
+    // `ElectronAsarIntegrity`! Otherwise an `.app` whose `Info.plist` lacks the key while its
+    // `Electron Framework` carries an active 66-byte `IntegrityDictionaryDigestSlot` would bypass
+    // protection on both initial and idempotent runs.
     let fw = contents
         .join("Frameworks")
         .join("Electron Framework.framework")
@@ -461,13 +463,24 @@ pub(crate) fn discover_macos_bundle_sync_targets(
         (MacosBundleSyncMode::Disabled, _) => None,
         (MacosBundleSyncMode::PlistOnly, Some((_, slot_count))) => {
             return Err(InstallStateError::ValidationFailed(format!(
-                "检测到 macOS Electron Framework 启用了活动 IntegrityDictionaryDigestSlot（共 {slot_count} 处）；当前应用采用纯 ASAR 模式，不修改框架二进制，仅更新 Info.plist 将导致应用完整性摘要不一致，已拒绝写入。"
+                "检测到 macOS Electron Framework 启用了活动 IntegrityDictionaryDigestSlot（共 {slot_count} 处）；当前应用采用纯 ASAR 模式，不修改框架二进制，继续写入或认定已汉化将导致应用完整性摘要不一致，已拒绝操作。"
             )));
         }
         (MacosBundleSyncMode::PlistOnly, None) => None,
-        (MacosBundleSyncMode::PlistAndFramework, Some((fw_path, _))) => Some(fw_path),
+        (MacosBundleSyncMode::PlistAndFramework, Some((fw_path, slot_count))) => {
+            if !has_plist_integrity {
+                return Err(InstallStateError::ValidationFailed(format!(
+                    "检测到 macOS Electron Framework 启用了活动 IntegrityDictionaryDigestSlot（共 {slot_count} 处），但 Contents/Info.plist 缺少 ElectronAsarIntegrity，应用包完整性元数据不一致，已拒绝操作。"
+                )));
+            }
+            Some(fw_path)
+        }
         (MacosBundleSyncMode::PlistAndFramework, None) => None,
     };
+
+    if !has_plist_integrity {
+        return Ok(None);
+    }
 
     Ok(Some(MacosBundleSyncTargets {
         bundle_root,
@@ -605,6 +618,19 @@ pub fn classify_install_baseline(
     backups_dir: &Path,
     sig_verifier: &dyn SignatureVerifier,
 ) -> Result<BaselineClassification> {
+    classify_install_baseline_with_verified_blockmap(target, backups_dir, sig_verifier, None)
+}
+
+/// Same as `classify_install_baseline`, optionally supplying a caller-verified read-only Store
+/// `AppxBlockMap.xml` `(blockmap_root, xml)` fallback (e.g. when inspecting a legacy `287e3b8`
+/// Store clone whose `AppxBlockMap.xml` was verified byte-for-byte against a live official Store
+/// package without writing `store-provenance.json` during read-only scans).
+pub fn classify_install_baseline_with_verified_blockmap(
+    target: &InstallTargetFiles,
+    backups_dir: &Path,
+    sig_verifier: &dyn SignatureVerifier,
+    fallback_verified_blockmap: Option<(&Path, &str)>,
+) -> Result<BaselineClassification> {
     let active_backup = load_active_backup(backups_dir)?;
     let sig_status =
         sig_verifier.verify_installation(&target.install_root, target.exe_path.as_deref());
@@ -692,7 +718,8 @@ pub fn classify_install_baseline(
     };
     let trusted_bm_ref = trusted_store_blockmap
         .as_ref()
-        .map(|(root, xml)| (root.as_path(), xml.as_str()));
+        .map(|(root, xml)| (root.as_path(), xml.as_str()))
+        .or(fallback_verified_blockmap);
 
     if let Err(e) = parsed_primary
         .verify_unpacked_sidecar_with_trusted_blockmap(&target.primary_asar, trusted_bm_ref)

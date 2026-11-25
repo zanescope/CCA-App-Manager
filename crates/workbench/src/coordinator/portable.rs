@@ -748,33 +748,25 @@ impl OperationCoordinator {
         Ok((validated, verified_store_blockmap))
     }
 
-    /// Safely backfill `<shared_state>/<root_id>/store-provenance.json` for a legacy (pre-provenance,
-    /// e.g. `287e3b8`) Store portable clone that has a copied `AppxBlockMap.xml` on disk but no
-    /// out-of-band provenance record yet.
-    ///
-    /// Strictly refuses to trust the local `AppxBlockMap.xml` on its own: ONLY writes provenance
-    /// when a live, package-level verified official Store `OpenAI.Codex` package on this machine
-    /// has a byte-for-byte SHA-256 identical `AppxBlockMap.xml`!
-    pub(super) fn try_backfill_legacy_store_provenance_under_lock(
+    /// Strictly read-only search for a live, package-level verified official Windows Store
+    /// `OpenAI.Codex` package whose `AppxBlockMap.xml` matches `install_root/AppxBlockMap.xml`
+    /// byte-for-byte. Searches BOTH `PathGuard` read-only roots AND direct OS Store roots
+    /// (`adapter_codex::discover_codex_msix_store_roots()`) so a default portable copy never
+    /// shadows the live official Store package. Performs ZERO disk writes.
+    pub(super) fn find_verified_matching_store_blockmap_readonly(
         &self,
-        lock: &TargetLockGuard,
-        target: &InstallTargetFiles,
+        install_root: &Path,
         sig_verifier: &dyn SignatureVerifier,
-    ) -> Result<bool, String> {
-        if target.app != "codex" {
-            return Ok(false);
-        }
-        let prov_path =
-            electron_state::store_provenance_path_for_state_dir(lock.install_state_dir());
-        if prov_path.exists() {
-            return Ok(false);
-        }
-        let local_bm = target.install_root.join("AppxBlockMap.xml");
+    ) -> Result<Option<(PathBuf, String, String, String)>, String> {
+        let local_bm = install_root.join("AppxBlockMap.xml");
         if !local_bm.is_file() || is_symlink_or_reparse(&local_bm).unwrap_or(true) {
-            return Ok(false);
+            return Ok(None);
         }
         let local_bm_bytes = fs::read(&local_bm).map_err(|e| e.to_string())?;
         let local_bm_sha = sha256_hex(&local_bm_bytes);
+        let Ok(local_bm_xml) = String::from_utf8(local_bm_bytes) else {
+            return Ok(None);
+        };
 
         let mut candidate_store_roots: Vec<PathBuf> = Vec::new();
         let mut push_candidate = |p: PathBuf| {
@@ -787,11 +779,8 @@ impl OperationCoordinator {
                 push_candidate(det.path);
             }
         }
-        if let Some(host_store_root) = adapter_codex::detect_codex_installation()
-            .install_root
-            .filter(|_| adapter_codex::detect_codex_installation().install_kind == "msix-store")
-        {
-            push_candidate(PathBuf::from(host_store_root));
+        for store_root in adapter_codex::discover_codex_msix_store_roots() {
+            push_candidate(store_root);
         }
 
         let default_verifier = self.signature_verifier_for("codex");
@@ -836,20 +825,54 @@ impl OperationCoordinator {
                 continue;
             };
             if sha256_hex(&store_bm_bytes).eq_ignore_ascii_case(&local_bm_sha) {
-                let record = electron_state::StoreProvenanceRecord {
-                    schema_version: 1,
-                    root_id: lock.root_id().to_string(),
-                    app: "codex".into(),
-                    source_root: canonical_store.display().to_string(),
-                    blockmap_sha256: local_bm_sha,
-                    verified_publisher: publisher,
-                    recorded_at: chrono::Utc::now().to_rfc3339(),
-                };
-                electron_state::write_store_provenance(lock, &record).map_err(|e| e.to_string())?;
-                return Ok(true);
+                return Ok(Some((
+                    canonical_store,
+                    local_bm_xml,
+                    local_bm_sha,
+                    publisher,
+                )));
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// Safely backfill `<shared_state>/<root_id>/store-provenance.json` for a legacy (pre-provenance,
+    /// e.g. `287e3b8`) Store portable clone that has a copied `AppxBlockMap.xml` on disk but no
+    /// out-of-band provenance record yet.
+    ///
+    /// Strictly refuses to trust the local `AppxBlockMap.xml` on its own: ONLY writes provenance
+    /// when a live, package-level verified official Store `OpenAI.Codex` package on this machine
+    /// has a byte-for-byte SHA-256 identical `AppxBlockMap.xml`!
+    pub(super) fn try_backfill_legacy_store_provenance_under_lock(
+        &self,
+        lock: &TargetLockGuard,
+        target: &InstallTargetFiles,
+        sig_verifier: &dyn SignatureVerifier,
+    ) -> Result<bool, String> {
+        if target.app != "codex" {
+            return Ok(false);
+        }
+        let prov_path =
+            electron_state::store_provenance_path_for_state_dir(lock.install_state_dir());
+        if prov_path.exists() {
+            return Ok(false);
+        }
+        let Some((canonical_store, _, local_bm_sha, publisher)) = self
+            .find_verified_matching_store_blockmap_readonly(&target.install_root, sig_verifier)?
+        else {
+            return Ok(false);
+        };
+        let record = electron_state::StoreProvenanceRecord {
+            schema_version: 1,
+            root_id: lock.root_id().to_string(),
+            app: "codex".into(),
+            source_root: canonical_store.display().to_string(),
+            blockmap_sha256: local_bm_sha,
+            verified_publisher: publisher,
+            recorded_at: chrono::Utc::now().to_rfc3339(),
+        };
+        electron_state::write_store_provenance(lock, &record).map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// Clone a read-only Windows MSIX / Store (or standard) Codex installation into a

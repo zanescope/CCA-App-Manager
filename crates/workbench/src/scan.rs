@@ -251,6 +251,12 @@ fn scan_results(
     )
     .filter(|_| codex.install_kind == "portable");
 
+    let originally_detected_msix_root = if codex.install_kind == "msix-store" {
+        codex.install_root.as_deref().map(PathBuf::from)
+    } else {
+        None
+    };
+
     let selected_custom = persisted_codex_targets
         .iter()
         .rev()
@@ -377,6 +383,22 @@ fn scan_results(
                 read_only: false,
             });
             all_targets.push(custom);
+        }
+    }
+    if let Some(msix_root) = originally_detected_msix_root {
+        let p = tx_engine::checked_path(&msix_root)
+            .unwrap_or_else(|_| msix_root.clone())
+            .to_string_lossy()
+            .replace('\\', "/");
+        #[cfg(windows)]
+        let p = p.to_ascii_lowercase();
+        let key = format!("codex::{p}");
+        if seen_roots.insert(key) {
+            roots.push(crate::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: msix_root,
+                read_only: true,
+            });
         }
     }
 

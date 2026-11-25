@@ -1275,3 +1275,192 @@ fn m23_macos_antigravity_idempotent_relocalize_rejects_restored_active_framework
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn m23_macos_antigravity_without_plist_integrity_still_rejects_active_framework_slot_initial_and_idempotent(
+) {
+    use asar_core::{compute_macos_integrity_dictionary_digest, ELECTRON_37_MACOS_SENTINEL};
+
+    let build_no_integrity_plist = || {
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.antigravity.desktop</string>
+</dict>
+</plist>
+"#
+        .to_vec()
+    };
+    let build_active_fw = |header_hash: &str| {
+        let mut expected_map = std::collections::BTreeMap::new();
+        expected_map.insert(
+            "Resources/app.asar".to_string(),
+            ("SHA256".to_string(), header_hash.to_string()),
+        );
+        let digest = compute_macos_integrity_dictionary_digest(&expected_map);
+        let mut fw = b"FAKE-MACHO-HEADER".to_vec();
+        fw.extend_from_slice(ELECTRON_37_MACOS_SENTINEL.as_bytes());
+        fw.push(1); // used = 1
+        fw.push(1); // version = 1
+        fw.extend_from_slice(&digest);
+        fw.extend_from_slice(b"TAIL");
+        fw
+    };
+
+    let base = temp_case_dir("macos_ag_no_plist_active_fw");
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+
+    // Case 1: Fresh macOS Antigravity.app WITHOUT `ElectronAsarIntegrity` in `Info.plist`,
+    //         but WITH an active 66-byte `IntegrityDictionaryDigestSlot` in `Electron Framework`:
+    //         initial localize MUST reject BEFORE any write and preserve cache!
+    {
+        let ag_app = base.join("case1").join("Antigravity.app");
+        let ag_primary = ag_app.join("Contents/Resources/app.asar");
+        let ag_plist = ag_app.join("Contents/Info.plist");
+        let ag_fw = ag_app
+            .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
+        let user_data = base.join("case1").join("user_data");
+        let cache_dir = user_data.join("Cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let cache_file = cache_dir.join("case1_survive.bin");
+        fs::write(&cache_file, b"KEEP-ME").unwrap();
+
+        let mut ab = AsarFixtureBuilder::new();
+        ab.with_package_version("antigravity", "0.9.9")
+            .add_text("dist/preload.js", "window.__ag = true;\n");
+        let h1 = ab.write_to_disk(&ag_primary).unwrap();
+        fs::create_dir_all(ag_plist.parent().unwrap()).unwrap();
+        fs::write(&ag_plist, build_no_integrity_plist()).unwrap();
+        fs::create_dir_all(ag_fw.parent().unwrap()).unwrap();
+        fs::write(&ag_fw, build_active_fw(&h1)).unwrap();
+
+        let ag_target = InstallTargetFiles {
+            app: "antigravity".into(),
+            install_root: ag_app.clone(),
+            primary_asar: ag_primary,
+            secondary_asar: None,
+            exe_path: None,
+            explicit_app_version: None,
+        };
+        let guard = PathGuard::empty();
+        guard.allow_root(&base).unwrap();
+        guard
+            .set_detected_installations(vec![ag_target.clone()])
+            .unwrap();
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(base.join("case1").join("shared")),
+            guard,
+            AuditStore::open(base.join("case1").join("audit.jsonl")),
+            "community",
+        );
+        let orig_snap = snapshot_dir_sha256(&ag_app, false).unwrap();
+        let err = coord
+            .execute_guarded_antigravity_localize(
+                &ag_target,
+                &AntigravityLocalizeOptions {
+                    clear_caches: true,
+                    cache_data_roots: Some(vec![user_data]),
+                    ..AntigravityLocalizeOptions::default()
+                },
+                "tx-no-plist-init-reject",
+                &sig,
+                &stopped,
+                CrashPoint::None,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("IntegrityDictionaryDigestSlot") || err.contains("纯 ASAR"),
+            "initial localize without Info.plist ElectronAsarIntegrity must still reject active Framework slot, got: {err}"
+        );
+        assert_eq!(orig_snap, snapshot_dir_sha256(&ag_app, false).unwrap());
+        assert!(cache_file.is_file());
+    }
+
+    // Case 2: macOS Antigravity.app WITHOUT `ElectronAsarIntegrity` in `Info.plist` succeeds
+    //         initially (no active slot), then a repair swaps in an `Electron Framework` with an
+    //         active slot -> idempotent re-localize MUST reject and preserve cache!
+    {
+        let ag_app = base.join("case2").join("Antigravity.app");
+        let ag_primary = ag_app.join("Contents/Resources/app.asar");
+        let ag_plist = ag_app.join("Contents/Info.plist");
+        let ag_fw = ag_app
+            .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
+        let user_data = base.join("case2").join("user_data");
+        let cache_dir = user_data.join("Cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let mut ab = AsarFixtureBuilder::new();
+        ab.with_package_version("antigravity", "0.9.9")
+            .add_text("dist/preload.js", "window.__ag = true;\n");
+        let h1 = ab.write_to_disk(&ag_primary).unwrap();
+        fs::create_dir_all(ag_plist.parent().unwrap()).unwrap();
+        fs::write(&ag_plist, build_no_integrity_plist()).unwrap();
+        fs::create_dir_all(ag_fw.parent().unwrap()).unwrap();
+        fs::write(&ag_fw, b"NO-ACTIVE-SLOT").unwrap();
+
+        let ag_target = InstallTargetFiles {
+            app: "antigravity".into(),
+            install_root: ag_app.clone(),
+            primary_asar: ag_primary,
+            secondary_asar: None,
+            exe_path: None,
+            explicit_app_version: None,
+        };
+        let guard = PathGuard::empty();
+        guard.allow_root(&base).unwrap();
+        guard
+            .set_detected_installations(vec![ag_target.clone()])
+            .unwrap();
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(base.join("case2").join("shared")),
+            guard,
+            AuditStore::open(base.join("case2").join("audit.jsonl")),
+            "community",
+        );
+
+        coord
+            .execute_guarded_antigravity_localize(
+                &ag_target,
+                &AntigravityLocalizeOptions {
+                    clear_caches: false,
+                    cache_data_roots: Some(vec![user_data.clone()]),
+                    ..AntigravityLocalizeOptions::default()
+                },
+                "tx-no-plist-init-ok",
+                &sig,
+                &stopped,
+                CrashPoint::None,
+            )
+            .unwrap();
+
+        fs::write(&ag_fw, build_active_fw(&h1)).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        let cache_file = cache_dir.join("case2_survive.bin");
+        fs::write(&cache_file, b"KEEP-ME-IDEMP").unwrap();
+
+        let err = coord
+            .execute_guarded_antigravity_localize(
+                &ag_target,
+                &AntigravityLocalizeOptions {
+                    clear_caches: true,
+                    cache_data_roots: Some(vec![user_data]),
+                    ..AntigravityLocalizeOptions::default()
+                },
+                "tx-no-plist-idemp-reject",
+                &sig,
+                &stopped,
+                CrashPoint::None,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("IntegrityDictionaryDigestSlot") || err.contains("纯 ASAR"),
+            "idempotent relocalize without Info.plist ElectronAsarIntegrity must still reject active Framework slot, got: {err}"
+        );
+        assert!(cache_file.is_file());
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

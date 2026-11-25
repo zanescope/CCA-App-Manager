@@ -3718,9 +3718,199 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_backfills_provenance_from_verified_store_
         .shared_state
         .install_dir_for(&legacy_clone)
         .unwrap();
+    let prov_path = electron_state::store_provenance_path_for_state_dir(&with_store_state);
     assert!(
-        electron_state::store_provenance_path_for_state_dir(&with_store_state).is_file(),
+        prov_path.is_file(),
         "verified live Store match must backfill out-of-band store-provenance.json"
+    );
+
+    // Case C: Simulate a `287e3b8` localized Store clone that already has an original backup set
+    //         but lacks `store-provenance.json`:
+    //         1) Read-only `has_compatible_backup` MUST return `Ok(true)` WITHOUT writing provenance
+    //            so the desktop UI Restore button stays enabled!
+    //         2) `execute_guarded_codex_restore` MUST transparently backfill `store-provenance.json`
+    //            and restore `app.asar` byte-identically to the original Store package!
+    fs::remove_file(&prov_path).unwrap();
+    assert!(!prov_path.exists());
+    let has_backup = coord_with_store
+        .has_compatible_backup(&target, &ConservativeDefaultSignatureVerifier)
+        .unwrap();
+    assert!(
+        has_backup,
+        "read-only has_compatible_backup MUST return true for legacy 287e3b8 Store clone with matching live Store package"
+    );
+    assert!(
+        !prov_path.exists(),
+        "read-only has_compatible_backup MUST NOT write store-provenance.json"
+    );
+    let orig_store_asar = fs::read(msix_app.join("resources").join("app.asar")).unwrap();
+    coord_with_store
+        .execute_guarded_codex_restore(
+            &target,
+            "tx-legacy-restore-backfill",
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            electron_state::CrashPoint::None,
+        )
+        .unwrap();
+    assert!(
+        prov_path.is_file(),
+        "execute_guarded_codex_restore MUST backfill store-provenance.json for legacy 287e3b8 Store clone"
+    );
+    assert_eq!(
+        fs::read(&target.primary_asar).unwrap(),
+        orig_store_asar,
+        "restored legacy 287e3b8 Store clone app.asar must match original Store app.asar byte-for-byte"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m2_2h_p2_install_root_terminal_wal_audit_replay_holds_finishing_quit_block() {
+    let base = fresh_base("m2_2h_install_wal_finishing_guard");
+    let portable_dir = base.join("codex-portable");
+    let codex_home = base.join("codex-home");
+    fs::create_dir_all(portable_dir.join("resources")).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
+
+    let mut b = AsarFixtureBuilder::new();
+    b.with_package_version("openai-codex-electron", "1.5.0")
+        .add_text("dist/main.js", VALID_CODEX_MAIN_JS);
+    let h = b
+        .write_to_disk(&portable_dir.join("resources").join("app.asar"))
+        .unwrap();
+    fs::write(
+        portable_dir.join("ChatGPT.exe"),
+        build_synthetic_electron_exe(&[("app.asar", &h)]),
+    )
+    .unwrap();
+    fs::write(
+        portable_dir.join("resources").join("codex.exe"),
+        b"BUNDLED-CLI",
+    )
+    .unwrap();
+
+    let target = electron_state::InstallTargetFiles {
+        app: "codex".into(),
+        install_root: portable_dir.clone(),
+        primary_asar: portable_dir.join("resources").join("app.asar"),
+        secondary_asar: None,
+        exe_path: Some(portable_dir.join("ChatGPT.exe")),
+        explicit_app_version: None,
+    };
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    guard
+        .set_scan(
+            vec![workbench::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: portable_dir.clone(),
+                read_only: false,
+            }],
+            vec![target.clone()],
+        )
+        .unwrap();
+
+    let shared_root = SharedStateRoot::with_base_dir(base.join("shared"));
+    let coord = OperationCoordinator::new(
+        shared_root.clone(),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(codex_home.join("config.toml"));
+    let stopped = StaticProbe(vec![]);
+
+    // 1. Crash localize right AFTER commit and BEFORE audit persistence, leaving a terminal
+    //    `Committed` WAL with `audit_committed == false` on the install root!
+    let crash = coord
+        .execute_guarded_codex_localize(
+            &target,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-crash-before-audit",
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            electron_state::CrashPoint::AfterTerminalBeforeAudit,
+        )
+        .unwrap_err();
+    assert!(crash.contains("AfterTerminalBeforeAudit"));
+
+    let (_, install_state_dir) = shared_root.install_dir_for(&portable_dir).unwrap();
+    let pending = tx_engine::discover_pending_journals_readonly(&install_state_dir).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, tx_engine::TxState::Committed);
+    assert!(!pending[0].audit_committed);
+
+    // 2. Attach phase observer and run the next localize attempt: install-root terminal WAL
+    //    finalization MUST arm `OperationPhase::Finishing` + `QuitPolicy::Block` while
+    //    `audit_committed` is still `false`, and only release AFTER the journal is finalized!
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+        Option<String>,
+        workbench::OperationPhase,
+        bool,
+        Vec<(tx_engine::TxState, bool)>,
+    )>::new()));
+    let obs_clone = std::sync::Arc::clone(&observed);
+    let state_for_obs = install_state_dir.clone();
+    coord.operation_tracker.set_phase_observer(Some(
+        move |snap: &workbench::ActiveOperationSnapshot, policy: &workbench::QuitPolicy| {
+            let wal_summary = tx_engine::discover_pending_journals_readonly(&state_for_obs)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|j| (j.state, j.audit_committed))
+                .collect();
+            let is_blocked = matches!(policy, workbench::QuitPolicy::Block { .. });
+            obs_clone.lock().unwrap().push((
+                snap.operation_kind.clone(),
+                snap.phase,
+                is_blocked,
+                wal_summary,
+            ));
+        },
+    ));
+
+    coord
+        .execute_guarded_codex_localize(
+            &target,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-replay-install-audit",
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            electron_state::CrashPoint::None,
+        )
+        .unwrap();
+    coord
+        .operation_tracker
+        .set_phase_observer::<fn(&workbench::ActiveOperationSnapshot, &workbench::QuitPolicy)>(
+            None,
+        );
+
+    let events = observed.lock().unwrap();
+    let enter_idx = events
+        .iter()
+        .position(|(kind, phase, blocked, wal)| {
+            kind.as_deref() == Some("codex-install-wal-finalize")
+                && *phase == workbench::OperationPhase::Finishing
+                && *blocked
+                && wal.contains(&(tx_engine::TxState::Committed, false))
+        })
+        .expect("install-root terminal WAL finalization MUST arm OperationPhase::Finishing + QuitPolicy::Block BEFORE audit replay completes");
+    let after_exit = events
+        .iter()
+        .skip(enter_idx + 1)
+        .find(|(kind, _, _, _)| kind.as_deref() != Some("codex-install-wal-finalize"))
+        .expect("install-root WAL finalization guard must exit after finalization completes");
+    assert!(
+        after_exit.3.is_empty(),
+        "QuitPolicy::Block for install-root terminal WAL finalization must stay held until pending journal clears, observed: {:?}",
+        *events
+    );
+    assert!(
+        tx_engine::discover_pending_journals_readonly(&install_state_dir)
+            .unwrap()
+            .is_empty()
     );
 
     let _ = fs::remove_dir_all(&base);
