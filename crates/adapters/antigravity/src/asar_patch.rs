@@ -703,10 +703,66 @@ struct MainPreloadScan {
     saw_unresolvable: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainCallKind {
+    Other,
+    ReflectivePropWrite,
+    ObjectAssign,
+}
+
+#[derive(Debug, Clone)]
+enum MainScanDelim {
+    Brace {
+        binding_name: Option<String>,
+        saw_preload: bool,
+        saw_spread_after_preload: bool,
+        spread_count: usize,
+        spread_hits_preload_container: bool,
+    },
+    Bracket,
+    Paren {
+        call_kind: MainCallKind,
+        touched_preload_container: bool,
+    },
+}
+
+fn mark_enclosing_preload_container(
+    stack: &mut [MainScanDelim],
+    containers: &mut std::collections::HashSet<String>,
+) {
+    for frame in stack.iter_mut() {
+        match frame {
+            MainScanDelim::Brace {
+                binding_name,
+                saw_preload,
+                ..
+            } => {
+                *saw_preload = true;
+                if let Some(name) = binding_name {
+                    containers.insert(name.clone());
+                }
+            }
+            MainScanDelim::Paren {
+                call_kind: MainCallKind::ObjectAssign,
+                touched_preload_container,
+            } => {
+                *touched_preload_container = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadScan {
     let bytes = source.as_bytes();
     let mut i = 0usize;
     let mut prev_non_ws: Option<u8> = None;
+    let mut last_ident: Option<String> = None;
+    let mut prev_ident: Option<String> = None;
+    let mut last_ident_before_sep: Option<String> = None;
+    let mut stack: Vec<MainScanDelim> = Vec::new();
+    let mut containers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    containers.insert("webPreferences".to_string());
     let mut scan = MainPreloadScan {
         resolved_targets: Vec::new(),
         saw_unresolvable: false,
@@ -733,8 +789,45 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
             i = (i + 2).min(bytes.len());
             continue;
         }
-        // Quoted key (`"preload": ...` / `'preload': ...`) or bracket property assignment
-        // (`opts["preload"] = ...`, `Reflect.set(opts, "preload", ...)`, `Object.defineProperty(opts, "preload", ...)`)
+        // Object spread `...expr`: if inside an object literal that defines `preload`, is bound
+        // to `webPreferences`, or spreads a known preload container alongside another spread,
+        // flag ambiguity so merged overrides can never silently shadow a default `preload`!
+        if b == b'.' && i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
+            let rhs_start = i + 3;
+            let rhs_end = find_js_expr_end(bytes, rhs_start);
+            let spread_expr = &source[rhs_start..rhs_end];
+            if let Some(MainScanDelim::Brace {
+                binding_name,
+                saw_preload,
+                saw_spread_after_preload,
+                spread_count,
+                spread_hits_preload_container,
+            }) = stack.last_mut()
+            {
+                *spread_count += 1;
+                if *saw_preload {
+                    *saw_spread_after_preload = true;
+                }
+                if binding_name.as_deref() == Some("webPreferences") {
+                    scan.saw_unresolvable = true;
+                }
+                if containers.iter().any(|name| {
+                    spread_expr
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                        .any(|tok| tok == name)
+                }) {
+                    *spread_hits_preload_container = true;
+                    if let Some(bound) = binding_name.as_ref() {
+                        containers.insert(bound.clone());
+                    }
+                }
+            }
+            i += 3;
+            prev_non_ws = Some(b'.');
+            continue;
+        }
+        // Quoted key (`"preload": ...` / `'preload': ...`), bracket property assignment
+        // (`opts["preload"] = ...`), or reflective write ONLY inside `defineProperty(...)` / `Reflect.set(...)`.
         if b == b'\'' || b == b'"' || b == b'`' {
             let q = b;
             let start = i;
@@ -757,6 +850,7 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
                     j += 1;
                 }
                 if bytes.get(j) == Some(&b':') && bytes.get(j + 1) != Some(&b':') {
+                    mark_enclosing_preload_container(&mut stack, &mut containers);
                     let rhs_start = j + 1;
                     let rhs_end = find_js_expr_end(bytes, rhs_start);
                     record_preload_rhs(&source[rhs_start..rhs_end], main_dir, &mut scan);
@@ -790,9 +884,19 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
                         continue;
                     }
                 }
-                if prev_non_ws == Some(b',') && bytes.get(j) == Some(&b',') {
-                    // Reflective property mutation (`Object.defineProperty(opts, "preload", ...)` /
-                    // `Reflect.set(opts, "preload", ...)`): refuse to guess final runtime preload.
+                // ONLY treat `"preload"` as a reflective property write when inside
+                // `Object.defineProperty(...)` / `Reflect.set(...)` (including nested wrappers
+                // such as `String("preload")`) — NEVER in ordinary arrays like
+                // `["main", "preload", "renderer"]`!
+                if stack.iter().any(|frame| {
+                    matches!(
+                        frame,
+                        MainScanDelim::Paren {
+                            call_kind: MainCallKind::ReflectivePropWrite,
+                            ..
+                        }
+                    )
+                }) {
                     scan.saw_unresolvable = true;
                 }
             }
@@ -808,6 +912,17 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
                 i += 1;
             }
             let ident = &source[start..i];
+            if containers.contains(ident) {
+                for frame in stack.iter_mut() {
+                    if let MainScanDelim::Paren {
+                        call_kind: MainCallKind::ObjectAssign,
+                        touched_preload_container,
+                    } = frame
+                    {
+                        *touched_preload_container = true;
+                    }
+                }
+            }
             if ident == "preload" {
                 let mut j = i;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -817,6 +932,7 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
                     && bytes.get(j) == Some(&b':')
                     && bytes.get(j + 1) != Some(&b':')
                 {
+                    mark_enclosing_preload_container(&mut stack, &mut containers);
                     let rhs_start = j + 1;
                     let rhs_end = find_js_expr_end(bytes, rhs_start);
                     record_preload_rhs(&source[rhs_start..rhs_end], main_dir, &mut scan);
@@ -827,8 +943,6 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
                 if prev_non_ws == Some(b'.') {
                     if bytes.get(j) == Some(&b'=') && !matches!(bytes.get(j + 1), Some(b'=' | b'>'))
                     {
-                        // Subsequent assignment (`webPreferences.preload = ...`): record its target
-                        // so any reassignment to a different or dynamic preload triggers ambiguity!
                         let rhs_start = j + 1;
                         let rhs_end = find_js_expr_end(bytes, rhs_start);
                         record_preload_rhs(&source[rhs_start..rhs_end], main_dir, &mut scan);
@@ -850,13 +964,90 @@ fn scan_main_js_preload_references(source: &str, main_dir: &str) -> MainPreloadS
                 }
                 if matches!(prev_non_ws, Some(b'{' | b','))
                     && matches!(bytes.get(j), Some(b',' | b'}'))
+                    && matches!(stack.last(), Some(MainScanDelim::Brace { .. }))
                 {
-                    // ES6 shorthand `{ preload }`: cannot statically guarantee single target.
                     scan.saw_unresolvable = true;
                 }
             }
+            prev_ident = last_ident.take();
+            last_ident = Some(ident.to_string());
             prev_non_ws = Some(b'a');
             continue;
+        }
+        match b {
+            b'=' | b':' => {
+                last_ident_before_sep = last_ident.clone();
+            }
+            b'{' => {
+                let binding_name = if matches!(prev_non_ws, Some(b'=' | b':')) {
+                    last_ident_before_sep.clone()
+                } else {
+                    None
+                };
+                stack.push(MainScanDelim::Brace {
+                    binding_name,
+                    saw_preload: false,
+                    saw_spread_after_preload: false,
+                    spread_count: 0,
+                    spread_hits_preload_container: false,
+                });
+            }
+            b'}' => {
+                if let Some(MainScanDelim::Brace {
+                    binding_name,
+                    saw_preload,
+                    saw_spread_after_preload,
+                    spread_count,
+                    spread_hits_preload_container,
+                }) = stack.pop()
+                {
+                    if saw_spread_after_preload
+                        || (spread_hits_preload_container && spread_count >= 2)
+                    {
+                        scan.saw_unresolvable = true;
+                    }
+                    if saw_preload || spread_hits_preload_container {
+                        if let Some(name) = binding_name {
+                            containers.insert(name);
+                        }
+                        mark_enclosing_preload_container(&mut stack, &mut containers);
+                    }
+                }
+            }
+            b'[' => stack.push(MainScanDelim::Bracket),
+            b']' => {
+                if matches!(stack.last(), Some(MainScanDelim::Bracket)) {
+                    stack.pop();
+                }
+            }
+            b'(' => {
+                let call_kind = match last_ident.as_deref() {
+                    Some("defineProperty") => MainCallKind::ReflectivePropWrite,
+                    Some("set") if prev_ident.as_deref() == Some("Reflect") => {
+                        MainCallKind::ReflectivePropWrite
+                    }
+                    Some("assign") if prev_ident.as_deref() == Some("Object") => {
+                        MainCallKind::ObjectAssign
+                    }
+                    _ => MainCallKind::Other,
+                };
+                stack.push(MainScanDelim::Paren {
+                    call_kind,
+                    touched_preload_container: false,
+                });
+            }
+            b')' => {
+                if let Some(MainScanDelim::Paren {
+                    call_kind,
+                    touched_preload_container,
+                }) = stack.pop()
+                {
+                    if call_kind == MainCallKind::ObjectAssign && touched_preload_container {
+                        scan.saw_unresolvable = true;
+                    }
+                }
+            }
+            _ => {}
         }
         prev_non_ws = Some(b);
         i += 1;
@@ -1362,6 +1553,95 @@ mod tests {
                 "subsequent preload reassignment `{reassign_stmt}` MUST return AmbiguousPreloadEntrypoints"
             );
         }
+
+        // 9. Merging window preferences after a default `preload` via object spread or `Object.assign`
+        //    (e.g., overriding `dist/preload.js` with `ui/preload.js` at runtime) MUST fail closed!
+        for merge_script in [
+            r#"
+            const extra = getOverrides();
+            const webPreferences = { preload: path.join(__dirname, "./preload.js"), ...extra };
+            new BrowserWindow({ webPreferences });
+            "#,
+            r#"
+            const defaults = { preload: path.join(__dirname, "./preload.js") };
+            const extra = getOverrides();
+            const webPreferences = { ...defaults, ...extra };
+            new BrowserWindow({ webPreferences });
+            "#,
+            r#"
+            const defaults = { preload: path.join(__dirname, "./preload.js") };
+            const webPreferences = Object.assign({}, defaults, getOverrides());
+            new BrowserWindow({ webPreferences });
+            "#,
+            r#"
+            const webPreferences = { preload: path.join(__dirname, "./preload.js") };
+            Object.assign(webPreferences, getOverrides());
+            new BrowserWindow({ webPreferences });
+            "#,
+            r#"
+            const webPreferences = { preload: path.join(__dirname, "./preload.js") };
+            Object.defineProperty(webPreferences, "preload", { value: path.join(__dirname, "../ui/preload.js") });
+            new BrowserWindow({ webPreferences });
+            "#,
+            r#"
+            const webPreferences = { preload: path.join(__dirname, "./preload.js") };
+            Object.defineProperty(webPreferences, String("preload"), { value: path.join(__dirname, "../ui/preload.js") });
+            new BrowserWindow({ webPreferences });
+            "#,
+            r#"
+            const defaults = { preload: path.join(__dirname, "./preload.js") };
+            const webPreferences = Object.assign({ ...defaults }, getOverrides());
+            new BrowserWindow({ webPreferences });
+            "#,
+        ] {
+            let mut merged = AsarFixtureBuilder::new();
+            merged
+                .add_text(
+                    "package.json",
+                    r#"{"name":"antigravity","version":"1.2.10","main":"dist/main.js"}"#,
+                )
+                .add_text("dist/main.js", merge_script)
+                .add_text("dist/preload.js", "console.log('default dist');")
+                .add_text("ui/preload.js", "console.log('override ui');");
+            let (merged_bytes, _) = merged.build_bytes().unwrap();
+            assert!(
+                matches!(
+                    build_antigravity_asar_patch_plan(
+                        &merged_bytes,
+                        &pack,
+                        BrandTitleMode::English
+                    ),
+                    Err(AntigravityError::AmbiguousPreloadEntrypoints(_))
+                ),
+                "spread / Object.assign / defineProperty preload merge MUST return AmbiguousPreloadEntrypoints:\n{merge_script}"
+            );
+        }
+
+        // 10. Ordinary unrelated array `["main", "preload", "renderer"]` and unrelated `{ ...process.env }`
+        //     or `Object.assign({}, { ready: true })` MUST NOT trigger false ambiguity when the window's
+        //     `preload:` is uniquely determined!
+        let mut benign_array = AsarFixtureBuilder::new();
+        benign_array
+            .add_text(
+                "package.json",
+                r#"{"name":"antigravity","version":"1.2.11","main":"dist/main.js"}"#,
+            )
+            .add_text(
+                "dist/main.js",
+                r#"
+                const layers = ["main", "preload", "renderer"];
+                const env = { ...process.env, NODE_ENV: "production" };
+                const state = Object.assign({}, { ready: true });
+                new BrowserWindow({ webPreferences: { preload: path.join(__dirname, "../ui/preload.js") } });
+                "#,
+            )
+            .add_text("dist/preload.js", "console.log('auxiliary dist');")
+            .add_text("ui/preload.js", "console.log('real ui preload');");
+        let (benign_bytes, _) = benign_array.build_bytes().unwrap();
+        let plan_benign =
+            build_antigravity_asar_patch_plan(&benign_bytes, &pack, BrandTitleMode::English)
+                .unwrap();
+        assert_eq!(plan_benign.preload_entry_path, "ui/preload.js");
     }
 
     #[test]

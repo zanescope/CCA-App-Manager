@@ -49,11 +49,11 @@ export function maskSensitive(
     // `failed to open C:\Users\Test Surname, retry`, `C:\Users\Test Surname https://example.com/v1/test`)
     // without crossing into another drive path or URL.
     .replace(
-      /([A-Za-z]:\\{1,2}Users\\{1,2})(?:[^\\/:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+?(?=(?:[,;，；。：]|:(?![\\/])|\s+https?:\/\/|\r?\n|$))/giu,
+      /([A-Za-z]:\\{1,2}Users\\{1,2})(?:[^\\/:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+?(?=(?:[,;，；。：]|:(?![\\/])|\s+https?:\/\/|\t|\r?\n|$))/giu,
       "$1***",
     )
     .replace(
-      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+?(?=(?:[,;，；。：]|:(?![\\/])|\s+https?:\/\/|\r?\n|$))/giu,
+      /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\:"*?<>|\r\n\t;,，；。：（）【】']|'(?=[\p{L}\p{N}]))+?(?=(?:[,;，；。：]|:(?![\\/])|\s+https?:\/\/|\t|\r?\n|$))/giu,
       "$1***",
     )
     // Pass 3: unquoted trailing fallback (preserves Unicode inner apostrophes like `O'Connor` / `D'Élodie`

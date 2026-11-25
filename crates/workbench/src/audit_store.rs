@@ -297,6 +297,30 @@ fn find_closing_single_quote_end(tail: &str) -> Option<usize> {
     None
 }
 
+/// Check whether `before_colon` ends with `<whitespace>http` or `<whitespace>https`
+/// (case-insensitive) using byte-level ASCII suffix checks so multibyte whitespace such as
+/// full-width space `U+3000` can NEVER panic on UTF-8 char-boundary slicing.
+fn find_url_prefix_end_before_colon(before_colon: &str) -> Option<usize> {
+    let bytes = before_colon.as_bytes();
+    let scheme_len = if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"https")
+    {
+        5
+    } else if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"http") {
+        4
+    } else {
+        return None;
+    };
+    // Pure ASCII suffix guarantees `bytes.len() - scheme_len` is a valid UTF-8 char boundary.
+    let before_scheme = &before_colon[..bytes.len() - scheme_len];
+    if before_scheme.ends_with(char::is_whitespace) {
+        let trimmed = before_scheme.trim_end();
+        if !trimmed.is_empty() {
+            return Some(trimmed.len());
+        }
+    }
+    None
+}
+
 fn is_hard_path_segment_boundary(c: char) -> bool {
     matches!(
         c,
@@ -382,12 +406,14 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
             Some((idx, c))
                 if idx > 0
                     && !single_quoted_start
-                    && (matches!(c, '\r' | '\n' | ',' | ';' | '，' | '；' | '。' | '：')
-                        || (c == ':'
-                            && !matches!(
-                                tail[idx + c.len_utf8()..].chars().next(),
-                                Some('\\' | '/')
-                            ))) =>
+                    && (matches!(
+                        c,
+                        '\r' | '\n' | '\t' | ',' | ';' | '，' | '；' | '。' | '：'
+                    ) || (c == ':'
+                        && !matches!(
+                            tail[idx + c.len_utf8()..].chars().next(),
+                            Some('\\' | '/')
+                        ))) =>
             {
                 let mut end_rel = idx;
                 let mut iter = tail[..idx].char_indices().peekable();
@@ -403,39 +429,17 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
                 }
                 abs + end_rel
             }
-            // Pass 2d: Unquoted path followed by whitespace and an HTTP(S) URL
-            // (`C:\Users\Test Surname https://example.com/v1/test`): stop right before
-            // the whitespace preceding `http://` / `https://`.
+            // Pass 2d: Unquoted path followed by whitespace (including full-width U+3000)
+            // and an HTTP(S) URL (`C:\Users\Test Surname https://example.com/v1/test`):
+            // stop right before the whitespace preceding `http://` / `https://`.
             Some((idx, ':'))
-                if idx > 0 && !single_quoted_start && tail[idx..].starts_with("://") && {
-                    let before_colon = &tail[..idx];
-                    let scheme_len = if before_colon.len() >= 5
-                        && before_colon[before_colon.len() - 5..].eq_ignore_ascii_case("https")
-                    {
-                        Some(5)
-                    } else if before_colon.len() >= 4
-                        && before_colon[before_colon.len() - 4..].eq_ignore_ascii_case("http")
-                    {
-                        Some(4)
-                    } else {
-                        None
-                    };
-                    scheme_len.is_some_and(|slen| {
-                        let before_scheme = &before_colon[..before_colon.len() - slen];
-                        before_scheme.ends_with(char::is_whitespace)
-                            && !before_scheme.trim_end().is_empty()
-                    })
-                } =>
+                if idx > 0
+                    && !single_quoted_start
+                    && tail[idx..].starts_with("://")
+                    && find_url_prefix_end_before_colon(&tail[..idx]).is_some() =>
             {
-                let before_colon = &tail[..idx];
-                let slen = if before_colon.len() >= 5
-                    && before_colon[before_colon.len() - 5..].eq_ignore_ascii_case("https")
-                {
-                    5
-                } else {
-                    4
-                };
-                let user_slice = before_colon[..before_colon.len() - slen].trim_end();
+                let user_end = find_url_prefix_end_before_colon(&tail[..idx]).unwrap_or(0);
+                let user_slice = &tail[..user_end];
                 let mut end_rel = user_slice.len();
                 let mut iter = user_slice.char_indices().peekable();
                 while let Some((ci, ch)) = iter.next() {
@@ -498,7 +502,7 @@ pub fn mask_sensitive(input: &str) -> String {
     }
     for scheme in ["https://", "http://"] {
         let mut start = 0usize;
-        while let Some(rel) = out[start..].find(scheme) {
+        while let Some(rel) = find_ascii_case_insensitive(&out[start..], scheme) {
             let abs = start + rel + scheme.len();
             let end = out[abs..]
                 .find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'')
@@ -825,6 +829,31 @@ mod tests {
                 r"failed to open C:\Users\***; retry",
                 vec!["Élodie", "Martin"],
             ),
+            (
+                "C:\\Users\\Test Surname\u{3000}http://example.test/v1",
+                "C:\\Users\\***\u{3000}http://***/v1",
+                vec!["Test", "Surname", "example.test"],
+            ),
+            (
+                "C:\\Users\\Test\u{3000}http://example.test/v1",
+                "C:\\Users\\***\u{3000}http://***/v1",
+                vec!["Test", "example.test"],
+            ),
+            (
+                "C:\\Users\\Test Surname\thttps://example.test/v1",
+                "C:\\Users\\***\thttps://***/v1",
+                vec!["Test", "Surname", "example.test"],
+            ),
+            (
+                "C:\\Users\\Test Surname\u{3000}HTTP://example.test/v1",
+                "C:\\Users\\***\u{3000}HTTP://***/v1",
+                vec!["Test", "Surname", "example.test"],
+            ),
+            (
+                "upstream redirected to HTTPS://API.EXAMPLE.TEST/v1/models",
+                "upstream redirected to HTTPS://***/v1/models",
+                vec!["API.EXAMPLE.TEST", "EXAMPLE"],
+            ),
         ];
 
         for (raw, expected, forbidden) in samples {
@@ -837,6 +866,24 @@ mod tests {
                 );
             }
         }
+
+        // Also exercise real `AuditStore::export_json(true)` end-to-end with U+3000 + tab + HTTP://
+        // to prove privacy export NEVER panics on multibyte whitespace or leaks hostnames/surnames!
+        let log_path = temp_log("privacy_export_multibyte");
+        let base = log_path.parent().unwrap().to_path_buf();
+        let _ = fs::remove_dir_all(&base);
+        let store = AuditStore::open(log_path);
+        let mut rec = event();
+        rec.target_path = "C:\\Users\\Test Surname\u{3000}HTTP://example.test/v1".into();
+        rec.note = "failed\tC:\\Users\\Test Surname\thttps://secret.example.test/api".into();
+        store.try_push(rec).unwrap();
+        let exported = store.export_json(true).unwrap();
+        assert!(!exported.contains("Test"));
+        assert!(!exported.contains("Surname"));
+        assert!(!exported.contains("example.test"));
+        assert!(exported.contains("HTTP://***/v1"));
+        assert!(exported.contains("https://***/api"));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
