@@ -282,6 +282,11 @@ test("privacy mode masks usernames containing spaces and apostrophes without lea
       "C:\\Users\\***\u3000https://***",
       ["Test", "Surname", "example.test"],
     ],
+    [
+      "HTTPS://first.example,https://second.example/v1",
+      "https://***,https://***",
+      ["first.example", "second.example"],
+    ],
   ];
 
   for (const [raw, expected, forbidden] of cases) {

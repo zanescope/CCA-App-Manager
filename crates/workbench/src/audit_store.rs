@@ -504,9 +504,46 @@ pub fn mask_sensitive(input: &str) -> String {
         let mut start = 0usize;
         while let Some(rel) = find_ascii_case_insensitive(&out[start..], scheme) {
             let abs = start + rel + scheme.len();
-            let end = out[abs..]
-                .find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'')
-                .map(|o| abs + o)
+            let rest = &out[abs..];
+            // Support IPv6 literal hosts (`http://[2001:db8::1]:8080/v1`) without stopping at the
+            // opening `[` while still terminating normal URLs at closing `]`, `,`, `;`, quotes,
+            // whitespace, path/query/fragment markers, and CJK punctuation so adjacent URLs
+            // (`HTTPS://first.example,https://second.example/v1`) are BOTH masked cleanly!
+            let search_offset = if rest.starts_with('[') {
+                rest.find(']').map(|p| p + 1).unwrap_or(0)
+            } else {
+                0
+            };
+            let end = rest[search_offset..]
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '/' | '?'
+                                | '#'
+                                | '\\'
+                                | '"'
+                                | '\''
+                                | ','
+                                | ';'
+                                | '<'
+                                | '>'
+                                | '('
+                                | ')'
+                                | ']'
+                                | '{'
+                                | '}'
+                                | '，'
+                                | '；'
+                                | '。'
+                                | '：'
+                                | '（'
+                                | '）'
+                                | '【'
+                                | '】'
+                        )
+                })
+                .map(|o| abs + search_offset + o)
                 .unwrap_or(out.len());
             if end > abs {
                 out.replace_range(abs..end, "***");
@@ -854,6 +891,21 @@ mod tests {
                 "upstream redirected to HTTPS://***/v1/models",
                 vec!["API.EXAMPLE.TEST", "EXAMPLE"],
             ),
+            (
+                "HTTPS://first.example,https://second.example/v1",
+                "HTTPS://***,https://***/v1",
+                vec!["first.example", "second.example"],
+            ),
+            (
+                "HTTP://a.example;HTTPS://b.example:8443/api (http://[2001:db8::1]:8080/v1)",
+                "HTTP://***;HTTPS://***/api (http://***/v1)",
+                vec!["a.example", "b.example", "2001:db8"],
+            ),
+            (
+                "目标：https://cn-a.example，http://cn-b.example/v1",
+                "目标：https://***，http://***/v1",
+                vec!["cn-a.example", "cn-b.example"],
+            ),
         ];
 
         for (raw, expected, forbidden) in samples {
@@ -868,21 +920,25 @@ mod tests {
         }
 
         // Also exercise real `AuditStore::export_json(true)` end-to-end with U+3000 + tab + HTTP://
-        // to prove privacy export NEVER panics on multibyte whitespace or leaks hostnames/surnames!
+        // and comma-separated mixed-case URLs to prove privacy export NEVER panics or leaks hosts!
         let log_path = temp_log("privacy_export_multibyte");
         let base = log_path.parent().unwrap().to_path_buf();
         let _ = fs::remove_dir_all(&base);
         let store = AuditStore::open(log_path);
         let mut rec = event();
         rec.target_path = "C:\\Users\\Test Surname\u{3000}HTTP://example.test/v1".into();
-        rec.note = "failed\tC:\\Users\\Test Surname\thttps://secret.example.test/api".into();
+        rec.note =
+            "failed\tC:\\Users\\Test Surname\tHTTPS://first.example,https://second.example/v1"
+                .into();
         store.try_push(rec).unwrap();
         let exported = store.export_json(true).unwrap();
         assert!(!exported.contains("Test"));
         assert!(!exported.contains("Surname"));
         assert!(!exported.contains("example.test"));
+        assert!(!exported.contains("first.example"));
+        assert!(!exported.contains("second.example"));
         assert!(exported.contains("HTTP://***/v1"));
-        assert!(exported.contains("https://***/api"));
+        assert!(exported.contains("HTTPS://***,https://***/v1"));
         let _ = fs::remove_dir_all(&base);
     }
 
