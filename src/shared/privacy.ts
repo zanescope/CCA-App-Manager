@@ -66,11 +66,15 @@ export function maskSensitive(
       /(\\{0,1}\/(?:Users|home)\\{0,1}\/)(?:[^/\\\s:"*?<>|，,;；：)）\]}'\r\n]|'(?=[\p{L}\p{N}]))+/giu,
       "$1***",
     )
-    .replace(/https?:\/\/[^\s"'<>()（）【】，,;；]+/gi, "https://***")
     .replace(
-      /([?&](?:key|api_key|apikey|token|secret|auth|signature|password)=)[^&\s"'<>()（）]+/gi,
+      /https?:\/\/(?:[^\s"'<>()（）【】，；/\\?#]+@)?[^\s"'<>()（）【】，,;；]+/gi,
+      "https://***",
+    )
+    .replace(
+      /([?&#](?:key|api_key|apikey|token|access_token|secret|auth|signature|password|sig)=)[^&#\s"'<>()（）]+/gi,
       "$1***",
     )
+    .replace(/\b(Bearer\s+)[^\s"'<>,;)\]｝）]+/gi, "$1***")
     .replace(/\b(?:sk-[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{8,})\b/g, "***");
 }
 

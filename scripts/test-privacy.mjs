@@ -140,6 +140,12 @@ test("Tab 1, ConfigHealthBanner, and AuditLogPanel enforce privacy masking and w
   assert.equal(auditPanelSource.includes("onExportAuditLogs"), true);
   assert.equal(auditPanelSource.includes("onCollectDiagnostics"), true);
   assert.equal(auditPanelSource.includes("maskSensitive(exportPreview.content, privacyMode)"), true);
+
+  const auditHookSource = fs.readFileSync(
+    path.resolve("src/features/audit/useAuditLogs.ts"),
+    "utf8",
+  );
+  assert.equal(auditHookSource.includes("maskSensitive(rawJson, true)"), true);
 });
 
 test("privacy mode masks JSON-escaped Windows usernames in exported audit JSON preview", () => {
@@ -286,6 +292,21 @@ test("privacy mode masks usernames containing spaces and apostrophes without lea
       "HTTPS://first.example,https://second.example/v1",
       "https://***,https://***",
       ["first.example", "second.example"],
+    ],
+    [
+      "https://service.example?token=clip_secret_99",
+      "https://***",
+      ["service.example", "clip_secret_99"],
+    ],
+    [
+      "https://user:pass,word@service.example/v1",
+      "https://***",
+      ["user", "pass", "word", "service.example"],
+    ],
+    [
+      "https://u:p,w@first.example,https://u2:p2;w2@second.example/v1?token=s2",
+      "https://***,https://***",
+      ["p,w", "first.example", "p2;w2", "second.example", "s2"],
     ],
   ];
 

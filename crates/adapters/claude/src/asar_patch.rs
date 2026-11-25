@@ -202,24 +202,27 @@ enum DelimKind {
     MemberSubscript,
     ComputedKey,
     ArrayLiteral {
-        elem_index: usize,
+        min_elem: usize,
+        exact_elem: bool,
         elem_is_spread: bool,
-        first_spread_elem: Option<usize>,
+        spread_len: Option<usize>,
+        transformed: bool,
     },
     GroupingParen,
     CallParen {
         rule: PropKeyArgRule,
         arg_list_kind: ArgListKind,
-        arg_index: usize,
+        min_arg: usize,
+        exact_arg: bool,
         arg_is_spread: bool,
-        first_spread_arg: Option<usize>,
+        spread_len: Option<usize>,
     },
     Brace,
 }
 
-fn find_matching_rbracket(bytes: &[u8], lbracket_idx: usize) -> Option<usize> {
-    let mut i = lbracket_idx + 1;
-    let limit = (lbracket_idx + 512).min(bytes.len());
+fn find_matching_delim(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> Option<usize> {
+    let mut i = open_idx + 1;
+    let limit = (open_idx + 4096).min(bytes.len());
     let mut depth = 1usize;
     while i < limit {
         let b = bytes[i];
@@ -241,12 +244,30 @@ fn find_matching_rbracket(bytes: &[u8], lbracket_idx: usize) -> Option<usize> {
         if b == b'"' || b == b'\'' || b == b'`' {
             let quote = b;
             i += 1;
+            let mut expr_brace_depth = 0usize;
             while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                     continue;
                 }
-                if bytes[i] == quote {
+                if quote == b'`' {
+                    if expr_brace_depth > 0 {
+                        if c == b'{' {
+                            expr_brace_depth += 1;
+                        } else if c == b'}' {
+                            expr_brace_depth -= 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        expr_brace_depth = 1;
+                        i += 2;
+                        continue;
+                    }
+                }
+                if c == quote {
                     i += 1;
                     break;
                 }
@@ -254,15 +275,220 @@ fn find_matching_rbracket(bytes: &[u8], lbracket_idx: usize) -> Option<usize> {
             }
             continue;
         }
-        if b == b'[' {
+        if b == open {
             depth += 1;
-        } else if b == b']' {
+        } else if b == close {
             depth -= 1;
             if depth == 0 {
                 return Some(i);
             }
         }
         i += 1;
+    }
+    None
+}
+
+fn find_matching_rbracket(bytes: &[u8], lbracket_idx: usize) -> Option<usize> {
+    find_matching_delim(bytes, lbracket_idx, b'[', b']')
+}
+
+fn is_chained_member_after(bytes: &[u8], close_idx: usize) -> bool {
+    let Some((pos, b)) = peek_next_non_ws_non_comment_with_pos(bytes, close_idx + 1) else {
+        return false;
+    };
+    b == b'.' || b == b'[' || (b == b'?' && bytes.get(pos + 1) == Some(&b'.'))
+}
+
+fn has_top_level_comma(bytes: &[u8], open_idx: usize, close_idx: usize) -> bool {
+    let mut i = open_idx + 1;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while i < close_idx {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < close_idx && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < close_idx && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < close_idx && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < close_idx && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(close_idx);
+            continue;
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < close_idx {
+                if bytes[i] == b'\\' && i + 1 < close_idx {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                if let Some((next_pos, _)) = peek_next_non_ws_non_comment_with_pos(bytes, i + 1) {
+                    if next_pos < close_idx {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn count_static_spread_elements(bytes: &[u8], open_idx: usize, close_idx: usize) -> Option<usize> {
+    let mut i = open_idx + 1;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut count = 0usize;
+    let mut saw_token_in_elem = false;
+    while i < close_idx {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < close_idx && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < close_idx && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < close_idx && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < close_idx && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(close_idx);
+            continue;
+        }
+        if paren == 0
+            && bracket == 0
+            && brace == 0
+            && b == b'.'
+            && i + 2 < close_idx
+            && bytes[i + 1] == b'.'
+            && bytes[i + 2] == b'.'
+        {
+            return None;
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < close_idx {
+                if bytes[i] == b'\\' && i + 1 < close_idx {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            saw_token_in_elem = true;
+            continue;
+        }
+        match b {
+            b'(' => {
+                paren += 1;
+                saw_token_in_elem = true;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                saw_token_in_elem = true;
+            }
+            b'[' => {
+                bracket += 1;
+                saw_token_in_elem = true;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                saw_token_in_elem = true;
+            }
+            b'{' => {
+                brace += 1;
+                saw_token_in_elem = true;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                saw_token_in_elem = true;
+            }
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                count += 1;
+                saw_token_in_elem = false;
+            }
+            _ => {
+                saw_token_in_elem = true;
+            }
+        }
+        i += 1;
+    }
+    if saw_token_in_elem {
+        count += 1;
+    }
+    Some(count)
+}
+
+fn static_spread_len(bytes: &[u8], after_dots_idx: usize) -> Option<usize> {
+    let (mut pos, mut b) = peek_next_non_ws_non_comment_with_pos(bytes, after_dots_idx)?;
+    while b == b'(' {
+        let close_paren = find_matching_delim(bytes, pos, b'(', b')')?;
+        if is_chained_member_after(bytes, close_paren) {
+            return None;
+        }
+        (pos, b) = peek_next_non_ws_non_comment_with_pos(bytes, pos + 1)?;
+    }
+    if b == b'[' {
+        let close = find_matching_delim(bytes, pos, b'[', b']')?;
+        if is_chained_member_after(bytes, close) {
+            return None;
+        }
+        return count_static_spread_elements(bytes, pos, close);
+    }
+    if bytes[pos..].starts_with(b"Array")
+        && !bytes.get(pos + 5).is_some_and(|&c| is_ident_continue(c))
+    {
+        let (dot_pos, dot_b) = peek_next_non_ws_non_comment_with_pos(bytes, pos + 5)?;
+        if dot_b == b'.' {
+            let (of_pos, _) = peek_next_non_ws_non_comment_with_pos(bytes, dot_pos + 1)?;
+            if bytes[of_pos..].starts_with(b"of")
+                && !bytes.get(of_pos + 2).is_some_and(|&c| is_ident_continue(c))
+            {
+                let (lp_pos, lp_b) = peek_next_non_ws_non_comment_with_pos(bytes, of_pos + 2)?;
+                if lp_b == b'(' {
+                    let close = find_matching_delim(bytes, lp_pos, b'(', b')')?;
+                    if is_chained_member_after(bytes, close) {
+                        return None;
+                    }
+                    return count_static_spread_elements(bytes, lp_pos, close);
+                }
+            }
+        }
     }
     None
 }
@@ -308,10 +534,16 @@ fn classify_lbracket(history: &[SimpleTok], bytes: &[u8], lbracket_idx: usize) -
         }
     }
 
+    let transformed = find_matching_rbracket(bytes, lbracket_idx)
+        .map(|rb| is_chained_member_after(bytes, rb))
+        .unwrap_or(true);
+
     DelimKind::ArrayLiteral {
-        elem_index: 0,
+        min_elem: 0,
+        exact_elem: true,
         elem_is_spread: false,
-        first_spread_elem: None,
+        spread_len: None,
+        transformed,
     }
 }
 
@@ -492,7 +724,7 @@ fn classify_arg_list_kind(history: &[SimpleTok], callee_idx: usize) -> ArgListKi
     ArgListKind::Normal
 }
 
-fn classify_lparen(history: &[SimpleTok]) -> DelimKind {
+fn classify_lparen(history: &[SimpleTok], bytes: &[u8], lparen_idx: usize) -> DelimKind {
     let Some(mut callee_idx) = history.len().checked_sub(1) else {
         return DelimKind::GroupingParen;
     };
@@ -508,7 +740,22 @@ fn classify_lparen(history: &[SimpleTok]) -> DelimKind {
         return DelimKind::GroupingParen;
     }
 
-    let arg_list_kind = classify_arg_list_kind(history, callee_idx);
+    let mut arg_list_kind = classify_arg_list_kind(history, callee_idx);
+    if arg_list_kind != ArgListKind::Normal {
+        match find_matching_delim(bytes, lparen_idx, b'(', b')') {
+            Some(rparen_idx) => {
+                if is_chained_member_after(bytes, rparen_idx)
+                    || (arg_list_kind == ArgListKind::ArrayFrom
+                        && has_top_level_comma(bytes, lparen_idx, rparen_idx))
+                {
+                    arg_list_kind = ArgListKind::Normal;
+                }
+            }
+            None => {
+                arg_list_kind = ArgListKind::Normal;
+            }
+        }
+    }
     let rule = if let Some(key_arg) = classify_prop_lookup_key_arg_at(history, callee_idx) {
         PropKeyArgRule::ExactArg(key_arg)
     } else if let Some((name, before_name)) = extract_callee_name_at(history, callee_idx) {
@@ -551,9 +798,10 @@ fn classify_lparen(history: &[SimpleTok]) -> DelimKind {
     DelimKind::CallParen {
         rule,
         arg_list_kind,
-        arg_index: 0,
+        min_arg: 0,
+        exact_arg: true,
         arg_is_spread: false,
-        first_spread_arg: None,
+        spread_len: None,
     }
 }
 
@@ -580,46 +828,57 @@ fn args_expr_protects_elem(frames: &[DelimKind], needed_elem: usize) -> bool {
                 idx += 1;
             }
             DelimKind::ArrayLiteral {
-                elem_index,
+                min_elem,
+                exact_elem,
                 elem_is_spread,
-                first_spread_elem,
+                transformed,
+                ..
             } => {
-                if elem_is_spread && first_spread_elem == Some(elem_index) {
-                    return elem_index <= needed_elem
-                        && args_expr_protects_elem(&frames[idx + 1..], needed_elem - elem_index);
-                }
-                if first_spread_elem.is_some_and(|s| s <= needed_elem) {
+                if transformed {
                     return true;
                 }
-                return elem_index == needed_elem;
+                if elem_is_spread {
+                    if exact_elem {
+                        return min_elem <= needed_elem
+                            && args_expr_protects_elem(&frames[idx + 1..], needed_elem - min_elem);
+                    }
+                    return min_elem <= needed_elem;
+                }
+                if exact_elem {
+                    return min_elem == needed_elem;
+                }
+                return min_elem <= needed_elem;
             }
             DelimKind::CallParen {
                 arg_list_kind: ArgListKind::ArrayOf,
-                arg_index,
+                min_arg,
+                exact_arg,
                 arg_is_spread,
-                first_spread_arg,
                 ..
             } => {
-                if arg_is_spread && first_spread_arg == Some(arg_index) {
-                    return arg_index <= needed_elem
-                        && args_expr_protects_elem(&frames[idx + 1..], needed_elem - arg_index);
+                if arg_is_spread {
+                    if exact_arg {
+                        return min_arg <= needed_elem
+                            && args_expr_protects_elem(&frames[idx + 1..], needed_elem - min_arg);
+                    }
+                    return min_arg <= needed_elem;
                 }
-                if first_spread_arg.is_some_and(|s| s <= needed_elem) {
-                    return true;
+                if exact_arg {
+                    return min_arg == needed_elem;
                 }
-                return arg_index == needed_elem;
+                return min_arg <= needed_elem;
             }
             DelimKind::CallParen {
                 arg_list_kind: ArgListKind::ArrayFrom,
-                arg_index,
+                min_arg: 0,
+                exact_arg: true,
                 arg_is_spread: false,
-                first_spread_arg: None,
                 ..
             } => {
-                return arg_index == 0 && args_expr_protects_elem(&frames[idx + 1..], needed_elem);
+                return args_expr_protects_elem(&frames[idx + 1..], needed_elem);
             }
-            // Unknown array-constructing expression (e.g. `[obj].concat("Quit Claude")`,
-            // helper calls, ternaries): fail safe and preserve property keys.
+            // Unknown or transformed array-constructing expression (e.g. `[obj].concat(...)`,
+            // `[null, obj, k].slice(1)`, `Array.from(arr, mapFn)`): fail safe and protect keys.
             _ => return true,
         }
     }
@@ -632,25 +891,31 @@ fn is_protected_by_delim_stack(delim_stack: &[DelimKind]) -> bool {
             DelimKind::MemberSubscript | DelimKind::ComputedKey => return true,
             DelimKind::CallParen {
                 rule,
-                arg_index,
+                min_arg,
+                exact_arg,
                 arg_is_spread,
-                first_spread_arg,
                 ..
             } => match rule {
                 PropKeyArgRule::None | PropKeyArgRule::ReflectApplyPending => {}
                 PropKeyArgRule::ExactArg(target_arg) => {
-                    if arg_is_spread && first_spread_arg == Some(arg_index) {
-                        if arg_index <= target_arg
-                            && args_expr_protects_elem(
-                                &delim_stack[idx + 1..],
-                                target_arg - arg_index,
-                            )
-                        {
+                    if arg_is_spread {
+                        if exact_arg {
+                            if min_arg <= target_arg
+                                && args_expr_protects_elem(
+                                    &delim_stack[idx + 1..],
+                                    target_arg - min_arg,
+                                )
+                            {
+                                return true;
+                            }
+                        } else if min_arg <= target_arg {
                             return true;
                         }
-                    } else if first_spread_arg.is_some_and(|s| s <= target_arg) {
-                        return true;
-                    } else if arg_index == target_arg {
+                    } else if exact_arg {
+                        if min_arg == target_arg {
+                            return true;
+                        }
+                    } else if min_arg <= target_arg {
                         return true;
                     }
                 }
@@ -658,20 +923,26 @@ fn is_protected_by_delim_stack(delim_stack: &[DelimKind]) -> bool {
                     array_arg_index,
                     key_elem_index,
                 } => {
-                    if arg_is_spread && first_spread_arg == Some(arg_index) {
-                        if arg_index <= array_arg_index
-                            && args_expr_protects_elem(
-                                &delim_stack[idx + 1..],
-                                array_arg_index - arg_index,
-                            )
+                    if arg_is_spread {
+                        if exact_arg {
+                            if min_arg <= array_arg_index
+                                && args_expr_protects_elem(
+                                    &delim_stack[idx + 1..],
+                                    array_arg_index - min_arg,
+                                )
+                            {
+                                return true;
+                            }
+                        } else if min_arg <= array_arg_index {
+                            return true;
+                        }
+                    } else if exact_arg {
+                        if min_arg == array_arg_index
+                            && args_expr_protects_elem(&delim_stack[idx + 1..], key_elem_index)
                         {
                             return true;
                         }
-                    } else if first_spread_arg.is_some_and(|s| s <= array_arg_index) {
-                        return true;
-                    } else if arg_index == array_arg_index
-                        && args_expr_protects_elem(&delim_stack[idx + 1..], key_elem_index)
-                    {
+                    } else if min_arg <= array_arg_index {
                         return true;
                     }
                 }
@@ -1038,31 +1309,28 @@ pub fn patch_claude_js_literals(
             continue;
         }
 
-        // Spread operator `...` (marks current argument / array element as spread)
+        // Spread operator `...` (marks current argument / array element as spread and records
+        // exact element count when spreading an unchained, spread-free literal or `Array.of(...)`)
         if b == b'.' && i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
             out.push_str("...");
+            let slen = static_spread_len(bytes, i + 3);
             if let Some(top) = delim_stack.last_mut() {
                 match top {
                     DelimKind::CallParen {
-                        arg_index,
                         arg_is_spread,
-                        first_spread_arg,
+                        spread_len,
                         ..
                     } => {
                         *arg_is_spread = true;
-                        if first_spread_arg.is_none() {
-                            *first_spread_arg = Some(*arg_index);
-                        }
+                        *spread_len = slen;
                     }
                     DelimKind::ArrayLiteral {
-                        elem_index,
                         elem_is_spread,
-                        first_spread_elem,
+                        spread_len,
+                        ..
                     } => {
                         *elem_is_spread = true;
-                        if first_spread_elem.is_none() {
-                            *first_spread_elem = Some(*elem_index);
-                        }
+                        *spread_len = slen;
                     }
                     _ => {}
                 }
@@ -1077,7 +1345,7 @@ pub fn patch_claude_js_literals(
         out.push(ch);
         match b {
             b'[' => delim_stack.push(classify_lbracket(&history, bytes, i)),
-            b'(' => delim_stack.push(classify_lparen(&history)),
+            b'(' => delim_stack.push(classify_lparen(&history, bytes, i)),
             b'{' => delim_stack.push(DelimKind::Brace),
             b']' | b')' | b'}' => pop_matching_delim(&mut delim_stack, b),
             b',' => {
@@ -1085,11 +1353,17 @@ pub fn patch_claude_js_literals(
                     match top {
                         DelimKind::CallParen {
                             rule,
-                            arg_index,
+                            min_arg,
+                            exact_arg,
                             arg_is_spread,
+                            spread_len,
                             ..
                         } => {
-                            if *arg_index == 0 && *rule == PropKeyArgRule::ReflectApplyPending {
+                            if *min_arg == 0
+                                && *exact_arg
+                                && !*arg_is_spread
+                                && *rule == PropKeyArgRule::ReflectApplyPending
+                            {
                                 *rule = match history.len().checked_sub(1).and_then(|last_idx| {
                                     classify_prop_lookup_key_arg_at(&history, last_idx)
                                 }) {
@@ -1100,16 +1374,36 @@ pub fn patch_claude_js_literals(
                                     None => PropKeyArgRule::None,
                                 };
                             }
+                            if *arg_is_spread {
+                                if let Some(len) = *spread_len {
+                                    *min_arg += len;
+                                } else {
+                                    *exact_arg = false;
+                                }
+                            } else {
+                                *min_arg += 1;
+                            }
                             *arg_is_spread = false;
-                            *arg_index += 1;
+                            *spread_len = None;
                         }
                         DelimKind::ArrayLiteral {
-                            elem_index,
+                            min_elem,
+                            exact_elem,
                             elem_is_spread,
+                            spread_len,
                             ..
                         } => {
+                            if *elem_is_spread {
+                                if let Some(len) = *spread_len {
+                                    *min_elem += len;
+                                } else {
+                                    *exact_elem = false;
+                                }
+                            } else {
+                                *min_elem += 1;
+                            }
                             *elem_is_spread = false;
-                            *elem_index += 1;
+                            *spread_len = None;
                         }
                         _ => {}
                     }
@@ -1328,6 +1622,9 @@ const hasOwnCommaParenCheck = (0, Object.hasOwn)(items, "Quit Claude");
 const hasOwnApplyCheck = Object.hasOwn.apply(Object, [items, "Quit Claude"]);
 const hasOwnApplyArrayOfCheck = Object.hasOwn.apply(Object, Array.of(items, "Quit Claude"));
 const hasOwnApplyConcatCheck = Object.hasOwn.apply(Object, [items].concat("Quit Claude"));
+const hasOwnApplySliceCheck = Object.hasOwn.apply(Object, [null, items, "Quit Claude"].slice(1));
+const hasOwnApplyReverseCheck = Object.hasOwn.apply(Object, ["Quit Claude", items].reverse());
+const hasOwnApplyFromMapCheck = Object.hasOwn.apply(Object, Array.from([items, null], (v, i) => (i ? "Quit Claude" : v)));
 const hasOwnSpreadArrayOfCheck = Object.hasOwn(...Array.of(items, "Quit Claude"));
 const hasOwnSpreadArrayLitCheck = Object.hasOwn(...[items, "Quit Claude"]);
 const hasOwnCallSpreadCheck = Object.hasOwn.call(Object, ...Array.of(items, "Quit Claude"));
@@ -1350,6 +1647,9 @@ const reflectGetSpreadMenuLabel = Reflect.get(...[{ label: "Quit Claude" }, "lab
 const reflectSetApplyHost = {};
 Reflect.set.apply(Reflect, Array.of(reflectSetApplyHost, ({ label: "Quit Claude" }).label, { label: "Quit Claude" }));
 const reflectSetApplyLabel = reflectSetApplyHost["Quit Claude"].label;
+const reflectSetSpreadHost = {};
+Reflect.set(...[reflectSetSpreadHost, ({ label: "Quit Claude" }).label], { label: "Quit Claude" });
+const reflectSetSpreadLabel = reflectSetSpreadHost["Quit Claude"].label;
 const getterMenuHost = {};
 Object.defineProperty(getterMenuHost, "Quit Claude", {
   enumerable: true,
@@ -1396,14 +1696,15 @@ console.log(JSON.stringify({
   computedLookup, parenComputedLookup, destructured, methodVal, fieldVal,
   uninitOwnKey, uninitStaticKey, uninitAsiKey, uninitInCheck,
   hasOwnCheck, hasOwnParenCheck, hasOwnCommaParenCheck, hasOwnApplyCheck,
-  hasOwnApplyArrayOfCheck, hasOwnApplyConcatCheck, hasOwnSpreadArrayOfCheck,
+  hasOwnApplyArrayOfCheck, hasOwnApplyConcatCheck, hasOwnApplySliceCheck,
+  hasOwnApplyReverseCheck, hasOwnApplyFromMapCheck, hasOwnSpreadArrayOfCheck,
   hasOwnSpreadArrayLitCheck, hasOwnCallSpreadCheck, hasOwnReflectApplyCheck,
   hasOwnReflectApplyArrayOfCheck, hasOwnProtoApplyCheck, hasOwnOptCallCheck,
   hasOwnNestedStringCheck, hasOwnOptNestedStringCheck,
   hasOwnBracketOptCheck, hasOwnProtoCheck, hasOwnProtoOptCheck, hasOwnMethodCheck,
   reflectHasCheck, reflectOptNestedCheck, reflectGetVal,
   reflectGetApplyMenuLabel, reflectApplyGetMenuLabel, reflectGetSpreadMenuLabel,
-  reflectSetApplyLabel, getterMenuLabel, getterApplyMenuLabel, defineApplyArrayOfLabel,
+  reflectSetApplyLabel, reflectSetSpreadLabel, getterMenuLabel, getterApplyMenuLabel, defineApplyArrayOfLabel,
   condLookupVal, condOptLookupVal, nestedCallLookupVal,
   objLiteralSubscriptVal, condComputedVal,
   uiTernary, firstArrTernary: uiArrTernary[0], uiTopString, uiOptCallLabel, uiReflectApplyLabel,
@@ -1411,7 +1712,7 @@ console.log(JSON.stringify({
 }));
 "#;
         let (stats, patched) = patch_claude_js_literals(js, &dict);
-        assert_eq!(stats.replaced_count, 16, "patched:\n{patched}");
+        assert_eq!(stats.replaced_count, 17, "patched:\n{patched}");
         assert!(patched.contains(r#"items["Quit Claude"]"#));
         assert!(patched.contains(r#"items?.["Quit Claude"]"#));
         assert!(patched.contains(r#"items?.[("Quit Claude")]"#));
@@ -1430,6 +1731,14 @@ console.log(JSON.stringify({
         assert!(patched.contains(r#"Object.hasOwn.apply(Object, [items, "Quit Claude"])"#));
         assert!(patched.contains(r#"Object.hasOwn.apply(Object, Array.of(items, "Quit Claude"))"#));
         assert!(patched.contains(r#"Object.hasOwn.apply(Object, [items].concat("Quit Claude"))"#));
+        assert!(patched
+            .contains(r#"Object.hasOwn.apply(Object, [null, items, "Quit Claude"].slice(1))"#));
+        assert!(
+            patched.contains(r#"Object.hasOwn.apply(Object, ["Quit Claude", items].reverse())"#)
+        );
+        assert!(patched.contains(
+            r#"Object.hasOwn.apply(Object, Array.from([items, null], (v, i) => (i ? "Quit Claude" : v)))"#
+        ));
         assert!(patched.contains(r#"Object.hasOwn(...Array.of(items, "Quit Claude"))"#));
         assert!(patched.contains(r#"Object.hasOwn(...[items, "Quit Claude"])"#));
         assert!(
@@ -1461,6 +1770,9 @@ console.log(JSON.stringify({
         assert!(patched.contains(r#"Reflect.get(...[{ label: "退出 Claude" }, "label"])"#));
         assert!(patched.contains(
             r#"Reflect.set.apply(Reflect, Array.of(reflectSetApplyHost, ({ label: "Quit Claude" }).label, { label: "退出 Claude" }))"#
+        ));
+        assert!(patched.contains(
+            r#"Reflect.set(...[reflectSetSpreadHost, ({ label: "Quit Claude" }).label], { label: "退出 Claude" })"#
         ));
         assert!(patched
             .contains(r#"Array.of(defineApplyArrayOfHost, ({ label: "Quit Claude" }).label,"#));
@@ -1542,6 +1854,9 @@ console.log(JSON.stringify({
             "hasOwnApplyCheck",
             "hasOwnApplyArrayOfCheck",
             "hasOwnApplyConcatCheck",
+            "hasOwnApplySliceCheck",
+            "hasOwnApplyReverseCheck",
+            "hasOwnApplyFromMapCheck",
             "hasOwnSpreadArrayOfCheck",
             "hasOwnSpreadArrayLitCheck",
             "hasOwnCallSpreadCheck",
@@ -1568,6 +1883,7 @@ console.log(JSON.stringify({
         assert_eq!(after["reflectApplyGetMenuLabel"], "退出 Claude");
         assert_eq!(after["reflectGetSpreadMenuLabel"], "退出 Claude");
         assert_eq!(after["reflectSetApplyLabel"], "退出 Claude");
+        assert_eq!(after["reflectSetSpreadLabel"], "退出 Claude");
         assert_eq!(after["getterMenuLabel"], "退出 Claude");
         assert_eq!(after["getterApplyMenuLabel"], "退出 Claude");
         assert_eq!(after["defineApplyArrayOfLabel"], "退出 Claude");

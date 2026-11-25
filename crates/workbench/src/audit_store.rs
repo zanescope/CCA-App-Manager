@@ -487,7 +487,140 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
 }
 
 /// Mask Windows/macOS/Linux usernames (including spaces, apostrophes, and JSON-escaped
-/// `\\Users\\`) and HTTP(S) hostnames for livestream-safe export.
+fn is_url_hard_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '/' | '?'
+                | '#'
+                | '\\'
+                | '"'
+                | '\''
+                | '<'
+                | '>'
+                | '{'
+                | '}'
+                | '，'
+                | '；'
+                | '。'
+                | '：'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+        )
+}
+
+fn is_url_list_delim(c: char) -> bool {
+    matches!(c, ',' | ';' | '(' | ')' | ']')
+}
+
+fn mask_token_prefix(out: &mut String, prefix: &str, min_tail_len: usize) {
+    let mut start = 0usize;
+    while let Some(rel) = out[start..].find(prefix) {
+        let abs = start + rel;
+        let prev_is_ident = abs > 0
+            && out[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let tail_start = abs + prefix.len();
+        let tail_len = out[tail_start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(out.len() - tail_start);
+        if !prev_is_ident && tail_len >= min_tail_len {
+            out.replace_range(abs..tail_start + tail_len, "***");
+            start = abs + 3;
+        } else {
+            start = tail_start;
+        }
+    }
+}
+
+fn mask_sensitive_query_and_bearer_tokens(out: &mut String) {
+    // 1. Mask `Bearer <token>` headers / notes (case-insensitive).
+    let mut start = 0usize;
+    while let Some(rel) = find_ascii_case_insensitive(&out[start..], "bearer ") {
+        let abs = start + rel + "bearer ".len();
+        let end = out[abs..]
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '，' | '；' | '）'
+                    )
+            })
+            .map(|o| abs + o)
+            .unwrap_or(out.len());
+        if end > abs {
+            out.replace_range(abs..end, "***");
+            start = abs + 3;
+        } else {
+            start = abs;
+        }
+    }
+
+    // 2. Mask standalone sensitive query/form parameters (`?token=...`, `&api_key=...`, etc.).
+    for param in [
+        "access_token=",
+        "api_key=",
+        "apikey=",
+        "password=",
+        "signature=",
+        "secret=",
+        "token=",
+        "auth=",
+        "key=",
+        "sig=",
+    ] {
+        let mut start = 0usize;
+        while let Some(rel) = find_ascii_case_insensitive(&out[start..], param) {
+            let abs = start + rel;
+            let preceded_by_sep = abs > 0 && matches!(out.as_bytes()[abs - 1], b'?' | b'&' | b'#');
+            let val_start = abs + param.len();
+            if preceded_by_sep {
+                let end = out[val_start..]
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '&' | '#'
+                                    | '"'
+                                    | '\''
+                                    | ','
+                                    | ';'
+                                    | '<'
+                                    | '>'
+                                    | '('
+                                    | ')'
+                                    | ']'
+                                    | '}'
+                                    | '，'
+                                    | '；'
+                                    | '）'
+                                    | '】'
+                            )
+                    })
+                    .map(|o| val_start + o)
+                    .unwrap_or(out.len());
+                if end > val_start {
+                    out.replace_range(val_start..end, "***");
+                    start = val_start + 3;
+                    continue;
+                }
+            }
+            start = val_start;
+        }
+    }
+
+    // 3. Mask well-known API key prefixes (`sk-...`, `AIza...`).
+    mask_token_prefix(out, "sk-", 6);
+    mask_token_prefix(out, "AIza", 8);
+}
+
+/// Redact local user home directory segments (both plain `\Users\` and JSON-escaped
+/// `\\Users\\`), HTTP(S) authorities (including RFC 3986 userinfo with `,`/`;` in passwords),
+/// URL query/fragment credentials (`?token=...`, `#...`), and echoed API keys for livestream-safe export.
 pub fn mask_sensitive(input: &str) -> String {
     let mut out = input.to_string();
     for (prefix, sep, is_windows) in [
@@ -505,25 +638,52 @@ pub fn mask_sensitive(input: &str) -> String {
         while let Some(rel) = find_ascii_case_insensitive(&out[start..], scheme) {
             let abs = start + rel + scheme.len();
             let rest = &out[abs..];
-            // Support IPv6 literal hosts (`http://[2001:db8::1]:8080/v1`) without stopping at the
-            // opening `[` while still terminating normal URLs at closing `]`, `,`, `;`, quotes,
-            // whitespace, path/query/fragment markers, and CJK punctuation so adjacent URLs
-            // (`HTTPS://first.example,https://second.example/v1`) are BOTH masked cleanly!
-            let search_offset = if rest.starts_with('[') {
-                rest.find(']').map(|p| p + 1).unwrap_or(0)
+            // Step 1: Bound authority before hard URL boundaries (`/`, `?`, `#`, whitespace,
+            // quotes, CJK punctuation). Because `/` stops before any following `http://`,
+            // an `@` inside `cand` belongs to THIS URL's `userinfo` — allowing RFC 3986
+            // sub-delims such as `,` or `;` inside passwords (`https://u:p,w@host/v1`)
+            // without bleeding across comma-separated URL lists (`HTTPS://a,https://b/v1`).
+            let hard_end = rest.find(is_url_hard_boundary).unwrap_or(rest.len());
+            let cand = &rest[..hard_end];
+            let auth_rel_end = if let Some(at_pos) = cand.find('@') {
+                let after_at = &cand[at_pos + 1..];
+                let ipv6_skip = if after_at.starts_with('[') {
+                    after_at.find(']').map(|p| p + 1).unwrap_or(0)
+                } else {
+                    0
+                };
+                after_at[ipv6_skip..]
+                    .find(is_url_list_delim)
+                    .map(|o| at_pos + 1 + ipv6_skip + o)
+                    .unwrap_or(hard_end)
             } else {
-                0
+                let ipv6_skip = if cand.starts_with('[') {
+                    cand.find(']').map(|p| p + 1).unwrap_or(0)
+                } else {
+                    0
+                };
+                cand[ipv6_skip..]
+                    .find(is_url_list_delim)
+                    .map(|o| ipv6_skip + o)
+                    .unwrap_or(hard_end)
             };
-            let end = rest[search_offset..]
+            let auth_end = abs + auth_rel_end;
+            let after_auth = if auth_end > abs {
+                out.replace_range(abs..auth_end, "***");
+                abs + 3
+            } else {
+                abs
+            };
+
+            // Step 2: Scrub any `?query` or `#fragment` attached to this URL so query/fragment
+            // credentials (`https://service.example?token=...`, `/v1?api_key=...#secret`) can
+            // NEVER leak into privacy exports or clipboard copies.
+            let url_tail_end = out[after_auth..]
                 .find(|c: char| {
                     c.is_whitespace()
                         || matches!(
                             c,
-                            '/' | '?'
-                                | '#'
-                                | '\\'
-                                | '"'
-                                | '\''
+                            '"' | '\''
                                 | ','
                                 | ';'
                                 | '<'
@@ -543,16 +703,23 @@ pub fn mask_sensitive(input: &str) -> String {
                                 | '】'
                         )
                 })
-                .map(|o| abs + search_offset + o)
+                .map(|o| after_auth + o)
                 .unwrap_or(out.len());
-            if end > abs {
-                out.replace_range(abs..end, "***");
-                start = abs + 3;
+            if let Some(qf_rel) = out[after_auth..url_tail_end].find(|c: char| c == '?' || c == '#')
+            {
+                let qf_abs = after_auth + qf_rel + 1;
+                if url_tail_end > qf_abs {
+                    out.replace_range(qf_abs..url_tail_end, "***");
+                    start = qf_abs + 3;
+                } else {
+                    start = qf_abs;
+                }
             } else {
-                start = abs;
+                start = url_tail_end;
             }
         }
     }
+    mask_sensitive_query_and_bearer_tokens(&mut out);
     out
 }
 
@@ -906,6 +1073,31 @@ mod tests {
                 "目标：https://***，http://***/v1",
                 vec!["cn-a.example", "cn-b.example"],
             ),
+            (
+                "https://service.example?token=secret_tok_987",
+                "https://***?***",
+                vec!["service.example", "token", "secret_tok_987"],
+            ),
+            (
+                "https://service.example/v1/models?api_key=leak_key_1&x=1#frag_secret",
+                "https://***/v1/models?***",
+                vec!["service.example", "leak_key_1", "frag_secret"],
+            ),
+            (
+                "https://user:pass,word@service.example/v1",
+                "https://***/v1",
+                vec!["user", "pass", "word", "service.example"],
+            ),
+            (
+                "https://u:p,w@first.example,https://u2:p2;w2@second.example/v1?token=s2",
+                "https://***,https://***/v1?***",
+                vec!["p,w", "first.example", "p2;w2", "second.example", "s2"],
+            ),
+            (
+                "Authorization: Bearer super_secret_jwt and sk-live-secret-987654",
+                "Authorization: Bearer *** and ***",
+                vec!["super_secret_jwt", "sk-live-secret-987654"],
+            ),
         ];
 
         for (raw, expected, forbidden) in samples {
@@ -919,8 +1111,8 @@ mod tests {
             }
         }
 
-        // Also exercise real `AuditStore::export_json(true)` end-to-end with U+3000 + tab + HTTP://
-        // and comma-separated mixed-case URLs to prove privacy export NEVER panics or leaks hosts!
+        // Also exercise real `AuditStore::export_json(true)` end-to-end with U+3000 + tab + HTTP://,
+        // query tokens, comma-containing URL passwords, and comma-separated mixed-case URLs!
         let log_path = temp_log("privacy_export_multibyte");
         let base = log_path.parent().unwrap().to_path_buf();
         let _ = fs::remove_dir_all(&base);
@@ -928,17 +1120,30 @@ mod tests {
         let mut rec = event();
         rec.target_path = "C:\\Users\\Test Surname\u{3000}HTTP://example.test/v1".into();
         rec.note =
-            "failed\tC:\\Users\\Test Surname\tHTTPS://first.example,https://second.example/v1"
+            "failed\tC:\\Users\\Test Surname\tHTTPS://first.example,https://second.example/v1 https://service.example?token=clip_secret_99 https://user:pass,word@secret.host/v1"
                 .into();
         store.try_push(rec).unwrap();
         let exported = store.export_json(true).unwrap();
-        assert!(!exported.contains("Test"));
-        assert!(!exported.contains("Surname"));
-        assert!(!exported.contains("example.test"));
-        assert!(!exported.contains("first.example"));
-        assert!(!exported.contains("second.example"));
+        for leak in [
+            "Test",
+            "Surname",
+            "example.test",
+            "first.example",
+            "second.example",
+            "service.example",
+            "clip_secret_99",
+            "pass",
+            "word",
+            "secret.host",
+        ] {
+            assert!(
+                !exported.contains(leak),
+                "AuditStore::export_json(true) leaked '{leak}': {exported}"
+            );
+        }
         assert!(exported.contains("HTTP://***/v1"));
         assert!(exported.contains("HTTPS://***,https://***/v1"));
+        assert!(exported.contains("https://***?***"));
         let _ = fs::remove_dir_all(&base);
     }
 
