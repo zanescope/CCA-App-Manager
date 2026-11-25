@@ -268,15 +268,33 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     None
 }
 
-fn is_preceded_by_double_quote(text: &str, prefix_start: usize, is_windows: bool) -> bool {
+fn is_preceded_by_quote(text: &str, prefix_start: usize, is_windows: bool, quote: char) -> bool {
     let before = &text[..prefix_start];
     if is_windows {
         let mut chars = before.chars().rev();
         if chars.next() == Some(':') && chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
-            return chars.next() == Some('"');
+            return chars.next() == Some(quote);
         }
     }
-    before.ends_with('"')
+    before.ends_with(quote)
+}
+
+fn find_closing_single_quote_end(tail: &str) -> Option<usize> {
+    let mut iter = tail.char_indices().peekable();
+    while let Some((idx, c)) = iter.next() {
+        if is_hard_path_segment_boundary(c) {
+            return None;
+        }
+        if c == '\'' {
+            let is_inner_apostrophe = iter
+                .peek()
+                .is_some_and(|(_, next_c)| next_c.is_alphanumeric());
+            if !is_inner_apostrophe {
+                return (idx > 0).then_some(idx);
+            }
+        }
+    }
+    None
 }
 
 fn is_standalone_path_start(text: &str, prefix_start: usize, is_windows: bool) -> bool {
@@ -325,7 +343,8 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
         let prefix_start = start + rel;
         let abs = prefix_start + prefix.len();
         let tail = &out[abs..];
-        let quoted_start = is_preceded_by_double_quote(out, prefix_start, is_windows);
+        let double_quoted_start = is_preceded_by_quote(out, prefix_start, is_windows, '"');
+        let single_quoted_start = is_preceded_by_quote(out, prefix_start, is_windows, '\'');
         let standalone_start = is_standalone_path_start(out, prefix_start, is_windows);
 
         // Pass 1: Separator-terminated path segment (`C:\Users\John O'Connor\AppData`,
@@ -341,11 +360,20 @@ fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows
             }
         }
 
+        let single_quote_end = if single_quoted_start {
+            find_closing_single_quote_end(tail)
+        } else {
+            None
+        };
+
         let end = match hard_stop {
             Some((idx, c)) if c == sep && idx > 0 => abs + idx,
-            // Pass 2: Quote-terminated path ending directly at the username (`"C:\\Users\\John Doe"`).
-            Some((idx, '"')) if quoted_start && idx > 0 => abs + idx,
-            // Pass 2b: Bare standalone home directory path (`C:\Users\John Doe`, `/Users/Jane Doe`).
+            // Pass 2a: Double-quoted path ending directly at the username (`"C:\\Users\\John Doe"`).
+            Some((idx, '"')) if double_quoted_start && idx > 0 => abs + idx,
+            // Pass 2b: Single-quoted path ending directly at the username (`'C:\Users\Test Surname'`,
+            // `'C:\Users\John O'Connor'`, `'C:\Users\alice' and 'D:\Users\Bob Smith'`).
+            _ if single_quote_end.is_some() => abs + single_quote_end.unwrap(),
+            // Pass 2c: Bare standalone home directory path (`C:\Users\John Doe`, `/Users/Jane Doe`).
             None if standalone_start && !tail.is_empty() => abs + tail.len(),
             // Pass 3: Unquoted trailing path fallback — preserve inner apostrophes (`O'Connor`)
             // while stopping at whitespace, closing quotes, or punctuation.
@@ -651,6 +679,21 @@ mod tests {
                 r"error for 'C:\Users\O'Connor', retry",
                 r"error for 'C:\Users\***', retry",
                 vec!["O'Connor", "Connor"],
+            ),
+            (
+                r"failed to open 'C:\Users\Test Surname'",
+                r"failed to open 'C:\Users\***'",
+                vec!["Test", "Surname"],
+            ),
+            (
+                r"failed to open 'C:\Users\John O'Connor' and 'D:\Users\Bob Smith'",
+                r"failed to open 'C:\Users\***' and 'D:\Users\***'",
+                vec!["John", "Connor", "Bob", "Smith"],
+            ),
+            (
+                "failed to open '/Users/Jane O'Neill'",
+                "failed to open '/Users/***'",
+                vec!["Jane", "Neill"],
             ),
         ];
 

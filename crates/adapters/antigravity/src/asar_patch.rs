@@ -42,9 +42,13 @@ const DEFAULT_CONTENT_SKIP_SELECTORS: &[&str] = &[
     "user-input-step",
     ".user-input-step",
     "[data-user-input-step]",
+    "[data-testid='user-input-step']",
+    "[data-testid*='user-input-step']",
     "planner-response-text",
     ".planner-response-text",
     "[data-planner-response-text]",
+    "[data-testid='planner-response-text']",
+    "[data-testid*='planner-response-text']",
     "user-message",
     ".user-message",
     "assistant-message",
@@ -375,18 +379,6 @@ fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)> {
 
         if matched.len() == 1 {
             matched[0].clone()
-        } else if main_field.is_none() {
-            if let Some(root_preload) = candidates
-                .iter()
-                .find(|p| p.eq_ignore_ascii_case("preload.js"))
-                .cloned()
-            {
-                root_preload
-            } else {
-                return Err(AntigravityError::AmbiguousPreloadEntrypoints(
-                    candidates.join(", "),
-                ));
-            }
         } else {
             return Err(AntigravityError::AmbiguousPreloadEntrypoints(
                 candidates.join(", "),
@@ -573,6 +565,30 @@ mod tests {
             build_antigravity_asar_patch_plan(&root_and_dist_bytes, &pack, BrandTitleMode::English)
                 .unwrap();
         assert_eq!(plan_dist.preload_entry_path, "dist/preload.js");
+
+        // When `package.json` OMITS `"main"` (e.g. default `index.js` loads `dist/preload.js`)
+        // AND both root `preload.js` and `dist/preload.js` exist, there is insufficient entrypoint
+        // evidence — MUST fail closed with `AmbiguousPreloadEntrypoints` instead of guessing root!
+        let mut no_main_ambig = AsarFixtureBuilder::new();
+        no_main_ambig
+            .add_text(
+                "package.json",
+                r#"{"name":"antigravity","version":"1.2.5"}"#,
+            )
+            .add_text(
+                "index.js",
+                "new BrowserWindow({ webPreferences: { preload: path.join(__dirname, 'dist/preload.js') } });",
+            )
+            .add_text("preload.js", "console.log('root helper');")
+            .add_text("dist/preload.js", "console.log('real dist preload');");
+        let (no_main_bytes, _) = no_main_ambig.build_bytes().unwrap();
+        let no_main_err =
+            build_antigravity_asar_patch_plan(&no_main_bytes, &pack, BrandTitleMode::English)
+                .unwrap_err();
+        assert!(
+            matches!(no_main_err, AntigravityError::AmbiguousPreloadEntrypoints(_)),
+            "missing package.json main with multiple preload.js must return AmbiguousPreloadEntrypoints, got: {no_main_err:?}"
+        );
     }
 
     #[test]
@@ -652,6 +668,11 @@ class MockNode {{
     if (attrEq) {{
       return this.getAttribute(attrEq[1]) === attrEq[2];
     }}
+    const attrContains = s.match(/^\[([a-zA-Z0-9_-]+)\*=['"]([^'"]*)['"]\]$/);
+    if (attrContains) {{
+      const v = this.getAttribute(attrContains[1]);
+      return v !== null && v.includes(attrContains[2]);
+    }}
     const attrHas = s.match(/^\[([a-zA-Z0-9_-]+)\]$/);
     if (attrHas) {{
       return this.getAttribute(attrHas[1]) !== null;
@@ -691,7 +712,14 @@ const uiText = uiButton.appendChild(text("Agent Manager"));
 const settingsBtn = root.appendChild(new MockNode(1, "button"));
 const settingsBtnText = settingsBtn.appendChild(text("Settings"));
 
-// Antigravity actual prompt / assistant response nodes (tag AND class variants) MUST NEVER translate "Settings"!
+// Antigravity actual prompt / assistant response nodes (`data-testid`, tag, AND class variants)
+// MUST NEVER translate "Settings"!
+const userStepTestId = root.appendChild(new MockNode(1, "div", {{ "data-testid": "user-input-step" }}));
+const userStepTestIdText = userStepTestId.appendChild(new MockNode(1, "p")).appendChild(text("Settings"));
+
+const plannerTestId = root.appendChild(new MockNode(1, "div", {{ "data-testid": "planner-response-text" }}));
+const plannerTestIdText = plannerTestId.appendChild(new MockNode(1, "p")).appendChild(text("Settings"));
+
 const userStepTag = root.appendChild(new MockNode(1, "user-input-step"));
 const userStepTagText = userStepTag.appendChild(new MockNode(1, "p")).appendChild(text("Settings"));
 
@@ -761,6 +789,8 @@ globalThis.document = {{
 assert.equal(uiText.nodeValue, "智能体管理", "normal UI label should translate");
 assert.equal(uiButton.getAttribute("title"), "智能体管理", "normal UI title attr should translate");
 assert.equal(settingsBtnText.nodeValue, "设置", "normal UI Settings button should translate");
+assert.equal(userStepTestIdText.nodeValue, "Settings", "[data-testid='user-input-step'] must NEVER translate user input");
+assert.equal(plannerTestIdText.nodeValue, "Settings", "[data-testid='planner-response-text'] must NEVER translate assistant response");
 assert.equal(userStepTagText.nodeValue, "Settings", "<user-input-step> must NEVER translate user input");
 assert.equal(userStepClsText.nodeValue, "Settings", ".user-input-step must NEVER translate user input");
 assert.equal(plannerTagText.nodeValue, "Settings", "<planner-response-text> must NEVER translate response");

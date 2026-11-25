@@ -136,6 +136,12 @@ impl OperationCoordinator {
                     .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
                     .map_err(|e| self.baseline_error(lock, target, e))?;
+                electron_state::verify_macos_bundle_sync_compatible(
+                    target,
+                    &classification.current_header_hashes,
+                    macos_bundle_sync_mode_for("claude"),
+                )
+                .map_err(|e| self.baseline_error(lock, target, e))?;
                 let primary_sha = classification
                     .current_file_hashes
                     .get("primary_asar")

@@ -113,6 +113,15 @@ impl SignatureVerifier for ReadOnlyExeFallbackVerifier<'_> {
         self.inner
             .verify_installation(install_root, exe_path.or(self.read_only_exe.as_deref()))
     }
+
+    fn verify_store_package_provenance(
+        &self,
+        package_root: &Path,
+        expected_package_name: &str,
+    ) -> electron_state::CodeSignatureStatus {
+        self.inner
+            .verify_store_package_provenance(package_root, expected_package_name)
+    }
 }
 
 fn discover_antigravity_read_only_exe(target: &InstallTargetFiles) -> Option<PathBuf> {
@@ -311,6 +320,16 @@ impl OperationCoordinator {
                     .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
                     .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
+                // Re-verify macOS `.app` Info.plist and pure-ASAR Electron Framework constraints
+                // even on the idempotent path (e.g. if an app repair swapped back an Electron
+                // Framework binary with an active 66-byte digest slot) BEFORE reporting success
+                // or deleting caches!
+                electron_state::verify_macos_bundle_sync_compatible(
+                    &pure_target,
+                    &classification.current_header_hashes,
+                    macos_bundle_sync_mode_for("antigravity"),
+                )
+                .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
                 let (cleared_cache_dirs, skipped_cache_dirs) = if options.clear_caches {
                     self.clean_antigravity_caches_guarded(&cache_roots)
                 } else {

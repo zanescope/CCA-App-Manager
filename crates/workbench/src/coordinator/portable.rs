@@ -685,8 +685,11 @@ impl OperationCoordinator {
     }
 
     /// Validate a Codex source installation using `sig_verifier` FIRST, authorizing Store
-    /// `AppxBlockMap.xml` unpacked-PE verification ONLY when the source passes official signature
-    /// verification (`VerifiedOfficial`) AND its non-symlink `AppxManifest.xml` confirms `OpenAI.Codex`.
+    /// `AppxBlockMap.xml` unpacked-PE verification ONLY when `source_root` passes package-level
+    /// Windows Store provenance verification (`verify_store_package_provenance` -> `VerifiedOfficial`,
+    /// binding the directory to an OS-registered Store package root & Marketplace-signed catalog —
+    /// NEVER trusting an arbitrary folder merely because it holds a signed EXE!) AND its
+    /// non-symlink `AppxManifest.xml` confirms `OpenAI.Codex`.
     pub fn validate_codex_source_with_signature(
         &self,
         source_root: &Path,
@@ -699,16 +702,16 @@ impl OperationCoordinator {
         String,
     > {
         let canonical_source = source_root.canonicalize().map_err(|e| e.to_string())?;
-        let payload_root = resolve_codex_payload_root(&canonical_source)
+        let _payload_root = resolve_codex_payload_root(&canonical_source)
             .map_err(|e| e.to_string())?
             .canonicalize()
             .map_err(|e| e.to_string())?;
-        let exe_for_sig = resolve_codex_main_exe(&canonical_source, &payload_root);
-        let sig_status =
-            sig_verifier.verify_installation(&canonical_source, exe_for_sig.as_deref());
+        let store_pkg_status =
+            sig_verifier.verify_store_package_provenance(&canonical_source, "OpenAI.Codex");
 
         let verified_store_blockmap =
-            if let electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } = sig_status
+            if let electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } =
+                store_pkg_status
             {
                 let manifest_path = canonical_source.join("AppxManifest.xml");
                 let bm_path = canonical_source.join("AppxBlockMap.xml");
@@ -743,6 +746,110 @@ impl OperationCoordinator {
             validate_codex_portable_source_with_trusted_blockmap(&canonical_source, trusted_bm_ref)
                 .map_err(|e| e.to_string())?;
         Ok((validated, verified_store_blockmap))
+    }
+
+    /// Safely backfill `<shared_state>/<root_id>/store-provenance.json` for a legacy (pre-provenance,
+    /// e.g. `287e3b8`) Store portable clone that has a copied `AppxBlockMap.xml` on disk but no
+    /// out-of-band provenance record yet.
+    ///
+    /// Strictly refuses to trust the local `AppxBlockMap.xml` on its own: ONLY writes provenance
+    /// when a live, package-level verified official Store `OpenAI.Codex` package on this machine
+    /// has a byte-for-byte SHA-256 identical `AppxBlockMap.xml`!
+    pub(super) fn try_backfill_legacy_store_provenance_under_lock(
+        &self,
+        lock: &TargetLockGuard,
+        target: &InstallTargetFiles,
+        sig_verifier: &dyn SignatureVerifier,
+    ) -> Result<bool, String> {
+        if target.app != "codex" {
+            return Ok(false);
+        }
+        let prov_path =
+            electron_state::store_provenance_path_for_state_dir(lock.install_state_dir());
+        if prov_path.exists() {
+            return Ok(false);
+        }
+        let local_bm = target.install_root.join("AppxBlockMap.xml");
+        if !local_bm.is_file() || is_symlink_or_reparse(&local_bm).unwrap_or(true) {
+            return Ok(false);
+        }
+        let local_bm_bytes = fs::read(&local_bm).map_err(|e| e.to_string())?;
+        let local_bm_sha = sha256_hex(&local_bm_bytes);
+
+        let mut candidate_store_roots: Vec<PathBuf> = Vec::new();
+        let mut push_candidate = |p: PathBuf| {
+            if !candidate_store_roots.iter().any(|existing| existing == &p) {
+                candidate_store_roots.push(p);
+            }
+        };
+        for det in self.path_guard.snapshot_roots() {
+            if det.app == "codex" && det.read_only {
+                push_candidate(det.path);
+            }
+        }
+        if let Some(host_store_root) = adapter_codex::detect_codex_installation()
+            .install_root
+            .filter(|_| adapter_codex::detect_codex_installation().install_kind == "msix-store")
+        {
+            push_candidate(PathBuf::from(host_store_root));
+        }
+
+        let default_verifier = self.signature_verifier_for("codex");
+        for store_root in candidate_store_roots {
+            let Ok(canonical_store) = store_root.canonicalize() else {
+                continue;
+            };
+            let store_manifest = canonical_store.join("AppxManifest.xml");
+            let store_bm = canonical_store.join("AppxBlockMap.xml");
+            if !store_manifest.is_file()
+                || !store_bm.is_file()
+                || is_symlink_or_reparse(&store_manifest).unwrap_or(true)
+                || is_symlink_or_reparse(&store_bm).unwrap_or(true)
+            {
+                continue;
+            }
+            let Ok(manifest_xml) = fs::read_to_string(&store_manifest) else {
+                continue;
+            };
+            if !appx_manifest_confirms_codex_identity(&manifest_xml) {
+                continue;
+            }
+            let verified_pub = match sig_verifier
+                .verify_store_package_provenance(&canonical_store, "OpenAI.Codex")
+            {
+                electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } => {
+                    Some(publisher)
+                }
+                _ => match default_verifier
+                    .verify_store_package_provenance(&canonical_store, "OpenAI.Codex")
+                {
+                    electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } => {
+                        Some(publisher)
+                    }
+                    _ => None,
+                },
+            };
+            let Some(publisher) = verified_pub else {
+                continue;
+            };
+            let Ok(store_bm_bytes) = fs::read(&store_bm) else {
+                continue;
+            };
+            if sha256_hex(&store_bm_bytes).eq_ignore_ascii_case(&local_bm_sha) {
+                let record = electron_state::StoreProvenanceRecord {
+                    schema_version: 1,
+                    root_id: lock.root_id().to_string(),
+                    app: "codex".into(),
+                    source_root: canonical_store.display().to_string(),
+                    blockmap_sha256: local_bm_sha,
+                    verified_publisher: publisher,
+                    recorded_at: chrono::Utc::now().to_rfc3339(),
+                };
+                electron_state::write_store_provenance(lock, &record).map_err(|e| e.to_string())?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Clone a read-only Windows MSIX / Store (or standard) Codex installation into a

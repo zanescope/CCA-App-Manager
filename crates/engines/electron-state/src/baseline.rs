@@ -64,6 +64,18 @@ pub trait SignatureVerifier {
         install_root: &Path,
         exe_path: Option<&Path>,
     ) -> CodeSignatureStatus;
+
+    /// Verify package-level Windows Store / MSIX provenance authorizing `AppxBlockMap.xml`
+    /// under `package_root`. MUST bind `package_root` to an OS-registered healthy Store package
+    /// root and package-level Store signature (`AppxSignature.p7x` + `CodeIntegrity.cat`) —
+    /// NEVER satisfied merely by a signed EXE sitting next to arbitrary XML files!
+    fn verify_store_package_provenance(
+        &self,
+        _package_root: &Path,
+        _expected_package_name: &str,
+    ) -> CodeSignatureStatus {
+        CodeSignatureStatus::UnsignedOrUnverified
+    }
 }
 
 /// Conservative default verifier when platform Authenticode/codesign verification is not yet wired.
@@ -169,17 +181,20 @@ fn appx_manifest_confirms_codex_identity(manifest_xml: &str) -> bool {
 }
 
 /// Load an authenticated Store `AppxBlockMap.xml` ONLY when:
-/// 1. The installation is a verified official Store MSIX source (`sig_status == VerifiedOfficial`
-///    AND non-symlink `AppxManifest.xml` confirms `OpenAI.Codex` AND non-symlink `AppxBlockMap.xml`
-///    exists), OR
-/// 2. `<shared_state>/<root_id>/store-provenance.json` records a verified Store clone AND the
-///    non-symlink `AppxBlockMap.xml` inside `install_root` matches `blockmap_sha256` byte-for-byte.
+/// 1. `<shared_state>/<root_id>/store-provenance.json` records a verified Store clone AND the
+///    non-symlink `AppxBlockMap.xml` inside `install_root` matches `blockmap_sha256` byte-for-byte
+///    (failing closed with `Err` if tampered or removed), OR
+/// 2. Direct read-only inspection of an official Windows Store MSIX root that passes package-level
+///    Store provenance verification (`sig_verifier.verify_store_package_provenance(...)` ->
+///    `VerifiedOfficial`, binding `install_root` to the OS-registered Store package root and
+///    Marketplace-signed package catalog — NEVER trusting an arbitrary directory just because it
+///    contains a signed EXE!) AND non-symlink `AppxManifest.xml` confirms `OpenAI.Codex`.
 ///
 /// Ordinary ZIP installations and unverified directories ALWAYS get `Ok(None)`.
 pub fn load_verified_store_blockmap_for_backups_dir(
     install_root: &Path,
     backups_dir: &Path,
-    sig_status: &CodeSignatureStatus,
+    sig_verifier: &dyn SignatureVerifier,
 ) -> Result<Option<(PathBuf, String)>> {
     let canonical_root = fs::canonicalize(install_root)?;
     let (_, expected_root_id) = tx_engine::canonical_install_root_id(install_root)?;
@@ -223,18 +238,21 @@ pub fn load_verified_store_blockmap_for_backups_dir(
         }
     }
 
-    // 2. Direct read-only inspection of a verified official Windows Store MSIX root.
-    if matches!(sig_status, CodeSignatureStatus::VerifiedOfficial { .. }) {
-        let manifest_path = install_root.join("AppxManifest.xml");
-        let bm_path = install_root.join("AppxBlockMap.xml");
-        if manifest_path.is_file() && bm_path.is_file() {
-            reject_linked_members(install_root, &manifest_path)?;
-            reject_linked_members(install_root, &bm_path)?;
-            let manifest_xml = fs::read_to_string(&manifest_path)?;
-            if appx_manifest_confirms_codex_identity(&manifest_xml) {
-                let bm_xml = fs::read_to_string(&bm_path)?;
-                return Ok(Some((canonical_root, bm_xml)));
-            }
+    // 2. Direct read-only inspection of a package-level verified official Windows Store MSIX root.
+    let manifest_path = install_root.join("AppxManifest.xml");
+    let bm_path = install_root.join("AppxBlockMap.xml");
+    if manifest_path.is_file() && bm_path.is_file() {
+        reject_linked_members(install_root, &manifest_path)?;
+        reject_linked_members(install_root, &bm_path)?;
+        let manifest_xml = fs::read_to_string(&manifest_path)?;
+        if appx_manifest_confirms_codex_identity(&manifest_xml)
+            && matches!(
+                sig_verifier.verify_store_package_provenance(install_root, "OpenAI.Codex"),
+                CodeSignatureStatus::VerifiedOfficial { .. }
+            )
+        {
+            let bm_xml = fs::read_to_string(&bm_path)?;
+            return Ok(Some((canonical_root, bm_xml)));
         }
     }
 
@@ -482,6 +500,46 @@ pub fn backup_needs_macos_bundle_metadata_upgrade(
     Ok(!has_plist || (bundle.electron_framework.is_some() && !has_fw))
 }
 
+/// Strictly read-only macOS `.app` bundle integrity check used by idempotent fast paths (before
+/// reporting `Committed` or clearing caches):
+/// 1. Under `PlistOnly` (pure-ASAR apps like Antigravity), rejects any active 66-byte
+///    `IntegrityDictionaryDigestSlot` in `Electron Framework`!
+/// 2. Verifies `Contents/Info.plist` `ElectronAsarIntegrity` matches `header_hashes`.
+/// 3. Under `PlistAndFramework`, verifies any active `Electron Framework` digest slots match
+///    `Contents/Info.plist`.
+pub fn verify_macos_bundle_sync_compatible(
+    target: &InstallTargetFiles,
+    header_hashes: &BTreeMap<String, String>,
+    mode: MacosBundleSyncMode,
+) -> Result<()> {
+    let Some(bundle) = discover_macos_bundle_sync_targets(target, mode)? else {
+        return Ok(());
+    };
+    verify_macos_bundle_headers(target, header_hashes)?;
+    if let Some(ref fw) = bundle.electron_framework {
+        let info_bytes = fs::read(&bundle.info_plist)?;
+        let entries =
+            asar_core::integrity::plist_integrity_entries(&info_bytes)?.ok_or_else(|| {
+                InstallStateError::ValidationFailed(
+                    "Info.plist missing ElectronAsarIntegrity".into(),
+                )
+            })?;
+        let expected_digest = compute_macos_integrity_dictionary_digest(&entries);
+        let fw_bytes = fs::read(fw)?;
+        let active = read_electron_framework_active_digests(&fw_bytes)?.ok_or_else(|| {
+            InstallStateError::ValidationFailed(
+                "Electron Framework missing active IntegrityDictionaryDigestSlot".into(),
+            )
+        })?;
+        if !active.iter().all(|slot| slot == &expected_digest) {
+            return Err(InstallStateError::ValidationFailed(
+                "Electron Framework IntegrityDictionaryDigestSlot does not match Info.plist".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_macos_bundle_headers_from_plist_bytes(
     target: &InstallTargetFiles,
     bundle_root: &Path,
@@ -616,7 +674,7 @@ pub fn classify_install_baseline(
     let trusted_store_blockmap = match load_verified_store_blockmap_for_backups_dir(
         &target.install_root,
         backups_dir,
-        &sig_status,
+        sig_verifier,
     ) {
         Ok(bm) => bm,
         Err(e) => {

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use adapter_codex::{
     build_codex_asar_patch_spec, plan_apply_locale_override, plan_revert_locale_override,
-    resolve_codex_main_exe, resolve_codex_payload_root, validate_codex_portable_source,
+    resolve_codex_payload_root, validate_codex_portable_source,
     validate_codex_portable_source_with_trusted_blockmap,
     verify_codex_portable_destination_with_trusted_blockmap, CodexPortableCloneReport,
     ExpectedCodexPortableDigest, I18nGateResult, JsLiteralPatchStats, LocaleApplyPlan,
@@ -180,26 +180,60 @@ impl OperationCoordinator {
                 return Err("随包 CLI 路径越出已授权的安装目录，已拒绝启动。".into());
             }
         }
+        let verify_bound_exe = |recorded_exe: &Path| -> Result<(), String> {
+            match recorded_exe.canonicalize() {
+                Ok(canonical_recorded) => {
+                    if canonical_recorded != canonical_exe {
+                        return Err(format!(
+                            "便携目录主程序已发生变化（登记：{}，当前：{}），已拒绝回退至其他可执行文件，请核查安装目录或重新克隆后再启动。",
+                            canonical_recorded.display(),
+                            canonical_exe.display()
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(format!(
+                    "已登记的 Codex 主程序 {} 缺失或无法访问（{err}），已拒绝回退至其他可执行文件，请核查安装目录或重新克隆后再启动。",
+                    recorded_exe.display()
+                )),
+            }
+        };
         if let Some(recorded) = self
             .path_guard
             .installation_by_root("codex", &detected.path)
         {
             if let Some(ref recorded_exe) = recorded.exe_path {
-                match recorded_exe.canonicalize() {
-                    Ok(canonical_recorded) => {
-                        if canonical_recorded != canonical_exe {
-                            return Err(format!(
-                                "便携目录主程序已发生变化（登记：{}，当前：{}），请重新扫描确认后再启动。",
-                                canonical_recorded.display(),
-                                canonical_exe.display()
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        return Err(format!(
-                            "已登记的 Codex 主程序 {} 缺失或无法访问（{err}），已拒绝回退至其他可执行文件，请重新扫描确认后再启动。",
-                            recorded_exe.display()
-                        ));
+                verify_bound_exe(recorded_exe)?;
+            }
+        }
+        // Also cross-check on-disk `registered-installations.json` directly so even after a
+        // fresh `scan_all_apps` or alternate root discovery, a missing bound GUI NEVER silently
+        // falls back to an auxiliary stub such as `Codex.exe`!
+        let registered = self.load_registered_portable_installations_checked()?;
+        let norm_key = |p: &Path| -> String {
+            let s = p
+                .canonicalize()
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .replace('\\', "/");
+            #[cfg(windows)]
+            {
+                s.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                s
+            }
+        };
+        let target_key = norm_key(&canonical_root);
+        for entry in registered {
+            if entry.app != "codex" {
+                continue;
+            }
+            if norm_key(Path::new(&entry.install_root)) == target_key {
+                if let Some(ref recorded_exe) = entry.exe_path {
+                    if !recorded_exe.trim().is_empty() {
+                        verify_bound_exe(Path::new(recorded_exe))?;
                     }
                 }
             }

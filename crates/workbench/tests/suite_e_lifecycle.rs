@@ -2586,7 +2586,56 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         .unwrap()
         .is_empty());
 
-    // Now configure an official Store signature verifier for `msix_src`!
+    // 1e. H-P1-3 negative check: a signed EXE alone (`verify_installation` == VerifiedOfficial,
+    //     `verify_store_package_provenance` == UnsignedOrUnverified) sitting next to arbitrary
+    //     `AppxManifest.xml` + `AppxBlockMap.xml` MUST NOT authorize Store BlockMap verification!
+    struct SignedExeOnlySig;
+    impl electron_state::SignatureVerifier for SignedExeOnlySig {
+        fn verify_installation(
+            &self,
+            _install_root: &Path,
+            _exe_path: Option<&Path>,
+        ) -> electron_state::CodeSignatureStatus {
+            electron_state::CodeSignatureStatus::VerifiedOfficial {
+                publisher: "OpenAI OpCo, LLC (EXE only)".into(),
+            }
+        }
+    }
+    let guard_exe_only = PathGuard::empty();
+    guard_exe_only.allow_root(&base).unwrap();
+    guard_exe_only
+        .set_scan(
+            vec![workbench::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: msix_src.clone(),
+                read_only: true,
+            }],
+            vec![],
+        )
+        .unwrap();
+    let coord_exe_only = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared_exe_only")),
+        guard_exe_only,
+        AuditStore::open(base.join("audit_exe_only.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path.clone())
+    .with_signature_verifiers(
+        workbench::SignatureVerifierRegistry::conservative()
+            .with_verifier_override("codex", std::sync::Arc::new(SignedExeOnlySig)),
+    );
+    let exe_only_err = coord_exe_only
+        .prepare_codex_portable_copy(&msix_src, &base.join("exe_only_out"), &stopped)
+        .unwrap_err();
+    assert!(
+        exe_only_err.contains("unpacked")
+            || exe_only_err.contains("长度不一致")
+            || exe_only_err.contains("完整性"),
+        "signed EXE alone without package-level Store provenance must reject BlockMap, got: {exe_only_err}"
+    );
+    assert!(!base.join("exe_only_out").exists());
+
+    // Now configure an official package-level Store verifier for `msix_src`!
     struct VerifiedOfficialStoreSig {
         trusted_source: PathBuf,
     }
@@ -2599,6 +2648,24 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
             if fs::canonicalize(install_root).ok() == fs::canonicalize(&self.trusted_source).ok() {
                 electron_state::CodeSignatureStatus::VerifiedOfficial {
                     publisher: "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B".into(),
+                }
+            } else {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+
+        fn verify_store_package_provenance(
+            &self,
+            package_root: &Path,
+            expected_package_name: &str,
+        ) -> electron_state::CodeSignatureStatus {
+            if expected_package_name.eq_ignore_ascii_case("OpenAI.Codex")
+                && fs::canonicalize(package_root).ok()
+                    == fs::canonicalize(&self.trusted_source).ok()
+            {
+                electron_state::CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "OpenAI Codex Official (CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B)"
+                        .into(),
                 }
             } else {
                 electron_state::CodeSignatureStatus::UnsignedOrUnverified
@@ -2716,8 +2783,9 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
     );
     assert!(launch_spec.requires_bundled_cli);
 
-    // 4b. P1-3 regression: if the registered `ChatGPT.exe` disappears while auxiliary stub `Codex.exe`
-    //     is still present, `plan_codex_portable_launch` MUST FAIL CLOSED (NEVER return `Ok(Codex.exe)`)!
+    // 4b. H-P1-1 regression: if the registered `ChatGPT.exe` disappears while auxiliary stub `Codex.exe`
+    //     is still present, BOTH direct `plan_codex_portable_launch` AND `plan_codex_portable_launch`
+    //     AFTER running desktop startup `scan_all_apps(false)` MUST FAIL CLOSED (NEVER return `Ok(Codex.exe)`)!
     let moved_chatgpt = base.join("ChatGPT.exe.moved_away");
     fs::rename(portable_dest.join("ChatGPT.exe"), &moved_chatgpt).unwrap();
     assert!(portable_dest.join("Codex.exe").is_file());
@@ -2727,10 +2795,29 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
     assert!(
         missing_gui_err.contains("已登记")
             || missing_gui_err.contains("ChatGPT.exe")
-            || missing_gui_err.contains("重新扫描"),
+            || missing_gui_err.contains("重新克隆"),
         "missing registered GUI must fail closed instead of falling back to Codex.exe, got: {missing_gui_err}"
     );
+    let scan_after_move = workbench::scan::scan_all_apps(&coord, false).unwrap();
+    assert!(
+        scan_after_move
+            .codex
+            .exe_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("ChatGPT.exe")),
+        "scan_all_apps(false) must preserve registered ChatGPT.exe conflict instead of falling back to Codex.exe: {:?}",
+        scan_after_move.codex.exe_path
+    );
+    let missing_gui_after_scan_err = coord
+        .plan_codex_portable_launch(&portable_dest)
+        .unwrap_err();
+    assert!(
+        missing_gui_after_scan_err.contains("已登记")
+            || missing_gui_after_scan_err.contains("ChatGPT.exe"),
+        "plan_codex_portable_launch after scan_all_apps(false) must STILL reject missing registered GUI, got: {missing_gui_after_scan_err}"
+    );
     fs::rename(&moved_chatgpt, portable_dest.join("ChatGPT.exe")).unwrap();
+    let _ = workbench::scan::scan_all_apps(&coord, false).unwrap();
     assert!(coord.plan_codex_portable_launch(&portable_dest).is_ok());
 
     // 5. Add a user-created file inside the cloned portable directory, then upgrade IN-PLACE via ZIP!
@@ -3008,7 +3095,35 @@ fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_co
     assert_eq!(fs::read(&patch_path).unwrap(), patch_bytes_before);
     assert_eq!(fs::read(&journal_path).unwrap(), journal_bytes_before);
 
-    // 4. Once all Codex `ChatGPT.exe` processes exit, B's localize recovers cleanly!
+    // 4. Once all Codex `ChatGPT.exe` processes exit, B's localize recovers cleanly AND
+    //    H-P1-2: the shared-config WAL rollback window itself MUST be protected by
+    //    `OperationPhase::Committing` / `QuitPolicy::Block` from BEFORE `RollingBack` starts
+    //    until AFTER rollback finishes!
+    let observed_recovery_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+        Option<String>,
+        workbench::OperationPhase,
+        bool,
+        Vec<tx_engine::TxState>,
+    )>::new()));
+    let obs_clone = std::sync::Arc::clone(&observed_recovery_events);
+    let cfg_state_for_obs = cfg_state_dir.clone();
+    coord.operation_tracker.set_phase_observer(Some(
+        move |snap: &workbench::ActiveOperationSnapshot, policy: &workbench::QuitPolicy| {
+            let wal_states = tx_engine::discover_pending_journals_readonly(&cfg_state_for_obs)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|j| j.state)
+                .collect();
+            let is_blocked = matches!(policy, workbench::QuitPolicy::Block { .. });
+            obs_clone.lock().unwrap().push((
+                snap.operation_kind.clone(),
+                snap.phase,
+                is_blocked,
+                wal_states,
+            ));
+        },
+    ));
+
     coord
         .execute_guarded_codex_localize(
             &target_b,
@@ -3019,6 +3134,33 @@ fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_co
             workbench::CrashPoint::None,
         )
         .unwrap();
+    coord
+        .operation_tracker
+        .set_phase_observer::<fn(&workbench::ActiveOperationSnapshot, &workbench::QuitPolicy)>(
+            None,
+        );
+
+    let events = observed_recovery_events.lock().unwrap();
+    let enter_idx = events
+        .iter()
+        .position(|(kind, phase, blocked, wal)| {
+            kind.as_deref() == Some("codex-shared-wal-recovery")
+                && *phase == workbench::OperationPhase::Committing
+                && *blocked
+                && wal.contains(&tx_engine::TxState::Committing)
+        })
+        .expect("shared WAL recovery MUST arm OperationPhase::Committing + QuitPolicy::Block BEFORE WAL transitions to RollingBack");
+    let after_exit = events
+        .iter()
+        .skip(enter_idx + 1)
+        .find(|(kind, _, _, _)| kind.as_deref() != Some("codex-shared-wal-recovery"))
+        .expect("shared WAL recovery guard must exit after rollback finishes");
+    assert!(
+        after_exit.3.is_empty(),
+        "QuitPolicy::Block for shared WAL recovery must stay held until WAL rollback finishes completely, observed: {:?}",
+        *events
+    );
+
     let final_cfg = fs::read_to_string(&cfg_path).unwrap();
     assert!(
         final_cfg.contains("localeOverride = \"zh-CN\""),
@@ -3166,6 +3308,420 @@ fn m2_2h_p2_legacy_registered_store_copy_without_managed_record_upgrades_in_plac
     assert!(legacy_dest
         .join(workbench::OWNED_FILES_MANIFEST_NAME)
         .is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m2_2h_p1_store_clone_zip_upgrade_swap_crash_recovery_clears_stale_provenance_and_replays_cleanup_failure(
+) {
+    struct VerifiedStoreSource(PathBuf);
+    impl electron_state::SignatureVerifier for VerifiedStoreSource {
+        fn verify_installation(
+            &self,
+            install_root: &Path,
+            _exe_path: Option<&Path>,
+        ) -> electron_state::CodeSignatureStatus {
+            if fs::canonicalize(install_root).ok() == fs::canonicalize(&self.0).ok() {
+                electron_state::CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "OpenAI Codex Official".into(),
+                }
+            } else {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+        fn verify_store_package_provenance(
+            &self,
+            package_root: &Path,
+            expected_package_name: &str,
+        ) -> electron_state::CodeSignatureStatus {
+            if expected_package_name.eq_ignore_ascii_case("OpenAI.Codex")
+                && fs::canonicalize(package_root).ok() == fs::canonicalize(&self.0).ok()
+            {
+                electron_state::CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "OpenAI Codex Official".into(),
+                }
+            } else {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+    }
+
+    let base = fresh_base("m2_2h_swap_crash_prov_cleanup");
+    let msix_src = base.join("OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0");
+    let msix_app = msix_src.join("app");
+    let portable_dest = base.join("portable_codex");
+    let codex_home = base.join("codex-home");
+    fs::create_dir_all(msix_app.join("resources")).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
+
+    // 1. Create verified official Store source with Store-resigned bindings.node + AppxBlockMap.xml.
+    let mut orig_bindings = b"MZ\x90\x00".to_vec();
+    orig_bindings.resize(70_000, 0x41);
+    let mut resigned_bindings = orig_bindings.clone();
+    resigned_bindings.extend_from_slice(&vec![0x5A; 15_664]);
+    let mut b1 = AsarFixtureBuilder::new();
+    b1.add_text(
+        "package.json",
+        r#"{"name":"openai-codex-electron","version":"26.1120.41243","codexWindowsAppContainedCore":"1"}"#,
+    )
+    .add_text("dist/main.js", VALID_CODEX_MAIN_JS)
+    .add_unpacked_file("node_modules/native/bindings.node", orig_bindings);
+    let h1 = b1
+        .write_to_disk(&msix_app.join("resources").join("app.asar"))
+        .unwrap();
+    fs::write(
+        msix_app
+            .join("resources")
+            .join("app.asar.unpacked")
+            .join("node_modules")
+            .join("native")
+            .join("bindings.node"),
+        &resigned_bindings,
+    )
+    .unwrap();
+    fs::write(
+        msix_src.join("AppxBlockMap.xml"),
+        build_appx_blockmap_xml(
+            r"app\resources\app.asar.unpacked\node_modules\native\bindings.node",
+            &resigned_bindings,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        msix_src.join("AppxManifest.xml"),
+        r#"<Package><Identity Name="OpenAI.Codex" Version="26.1120.5083.0"/><Applications><Application Id="App" Executable="app/ChatGPT.exe"/></Applications></Package>"#,
+    )
+    .unwrap();
+    fs::write(
+        msix_app.join("ChatGPT.exe"),
+        build_synthetic_electron_exe(&[("app.asar", &h1)]),
+    )
+    .unwrap();
+    fs::write(msix_app.join("resources").join("codex.exe"), b"BUNDLED-CLI").unwrap();
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    guard
+        .set_scan(
+            vec![workbench::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: msix_src.clone(),
+                read_only: true,
+            }],
+            vec![],
+        )
+        .unwrap();
+
+    let shared_root = SharedStateRoot::with_base_dir(base.join("shared"));
+    let coord = OperationCoordinator::new(
+        shared_root.clone(),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(codex_home.join("config.toml"))
+    .with_signature_verifiers(
+        workbench::SignatureVerifierRegistry::conservative().with_verifier_override(
+            "codex",
+            std::sync::Arc::new(VerifiedStoreSource(msix_src.clone())),
+        ),
+    );
+    let stopped = StaticProbe(vec![]);
+
+    coord
+        .prepare_codex_portable_copy(&msix_src, &portable_dest, &stopped)
+        .unwrap();
+    let clone_id = coord.list_managed_installations().unwrap()[0]
+        .install_id
+        .clone();
+    let (_, dest_state_dir) = shared_root.install_dir_for(&portable_dest).unwrap();
+    let prov_path = electron_state::store_provenance_path_for_state_dir(&dest_state_dir);
+    let marker_path = dest_state_dir.join("dir-publish.json");
+    assert!(prov_path.is_file());
+
+    // 2. Upgrade Store clone to v2 ZIP, injecting crash right after directory swap and BEFORE
+    //    `dir-publish.json` transitions to `NewPublished`!
+    let zip_v2 = base.join("codex-v2-clean.zip");
+    build_codex_portable_zip(&zip_v2, "26.1200.9", VALID_CODEX_MAIN_JS);
+    let crash_err = coord
+        .install_or_update_codex_portable_from_archive_with_fault(
+            &zip_v2,
+            &portable_dest,
+            &CodexArchiveInstallOptions {
+                install_id: Some(clone_id),
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            None,
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            workbench::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
+        )
+        .unwrap_err();
+    assert!(crash_err.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+    assert!(marker_path.is_file());
+    assert!(prov_path.is_file());
+
+    // 2b. Verify replayable cleanup-failure handling directly: if post-publish cleanup fails,
+    //     `dir-publish.json` MUST remain on disk so the subsequent recovery retries cleanly!
+    {
+        let lock = shared_root
+            .try_acquire_lock(&portable_dest, "community", "tx-fail-clean", "test")
+            .unwrap();
+        let failing_cleanup = |_lk: &electron_state::TargetLockGuard| -> Result<(), String> {
+            Err("simulated transient store-provenance lock".into())
+        };
+        let fail_err = installer::recover_interrupted_dir_publish_under_lock_with_cleanup(
+            &shared_root,
+            &lock,
+            &coord.audit_store,
+            Some(&failing_cleanup),
+        )
+        .unwrap_err();
+        assert!(fail_err.to_string().contains("simulated transient"));
+        assert!(
+            marker_path.is_file(),
+            "dir-publish.json MUST remain preserved when post-publish provenance cleanup fails"
+        );
+        assert!(prov_path.is_file());
+    }
+
+    // 3. Now recover through the public `execute_guarded_codex_localize` entry point:
+    //    MUST clear `store-provenance.json`, remove `dir-publish.json`, and localize v2 ZIP cleanly
+    //    (NEVER failing with `UnknownModified` due to stale Store provenance)!
+    let target = coord
+        .resolve_install_target_from_asar(
+            "codex",
+            &portable_dest.join("resources").join("app.asar"),
+        )
+        .unwrap();
+    let loc = coord
+        .execute_guarded_codex_localize(
+            &target,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-recover-and-localize-v2",
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            electron_state::CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(loc.menu_stats.replaced_count, 3);
+    assert!(!marker_path.exists(), "dir-publish.json should be cleaned");
+    assert!(
+        !prov_path.exists(),
+        "stale store-provenance.json MUST be removed during replayable publish recovery!"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m2_2h_p2_legacy_287e3b8_store_clone_backfills_provenance_from_verified_store_or_guides_reclone()
+{
+    struct VerifiedLiveStore(PathBuf);
+    impl electron_state::SignatureVerifier for VerifiedLiveStore {
+        fn verify_installation(
+            &self,
+            _install_root: &Path,
+            _exe_path: Option<&Path>,
+        ) -> electron_state::CodeSignatureStatus {
+            electron_state::CodeSignatureStatus::UnsignedOrUnverified
+        }
+        fn verify_store_package_provenance(
+            &self,
+            package_root: &Path,
+            expected_package_name: &str,
+        ) -> electron_state::CodeSignatureStatus {
+            if expected_package_name.eq_ignore_ascii_case("OpenAI.Codex")
+                && fs::canonicalize(package_root).ok() == fs::canonicalize(&self.0).ok()
+            {
+                electron_state::CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "OpenAI Codex Official".into(),
+                }
+            } else {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+    }
+
+    let base = fresh_base("m2_2h_legacy_287_backfill");
+    let msix_src = base.join("OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0");
+    let msix_app = msix_src.join("app");
+    let legacy_clone = base.join("legacy_287e3b8_clone");
+    let codex_home = base.join("codex-home");
+    fs::create_dir_all(msix_app.join("resources")).unwrap();
+    fs::create_dir_all(legacy_clone.join("resources")).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
+
+    // Build live official Store package AND an authentic `287e3b8` clone (has copied AppxBlockMap.xml
+    // and Store-resigned bindings.node, NO AppxManifest.xml, NO store-provenance.json).
+    let mut orig_bindings = b"MZ\x90\x00".to_vec();
+    orig_bindings.resize(70_000, 0x41);
+    let mut resigned_bindings = orig_bindings.clone();
+    resigned_bindings.extend_from_slice(&vec![0x5A; 15_664]);
+    let mut b1 = AsarFixtureBuilder::new();
+    b1.add_text(
+        "package.json",
+        r#"{"name":"openai-codex-electron","version":"26.1120.41243","codexWindowsAppContainedCore":"1"}"#,
+    )
+    .add_text("dist/main.js", VALID_CODEX_MAIN_JS)
+    .add_unpacked_file("node_modules/native/bindings.node", orig_bindings);
+    let h1 = b1
+        .write_to_disk(&msix_app.join("resources").join("app.asar"))
+        .unwrap();
+    let exe_bytes = build_synthetic_electron_exe(&[("app.asar", &h1)]);
+    let blockmap_xml = build_appx_blockmap_xml(
+        r"app\resources\app.asar.unpacked\node_modules\native\bindings.node",
+        &resigned_bindings,
+    );
+    fs::write(
+        msix_app
+            .join("resources")
+            .join("app.asar.unpacked")
+            .join("node_modules")
+            .join("native")
+            .join("bindings.node"),
+        &resigned_bindings,
+    )
+    .unwrap();
+    fs::write(msix_src.join("AppxBlockMap.xml"), &blockmap_xml).unwrap();
+    fs::write(
+        msix_src.join("AppxManifest.xml"),
+        r#"<Package><Identity Name="OpenAI.Codex" Version="26.1120.5083.0"/><Applications><Application Id="App" Executable="app/ChatGPT.exe"/></Applications></Package>"#,
+    )
+    .unwrap();
+    fs::write(msix_app.join("ChatGPT.exe"), &exe_bytes).unwrap();
+    fs::write(msix_app.join("resources").join("codex.exe"), b"BUNDLED-CLI").unwrap();
+
+    // Populate the `287e3b8` clone directory WITHOUT `AppxManifest.xml` and WITHOUT `store-provenance.json`!
+    fs::copy(
+        msix_app.join("resources").join("app.asar"),
+        legacy_clone.join("resources").join("app.asar"),
+    )
+    .unwrap();
+    let legacy_unpacked = legacy_clone
+        .join("resources")
+        .join("app.asar.unpacked")
+        .join("node_modules")
+        .join("native");
+    fs::create_dir_all(&legacy_unpacked).unwrap();
+    fs::write(legacy_unpacked.join("bindings.node"), &resigned_bindings).unwrap();
+    fs::write(legacy_clone.join("ChatGPT.exe"), &exe_bytes).unwrap();
+    fs::write(
+        legacy_clone.join("resources").join("codex.exe"),
+        b"BUNDLED-CLI",
+    )
+    .unwrap();
+    fs::write(legacy_clone.join("AppxBlockMap.xml"), &blockmap_xml).unwrap();
+
+    let target = electron_state::InstallTargetFiles {
+        app: "codex".into(),
+        install_root: legacy_clone.clone(),
+        primary_asar: legacy_clone.join("resources").join("app.asar"),
+        secondary_asar: None,
+        exe_path: Some(legacy_clone.join("ChatGPT.exe")),
+        explicit_app_version: None,
+    };
+    let stopped = StaticProbe(vec![]);
+
+    // Case A: WITHOUT a matching live verified official Store source, direct localize MUST reject
+    //         AND return clear actionable guidance to re-clone or upgrade via ZIP!
+    let guard_no_store = PathGuard::empty();
+    guard_no_store.allow_root(&base).unwrap();
+    guard_no_store
+        .set_scan(
+            vec![workbench::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: legacy_clone.clone(),
+                read_only: false,
+            }],
+            vec![target.clone()],
+        )
+        .unwrap();
+    let coord_no_store = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared_no_store")),
+        guard_no_store,
+        AuditStore::open(base.join("audit_no_store.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(codex_home.join("config.toml"));
+    let guidance_err = coord_no_store
+        .execute_guarded_codex_localize(
+            &target,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-legacy-no-store",
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            electron_state::CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(
+        guidance_err.contains("重新克隆") && guidance_err.contains("原地升级"),
+        "expected actionable re-clone / ZIP upgrade guidance for unmatched legacy Store clone, got: {guidance_err}"
+    );
+    let (_, no_store_state) = coord_no_store
+        .shared_state
+        .install_dir_for(&legacy_clone)
+        .unwrap();
+    assert!(
+        !electron_state::store_provenance_path_for_state_dir(&no_store_state).exists(),
+        "unmatched legacy clone must NOT fabricate store-provenance.json"
+    );
+
+    // Case B: WITH the live verified official Store source present (identical AppxBlockMap.xml SHA-256),
+    //         direct localize transparently backfills `store-provenance.json` and succeeds!
+    let guard_with_store = PathGuard::empty();
+    guard_with_store.allow_root(&base).unwrap();
+    guard_with_store
+        .set_scan(
+            vec![
+                workbench::path_guard::DetectedRoot {
+                    app: "codex".into(),
+                    path: msix_src.clone(),
+                    read_only: true,
+                },
+                workbench::path_guard::DetectedRoot {
+                    app: "codex".into(),
+                    path: legacy_clone.clone(),
+                    read_only: false,
+                },
+            ],
+            vec![target.clone()],
+        )
+        .unwrap();
+    let coord_with_store = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared_with_store")),
+        guard_with_store,
+        AuditStore::open(base.join("audit_with_store.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(codex_home.join("config.toml"))
+    .with_signature_verifiers(
+        workbench::SignatureVerifierRegistry::conservative()
+            .with_verifier_override("codex", std::sync::Arc::new(VerifiedLiveStore(msix_src))),
+    );
+    let loc = coord_with_store
+        .execute_guarded_codex_localize(
+            &target,
+            &workbench::coordinator::CodexLocalizeOptions::default(),
+            "tx-legacy-backfill-ok",
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+            electron_state::CrashPoint::None,
+        )
+        .unwrap();
+    assert_eq!(loc.menu_stats.replaced_count, 3);
+    let (_, with_store_state) = coord_with_store
+        .shared_state
+        .install_dir_for(&legacy_clone)
+        .unwrap();
+    assert!(
+        electron_state::store_provenance_path_for_state_dir(&with_store_state).is_file(),
+        "verified live Store match must backfill out-of-band store-provenance.json"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

@@ -22,6 +22,15 @@ impl SignatureVerifier for ArcSignatureVerifier {
     ) -> CodeSignatureStatus {
         self.0.verify_installation(install_root, exe_path)
     }
+
+    fn verify_store_package_provenance(
+        &self,
+        package_root: &Path,
+        expected_package_name: &str,
+    ) -> CodeSignatureStatus {
+        self.0
+            .verify_store_package_provenance(package_root, expected_package_name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

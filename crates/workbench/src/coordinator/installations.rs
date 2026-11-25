@@ -230,7 +230,21 @@ impl OperationCoordinator {
         target: &InstallTargetFiles,
         error: electron_state::InstallStateError,
     ) -> String {
-        let reason = error.to_string();
+        let mut reason = error.to_string();
+        if target.app == "codex"
+            && matches!(
+                error,
+                electron_state::InstallStateError::BaselineBlocked { ref state, .. }
+                    if state == "UpgradeIncomplete"
+            )
+            && target.install_root.join("AppxBlockMap.xml").is_file()
+            && !electron_state::store_provenance_path_for_state_dir(lock.install_state_dir())
+                .exists()
+        {
+            reason.push_str(
+                "（检测到旧版商店便携副本缺少可信商店来源记录，且无法与本机已验真的官方商店包核对一致；请从最新官方商店包重新克隆便携副本，或使用新版便携压缩包原地升级。）",
+            );
+        }
         if !matches!(
             error,
             electron_state::InstallStateError::BaselineBlocked { .. }
@@ -341,7 +355,13 @@ impl OperationCoordinator {
         }
         let target = if app == "codex" {
             let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
-            Self::apply_recovered_codex_target(&target, recovery)
+            let refreshed = Self::apply_recovered_codex_target(&target, recovery);
+            let _ = self.try_backfill_legacy_store_provenance_under_lock(
+                lock,
+                &refreshed,
+                sig_verifier,
+            )?;
+            refreshed
         } else {
             target
         };

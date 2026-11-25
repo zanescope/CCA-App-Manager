@@ -1159,3 +1159,119 @@ fn m23_macos_claude_legacy_e49ecb9_backup_upgrades_on_manual_backup_and_localize
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn m23_macos_antigravity_idempotent_relocalize_rejects_restored_active_framework_slot_and_preserves_cache(
+) {
+    use asar_core::{compute_macos_integrity_dictionary_digest, ELECTRON_37_MACOS_SENTINEL};
+
+    let base = temp_case_dir("macos_ag_idemp_fw_reject");
+    let ag_app = base.join("Antigravity.app");
+    let ag_primary = ag_app.join("Contents/Resources/app.asar");
+    let ag_plist = ag_app.join("Contents/Info.plist");
+    let ag_fw = ag_app
+        .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
+    let user_data = base.join("user_data");
+    let cache_dir = user_data.join("Cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let mut ab = AsarFixtureBuilder::new();
+    ab.with_package_version("antigravity", "0.9.9")
+        .add_text("dist/preload.js", "window.__ag = true;\n");
+    let orig_h1 = ab.write_to_disk(&ag_primary).unwrap();
+
+    let mut orig_map = std::collections::BTreeMap::new();
+    orig_map.insert(
+        "Resources/app.asar".to_string(),
+        ("SHA256".to_string(), orig_h1.clone()),
+    );
+    let orig_plist = asar_core::fixture::build_binary_info_plist(
+        "com.antigravity.desktop",
+        &[("Resources/app.asar", &orig_h1)],
+    );
+    fs::create_dir_all(ag_plist.parent().unwrap()).unwrap();
+    fs::write(&ag_plist, &orig_plist).unwrap();
+    fs::create_dir_all(ag_fw.parent().unwrap()).unwrap();
+    fs::write(&ag_fw, b"NO-ACTIVE-SLOT-FRAMEWORK").unwrap();
+
+    let ag_target = InstallTargetFiles {
+        app: "antigravity".into(),
+        install_root: ag_app.clone(),
+        primary_asar: ag_primary.clone(),
+        secondary_asar: None,
+        exe_path: None,
+        explicit_app_version: None,
+    };
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    guard
+        .set_detected_installations(vec![ag_target.clone()])
+        .unwrap();
+
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    );
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+
+    // 1. First localize succeeds (no active framework digest slot initially).
+    coord
+        .execute_guarded_antigravity_localize(
+            &ag_target,
+            &AntigravityLocalizeOptions {
+                clear_caches: false,
+                cache_data_roots: Some(vec![user_data.clone()]),
+                ..AntigravityLocalizeOptions::default()
+            },
+            "tx-mac-ag-init-ok",
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap();
+
+    // 2. Simulate an app repair swapping back an `Electron Framework` carrying an active 66-byte
+    //    `IntegrityDictionaryDigestSlot` (for the original Info.plist, now mismatching patched Info.plist),
+    //    and plant a cache file that MUST survive a rejected idempotent re-localize!
+    let orig_digest = compute_macos_integrity_dictionary_digest(&orig_map);
+    let mut restored_fw = b"FAKE-MACHO-HEADER".to_vec();
+    restored_fw.extend_from_slice(ELECTRON_37_MACOS_SENTINEL.as_bytes());
+    restored_fw.push(1); // used = 1
+    restored_fw.push(1); // version = 1
+    restored_fw.extend_from_slice(&orig_digest);
+    restored_fw.extend_from_slice(b"TAIL");
+    fs::write(&ag_fw, &restored_fw).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    let cache_file = cache_dir.join("must_survive.bin");
+    fs::write(&cache_file, b"DO-NOT-DELETE-CACHE").unwrap();
+
+    // 3. Re-running localize hits the idempotent branch (`plan.already_up_to_date == true`) —
+    //    MUST detect the active Framework slot, return `Err` (NEVER `Ok(Committed)`), and keep cache intact!
+    let err = coord
+        .execute_guarded_antigravity_localize(
+            &ag_target,
+            &AntigravityLocalizeOptions {
+                clear_caches: true,
+                cache_data_roots: Some(vec![user_data]),
+                ..AntigravityLocalizeOptions::default()
+            },
+            "tx-mac-ag-idemp-reject",
+            &sig,
+            &stopped,
+            CrashPoint::None,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("IntegrityDictionaryDigestSlot") || err.contains("纯 ASAR"),
+        "idempotent relocalize must reject active Electron Framework slot, got: {err}"
+    );
+    assert!(
+        cache_file.is_file(),
+        "rejected idempotent relocalize MUST NOT delete user caches!"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

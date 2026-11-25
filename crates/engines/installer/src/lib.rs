@@ -40,7 +40,8 @@ pub use native_installer::{
 };
 pub use portable_publish::{
     compute_dir_tree_fingerprint, publish_portable_zip_install,
-    recover_interrupted_dir_publish_under_lock, DirPublishFault, DirPublishJournal,
+    publish_portable_zip_install_with_cleanup, recover_interrupted_dir_publish_under_lock,
+    recover_interrupted_dir_publish_under_lock_with_cleanup, DirPublishFault, DirPublishJournal,
     DirPublishOutcome, DirPublishPhase, OWNED_FILES_MANIFEST_NAME,
 };
 pub use records::{

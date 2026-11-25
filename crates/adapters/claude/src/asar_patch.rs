@@ -172,10 +172,97 @@ fn is_expr_prefix_keyword(ident: &str) -> bool {
     )
 }
 
+fn is_computed_bracket_context(history: &[SimpleTok], bytes: &[u8], after_lit_idx: usize) -> bool {
+    let mut paren_depth = 0usize;
+    let mut cursor = history.len();
+    while cursor > 0 {
+        let tok = &history[cursor - 1];
+        if tok.kind == TokKind::Punct && tok.text == "(" {
+            paren_depth += 1;
+            cursor -= 1;
+        } else {
+            break;
+        }
+    }
+    if cursor == 0 {
+        return false;
+    }
+    let bracket_tok = &history[cursor - 1];
+    if bracket_tok.kind != TokKind::Punct || bracket_tok.text != "[" {
+        return false;
+    }
+    let before_bracket = cursor.checked_sub(2).and_then(|idx| history.get(idx));
+
+    let mut pos = after_lit_idx;
+    for _ in 0..paren_depth {
+        match peek_next_non_ws_non_comment_with_pos(bytes, pos) {
+            Some((p, b')')) => pos = p + 1,
+            _ => return false,
+        }
+    }
+    let (rbracket_pos, has_rbracket) = match peek_next_non_ws_non_comment_with_pos(bytes, pos) {
+        Some((p, b']')) => (p, true),
+        _ => (pos, false),
+    };
+
+    // 1. Member subscript: `items["k"]`, `items?.["k"]`, `items?.[("k")]`, `getMap()["k"]`, `arr[0]["k"]`.
+    if let Some(prev_tok) = before_bracket {
+        let is_member_subscript = match prev_tok.kind {
+            TokKind::Ident => !is_expr_prefix_keyword(&prev_tok.text),
+            TokKind::Literal => true,
+            TokKind::Punct => matches!(prev_tok.text.as_str(), ")" | "]" | "}" | "." | "?."),
+        };
+        if is_member_subscript {
+            return true;
+        }
+    }
+
+    if !has_rbracket {
+        return false;
+    }
+
+    let after_rbracket = peek_next_non_ws_non_comment_with_pos(bytes, rbracket_pos + 1);
+    let after_byte = after_rbracket.map(|(_, b)| b);
+    // 2. Computed property/method/initialized-field/destructuring key:
+    //    `{ ["k"]: 7 }`, `{ [("k")]: 7 }`, `const { ["k"]: v } = obj`, `class { ["k"]() {} }`, `class { ["k"] = 7 }`.
+    if matches!(after_byte, Some(b':' | b'(' | b'=')) {
+        return true;
+    }
+
+    // 3. Uninitialized computed class field (`class C { ["k"]; }`, `class C { [("k")]; }`,
+    //    `class C { static ["k"]; }`, `class C { m() {} ["k"]; }`, `class C { ["k"] }`,
+    //    or ASI `class C {\n  ["k"]\n  other = 1\n}`), while preserving genuine array literals
+    //    like `const list = ["Quit Claude"];`.
+    let in_class_member_start = match before_bracket {
+        Some(prev_tok) => match prev_tok.kind {
+            TokKind::Punct => matches!(prev_tok.text.as_str(), "{" | ";" | "}"),
+            TokKind::Ident => matches!(
+                prev_tok.text.as_str(),
+                "static" | "accessor" | "get" | "set" | "async"
+            ),
+            TokKind::Literal => false,
+        },
+        None => false,
+    };
+    if in_class_member_start {
+        let has_newline_after = after_rbracket.is_some_and(|(next_pos, _)| {
+            bytes[rbracket_pos + 1..next_pos]
+                .iter()
+                .any(|&c| c == b'\n' || c == b'\r')
+        });
+        if matches!(after_byte, Some(b';' | b'}')) || has_newline_after {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn should_skip_by_context(
     history: &[SimpleTok],
     next_pair: Option<(u8, Option<u8>)>,
-    after_next: Option<u8>,
+    bytes: &[u8],
+    after_lit_idx: usize,
 ) -> bool {
     let last = history.last();
     let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
@@ -199,28 +286,11 @@ fn should_skip_by_context(
         }
     }
 
-    // Skip computed member subscripts (`items["k"]`, `items?.["k"]`, `getMap()["k"]`, `arr[0]["k"]`)
-    // AND computed property/method/field/destructuring keys (`{ ["k"]: 7 }`, `class { ["k"]() {} }`,
-    // `class { ["k"] = 7 }`, `const { ["k"]: v } = obj`), while still allowing genuine array literals
-    // such as `const labels = ["Quit Claude"]`.
-    if let Some(l) = last {
-        if l.kind == TokKind::Punct && l.text == "[" {
-            if let Some(p) = prev {
-                let is_member_subscript = match p.kind {
-                    TokKind::Ident => !is_expr_prefix_keyword(&p.text),
-                    TokKind::Literal => true,
-                    TokKind::Punct => matches!(p.text.as_str(), ")" | "]" | "}" | "." | "?."),
-                };
-                if is_member_subscript {
-                    return true;
-                }
-            }
-            if matches!(next_pair, Some((b']', _)))
-                && matches!(after_next, Some(b':' | b'(' | b'='))
-            {
-                return true;
-            }
-        }
+    // Skip computed member subscripts (including parenthesized optional chaining `items?.[("k")]`)
+    // AND computed property/method/field/destructuring keys (including uninitialized class fields
+    // `class C { ["k"]; }`), while still allowing genuine array literals `const list = ["Quit Claude"]`.
+    if is_computed_bracket_context(history, bytes, after_lit_idx) {
+        return true;
     }
 
     // Preceding equality/inequality comparison (`x === "New Conversation"`).
@@ -257,6 +327,15 @@ fn should_skip_by_context(
             && p.text == "]"
             && p2.kind == TokKind::Literal
             && is_structural_property_name(&p2.text)
+        {
+            return true;
+        }
+    }
+
+    // Skip JS property-existence operator (`"Quit Claude" in obj`).
+    if let Some((pos, b'i')) = peek_next_non_ws_non_comment_with_pos(bytes, after_lit_idx) {
+        if bytes.get(pos + 1) == Some(&b'n')
+            && !bytes.get(pos + 2).is_some_and(|&c| is_ident_continue(c))
         {
             return true;
         }
@@ -325,11 +404,11 @@ pub fn patch_claude_js_literals(
     let target_values: HashSet<&str> = dictionary.values().map(String::as_str).collect();
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
-    let mut history: Vec<SimpleTok> = Vec::with_capacity(4);
+    let mut history: Vec<SimpleTok> = Vec::with_capacity(16);
     let mut i = 0usize;
 
     let push_tok = |hist: &mut Vec<SimpleTok>, kind: TokKind, text: String| {
-        if hist.len() >= 4 {
+        if hist.len() >= 16 {
             hist.remove(0);
         }
         hist.push(SimpleTok { kind, text });
@@ -453,7 +532,7 @@ pub fn patch_claude_js_literals(
                     if decoded.len() <= 64 {
                         decoded_for_history = decoded.clone();
                     }
-                    let (next_sig, after_next) = peek_next_sig_context(bytes, i);
+                    let (next_sig, _) = peek_next_sig_context(bytes, i);
                     if let Some(translation) = dictionary.get(&decoded) {
                         let ctx_start = start.saturating_sub(64);
                         let mut ctx_boundary = ctx_start;
@@ -463,7 +542,7 @@ pub fn patch_claude_js_literals(
                         let preceding_ctx = &source[ctx_boundary..start];
                         let is_protected = is_pure_lowercase_identifier(&decoded)
                             || STRUCTURAL_JS_LITERALS.contains(&decoded.trim())
-                            || should_skip_by_context(&history, next_sig, after_next)
+                            || should_skip_by_context(&history, next_sig, bytes, i)
                             || should_skip_js_replacement(&decoded, preceding_ctx);
                         if is_protected {
                             stats.skipped_trap_count += 1;
@@ -473,7 +552,7 @@ pub fn patch_claude_js_literals(
                             replaced = true;
                         }
                     } else if target_values.contains(decoded.as_str())
-                        && !should_skip_by_context(&history, next_sig, after_next)
+                        && !should_skip_by_context(&history, next_sig, bytes, i)
                     {
                         stats.already_localized_count += 1;
                     }
@@ -702,11 +781,15 @@ const jsx = <Btn icon="New Conversation" title="New Conversation" />;
 const items = { "Quit Claude": 7 };
 const val = items["Quit Claude"];
 const optVal = items?.["Quit Claude"];
+const parenOptVal = items?.[("Quit Claude")];
+const nestedParenVal = items?.[(("Quit Claude"))];
 const mapFn = () => items;
 const val2 = mapFn()["Quit Claude"];
 const optVal2 = mapFn()?.["Quit Claude"];
 const computedDef = { ["Quit Claude"]: 7 };
+const parenComputedDef = { [("Quit Claude")]: 7 };
 const computedLookup = computedDef["Quit Claude"];
+const parenComputedLookup = parenComputedDef[("Quit Claude")];
 const { ["Quit Claude"]: destructured } = items;
 class MenuActions {
   ["Quit Claude"]() { return 7; }
@@ -714,13 +797,27 @@ class MenuActions {
 class MenuFields {
   ["Quit Claude"] = 7;
 }
+class UninitField {
+  ["Quit Claude"];
+  static [("Quit Claude")];
+}
+class UninitAsiField {
+  ["Quit Claude"]
+  other = 1
+}
 const methodVal = new MenuActions()["Quit Claude"]();
 const fieldVal = new MenuFields()["Quit Claude"];
+const uninitOwnKey = Object.keys(new UninitField())[0];
+const uninitStaticKey = Object.keys(UninitField)[0];
+const uninitAsiKey = Object.keys(new UninitAsiField())[0];
+const uninitInCheck = "Quit Claude" in new UninitField();
 const obj = { "role": "Quit Claude", "icon": "New Conversation", "label": "Quit Claude" };
 obj["icon"] = "New Conversation";
 const list = ["Quit Claude"];
 console.log(JSON.stringify({
-  val, optVal, val2, optVal2, computedLookup, destructured, methodVal, fieldVal,
+  val, optVal, parenOptVal, nestedParenVal, val2, optVal2,
+  computedLookup, parenComputedLookup, destructured, methodVal, fieldVal,
+  uninitOwnKey, uninitStaticKey, uninitAsiKey, uninitInCheck,
   role: obj.role, icon: obj.icon, label: obj.label, firstList: list[0],
 }));
 "#;
@@ -728,11 +825,16 @@ console.log(JSON.stringify({
         assert_eq!(stats.replaced_count, 2, "patched:\n{patched}");
         assert!(patched.contains(r#"items["Quit Claude"]"#));
         assert!(patched.contains(r#"items?.["Quit Claude"]"#));
+        assert!(patched.contains(r#"items?.[("Quit Claude")]"#));
+        assert!(patched.contains(r#"items?.[(("Quit Claude"))]"#));
         assert!(patched.contains(r#"mapFn()?.["Quit Claude"]"#));
         assert!(patched.contains(r#"{ ["Quit Claude"]: 7 }"#));
+        assert!(patched.contains(r#"{ [("Quit Claude")]: 7 }"#));
         assert!(patched.contains(r#"const { ["Quit Claude"]: destructured } = items;"#));
         assert!(patched.contains(r#"["Quit Claude"]() { return 7; }"#));
         assert!(patched.contains(r#"["Quit Claude"] = 7;"#));
+        assert!(patched.contains(r#"["Quit Claude"];"#));
+        assert!(patched.contains(r#"static [("Quit Claude")];"#));
         assert!(patched.contains(r#""role": "Quit Claude""#));
         assert!(patched.contains(r#""icon": "New Conversation""#));
         assert!(patched.contains(r#"obj["icon"] = "New Conversation""#));
@@ -740,7 +842,7 @@ console.log(JSON.stringify({
         assert!(patched.contains(r#"const list = ["退出 Claude"]"#));
 
         // Execute BOTH unpatched and patched JS in real Node.js and assert every property lookup
-        // preserves exact runtime value `7` while UI strings are translated!
+        // preserves exact runtime value `7` (and own-property presence `true`) while UI strings translate!
         let run_node = |code: &str| -> serde_json::Value {
             let out = std::process::Command::new("node")
                 .args(["-e", code])
@@ -758,9 +860,12 @@ console.log(JSON.stringify({
         for key in [
             "val",
             "optVal",
+            "parenOptVal",
+            "nestedParenVal",
             "val2",
             "optVal2",
             "computedLookup",
+            "parenComputedLookup",
             "destructured",
             "methodVal",
             "fieldVal",
@@ -771,6 +876,18 @@ console.log(JSON.stringify({
                 "patched {key} changed runtime result! before={before}, after={after}"
             );
         }
+        for prop_key in ["uninitOwnKey", "uninitStaticKey", "uninitAsiKey"] {
+            assert_eq!(
+                before[prop_key], "Quit Claude",
+                "unpatched {prop_key} should be 'Quit Claude'"
+            );
+            assert_eq!(
+                after[prop_key], "Quit Claude",
+                "patched {prop_key} broke uninitialized computed class field! before={before}, after={after}"
+            );
+        }
+        assert_eq!(before["uninitInCheck"], true);
+        assert_eq!(after["uninitInCheck"], true);
         assert_eq!(after["role"], "Quit Claude");
         assert_eq!(after["icon"], "New Conversation");
         assert_eq!(after["label"], "退出 Claude");

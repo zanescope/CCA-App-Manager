@@ -8,7 +8,7 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -140,18 +140,56 @@ struct TrackedOperation {
     tx_id: String,
 }
 
+type PhaseObserver = Arc<dyn Fn(&ActiveOperationSnapshot, &QuitPolicy) + Send + Sync>;
+
 /// Thread-safe multi-entry tracker supporting nested and concurrent operations.
 /// Every live `OperationPhaseGuard` owns a distinct slot; `snapshot()` and `evaluate_quit_policy()`
 /// always evaluate ALL live operations and select the highest-severity phase.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct OperationStateTracker {
     next_guard_id: AtomicU64,
     active: Mutex<Vec<TrackedOperation>>,
+    observer: Mutex<Option<PhaseObserver>>,
+}
+
+impl std::fmt::Debug for OperationStateTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperationStateTracker")
+            .field("snapshot", &self.snapshot())
+            .finish()
+    }
 }
 
 impl OperationStateTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach a read-only synchronous observer invoked after every phase entry, transition, or
+    /// guard exit (used in integration tests to verify point-of-no-return quit gating across
+    /// real WAL rollback/commit windows without timing races).
+    pub fn set_phase_observer<F>(&self, observer: Option<F>)
+    where
+        F: Fn(&ActiveOperationSnapshot, &QuitPolicy) + Send + Sync + 'static,
+    {
+        let mut slot = self
+            .observer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *slot = observer.map(|f| Arc::new(f) as PhaseObserver);
+    }
+
+    fn notify_observer(&self) {
+        let cb = self
+            .observer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            let snap = self.snapshot();
+            let policy = QuitPolicy::evaluate(false, false, &snap);
+            cb(&snap, &policy);
+        }
     }
 
     /// Enter a tracked operation scope. The returned RAII guard tracks ONLY its own `guard_id`
@@ -174,6 +212,7 @@ impl OperationStateTracker {
             tx_id: tx_id.into(),
         });
         drop(active);
+        self.notify_observer();
         OperationPhaseGuard {
             tracker: self,
             guard_id,
@@ -213,6 +252,8 @@ impl OperationStateTracker {
         if let Some(entry) = active.iter_mut().find(|op| op.guard_id == guard_id) {
             entry.phase = phase;
         }
+        drop(active);
+        self.notify_observer();
     }
 
     fn remove_by_guard_id(&self, guard_id: u64) {
@@ -221,6 +262,8 @@ impl OperationStateTracker {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         active.retain(|op| op.guard_id != guard_id);
+        drop(active);
+        self.notify_observer();
     }
 }
 

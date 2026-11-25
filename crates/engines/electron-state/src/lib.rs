@@ -16,17 +16,19 @@ pub use baseline::{
     create_versioned_backup_set_with_bundle_sync, load_active_backup,
     load_verified_store_blockmap_for_backups_dir, record_last_patched_hashes,
     store_provenance_path_for_state_dir, verify_backup_compatible_for_restore,
-    write_store_provenance, BackupFileEntry, BackupSetManifest, BaselineClassification,
-    BaselineProvenance, CodeSignatureStatus, ConservativeDefaultSignatureVerifier,
-    InstallBaselineState, InstallTargetFiles, MacosBundleSyncMode, SignatureVerifier,
-    StoreProvenanceRecord,
+    verify_macos_bundle_sync_compatible, write_store_provenance, BackupFileEntry,
+    BackupSetManifest, BaselineClassification, BaselineProvenance, CodeSignatureStatus,
+    ConservativeDefaultSignatureVerifier, InstallBaselineState, InstallTargetFiles,
+    MacosBundleSyncMode, SignatureVerifier, StoreProvenanceRecord,
 };
 pub use error::{InstallStateError, Result};
 pub use platform_signature::{
-    build_windows_authenticode_ps_script, evaluate_authenticode_report,
-    evaluate_macos_codesign_gate, parse_authenticode_json, parse_macos_team_identifier,
-    parse_plist_bundle_identifier, parse_xml_bundle_identifier, AuthenticodeProbeOutput,
-    OfficialPublisherPin, PlatformSignatureVerifier,
+    build_windows_authenticode_ps_script, build_windows_store_package_ps_script,
+    evaluate_authenticode_report, evaluate_macos_codesign_gate,
+    evaluate_windows_store_package_provenance, parse_authenticode_json,
+    parse_macos_team_identifier, parse_plist_bundle_identifier, parse_windows_store_package_json,
+    parse_xml_bundle_identifier, AuthenticodeProbeOutput, OfficialPublisherPin,
+    PlatformSignatureVerifier, WindowsStorePackageProbe,
 };
 pub use tx::{
     default_backup_path, execute_versioned_asar_patch,

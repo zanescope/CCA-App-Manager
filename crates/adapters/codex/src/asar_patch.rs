@@ -211,10 +211,90 @@ fn is_expr_prefix_keyword(ident: &str) -> bool {
     )
 }
 
+fn is_computed_bracket_context(history: &[SimpleTok], bytes: &[u8], after_lit_idx: usize) -> bool {
+    let mut paren_depth = 0usize;
+    let mut cursor = history.len();
+    while cursor > 0 {
+        let tok = &history[cursor - 1];
+        if tok.kind == TokKind::Punct && tok.text == "(" {
+            paren_depth += 1;
+            cursor -= 1;
+        } else {
+            break;
+        }
+    }
+    if cursor == 0 {
+        return false;
+    }
+    let bracket_tok = &history[cursor - 1];
+    if bracket_tok.kind != TokKind::Punct || bracket_tok.text != "[" {
+        return false;
+    }
+    let before_bracket = cursor.checked_sub(2).and_then(|idx| history.get(idx));
+
+    let mut pos = after_lit_idx;
+    for _ in 0..paren_depth {
+        match peek_next_non_ws_non_comment_with_pos(bytes, pos) {
+            Some((p, b')')) => pos = p + 1,
+            _ => return false,
+        }
+    }
+    let (rbracket_pos, has_rbracket) = match peek_next_non_ws_non_comment_with_pos(bytes, pos) {
+        Some((p, b']')) => (p, true),
+        _ => (pos, false),
+    };
+
+    if let Some(prev_tok) = before_bracket {
+        let is_member_subscript = match prev_tok.kind {
+            TokKind::Ident => !is_expr_prefix_keyword(&prev_tok.text),
+            TokKind::Literal => true,
+            TokKind::Punct => matches!(prev_tok.text.as_str(), ")" | "]" | "}" | "." | "?."),
+        };
+        if is_member_subscript {
+            return true;
+        }
+    }
+
+    if !has_rbracket {
+        return false;
+    }
+
+    let after_rbracket = peek_next_non_ws_non_comment_with_pos(bytes, rbracket_pos + 1);
+    let after_byte = after_rbracket.map(|(_, b)| b);
+    if matches!(after_byte, Some(b':' | b'(' | b'=')) {
+        return true;
+    }
+
+    let in_class_member_start = match before_bracket {
+        Some(prev_tok) => match prev_tok.kind {
+            TokKind::Punct => matches!(prev_tok.text.as_str(), "{" | ";" | "}"),
+            TokKind::Ident => matches!(
+                prev_tok.text.as_str(),
+                "static" | "accessor" | "get" | "set" | "async"
+            ),
+            TokKind::Literal => false,
+        },
+        None => false,
+    };
+    if in_class_member_start {
+        let has_newline_after = after_rbracket.is_some_and(|(next_pos, _)| {
+            bytes[rbracket_pos + 1..next_pos]
+                .iter()
+                .any(|&c| c == b'\n' || c == b'\r')
+        });
+        if matches!(after_byte, Some(b';' | b'}')) || has_newline_after {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn should_skip_by_context(
     history: &[SimpleTok],
     next_non_ws: Option<u8>,
-    after_next: Option<u8>,
+    bytes: &[u8],
+    after_lit_idx: usize,
 ) -> bool {
     let last = history.last();
     let prev = history.len().checked_sub(2).and_then(|i| history.get(i));
@@ -240,24 +320,8 @@ fn should_skip_by_context(
         }
     }
 
-    // Skip computed member subscripts (`items["Quit Codex"]`, `items?.["Quit Codex"]`) AND
-    // computed property/method/field/destructuring keys (`{ ["Quit Codex"]: 7 }`, `class { ["Quit Codex"]() {} }`).
-    if let Some(l) = last {
-        if l.kind == TokKind::Punct && l.text == "[" {
-            if let Some(p) = prev {
-                let is_member_subscript = match p.kind {
-                    TokKind::Ident => !is_expr_prefix_keyword(&p.text),
-                    TokKind::Literal => true,
-                    TokKind::Punct => matches!(p.text.as_str(), ")" | "]" | "}" | "." | "?."),
-                };
-                if is_member_subscript {
-                    return true;
-                }
-            }
-            if next_non_ws == Some(b']') && matches!(after_next, Some(b':' | b'(' | b'=')) {
-                return true;
-            }
-        }
+    if is_computed_bracket_context(history, bytes, after_lit_idx) {
+        return true;
     }
 
     // Skip equality/inequality logic comparisons (`x === "Quit Codex"`, `role !== "New Thread"`).
@@ -285,6 +349,15 @@ fn should_skip_by_context(
             && p.text == "]"
             && p2.kind == TokKind::Literal
             && is_structural_property_name(&p2.text)
+        {
+            return true;
+        }
+    }
+
+    // Skip JS property-existence operator (`"Quit Codex" in obj`).
+    if let Some((pos, b'i')) = peek_next_non_ws_non_comment_with_pos(bytes, after_lit_idx) {
+        if bytes.get(pos + 1) == Some(&b'n')
+            && !bytes.get(pos + 2).is_some_and(|&c| is_ident_continue(c))
         {
             return true;
         }
@@ -390,11 +463,11 @@ pub fn patch_js_menu_literals(
         dictionary.values().map(String::as_str).collect();
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
-    let mut history: Vec<SimpleTok> = Vec::with_capacity(4);
+    let mut history: Vec<SimpleTok> = Vec::with_capacity(16);
     let mut i = 0usize;
 
     let push_tok = |hist: &mut Vec<SimpleTok>, kind: TokKind, text: String| {
-        if hist.len() >= 4 {
+        if hist.len() >= 16 {
             hist.remove(0);
         }
         hist.push(SimpleTok { kind, text });
@@ -520,10 +593,10 @@ pub fn patch_js_menu_literals(
                         decoded_for_history = decoded.clone();
                     }
                     if let Some(translation) = dictionary.get(&decoded) {
-                        let (next_sig, after_next) = peek_next_two_non_ws_non_comment(bytes, i);
+                        let (next_sig, _) = peek_next_two_non_ws_non_comment(bytes, i);
                         let is_protected = is_pure_lowercase_identifier(&decoded)
                             || PROTECTED_JS_LITERALS.contains(&decoded.trim())
-                            || should_skip_by_context(&history, next_sig, after_next);
+                            || should_skip_by_context(&history, next_sig, bytes, i);
                         if is_protected {
                             stats.skipped_trap_count += 1;
                         } else if let Some(encoded) = encode_js_string(translation, quote) {
@@ -532,8 +605,8 @@ pub fn patch_js_menu_literals(
                             replaced = true;
                         }
                     } else if target_values.contains(decoded.as_str()) {
-                        let (next_sig, after_next) = peek_next_two_non_ws_non_comment(bytes, i);
-                        if !should_skip_by_context(&history, next_sig, after_next) {
+                        let (next_sig, _) = peek_next_two_non_ws_non_comment(bytes, i);
+                        if !should_skip_by_context(&history, next_sig, bytes, i) {
                             stats.already_localized_count += 1;
                         }
                     }

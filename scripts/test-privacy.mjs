@@ -201,6 +201,17 @@ test("privacy mode masks usernames containing spaces and apostrophes without lea
     ],
     ["C:\\Users\\John Doe", "C:\\Users\\***", ["John", "Doe"]],
     ["error for 'C:\\Users\\O'Connor', retry", "error for 'C:\\Users\\***', retry", ["Connor"]],
+    [
+      "failed to open 'C:\\Users\\Test Surname'",
+      "failed to open 'C:\\Users\\***'",
+      ["Test", "Surname"],
+    ],
+    [
+      "failed to open 'C:\\Users\\John O'Connor' and 'D:\\Users\\Bob Smith'",
+      "failed to open 'C:\\Users\\***' and 'D:\\Users\\***'",
+      ["John", "Connor", "Bob", "Smith"],
+    ],
+    ["failed to open '/Users/Jane O'Neill'", "failed to open '/Users/***'", ["Jane", "Neill"]],
   ];
 
   for (const [raw, expected, forbidden] of cases) {

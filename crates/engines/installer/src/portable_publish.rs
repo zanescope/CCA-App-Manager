@@ -389,6 +389,7 @@ fn validate_journal_paths(
     Ok((expected_new, expected_old))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_published_generation(
     shared: &SharedStateRoot,
     lock: &TargetLockGuard,
@@ -396,6 +397,7 @@ fn finalize_published_generation(
     mut jrn: DirPublishJournal,
     old_backup_dir: &Path,
     audit_sink: &dyn AuditSink,
+    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
     recovered: bool,
 ) -> Result<DirPublishOutcome> {
     let dest = checked_path(lock.install_root())?;
@@ -498,6 +500,13 @@ fn finalize_published_generation(
         write_atomic_json(marker, &jrn, &format!("pub-{}", jrn.tx_id))?;
     }
 
+    // Run caller-provided post-publish cleanup (e.g. clearing stale Store provenance after a
+    // Store clone upgrades to a portable ZIP) BEFORE removing `dir-publish.json`. If cleanup
+    // fails, `dir-publish.json` stays on disk so subsequent recovery deterministically retries it!
+    if let Some(cleanup) = post_publish_cleanup {
+        cleanup(lock).map_err(InstallerError::PreconditionFailed)?;
+    }
+
     let preserved_user_files_dir = jrn.preserved_user_files_dir.map(PathBuf::from);
     let _ = retry_transient_fs(|| fs::remove_file(marker));
     Ok(DirPublishOutcome {
@@ -513,6 +522,7 @@ fn finalize_published_generation(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_old_moved_aside(
     shared: &SharedStateRoot,
     lock: &TargetLockGuard,
@@ -522,6 +532,7 @@ fn recover_old_moved_aside(
     old_backup_dir: &Path,
     dest: &Path,
     audit_sink: &dyn AuditSink,
+    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
 ) -> Result<DirPublishOutcome> {
     // P2-1: When `dest` already exists on disk while phase is still `OldMovedAside`, distinguish
     // roll-forward vs roll-back using BOTH `dest` fingerprint AND `old_backup_dir` presence!
@@ -569,6 +580,7 @@ fn recover_old_moved_aside(
                 jrn,
                 old_backup_dir,
                 audit_sink,
+                post_publish_cleanup,
                 true,
             );
         }
@@ -601,6 +613,7 @@ fn recover_old_moved_aside(
                     jrn,
                     old_backup_dir,
                     audit_sink,
+                    post_publish_cleanup,
                     true,
                 );
             }
@@ -644,6 +657,18 @@ pub fn recover_interrupted_dir_publish_under_lock(
     lock: &TargetLockGuard,
     audit_sink: &dyn AuditSink,
 ) -> Result<Option<DirPublishOutcome>> {
+    recover_interrupted_dir_publish_under_lock_with_cleanup(shared, lock, audit_sink, None)
+}
+
+/// Same as `recover_interrupted_dir_publish_under_lock`, invoking `post_publish_cleanup` on
+/// roll-forward finalization BEFORE removing `dir-publish.json` so cleanup failures remain
+/// safely replayable (and leaving old provenance untouched on roll-back!).
+pub fn recover_interrupted_dir_publish_under_lock_with_cleanup(
+    shared: &SharedStateRoot,
+    lock: &TargetLockGuard,
+    audit_sink: &dyn AuditSink,
+    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
+) -> Result<Option<DirPublishOutcome>> {
     let marker = dir_publish_marker(lock);
     if !marker.try_exists()? {
         return Ok(None);
@@ -661,6 +686,7 @@ pub fn recover_interrupted_dir_publish_under_lock(
                 jrn,
                 &old_backup_dir,
                 audit_sink,
+                post_publish_cleanup,
                 true,
             )?;
             Ok(Some(outcome))
@@ -675,6 +701,7 @@ pub fn recover_interrupted_dir_publish_under_lock(
                 &old_backup_dir,
                 &dest,
                 audit_sink,
+                post_publish_cleanup,
             )?;
             Ok(Some(outcome))
         }
@@ -697,6 +724,7 @@ pub fn recover_interrupted_dir_publish_under_lock(
                     &old_backup_dir,
                     &dest,
                     audit_sink,
+                    post_publish_cleanup,
                 )?;
                 return Ok(Some(outcome));
             }
@@ -725,6 +753,7 @@ pub fn recover_interrupted_dir_publish_under_lock(
                         jrn,
                         &old_backup_dir,
                         audit_sink,
+                        post_publish_cleanup,
                         true,
                     )?;
                     return Ok(Some(outcome));
@@ -769,6 +798,45 @@ pub fn publish_portable_zip_install(
     flavor_id: &str,
     audit_sink: &dyn AuditSink,
     staging_validator: Option<&dyn Fn(&Path) -> Result<Option<String>>>,
+    fault: DirPublishFault,
+) -> Result<DirPublishOutcome> {
+    publish_portable_zip_install_with_cleanup(
+        shared,
+        install_id,
+        app_id,
+        version,
+        zip_path,
+        expected_zip_sha256,
+        provenance,
+        dest_root,
+        protected_user_data,
+        tx_id,
+        flavor_id,
+        audit_sink,
+        staging_validator,
+        None,
+        fault,
+    )
+}
+
+/// Same as `publish_portable_zip_install`, additionally invoking `post_publish_cleanup` inside
+/// replayable `NewPublished` finalization BEFORE removing `dir-publish.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_portable_zip_install_with_cleanup(
+    shared: &SharedStateRoot,
+    install_id: &str,
+    app_id: &str,
+    version: &str,
+    zip_path: &Path,
+    expected_zip_sha256: &str,
+    provenance: ManifestProvenance,
+    dest_root: &Path,
+    protected_user_data: &[PathBuf],
+    tx_id: &str,
+    flavor_id: &str,
+    audit_sink: &dyn AuditSink,
+    staging_validator: Option<&dyn Fn(&Path) -> Result<Option<String>>>,
+    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
     fault: DirPublishFault,
 ) -> Result<DirPublishOutcome> {
     validate_id(tx_id)?;
@@ -830,8 +898,12 @@ pub fn publish_portable_zip_install(
     }
 
     // Recover any interrupted prior publish FIRST!
-    if let Some(recovered) = recover_interrupted_dir_publish_under_lock(shared, &lock, audit_sink)?
-    {
+    if let Some(recovered) = recover_interrupted_dir_publish_under_lock_with_cleanup(
+        shared,
+        &lock,
+        audit_sink,
+        post_publish_cleanup,
+    )? {
         if !recovered.rolled_back_to_previous
             && recovered.install_id == install_id
             && recovered
@@ -1026,6 +1098,7 @@ pub fn publish_portable_zip_install(
         jrn,
         &old_backup_dir,
         audit_sink,
+        post_publish_cleanup,
         false,
     )
 }

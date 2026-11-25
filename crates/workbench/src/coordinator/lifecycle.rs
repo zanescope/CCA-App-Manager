@@ -7,10 +7,9 @@ use std::path::{Path, PathBuf};
 
 use installer::{
     build_uninstall_plan, execute_uninstall_plan_with_hooks, get_managed_install,
-    import_local_package, list_managed_installs, path_contains_or_equals,
-    publish_portable_zip_install, recover_interrupted_dir_publish_under_lock,
-    upsert_managed_install, verify_managed_install_binding, CatalogAppKind, DirPublishFault,
-    DirPublishOutcome, InstallerError, InstallerKind, ManagedInstallRecord, ManifestProvenance,
+    import_local_package, list_managed_installs, path_contains_or_equals, upsert_managed_install,
+    verify_managed_install_binding, CatalogAppKind, DirPublishFault, DirPublishOutcome,
+    InstallerError, InstallerKind, ManagedInstallRecord, ManifestProvenance,
     UninstallExecutionReport, UninstallFault, UninstallPlan, UninstallSelection,
 };
 
@@ -155,9 +154,17 @@ impl OperationCoordinator {
                 }
             }
         }
-        if let Some(outcome) =
-            recover_interrupted_dir_publish_under_lock(&self.shared_state, lock, &self.audit_store)
-                .map_err(|e| e.to_string())?
+        let clear_store_provenance = |lk: &TargetLockGuard| -> Result<(), String> {
+            electron_state::clear_store_provenance_in_state_dir(lk.install_state_dir())
+                .map_err(|e| format!("清理旧商店副本来源记录失败：{e}"))
+        };
+        if let Some(outcome) = installer::recover_interrupted_dir_publish_under_lock_with_cleanup(
+            &self.shared_state,
+            lock,
+            &self.audit_store,
+            Some(&clear_store_provenance),
+        )
+        .map_err(|e| e.to_string())?
         {
             recovered_any = true;
             if app == "codex" && outcome.dest_root.is_dir() {
@@ -1031,8 +1038,12 @@ impl OperationCoordinator {
             protected_user_data.push(cfg_dir.to_path_buf());
         }
 
+        let clear_store_provenance = |lk: &TargetLockGuard| -> Result<(), String> {
+            electron_state::clear_store_provenance_in_state_dir(lk.install_state_dir())
+                .map_err(|e| format!("清理旧商店副本来源记录失败：{e}"))
+        };
         phase_guard.transition(OperationPhase::Committing);
-        let publish_res = publish_portable_zip_install(
+        let publish_res = installer::publish_portable_zip_install_with_cleanup(
             &self.shared_state,
             &install_id,
             "codex",
@@ -1046,17 +1057,12 @@ impl OperationCoordinator {
             &self.flavor_id,
             &self.audit_store,
             Some(&validator),
+            Some(&clear_store_provenance),
             fault,
         );
         let _ = fs::remove_file(&staged_zip_path);
         let mut outcome = publish_res.map_err(|e| e.to_string())?;
         phase_guard.transition(OperationPhase::Finishing);
-
-        // Once replaced by a portable ZIP install/upgrade, clear any prior Store MSIX provenance
-        // so the ZIP-installed copy NEVER inherits Store `AppxBlockMap.xml` alternative verification.
-        if let Ok((_, dest_state_dir)) = self.shared_state.install_dir_for(&outcome.dest_root) {
-            let _ = electron_state::clear_store_provenance_in_state_dir(&dest_state_dir);
-        }
 
         // Inspect published Codex installation and confirm detected version consistency.
         let validated = validate_codex_portable_source(&outcome.dest_root)

@@ -127,17 +127,17 @@ fn scan_results(
                 }
                 let root = PathBuf::from(&entry.install_root);
                 let asar = PathBuf::from(&entry.primary_asar);
-                let exe = entry
-                    .exe_path
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_file())
-                    .or_else(|| {
-                        resolve_codex_payload_root(&root)
-                            .ok()
-                            .and_then(|payload| resolve_codex_main_exe(&root, &payload))
-                    })
-                    .or_else(|| resolve_codex_main_exe(&root, &root));
+                // If `registered-installations.json` explicitly binds an executable (e.g. `ChatGPT.exe`),
+                // NEVER silently re-resolve or fall back to an auxiliary binary like `Codex.exe` when
+                // the bound executable disappears! Preserve the exact registered path so launch planning
+                // and mutating flows see the drift/missing-GUI conflict and fail closed.
+                let exe = match entry.exe_path.as_deref() {
+                    Some(recorded) if !recorded.trim().is_empty() => Some(PathBuf::from(recorded)),
+                    _ => resolve_codex_payload_root(&root)
+                        .ok()
+                        .and_then(|payload| resolve_codex_main_exe(&root, &payload))
+                        .or_else(|| resolve_codex_main_exe(&root, &root)),
+                };
                 if !root.is_dir() || !asar.is_file() || exe.is_none() {
                     continue;
                 }
@@ -267,7 +267,22 @@ fn scan_results(
             .as_ref()
             .map(|p| p.display().to_string());
         codex.portable_recommended = false;
-        codex.notes = vec!["已加载本机登记的便携副本目录，可直接进行汉化与一键还原。".into()];
+        let bound_exe_missing = latest_custom
+            .exe_path
+            .as_ref()
+            .is_some_and(|p| !p.is_file());
+        if bound_exe_missing {
+            let missing_display = latest_custom
+                .exe_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            codex.notes = vec![format!(
+                "已登记的 Codex 主程序 {missing_display} 缺失或被移除，已保留登记绑定并禁止回退至其他辅助可执行文件，请核查目录或重新克隆。"
+            )];
+        } else {
+            codex.notes = vec!["已加载本机登记的便携副本目录，可直接进行汉化与一键还原。".into()];
+        }
     }
 
     // Read-only check for any pending portable publish marker (both M2.1 and M2.2-L; ZERO disk writes!).

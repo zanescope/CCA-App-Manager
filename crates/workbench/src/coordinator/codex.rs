@@ -268,8 +268,22 @@ impl OperationCoordinator {
         block_other_unresolved: bool,
         probe: Option<&dyn ProcessProbe>,
     ) -> Result<bool, String> {
+        // Protect terminal-but-unfinalized WAL audit/cleanup under `Finishing` quit gating
+        // whenever terminal pending journals exist under the shared Codex config lock.
+        let has_pending_terminal_shared_journals =
+            discover_pending_journals_readonly(cfg_lock.install_state_dir())
+                .map(|list| list.iter().any(|j| j.state.is_terminal()))
+                .unwrap_or(false);
+        let _finalize_guard = has_pending_terminal_shared_journals.then(|| {
+            self.operation_tracker.enter(
+                "codex-shared-wal-finalize",
+                cfg_lock.owner().tx_id.clone(),
+                OperationPhase::Finishing,
+            )
+        });
         let inspection = reread_and_finalize_under_lock(cfg_lock, &self.audit_store)
             .map_err(|e| e.to_string())?;
+        drop(_finalize_guard);
         let mut recovered_any = false;
         for jrn in inspection.unresolved_journals {
             if allow_self_tx_id == Some(jrn.tx_id.as_str()) {
@@ -293,6 +307,13 @@ impl OperationCoordinator {
                         ));
                     }
                 }
+                // Enter point-of-no-return `Committing` quit protection BEFORE `recover_journal_under_lock`
+                // transitions the WAL to `RollingBack` and writes restored preimages to disk!
+                let _recovery_phase_guard = self.operation_tracker.enter(
+                    "codex-shared-wal-recovery",
+                    jrn.tx_id.clone(),
+                    OperationPhase::Committing,
+                );
                 let _ = recover_journal_under_lock(
                     cfg_lock,
                     &jrn.tx_id,
@@ -545,6 +566,9 @@ impl OperationCoordinator {
         let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
         let target_owned = Self::apply_recovered_codex_target(target, recovery);
         let target = &target_owned;
+        // Backfill `store-provenance.json` for legacy `287e3b8` Store clones ONLY when their
+        // `AppxBlockMap.xml` matches a live, package-level verified official Store package byte-for-byte.
+        let _ = self.try_backfill_legacy_store_provenance_under_lock(lock, target, sig_verifier)?;
 
         // Load verified i18n pack (builtin or SHA-256 verified override + lint gate).
         let (pack, pack_source_kind) = resolve_pack(
