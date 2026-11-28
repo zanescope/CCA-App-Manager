@@ -129,8 +129,8 @@ fn slice_1b_preflight_cancel_is_clean_and_publish_finishes_despite_late_and_stal
             }
         });
     assert_eq!(
-        install().unwrap_err(),
-        workbench::operation_guard::OPERATION_CANCELLED
+        install().unwrap_err().code,
+        workbench::ErrorCode::OperationCancelled
     );
     assert!(!dest.exists());
     assert!(!root.join("state/import-staging").exists());
@@ -482,7 +482,9 @@ fn p1_4_and_p1_6_unified_recovery_without_zip_m1_terminal_wal_and_store_plus_zip
                 workbench::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
             )
             .unwrap_err();
-        assert!(err.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+        assert!(err
+            .to_string()
+            .contains("AfterNewRenamedBeforeNewPublishedJournal"));
         assert!(dest_zip.is_dir());
     }
 
@@ -548,7 +550,7 @@ fn p1_4_and_p1_6_unified_recovery_without_zip_m1_terminal_wal_and_store_plus_zip
             )
         })
         .unwrap_err();
-    assert!(crash_m1.contains("AfterTerminalBeforeAudit"));
+    assert!(crash_m1.message.contains("AfterTerminalBeforeAudit"));
     assert_eq!(
         coordinator
             .audit_store
@@ -708,7 +710,7 @@ fn p1_a_workbench_upgrade_refuses_codex_home_same_root_and_nested() {
                 &probe,
             )
             .unwrap_err();
-        assert!(err.contains("用户数据") || err.contains("重合"));
+        assert!(err.to_string().contains("用户数据") || err.to_string().contains("重合"));
     }
 
     // 4. Upgrade with CODEX_HOME == dest/user_home (nested) MUST be refused
@@ -731,7 +733,7 @@ fn p1_a_workbench_upgrade_refuses_codex_home_same_root_and_nested() {
                 &probe,
             )
             .unwrap_err();
-        assert!(err.contains("用户数据") || err.contains("重合"));
+        assert!(err.to_string().contains("用户数据") || err.to_string().contains("重合"));
     }
 
     // Byte-for-byte check: old program, config, and chats all untouched!
@@ -815,7 +817,7 @@ fn p1_c_uninstall_after_audit_before_post_hook_and_after_record_before_marker_re
                 workbench::UninstallFault::AfterAuditBeforePostHook,
             )
             .unwrap_err();
-        assert!(err.contains("AfterAuditBeforePostHook"));
+        assert!(err.to_string().contains("AfterAuditBeforePostHook"));
     }
 
     // Restart with brand-new coordinator (`AppState` restart!)
@@ -914,7 +916,9 @@ fn p1_c_uninstall_after_audit_before_post_hook_and_after_record_before_marker_re
             workbench::UninstallFault::AfterRecordRemovalBeforeMarkerCleanup,
         )
         .unwrap_err();
-    assert!(err2.contains("AfterRecordRemovalBeforeMarkerCleanup"));
+    assert!(err2
+        .message
+        .contains("AfterRecordRemovalBeforeMarkerCleanup"));
     assert!(coord2.list_managed_installations().unwrap().is_empty());
 
     // Immediately reinstall to the exact same `dest` -> completed leftover `uninstall-tx.json` is auto-cleaned!
@@ -1005,7 +1009,7 @@ fn l4_uninstall_refuses_deleting_codex_home_containing_coexisting_store_portable
         .preview_managed_uninstall(&zip_id, &l4_sel, &[], &[])
         .unwrap_err();
     assert!(
-        preview_err.contains("并存安装") || preview_err.contains("包含另一处"),
+        preview_err.message.contains("并存安装") || preview_err.message.contains("包含另一处"),
         "expected nested-install L4 refusal, got: {preview_err}"
     );
 
@@ -1025,7 +1029,7 @@ fn l4_uninstall_refuses_deleting_codex_home_containing_coexisting_store_portable
         .execute_managed_uninstall(&zip_id, &raw_l4_plan, &l4_sel, &[], &[], &probe)
         .unwrap_err();
     assert!(
-        exec_err.contains("并存安装") || exec_err.contains("包含另一处"),
+        exec_err.message.contains("并存安装") || exec_err.message.contains("包含另一处"),
         "expected execute-time nested-install L4 refusal, got: {exec_err}"
     );
 
@@ -1124,7 +1128,7 @@ fn p1_3_locale_revert_mid_wal_crash_recovers_without_false_conflict_or_orphan_pa
             )
             .unwrap_err();
         assert!(
-            err.contains("MidCommittingAfter"),
+            err.to_string().contains("MidCommittingAfter"),
             "expected MidCommittingAfter(1) crash in locale revert WAL, got: {err}"
         );
     }
@@ -1248,7 +1252,7 @@ fn l4_concurrent_publish_lock_and_post_preview_coexisting_install_blocked() {
             .execute_managed_uninstall(&zip_id, &l4_plan, &l4_sel, &[], &[], &probe)
             .unwrap_err();
         assert!(
-            lock_err.contains("占用") || lock_err.contains("锁") || lock_err.contains("locked"),
+            lock_err.message.contains("占用") || lock_err.message.contains("锁") || lock_err.message.contains("locked"),
             "L4 uninstall must fail with lock contention when codex_home is locked, got: {lock_err}"
         );
         assert!(dest_zip.is_dir());
@@ -1275,7 +1279,7 @@ fn l4_concurrent_publish_lock_and_post_preview_coexisting_install_blocked() {
         .execute_managed_uninstall(&zip_id, &l4_plan, &l4_sel, &[], &[], &probe)
         .unwrap_err();
     assert!(
-        race_err.contains("并存安装") || race_err.contains("包含另一处"),
+        race_err.message.contains("并存安装") || race_err.message.contains("包含另一处"),
         "lock-inner pre_delete_guard must block post-preview coexisting install, got: {race_err}"
     );
     assert!(store_copy.join("Codex.exe").is_file());
@@ -1356,7 +1360,9 @@ fn p1_1_l4_uninstall_blocks_published_unregistered_custom_copy_under_codex_home(
                 workbench::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
             )
             .unwrap_err();
-        assert!(err.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+        assert!(err
+            .to_string()
+            .contains("AfterNewRenamedBeforeNewPublishedJournal"));
         let (_, b_state_dir) = coord.shared_state.install_dir_for(&custom_b).unwrap();
         b_marker_path = b_state_dir.join("dir-publish.json");
     }
@@ -1388,7 +1394,7 @@ fn p1_1_l4_uninstall_blocks_published_unregistered_custom_copy_under_codex_home(
         .preview_managed_uninstall(&install_id_a, &l4_sel, &[], &[])
         .unwrap_err();
     assert!(
-        preview_err.contains("并存安装") || preview_err.contains("包含另一处"),
+        preview_err.message.contains("并存安装") || preview_err.message.contains("包含另一处"),
         "L4 preview must block when an unregistered published copy lives under CODEX_HOME, got: {preview_err}"
     );
 
@@ -1408,7 +1414,7 @@ fn p1_1_l4_uninstall_blocks_published_unregistered_custom_copy_under_codex_home(
         .execute_managed_uninstall(&install_id_a, &raw_l4_plan, &l4_sel, &[], &[], &probe)
         .unwrap_err();
     assert!(
-        exec_err.contains("并存安装") || exec_err.contains("包含另一处"),
+        exec_err.message.contains("并存安装") || exec_err.message.contains("包含另一处"),
         "L4 execute must also block, got: {exec_err}"
     );
 
@@ -1495,7 +1501,7 @@ fn p1_2_cross_install_handover_recovers_shared_locale_revert_wal_cleanly() {
                 workbench::CrashPoint::MidCommittingAfter(1),
             )
             .unwrap_err();
-        assert!(err.contains("MidCommittingAfter"));
+        assert!(err.to_string().contains("MidCommittingAfter"));
     }
 
     // Confirm mid-crash state: config.toml="en-US", patch present, Committing WAL under CODEX_HOME!
@@ -1589,7 +1595,7 @@ fn p1_2_cross_install_handover_recovers_shared_locale_revert_wal_cleanly() {
             workbench::CrashPoint::MidCommittingAfter(1),
         )
         .unwrap_err();
-    assert!(err_b.contains("MidCommittingAfter"));
+    assert!(err_b.message.contains("MidCommittingAfter"));
 
     // Install C WITHOUT auto_relocalize (so C never reads/modifies config.toml)
     let dest_c = apps_dir.join("codex-c");
@@ -1718,7 +1724,7 @@ fn p1_1_running_codex_process_blocks_localize_without_mutating_shared_config_or_
             workbench::CrashPoint::MidCommittingAfter(1),
         )
         .unwrap_err();
-    assert!(crash.contains("MidCommittingAfter"));
+    assert!(crash.message.contains("MidCommittingAfter"));
 
     // 2. Install B without auto_relocalize so A's `Committing` WAL stays intact under `CODEX_HOME`
     let install_b = coord
@@ -1761,7 +1767,9 @@ fn p1_1_running_codex_process_blocks_localize_without_mutating_shared_config_or_
         )
         .unwrap_err();
     assert!(
-        proc_err.contains("Codex") || proc_err.contains("退出") || proc_err.contains("运行"),
+        proc_err.message.contains("Codex")
+            || proc_err.message.contains("退出")
+            || proc_err.message.contains("运行"),
         "expected running-process guidance, got: {proc_err}"
     );
     assert_eq!(
@@ -1875,8 +1883,9 @@ fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_roo
             &probe,
         )
         .unwrap_err();
+    assert_eq!(reuse_err.code, workbench::ErrorCode::InstallIdConflict);
     assert!(
-        reuse_err.contains("已绑定到其他安装目录") || reuse_err.contains("复用"),
+        reuse_err.message.contains("已绑定到其他安装目录") || reuse_err.message.contains("复用"),
         "reusing registered install_id on a different root must be rejected, got: {reuse_err}"
     );
     assert!(!custom_b.exists());
@@ -1926,7 +1935,7 @@ fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_roo
         .preview_managed_uninstall("shared-id", &l4_sel, &[], &[])
         .unwrap_err();
     assert!(
-        preview_err.contains("并存安装") || preview_err.contains("包含另一处"),
+        preview_err.message.contains("并存安装") || preview_err.message.contains("包含另一处"),
         "inventory must compare BOTH install_id and physical root, got: {preview_err}"
     );
     assert!(custom_b.join("Codex.exe").is_file());
@@ -2005,7 +2014,7 @@ fn p2_3_interrupted_uninstall_after_files_deleted_finalizes_cleanly_even_after_n
                 workbench::UninstallFault::AfterPathBeforeAudit,
             )
             .unwrap_err();
-        assert!(crash_err.contains("AfterPathBeforeAudit"));
+        assert!(crash_err.message.contains("AfterPathBeforeAudit"));
         assert!(!dest_a.exists());
         assert!(!codex_home.exists());
         assert_eq!(
@@ -2137,7 +2146,7 @@ fn p1_reverse_order_publish_recovery_rejects_install_id_rebind_and_preserves_a_a
                 installer::DirPublishFault::AfterNewPublishedBeforeAudit,
             )
             .unwrap_err();
-        assert!(crash_err.contains("AfterNewPublishedBeforeAudit"));
+        assert!(crash_err.message.contains("AfterNewPublishedBeforeAudit"));
         assert!(
             coord.list_managed_installations().unwrap().is_empty(),
             "B crashed before registration so managed registry must still be empty"
@@ -2194,8 +2203,9 @@ fn p1_reverse_order_publish_recovery_rejects_install_id_rebind_and_preserves_a_a
             &probe,
         )
         .unwrap_err();
+    assert_eq!(recover_err.code, workbench::ErrorCode::InstallIdConflict);
     assert!(
-        recover_err.contains("已绑定到其他安装目录") || recover_err.contains("复用"),
+        recover_err.message.contains("已绑定到其他安装目录") || recover_err.message.contains("复用"),
         "B publish recovery must reject cross-root install_id rebind under registry lock, got: {recover_err}"
     );
 
@@ -2253,7 +2263,7 @@ fn p1_reverse_order_publish_recovery_rejects_install_id_rebind_and_preserves_a_a
         )
         .unwrap_err();
     assert!(
-        retry_err.contains("已绑定到其他安装目录") || retry_err.contains("复用"),
+        retry_err.message.contains("已绑定到其他安装目录") || retry_err.message.contains("复用"),
         "retrying B archive install must also reject cross-root install_id rebind, got: {retry_err}"
     );
     assert_eq!(
@@ -2564,10 +2574,10 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         .prepare_codex_portable_copy(&msix_src, &base.join("unverified_out"), &stopped)
         .unwrap_err();
     assert!(
-        unverified_err.contains("unpacked")
-            || unverified_err.contains("长度不一致")
-            || unverified_err.contains("完整性")
-            || unverified_err.contains("签名"),
+        unverified_err.message.contains("unpacked")
+            || unverified_err.message.contains("长度不一致")
+            || unverified_err.message.contains("完整性")
+            || unverified_err.message.contains("签名"),
         "unverified Store source with oversized bindings.node must be rejected, got: {unverified_err}"
     );
     assert!(!base.join("unverified_out").exists());
@@ -2613,9 +2623,9 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         )
         .unwrap_err();
     assert!(
-        smuggled_err.contains("unpacked")
-            || smuggled_err.contains("长度不一致")
-            || smuggled_err.contains("校验"),
+        smuggled_err.message.contains("unpacked")
+            || smuggled_err.message.contains("长度不一致")
+            || smuggled_err.message.contains("校验"),
         "plain ZIP smuggling AppxBlockMap.xml must be rejected, got: {smuggled_err}"
     );
     assert!(!base.join("smuggled_zip_out").exists());
@@ -2670,9 +2680,9 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         .prepare_codex_portable_copy(&broken_clone_src, &broken_clone_dest, &stopped)
         .unwrap_err();
     assert!(
-        broken_clone_err.contains("codex.exe")
-            || broken_clone_err.contains("无法启动")
-            || broken_clone_err.contains("CLI"),
+        broken_clone_err.message.contains("codex.exe")
+            || broken_clone_err.message.contains("无法启动")
+            || broken_clone_err.message.contains("CLI"),
         "cloning containedCore source without bundled codex.exe must fail, got: {broken_clone_err}"
     );
     assert!(!broken_clone_dest.exists());
@@ -2723,9 +2733,9 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         .prepare_codex_portable_copy(&msix_src, &base.join("exe_only_out"), &stopped)
         .unwrap_err();
     assert!(
-        exe_only_err.contains("unpacked")
-            || exe_only_err.contains("长度不一致")
-            || exe_only_err.contains("完整性"),
+        exe_only_err.message.contains("unpacked")
+            || exe_only_err.message.contains("长度不一致")
+            || exe_only_err.message.contains("完整性"),
         "signed EXE alone without package-level Store provenance must reject BlockMap, got: {exe_only_err}"
     );
     assert!(!base.join("exe_only_out").exists());
@@ -2830,7 +2840,10 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
             &codex_running_probe,
         )
         .unwrap_err();
-    assert!(blocked_err.contains("ChatGPT.exe"), "got: {blocked_err}");
+    assert!(
+        blocked_err.message.contains("ChatGPT.exe"),
+        "got: {blocked_err}"
+    );
 
     // Standalone ChatGPT elsewhere does NOT block, AND provenance-verified AppxBlockMap.xml lets
     // Store-resigned bindings.node pass baseline verification cleanly!
@@ -2886,9 +2899,9 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         .plan_codex_portable_launch(&portable_dest)
         .unwrap_err();
     assert!(
-        missing_gui_err.contains("已登记")
-            || missing_gui_err.contains("ChatGPT.exe")
-            || missing_gui_err.contains("重新克隆"),
+        missing_gui_err.message.contains("已登记")
+            || missing_gui_err.message.contains("ChatGPT.exe")
+            || missing_gui_err.message.contains("重新克隆"),
         "missing registered GUI must fail closed instead of falling back to Codex.exe, got: {missing_gui_err}"
     );
     let scan_after_move = workbench::scan::scan_all_apps(&coord, false).unwrap();
@@ -2905,8 +2918,8 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         .plan_codex_portable_launch(&portable_dest)
         .unwrap_err();
     assert!(
-        missing_gui_after_scan_err.contains("已登记")
-            || missing_gui_after_scan_err.contains("ChatGPT.exe"),
+        missing_gui_after_scan_err.message.contains("已登记")
+            || missing_gui_after_scan_err.message.contains("ChatGPT.exe"),
         "plan_codex_portable_launch after scan_all_apps(false) must STILL reject missing registered GUI, got: {missing_gui_after_scan_err}"
     );
     fs::rename(&moved_chatgpt, portable_dest.join("ChatGPT.exe")).unwrap();
@@ -2981,9 +2994,9 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         )
         .unwrap_err();
     assert!(
-        broken_err.contains("codex.exe")
-            || broken_err.contains("无法启动")
-            || broken_err.contains("CLI"),
+        broken_err.message.contains("codex.exe")
+            || broken_err.message.contains("无法启动")
+            || broken_err.message.contains("CLI"),
         "expected unlaunchable containedCore rejection, got: {broken_err}"
     );
     // Old v2 remains intact and registered, AND Store provenance was cleared on ZIP upgrade!
@@ -3095,7 +3108,7 @@ fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_co
             workbench::CrashPoint::MidCommittingAfter(1),
         )
         .unwrap_err();
-    assert!(crash.contains("MidCommittingAfter"));
+    assert!(crash.message.contains("MidCommittingAfter"));
 
     // 2. Install B (`ChatGPT.exe`) without auto_relocalize so A's `Committing` WAL remains pending.
     let install_b = coord
@@ -3144,7 +3157,7 @@ fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_co
         )
         .unwrap_err();
     assert!(
-        err_b.contains("ChatGPT.exe") || err_b.contains("退出"),
+        err_b.message.contains("ChatGPT.exe") || err_b.message.contains("退出"),
         "expected ChatGPT.exe running rejection, got: {err_b}"
     );
     assert_eq!(
@@ -3179,7 +3192,7 @@ fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_co
         )
         .unwrap_err();
     assert!(
-        err_a.contains("ChatGPT.exe") || err_a.contains("退出"),
+        err_a.message.contains("ChatGPT.exe") || err_a.message.contains("退出"),
         "expected A's ChatGPT.exe running rejection, got: {err_a}"
     );
     assert_eq!(fs::read(&cfg_path).unwrap(), cfg_bytes_before);
@@ -3361,7 +3374,7 @@ fn m2_2h_p2_legacy_registered_store_copy_without_managed_record_upgrades_in_plac
         )
         .unwrap_err();
     assert!(
-        unmanaged_err.contains("非空") || unmanaged_err.contains("拒绝"),
+        unmanaged_err.message.contains("非空") || unmanaged_err.message.contains("拒绝"),
         "arbitrary non-empty dir must still be refused, got: {unmanaged_err}"
     );
     assert_eq!(
@@ -3550,7 +3563,9 @@ fn m2_2h_p1_store_clone_zip_upgrade_swap_crash_recovery_clears_stale_provenance_
             workbench::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
         )
         .unwrap_err();
-    assert!(crash_err.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+    assert!(crash_err
+        .message
+        .contains("AfterNewRenamedBeforeNewPublishedJournal"));
     assert!(marker_path.is_file());
     assert!(prov_path.is_file());
 
@@ -3747,7 +3762,7 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_backfills_provenance_from_verified_store_
         )
         .unwrap_err();
     assert!(
-        guidance_err.contains("重新克隆") && guidance_err.contains("原地升级"),
+        guidance_err.message.contains("重新克隆") && guidance_err.message.contains("原地升级"),
         "expected actionable re-clone / ZIP upgrade guidance for unmatched legacy Store clone, got: {guidance_err}"
     );
     let (_, no_store_state) = coord_no_store
@@ -3924,7 +3939,7 @@ fn m2_2h_p2_install_root_terminal_wal_audit_replay_holds_finishing_quit_block() 
         },
     )
     .unwrap_err();
-    assert!(crash.contains("AfterTerminalBeforeAudit"));
+    assert!(crash.message.contains("AfterTerminalBeforeAudit"));
 
     let (_, install_state_dir) = shared_root.install_dir_for(&portable_dir).unwrap();
     let pending = tx_engine::discover_pending_journals_readonly(&install_state_dir).unwrap();
@@ -4248,7 +4263,7 @@ fn m2_2h_p2_zip_upgrade_preflight_wal_audit_replay_holds_finishing_quit_block() 
         },
     )
     .unwrap_err();
-    assert!(crash.contains("AfterTerminalBeforeAudit"));
+    assert!(crash.message.contains("AfterTerminalBeforeAudit"));
 
     let (_, install_state_dir) = shared_root.install_dir_for(&portable_dir).unwrap();
     let pending = tx_engine::discover_pending_journals_readonly(&install_state_dir).unwrap();

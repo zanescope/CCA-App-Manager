@@ -2,6 +2,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::{ErrorCode, WorkbenchError};
 use electron_state::InstallTargetFiles;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -30,44 +31,53 @@ impl Default for PathGuard {
     }
 }
 
-fn normalize_for_prefix(path: &Path) -> Result<PathBuf, String> {
+fn normalize_for_prefix(path: &Path) -> Result<PathBuf, WorkbenchError> {
     if path.as_os_str().is_empty() {
-        return Err("路径不能为空".into());
+        return Err(WorkbenchError::new(ErrorCode::UnsafePath, "路径不能为空"));
     }
     for comp in path.components() {
         if matches!(comp, Component::ParentDir) {
-            return Err(format!(
-                "拒绝包含上级跳转(..)的不安全路径: {}",
-                path.display()
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!("拒绝包含上级跳转(..)的不安全路径: {}", path.display()),
             ));
         }
     }
 
     if path.exists() {
-        return path
-            .canonicalize()
-            .map_err(|e| format!("无法规范化路径 {}: {e}", path.display()));
+        return path.canonicalize().map_err(|e| {
+            WorkbenchError::from(e).context(format!("无法规范化路径 {}", path.display()))
+        });
     }
 
     let mut missing_tail = Vec::new();
     let mut cursor = path.to_path_buf();
-    while !cursor.try_exists().map_err(|err| err.to_string())? {
+    while !cursor.try_exists()? {
         if std::fs::symlink_metadata(&cursor).is_ok() {
-            return Err(format!("路径包含无法解析的链接: {}", cursor.display()));
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!("路径包含无法解析的链接: {}", cursor.display()),
+            ));
         }
         let Some(name) = cursor.file_name() else {
-            return Err(format!("目标路径的上级目录不存在: {}", path.display()));
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!("目标路径的上级目录不存在: {}", path.display()),
+            ));
         };
         missing_tail.push(name.to_os_string());
         let Some(parent) = cursor.parent() else {
-            return Err(format!("无法解析目标路径父目录: {}", path.display()));
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!("无法解析目标路径父目录: {}", path.display()),
+            ));
         };
         cursor = parent.to_path_buf();
     }
 
-    let mut base = cursor
-        .canonicalize()
-        .map_err(|e| format!("无法规范化父目录 {}: {e}", cursor.display()))?;
+    let mut base = cursor.canonicalize().map_err(|e| {
+        WorkbenchError::from(e).context(format!("无法规范化父目录 {}", cursor.display()))
+    })?;
     for seg in missing_tail.into_iter().rev() {
         base.push(seg);
     }
@@ -108,9 +118,12 @@ impl PathGuard {
         }
     }
 
-    pub fn allow_root(&self, root: &Path) -> Result<PathBuf, String> {
+    pub fn allow_root(&self, root: &Path) -> Result<PathBuf, WorkbenchError> {
         let normalized = normalize_for_prefix(root)?;
-        let mut roots = self.allowed_roots.lock().map_err(|_| "PathGuard 锁异常")?;
+        let mut roots = self
+            .allowed_roots
+            .lock()
+            .map_err(|_| WorkbenchError::unknown("PathGuard 锁异常"))?;
         if !roots.contains(&normalized) {
             roots.push(normalized.clone());
         }
@@ -121,7 +134,7 @@ impl PathGuard {
     pub fn set_detected_installations(
         &self,
         targets: Vec<InstallTargetFiles>,
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         let roots = targets
             .iter()
             .map(|t| DetectedRoot {
@@ -137,11 +150,11 @@ impl PathGuard {
         &self,
         mut roots: Vec<DetectedRoot>,
         mut targets: Vec<InstallTargetFiles>,
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         let mut inventory = self
             .installations
             .lock()
-            .map_err(|_| "安装目录清单锁异常")?;
+            .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
         *inventory = ScanInventory::default();
         for root in &mut roots {
             root.path = normalize_for_prefix(&root.path)?;
@@ -152,7 +165,10 @@ impl PathGuard {
                 .iter()
                 .any(|r| r.app == target.app && r.path == target.install_root)
             {
-                return Err("此资源包没有对应的安装目录".into());
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "此资源包没有对应的安装目录",
+                ));
             }
             for path in std::iter::once(&mut target.primary_asar)
                 .chain(target.secondary_asar.iter_mut())
@@ -160,7 +176,10 @@ impl PathGuard {
             {
                 *path = normalize_for_prefix(path)?;
                 if !path.starts_with(&target.install_root) {
-                    return Err("检测到的目标文件不属于其安装目录".into());
+                    return Err(WorkbenchError::new(
+                        ErrorCode::UnsafePath,
+                        "检测到的目标文件不属于其安装目录",
+                    ));
                 }
             }
         }
@@ -173,7 +192,7 @@ impl PathGuard {
     pub fn register_writable_installation(
         &self,
         mut target: InstallTargetFiles,
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         let normalized_root = self.validate_allowed(&target.install_root)?;
         target.install_root = normalized_root.clone();
         for path in std::iter::once(&mut target.primary_asar)
@@ -182,14 +201,17 @@ impl PathGuard {
         {
             *path = normalize_for_prefix(path)?;
             if !path.starts_with(&target.install_root) {
-                return Err("目标文件不属于所注册的安装目录".into());
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "目标文件不属于所注册的安装目录",
+                ));
             }
         }
 
         let mut inventory = self
             .installations
             .lock()
-            .map_err(|_| "安装目录清单锁异常")?;
+            .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
         inventory
             .roots
             .retain(|r| !(r.app == target.app && r.path == normalized_root));
@@ -206,12 +228,16 @@ impl PathGuard {
     }
 
     /// Remove a previously registered installation root (e.g. after a managed uninstall completes).
-    pub fn unregister_installation(&self, app: &str, install_root: &Path) -> Result<(), String> {
+    pub fn unregister_installation(
+        &self,
+        app: &str,
+        install_root: &Path,
+    ) -> Result<(), WorkbenchError> {
         let normalized_root = normalize_for_prefix(install_root)?;
         let mut inventory = self
             .installations
             .lock()
-            .map_err(|_| "安装目录清单锁异常")?;
+            .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
         inventory
             .roots
             .retain(|r| !(r.app == app && r.path == normalized_root));
@@ -225,30 +251,37 @@ impl PathGuard {
         &self,
         app: &str,
         asar: &Path,
-    ) -> Result<InstallTargetFiles, String> {
+    ) -> Result<InstallTargetFiles, WorkbenchError> {
         let path = normalize_for_prefix(asar)?;
         self.installations
             .lock()
-            .map_err(|_| "安装目录清单锁异常")?
+            .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?
             .targets
             .iter()
             .find(|t| {
                 t.app == app && (path == t.primary_asar || t.secondary_asar.as_ref() == Some(&path))
             })
             .cloned()
-            .ok_or_else(|| "应用与资源包不匹配，请重新扫描已安装的客户端。".into())
+            .ok_or_else(|| {
+                WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "应用与资源包不匹配，请重新扫描已安装的客户端。",
+                )
+            })
     }
 
-    pub fn install_root(&self, root: &Path) -> Result<DetectedRoot, String> {
+    pub fn install_root(&self, root: &Path) -> Result<DetectedRoot, WorkbenchError> {
         let normalized = normalize_for_prefix(root)?;
         self.installations
             .lock()
-            .map_err(|_| "安装目录清单锁异常")?
+            .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?
             .roots
             .iter()
             .find(|r| r.path == normalized)
             .cloned()
-            .ok_or_else(|| "此路径并非已扫描的安装目录。".into())
+            .ok_or_else(|| {
+                WorkbenchError::new(ErrorCode::UnsafePath, "此路径并非已扫描的安装目录。")
+            })
     }
 
     /// Read-only snapshot of all currently scanned/registered installation roots.
@@ -271,24 +304,27 @@ impl PathGuard {
             .cloned()
     }
 
-    pub fn writable_app(&self, root: &Path) -> Result<String, String> {
+    pub fn writable_app(&self, root: &Path) -> Result<String, WorkbenchError> {
         let root = self.install_root(root)?;
         if root.read_only {
-            return Err("商店安装目录仅供读取，请先创建可写便携副本。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "商店安装目录仅供读取，请先创建可写便携副本。",
+            ));
         }
         Ok(root.app)
     }
 
-    pub fn validate_allowed(&self, target: &Path) -> Result<PathBuf, String> {
+    pub fn validate_allowed(&self, target: &Path) -> Result<PathBuf, WorkbenchError> {
         let normalized = normalize_for_prefix(target)?;
         let roots = self
             .allowed_roots
             .lock()
-            .map_err(|_| "PathGuard 锁异常".to_string())?;
+            .map_err(|_| WorkbenchError::unknown("PathGuard 锁异常"))?;
         let installations = self
             .installations
             .lock()
-            .map_err(|_| "安装目录清单锁异常")?;
+            .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
         if roots.iter().any(|root| normalized.starts_with(root))
             || installations
                 .roots
@@ -297,9 +333,12 @@ impl PathGuard {
         {
             Ok(normalized)
         } else {
-            Err(format!(
-                "路径不在已授权白名单目录内，已拒绝操作: {}",
-                target.display()
+            Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!(
+                    "路径不在已授权白名单目录内，已拒绝操作: {}",
+                    target.display()
+                ),
             ))
         }
     }
@@ -307,7 +346,7 @@ impl PathGuard {
     /// Validate a user-writable destination path (e.g. portable clone destination):
     /// MUST reside strictly inside an authorized writable `allowed_roots` entry and NEVER
     /// inside any read-only detected installation root (such as `WindowsApps` MSIX).
-    pub fn validate_writable_destination(&self, target: &Path) -> Result<PathBuf, String> {
+    pub fn validate_writable_destination(&self, target: &Path) -> Result<PathBuf, WorkbenchError> {
         if let Ok(meta) = std::fs::symlink_metadata(target) {
             #[cfg(windows)]
             let is_link = {
@@ -317,9 +356,9 @@ impl PathGuard {
             #[cfg(not(windows))]
             let is_link = meta.file_type().is_symlink();
             if is_link {
-                return Err(format!(
-                    "拒绝写入符号链接或重解析点目录: {}",
-                    target.display()
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    format!("拒绝写入符号链接或重解析点目录: {}", target.display()),
                 ));
             }
         }
@@ -327,24 +366,30 @@ impl PathGuard {
         let installations = self
             .installations
             .lock()
-            .map_err(|_| "安装目录清单锁异常")?;
+            .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
         if installations.roots.iter().any(|r| {
             r.read_only && (normalized.starts_with(&r.path) || r.path.starts_with(&normalized))
         }) {
-            return Err("目标目录与只读商店安装目录重叠，已拒绝写入。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "目标目录与只读商店安装目录重叠，已拒绝写入。",
+            ));
         }
         drop(installations);
 
         let roots = self
             .allowed_roots
             .lock()
-            .map_err(|_| "PathGuard 锁异常".to_string())?;
+            .map_err(|_| WorkbenchError::unknown("PathGuard 锁异常"))?;
         if roots.iter().any(|root| normalized.starts_with(root)) {
             Ok(normalized)
         } else {
-            Err(format!(
-                "目标便携目录不在已授权可写白名单目录内，已拒绝操作: {}",
-                target.display()
+            Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!(
+                    "目标便携目录不在已授权可写白名单目录内，已拒绝操作: {}",
+                    target.display()
+                ),
             ))
         }
     }

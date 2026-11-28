@@ -4,6 +4,7 @@ members = [
     "src-tauri",
     "crates/foundation/tx-engine",
     "crates/foundation/http-transport",
+    "crates/foundation/privacy-redact",
     "crates/foundation/asar-core",
     "crates/foundation/i18n-pack",
     "crates/engines/electron-state",
@@ -23,6 +24,7 @@ authors = ["CCA-App-Manager Contributors"]
 repository = "https://github.com/zanescope/CCA-App-Manager"
 
 [workspace.dependencies]
+ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 oxc_allocator = "0.160.0"

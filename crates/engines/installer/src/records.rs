@@ -15,7 +15,7 @@ use tx_engine::{create_synced_directories, write_atomic_json, SharedStateRoot};
 use crate::manifest::{CatalogAppKind, InstallerKind, ManifestProvenance};
 use crate::{InstallerError, Result};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnedPathEntry {
     pub dir: PathBuf,
@@ -24,7 +24,7 @@ pub struct OwnedPathEntry {
     pub added_by_cca: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedInstallRecord {
     pub install_id: String,
@@ -36,8 +36,10 @@ pub struct ManagedInstallRecord {
     pub artifact_sha256: String,
     pub install_root: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub binary_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub system_product_id: Option<String>,
     #[serde(default)]
     pub owned_shortcuts: Vec<PathBuf>,
@@ -120,7 +122,7 @@ fn verify_binding_matches_existing(
             .as_deref()
             .unwrap_or(&existing.install_root);
         let requested_target = binary_path.unwrap_or(install_root);
-        return Err(InstallerError::PreconditionFailed(format!(
+        return Err(InstallerError::InstallIdConflict(format!(
             "安装标识 {} 已绑定到其他安装目录或受管目标（{} / {}），拒绝在 {} 复用同一标识；已保留原有登记与恢复记录待人工核查。",
             existing.install_id,
             existing.app_id,

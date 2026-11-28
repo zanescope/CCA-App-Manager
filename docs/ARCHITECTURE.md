@@ -31,12 +31,13 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
                    ├── crates/engines/       (第 2 层：按产品能力划分的垂直引擎，彼此独立)
                    │     ├── electron-state/ (依赖 tx-engine + asar-core)
                    │     ├── installer/      (依赖 tx-engine + http-transport)
-                   │     ├── verifier/       (依赖 http-transport，只读核验)
+                   │     ├── verifier/       (依赖 http-transport + privacy-redact，只读核验)
                    │     └── connections/    [后续里程碑新建，仅依赖 tx-engine]
                    └── crates/foundation/    (第 1 层：无业务语义的通用底座)
                          ├── tx-engine/      (跨进程锁、重试、原子替换、通用 WAL、审计结构)
                          ├── asar-core/      (ASAR 格式、分块哈希、可执行文件/plist 摘要槽)
                          ├── http-transport/ (逐跳地址校验、固定 IP 和连接池)
+                         ├── privacy-redact/ (文本脱敏、凭据遮蔽和内存清零)
                          └── i18n-pack/      (词库格式、内置离线词库、SHA-256 校验与质检)
 ```
 
@@ -48,6 +49,7 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
 | [crates/workbench](../crates/workbench) | 本机安装扫描、路径白名单检查、进程检查、流程编排与审计账本 | 应用层唯一入口，不依赖桌面窗口环境即可运行全部核心测试。 |
 | [crates/foundation/tx-engine](../crates/foundation/tx-engine) | 跨进程路径锁、原子发布、流式预像与回滚、终态 WAL 归档 | 写入引擎通过 `TxRequest` 声明内存或文件载荷。锁内检查事务 ID，并在终态收尾时调用业务方提供的同步回调。 |
 | [crates/foundation/asar-core](../crates/foundation/asar-core) | ASAR 头部索引、按需读取、流式重包、整项与 4 MiB 分块校验，PE、Mach-O 与 plist 摘要同步 | 负责格式解析和输出完整性。重包时也会校验未改动条目。 |
+| [crates/foundation/privacy-redact](../crates/foundation/privacy-redact) | URL、路径、凭据与文本脱敏，持有并清零请求密钥 | 核验器与工作台共享文本策略。工作台负责选择审计记录中需要脱敏的字段。 |
 | [crates/foundation/http-transport](../crates/foundation/http-transport) | 逐跳解析地址、检查解析结果、固定连接 IP 与复用连接 | 下载器与核验器分别决定允许的目标、环回访问和重定向。 |
 | [crates/foundation/i18n-pack](../crates/foundation/i18n-pack) | 词库格式定义、内置离线词库、外部词库 SHA-256 校验、质量检查、受保护 JS 词条清单及共享 JS 词法/结构保护引擎 | 独立数据包与词法底座模块，无磁盘写入，供各客户端适配器复用。 |
 | [crates/engines/electron-state](../crates/engines/electron-state) | Electron 应用七种状态基线分类、版本绑定备份集、版本化补丁与还原事务 | 组合 `tx-engine` 与 `asar-core`，通过提交后回调同步备份集状态。 |
@@ -57,6 +59,14 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
 
 后续引擎将在 M3A 阶段开工时加入 `crates/engines/`：
 - **`engines/connections`**：负责多服务商配置变更预览、系统钥匙串集成、发行版端点白名单与深链解析；仅依赖 `tx-engine`，与 `verifier` 保持物理隔离。
+
+## 桌面 IPC 契约与事务身份
+
+业务层在判定错误的位置选择错误类型。工作台将引擎错误映射为 `WorkbenchError`，桌面命令返回稳定的 `{ code, message }`。前端按 `code` 选择提示，并可展示原始上下文。[错误类型与映射](../crates/workbench/src/error.rs)
+
+IPC 的数据类型、命令参数和返回值生成到 [generated.ts](../src/shared/ipc/generated.ts)。修改 Rust 端后运行 `cargo run -p cca-app-manager --example export_ipc`。运行 `cargo test -p cca-app-manager --test ipc_contract` 会逐字节核对生成文件，并通过真实 Tauri 分发器检查既有命令名、参数拼写、必填项和可选项。
+
+桌面命令和工作台统一使用 `tx_engine::next_tx_id`。ID 由操作前缀、毫秒时间戳、进程 ID、进程内原子序号和随机后缀组成。重启后即使时钟、PID 和序号重复，生成器仍会获取新的随机后缀。恢复既有事务时使用 WAL 中保存的原 ID。[事务 ID 生成器](../crates/foundation/tx-engine/src/tx_id.rs)
 
 ## 一次写操作如何跨越各层
 

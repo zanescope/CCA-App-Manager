@@ -1,0 +1,27 @@
+// Checked by tsc: serde's omitted versus nullable properties and Tauri JSON numbers.
+import type { ActiveOperationSnapshot, ErrorCode, IpcCommands, IpcError, OperationProgress, QuitPolicy } from "./generated";
+
+type Assert<T extends true> = T;
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type OptionalKey<T, K extends keyof T> = {} extends Pick<T, K> ? true : false;
+type Block = Extract<QuitPolicy, { decision: "block" }>;
+type PlanInput = IpcCommands["execute_uninstall_plan"]["args"]["expectedPlan"];
+type PlanOutput = IpcCommands["preview_uninstall_plan"]["result"];
+
+export type WireShape = [
+  Assert<OptionalKey<PlanInput, "filesAlreadyDeleted">>,
+  Assert<OptionalKey<PlanInput, "effectiveSelection">>,
+  Assert<OptionalKey<PlanInput, "resumingInterruptedTx">>,
+  Assert<Equal<OptionalKey<PlanOutput, "filesAlreadyDeleted">, false>>,
+  Assert<Equal<OptionalKey<PlanOutput, "effectiveSelection">, false>>,
+  Assert<Equal<OptionalKey<PlanOutput, "resumingInterruptedTx">, false>>,
+  Assert<Equal<OptionalKey<NonNullable<PlanInput["effectiveSelection"]>, "confirmL4DataLoss">, false>>,
+  Assert<Equal<IpcError["code"], ErrorCode>>,
+  Assert<Equal<ActiveOperationSnapshot["activeCount"], number>>,
+  Assert<OptionalKey<ActiveOperationSnapshot, "progress">>,
+  Assert<OptionalKey<Block, "operationKind">>,
+  Assert<Equal<OperationProgress["completedBytes"], number | null>>,
+  Assert<Equal<OptionalKey<OperationProgress, "completedBytes">, false>>,
+  Assert<OptionalKey<IpcCommands["verify_endpoint_models"]["args"], "allowSameOriginRedirects">>,
+  Assert<Equal<OptionalKey<IpcCommands["verify_endpoint_models"]["args"], "baseUrl">, false>>,
+];

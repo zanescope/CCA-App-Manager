@@ -278,7 +278,7 @@ pub fn install_or_upgrade_cli_binary_with_fault(
             || rec_root_key != cur_root_key
             || rec_bin_key.as_deref() != Some(cur_bin_key.as_str())
         {
-            return Err(InstallerError::PreconditionFailed(format!(
+            return Err(InstallerError::InstallIdConflict(format!(
                 "安装标识 {install_id} 已登记为其他目录或可执行文件（{}），禁止更换目标并接管 {}。",
                 rec.binary_path
                     .as_deref()

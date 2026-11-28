@@ -6,9 +6,11 @@ license.workspace = true
 description = "Cross-process target locks, transient Windows filesystem retries, atomic replacement, recoverable WAL journals, and audit records."
 
 [dependencies]
+ts-rs.workspace = true
 chrono.workspace = true
 directories.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+uuid = { version = "1", features = ["v4"] }
 thiserror.workspace = true

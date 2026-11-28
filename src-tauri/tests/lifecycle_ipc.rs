@@ -145,7 +145,7 @@ fn desktop_ipc_exercises_codex_archive_install_managed_list_and_tiered_uninstall
             "destRoot": &dest,
             "autoRelocalize": true,
             "acceptUnverifiedUpgrade": false,
-            "locale": "zh-CN",
+            // Older callers omit the locale and receive the standard zh-CN installation.
         }),
     )
     .unwrap()
@@ -662,7 +662,7 @@ fn desktop_ipc_restart_recovers_absent_dest_upgrade_and_nested_app_layout_via_sc
                 workbench::DirPublishFault::AfterOldMovedBeforeOldMovedJournal,
             )
             .unwrap_err();
-        assert!(err.contains("AfterOldMovedBeforeOldMovedJournal"));
+        assert!(err.message.contains("AfterOldMovedBeforeOldMovedJournal"));
         assert!(
             !dest_a.exists(),
             "dest must be temporarily absent after OldMovedAside crash"
@@ -715,7 +715,9 @@ fn desktop_ipc_restart_recovers_absent_dest_upgrade_and_nested_app_layout_via_sc
                 workbench::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
             )
             .unwrap_err();
-        assert!(err.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+        assert!(err
+            .message
+            .contains("AfterNewRenamedBeforeNewPublishedJournal"));
         fs::remove_file(&zip_nested).unwrap();
 
         run_ipc_restart_and_localize(
@@ -806,7 +808,7 @@ fn desktop_ipc_interrupted_l4_uninstall_resumes_directly_from_fresh_tab2_default
                 workbench::UninstallFault::BeforeDeleteAfterJournal,
             )
             .unwrap_err();
-        assert!(crash_err.contains("BeforeDeleteAfterJournal"));
+        assert!(crash_err.message.contains("BeforeDeleteAfterJournal"));
     }
     assert!(
         chat_file.is_file(),
@@ -1018,7 +1020,9 @@ fn desktop_ipc_scan_prioritizes_pending_recovery_install_over_later_registered_c
                 workbench::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
             )
             .unwrap_err();
-        assert!(err.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+        assert!(err
+            .message
+            .contains("AfterNewRenamedBeforeNewPublishedJournal"));
     }
     fs::remove_file(&zip_v1).unwrap();
     fs::remove_file(&zip_v2).unwrap();

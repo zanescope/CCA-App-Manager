@@ -2,29 +2,23 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::operation_guard::{OperationPhase, OPERATION_CANCELLED};
+use crate::operation_guard::OperationPhase;
 use crate::redaction::{sanitize_endpoint_url_for_audit_with_secrets, scrub_known_secrets_in_text};
+use crate::{ErrorCode, WorkbenchError};
 use chrono::Utc;
 use tx_engine::AuditRecord;
 use verifier::{
     verify_models_controlled, ApiProtocol, ModelsCheckReport, RedirectMode, VerifierError,
 };
 
-fn sanitize_content_type_for_public(raw: &str, secrets: &[&str]) -> Option<String> {
-    let essence = raw.split(';').next()?.trim().to_ascii_lowercase();
-    if essence.is_empty()
-        || essence.len() > 128
-        || !essence.contains('/')
-        || essence
-            .bytes()
-            .any(|b| !b.is_ascii_graphic() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b';'))
-    {
-        return None;
-    }
-    Some(scrub_known_secrets_in_text(&essence, secrets))
-}
-
-fn sanitize_verifier_error(err: VerifierError, api_key: &str) -> String {
+fn sanitize_verifier_error(err: VerifierError, api_key: &str) -> WorkbenchError {
+    let code = match &err {
+        VerifierError::Cancelled => return WorkbenchError::cancelled(),
+        VerifierError::TimedOut => ErrorCode::Timeout,
+        VerifierError::Http(e) if e.is_timeout() => ErrorCode::Timeout,
+        VerifierError::Dns | VerifierError::Http(_) => ErrorCode::Network,
+        VerifierError::InvalidUrl(_) | VerifierError::EmptyApiKey => ErrorCode::PreconditionFailed,
+    };
     let secrets = [api_key];
     let raw = match err {
         VerifierError::Http(http_err) => {
@@ -34,7 +28,7 @@ fn sanitize_verifier_error(err: VerifierError, api_key: &str) -> String {
         }
         other => other.to_string(),
     };
-    scrub_known_secrets_in_text(&raw, &secrets)
+    WorkbenchError::new(code, scrub_known_secrets_in_text(&raw, &secrets))
 }
 
 fn sanitize_verification_report(mut report: ModelsCheckReport, api_key: &str) -> ModelsCheckReport {
@@ -51,7 +45,7 @@ fn sanitize_verification_report(mut report: ModelsCheckReport, api_key: &str) ->
     report.content_type = report
         .content_type
         .take()
-        .and_then(|ct| sanitize_content_type_for_public(&ct, &secrets));
+        .and_then(|ct| privacy_redact::sanitize_content_type(&ct, &secrets));
     if report.auth_evidence == verifier::AuthEvidence::RedirectBlocked {
         // Construct redirect display message directly from the already-sanitized
         // `redirect_location` so structured and prose fields can never drift.
@@ -107,7 +101,7 @@ pub async fn verify_endpoint_models(
     api_key: String,
     protocol: String,
     coordinator: &crate::coordinator::OperationCoordinator,
-) -> Result<ModelsCheckReport, String> {
+) -> Result<ModelsCheckReport, WorkbenchError> {
     verify_endpoint_models_with_redirects(base_url, api_key, protocol, false, coordinator).await
 }
 
@@ -117,7 +111,9 @@ pub async fn verify_endpoint_models_with_redirects(
     protocol: String,
     allow_same_origin_redirects: bool,
     coordinator: &crate::coordinator::OperationCoordinator,
-) -> Result<ModelsCheckReport, String> {
+) -> Result<ModelsCheckReport, WorkbenchError> {
+    let secret = privacy_redact::SecretString::new(api_key);
+    let api_key = secret.expose_secret().as_str();
     let guard = coordinator
         .operation_tracker
         .enter("verify-models", "", OperationPhase::Verifying);
@@ -131,18 +127,15 @@ pub async fn verify_endpoint_models_with_redirects(
         "gemini" => ApiProtocol::Gemini,
         _ => ApiProtocol::OpenAi,
     };
-    let report = verify_models_controlled(&base_url, &api_key, proto, mode, guard.token())
+    let report = verify_models_controlled(&base_url, api_key, proto, mode, guard.token())
         .await
-        .map_err(|e| match e {
-            VerifierError::Cancelled => OPERATION_CANCELLED.to_owned(),
-            other => sanitize_verifier_error(other, &api_key),
-        })?;
+        .map_err(|e| sanitize_verifier_error(e, api_key))?;
     guard.transition(OperationPhase::Finishing)?;
-    let report = sanitize_verification_report(report, &api_key);
+    let report = sanitize_verification_report(report, api_key);
 
     coordinator
         .audit_store
-        .try_push(build_verification_audit_record(&report, &api_key))?;
+        .try_push(build_verification_audit_record(&report, api_key))?;
 
     Ok(report)
 }
@@ -370,7 +363,7 @@ mod tests {
             secret,
         );
         assert!(
-            !err_msg.contains(secret),
+            !err_msg.message.contains(secret),
             "sanitized verifier error leaked API key: {err_msg}"
         );
 

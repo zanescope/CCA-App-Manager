@@ -6,6 +6,8 @@ license.workspace = true
 description = "Runtime-independent application orchestration, safety guards, installation scanning, and durable audit storage."
 
 [dependencies]
+privacy-redact = { path = "../foundation/privacy-redact" }
+ts-rs.workspace = true
 adapter-antigravity = { path = "../adapters/antigravity" }
 adapter-claude = { path = "../adapters/claude" }
 adapter-codex = { path = "../adapters/codex" }

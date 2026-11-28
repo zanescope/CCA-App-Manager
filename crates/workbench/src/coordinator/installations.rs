@@ -11,7 +11,7 @@ impl OperationCoordinator {
         &self,
         lock: &TargetLockGuard,
         operation_label: &str,
-    ) -> Result<electron_state::LockInspectionSummary, String> {
+    ) -> Result<electron_state::LockInspectionSummary, WorkbenchError> {
         let has_terminal_pending = discover_pending_journals_readonly(lock.install_state_dir())
             .map(|list| list.iter().any(|j| j.state.is_terminal()))
             .unwrap_or(false);
@@ -22,7 +22,7 @@ impl OperationCoordinator {
                 OperationPhase::Finishing,
             )
         });
-        reread_and_finalize_under_lock(lock, &self.audit_store).map_err(|e| e.to_string())
+        reread_and_finalize_under_lock(lock, &self.audit_store).map_err(WorkbenchError::from)
     }
 
     /// Read-only 7-state baseline inspection for `target` (ZERO disk writes).
@@ -33,12 +33,9 @@ impl OperationCoordinator {
         &self,
         target: &InstallTargetFiles,
         sig_verifier: &dyn SignatureVerifier,
-    ) -> Result<BaselineClassification, String> {
+    ) -> Result<BaselineClassification, WorkbenchError> {
         self.validate_target_paths(target)?;
-        let (_, state_dir) = self
-            .shared_state
-            .install_dir_for(&target.install_root)
-            .map_err(|e| e.to_string())?;
+        let (_, state_dir) = self.shared_state.install_dir_for(&target.install_root)?;
         let verifier = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
         let fallback_store_bm = self.inspection_blockmap(target, &state_dir, &verifier);
         let fallback_ref = fallback_store_bm
@@ -50,7 +47,7 @@ impl OperationCoordinator {
             &verifier,
             fallback_ref,
         )
-        .map_err(|e| e.to_string())
+        .map_err(WorkbenchError::from)
     }
     fn inspection_blockmap(
         &self,
@@ -76,7 +73,7 @@ impl OperationCoordinator {
         backup_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<BackupSetManifest, String> {
+    ) -> Result<BackupSetManifest, WorkbenchError> {
         let phase_guard = self.operation_tracker.enter(
             "accept-local-baseline",
             backup_id,
@@ -97,9 +94,12 @@ impl OperationCoordinator {
             self.finalize_terminal_journals_under_lock(lock, "install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "存在未解决事务 {}（{:?}），请先完成恢复或人工处理后再更新基线。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "存在未解决事务 {}（{:?}），请先完成恢复或人工处理后再更新基线。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
 
@@ -109,8 +109,8 @@ impl OperationCoordinator {
             target.exe_path.as_deref(),
             probe,
         );
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
         }
         let target_owned = if target.app == "codex" {
             let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
@@ -143,7 +143,7 @@ impl OperationCoordinator {
         note: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<VersionedPatchResult, String> {
+    ) -> Result<VersionedPatchResult, WorkbenchError> {
         let phase_guard =
             self.operation_tracker
                 .enter("localize", tx_id, OperationPhase::Preparing);
@@ -167,9 +167,12 @@ impl OperationCoordinator {
             self.finalize_terminal_journals_under_lock(lock, "install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "存在未解决事务 {}（{:?}），已阻止新写入；请先执行受控恢复。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "存在未解决事务 {}（{:?}），已阻止新写入；请先执行受控恢复。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
 
@@ -179,8 +182,8 @@ impl OperationCoordinator {
             target.exe_path.as_deref(),
             probe,
         );
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
         }
         let target_owned = if target.app == "codex" {
             let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
@@ -214,7 +217,7 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<TxJournal, String> {
+    ) -> Result<TxJournal, WorkbenchError> {
         self.validate_target_paths(target)?;
         self.ensure_writable_installation(target)?;
         for w in extra_writes {
@@ -239,9 +242,12 @@ impl OperationCoordinator {
             self.finalize_terminal_journals_under_lock(lock, "install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "存在未解决事务 {}（{:?}），已阻止还原；请先执行受控恢复。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "存在未解决事务 {}（{:?}），已阻止还原；请先执行受控恢复。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
 
@@ -251,8 +257,8 @@ impl OperationCoordinator {
             target.exe_path.as_deref(),
             probe,
         );
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
         }
         let target_owned = if target.app == "codex" {
             let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
@@ -292,7 +298,8 @@ impl OperationCoordinator {
         lock: &electron_state::TargetLockGuard,
         target: &InstallTargetFiles,
         error: electron_state::InstallStateError,
-    ) -> String {
+    ) -> WorkbenchError {
+        let code = crate::error::state_code(&error);
         if let Err(cancelled) = phase_guard.checkpoint() {
             return cancelled;
         }
@@ -300,8 +307,10 @@ impl OperationCoordinator {
         if target.app == "codex"
             && matches!(
                 error,
-                electron_state::InstallStateError::BaselineBlocked { ref state, .. }
-                    if state == "UpgradeIncomplete"
+                electron_state::InstallStateError::BaselineBlocked {
+                    state: InstallBaselineState::UpgradeIncomplete,
+                    ..
+                }
             )
             && target.install_root.join("AppxBlockMap.xml").is_file()
             && !electron_state::store_provenance_path_for_state_dir(lock.install_state_dir())
@@ -318,13 +327,15 @@ impl OperationCoordinator {
                 | electron_state::InstallStateError::MissingBackup(_)
                 | electron_state::InstallStateError::BackupIntegrityMismatch { .. }
         ) {
-            return reason;
+            return WorkbenchError::new(code, reason);
         }
         let owner = lock.owner();
         match tx_engine::existing_journal_dir(lock.install_state_dir(), &owner.tx_id) {
             Ok(None) => {}
-            Ok(Some(_)) => return reason,
-            Err(err) => return format!("{reason}；无法核对事务状态：{err}"),
+            Ok(Some(_)) => return WorkbenchError::new(code, reason),
+            Err(err) => {
+                return WorkbenchError::new(code, format!("{reason}；无法核对事务状态：{err}"))
+            }
         }
         if let Err(cancelled) = phase_guard.transition(OperationPhase::Finishing) {
             return cancelled;
@@ -343,8 +354,8 @@ impl OperationCoordinator {
             files: vec![],
         };
         match self.audit_store.try_push(refusal) {
-            Ok(()) => reason,
-            Err(err) => format!("{reason}；拒止审计未能持久化：{err}"),
+            Ok(()) => WorkbenchError::new(code, reason),
+            Err(err) => WorkbenchError::new(code, format!("{reason}；拒止审计未能持久化：{err}")),
         }
     }
     /// Scan is read-only. The restore command repeats these checks under the target lock.
@@ -352,16 +363,10 @@ impl OperationCoordinator {
         &self,
         target: &InstallTargetFiles,
         verifier: &dyn SignatureVerifier,
-    ) -> Result<bool, String> {
-        let (_, dir) = self
-            .shared_state
-            .install_dir_for(&target.install_root)
-            .map_err(|e| e.to_string())?;
+    ) -> Result<bool, WorkbenchError> {
+        let (_, dir) = self.shared_state.install_dir_for(&target.install_root)?;
         let backups = self.shared_state.backups_dir_for(&dir);
-        if load_active_backup(&backups)
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
+        if load_active_backup(&backups)?.is_none() {
             return Ok(false);
         }
         self.validate_target_paths(target)?;
@@ -372,7 +377,7 @@ impl OperationCoordinator {
             &|| self.inspection_blockmap(target, &dir, verifier),
             &self.scan_digests,
         )
-        .map_err(|e| e.to_string())
+        .map_err(WorkbenchError::from)
     }
     /// Guarded version-bound backup routed through:
     /// `PathGuard` -> `TargetLock` -> lock-inner journal re-read -> `ProcessGuard`
@@ -383,9 +388,9 @@ impl OperationCoordinator {
         asar_path: &Path,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<AuditRecord, String> {
+    ) -> Result<AuditRecord, WorkbenchError> {
         let target = self.resolve_install_target_from_asar(app, asar_path)?;
-        let tx_id = Self::unique_tx_id("bak");
+        let tx_id = tx_engine::next_tx_id("bak");
         let phase_guard = self.operation_tracker.enter(
             format!("{app}-backup"),
             &tx_id,
@@ -404,9 +409,12 @@ impl OperationCoordinator {
             self.finalize_terminal_journals_under_lock(lock, "install-wal-finalize")?;
         self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "存在未解决事务 {}（{:?}），已阻止备份操作；请先执行受控恢复。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "存在未解决事务 {}（{:?}），已阻止备份操作；请先执行受控恢复。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
 
@@ -416,8 +424,8 @@ impl OperationCoordinator {
             target.exe_path.as_deref(),
             probe,
         );
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
         }
         let target = if app == "codex" {
             let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
@@ -449,16 +457,22 @@ impl OperationCoordinator {
                     lock,
                     &target,
                     electron_state::InstallStateError::BaselineBlocked {
-                        state: format!("{:?}", classification.state),
+                        state: classification.state.clone(),
+                        signature_failed: matches!(
+                            classification.signature_status,
+                            electron_state::CodeSignatureStatus::VerificationFailed { .. }
+                        ),
                         detail: classification.detail,
                     },
                 ));
             }
             InstallBaselineState::PatchedByCca => {
-                let existing = classification
-                    .active_backup
-                    .clone()
-                    .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
+                let existing = classification.active_backup.clone().ok_or_else(|| {
+                    WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        "已汉化状态缺少活动 BackupSet",
+                    )
+                })?;
                 (existing, false)
             }
             InstallBaselineState::VerifiedOfficialBaseline => match &classification.active_backup {
@@ -556,8 +570,7 @@ impl OperationCoordinator {
                     &tx_id,
                     true,
                     bundle_sync,
-                )
-                .map_err(|e| e.to_string())?,
+                )?,
                 true,
             ),
         };
@@ -633,9 +646,9 @@ impl OperationCoordinator {
         asar_path: &Path,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<AuditRecord, String> {
+    ) -> Result<AuditRecord, WorkbenchError> {
         let target = self.resolve_install_target_from_asar(app, asar_path)?;
-        let tx_id = Self::unique_tx_id("rst");
+        let tx_id = tx_engine::next_tx_id("rst");
         let (journal, extra_note) = if target.app == "codex" {
             let res = self.execute_guarded_codex_restore(&target, &tx_id, sig_verifier, probe)?;
             let suffix = if res.locale_detail.is_empty() {

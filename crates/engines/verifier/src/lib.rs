@@ -61,7 +61,7 @@ pub enum RedirectMode {
     SameHttpsOrigin,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthEvidence {
     ValidModelList,
@@ -72,7 +72,7 @@ pub enum AuthEvidence {
     HttpError,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsCheckReport {
     pub ok: bool,
@@ -82,8 +82,10 @@ pub struct ModelsCheckReport {
     pub requested_url: String,
     pub final_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub redirect_location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub content_type: Option<String>,
     pub network_reachable: bool,
     pub response_schema_valid: bool,
@@ -194,127 +196,22 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn whatwg_path_segment_encode(secret: &str) -> Option<String> {
-    let mut url = Url::parse("https://placeholder.invalid/p").ok()?;
-    url.path_segments_mut().ok()?.push(secret);
-    url.path_segments()
-        .and_then(|mut s| s.next_back())
-        .map(str::to_owned)
-}
-
-fn percent_encode_secret_rfc3986(secret: &str) -> String {
-    let mut encoded = String::with_capacity(secret.len());
-    for &b in secret.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(b as char);
-        } else {
-            encoded.push_str(&format!("%{b:02X}"));
-        }
-    }
-    encoded
-}
-
-fn scrub_secret_variants(text: &str, secret: &str) -> String {
-    let secret = secret.trim();
-    if secret.is_empty() {
-        return text.to_string();
-    }
-    let mut variants = vec![secret.to_string()];
-    let pct = percent_encode_secret_rfc3986(secret);
-    if !variants.contains(&pct) {
-        variants.push(pct.clone());
-    }
-    let pct_lower = pct.to_ascii_lowercase();
-    if !variants.contains(&pct_lower) {
-        variants.push(pct_lower);
-    }
-    if let Some(whatwg) = whatwg_path_segment_encode(secret) {
-        if !variants.contains(&whatwg) {
-            variants.push(whatwg.clone());
-        }
-        let wl = whatwg.to_ascii_lowercase();
-        if !variants.contains(&wl) {
-            variants.push(wl);
-        }
-    }
-    let mut out = text.to_string();
-    for v in variants {
-        if v.len() >= 3 && out.contains(&v) {
-            out = out.replace(&v, "***");
-        }
-    }
-    out
-}
-
-/// Strip userinfo, query parameters, fragments, and any echoed API key (raw, RFC 3986, or
-/// WHATWG path-segment encoded) from a redirect Location.
-fn sanitize_location_for_display(raw_location: &str, base: &Url, secret: &str) -> String {
-    let candidate = if let Ok(mut parsed) = base.join(raw_location.trim()) {
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        parsed.set_query(None);
-        parsed.set_fragment(None);
-        parsed.to_string()
-    } else {
-        raw_location
-            .trim()
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .to_string()
+fn sanitize_location_for_display(raw: &str, base: &Url, secret: &str) -> String {
+    let Ok(location) = base.join(raw.trim()) else {
+        return "<redacted-invalid-url>".into();
     };
-    let scrubbed = scrub_secret_variants(&candidate, secret);
-    truncate_chars(&scrubbed, 160)
+    truncate_chars(
+        &privacy_redact::sanitize_endpoint_url_for_audit_with_secrets(location.as_str(), &[secret]),
+        160,
+    )
 }
 
-fn sanitize_content_type_essence(raw: &str) -> Option<String> {
-    let essence = raw.split(';').next()?.trim().to_ascii_lowercase();
-    if essence.is_empty()
-        || essence.len() > 128
-        || !essence.contains('/')
-        || essence
-            .bytes()
-            .any(|b| !b.is_ascii_graphic() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b';'))
-    {
-        return None;
-    }
-    Some(essence)
-}
-
-/// Scrub the active API key and strip query/fragment/userinfo from any embedded URLs
-/// in upstream error text before returning it to UI or audit logs.
 fn scrub_error_detail(raw: &str, secret: &str) -> String {
-    let mut sanitized = if !secret.is_empty() {
-        raw.replace(secret, "***")
-    } else {
-        raw.to_string()
-    };
-    // Strip query/userinfo from any embedded http(s):// tokens in upstream error messages.
-    let mut out = String::with_capacity(sanitized.len());
-    for (idx, token) in sanitized.split_whitespace().enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        if token.starts_with("http://") || token.starts_with("https://") {
-            if let Ok(mut u) =
-                Url::parse(token.trim_end_matches(|c: char| {
-                    matches!(c, ',' | '.' | ';' | ')' | ']' | '"' | '\'')
-                }))
-            {
-                let _ = u.set_username("");
-                let _ = u.set_password(None);
-                u.set_query(None);
-                u.set_fragment(None);
-                out.push_str(u.as_str());
-            } else {
-                out.push_str(token.split(['?', '#']).next().unwrap_or(token));
-            }
-        } else {
-            out.push_str(token);
-        }
+    let mut safe = privacy_redact::scrub_known_secrets_in_text(raw, &[secret]);
+    if !secret.is_empty() && secret.len() < 3 {
+        safe = safe.replace(secret, "***");
     }
-    sanitized = out;
-    truncate_chars(&sanitized, 160)
+    truncate_chars(&safe, 160)
 }
 
 fn extract_error_detail(json: &Value) -> Option<String> {
@@ -441,11 +338,16 @@ async fn verify(
 
     let parsed_requested =
         Url::parse(&requested_url).map_err(|e| VerifierError::InvalidUrl(e.to_string()))?;
+    let requested_url =
+        privacy_redact::sanitize_endpoint_url_for_audit_with_secrets(&requested_url, &[key]);
     let mut headers = HeaderMap::new();
-    let mut credential = HeaderValue::from_str(&match protocol {
-        ApiProtocol::OpenAi => format!("Bearer {key}"),
-        _ => key.to_owned(),
-    })
+    let mut credential = match protocol {
+        ApiProtocol::OpenAi => {
+            let bearer = privacy_redact::SecretString::new(format!("Bearer {key}"));
+            HeaderValue::from_str(bearer.expose_secret())
+        }
+        _ => HeaderValue::from_str(key),
+    }
     .map_err(|_| VerifierError::InvalidUrl("鉴权信息包含无效字符".into()))?;
     credential.set_sensitive(true);
     match protocol {
@@ -473,7 +375,7 @@ async fn verify(
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .and_then(sanitize_content_type_essence);
+        .and_then(|s| privacy_redact::sanitize_content_type(s, &[key]));
 
     if status.is_redirection() {
         let loc_display = redirect_location.as_deref().unwrap_or("未提供 Location");
@@ -662,6 +564,26 @@ mod tests {
             }
         });
         (format!("http://{addr}"), captured, handle)
+    }
+
+    #[tokio::test]
+    async fn direct_verifier_reports_scrub_the_request_secret_before_leaving_the_engine() {
+        let key = "MixedCaseFixture";
+        let body = format!(r#"{{"data":[{{"id":"model-{key}"}}]}}"#);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/{key}; x={key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (origin, captured, server) = spawn_single_response_server(response.into_bytes());
+        let result = verify_models_zero_cost(&format!("{origin}/{key}"), key, ApiProtocol::OpenAi)
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert!(captured.lock().unwrap()[0].starts_with(&format!("GET /{key}/v1/models ")));
+        assert_eq!(result.requested_url, format!("{origin}/***/v1/models"));
+        let wire = serde_json::to_string(&result).unwrap().to_ascii_lowercase();
+        assert!(!wire.contains(&key.to_ascii_lowercase()));
+        assert_eq!(result.sample_models, ["model-***"]);
     }
 
     #[test]

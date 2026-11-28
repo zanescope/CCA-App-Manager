@@ -349,8 +349,37 @@ fn m24_ipc_returns_structured_ipc_error_corrupt_publish_marker_and_nested_quit_b
     .expect_err("locked directory must reject IPC localization");
     let ipc_err: IpcError = serde_json::from_value(err_body)
         .expect("IPC error body must deserialize into structured IpcError { code, message }");
-    assert_eq!(ipc_err.code, "operation_busy");
+    assert_eq!(ipc_err.code, workbench::ErrorCode::OperationBusy);
     assert!(!ipc_err.message.is_empty());
+
+    // This caller-supplied value is echoed in the diagnostic. Only the rejecting branch owns its code.
+    let unsupported_locale = "正在运行 SHA-256 timeout signature";
+    let invalid = get_ipc_response(
+        &webview,
+        InvokeRequest {
+            cmd: "localize_claude".into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
+            body: InvokeBody::Json(
+                serde_json::json!({"asarPath": claude_primary, "locale": unsupported_locale}),
+            ),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        },
+    )
+    .expect_err("unsupported locale");
+    assert_eq!(invalid["code"], "precondition_failed");
+    assert!(invalid["message"]
+        .as_str()
+        .unwrap()
+        .contains(unsupported_locale));
 
     drop(held_lock);
     drop(webview);

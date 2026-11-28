@@ -36,11 +36,11 @@
 | **R7** | **P0** | 已实现，见实测记录 | 文件载体贯通替换规划、重包与 WAL 暂存。ZIP 与 ZIP64 通过分块解压校验实际字节数与 CRC。 | Slice 1A |
 | **R8** | **P0** | 已实现，实测见下文 | 移除 `reqwest .timeout(60s)` 强杀、抽离 `DownloadPolicy`（生产拒环回，测试走独立测试传输）与 `VerifyPolicy`（默认禁 3xx、显式同源 HTTPS 受限放行、跨源拒绝、放行本机环回）双轨安全 HTTP 底座、`OperationProgress` 与按 `operation_id` 仲裁的 `cancel_operation` | Slice 1B |
 | **R9** | **P1** | 已实现，冷启动深验耗时见下文 | 先基准实测「无备份 / 有备份 / 手动刷新」三条扫描路径，再做并发探测与 `(path, len, mtime)` 缓存、`ProcessGuard` 循环外预规范化、`AuditStore` 尾读与**跨任意次数轮转**去重（保留既有匹配语义） | Slice 1B |
-| **R1** | **P0** | 待启动 | 先从源头 crate（`installer` / `electron-state` / `tx-engine`）消除 `PreconditionFailed(String)` 等字符串错误，再以 `WorkbenchError` 彻底删除 `classify_error_code` | Slice 2 |
-| **R5** | **P1** | 待启动 | `ts-rs` 自动生成 `generated.ts` 并配套断言**真实 Tauri 命令名/参数键名与向后兼容**；跨进程、跨重启全局唯一 `next_tx_id` | Slice 2 |
-| **R4** | **P1** | **部分前置完成** | `redaction.rs` 与 `privacy_redaction_cases.json` 已在 M2.2–M2.4 落地；M2.5 将**纯文本脱敏引擎下沉至 `workbench` 之下的公共基础层**（供 `verifier`/`connections` 复用，`AuditRecord` 投影留于 `workbench`）并引入 `SecretString` | Slice 2 |
-| **R2** | **P0** | **核心已前置完成** | `oxc_parser` 替换 `js_lexer`、统一单遍历 AST 补丁器与 `antigravity` 拆分已落地；M2.5 仅补「客户端版本 + ASAR SHA-256 显式 `preloadEntryPath` 锚点」并实测 Release 体积增量 | Slice 2 |
-| **R6** | **P2** | 待启动 | **前端 `vitest` + `happy-dom` 前移至 Slice 2** 替代脆弱手工 `new Function` 假 Hook 测试；Slice 3 收敛公共原语、拆分巨石文件与启用 `clippy -D warnings` | Slice 2 / 3 |
+| **R1** | **P0** | 已实现 | 先从源头 crate（`installer` / `electron-state` / `tx-engine`）消除 `PreconditionFailed(String)` 等字符串错误，再以 `WorkbenchError` 彻底删除 `classify_error_code` | Slice 2 |
+| **R5** | **P1** | 已实现 | `ts-rs` 自动生成 `generated.ts` 并配套断言**真实 Tauri 命令名/参数键名与向后兼容**；跨进程、跨重启全局唯一 `next_tx_id` | Slice 2 |
+| **R4** | **P1** | 公共脱敏层已实现 | `redaction.rs` 与 `privacy_redaction_cases.json` 已在 M2.2–M2.4 落地；M2.5 将**纯文本脱敏引擎下沉至 `workbench` 之下的公共基础层**（供 `verifier`/`connections` 复用，`AuditRecord` 投影留于 `workbench`）并引入 `SecretString` | Slice 2 |
+| **R2** | **P0** | 锚点已实现，体积见实测 | `oxc_parser` 替换 `js_lexer`、统一单遍历 AST 补丁器与 `antigravity` 拆分已落地；M2.5 仅补「客户端版本 + ASAR SHA-256 显式 `preloadEntryPath` 锚点」并实测 Release 体积增量 | Slice 2 |
+| **R6** | **P2** | 前端测试底座已实现，后续重构归 Slice 3 | **前端 `vitest` + `happy-dom` 前移至 Slice 2** 替代脆弱手工 `new Function` 假 Hook 测试；Slice 3 收敛公共原语、拆分巨石文件与启用 `clippy -D warnings` | Slice 2 / 3 |
 | **R3** | **P1** | 待启动 | `GuardedMutationSession` + 编译期 `ClientAdapter` 静态注册表 + 统一 `dir-publish.json`（显式持久化 `publish_kind` 与来源凭据载荷以兼顾 Store 克隆写凭据与 ZIP 发布清凭据） | Slice 3 |
 | **R10** | **P1** | 待启动 | 可审计归档备份留存 GC、**提交前暂存重签钩子 `PreCommitBundleSigner`**（严禁在不可变 `Committed` 后重签；真实 macOS 签收在 M4）、`ReplaceFileW` TOCTOU 修复 | Slice 3 |
 | **R11** | **P2** | 待启动 | 前端 `FlavorContext`、分级通知队列、`OperationProgressBar`、按钮级 `busyKey` 防连点、`refreshAll` 乱序保护与长任务重连（`useOperationReattach`） | Slice 3 |
@@ -179,6 +179,18 @@ R9 先测基线，再在同一台 Windows 机器上用 Release 构建复测。�
 R8 的安装包下载默认仅允许同源公网 HTTPS 跳转，经摘要校验的清单可显式授权 CDN。核验默认拒绝全部 3xx，调用方可为当次请求显式允许同源 HTTPS 跳转。两类请求每跳都重新验证地址并固定连接，最多跟随三跳。套件 E 保留 92 秒持续传输的真实慢流回归。本机 TLS 回归同时覆盖下载向受信 CDN 仅传 Range、核验跨源与降级拒绝，以及取消对等待中连接的释放。[下载回归](../../crates/engines/installer/tests/suite_e_network.rs) · [核验回归](../../crates/engines/verifier/src/transport_tests.rs)
 
 取消按唯一操作 ID 仲裁。预检取消后无安装登记或审计，进入提交或收尾后拒绝取消，完成后的旧 ID 无法取消新的操作。Store 便携副本在目录重命名后中断，恢复登记和审计时仍受相同边界保护。R9 另用真实子进程在审计已落盘、WAL 尚未标记时中断，连续轮转两次后恢复。完整和脱敏导出均保留全部历史，终态审计各一条。[桌面 IPC 回归](../../src-tauri/tests/operation_cancel.rs) · [安装与取消回归](../../crates/workbench/tests/suite_e_lifecycle.rs) · [审计中断恢复回归](../../crates/workbench/src/audit_store.rs) · [轮转边界回归](../../crates/workbench/src/audit_store/tests/rotation.rs)
+
+### Slice 2 实测记录（2026-11-29）
+
+本切片从已签收的 `1eac4d0` 实施，已通过 Windows 本地全量验收。Rust 工作区 250 项通过、0 项失败，另有 5 个由父测试启动的子进程辅助入口。前端 11 项 Node 测试、30 项 Vitest 测试和 7 组真实 Edge 回归通过。全目标编译、前端生产构建、格式检查与生成契约漂移检查通过。Claude/Codex 的 102 + 114 个样本、Antigravity 双入口各 326 个样本及 M2.1 的 34 + 7 个样本均与已签收基线一致。Slice 1B 的三路径实测见上节，有备份冷启动的完整校验仍保留 990 ms 中位数。
+
+- **错误传播**。源头错误经过工作台映射为 `ErrorCode`，Tauri 返回 `{ code, message }`。测试将相同的诊断文字用于不同错误变体，并验证前端接收结构化错误时服从后端代码。旧客户端留下的纯文本展示仍单独兼容。[错误映射及回归](../../crates/workbench/src/error.rs)
+- **桌面 IPC**。维护命令为 `cargo run -p cca-app-manager --example export_ipc`。CI 校对 `generated.ts`，通过真实 Tauri 分发器验证 32 个既有命令和 camelCase 参数。58 个类型声明覆盖 Rust 数据结构，卸载命令另有一个输入类型，允许旧调用省略由 Serde 补齐的三个字段。返回类型仍要求后端实际返回的字段。137 次真实分发验证了必填字段、可选参数与嵌套卸载参数的兼容性。`ts-rs` 编译时会提示忽略旧 WAL 的两个读取别名，生成文件使用规范输出字段。Serde 继续读取 `backupStateSynced` 和 `postCommitPatchedHashes`，旧 WAL 恢复用例覆盖这两个别名。[生成契约](../../src/shared/ipc/generated.ts) · [真实命令回归](../../src-tauri/tests/ipc_contract.rs)
+- **事务 ID**。桌面与工作台使用同一个生成器。两批各四个独立进程在同一前缀下各生成 512 个 ID，合计 4,096 个均唯一。另将时间戳、PID 和原子序号固定，验证模拟 PID 复用后仍产生独立随机后缀。[跨进程回归](../../crates/foundation/tx-engine/tests/tx_ids.rs)
+- **凭据和 UI**。`privacy-redact` 负责核验器和工作台的 URL、路径、Token 与文本脱敏，请求密钥用 `SecretString` 持有。工作台保留审计字段投影。前端用 `npm run test:effects` 在 happy-dom 中真实挂载 React，覆盖脱敏切换、剪贴板、核验竞态、错误横幅归属与扫描恢复资格。[公共脱敏层](../../crates/foundation/privacy-redact) · [前端 Effect 回归](../../tests/frontend/privacy.test.jsx)
+- **Antigravity 入口**。外部词库可按客户端版本和整包 ASAR SHA-256 声明显式入口。已匹配但无效的入口会中止操作。工作台重复汉化时同时核对已提交的补丁身份与原备份身份。[入口契约](localization.md)
+
+**Release 体积**。Windows x64、同一组前端资源、相同 Rust Release 配置。保留 `oxc_parser` 的桌面可执行文件为 15,985,664 字节。在独立对照目录中关闭三处解析调用、保留下游 AST 消费代码后，可执行文件为 15,279,104 字节。链接解析器的实测增量为 **706,560 字节（690 KiB）**，低于蓝图的 1–1.5 MB 参考预算。运行 `npm run build` 后可用 `node scripts/measure-parser-size.mjs` 复测。[体积对照例程](../../scripts/measure-parser-size.mjs)
 
 ### 四切片验收门禁
 

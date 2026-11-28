@@ -11,8 +11,9 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use adapter_antigravity::{
-    default_antigravity_userdata_roots, discover_cache_dirs, plan_antigravity_asar_file,
-    BrandTitleMode, ALLOWED_CACHE_DIR_NAMES,
+    default_antigravity_userdata_roots, discover_cache_dirs,
+    plan_antigravity_asar_file_with_record, BrandTitleMode, RecordedAsarPatch,
+    ALLOWED_CACHE_DIR_NAMES,
 };
 
 use super::*;
@@ -42,7 +43,7 @@ impl Default for AntigravityLocalizeOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityLocalizeResult {
     pub patch: VersionedPatchResult,
@@ -56,7 +57,7 @@ pub struct AntigravityLocalizeResult {
     pub pack_source_kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityRestoreResult {
     pub journal: TxJournal,
@@ -154,27 +155,33 @@ fn discover_antigravity_read_only_exe(target: &InstallTargetFiles) -> Option<Pat
 
 /// Recursively remove a cache directory tree while strictly refusing to traverse or delete
 /// through any symlink or Windows reparse point inside it.
-fn remove_dir_tree_no_links(dir: &Path) -> Result<(), String> {
-    if is_symlink_or_reparse(dir).map_err(|e| e.to_string())? {
-        return Err(format!("拒绝清理符号链接或重解析点目录: {}", dir.display()));
+fn remove_dir_tree_no_links(dir: &Path) -> Result<(), WorkbenchError> {
+    if is_symlink_or_reparse(dir)? {
+        return Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            format!("拒绝清理符号链接或重解析点目录: {}", dir.display()),
+        ));
     }
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
         let path = entry.path();
-        if is_symlink_or_reparse(&path).map_err(|e| e.to_string())? {
-            return Err(format!(
-                "缓存目录内发现符号链接/重解析点，已拒绝清理: {}",
-                path.display()
+        if is_symlink_or_reparse(&path)? {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!(
+                    "缓存目录内发现符号链接/重解析点，已拒绝清理: {}",
+                    path.display()
+                ),
             ));
         }
-        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(&path)?;
         if meta.is_dir() {
             remove_dir_tree_no_links(&path)?;
         } else {
-            tx_engine::retry_transient_fs(|| fs::remove_file(&path)).map_err(|e| e.to_string())?;
+            tx_engine::retry_transient_fs(|| fs::remove_file(&path))?;
         }
     }
-    tx_engine::retry_transient_fs(|| fs::remove_dir(dir)).map_err(|e| e.to_string())
+    tx_engine::retry_transient_fs(|| fs::remove_dir(dir)).map_err(WorkbenchError::from)
 }
 
 impl OperationCoordinator {
@@ -235,11 +242,12 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<AntigravityLocalizeResult, String> {
+    ) -> Result<AntigravityLocalizeResult, WorkbenchError> {
         if target.app != "antigravity" {
-            return Err(
-                "execute_guarded_antigravity_localize 仅适用于 Antigravity 安装目标。".into(),
-            );
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "execute_guarded_antigravity_localize 仅适用于 Antigravity 安装目标。",
+            ));
         }
         // Enforce pure-ASAR invariant: never mutate Antigravity's main binary.
         let pure_target = InstallTargetFiles {
@@ -267,38 +275,64 @@ impl OperationCoordinator {
             "localize",
         )?;
         let lock = &locks.install;
-        tx_engine::require_new_tx_id(lock, tx_id).map_err(|e| e.to_string())?;
+        tx_engine::require_new_tx_id(lock, tx_id)?;
 
         let inspection =
             self.finalize_terminal_journals_under_lock(lock, "antigravity-install-wal-finalize")?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "存在未解决事务 {}（{:?}），已阻止 Antigravity 汉化；请先执行受控恢复。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "存在未解决事务 {}（{:?}），已阻止 Antigravity 汉化；请先执行受控恢复。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
 
         let proc_report = check_app_processes_with_probe("antigravity", probe);
         if proc_report.blocking {
-            return Err(proc_report.guidance);
+            return Err(WorkbenchError::new(
+                ErrorCode::ProcessRunning,
+                proc_report.guidance,
+            ));
         }
 
         let (pack, pack_source_kind) = resolve_pack(
             options.override_pack_dir.as_deref(),
             TargetApp::Antigravity,
             options.locale,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
         phase_guard.checkpoint()?;
-        let scratch = electron_state::PatchScratch::planning(lock).map_err(|e| e.to_string())?;
-        let plan = plan_antigravity_asar_file(
+        let scratch = electron_state::PatchScratch::planning(lock)?;
+        // A second localization sees a different digest. Bind it to the exact output of
+        // this installation's previous committed operation before reusing its original anchor.
+        let active = if pack.preload_anchors.is_empty() {
+            None
+        } else {
+            load_active_backup(&lock.backups_dir())?
+        };
+        let record = active
+            .as_ref()
+            .filter(|b| b.root_id == lock.root_id() && b.app == pure_target.app && !b.archived)
+            .and_then(|b| {
+                Some(RecordedAsarPatch {
+                    client_version: &b.app_version,
+                    patched_sha256: b.last_patched_files.get("primary_asar")?,
+                    original_sha256: &b
+                        .files
+                        .iter()
+                        .find(|f| f.role == "primary_asar")?
+                        .original_sha256,
+                })
+            });
+        let plan = plan_antigravity_asar_file_with_record(
             &pure_target.primary_asar,
             &pack,
             options.brand_title_mode,
             &asar_core::spooled_replacements(scratch.path()),
-        )
-        .map_err(|e| e.to_string())?;
+            record,
+        )?;
 
         let cache_roots = options
             .cache_data_roots
@@ -325,10 +359,12 @@ impl OperationCoordinator {
                 classify_install_baseline(&pure_target, &backups_dir, sig_verifier)
                     .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
             if classification.state == InstallBaselineState::PatchedByCca {
-                let active_backup = classification
-                    .active_backup
-                    .as_ref()
-                    .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
+                let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
+                    WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        "已汉化状态缺少活动 BackupSet",
+                    )
+                })?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
                     .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
                 // Re-verify macOS `.app` Info.plist and pure-ASAR Electron Framework constraints
@@ -462,11 +498,12 @@ impl OperationCoordinator {
         cache_data_roots: Option<Vec<PathBuf>>,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<AntigravityRestoreResult, String> {
+    ) -> Result<AntigravityRestoreResult, WorkbenchError> {
         if target.app != "antigravity" {
-            return Err(
-                "execute_guarded_antigravity_restore 仅适用于 Antigravity 安装目标。".into(),
-            );
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "execute_guarded_antigravity_restore 仅适用于 Antigravity 安装目标。",
+            ));
         }
         let pure_target = InstallTargetFiles {
             app: target.app.clone(),

@@ -12,7 +12,7 @@ use std::fs::OpenOptions;
 use super::*;
 use tx_engine::{
     checked_path, create_synced_directories, file_sha256_hex, retry_transient_fs, sync_parent,
-    validate_id, write_atomic_json, AuditSink,
+    validate_id, write_atomic_json,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,14 +72,17 @@ impl PortableStagingRecord {
     /// Strict validation shared by BOTH recovery (`reconcile_existing_portable_staging`) and
     /// `ConfigHealth` so any truncated/unrecoverable `portable-staging.json` is flagged as
     /// `corrupt_publish_marker` rather than a recoverable warning.
-    pub(crate) fn validate_for_recovery(&self) -> Result<(), String> {
+    pub(crate) fn validate_for_recovery(&self) -> Result<(), WorkbenchError> {
         if self.schema_version != 1 {
-            return Err(format!(
-                "unsupported portable-staging schemaVersion {}",
-                self.schema_version
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                format!(
+                    "unsupported portable-staging schemaVersion {}",
+                    self.schema_version
+                ),
             ));
         }
-        validate_id(&self.tx_id).map_err(|e| e.to_string())?;
+        validate_id(&self.tx_id)?;
         for (field, val) in [
             ("stagingDir", self.staging_dir.as_str()),
             ("destRoot", self.dest_root.as_str()),
@@ -88,18 +91,16 @@ impl PortableStagingRecord {
             ("appVersion", self.app_version.as_str()),
         ] {
             if val.trim().is_empty() {
-                return Err(format!(
-                    "portable-staging.json missing required field {field}"
+                return Err(WorkbenchError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("portable-staging.json missing required field {field}"),
                 ));
             }
         }
         if self.phase == PortableStagingPhase::Published
             && (self.copied_file_count == 0 || expected_digest_from_record(self).is_none())
         {
-            return Err(
-                "published portable-staging.json missing required verification hashes or file count"
-                    .into(),
-            );
+            return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, "published portable-staging.json missing required verification hashes or file count"));
         }
         Ok(())
     }
@@ -122,26 +123,30 @@ fn appx_manifest_confirms_codex_identity(manifest_xml: &str) -> bool {
 fn load_verified_clone_blockmap(
     dest_root: &Path,
     expected_blockmap_sha256: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, WorkbenchError> {
     let Some(expected_sha) = expected_blockmap_sha256 else {
         return Ok(None);
     };
     let bm_path = dest_root.join("AppxBlockMap.xml");
     if !bm_path.is_file() || is_symlink_or_reparse(&bm_path).unwrap_or(true) {
-        return Err(format!(
-            "便携副本缺少与克隆记录绑定的有效 AppxBlockMap.xml: {}",
-            bm_path.display()
+        return Err(WorkbenchError::new(
+            ErrorCode::PreconditionFailed,
+            format!(
+                "便携副本缺少与克隆记录绑定的有效 AppxBlockMap.xml: {}",
+                bm_path.display()
+            ),
         ));
     }
-    let bm_bytes = fs::read(&bm_path).map_err(|e| e.to_string())?;
+    let bm_bytes = fs::read(&bm_path)?;
     let actual_sha = sha256_hex(&bm_bytes);
     if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-        return Err(format!(
+        return Err(WorkbenchError::new(ErrorCode::IntegrityMismatch, format!(
             "便携副本 AppxBlockMap.xml 摘要与克隆记录不一致（期望 {expected_sha}，实际 {actual_sha}），已拒绝使用商店清单替代校验。"
-        ));
+        )));
     }
-    let bm_xml = String::from_utf8(bm_bytes)
-        .map_err(|_| "便携副本 AppxBlockMap.xml 不是有效的 UTF-8 文本。".to_string())?;
+    let bm_xml = String::from_utf8(bm_bytes).map_err(|_| {
+        WorkbenchError::precondition("便携副本 AppxBlockMap.xml 不是有效的 UTF-8 文本。")
+    })?;
     Ok(Some(bm_xml))
 }
 
@@ -195,49 +200,52 @@ fn collect_relative_files(
     base: &Path,
     current: &Path,
     out: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(current)
-        .map_err(|e| e.to_string())?
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?
+) -> Result<(), WorkbenchError> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(current)?
+        .collect::<std::io::Result<Vec<_>>>()?
         .into_iter()
         .map(|e| e.path())
         .collect();
     entries.sort();
 
     for path in entries {
-        if is_symlink_or_reparse(&path).map_err(|e| e.to_string())? {
-            return Err(format!(
-                "拒绝复制包含符号链接或重解析点的条目: {}",
-                path.display()
+        if is_symlink_or_reparse(&path)? {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!("拒绝复制包含符号链接或重解析点的条目: {}", path.display()),
             ));
         }
-        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+        let meta = fs::metadata(&path)?;
         if meta.is_dir() {
             collect_relative_files(base, &path, out)?;
         } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(base)
-                .map_err(|_| format!("无法计算相对路径: {}", path.display()))?;
+            let rel = path.strip_prefix(base).map_err(|_| {
+                WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    format!("无法计算相对路径: {}", path.display()),
+                )
+            })?;
             out.push(rel.to_path_buf());
         }
     }
     Ok(())
 }
 
-fn compute_full_tree_snapshot(root: &Path) -> Result<(BTreeMap<PathBuf, String>, String), String> {
+fn compute_full_tree_snapshot(
+    root: &Path,
+) -> Result<(BTreeMap<PathBuf, String>, String), WorkbenchError> {
     let mut rel_files = Vec::new();
     collect_relative_files(root, root, &mut rel_files)?;
     let mut hashes = BTreeMap::new();
     let mut digest_map = BTreeMap::new();
     for rel in rel_files {
         let full = root.join(&rel);
-        let sha = file_sha256_hex(&full).map_err(|e| e.to_string())?;
+        let sha = file_sha256_hex(&full)?;
         let key = rel.to_string_lossy().replace('\\', "/");
         digest_map.insert(key, sha.clone());
         hashes.insert(rel, sha);
     }
-    let serialized = serde_json::to_vec(&digest_map).map_err(|e| e.to_string())?;
+    let serialized = serde_json::to_vec(&digest_map)?;
     Ok((hashes, sha256_hex(&serialized)))
 }
 
@@ -286,16 +294,16 @@ impl OperationCoordinator {
     /// checks never delete an already-published or mid-publish portable copy before registration!
     pub(super) fn list_pending_portable_staging_paths(
         &self,
-    ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    ) -> Result<Vec<(PathBuf, PathBuf)>, WorkbenchError> {
         let base = self.shared_state.base_dir();
         if !base.is_dir() {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        for entry in fs::read_dir(base)
-            .map_err(|e| format!("读取共享状态目录以盘点待恢复便携副本失败：{e}"))?
-        {
-            let state_dir = entry.map_err(|e| e.to_string())?.path();
+        for entry in fs::read_dir(base).map_err(|e| {
+            WorkbenchError::from(e).context("读取共享状态目录以盘点待恢复便携副本失败")
+        })? {
+            let state_dir = entry?.path();
             if !state_dir.is_dir() {
                 continue;
             }
@@ -304,15 +312,18 @@ impl OperationCoordinator {
                 continue;
             }
             let raw = fs::read(&marker).map_err(|e| {
-                format!(
-                    "读取便携副本恢复记录 {} 失败，已中止清理以保护潜在并存安装：{e}",
+                WorkbenchError::from(e).context(format!(
+                    "读取便携副本恢复记录 {} 失败，已中止清理以保护潜在并存安装",
                     marker.display()
-                )
+                ))
             })?;
             let rec: PortableStagingRecord = serde_json::from_slice(&raw).map_err(|e| {
-                format!(
-                    "便携副本恢复记录 {} 已损坏，已中止清理以保护潜在并存安装：{e}",
-                    marker.display()
+                WorkbenchError::new(
+                    ErrorCode::ManualReviewRequired,
+                    format!(
+                        "便携副本恢复记录 {} 已损坏，已中止清理以保护潜在并存安装：{e}",
+                        marker.display()
+                    ),
                 )
             })?;
             out.push((PathBuf::from(rec.dest_root), PathBuf::from(rec.staging_dir)));
@@ -323,22 +334,27 @@ impl OperationCoordinator {
     /// Strictly read-only load that surfaces parse corruption errors instead of hiding them.
     pub fn load_registered_portable_installations_checked(
         &self,
-    ) -> Result<Vec<RegisteredPortableEntry>, String> {
+    ) -> Result<Vec<RegisteredPortableEntry>, WorkbenchError> {
         let path = registry_file_path(&self.shared_state);
-        if !path.is_file() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read(&path).map_err(|e| format!("读取受管安装清单失败：{e}"))?;
-        let reg = serde_json::from_slice::<RegisteredInstallationsRegistry>(&raw)
-            .map_err(|e| format!("受管安装清单 {} 已损坏：{e}", path.display()))?;
+        let raw = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(WorkbenchError::from(e).context("读取受管安装清单失败")),
+        };
+        let reg = serde_json::from_slice::<RegisteredInstallationsRegistry>(&raw).map_err(|e| {
+            WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!("受管安装清单 {} 已损坏：{e}", path.display()),
+            )
+        })?;
         Ok(reg.entries)
     }
 
     pub(super) fn persist_registered_portable_installation(
         &self,
         target: &InstallTargetFiles,
-    ) -> Result<(), String> {
-        create_synced_directories(self.shared_state.base_dir()).map_err(|e| e.to_string())?;
+    ) -> Result<(), WorkbenchError> {
+        create_synced_directories(self.shared_state.base_dir())?;
         let lock_path = registry_lock_path(&self.shared_state);
         let lock_file = OpenOptions::new()
             .read(true)
@@ -346,18 +362,21 @@ impl OperationCoordinator {
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .map_err(|e| format!("无法打开受管安装清单锁: {e}"))?;
+            .map_err(|e| WorkbenchError::from(e).context("无法打开受管安装清单锁"))?;
         lock_file
             .lock()
-            .map_err(|e| format!("无法获取受管安装清单锁: {e}"))?;
+            .map_err(|e| WorkbenchError::from(e).context("无法获取受管安装清单锁"))?;
 
         let reg_path = registry_file_path(&self.shared_state);
         let mut reg = if reg_path.is_file() {
-            let raw = fs::read(&reg_path).map_err(|e| e.to_string())?;
+            let raw = fs::read(&reg_path)?;
             serde_json::from_slice::<RegisteredInstallationsRegistry>(&raw).map_err(|e| {
-                format!(
-                    "既有受管安装清单 {} 已损坏，已拒绝覆盖以保护历史自定义目录记录：{e}",
-                    reg_path.display()
+                WorkbenchError::new(
+                    ErrorCode::ManualReviewRequired,
+                    format!(
+                        "既有受管安装清单 {} 已损坏，已拒绝覆盖以保护历史自定义目录记录：{e}",
+                        reg_path.display()
+                    ),
                 )
             })?
         } else {
@@ -365,21 +384,10 @@ impl OperationCoordinator {
         };
         reg.schema_version = 1;
 
-        let canonical_root = checked_path(&target.install_root)
-            .map_err(|e| e.to_string())?
-            .display()
-            .to_string();
-        let canonical_asar = checked_path(&target.primary_asar)
-            .map_err(|e| e.to_string())?
-            .display()
-            .to_string();
+        let canonical_root = checked_path(&target.install_root)?.display().to_string();
+        let canonical_asar = checked_path(&target.primary_asar)?.display().to_string();
         let canonical_exe = match &target.exe_path {
-            Some(p) => Some(
-                checked_path(p)
-                    .map_err(|e| e.to_string())?
-                    .display()
-                    .to_string(),
-            ),
+            Some(p) => Some(checked_path(p)?.display().to_string()),
             None => None,
         };
         let key = normalize_registry_key(&canonical_root);
@@ -393,7 +401,7 @@ impl OperationCoordinator {
             registered_at: chrono::Utc::now().to_rfc3339(),
         });
 
-        write_atomic_json(&reg_path, &reg, "reg-portable").map_err(|e| e.to_string())?;
+        write_atomic_json(&reg_path, &reg, "reg-portable")?;
         drop(lock_file);
         Ok(())
     }
@@ -402,12 +410,12 @@ impl OperationCoordinator {
         &self,
         app: &str,
         install_root: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         let reg_path = registry_file_path(&self.shared_state);
         if !reg_path.is_file() {
             return Ok(());
         }
-        create_synced_directories(self.shared_state.base_dir()).map_err(|e| e.to_string())?;
+        create_synced_directories(self.shared_state.base_dir())?;
         let lock_path = registry_lock_path(&self.shared_state);
         let lock_file = OpenOptions::new()
             .read(true)
@@ -415,17 +423,20 @@ impl OperationCoordinator {
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .map_err(|e| format!("无法打开受管安装清单锁: {e}"))?;
+            .map_err(|e| WorkbenchError::from(e).context("无法打开受管安装清单锁"))?;
         lock_file
             .lock()
-            .map_err(|e| format!("无法获取受管安装清单锁: {e}"))?;
+            .map_err(|e| WorkbenchError::from(e).context("无法获取受管安装清单锁"))?;
 
-        let raw = fs::read(&reg_path).map_err(|e| e.to_string())?;
+        let raw = fs::read(&reg_path)?;
         let mut reg =
             serde_json::from_slice::<RegisteredInstallationsRegistry>(&raw).map_err(|e| {
-                format!(
-                    "既有受管安装清单 {} 已损坏，已拒绝修改以保护历史自定义目录记录：{e}",
-                    reg_path.display()
+                WorkbenchError::new(
+                    ErrorCode::ManualReviewRequired,
+                    format!(
+                        "既有受管安装清单 {} 已损坏，已拒绝修改以保护历史自定义目录记录：{e}",
+                        reg_path.display()
+                    ),
                 )
             })?;
         reg.schema_version = 1;
@@ -436,7 +447,7 @@ impl OperationCoordinator {
         let key = normalize_registry_key(&normalized_root);
         reg.entries
             .retain(|e| !(e.app == app && normalize_registry_key(&e.install_root) == key));
-        write_atomic_json(&reg_path, &reg, "reg-portable").map_err(|e| e.to_string())?;
+        write_atomic_json(&reg_path, &reg, "reg-portable")?;
         drop(lock_file);
         Ok(())
     }
@@ -448,10 +459,13 @@ impl OperationCoordinator {
         lock: &TargetLockGuard,
         marker_path: &Path,
         mut record: PortableStagingRecord,
-    ) -> Result<CodexPortableCloneReport, String> {
-        let canonical_dest = checked_path(lock.install_root()).map_err(|e| e.to_string())?;
+    ) -> Result<CodexPortableCloneReport, WorkbenchError> {
+        let canonical_dest = checked_path(lock.install_root())?;
         let expected = expected_digest_from_record(&record).ok_or_else(|| {
-            "便携发布记录缺少文件校验摘要，无法继续收尾；请检查目标目录后人工处理。".to_string()
+            WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                "便携发布记录缺少文件校验摘要，无法继续收尾；请检查目标目录后人工处理。",
+            )
         })?;
         let verified_bm_xml = load_verified_clone_blockmap(
             &canonical_dest,
@@ -466,15 +480,20 @@ impl OperationCoordinator {
             trusted_bm_ref,
         )
         .map_err(|e| {
-            format!("已发布的便携副本内容与发布记录不一致，已保留目标目录与恢复记录供人工核查：{e}")
+            WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "已发布的便携副本内容与发布记录不一致，已保留目标目录与恢复记录供人工核查：{e}"
+                ),
+            )
         })?;
         if let Some(ref expected_tree) = record.expected_full_tree_digest {
             let (_, actual_tree) = compute_full_tree_snapshot(&canonical_dest)?;
             if &actual_tree != expected_tree {
-                return Err(format!(
+                return Err(WorkbenchError::new(ErrorCode::ManualReviewRequired, format!(
                     "已发布的便携副本目录 {} 在收尾前发生变化，已保留目标目录与恢复记录供人工核查。",
                     canonical_dest.display()
-                ));
+                )));
             }
         }
 
@@ -516,8 +535,7 @@ impl OperationCoordinator {
                             .unwrap_or_else(|| "Verified Microsoft Store Publisher".into()),
                         recorded_at: chrono::Utc::now().to_rfc3339(),
                     },
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
             }
             self.persist_registered_portable_installation(&portable_target)?;
             let now = chrono::Utc::now().to_rfc3339();
@@ -545,13 +563,11 @@ impl OperationCoordinator {
                     installed_at: now.clone(),
                     updated_at: now,
                 },
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
             self.path_guard
                 .register_writable_installation(portable_target)?;
             record.registered = true;
-            write_atomic_json(marker_path, &record, &format!("stage-{}", record.tx_id))
-                .map_err(|e| e.to_string())?;
+            write_atomic_json(marker_path, &record, &format!("stage-{}", record.tx_id))?;
         } else {
             self.path_guard
                 .register_writable_installation(portable_target)?;
@@ -586,10 +602,9 @@ impl OperationCoordinator {
                     report.source_root, report.app_version, report.copied_file_count
                 ),
             };
-            self.audit_store.append_idempotent(audit_rec)?;
+            self.audit_store.try_push(audit_rec)?;
             record.audit_committed = true;
-            write_atomic_json(marker_path, &record, &format!("stage-{}", record.tx_id))
-                .map_err(|e| e.to_string())?;
+            write_atomic_json(marker_path, &record, &format!("stage-{}", record.tx_id))?;
         }
 
         let _ = retry_transient_fs(|| fs::remove_file(marker_path));
@@ -604,24 +619,30 @@ impl OperationCoordinator {
     pub(super) fn reconcile_existing_portable_staging(
         &self,
         lock: &TargetLockGuard,
-    ) -> Result<Option<CodexPortableCloneReport>, String> {
+    ) -> Result<Option<CodexPortableCloneReport>, WorkbenchError> {
         let marker = staging_marker_path(lock);
-        if !marker.try_exists().map_err(|e| e.to_string())? {
+        if !marker.try_exists()? {
             return Ok(None);
         }
-        let raw = fs::read(&marker).map_err(|e| e.to_string())?;
-        let mut record: PortableStagingRecord = serde_json::from_slice(&raw)
-            .map_err(|e| format!("无法解析残留的便携暂存记录 {}: {e}", marker.display()))?;
+        let raw = fs::read(&marker)?;
+        let mut record: PortableStagingRecord = serde_json::from_slice(&raw).map_err(|e| {
+            WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!("无法解析残留的便携暂存记录 {}: {e}", marker.display()),
+            )
+        })?;
         record.validate_for_recovery()?;
 
         let expected_staging = tx_scoped_sibling_path(lock.install_root(), &record.tx_id, "stage");
-        let recorded_staging =
-            checked_path(Path::new(&record.staging_dir)).map_err(|e| e.to_string())?;
-        let expected_checked = checked_path(&expected_staging).map_err(|e| e.to_string())?;
+        let recorded_staging = checked_path(Path::new(&record.staging_dir))?;
+        let expected_checked = checked_path(&expected_staging)?;
         if recorded_staging != expected_checked {
-            return Err(format!(
-                "残留的便携暂存记录路径异常，已拒绝自动清理: {}",
-                record.staging_dir
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                format!(
+                    "残留的便携暂存记录路径异常，已拒绝自动清理: {}",
+                    record.staging_dir
+                ),
             ));
         }
 
@@ -631,17 +652,14 @@ impl OperationCoordinator {
         }
 
         // `Staging` phase: detect crash that occurred right after `fs::rename` before marker flip.
-        let staging_exists = expected_checked.try_exists().map_err(|e| e.to_string())?;
-        let dest_exists = lock
-            .install_root()
-            .try_exists()
-            .map_err(|e| e.to_string())?;
+        let staging_exists = expected_checked.try_exists()?;
+        let dest_exists = lock.install_root().try_exists()?;
         if !staging_exists && dest_exists {
             let expected = expected_digest_from_record(&record).ok_or_else(|| {
-                format!(
+                WorkbenchError::new(ErrorCode::ManualReviewRequired, format!(
                     "检测到便携目录重命名后目标目录已存在，但恢复记录 {} 缺少文件摘要，已保留目标目录与恢复记录供人工核查。",
                     marker.display()
-                )
+                ))
             })?;
             let verified_bm_xml = load_verified_clone_blockmap(
                 lock.install_root(),
@@ -656,29 +674,27 @@ impl OperationCoordinator {
                 trusted_bm_ref,
             )
             .map_err(|e| {
-                format!(
+                WorkbenchError::new(ErrorCode::ManualReviewRequired, format!(
                     "检测到便携目录重命名后目标目录已发生变化，已保留目标目录与恢复记录供人工核查：{e}"
-                )
+                ))
             })?;
             if let Some(ref expected_tree) = record.expected_full_tree_digest {
                 let (_, actual_tree) = compute_full_tree_snapshot(lock.install_root())?;
                 if &actual_tree != expected_tree {
-                    return Err(format!(
+                    return Err(WorkbenchError::new(ErrorCode::ManualReviewRequired, format!(
                         "检测到便携目录重命名后目标目录 {} 的文件集合已发生变化，已保留目标目录与恢复记录供人工核查。",
                         lock.install_root().display()
-                    ));
+                    )));
                 }
             }
             record.phase = PortableStagingPhase::Published;
-            write_atomic_json(&marker, &record, &format!("stage-{}", record.tx_id))
-                .map_err(|e| e.to_string())?;
+            write_atomic_json(&marker, &record, &format!("stage-{}", record.tx_id))?;
             let report = self.finalize_published_portable(lock, &marker, record)?;
             return Ok(Some(report));
         }
 
         if staging_exists {
-            retry_transient_fs(|| fs::remove_dir_all(&expected_checked))
-                .map_err(|e| e.to_string())?;
+            retry_transient_fs(|| fs::remove_dir_all(&expected_checked))?;
         }
         let _ = retry_transient_fs(|| fs::remove_file(&marker));
         Ok(None)
@@ -699,13 +715,10 @@ impl OperationCoordinator {
             adapter_codex::ValidatedCodexSource,
             Option<(String, String, Vec<u8>, String)>,
         ),
-        String,
+        WorkbenchError,
     > {
-        let canonical_source = source_root.canonicalize().map_err(|e| e.to_string())?;
-        let _payload_root = resolve_codex_payload_root(&canonical_source)
-            .map_err(|e| e.to_string())?
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
+        let canonical_source = source_root.canonicalize()?;
+        let _payload_root = resolve_codex_payload_root(&canonical_source)?.canonicalize()?;
         let store_pkg_status =
             sig_verifier.verify_store_package_provenance(&canonical_source, "OpenAI.Codex");
 
@@ -720,13 +733,14 @@ impl OperationCoordinator {
                     && !is_symlink_or_reparse(&manifest_path).unwrap_or(true)
                     && !is_symlink_or_reparse(&bm_path).unwrap_or(true)
                 {
-                    let manifest_xml =
-                        fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+                    let manifest_xml = fs::read_to_string(&manifest_path)?;
                     if appx_manifest_confirms_codex_identity(&manifest_xml) {
-                        let bm_bytes = fs::read(&bm_path).map_err(|e| e.to_string())?;
+                        let bm_bytes = fs::read(&bm_path)?;
                         let bm_sha256 = sha256_hex(&bm_bytes);
                         let bm_xml = String::from_utf8(bm_bytes.clone()).map_err(|_| {
-                            "商店源目录 AppxBlockMap.xml 不是有效的 UTF-8 文本。".to_string()
+                            WorkbenchError::precondition(
+                                "商店源目录 AppxBlockMap.xml 不是有效的 UTF-8 文本。",
+                            )
                         })?;
                         Some((bm_xml, bm_sha256, bm_bytes, publisher))
                     } else {
@@ -742,9 +756,10 @@ impl OperationCoordinator {
         let trusted_bm_ref = verified_store_blockmap
             .as_ref()
             .map(|(xml, _, _, _)| (canonical_source.as_path(), xml.as_str()));
-        let validated =
-            validate_codex_portable_source_with_trusted_blockmap(&canonical_source, trusted_bm_ref)
-                .map_err(|e| e.to_string())?;
+        let validated = validate_codex_portable_source_with_trusted_blockmap(
+            &canonical_source,
+            trusted_bm_ref,
+        )?;
         Ok((validated, verified_store_blockmap))
     }
 
@@ -757,12 +772,12 @@ impl OperationCoordinator {
         &self,
         install_root: &Path,
         sig_verifier: &dyn SignatureVerifier,
-    ) -> Result<Option<(PathBuf, String, String, String)>, String> {
+    ) -> Result<Option<(PathBuf, String, String, String)>, WorkbenchError> {
         let local_bm = install_root.join("AppxBlockMap.xml");
         if !local_bm.is_file() || is_symlink_or_reparse(&local_bm).unwrap_or(true) {
             return Ok(None);
         }
-        let local_bm_bytes = fs::read(&local_bm).map_err(|e| e.to_string())?;
+        let local_bm_bytes = fs::read(&local_bm)?;
         let local_bm_sha = sha256_hex(&local_bm_bytes);
         let Ok(local_bm_xml) = String::from_utf8(local_bm_bytes) else {
             return Ok(None);
@@ -855,7 +870,7 @@ impl OperationCoordinator {
         lock: &TargetLockGuard,
         target: &InstallTargetFiles,
         sig_verifier: &dyn SignatureVerifier,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, WorkbenchError> {
         if target.app != "codex" {
             return Ok(false);
         }
@@ -879,7 +894,7 @@ impl OperationCoordinator {
             recorded_at: chrono::Utc::now().to_rfc3339(),
         };
         phase_guard.transition(OperationPhase::Committing)?;
-        electron_state::write_store_provenance(lock, &record).map_err(|e| e.to_string())?;
+        electron_state::write_store_provenance(lock, &record)?;
         Ok(true)
     }
 
@@ -891,7 +906,7 @@ impl OperationCoordinator {
         source_root: &Path,
         dest_root: &Path,
         probe: &dyn ProcessProbe,
-    ) -> Result<CodexPortableCloneReport, String> {
+    ) -> Result<CodexPortableCloneReport, WorkbenchError> {
         self.prepare_codex_portable_copy_with_fault(
             source_root,
             dest_root,
@@ -908,7 +923,7 @@ impl OperationCoordinator {
         dest_root: &Path,
         probe: &dyn ProcessProbe,
         fault: PortableCopyFault,
-    ) -> Result<CodexPortableCloneReport, String> {
+    ) -> Result<CodexPortableCloneReport, WorkbenchError> {
         self.prepare_codex_portable_copy_with_hooks(source_root, dest_root, probe, fault, None)
     }
 
@@ -922,28 +937,28 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
         fault: PortableCopyFault,
         mid_copy_hook: Option<&dyn Fn(&Path) -> Result<(), String>>,
-    ) -> Result<CodexPortableCloneReport, String> {
+    ) -> Result<CodexPortableCloneReport, WorkbenchError> {
         let detected = self.path_guard.install_root(source_root)?;
         if detected.app != "codex" {
-            return Err("便携副本复制仅支持已扫描的 Codex 安装目录。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "便携副本复制仅支持已扫描的 Codex 安装目录。",
+            ));
         }
         let validated_dest = self.path_guard.validate_writable_destination(dest_root)?;
 
         // 1. Acquire TargetLock on the normalized destination path BEFORE touching the filesystem!
-        let tx_id = Self::unique_tx_id("portable");
+        let tx_id = tx_engine::next_tx_id("portable");
         let phase_guard =
             self.operation_tracker
                 .enter("codex-portable-clone", &tx_id, OperationPhase::Preparing);
         phase_guard.checkpoint()?;
-        let lock = self
-            .shared_state
-            .try_acquire_lock(
-                &validated_dest,
-                &self.flavor_id,
-                &tx_id,
-                "codex-portable-clone",
-            )
-            .map_err(|e| e.to_string())?;
+        let lock = self.shared_state.try_acquire_lock(
+            &validated_dest,
+            &self.flavor_id,
+            &tx_id,
+            "codex-portable-clone",
+        )?;
 
         // If copying into a subdirectory of `codex_home` (such as `<codex_home>/zh-cn-patched`),
         // also acquire the parent `codex_home` lock AFTER `dest` (matching fixed child -> parent
@@ -953,16 +968,12 @@ impl OperationCoordinator {
                 if installer::path_contains_or_equals(codex_home, lock.install_root())
                     && !installer::path_contains_or_equals(lock.install_root(), codex_home)
                 {
-                    Some(
-                        self.shared_state
-                            .try_acquire_lock(
-                                codex_home,
-                                &self.flavor_id,
-                                &tx_id,
-                                "codex-portable-clone-parent",
-                            )
-                            .map_err(|e| e.to_string())?,
-                    )
+                    Some(self.shared_state.try_acquire_lock(
+                        codex_home,
+                        &self.flavor_id,
+                        &tx_id,
+                        "codex-portable-clone-parent",
+                    )?)
                 } else {
                     None
                 }
@@ -974,16 +985,19 @@ impl OperationCoordinator {
         let inspection =
             self.finalize_terminal_journals_under_lock(&lock, "portable-install-wal-finalize")?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "目标便携目录存在未完成的历史事务 {}（{:?}），请先恢复或处理后再复制。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                format!(
+                    "目标便携目录存在未完成的历史事务 {}（{:?}），请先恢复或处理后再复制。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
 
         let proc_report_src =
             check_app_processes_for_target_with_probe("codex", Some(&detected.path), None, probe);
-        if proc_report_src.blocking {
-            return Err(proc_report_src.guidance);
+        if let Some(blocked) = proc_report_src.into_blocking_error() {
+            return Err(blocked);
         }
         let proc_report_dst = check_app_processes_for_target_with_probe(
             "codex",
@@ -991,16 +1005,13 @@ impl OperationCoordinator {
             None,
             probe,
         );
-        if proc_report_dst.blocking {
-            return Err(proc_report_dst.guidance);
+        if let Some(blocked) = proc_report_dst.into_blocking_error() {
+            return Err(blocked);
         }
 
         // If a prior attempt already published `dest_root` and crashed before registration/audit,
         // finish that exact publish idempotently instead of failing with "non-empty directory"!
-        if staging_marker_path(&lock)
-            .try_exists()
-            .map_err(|e| e.to_string())?
-        {
+        if staging_marker_path(&lock).try_exists()? {
             phase_guard.transition(OperationPhase::Committing)?;
             if let Some(finalized) = self.reconcile_existing_portable_staging(&lock)? {
                 return Ok(finalized);
@@ -1008,21 +1019,17 @@ impl OperationCoordinator {
         }
 
         let canonical_dest = lock.install_root().to_path_buf();
-        let dest_existed_empty = if canonical_dest.try_exists().map_err(|e| e.to_string())? {
+        let dest_existed_empty = if canonical_dest.try_exists()? {
             if !canonical_dest.is_dir() {
-                return Err(format!(
-                    "目标便携路径已存在且不是目录: {}",
-                    canonical_dest.display()
+                return Err(WorkbenchError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("目标便携路径已存在且不是目录: {}", canonical_dest.display()),
                 ));
             }
-            if fs::read_dir(&canonical_dest)
-                .map_err(|e| e.to_string())?
-                .next()
-                .is_some()
-            {
-                return Err(format!(
-                    "目标便携目录非空，已拒绝覆盖: {}",
-                    canonical_dest.display()
+            if fs::read_dir(&canonical_dest)?.next().is_some() {
+                return Err(WorkbenchError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("目标便携目录非空，已拒绝覆盖: {}", canonical_dest.display()),
                 ));
             }
             true
@@ -1044,18 +1051,24 @@ impl OperationCoordinator {
             || canonical_dest.starts_with(canonical_payload)
             || canonical_payload.starts_with(&canonical_dest)
         {
-            return Err("便携副本目标目录不能与源安装目录重叠或相互包含。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "便携副本目标目录不能与源安装目录重叠或相互包含。",
+            ));
         }
 
         // 4. Create a same-volume sibling staging directory (NEVER write partial files into dest_root).
-        let dest_parent = canonical_dest
-            .parent()
-            .ok_or_else(|| format!("无法确定目标便携目录的父目录: {}", canonical_dest.display()))?;
-        if !dest_parent.try_exists().map_err(|e| e.to_string())? {
+        let dest_parent = canonical_dest.parent().ok_or_else(|| {
+            WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!("无法确定目标便携目录的父目录: {}", canonical_dest.display()),
+            )
+        })?;
+        if !dest_parent.try_exists()? {
             phase_guard.transition(OperationPhase::Committing)?;
-            create_synced_directories(dest_parent).map_err(|e| e.to_string())?;
+            create_synced_directories(dest_parent)?;
         }
-        let canonical_dest = checked_path(&canonical_dest).map_err(|e| e.to_string())?;
+        let canonical_dest = checked_path(&canonical_dest)?;
         let staging_dir = tx_scoped_sibling_path(&canonical_dest, &tx_id, "stage");
         let marker_path = staging_marker_path(&lock);
         let mut staging_record = PortableStagingRecord {
@@ -1083,12 +1096,14 @@ impl OperationCoordinator {
             audit_committed: false,
         };
         phase_guard.transition(OperationPhase::Committing)?;
-        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))
-            .map_err(|e| e.to_string())?;
+        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))?;
 
         if let Err(err) = fs::create_dir(&staging_dir) {
             cleanup_owned_staging(&staging_dir, &marker_path);
-            return Err(format!("创建便携副本暂存目录失败: {err}"));
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                format!("创建便携副本暂存目录失败: {err}"),
+            ));
         }
 
         // Snapshot EVERY regular file's SHA-256 (including DLLs, PAKs, ASAR, EXE) BEFORE copying,
@@ -1106,59 +1121,64 @@ impl OperationCoordinator {
         let expected_digest = validated_source.expected_digest();
         let copy_and_verify: Result<
             (usize, adapter_codex::VerifiedCodexDestination, String),
-            String,
+            WorkbenchError,
         > = (|| {
             // Verify pre-copy snapshot agrees with `validate_codex_portable_source` on core files.
             let rel_asar = PathBuf::from("resources").join("app.asar");
             if pre_copy_hashes.get(&rel_asar).map(String::as_str)
                 != Some(expected_digest.asar_sha256.as_str())
             {
-                return Err("复制开始前检测到源目录 app.asar 已发生变化，已中止复制。".into());
+                return Err(WorkbenchError::new(
+                    ErrorCode::PreconditionFailed,
+                    "复制开始前检测到源目录 app.asar 已发生变化，已中止复制。",
+                ));
             }
             let exe_rel = validated_source
                 .exe_path
                 .strip_prefix(canonical_payload)
-                .map_err(|_| "无法定位源目录 Codex.exe 相对路径".to_string())?;
+                .map_err(|_| {
+                    WorkbenchError::new(ErrorCode::UnsafePath, "无法定位源目录 Codex.exe 相对路径")
+                })?;
             if pre_copy_hashes.get(exe_rel).map(String::as_str)
                 != Some(expected_digest.exe_sha256.as_str())
             {
-                return Err("复制开始前检测到源目录 Codex.exe 已发生变化，已中止复制。".into());
+                return Err(WorkbenchError::new(
+                    ErrorCode::PreconditionFailed,
+                    "复制开始前检测到源目录 Codex.exe 已发生变化，已中止复制。",
+                ));
             }
 
             for (rel, expected_sha) in &pre_copy_hashes {
                 let src = canonical_payload.join(rel);
                 let dst = staging_dir.join(rel);
-                let read_sha =
-                    tx_engine::copy_synced_with_hash(&src, &dst).map_err(|e| e.to_string())?;
+                let read_sha = tx_engine::copy_synced_with_hash(&src, &dst)?;
                 if &read_sha != expected_sha {
-                    return Err(format!(
-                        "复制期间源文件发生变化，已拒绝发布混版目录: {}",
-                        src.display()
+                    return Err(WorkbenchError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!(
+                            "复制期间源文件发生变化，已拒绝发布混版目录: {}",
+                            src.display()
+                        ),
                     ));
                 }
 
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let mode = fs::metadata(&src)
-                        .map_err(|e| e.to_string())?
-                        .permissions()
-                        .mode()
-                        & 0o7777;
-                    fs::set_permissions(&dst, fs::Permissions::from_mode(mode))
-                        .map_err(|e| e.to_string())?;
+                    let mode = fs::metadata(&src)?.permissions().mode() & 0o7777;
+                    fs::set_permissions(&dst, fs::Permissions::from_mode(mode))?;
                 }
-                let actual_sha = file_sha256_hex(&dst).map_err(|e| e.to_string())?;
+                let actual_sha = file_sha256_hex(&dst)?;
                 if &actual_sha != expected_sha {
-                    return Err(format!(
-                        "复制文件校验失败（SHA-256 不一致）: {}",
-                        dst.display()
+                    return Err(WorkbenchError::new(
+                        ErrorCode::IntegrityMismatch,
+                        format!("复制文件校验失败（SHA-256 不一致）: {}", dst.display()),
                     ));
                 }
             }
 
             if let Some(hook) = mid_copy_hook {
-                hook(canonical_payload)?;
+                hook(canonical_payload).map_err(WorkbenchError::unknown)?;
             }
 
             // Re-snapshot source directory AFTER copying to guarantee no DLL/PAK/binary changed
@@ -1167,14 +1187,14 @@ impl OperationCoordinator {
                 compute_full_tree_snapshot(canonical_payload)?;
             if post_copy_hashes != pre_copy_hashes || post_copy_tree_digest != pre_copy_tree_digest
             {
-                return Err(
-                        "复制期间源安装目录发生版本变更或文件改动，已中止发布以避免生成混版副本；请重试。"
-                            .into(),
-                    );
+                return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, "复制期间源安装目录发生版本变更或文件改动，已中止发布以避免生成混版副本；请重试。"));
             }
             let (_, staged_tree_digest) = compute_full_tree_snapshot(&staging_dir)?;
             if staged_tree_digest != pre_copy_tree_digest {
-                return Err("暂存目录完整文件摘要与源快照不一致，已中止发布。".into());
+                return Err(WorkbenchError::new(
+                    ErrorCode::IntegrityMismatch,
+                    "暂存目录完整文件摘要与源快照不一致，已中止发布。",
+                ));
             }
 
             // ONLY when the source passed official Windows Store verification, preserve the exact
@@ -1184,8 +1204,7 @@ impl OperationCoordinator {
             if let Some((ref bm_xml, _, ref bm_bytes, _)) = verified_store_blockmap {
                 let dst_blockmap = staging_dir.join("AppxBlockMap.xml");
                 if !dst_blockmap.exists() {
-                    tx_engine::write_synced_bytes(&dst_blockmap, bm_bytes)
-                        .map_err(|e| e.to_string())?;
+                    tx_engine::write_synced_bytes(&dst_blockmap, bm_bytes)?;
                     copied_blockmap = true;
                 }
                 let _ = bm_xml;
@@ -1198,10 +1217,13 @@ impl OperationCoordinator {
                 &staging_dir,
                 &expected_digest,
                 trusted_stage_bm,
-            )
-            .map_err(|e| e.to_string())?;
-            adapter_codex::plan_codex_portable_launch_with_process_env(&staging_dir)
-                .map_err(|e| format!("便携副本未满足启动前提（已中止发布并清理暂存）：{e}"))?;
+            )?;
+            adapter_codex::plan_codex_portable_launch_with_process_env(&staging_dir).map_err(
+                |e| {
+                    WorkbenchError::from(e)
+                        .context("便携副本未满足启动前提（已中止发布并清理暂存）")
+                },
+            )?;
 
             // Persist authoritative `cca-owned-files.txt` manifest so subsequent upgrades of
             // this cloned portable copy preserve any user-added files automatically.
@@ -1220,23 +1242,23 @@ impl OperationCoordinator {
             manifest_body.push('\n');
             let manifest_path = staging_dir.join(installer::OWNED_FILES_MANIFEST_NAME);
             if fs::symlink_metadata(&manifest_path).is_ok()
-                && (is_symlink_or_reparse(&manifest_path).map_err(|e| e.to_string())?
-                    || manifest_path.is_dir())
+                && (is_symlink_or_reparse(&manifest_path)? || manifest_path.is_dir())
             {
-                return Err(format!(
-                    "暂存目录中已存在不安全的 {}: {}",
-                    installer::OWNED_FILES_MANIFEST_NAME,
-                    manifest_path.display()
+                return Err(WorkbenchError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!(
+                        "暂存目录中已存在不安全的 {}: {}",
+                        installer::OWNED_FILES_MANIFEST_NAME,
+                        manifest_path.display()
+                    ),
                 ));
             }
             let manifest_tmp = tx_scoped_sibling_path(&manifest_path, &tx_id, "owned.tmp");
             if fs::symlink_metadata(&manifest_tmp).is_ok() {
                 let _ = retry_transient_fs(|| fs::remove_file(&manifest_tmp));
             }
-            tx_engine::write_synced_bytes(&manifest_tmp, manifest_body.as_bytes())
-                .map_err(|e| e.to_string())?;
-            tx_engine::atomic_replace_file_with_tx_id(&manifest_tmp, &manifest_path, &tx_id)
-                .map_err(|e| e.to_string())?;
+            tx_engine::write_synced_bytes(&manifest_tmp, manifest_body.as_bytes())?;
+            tx_engine::atomic_replace_file_with_tx_id(&manifest_tmp, &manifest_path, &tx_id)?;
             let (_, published_tree_digest) = compute_full_tree_snapshot(&staging_dir)?;
             Ok((pre_copy_hashes.len(), verified, published_tree_digest))
         })();
@@ -1257,18 +1279,23 @@ impl OperationCoordinator {
         staging_record.expected_exe_sha256 = Some(expected_digest.exe_sha256.clone());
         staging_record.expected_unpacked_digest = expected_digest.unpacked_tree_digest.clone();
         staging_record.expected_full_tree_digest = Some(published_tree_digest);
-        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))
-            .map_err(|e| e.to_string())?;
+        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))?;
 
         if fault == PortableCopyFault::AfterStagingBeforePublish {
-            return Err("injected fault: AfterStagingBeforePublish".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "injected fault: AfterStagingBeforePublish",
+            ));
         }
 
         // 5. Atomically publish verified staging directory into `canonical_dest` while still holding lock.
         if dest_existed_empty {
             if let Err(err) = retry_transient_fs(|| fs::remove_dir(&canonical_dest)) {
                 cleanup_owned_staging(&staging_dir, &marker_path);
-                return Err(format!("目标便携目录在发布前不再为空，已中止覆盖: {err}"));
+                return Err(WorkbenchError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("目标便携目录在发布前不再为空，已中止覆盖: {err}"),
+                ));
             }
         }
         if let Err(err) = retry_transient_fs(|| fs::rename(&staging_dir, &canonical_dest)) {
@@ -1276,22 +1303,30 @@ impl OperationCoordinator {
                 let _ = fs::create_dir(&canonical_dest);
             }
             cleanup_owned_staging(&staging_dir, &marker_path);
-            return Err(format!("发布便携副本目录失败: {err}"));
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                format!("发布便携副本目录失败: {err}"),
+            ));
         }
         let _ = sync_parent(&canonical_dest);
 
         if fault == PortableCopyFault::AfterRenameBeforePublishedMarker {
-            return Err("injected fault: AfterRenameBeforePublishedMarker".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "injected fault: AfterRenameBeforePublishedMarker",
+            ));
         }
 
         // Mark durable `Published` phase BEFORE registration and audit; marker is only deleted
         // AFTER both persistent registration and idempotent audit succeed.
         staging_record.phase = PortableStagingPhase::Published;
-        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))
-            .map_err(|e| e.to_string())?;
+        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))?;
 
         if fault == PortableCopyFault::AfterPublishBeforeAudit {
-            return Err("injected fault: AfterPublishBeforeAudit".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "injected fault: AfterPublishBeforeAudit",
+            ));
         }
 
         phase_guard.transition(OperationPhase::Finishing)?;

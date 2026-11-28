@@ -14,7 +14,8 @@ pub mod preload_resolver;
 pub mod runtime;
 
 pub use asar_patch::{
-    build_antigravity_asar_patch_plan, plan_antigravity_asar_file, AntigravityAsarPatchPlan,
+    build_antigravity_asar_patch_plan, plan_antigravity_asar_file,
+    plan_antigravity_asar_file_with_record, AntigravityAsarPatchPlan, RecordedAsarPatch,
 };
 pub use preload_resolver::find_primary_preload_entry;
 pub use runtime::{
@@ -40,7 +41,7 @@ pub enum AntigravityError {
 
 pub type Result<T> = std::result::Result<T, AntigravityError>;
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum BrandTitleMode {
     /// Keep original "Antigravity" title (default).
@@ -52,7 +53,7 @@ pub enum BrandTitleMode {
     Translated,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityInstallation {
     pub detected: bool,

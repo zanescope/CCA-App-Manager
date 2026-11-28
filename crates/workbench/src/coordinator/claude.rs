@@ -28,7 +28,7 @@ impl Default for ClaudeLocalizeOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeLocalizeResult {
     pub patch: VersionedPatchResult,
@@ -51,9 +51,12 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<ClaudeLocalizeResult, String> {
+    ) -> Result<ClaudeLocalizeResult, WorkbenchError> {
         if target.app != "claude" {
-            return Err("execute_guarded_claude_localize 仅适用于 Claude 安装目标。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "execute_guarded_claude_localize 仅适用于 Claude 安装目标。",
+            ));
         }
         self.validate_target_paths(target)?;
         self.ensure_writable_installation(target)?;
@@ -72,22 +75,25 @@ impl OperationCoordinator {
             "localize",
         )?;
         let lock = &locks.install;
-        tx_engine::require_new_tx_id(lock, tx_id).map_err(|e| e.to_string())?;
+        tx_engine::require_new_tx_id(lock, tx_id)?;
 
         // Lock-inner re-read & post-terminal finalization (under Finishing quit guard); block if unresolved.
         let inspection =
             self.finalize_terminal_journals_under_lock(lock, "claude-install-wal-finalize")?;
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "存在未解决事务 {}（{:?}），已阻止 Claude 汉化；请先执行受控恢复。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "存在未解决事务 {}（{:?}），已阻止 Claude 汉化；请先执行受控恢复。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
 
         // Enforce ProcessGuard for BOTH `Claude.exe` and `cowork-svc.exe`!
         let proc_report = check_app_processes_with_probe("claude", probe);
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
         }
 
         // Load verified i18n pack (builtin or SHA-256 verified override + lint gate).
@@ -95,18 +101,16 @@ impl OperationCoordinator {
             options.override_pack_dir.as_deref(),
             TargetApp::Claude,
             options.locale,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
         phase_guard.checkpoint()?;
-        let scratch = electron_state::PatchScratch::planning(lock).map_err(|e| e.to_string())?;
+        let scratch = electron_state::PatchScratch::planning(lock)?;
         let plan = plan_claude_asar_files(
             &target.primary_asar,
             target.secondary_asar.as_deref(),
             &pack,
             &asar_core::spooled_replacements(scratch.path()),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
         let note = format!(
             "Claude Desktop 汉化（词库 {} / {}，替换 {} 处，跳过结构陷阱 {} 处，主包 {} 文件 / 前端包 {} 文件）",
@@ -130,10 +134,12 @@ impl OperationCoordinator {
             let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
                 .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
             if classification.state == InstallBaselineState::PatchedByCca {
-                let active_backup = classification
-                    .active_backup
-                    .as_ref()
-                    .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
+                let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
+                    WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        "已汉化状态缺少活动 BackupSet",
+                    )
+                })?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
                     .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
                 electron_state::verify_macos_bundle_sync_compatible(
@@ -244,9 +250,12 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<TxJournal, String> {
+    ) -> Result<TxJournal, WorkbenchError> {
         if target.app != "claude" {
-            return Err("execute_guarded_claude_restore 仅适用于 Claude 安装目标。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "execute_guarded_claude_restore 仅适用于 Claude 安装目标。",
+            ));
         }
         self.execute_guarded_restore(target, &[], tx_id, sig_verifier, probe)
     }

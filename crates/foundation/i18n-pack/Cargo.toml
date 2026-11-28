@@ -6,6 +6,7 @@ license.workspace = true
 description = "Unified localization pack schema, offline baseline dictionaries, SHA-256 manifest verifier, and automated quality linter for CCA-App-Manager."
 
 [dependencies]
+ts-rs.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
 oxc_parser.workspace = true

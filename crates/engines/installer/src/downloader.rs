@@ -337,7 +337,7 @@ async fn run_download(
     }
 
     let ranked = rank_sources(&entry.sources, options.preferred_region.as_deref());
-    let mut failed_sources = Vec::new();
+    let mut failures = SourceFailures::default();
 
     for source in ranked {
         check_cancelled(cancel)?;
@@ -345,7 +345,7 @@ async fn run_download(
         let parsed = match policy.parse(&source.url) {
             Ok(u) => u,
             Err(err) => {
-                failed_sources.push(format!("{}: {err}", display_url));
+                failures.record(&display_url, err);
                 continue;
             }
         };
@@ -375,7 +375,7 @@ async fn run_download(
                             size_bytes: entry.size_bytes,
                             sha256: sha,
                             resumed_from_bytes: existing_len,
-                            failed_sources,
+                            failed_sources: failures.messages,
                         });
                     }
                 }
@@ -398,7 +398,7 @@ async fn run_download(
         let resp = match result {
             Ok(r) => r,
             Err(err) => {
-                failed_sources.push(format!("{}: {err}", display_url));
+                failures.record(&display_url, err);
                 continue;
             }
         };
@@ -411,11 +411,10 @@ async fn run_download(
                 .and_then(|v| v.to_str().ok())
                 .map(sanitize_location_for_error)
                 .unwrap_or_else(|| "unknown".into());
-            failed_sources.push(format!(
-                "{}: {}",
-                display_url,
-                InstallerError::RedirectBlocked(format!("HTTP {} -> {loc}", status.as_u16()))
-            ));
+            failures.record(
+                &display_url,
+                InstallerError::RedirectBlocked(format!("HTTP {} -> {loc}", status.as_u16())),
+            );
             continue;
         }
 
@@ -437,13 +436,19 @@ async fn run_download(
                     (true, resume_offset)
                 } else {
                     let _ = fs::remove_file(&part_path);
-                    failed_sources.push(format!("{}: Content-Range 与续传偏移不匹配", display_url));
+                    failures.record(
+                        &display_url,
+                        InstallerError::BadResponse("Content-Range 与续传偏移不匹配".into()),
+                    );
                     continue;
                 }
             }
             StatusCode::OK => (false, 0),
             other => {
-                failed_sources.push(format!("{}: HTTP {}", display_url, other.as_u16()));
+                failures.record(
+                    &display_url,
+                    InstallerError::BadResponse(format!("HTTP {}", other.as_u16())),
+                );
                 continue;
             }
         };
@@ -494,7 +499,7 @@ async fn run_download(
             if matches!(err, InstallerError::IntegrityMismatch(_)) {
                 let _ = fs::remove_file(&part_path);
             }
-            failed_sources.push(format!("{}: {err}", display_url));
+            failures.record(&display_url, err);
             continue;
         }
 
@@ -510,18 +515,21 @@ async fn run_download(
                     size_bytes: entry.size_bytes,
                     sha256: sha,
                     resumed_from_bytes: actual_resumed,
-                    failed_sources,
+                    failed_sources: failures.messages,
                 });
             }
             Err(InstallerError::Cancelled) => return Err(InstallerError::Cancelled),
             Err(err) => {
                 let _ = retry_transient_fs(|| fs::remove_file(&part_path));
-                failed_sources.push(format!("{}: {err}", display_url));
+                failures.record(&display_url, err);
             }
         }
     }
 
-    Err(InstallerError::AllSourcesFailed(failed_sources.join("；")))
+    Err(InstallerError::AllSourcesFailed {
+        detail: failures.messages.join("；"),
+        last: failures.last,
+    })
 }
 
 /// Offline local package import (ZERO network): enforces size ceiling, streams copy while
@@ -561,6 +569,19 @@ pub fn import_local_package_with_limit(
         max_bytes,
         &CancellationToken::new(),
     )
+}
+
+#[derive(Default)]
+struct SourceFailures {
+    messages: Vec<String>,
+    last: Option<Box<InstallerError>>,
+}
+
+impl SourceFailures {
+    fn record(&mut self, origin: &str, error: InstallerError) {
+        self.messages.push(format!("{origin}: {error}"));
+        self.last = Some(Box::new(error));
+    }
 }
 
 fn check_cancelled(cancel: &CancellationToken) -> Result<()> {

@@ -55,7 +55,7 @@ pub enum UninstallFault {
     AfterRecordRemovalBeforeMarkerCleanup,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum UninstallTier {
     L1AppBody,
@@ -64,7 +64,7 @@ pub enum UninstallTier {
     L4UserDataAndChats,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstallSelection {
     pub include_l2_tool_state: bool,
@@ -93,7 +93,7 @@ impl UninstallSelection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstallPlanItem {
     pub tier: UninstallTier,
@@ -103,7 +103,7 @@ pub struct UninstallPlanItem {
     pub will_remove: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstallPlan {
     pub install_id: String,
@@ -133,7 +133,7 @@ pub struct UninstallPlan {
     pub plan_digest: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UninstallExecutionReport {
     pub install_id: String,
@@ -798,7 +798,7 @@ pub fn execute_uninstall_plan_with_hooks(
             });
         }
         if existing.install_id != plan.install_id {
-            return Err(InstallerError::PreconditionFailed(
+            return Err(InstallerError::ManualReviewRequired(
                 "目标目录存在其他应用的未完成卸载事务，已拒绝继续。".into(),
             ));
         }
@@ -855,7 +855,7 @@ pub fn execute_uninstall_plan_with_hooks(
     // P1-4: Block on ANY unresolved OR unfinalized terminal WAL journal and pending `dir-publish.json`!
     let pending = discover_pending_journals_readonly(lock.install_state_dir())?;
     if let Some(jrn) = pending.iter().find(|j| j.is_blocking()) {
-        return Err(InstallerError::PreconditionFailed(format!(
+        return Err(InstallerError::ManualReviewRequired(format!(
             "目标目录存在尚未完成恢复或收尾的事务 {}（{:?}），请先完成恢复/收尾后再卸载。",
             jrn.tx_id, jrn.state
         )));

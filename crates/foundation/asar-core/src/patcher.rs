@@ -151,6 +151,8 @@ impl AsarPayload {
 #[derive(Debug, Default, Clone)]
 pub struct AsarPatchSpec {
     pub source_header_sha256: Option<String>,
+    /// A rule selected by whole-file digest can only be applied to that exact input.
+    pub source_archive_sha256: Option<String>,
     pub replacements: HashMap<String, AsarPayload>,
     pub insertions: BTreeMap<String, AsarPayload>,
 }
@@ -330,6 +332,13 @@ fn repack(
         return Err(AsarError::ValidationFailed(
             "ASAR header changed since planning".into(),
         ));
+    }
+    if let Some(expected) = &spec.source_archive_sha256 {
+        if !expected.eq_ignore_ascii_case(&source.archive_sha256()?) {
+            return Err(AsarError::ValidationFailed(
+                "ASAR digest changed since planning".into(),
+            ));
+        }
     }
     let mut header = source.header.clone();
     for path in spec.replacements.keys() {

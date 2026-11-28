@@ -41,7 +41,7 @@ const LAUNCHER_PE_SECTIONS: [&[u8; 8]; 2] = [b".ccalnch", b".camlnch"];
 /// binaries are 100+ MiB, whereas lightweight native wrappers are < 2 MiB).
 const MAX_WRAPPER_FALLBACK_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexPortableLaunchSpec {
     pub install_root: PathBuf,

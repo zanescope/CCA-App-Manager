@@ -38,7 +38,7 @@ pub enum AsarError {
 
 pub type Result<T> = std::result::Result<T, AsarError>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AsarSummary {
     pub path: String,

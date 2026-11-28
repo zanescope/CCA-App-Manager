@@ -14,14 +14,14 @@ use tx_engine::sha256_hex;
 
 use crate::{InstallerError, Result};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum CatalogAppKind {
     Desktop,
     Cli,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum InstallerKind {
     PortableZip,
@@ -71,7 +71,7 @@ pub struct CatalogManifest {
 }
 
 /// Separate trust evidence for the catalog manifest itself (independent from download mirrors).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ManifestProvenance {
     /// Manifest bytes matched an independently pinned SHA-256 digest (e.g., build-time flavor or user pin).

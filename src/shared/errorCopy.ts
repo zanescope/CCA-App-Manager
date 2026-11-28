@@ -8,21 +8,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-export type FailureCode =
-  | "process_running"
-  | "operation_busy"
-  | "operation_cancelled"
-  | "install_id_conflict"
-  | "l4_confirmation_required"
-  | "manual_review_required"
-  | "signature_failed"
-  | "integrity_mismatch"
-  | "unsafe_path"
-  | "permission"
-  | "timeout"
-  | "network"
-  | "precondition_failed"
-  | "unknown";
+import type { ErrorCode } from "./ipc/generated";
+
+export type FailureCode = ErrorCode;
 
 export interface FailureSurface {
   code: FailureCode;
@@ -55,6 +43,11 @@ const NON_RECOVERABLE_BY_RETRY = new Set<FailureCode>([
 
 const KNOWN_FAILURE_CODES = new Set<FailureCode>(Object.keys(FAILURE_COPY) as FailureCode[]);
 
+function readFailureCode(value: unknown): FailureCode | null {
+  if (typeof value !== "string") return null;
+  return KNOWN_FAILURE_CODES.has(value as FailureCode) ? value as FailureCode : "unknown";
+}
+
 function extractStructuredError(cause: unknown): { code: FailureCode | null; raw: string } {
   if (typeof cause === "string") {
     const trimmed = cause.trim();
@@ -62,10 +55,7 @@ function extractStructuredError(cause: unknown): { code: FailureCode | null; raw
       try {
         const parsed = JSON.parse(trimmed) as { code?: unknown; message?: unknown };
         if (typeof parsed.message === "string") {
-          const code =
-            typeof parsed.code === "string" && KNOWN_FAILURE_CODES.has(parsed.code as FailureCode)
-              ? (parsed.code as FailureCode)
-              : null;
+          const code = readFailureCode(parsed.code);
           return { code, raw: parsed.message.trim() };
         }
       } catch {
@@ -74,15 +64,9 @@ function extractStructuredError(cause: unknown): { code: FailureCode | null; raw
     }
     return { code: null, raw: trimmed };
   }
-  if (cause instanceof Error) {
-    return { code: null, raw: cause.message.trim() };
-  }
   if (cause && typeof cause === "object") {
     const obj = cause as { code?: unknown; message?: unknown };
-    const code =
-      typeof obj.code === "string" && KNOWN_FAILURE_CODES.has(obj.code as FailureCode)
-        ? (obj.code as FailureCode)
-        : null;
+    const code = readFailureCode(obj.code);
     if (typeof obj.message === "string") {
       return { code, raw: obj.message.trim() };
     }
@@ -96,22 +80,20 @@ function extractStructuredError(cause: unknown): { code: FailureCode | null; raw
  * structured backend error codes are preserved and objects NEVER stringify as `[object Object]`.
  */
 export function serializeErrorForBanner(cause: unknown): string {
-  if (cause && typeof cause === "object" && !(cause instanceof Error)) {
+  if (cause && typeof cause === "object") {
     const obj = cause as { code?: unknown; message?: unknown };
     if (typeof obj.message === "string") {
-      if (typeof obj.code === "string" && KNOWN_FAILURE_CODES.has(obj.code as FailureCode)) {
-        return JSON.stringify({ code: obj.code, message: obj.message });
+      const code = readFailureCode(obj.code);
+      if (code !== null) {
+        return JSON.stringify({ code, message: obj.message });
       }
-      return obj.message.trim();
+      return obj.message.trim() || (cause instanceof Error ? cause.name : "");
     }
     try {
       return JSON.stringify(cause);
     } catch {
       return String(cause);
     }
-  }
-  if (cause instanceof Error) {
-    return cause.message.trim() || cause.name;
   }
   return String(cause ?? "").trim();
 }
@@ -120,6 +102,7 @@ export function formatFailureBanner(actionPrefix: string, cause: unknown): strin
   return `${actionPrefix}：${serializeErrorForBanner(cause)}`;
 }
 
+/** Compatibility for legacy plain text. Structured IPC responses carry their own code. */
 export function classifyFailureCode(raw: string): FailureCode {
   const lower = raw.toLowerCase();
   if (

@@ -22,10 +22,14 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 workbench = { path = "../crates/workbench" }
-chrono.workspace = true
 tauri = { version = "2", features = [] }
 
 [dev-dependencies]
+tempfile = "3"
+chrono.workspace = true
+ts-rs.workspace = true
+syn = { version = "2", features = ["full", "visit"] }
+heck = "0.5"
 asar-core = { path = "../crates/foundation/asar-core" }
 installer = { path = "../crates/engines/installer" }
 serde_json.workspace = true

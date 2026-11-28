@@ -14,6 +14,8 @@ pub mod hash;
 pub mod journal;
 pub mod process_capture;
 mod scratch;
+mod tx_id;
+pub use tx_id::next_tx_id;
 pub mod shared_state;
 pub use scratch::LockedScratch;
 

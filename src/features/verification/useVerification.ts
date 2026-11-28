@@ -37,9 +37,7 @@ export function useVerification({
   const [checking, setChecking] = useState(false);
   const [allowSameOriginRedirects, setAllowSameOriginRedirects] = useState(false);
   const [verifyReport, setVerifyReport] = useState<ModelsCheckReport | null>(null);
-  // Track request sequence, error ownership, and active credential generation digest via
-  // `useState` with a plain object initial value so the hook works identically under both
-  // React 19 and minimal `useState`-only test harnesses without retaining plaintext secrets.
+  // Keep one tracker per mount. Only the credential fingerprint outlives the request.
   const [tracker] = useState<{
     requestSeq: number;
     lastVerifyError: string | null;

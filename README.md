@@ -24,6 +24,7 @@
 - **通用基础设施（`crates/foundation`）**：
   - [tx-engine](crates/foundation/tx-engine)：跨进程路径锁、Windows 文件锁重试、原子替换、通用事务日志与审计数据结构；
   - [asar-core](crates/foundation/asar-core)：Electron ASAR 解析与重包、分块 SHA-256 完整性计算、可执行文件摘要同步与测试辅助工具；
+  - [privacy-redact](crates/foundation/privacy-redact)：文本和 URL 脱敏、凭据遮蔽与内存清零；
   - [i18n-pack](crates/foundation/i18n-pack)：内置离线词库、外部词库清单校验与质量检查规则。
 - **核心能力引擎（`crates/engines`）**：
   - [electron-state](crates/engines/electron-state)：Electron 应用的七种状态基线识别、版本化备份集与受保护的补丁/还原事务；
@@ -38,6 +39,7 @@
 ```bash
 npm ci
 npm run build
+npm run test:privacy
 cargo test --workspace --locked
 cargo check --workspace --all-targets --locked
 npm run tauri:dev

@@ -1183,7 +1183,7 @@ fn p1_1_first_install_refuses_unmanaged_non_empty_directory_and_wrong_app_upgrad
     .unwrap_err();
     assert!(matches!(
         wrong_app_err,
-        InstallerError::PreconditionFailed(_)
+        InstallerError::InstallIdConflict(_)
     ));
     assert_eq!(
         get_managed_install(&shared, "app-a-id")
@@ -1563,7 +1563,10 @@ fn p1_4_and_p1_5_unfinalized_terminal_wal_blocked_and_stale_uninstall_plan_rejec
         DirPublishFault::None,
     )
     .unwrap_err();
-    assert!(matches!(upg_blocked, InstallerError::PreconditionFailed(_)));
+    assert!(matches!(
+        upg_blocked,
+        InstallerError::ManualReviewRequired(_)
+    ));
 
     let rec_v2 = get_managed_install(&shared, "app-1").unwrap().unwrap();
     let fresh_plan_v2 = build_uninstall_plan(&shared, &rec_v2, &sel, &[], &[]).unwrap();
@@ -1580,7 +1583,7 @@ fn p1_4_and_p1_5_unfinalized_terminal_wal_blocked_and_stale_uninstall_plan_rejec
     .unwrap_err();
     assert!(matches!(
         uninst_blocked,
-        InstallerError::PreconditionFailed(_)
+        InstallerError::ManualReviewRequired(_)
     ));
 
     let _ = fs::remove_dir_all(&dir);
@@ -2474,10 +2477,7 @@ fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
         &audit,
     )
     .unwrap_err();
-    assert!(matches!(
-        move_dir_err,
-        InstallerError::PreconditionFailed(_)
-    ));
+    assert!(matches!(move_dir_err, InstallerError::InstallIdConflict(_)));
     assert_eq!(fs::read(dir_b.join("codex.exe")).unwrap(), v1_bytes);
 
     fs::write(dir_a.join("other.exe"), v1_bytes).unwrap();
@@ -2502,7 +2502,7 @@ fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
     .unwrap_err();
     assert!(matches!(
         rename_bin_err,
-        InstallerError::PreconditionFailed(_)
+        InstallerError::InstallIdConflict(_)
     ));
     assert_eq!(fs::read(dir_a.join("other.exe")).unwrap(), v1_bytes);
 
@@ -3104,7 +3104,7 @@ fn registry_lock_upsert_and_publish_recovery_reject_cross_root_install_id_rebind
     bad_rebind.install_root = dest_b.clone();
     bad_rebind.version = "2.0.0".into();
     let upsert_err = installer::upsert_managed_install(&shared, bad_rebind).unwrap_err();
-    assert!(matches!(upsert_err, InstallerError::PreconditionFailed(_)));
+    assert!(matches!(upsert_err, InstallerError::InstallIdConflict(_)));
     assert_eq!(
         get_managed_install(&shared, "shared-engine-id")
             .unwrap()
@@ -3118,7 +3118,7 @@ fn registry_lock_upsert_and_publish_recovery_reject_cross_root_install_id_rebind
         .try_acquire_lock(&dest_b, "community", "rec-b", "recover-publish")
         .unwrap();
     let rec_err = recover_interrupted_dir_publish_under_lock(&shared, &b_lock, &audit).unwrap_err();
-    assert!(matches!(rec_err, InstallerError::PreconditionFailed(_)));
+    assert!(matches!(rec_err, InstallerError::InstallIdConflict(_)));
     assert_eq!(
         list_managed_installs(&shared).unwrap(),
         vec![rec_a],

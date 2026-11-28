@@ -109,8 +109,10 @@ impl AuditStore {
         &self.log_path
     }
 
-    pub fn try_push(&self, record: AuditRecord) -> Result<(), String> {
-        self.append_idempotent(record)
+    pub fn try_push(&self, mut record: AuditRecord) -> Result<(), crate::WorkbenchError> {
+        sanitize_record(&mut record);
+        self.persist(&record)
+            .map_err(|e| crate::WorkbenchError::from(e).context("persist audit log failed"))
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -245,11 +247,14 @@ impl AuditStore {
         .map_err(|e| e.to_string())
     }
 
-    pub fn list(&self) -> Result<Vec<AuditRecord>, String> {
+    pub fn list(&self) -> Result<Vec<AuditRecord>, crate::WorkbenchError> {
         self.list_with_privacy(false)
     }
 
-    pub fn list_with_privacy(&self, privacy_mode: bool) -> Result<Vec<AuditRecord>, String> {
+    pub fn list_with_privacy(
+        &self,
+        privacy_mode: bool,
+    ) -> Result<Vec<AuditRecord>, crate::WorkbenchError> {
         self.project(Some(MAX_DISPLAY_RECORDS), privacy_mode)
     }
 
@@ -257,8 +262,8 @@ impl AuditStore {
         &self,
         limit: Option<usize>,
         privacy_mode: bool,
-    ) -> Result<Vec<AuditRecord>, String> {
-        let mut records = self.read_records(limit).map_err(|e| e.to_string())?;
+    ) -> Result<Vec<AuditRecord>, crate::WorkbenchError> {
+        let mut records = self.read_records(limit)?;
         if privacy_mode {
             for rec in &mut records {
                 redact_audit_record(rec);
@@ -267,8 +272,8 @@ impl AuditStore {
         Ok(records)
     }
 
-    pub fn export_json(&self, privacy_mode: bool) -> Result<String, String> {
-        serde_json::to_string_pretty(&self.project(None, privacy_mode)?).map_err(|e| e.to_string())
+    pub fn export_json(&self, privacy_mode: bool) -> Result<String, crate::WorkbenchError> {
+        serde_json::to_string_pretty(&self.project(None, privacy_mode)?).map_err(Into::into)
     }
 
     fn active_writer(&self) -> io::Result<File> {
@@ -413,10 +418,8 @@ fn write_event(file: &mut File, record: &AuditRecord) -> io::Result<()> {
 }
 
 impl AuditSink for AuditStore {
-    fn append_idempotent(&self, mut record: AuditRecord) -> Result<(), String> {
-        sanitize_record(&mut record);
-        self.persist(&record)
-            .map_err(|e| format!("persist audit log failed: {e}"))
+    fn append_idempotent(&self, record: AuditRecord) -> Result<(), String> {
+        self.try_push(record).map_err(|e| e.to_string())
     }
 }
 
@@ -476,7 +479,7 @@ mod tests {
         struct ExitAfterSync(AuditStore);
         impl AuditSink for ExitAfterSync {
             fn append_idempotent(&self, record: AuditRecord) -> Result<(), String> {
-                self.0.try_push(record)?;
+                self.0.try_push(record).map_err(|e| e.to_string())?;
                 // Exit while the kernel lock is still held, before audit_committed is saved.
                 std::process::exit(73);
             }

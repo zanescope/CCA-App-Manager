@@ -204,7 +204,8 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
             &stopped,
         )
         .unwrap_err();
-    assert!(err_unauth.contains("白名单"));
+    assert_eq!(err_unauth.code, crate::ErrorCode::UnsafePath);
+    assert!(err_unauth.message.contains("白名单"));
 
     // Authorize app_root.
     coord
@@ -221,7 +222,8 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
     let probe_error = coord
         .execute_guarded_versioned_backup("claude", &target.primary_asar, &sig, &FailedProbe)
         .unwrap_err();
-    assert!(probe_error.contains("进程枚举失败"));
+    assert_eq!(probe_error.code, crate::ErrorCode::Unknown);
+    assert!(probe_error.message.contains("进程枚举失败"));
     assert!(!coord.has_compatible_backup(&target, &sig).unwrap());
     assert!(coord
         .execute_guarded_versioned_backup("codex", &target.primary_asar, &sig, &stopped)
@@ -231,8 +233,9 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
     let err_proc = coord
         .execute_guarded_patch(&target, &spec, None, &[], "tx-proc", "nope", &sig, &running)
         .unwrap_err();
-    assert!(err_proc.contains("Claude.exe"));
-    assert!(err_proc.contains("cowork-svc.exe"));
+    assert_eq!(err_proc.code, crate::ErrorCode::ProcessRunning);
+    assert!(err_proc.message.contains("Claude.exe"));
+    assert!(err_proc.message.contains("cowork-svc.exe"));
     assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
 
     // 3. Simulate crash mid-COMMITTING while client stopped.
@@ -249,7 +252,7 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
         )
     })
     .unwrap_err();
-    assert!(crash_err.contains("MidCommittingAfter(1)"));
+    assert!(crash_err.message.contains("MidCommittingAfter(1)"));
 
     // 4. Phase A read-only discovery sees COMMITTING without mutating anything!
     // A damaged or missing ASAR can leave only the independently detected install root on restart.
@@ -275,7 +278,7 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
     let rec_blocked = coord
         .recover_pending("claude", &app_root, "tx-crash-1", &running)
         .unwrap_err();
-    assert!(rec_blocked.contains("Claude.exe"));
+    assert!(rec_blocked.message.contains("Claude.exe"));
 
     // 6. Client exits -> guarded recovery rolls back cleanly & persists 1 audit record!
     let rec_ok = coord
@@ -324,13 +327,13 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
     let blk_err = coord_custom
         .recover_pending("claude", &app_root, "tx-cross-blk", &stopped)
         .unwrap_err();
-    assert!(blk_err.contains("受阻态"));
+    assert!(blk_err.message.contains("受阻态"));
 
     // Even UI backup MUST be blocked while RECOVERY_BLOCKED_EXTERNAL_CHANGE exists!
     let backup_blk = coord_custom
         .execute_guarded_versioned_backup("claude", &target.primary_asar, &sig, &stopped)
         .unwrap_err();
-    assert!(backup_blk.contains("tx-cross-blk"));
+    assert!(backup_blk.message.contains("tx-cross-blk"));
 
     // Explicit manual resolution transitions journal -> ResolvedManually and unblocks!
     let resolved = coord_custom
@@ -394,6 +397,7 @@ fn backup_uses_the_detected_root_for_nested_installs() {
                 &StaticProbe(vec![])
             )
             .unwrap_err()
+            .message
             .contains("仅供读取"));
         assert!(coord
             .path_guard
@@ -549,7 +553,7 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
             &stopped,
         )
         .unwrap_err();
-    assert!(err_unverified.contains("不兼容"));
+    assert!(err_unverified.message.contains("不兼容"));
     assert_eq!(
         v2_snap_before,
         snapshot_dir_sha256(&app_root, false).unwrap()
@@ -563,7 +567,7 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
             &stopped,
         )
         .unwrap_err();
-    assert!(err_official.contains("不兼容"));
+    assert!(err_official.message.contains("不兼容"));
     assert_eq!(
         v2_snap_before,
         snapshot_dir_sha256(&app_root, false).unwrap()
@@ -582,7 +586,7 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
                 &stopped,
             )
             .unwrap_err();
-        assert!(err.contains("UnverifiedVersionChange"));
+        assert!(err.message.contains("UnverifiedVersionChange"));
     }
     assert!(coord
         .execute_guarded_versioned_backup(
@@ -592,6 +596,7 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
             &stopped
         )
         .unwrap_err()
+        .message
         .contains("UnverifiedVersionChange"));
     let audit = coord.audit_store.list().unwrap();
     for action in ["backup-refused", "restore-refused"] {
@@ -658,7 +663,7 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
             &stopped,
         )
         .unwrap_err();
-    assert!(err_legacy.contains("backup") || err_legacy.contains("missing"));
+    assert!(err_legacy.message.contains("backup") || err_legacy.message.contains("missing"));
     assert_eq!(
         legacy_snap_before,
         snapshot_dir_sha256(&legacy_only_root, false).unwrap()

@@ -6,6 +6,8 @@ license.workspace = true
 description = "Read-only API endpoint and model verification engine (L0-L3) with strict redirect and response validation."
 
 [dependencies]
+privacy-redact = { path = "../../foundation/privacy-redact" }
+ts-rs.workspace = true
 http-transport = { path = "../../foundation/http-transport" }
 reqwest.workspace = true
 serde.workspace = true

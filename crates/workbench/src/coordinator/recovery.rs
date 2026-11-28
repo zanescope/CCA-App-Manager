@@ -8,7 +8,7 @@ impl OperationCoordinator {
         app: &str,
         tx_id: &str,
         path: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         if self.path_guard.validate_allowed(path).is_ok() {
             return Ok(());
         }
@@ -27,20 +27,20 @@ impl OperationCoordinator {
                 }
             }
         }
-        Err(format!(
-            "恢复路径不在已授权白名单或受信任状态路径内，已拒绝操作: {}",
-            path.display()
+        Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            format!(
+                "恢复路径不在已授权白名单或受信任状态路径内，已拒绝操作: {}",
+                path.display()
+            ),
         ))
     }
     /// Phase A: strictly read-only discovery of any unresolved or unfinalized journals
     /// for `install_root`. Performs ZERO disk writes.
-    pub fn discover_pending(&self, install_root: &Path) -> Result<Vec<TxJournal>, String> {
+    pub fn discover_pending(&self, install_root: &Path) -> Result<Vec<TxJournal>, WorkbenchError> {
         self.path_guard.install_root(install_root)?;
-        let (_, state_dir) = self
-            .shared_state
-            .install_dir_for(install_root)
-            .map_err(|e| e.to_string())?;
-        discover_pending_journals_readonly(&state_dir).map_err(|e| e.to_string())
+        let (_, state_dir) = self.shared_state.install_dir_for(install_root)?;
+        discover_pending_journals_readonly(&state_dir).map_err(WorkbenchError::from)
     }
     /// Phase B: Guarded crash recovery under `TargetLock` -> lock-inner re-read -> `PathGuard` -> `ProcessGuard`.
     pub fn recover_pending(
@@ -49,10 +49,13 @@ impl OperationCoordinator {
         install_root: &Path,
         tx_id: &str,
         probe: &dyn ProcessProbe,
-    ) -> Result<RecoveryOutcome, String> {
+    ) -> Result<RecoveryOutcome, WorkbenchError> {
         let expected_app = self.path_guard.writable_app(install_root)?;
         if app != expected_app {
-            return Err("请求的应用与已扫描的安装目录不匹配。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "请求的应用与已扫描的安装目录不匹配。",
+            ));
         }
         let phase_guard =
             self.operation_tracker
@@ -62,10 +65,13 @@ impl OperationCoordinator {
             self.acquire_install_and_shared_locks(&expected_app, install_root, tx_id, "recover")?;
         self.check_and_reconcile_shared_codex_claim(&locks, Some(tx_id), Some(probe))?;
         let lock = &locks.install;
-        let journal = load_journal_under_lock(lock, tx_id).map_err(|err| err.to_string())?;
+        let journal = load_journal_under_lock(lock, tx_id)?;
         if !journal.state.is_terminal() && journal.state != TxState::RecoveryBlockedExternalChange {
             if journal.app != expected_app {
-                return Err("事务记录的应用与安装目录不匹配。".into());
+                return Err(WorkbenchError::new(
+                    ErrorCode::PreconditionFailed,
+                    "事务记录的应用与安装目录不匹配。",
+                ));
             }
             let report = check_app_processes_for_target_with_probe(
                 &journal.app,
@@ -73,16 +79,16 @@ impl OperationCoordinator {
                 None,
                 probe,
             );
-            if report.blocking {
-                return Err(report.guidance);
+            if let Some(blocked) = report.into_blocking_error() {
+                return Err(blocked);
             }
         }
 
         phase_guard.transition(OperationPhase::Committing)?;
         let outcome = recover_journal_under_lock(lock, tx_id, &self.audit_store, &|p| {
             self.validate_recovery_path(&expected_app, tx_id, p)
-        })
-        .map_err(|e| e.to_string())?;
+                .map_err(|err| err.to_string())
+        })?;
         phase_guard.transition(OperationPhase::Finishing)?;
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         Ok(outcome)
@@ -93,7 +99,7 @@ impl OperationCoordinator {
         install_root: &Path,
         tx_id: &str,
         resolution_note: &str,
-    ) -> Result<TxJournal, String> {
+    ) -> Result<TxJournal, WorkbenchError> {
         let expected_app = self.path_guard.writable_app(install_root)?;
         let phase_guard =
             self.operation_tracker
@@ -112,8 +118,7 @@ impl OperationCoordinator {
             tx_id,
             resolution_note,
             &self.audit_store,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         phase_guard.transition(OperationPhase::Finishing)?;
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         Ok(journal)

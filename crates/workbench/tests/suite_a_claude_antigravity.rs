@@ -135,7 +135,8 @@ fn m22_claude_dual_asar_golden_roundtrip_blocks_cowork_svc_and_recovers_crash() 
             &cowork_only,
         )
         .unwrap_err();
-    assert!(err.contains("cowork-svc.exe"), "got: {err}");
+    assert_eq!(err.code, workbench::ErrorCode::ProcessRunning);
+    assert!(err.message.contains("cowork-svc.exe"), "got: {err}");
     assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
 
     // 2. Crash mid-commit after primary_asar swap, BEFORE secondary_asar & Claude.exe swap!
@@ -149,7 +150,7 @@ fn m22_claude_dual_asar_golden_roundtrip_blocks_cowork_svc_and_recovers_crash() 
         )
     })
     .unwrap_err();
-    assert!(crash.contains("MidCommittingAfter(1)"));
+    assert!(crash.message.contains("MidCommittingAfter(1)"));
 
     let pending = coord.discover_pending(&app_root).unwrap();
     assert_eq!(pending.len(), 1);
@@ -270,6 +271,103 @@ fn build_antigravity_fixture(root: &Path) -> (InstallTargetFiles, PathBuf) {
 }
 
 #[test]
+fn version_pinned_preload_uses_verified_override_and_survives_relocalization() {
+    use i18n_pack::{builtin_pack, PackLocale, PreloadAnchor, TargetApp};
+
+    let base = temp_case_dir("version_pinned_entry");
+    let app = base.join("app");
+    let (target, _) = build_antigravity_fixture(&app);
+    let mut builder = AsarFixtureBuilder::new();
+    builder
+        .add_text(
+            "package.json",
+            r#"{"name":"antigravity","version":"0.9.1","main":"main.js"}"#,
+        )
+        .add_text(
+            "main.js",
+            "new (require('electron').BrowserWindow)({webPreferences:{preload:dynamicEntry()}})",
+        )
+        .add_text("one/preload.js", "// other window\n")
+        .add_text("win/entry.cjs", "// primary window\n");
+    builder.write_to_disk(&target.primary_asar).unwrap();
+    let original = fs::read(&target.primary_asar).unwrap();
+    let dir = base.join("packs");
+    fs::create_dir_all(&dir).unwrap();
+    let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+    pack.preload_anchors.push(PreloadAnchor {
+        client_version: "0.9.1".into(),
+        asar_sha256: asar_core::sha256_hex(&original),
+        preload_entry_path: "win/entry.cjs".into(),
+    });
+    let bytes = serde_json::to_vec(&pack).unwrap();
+    fs::write(dir.join("pack.json"), &bytes).unwrap();
+    let manifest = serde_json::json!({"schemaVersion":1, "publishedAt":"2026-01-01",
+        "files":[{"app":"antigravity","locale":"zh-CN","filename":"pack.json",
+        "packVersion":pack.pack_version,"sha256":asar_core::sha256_hex(&bytes)}]});
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("state")),
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    );
+    coord
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+    coord.path_guard.allow_root(&dir).unwrap();
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+    let mut options = AntigravityLocalizeOptions {
+        override_pack_dir: Some(dir),
+        clear_caches: false,
+        ..Default::default()
+    };
+    let first = coord
+        .execute_guarded_antigravity_localize(&target, &options, "anchor-first", &sig, &stopped)
+        .unwrap();
+    assert_eq!(first.preload_entry_path, "win/entry.cjs");
+    assert_eq!(first.pack_source_kind, "verified-override");
+    let patched = fs::read(&target.primary_asar).unwrap();
+    assert_ne!(patched, original);
+    let again = coord
+        .execute_guarded_antigravity_localize(&target, &options, "anchor-again", &sig, &stopped)
+        .unwrap();
+    assert_eq!(again.preload_entry_path, first.preload_entry_path);
+    assert_eq!(fs::read(&target.primary_asar).unwrap(), patched);
+    options.brand_title_mode = BrandTitleMode::Hidden;
+    coord
+        .execute_guarded_antigravity_localize(&target, &options, "anchor-brand", &sig, &stopped)
+        .unwrap();
+    assert_ne!(fs::read(&target.primary_asar).unwrap(), patched);
+    let changed = parse_asar_file(&target.primary_asar).unwrap();
+    assert_eq!(
+        changed.read_entry_utf8("one/preload.js").unwrap(),
+        "// other window\n"
+    );
+    // Preserve the index and all embedded scripts, including the existing sentinel.
+    // A changed whole-file digest must still invalidate the recorded output.
+    let current = fs::read(&target.primary_asar).unwrap();
+    let mut foreign = current.clone();
+    foreign.extend_from_slice(b"changed after the previous commit");
+    fs::write(&target.primary_asar, &foreign).unwrap();
+    assert!(coord
+        .execute_guarded_antigravity_localize(&target, &options, "anchor-stale", &sig, &stopped)
+        .is_err());
+    assert_eq!(fs::read(&target.primary_asar).unwrap(), foreign);
+    fs::write(&target.primary_asar, current).unwrap();
+    coord
+        .execute_guarded_antigravity_restore(&target, "anchor-restore", false, None, &sig, &stopped)
+        .unwrap();
+    assert_eq!(fs::read(&target.primary_asar).unwrap(), original);
+}
+
+#[test]
 fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_cleanup() {
     let base = temp_case_dir("antigravity_golden");
     let app_root = base.join("Antigravity");
@@ -327,7 +425,8 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
             &running,
         )
         .unwrap_err();
-    assert!(proc_err.contains("Antigravity.exe"));
+    assert_eq!(proc_err.code, workbench::ErrorCode::ProcessRunning);
+    assert!(proc_err.message.contains("Antigravity.exe"));
     assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
 
     // 2. Crash mid-commit rolls back cleanly to exact initial bytes (caches untouched on crash!).
@@ -344,7 +443,7 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
         )
     })
     .unwrap_err();
-    assert!(crash_err.contains("MidCommittingAfter(1)"));
+    assert!(crash_err.message.contains("MidCommittingAfter(1)"));
     let rec = coord
         .recover_pending("antigravity", &app_root, "tx-ag-crash", &stopped)
         .unwrap();
@@ -871,7 +970,7 @@ fn m23_macos_antigravity_rejects_active_electron_framework_digest_slot_before_an
         )
         .unwrap_err();
     assert!(
-        err.contains("IntegrityDictionaryDigestSlot") || err.contains("纯 ASAR"),
+        err.message.contains("IntegrityDictionaryDigestSlot") || err.message.contains("纯 ASAR"),
         "expected pure-ASAR active Electron Framework digest rejection, got: {err}"
     );
     // ZERO disk mutations: app bundle, backups, and cache all remain 100% untouched!
@@ -1218,7 +1317,7 @@ fn m23_macos_antigravity_idempotent_relocalize_rejects_restored_active_framework
         )
         .unwrap_err();
     assert!(
-        err.contains("IntegrityDictionaryDigestSlot") || err.contains("纯 ASAR"),
+        err.message.contains("IntegrityDictionaryDigestSlot") || err.message.contains("纯 ASAR"),
         "idempotent relocalize must reject active Electron Framework slot, got: {err}"
     );
     assert!(
@@ -1324,7 +1423,7 @@ fn m23_macos_antigravity_without_plist_integrity_still_rejects_active_framework_
             )
             .unwrap_err();
         assert!(
-            err.contains("IntegrityDictionaryDigestSlot") || err.contains("纯 ASAR"),
+            err.message.contains("IntegrityDictionaryDigestSlot") || err.message.contains("纯 ASAR"),
             "initial localize without Info.plist ElectronAsarIntegrity must still reject active Framework slot, got: {err}"
         );
         assert_eq!(orig_snap, snapshot_dir_sha256(&ag_app, false).unwrap());
@@ -1406,7 +1505,7 @@ fn m23_macos_antigravity_without_plist_integrity_still_rejects_active_framework_
             )
             .unwrap_err();
         assert!(
-            err.contains("IntegrityDictionaryDigestSlot") || err.contains("纯 ASAR"),
+            err.message.contains("IntegrityDictionaryDigestSlot") || err.message.contains("纯 ASAR"),
             "idempotent relocalize without Info.plist ElectronAsarIntegrity must still reject active Framework slot, got: {err}"
         );
         assert!(cache_file.is_file());

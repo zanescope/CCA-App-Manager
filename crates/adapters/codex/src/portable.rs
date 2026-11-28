@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CodexError, Result};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexPortableCloneReport {
     pub source_root: String,

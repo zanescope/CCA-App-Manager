@@ -1,0 +1,285 @@
+//! Public command compatibility, checked through Tauri's production invoke handler.
+#[path = "support/ipc_contract.rs"]
+mod contract;
+
+use cca_app_manager_lib::{
+    audit_store::AuditStore, configure, coordinator::OperationCoordinator, path_guard::PathGuard,
+    process_guard::ProcessProbe, AppState, SharedStateRoot,
+};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{
+    get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+};
+use tauri::webview::InvokeRequest;
+use tauri::WebviewWindow;
+
+// Slice 1B public wire names. "?" means a caller may omit that key entirely.
+// Keep this independent of the generator: a Rust rename must break a real legacy invocation.
+const LEGACY: &[(&str, &str)] = &[
+    ("scan_all_apps", "manual? onDiscovery?"),
+    ("inspect_asar_summary", "asarPath"),
+    ("create_asar_backup", "app asarPath"),
+    ("restore_asar_backup", "app asarPath"),
+    ("prepare_codex_portable_copy", "sourceRoot destRoot?"),
+    (
+        "localize_codex",
+        "asarPath locale? forceLocaleOverride? patchConfigToml? overridePackDir?",
+    ),
+    ("restore_codex_localization", "asarPath"),
+    (
+        "resolve_codex_locale_conflict",
+        "installRoot resolutionNote",
+    ),
+    ("discover_pending_transactions", "installRoot"),
+    ("recover_pending_transaction", "app installRoot txId"),
+    (
+        "resolve_blocked_transaction",
+        "installRoot txId resolutionNote",
+    ),
+    (
+        "verify_endpoint_models",
+        "baseUrl apiKey protocol allowSameOriginRedirects?",
+    ),
+    ("get_audit_logs", "privacyMode?"),
+    ("export_audit_logs", "privacyMode"),
+    ("check_app_processes", "app"),
+    ("get_builtin_pack_summaries", ""),
+    ("list_managed_installations", ""),
+    (
+        "import_local_codex_archive",
+        "archivePath destRoot? expectedSha256? autoRelocalize? acceptUnverifiedUpgrade? locale?",
+    ),
+    ("preview_uninstall_plan", "installId selection"),
+    ("execute_uninstall_plan", "installId expectedPlan selection"),
+    ("get_operation_snapshot", ""),
+    ("cancel_operation", "operationId"),
+    (
+        "download_catalog_artifact",
+        "catalog manifestSha256 appId version platform",
+    ),
+    ("evaluate_quit_policy", "forceQuit? confirmClose?"),
+    ("plan_codex_portable_launch", "installRoot"),
+    ("launch_codex_portable", "installRoot"),
+    ("localize_claude", "asarPath locale? overridePackDir?"),
+    ("restore_claude_localization", "asarPath"),
+    (
+        "localize_antigravity",
+        "asarPath locale? brandTitleMode? overridePackDir? clearCaches?",
+    ),
+    ("restore_antigravity_localization", "asarPath clearCaches?"),
+    ("get_config_health", ""),
+    ("collect_diagnostics", ""),
+];
+
+#[test]
+fn generated_types_and_command_signatures_match_the_checked_in_file() {
+    let checked_in = std::fs::read_to_string(contract::output_path())
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(
+        checked_in,
+        contract::generated(),
+        "Regenerate with cargo run -p cca-app-manager --example export_ipc"
+    );
+}
+
+struct Stopped;
+// Also catch an extra handler registered outside commands.rs or a removed production registration.
+fn registered_commands() -> BTreeSet<String> {
+    use syn::{punctuated::Punctuated, visit::Visit, Item, Macro, Token};
+    struct Registration(BTreeSet<String>);
+    impl<'ast> Visit<'ast> for Registration {
+        fn visit_macro(&mut self, node: &'ast Macro) {
+            if node
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .eq(["tauri", "generate_handler"])
+            {
+                let handlers = node
+                    .parse_body_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
+                    .unwrap();
+                for path in handlers {
+                    let name = path.segments.last().unwrap().ident.to_string();
+                    assert!(self.0.insert(name), "duplicate production handler");
+                }
+            }
+        }
+    }
+    let source = syn::parse_file(include_str!("../src/lib.rs")).unwrap();
+    let mut registered = Registration(BTreeSet::new());
+    let configure = source
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Item::Fn(f) if f.sig.ident == "configure" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    registered.visit_item_fn(configure);
+    registered.0
+}
+impl ProcessProbe for Stopped {
+    fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
+fn invoke(
+    view: &WebviewWindow<MockRuntime>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, Value> {
+    get_ipc_response(
+        view,
+        InvokeRequest {
+            cmd: name.into(),
+            callback: CallbackFn(1),
+            error: CallbackFn(2),
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
+            body: InvokeBody::Json(Value::Object(args.clone())),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        },
+    )
+    .map(|r| r.deserialize().unwrap())
+}
+
+fn legacy_value(name: &str, path: &Path) -> Value {
+    let selection = json!({"includeL2ToolState":false, "includeL3Caches":false,
+        "includeL4UserData":false, "confirmL4DataLoss":false});
+    match name {
+        "privacyMode" => json!(false),
+        "app" => json!("codex"),
+        "installRoot" | "asarPath" | "sourceRoot" | "archivePath" => json!(path),
+        // Errors from invalid catalog/protocol/IDs stop in the application, after argument decoding.
+        "selection" => selection,
+        "expectedPlan" => json!({
+            "installId":"missing", "appId":"codex", "version":"0", "artifactSha256":"",
+            "installUpdatedAt":"", "installMethod":"portable-zip", "installRoot":path,
+            "items":[], "preservedUserData":[], "pathEntriesToRemove":[], "pathEntriesKeptShared":[],
+            "totalRemoveBytes":0, "l4ConfirmationRequired":false,
+            "planDigest":"missing"
+        }),
+        _ => json!("missing"),
+    }
+}
+
+#[test]
+fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AppState {
+        coordinator: OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(temp.path().join("state")),
+            PathGuard::empty(),
+            AuditStore::open(temp.path().join("audit.jsonl")),
+            "community",
+        ),
+        process_probe: Box::new(Stopped),
+    };
+    let app = configure(mock_builder(), state)
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let signatures = contract::commands();
+    assert_eq!(registered_commands(), signatures.keys().cloned().collect());
+    let legacy_names = LEGACY
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        legacy_names,
+        signatures.keys().map(String::as_str).collect()
+    );
+
+    for &(name, keys) in LEGACY {
+        let expected: BTreeMap<_, _> = keys
+            .split_whitespace()
+            .map(|k| (k.trim_end_matches('?'), k.ends_with('?')))
+            .collect();
+        let declared: BTreeMap<_, _> = signatures[name]
+            .arguments
+            .iter()
+            .map(|k| (k.name.as_str(), k.optional))
+            .collect();
+        assert_eq!(expected, declared, "{name} changed its public keys");
+        let required: Map<_, _> = expected
+            .iter()
+            .filter(|(_, optional)| !**optional)
+            .map(|(&k, _)| (k.to_owned(), legacy_value(k, &temp.path().join("missing"))))
+            .collect();
+        // Valid argument envelopes must reach a real handler. Our missing target may legitimately
+        // produce a structured domain failure. A string "command not found"/"invalid args" cannot pass.
+        let mut safe = required.clone();
+        // A missing archive may still cause a lock or a recovery check at the default
+        // managed destination. Reject an unsupported locale before that destination is resolved.
+        if name == "import_local_codex_archive" {
+            safe.insert("locale".into(), json!("unsupported-fixture-locale"));
+        }
+        if let Err(e) = invoke(&view, name, &safe) {
+            assert!(
+                e["code"].is_string() && e["message"].is_string(),
+                "{name}: {e}"
+            );
+        }
+        if name == "execute_uninstall_plan" {
+            let old = &required["expectedPlan"];
+            let plan: workbench::UninstallPlan = serde_json::from_value(old.clone()).unwrap();
+            let current = serde_json::to_value(plan).unwrap();
+            for key in [
+                "effectiveSelection",
+                "filesAlreadyDeleted",
+                "resumingInterruptedTx",
+            ] {
+                assert!(
+                    old.get(key).is_none() && current.get(key).is_some(),
+                    "{key}"
+                );
+            }
+            // The entire selection may be omitted. A supplied object must still have all four
+            // Boolean fields. Nested enums also retain their exact serialized spellings.
+            for (field, invalid) in [
+                ("effectiveSelection", json!({"includeL2ToolState":true})),
+                (
+                    "items",
+                    json!([{"tier":"L1AppBody","path":"missing","description":"",
+                    "bytes":0,"willRemove":false}]),
+                ),
+            ] {
+                let mut body = required.clone();
+                body.get_mut("expectedPlan").unwrap()[field] = invalid;
+                assert_argument_error(invoke(&view, name, &body), name, "expectedPlan");
+            }
+        }
+        for (&key, &optional) in &expected {
+            let mut body = required.clone();
+            body.insert(key.to_string(), json!(37));
+            assert_argument_error(invoke(&view, name, &body), name, key);
+            if !optional {
+                body.remove(key);
+                assert_argument_error(invoke(&view, name, &body), name, key);
+            }
+        }
+    }
+}
+
+fn assert_argument_error(result: Result<Value, Value>, command: &str, key: &str) {
+    let err = result.expect_err("expected a Tauri argument decoding error");
+    let prefix = format!("invalid args `{key}` for command `{command}`:");
+    assert!(
+        err.as_str().is_some_and(|s| s.starts_with(&prefix)),
+        "{prefix} got {err}"
+    );
+}

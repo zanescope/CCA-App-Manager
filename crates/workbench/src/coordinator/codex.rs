@@ -22,7 +22,7 @@ impl Default for CodexLocalizeOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum CodexLocaleUpdateStatus {
     Applied,
@@ -31,7 +31,7 @@ pub enum CodexLocaleUpdateStatus {
     Disabled,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalizeResult {
     pub patch: VersionedPatchResult,
@@ -43,7 +43,7 @@ pub struct CodexLocalizeResult {
     pub locale_detail: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum CodexLocaleRevertStatus {
     Reverted,
@@ -52,7 +52,7 @@ pub enum CodexLocaleRevertStatus {
     NoPatchRecorded,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexRestoreResult {
     pub journal: TxJournal,
@@ -78,7 +78,7 @@ fn shared_claim_path(state_dir: &Path) -> PathBuf {
 impl OperationCoordinator {
     /// Deterministic cross-flavor persistent path for a Codex `config.toml`'s immutable
     /// first-write `LocaleFieldPatch` record (`<shared_state>/codex-locale/<sha256>.json`).
-    pub fn codex_locale_patch_path(&self, config_path: &Path) -> Result<PathBuf, String> {
+    pub fn codex_locale_patch_path(&self, config_path: &Path) -> Result<PathBuf, WorkbenchError> {
         let normalized_cfg = self.path_guard.validate_allowed(config_path)?;
         let mut key = normalized_cfg.to_string_lossy().replace('\\', "/");
         #[cfg(target_os = "windows")]
@@ -86,15 +86,14 @@ impl OperationCoordinator {
             key = key.to_ascii_lowercase();
         }
         let cfg_id = sha256_hex(key.as_bytes());
-        let base =
-            tx_engine::checked_path(self.shared_state.base_dir()).map_err(|e| e.to_string())?;
+        let base = tx_engine::checked_path(self.shared_state.base_dir())?;
         Ok(base.join("codex-locale").join(format!("{cfg_id}.json")))
     }
     pub(super) fn authorize_codex_external_files(
         &self,
         lock: &mut TargetLockGuard,
         app: &str,
-    ) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    ) -> Result<Option<(PathBuf, PathBuf)>, WorkbenchError> {
         if app != "codex" {
             return Ok(None);
         }
@@ -103,21 +102,24 @@ impl OperationCoordinator {
         };
         let cfg = self.path_guard.validate_allowed(raw_cfg)?;
         let patch_path = self.codex_locale_patch_path(&cfg)?;
-        lock.allow_external_file(&cfg).map_err(|e| e.to_string())?;
-        lock.allow_external_file(&patch_path)
-            .map_err(|e| e.to_string())?;
+        lock.allow_external_file(&cfg)?;
+        lock.allow_external_file(&patch_path)?;
         Ok(Some((cfg, patch_path)))
     }
     pub(super) fn read_utf8_with_sha_if_exists(
         path: &Path,
-    ) -> Result<Option<(String, String)>, String> {
-        if !path.try_exists().map_err(|e| e.to_string())? {
+    ) -> Result<Option<(String, String)>, WorkbenchError> {
+        if !path.try_exists()? {
             return Ok(None);
         }
-        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let bytes = fs::read(path)?;
         let sha = sha256_hex(&bytes);
-        let text = String::from_utf8(bytes)
-            .map_err(|_| format!("{} 不是有效的 UTF-8 文本文件，已拒绝修改。", path.display()))?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            WorkbenchError::precondition(format!(
+                "{} 不是有效的 UTF-8 文本文件，已拒绝修改。",
+                path.display()
+            ))
+        })?;
         Ok(Some((text, sha)))
     }
     /// Acquire the installation target lock FIRST and, for Codex operations sharing a
@@ -129,22 +131,17 @@ impl OperationCoordinator {
         install_root: &Path,
         tx_id: &str,
         operation: &str,
-    ) -> Result<GuardedTargetLocks, String> {
-        let mut install = self
-            .shared_state
-            .try_acquire_lock(install_root, &self.flavor_id, tx_id, operation)
-            .map_err(|e| e.to_string())?;
+    ) -> Result<GuardedTargetLocks, WorkbenchError> {
+        let mut install =
+            self.shared_state
+                .try_acquire_lock(install_root, &self.flavor_id, tx_id, operation)?;
         let codex_external_files = self.authorize_codex_external_files(&mut install, app)?;
         let codex_config = if let Some((ref cfg_path, ref patch_path)) = codex_external_files {
             if let Some(mut cfg_lock) =
                 self.try_acquire_codex_config_lock(install_root, cfg_path, tx_id, operation)?
             {
-                cfg_lock
-                    .allow_external_file(cfg_path)
-                    .map_err(|e| e.to_string())?;
-                cfg_lock
-                    .allow_external_file(patch_path)
-                    .map_err(|e| e.to_string())?;
+                cfg_lock.allow_external_file(cfg_path)?;
+                cfg_lock.allow_external_file(patch_path)?;
                 Some(cfg_lock)
             } else {
                 None
@@ -241,7 +238,7 @@ impl OperationCoordinator {
         allow_self_tx_id: Option<&str>,
         block_other_unresolved: bool,
         probe: Option<&dyn ProcessProbe>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, WorkbenchError> {
         self.reconcile_shared_codex_config_wal_for_root_under_lock(
             cfg_lock,
             None,
@@ -258,7 +255,7 @@ impl OperationCoordinator {
         allow_self_tx_id: Option<&str>,
         block_other_unresolved: bool,
         probe: Option<&dyn ProcessProbe>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, WorkbenchError> {
         // Protect terminal-but-unfinalized WAL audit/cleanup under `Finishing` quit gating
         // whenever terminal pending journals exist under the shared Codex config lock.
         let inspection =
@@ -275,15 +272,15 @@ impl OperationCoordinator {
                     Some(p) => {
                         let proc_report =
                             self.check_shared_codex_processes_with_probe(current_install_root, p);
-                        if proc_report.blocking {
-                            return Err(proc_report.guidance);
+                        if let Some(blocked) = proc_report.into_blocking_error() {
+                            return Err(blocked);
                         }
                     }
                     None => {
-                        return Err(format!(
+                        return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, format!(
                             "共享配置目录存在尚未恢复的语言配置卸载事务 {}（{:?}），请先完全退出 Codex 客户端并执行恢复或重试卸载。",
                             jrn.tx_id, jrn.state
-                        ));
+                        )));
                     }
                 }
                 // Enter point-of-no-return `Committing` quit protection BEFORE `recover_journal_under_lock`
@@ -296,15 +293,15 @@ impl OperationCoordinator {
                 let _ = tx_engine::fault_injection::with(CrashPoint::None, || {
                     recover_journal_under_lock(cfg_lock, &jrn.tx_id, &self.audit_store, &|p| {
                         self.validate_recovery_path("codex", &jrn.tx_id, p)
+                            .map_err(|err| err.to_string())
                     })
-                })
-                .map_err(|e| e.to_string())?;
+                })?;
                 recovered_any = true;
             } else if block_other_unresolved {
-                return Err(format!(
+                return Err(WorkbenchError::new(ErrorCode::ManualReviewRequired, format!(
                     "共享配置目录存在尚未解决的历史事务 {}（{:?}），已阻止读取或修改共享语言配置；请先完成恢复。",
                     jrn.tx_id, jrn.state
-                ));
+                )));
             }
         }
         Ok(recovered_any)
@@ -318,41 +315,48 @@ impl OperationCoordinator {
         locks: &GuardedTargetLocks,
         allow_self_tx_id: Option<&str>,
         probe: Option<&dyn ProcessProbe>,
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         if let Some(claim_state_dir) = locks.shared_claim_state_dir() {
             let claim_path = shared_claim_path(claim_state_dir);
-            if claim_path.try_exists().map_err(|e| e.to_string())? {
-                let raw = fs::read(&claim_path)
-                    .map_err(|e| format!("读取共享配置事务记录失败，已阻止写入：{e}"))?;
-                let claim: ActiveSharedTxClaim = serde_json::from_slice(&raw)
-                    .map_err(|e| format!("共享配置目录存在损坏的事务记录，已阻止写入：{e}"))?;
-                tx_engine::validate_id(&claim.owner_root_id).map_err(|e| e.to_string())?;
-                tx_engine::validate_id(&claim.tx_id).map_err(|e| e.to_string())?;
+            if claim_path.try_exists()? {
+                let raw = fs::read(&claim_path).map_err(|e| {
+                    WorkbenchError::from(e).context("读取共享配置事务记录失败，已阻止写入")
+                })?;
+                let claim: ActiveSharedTxClaim = serde_json::from_slice(&raw).map_err(|e| {
+                    WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        format!("共享配置目录存在损坏的事务记录，已阻止写入：{e}"),
+                    )
+                })?;
+                tx_engine::validate_id(&claim.owner_root_id)?;
+                tx_engine::validate_id(&claim.tx_id)?;
 
                 let same_owner = claim.owner_root_id == locks.install.root_id();
                 if !(same_owner && allow_self_tx_id == Some(claim.tx_id.as_str())) {
                     let owner_state = self.shared_state.base_dir().join(&claim.owner_root_id);
                     if let Some(owner_tx_dir) =
-                        tx_engine::existing_journal_dir(&owner_state, &claim.tx_id)
-                            .map_err(|e| e.to_string())?
+                        tx_engine::existing_journal_dir(&owner_state, &claim.tx_id)?
                     {
                         let owner_jrn_path = owner_tx_dir.join("tx-journal.json");
-                        if !owner_jrn_path.try_exists().map_err(|e| e.to_string())? {
-                            return Err(format!(
+                        if !owner_jrn_path.try_exists()? {
+                            return Err(WorkbenchError::new(ErrorCode::ManualReviewRequired, format!(
                             "另一 Codex 安装目录（{}）存在异常未完成的共享配置事务 {}（缺少事务日志），已阻止修改共享配置；请先对该安装目录执行恢复或人工处理。",
                             claim.owner_install_root, claim.tx_id
-                        ));
+                        )));
                         }
                         let jrn_raw = fs::read(&owner_jrn_path).map_err(|e| {
-                            format!(
-                                "无法读取关联安装目录的共享配置事务日志 {}，已阻止写入：{e}",
+                            WorkbenchError::from(e).context(format!(
+                                "无法读取关联安装目录的共享配置事务日志 {}，已阻止写入",
                                 claim.tx_id
-                            )
+                            ))
                         })?;
                         let journal: TxJournal = serde_json::from_slice(&jrn_raw).map_err(|e| {
-                            format!(
-                                "关联安装目录的共享配置事务日志 {} 已损坏，已阻止写入：{e}",
-                                claim.tx_id
+                            WorkbenchError::new(
+                                ErrorCode::ManualReviewRequired,
+                                format!(
+                                    "关联安装目录的共享配置事务日志 {} 已损坏，已阻止写入：{e}",
+                                    claim.tx_id
+                                ),
                             )
                         })?;
 
@@ -361,20 +365,19 @@ impl OperationCoordinator {
                         {
                             let _ = tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path));
                         } else if same_owner {
-                            return Err(format!(
+                            return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, format!(
                                 "当前安装目录存在尚未恢复或未收尾的共享配置事务 {}（{:?}），请先执行受控恢复。",
                                 claim.tx_id, journal.state
-                            ));
+                            )));
                         } else {
-                            return Err(format!(
+                            return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, format!(
                                 "另一 Codex 安装目录（{}）存在尚未恢复或未收尾的共享配置事务 {}（{:?}），已阻止修改共享配置；请先对该安装目录执行受控恢复。",
                                 claim.owner_install_root, claim.tx_id, journal.state
-                            ));
+                            )));
                         }
                     } else {
                         // The writer persisted its claim but never created the WAL.
-                        tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path))
-                            .map_err(|e| e.to_string())?;
+                        tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path))?;
                     }
                 }
             }
@@ -406,7 +409,7 @@ impl OperationCoordinator {
         locks: &GuardedTargetLocks,
         tx_id: &str,
         operation: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         let Some(claim_state_dir) = locks.shared_claim_state_dir() else {
             return Ok(());
         };
@@ -423,7 +426,7 @@ impl OperationCoordinator {
             &claim,
             &format!("claim-{tx_id}"),
         )
-        .map_err(|e| e.to_string())
+        .map_err(WorkbenchError::from)
     }
 
     pub(super) fn clear_shared_codex_claim_if_safe(&self, locks: &GuardedTargetLocks, tx_id: &str) {
@@ -458,21 +461,19 @@ impl OperationCoordinator {
         cfg_path: &Path,
         tx_id: &str,
         operation: &str,
-    ) -> Result<Option<TargetLockGuard>, String> {
+    ) -> Result<Option<TargetLockGuard>, WorkbenchError> {
         let Some(cfg_parent) = cfg_path.parent() else {
             return Ok(None);
         };
-        let (_, install_id) =
-            tx_engine::canonical_install_root_id(install_root).map_err(|e| e.to_string())?;
-        let (_, cfg_id) =
-            tx_engine::canonical_install_root_id(cfg_parent).map_err(|e| e.to_string())?;
+        let (_, install_id) = tx_engine::canonical_install_root_id(install_root)?;
+        let (_, cfg_id) = tx_engine::canonical_install_root_id(cfg_parent)?;
         if install_id == cfg_id {
             return Ok(None);
         }
         self.shared_state
             .try_acquire_lock(cfg_parent, &self.flavor_id, tx_id, operation)
             .map(Some)
-            .map_err(|e| e.to_string())
+            .map_err(WorkbenchError::from)
     }
     /// M2.1: Full guarded Codex Desktop localization transaction:
     /// `PathGuard` -> `TargetLock` -> lock-inner re-read -> `ProcessGuard` -> verified `i18n-pack`
@@ -486,9 +487,12 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<CodexLocalizeResult, String> {
+    ) -> Result<CodexLocalizeResult, WorkbenchError> {
         if target.app != "codex" {
-            return Err("execute_guarded_codex_localize 仅适用于 Codex 安装目标。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "execute_guarded_codex_localize 仅适用于 Codex 安装目标。",
+            ));
         }
         self.validate_target_paths(target)?;
         self.ensure_writable_installation(target)?;
@@ -507,7 +511,7 @@ impl OperationCoordinator {
             "localize",
         )?;
         let lock = &locks.install;
-        tx_engine::require_new_tx_id(lock, tx_id).map_err(|e| e.to_string())?;
+        tx_engine::require_new_tx_id(lock, tx_id)?;
         let external_codex_files = locks.codex_external_files.clone();
 
         // Lock-inner re-read & post-terminal finalization (under Finishing quit guard!),
@@ -524,9 +528,12 @@ impl OperationCoordinator {
                 self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
         }
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "存在未解决事务 {}（{:?}），已阻止 Codex 汉化；请先执行受控恢复。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "存在未解决事务 {}（{:?}），已阻止 Codex 汉化；请先执行受控恢复。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
 
@@ -536,8 +543,8 @@ impl OperationCoordinator {
             target.exe_path.as_deref(),
             probe,
         );
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
         }
 
         // Complete any interrupted portable directory publish (both M2.1 `portable-staging.json`
@@ -560,17 +567,15 @@ impl OperationCoordinator {
             options.override_pack_dir.as_deref(),
             TargetApp::Codex,
             options.locale,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
         phase_guard.checkpoint()?;
-        let scratch = electron_state::PatchScratch::planning(lock).map_err(|e| e.to_string())?;
+        let scratch = electron_state::PatchScratch::planning(lock)?;
         let plan = plan_codex_asar_file(
             &target.primary_asar,
             &pack,
             &asar_core::spooled_replacements(scratch.path()),
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
         // Plan semantic `toml_edit` `config.toml` update + immutable `LocaleFieldPatch` baseline,
         // binding exact pre-plan SHA-256 hashes to defeat any TOCTOU concurrent config edit!
@@ -586,10 +591,14 @@ impl OperationCoordinator {
                     Option<LocaleFieldPatch>,
                     Option<String>,
                 ) = if patch_path.is_file() {
-                    let raw = fs::read(&patch_path).map_err(|e| e.to_string())?;
+                    let raw = fs::read(&patch_path)?;
                     let sha = sha256_hex(&raw);
-                    let parsed = serde_json::from_slice(&raw)
-                        .map_err(|e| format!("解析既有 LocaleFieldPatch 失败: {e}"))?;
+                    let parsed = serde_json::from_slice(&raw).map_err(|e| {
+                        WorkbenchError::new(
+                            ErrorCode::ManualReviewRequired,
+                            format!("解析既有 LocaleFieldPatch 失败: {e}"),
+                        )
+                    })?;
                     (Some(parsed), Some(sha))
                 } else {
                     (None, None)
@@ -601,8 +610,7 @@ impl OperationCoordinator {
                     existing_patch.as_ref(),
                     options.locale.as_str(),
                     options.force_locale_override,
-                )
-                .map_err(|e| e.to_string())?
+                )?
                 {
                     LocaleApplyPlan::Apply {
                         new_config_bytes,
@@ -617,8 +625,7 @@ impl OperationCoordinator {
                             payload: Some(new_config_bytes.into()),
                         });
                         if let Some(patch_record) = patch_to_persist {
-                            let bytes = serde_json::to_vec_pretty(&patch_record)
-                                .map_err(|e| e.to_string())?;
+                            let bytes = serde_json::to_vec_pretty(&patch_record)?;
                             extra_expected_before
                                 .insert("codex_locale_patch".into(), current_patch_sha);
                             extra_writes.push(StagedFileWrite {
@@ -681,10 +688,12 @@ impl OperationCoordinator {
             let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
                 .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
             if classification.state == InstallBaselineState::PatchedByCca {
-                let active_backup = classification
-                    .active_backup
-                    .as_ref()
-                    .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
+                let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
+                    WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        "已汉化状态缺少活动 BackupSet",
+                    )
+                })?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
                     .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
                 let primary_sha = classification
@@ -798,9 +807,12 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<CodexRestoreResult, String> {
+    ) -> Result<CodexRestoreResult, WorkbenchError> {
         if target.app != "codex" {
-            return Err("execute_guarded_codex_restore 仅适用于 Codex 安装目标。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "execute_guarded_codex_restore 仅适用于 Codex 安装目标。",
+            ));
         }
         self.validate_target_paths(target)?;
         self.ensure_writable_installation(target)?;
@@ -826,9 +838,12 @@ impl OperationCoordinator {
                 self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
         }
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "存在未解决事务 {}（{:?}），已阻止 Codex 还原；请先执行受控恢复。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "存在未解决事务 {}（{:?}），已阻止 Codex 还原；请先执行受控恢复。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
 
@@ -838,8 +853,8 @@ impl OperationCoordinator {
             target.exe_path.as_deref(),
             probe,
         );
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
         }
 
         let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
@@ -862,17 +877,20 @@ impl OperationCoordinator {
             external_codex_files
         {
             if patch_path.is_file() {
-                let raw_patch = fs::read(&patch_path).map_err(|e| e.to_string())?;
+                let raw_patch = fs::read(&patch_path)?;
                 let patch_sha = sha256_hex(&raw_patch);
-                let existing_patch: LocaleFieldPatch = serde_json::from_slice(&raw_patch)
-                    .map_err(|e| format!("解析既有 LocaleFieldPatch 失败: {e}"))?;
+                let existing_patch: LocaleFieldPatch =
+                    serde_json::from_slice(&raw_patch).map_err(|e| {
+                        WorkbenchError::new(
+                            ErrorCode::ManualReviewRequired,
+                            format!("解析既有 LocaleFieldPatch 失败: {e}"),
+                        )
+                    })?;
                 let current_cfg = Self::read_utf8_with_sha_if_exists(&cfg_path)?;
                 let current_text = current_cfg.as_ref().map(|(t, _)| t.as_str());
                 let current_cfg_sha = current_cfg.as_ref().map(|(_, s)| s.clone());
 
-                match plan_revert_locale_override(current_text, &existing_patch)
-                    .map_err(|e| e.to_string())?
-                {
+                match plan_revert_locale_override(current_text, &existing_patch)? {
                     LocaleRevertPlan::RevertConfig {
                         new_config_bytes,
                         remove_patch_state,
@@ -989,8 +1007,8 @@ impl OperationCoordinator {
         &self,
         install_root: &Path,
         resolution_note: &str,
-    ) -> Result<AuditRecord, String> {
-        let tx_id = Self::unique_tx_id("resolve-locale");
+    ) -> Result<AuditRecord, WorkbenchError> {
+        let tx_id = tx_engine::next_tx_id("resolve-locale");
         self.resolve_codex_locale_conflict_with_crash_point(
             install_root,
             resolution_note,
@@ -1005,7 +1023,7 @@ impl OperationCoordinator {
         resolution_note: &str,
         tx_id: &str,
         crash_point: CrashPoint,
-    ) -> Result<AuditRecord, String> {
+    ) -> Result<AuditRecord, WorkbenchError> {
         let phase_guard = self.operation_tracker.enter(
             "codex-locale-conflict-resolve",
             tx_id,
@@ -1014,7 +1032,10 @@ impl OperationCoordinator {
         phase_guard.checkpoint()?;
         let app = self.path_guard.writable_app(install_root)?;
         if app != "codex" {
-            return Err("此安装目录不属于 Codex，无法清理 Codex 语言配置冲突状态。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "此安装目录不属于 Codex，无法清理 Codex 语言配置冲突状态。",
+            ));
         }
         let locks = self.acquire_install_and_shared_locks(
             "codex",
@@ -1024,7 +1045,10 @@ impl OperationCoordinator {
         )?;
         let lock = &locks.install;
         let Some((cfg_path, patch_path)) = locks.codex_external_files.clone() else {
-            return Err("未配置 Codex config.toml 路径。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "未配置 Codex config.toml 路径。",
+            ));
         };
         let mut inspection =
             self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
@@ -1038,9 +1062,12 @@ impl OperationCoordinator {
                 self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
         }
         if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(format!(
-                "存在未解决事务 {}（{:?}），请先完成恢复后再清理语言配置冲突状态。",
-                blocking.tx_id, blocking.state
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!(
+                    "存在未解决事务 {}（{:?}），请先完成恢复后再清理语言配置冲突状态。",
+                    blocking.tx_id, blocking.state
+                ),
             ));
         }
         let _ = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
@@ -1081,7 +1108,10 @@ impl OperationCoordinator {
                     }
                 }
             }
-            return Err("当前不存在待解决的 Codex LocaleFieldPatch 记录。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "当前不存在待解决的 Codex LocaleFieldPatch 记录。",
+            ));
         }
 
         let note = if resolution_note.trim().is_empty() {
@@ -1107,7 +1137,7 @@ impl OperationCoordinator {
             .note(&note)
             .execute(lock, &self.audit_store)
         })
-        .map_err(|e| e.to_string());
+        .map_err(WorkbenchError::from);
         phase_guard.transition(OperationPhase::Finishing)?;
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         let (journal, _) = tx_res?;

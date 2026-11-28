@@ -19,13 +19,28 @@ pub struct ActiveProcessInfo {
     pub executable_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessCheckReport {
     pub app: String,
     pub running_processes: Vec<String>,
     pub blocking: bool,
     pub guidance: String,
+}
+
+impl ProcessCheckReport {
+    pub(crate) fn into_blocking_error(self) -> Option<crate::WorkbenchError> {
+        if !self.blocking {
+            return None;
+        }
+        // An enumeration failure also blocks mutation, but did not identify any running client.
+        let code = if self.running_processes.is_empty() {
+            crate::ErrorCode::Unknown
+        } else {
+            crate::ErrorCode::ProcessRunning
+        };
+        Some(crate::WorkbenchError::new(code, self.guidance))
+    }
 }
 
 /// Injectable process listing trait so `OperationCoordinator` tests can deterministically

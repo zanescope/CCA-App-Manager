@@ -10,6 +10,7 @@ pub mod config_health;
 pub mod coordinator;
 pub mod diagnostics;
 mod download;
+pub mod error;
 pub mod operation_guard;
 pub mod path_guard;
 pub mod process_guard;
@@ -35,6 +36,7 @@ pub use electron_state::{
     ConservativeDefaultSignatureVerifier, InstallTargetFiles, OfficialPublisherPin,
     PlatformSignatureVerifier,
 };
+pub use error::{ErrorCode, IpcError, WorkbenchError};
 pub use i18n_pack::PackLocale;
 pub use installer::{
     DirPublishFault, DirPublishOutcome, ManagedInstallRecord, ManifestProvenance,
@@ -42,9 +44,11 @@ pub use installer::{
     OWNED_FILES_MANIFEST_NAME,
 };
 pub use operation_guard::{
-    classify_error_code, ActiveOperationSnapshot, CancelOutcome, IpcError, OperationPhase,
-    OperationProgress, OperationStateTracker, QuitPolicy,
+    ActiveOperationSnapshot, CancelOutcome, OperationPhase, OperationProgress,
+    OperationStateTracker, QuitPolicy,
 };
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
-pub use tx_engine::{AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal};
+pub use tx_engine::{
+    next_tx_id, AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal,
+};
 pub use verifier::ModelsCheckReport;

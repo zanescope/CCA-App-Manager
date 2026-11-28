@@ -16,8 +16,14 @@ pub enum InstallerError {
     InvalidUrl(String),
     #[error("下载重定向被拦截：{0}")]
     RedirectBlocked(String),
-    #[error("全部候选下载源均失败：{0}")]
-    AllSourcesFailed(String),
+    #[error("全部候选下载源均失败：{detail}")]
+    AllSourcesFailed {
+        detail: String,
+        #[source]
+        last: Option<Box<InstallerError>>,
+    },
+    #[error("{0}")]
+    BadResponse(String),
     #[error("安装包完整性校验失败：{0}")]
     IntegrityMismatch(String),
     #[error("压缩包格式无效或存在路径风险：{0}")]
@@ -26,6 +32,10 @@ pub enum InstallerError {
     UnsafePath(String),
     #[error("操作前置条件未满足：{0}")]
     PreconditionFailed(String),
+    #[error("{0}")]
+    InstallIdConflict(String),
+    #[error("{0}")]
+    Hook(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("需要人工确认或处理：{0}")]
     ManualReviewRequired(String),
     #[error("需要二次确认后才能删除 L4 用户配置与聊天记录")]

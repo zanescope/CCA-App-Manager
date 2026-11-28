@@ -1,5 +1,6 @@
 //! Read-only installation discovery and explicit scan audit.
 
+use crate::{ErrorCode, WorkbenchError};
 use adapter_antigravity::{detect_antigravity_installation, AntigravityInstallation};
 use adapter_claude::{detect_claude_installation, ClaudeInstallation};
 use adapter_codex::{
@@ -45,7 +46,7 @@ fn detect_codex_relative_layout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((rel_asar, rel_exe))
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllAppsScanReport {
     pub scanned_at: String,
@@ -96,7 +97,7 @@ fn scan_target(
 pub fn scan_all_apps(
     coordinator: &crate::coordinator::OperationCoordinator,
     manual: bool,
-) -> Result<AllAppsScanReport, String> {
+) -> Result<AllAppsScanReport, WorkbenchError> {
     scan_all_apps_with_preview(coordinator, manual, |_| {})
 }
 
@@ -106,7 +107,7 @@ pub fn scan_all_apps_with_preview(
     coordinator: &crate::coordinator::OperationCoordinator,
     manual: bool,
     preview: impl FnOnce(&AllAppsScanReport),
-) -> Result<AllAppsScanReport, String> {
+) -> Result<AllAppsScanReport, WorkbenchError> {
     let (codex, claude, antigravity) = std::thread::scope(|scope| {
         let claude = scope.spawn(detect_claude_installation);
         let antigravity = scope.spawn(detect_antigravity_installation);
@@ -127,10 +128,10 @@ pub fn scan_all_apps_with_preview(
         }
         let claude = claude.join();
         let antigravity = antigravity.join();
-        Ok::<_, String>((
+        Ok::<_, WorkbenchError>((
             codex,
-            claude.map_err(|_| "Claude 安装探测失败")?,
-            antigravity.map_err(|_| "Antigravity 安装探测失败")?,
+            claude.map_err(|_| WorkbenchError::unknown("Claude 安装探测失败"))?,
+            antigravity.map_err(|_| WorkbenchError::unknown("Antigravity 安装探测失败"))?,
         ))
     })?;
     scan_results(coordinator, manual, codex, claude, antigravity, preview)
@@ -143,7 +144,7 @@ fn scan_results(
     mut claude: ClaudeInstallation,
     mut antigravity: AntigravityInstallation,
     preview: impl FnOnce(&AllAppsScanReport),
-) -> Result<AllAppsScanReport, String> {
+) -> Result<AllAppsScanReport, WorkbenchError> {
     // Merge persisted custom portable installations (strictly read-only on scan!)
     // so custom portable copies created via IPC survive refreshes and restarts.
     let mut persisted_codex_targets: Vec<InstallTargetFiles> = Vec::new();
@@ -464,9 +465,15 @@ fn scan_results(
             })
         });
         probes.map(|probe| {
-            probe
-                .join()
-                .unwrap_or_else(|_| (false, Err("版本绑定备份探测异常".into())))
+            probe.join().unwrap_or_else(|_| {
+                (
+                    false,
+                    Err(WorkbenchError::new(
+                        ErrorCode::PreconditionFailed,
+                        "版本绑定备份探测异常",
+                    )),
+                )
+            })
         })
     });
     for ((available, notes), (legacy, result)) in [

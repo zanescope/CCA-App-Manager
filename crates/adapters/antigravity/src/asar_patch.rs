@@ -44,6 +44,7 @@ pub fn build_antigravity_asar_patch_plan(
         pack,
         brand_title_mode,
         &asar_core::memory_replacement,
+        None,
         || Ok(asar_core::parse_asar_bytes(asar_bytes.to_vec())?),
     )
 }
@@ -54,13 +55,33 @@ pub fn plan_antigravity_asar_file(
     mode: BrandTitleMode,
     sink: &asar_core::ReplacementSink<'_>,
 ) -> Result<AntigravityAsarPatchPlan> {
-    plan_antigravity(pack, mode, sink, || Ok(asar_core::open_header(path)?))
+    plan_antigravity_asar_file_with_record(path, pack, mode, sink, None)
+}
+
+/// Digests from the installation's locked active backup, after a successful CCA patch.
+pub struct RecordedAsarPatch<'a> {
+    pub client_version: &'a str,
+    pub original_sha256: &'a str,
+    pub patched_sha256: &'a str,
+}
+
+pub fn plan_antigravity_asar_file_with_record(
+    path: &std::path::Path,
+    pack: &LocalizationPack,
+    mode: BrandTitleMode,
+    sink: &asar_core::ReplacementSink<'_>,
+    record: Option<RecordedAsarPatch<'_>>,
+) -> Result<AntigravityAsarPatchPlan> {
+    plan_antigravity(pack, mode, sink, record, || {
+        Ok(asar_core::open_header(path)?)
+    })
 }
 
 fn plan_antigravity(
     pack: &LocalizationPack,
     brand_title_mode: BrandTitleMode,
     sink: &asar_core::ReplacementSink<'_>,
+    record: Option<RecordedAsarPatch<'_>>,
     open: impl FnOnce() -> Result<asar_core::ParsedAsar>,
 ) -> Result<AntigravityAsarPatchPlan> {
     if pack.app != TargetApp::Antigravity {
@@ -83,12 +104,18 @@ fn plan_antigravity(
     }
 
     let parsed = open()?;
-    let (preload_entry_path, preload_source) = resolve_preload_entry(&parsed)?;
+    let mut spec = AsarPatchSpec::for_archive(&parsed);
+    let (preload_entry_path, preload_source) = match anchored_preload(&parsed, pack, record)? {
+        Some(entry) => {
+            spec.source_archive_sha256 = Some(entry.archive_sha256);
+            (entry.path, entry.source)
+        }
+        None => resolve_preload_entry(&parsed)?,
+    };
     let (runtime_block, entry_count, skip_selector_count) =
         render_antigravity_i18n_runtime(pack, brand_title_mode)?;
     let (updated_source, changed) = upsert_sentinel_block(&preload_source, &runtime_block)?;
 
-    let mut spec = AsarPatchSpec::for_archive(&parsed);
     if changed {
         spec.replace_output(
             preload_entry_path.clone(),
@@ -110,6 +137,69 @@ fn plan_antigravity(
         pack_version: pack.pack_version.clone(),
         pack_sha256,
     })
+}
+
+struct AnchoredPreload {
+    path: String,
+    source: String,
+    archive_sha256: String,
+}
+
+/// Bind an explicit path to the package version and the *whole* open archive.
+fn anchored_preload(
+    parsed: &asar_core::ParsedAsar,
+    pack: &LocalizationPack,
+    record: Option<RecordedAsarPatch<'_>>,
+) -> Result<Option<AnchoredPreload>> {
+    if pack.preload_anchors.is_empty() {
+        return Ok(None);
+    }
+    let Some(version) = parsed.extract_package_version() else {
+        return Ok(None);
+    };
+    let mut candidates = pack
+        .preload_anchors
+        .iter()
+        .filter(|a| a.client_version == version)
+        .peekable();
+    if candidates.peek().is_none() {
+        return Ok(None);
+    }
+    let live = parsed.archive_sha256()?;
+    let recorded = record
+        .filter(|r| r.client_version == version && r.patched_sha256.eq_ignore_ascii_case(&live));
+    // An exact live digest takes precedence, even if the pack also names its original build.
+    let direct = candidates
+        .clone()
+        .find(|a| a.asar_sha256.eq_ignore_ascii_case(&live));
+    let anchor = direct.or_else(|| {
+        recorded.and_then(|r| {
+            candidates.find(|a| a.asar_sha256.eq_ignore_ascii_case(r.original_sha256))
+        })
+    });
+    let Some(anchor) = anchor else {
+        return Ok(None);
+    };
+    let path = &anchor.preload_entry_path;
+    if !parsed
+        .entry(path)
+        .is_some_and(|e| e.offset.is_some() && !e.unpacked && !e.is_symlink)
+    {
+        return Err(AntigravityError::InvalidPack(format!(
+            "指定的 preload 入口不是 ASAR 内嵌文件：{path}"
+        )));
+    }
+    let source = parsed.read_entry_utf8(path)?;
+    if direct.is_none() && !source.contains(CCA_I18N_BEGIN) {
+        return Err(AntigravityError::InvalidPack(
+            "已汉化版本的入口与新词库不同，请先还原后再应用。".into(),
+        ));
+    }
+    Ok(Some(AnchoredPreload {
+        path: path.clone(),
+        source,
+        archive_sha256: live,
+    }))
 }
 
 #[cfg(test)]

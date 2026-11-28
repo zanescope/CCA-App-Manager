@@ -37,8 +37,12 @@ pub enum InstallStateError {
     },
     #[error("recovery blocked due to external file modification: {0}")]
     RecoveryBlockedExternalChange(String),
-    #[error("baseline state '{state}' refuses operation: {detail}")]
-    BaselineBlocked { state: String, detail: String },
+    #[error("baseline state '{state:?}' refuses operation: {detail}")]
+    BaselineBlocked {
+        state: crate::InstallBaselineState,
+        signature_failed: bool,
+        detail: String,
+    },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]

@@ -53,7 +53,7 @@ impl Default for CodexArchiveInstallOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum RelocalizeHandoffStatus {
     NotRequested,
@@ -62,7 +62,7 @@ pub enum RelocalizeHandoffStatus {
     SkippedIncompatibleClient,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexArchiveInstallResult {
     pub publish: DirPublishOutcome,
@@ -120,7 +120,7 @@ impl OperationCoordinator {
         &self,
         lock: &TargetLockGuard,
         app: &str,
-    ) -> Result<PublishRecoveryOutcome, String> {
+    ) -> Result<PublishRecoveryOutcome, WorkbenchError> {
         let has_pending_marker = (app == "codex"
             && lock
                 .install_state_dir()
@@ -163,9 +163,7 @@ impl OperationCoordinator {
             lock,
             &self.audit_store,
             Some(&clear_store_provenance),
-        )
-        .map_err(|e| e.to_string())?
-        {
+        )? {
             recovered_any = true;
             if app == "codex" && outcome.dest_root.is_dir() {
                 if let Ok(validated) = validate_codex_portable_source(&outcome.dest_root) {
@@ -206,8 +204,8 @@ impl OperationCoordinator {
 
     /// Read-only listing of all applications and CLIs managed by this tool (`managed-installs.json`).
     /// Performs ZERO disk writes when the registry does not exist yet.
-    pub fn list_managed_installations(&self) -> Result<Vec<ManagedInstallRecord>, String> {
-        list_managed_installs(&self.shared_state).map_err(|e| e.to_string())
+    pub fn list_managed_installations(&self) -> Result<Vec<ManagedInstallRecord>, WorkbenchError> {
+        list_managed_installs(&self.shared_state).map_err(WorkbenchError::from)
     }
 
     fn resolve_tier_paths_for_record(
@@ -250,15 +248,14 @@ impl OperationCoordinator {
         selection: &UninstallSelection,
         extra_cache_paths: &[PathBuf],
         extra_user_data_paths: &[PathBuf],
-    ) -> Result<UninstallPlan, String> {
-        let record = get_managed_install(&self.shared_state, install_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("未找到受管安装记录：{install_id}"))?;
+    ) -> Result<UninstallPlan, WorkbenchError> {
+        let record = get_managed_install(&self.shared_state, install_id)?.ok_or_else(|| {
+            WorkbenchError::precondition(format!("未找到受管安装记录：{install_id}"))
+        })?;
         let (caches, user_data) =
             self.resolve_tier_paths_for_record(&record, extra_cache_paths, extra_user_data_paths);
         let plan =
-            build_uninstall_plan(&self.shared_state, &record, selection, &caches, &user_data)
-                .map_err(|e| e.to_string())?;
+            build_uninstall_plan(&self.shared_state, &record, selection, &caches, &user_data)?;
         // P2-3: Only enforce coexisting-install deletion blocking when files have NOT been deleted
         // yet (`!plan.files_already_deleted`); if an interrupted uninstall already completed file
         // deletion, allow finalizing its audit, unregistration, and record cleanup without touching disk!
@@ -286,7 +283,7 @@ impl OperationCoordinator {
         excluded_install_id: &str,
         excluded_root: &Path,
         app_filter: Option<&str>,
-    ) -> Result<Vec<PathBuf>, String> {
+    ) -> Result<Vec<PathBuf>, WorkbenchError> {
         let excluded_key = normalized_cmp_key(excluded_root);
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -297,7 +294,7 @@ impl OperationCoordinator {
             }
         };
 
-        for r in list_managed_installs(&self.shared_state).map_err(|e| e.to_string())? {
+        for r in list_managed_installs(&self.shared_state)? {
             if app_filter.is_some_and(|app| r.app_id != app) {
                 continue;
             }
@@ -332,10 +329,10 @@ impl OperationCoordinator {
         // Source #4a: Pending M2.2-L `dir-publish.json` markers under `shared_state`
         let shared_base = self.shared_state.base_dir();
         if shared_base.is_dir() {
-            for entry in fs::read_dir(shared_base)
-                .map_err(|e| format!("读取共享状态目录以盘点待恢复发布记录失败：{e}"))?
-            {
-                let state_dir = entry.map_err(|e| e.to_string())?.path();
+            for entry in fs::read_dir(shared_base).map_err(|e| {
+                WorkbenchError::from(e).context("读取共享状态目录以盘点待恢复发布记录失败")
+            })? {
+                let state_dir = entry?.path();
                 if !state_dir.is_dir() {
                     continue;
                 }
@@ -344,16 +341,19 @@ impl OperationCoordinator {
                     continue;
                 }
                 let raw = fs::read(&marker).map_err(|e| {
-                    format!(
-                        "读取目录发布恢复记录 {} 失败，已中止清理以保护潜在并存安装：{e}",
+                    WorkbenchError::from(e).context(format!(
+                        "读取目录发布恢复记录 {} 失败，已中止清理以保护潜在并存安装",
                         marker.display()
-                    )
+                    ))
                 })?;
                 let jrn: installer::DirPublishJournal =
                     serde_json::from_slice(&raw).map_err(|e| {
-                        format!(
-                            "目录发布恢复记录 {} 已损坏，已中止清理以保护潜在并存安装：{e}",
-                            marker.display()
+                        WorkbenchError::new(
+                            ErrorCode::ManualReviewRequired,
+                            format!(
+                                "目录发布恢复记录 {} 已损坏，已中止清理以保护潜在并存安装：{e}",
+                                marker.display()
+                            ),
                         )
                     })?;
                 if app_filter.is_some_and(|app| jrn.app_id != app) {
@@ -397,7 +397,7 @@ impl OperationCoordinator {
         &self,
         excluded_install_id: &str,
         excluded_root: &Path,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, WorkbenchError> {
         Ok(!self
             .other_known_install_roots(excluded_install_id, excluded_root, Some("codex"))?
             .is_empty())
@@ -412,7 +412,7 @@ impl OperationCoordinator {
         selection: &UninstallSelection,
         caches: &[PathBuf],
         user_data: &[PathBuf],
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         let other_roots =
             self.other_known_install_roots(&record.install_id, &record.install_root, None)?;
         if other_roots.is_empty() {
@@ -435,11 +435,11 @@ impl OperationCoordinator {
         for del in slated {
             for other in &other_roots {
                 if path_contains_or_equals(del, other) {
-                    return Err(format!(
+                    return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, format!(
                         "检测到待清理目录（{}）内包含另一处已安装的应用程序（{}）；为防止误删并存安装，已拒绝本次卸载，请先单独卸载或迁出该并存安装。",
                         del.display(),
                         other.display()
-                    ));
+                    )));
                 }
             }
         }
@@ -459,7 +459,7 @@ impl OperationCoordinator {
         extra_cache_paths: &[PathBuf],
         extra_user_data_paths: &[PathBuf],
         probe: &dyn ProcessProbe,
-    ) -> Result<UninstallExecutionReport, String> {
+    ) -> Result<UninstallExecutionReport, WorkbenchError> {
         self.execute_managed_uninstall_with_fault(
             install_id,
             expected_plan,
@@ -481,7 +481,7 @@ impl OperationCoordinator {
         extra_user_data_paths: &[PathBuf],
         probe: &dyn ProcessProbe,
         fault: UninstallFault,
-    ) -> Result<UninstallExecutionReport, String> {
+    ) -> Result<UninstallExecutionReport, WorkbenchError> {
         self.execute_managed_uninstall_with_faults(
             install_id,
             expected_plan,
@@ -505,20 +505,21 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
         fault: UninstallFault,
         locale_revert_crash_point: CrashPoint,
-    ) -> Result<UninstallExecutionReport, String> {
-        let tx_id = Self::unique_tx_id("uninstall");
+    ) -> Result<UninstallExecutionReport, WorkbenchError> {
+        let tx_id = tx_engine::next_tx_id("uninstall");
         let phase_guard =
             self.operation_tracker
                 .enter("managed-uninstall", &tx_id, OperationPhase::Preparing);
         phase_guard.checkpoint()?;
         if expected_plan.install_id != install_id {
-            return Err(
-                "提交执行的卸载预览清单与当前选中的目标安装不一致，请重新预览后再确认卸载。".into(),
-            );
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "提交执行的卸载预览清单与当前选中的目标安装不一致，请重新预览后再确认卸载。",
+            ));
         }
-        let record = get_managed_install(&self.shared_state, install_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("未找到受管安装记录：{install_id}"))?;
+        let record = get_managed_install(&self.shared_state, install_id)?.ok_or_else(|| {
+            WorkbenchError::precondition(format!("未找到受管安装记录：{install_id}"))
+        })?;
 
         let _ = self.path_guard.validate_allowed(&record.install_root)?;
         let proc_report = check_app_processes_for_target_with_probe(
@@ -527,8 +528,8 @@ impl OperationCoordinator {
             record.binary_path.as_deref(),
             probe,
         );
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
         }
 
         // Pre-uninstall lock-inner check: finalize any pending terminal M1 WAL journals (audit/
@@ -547,19 +548,19 @@ impl OperationCoordinator {
             )?;
             self.check_and_reconcile_shared_codex_claim(&pre_locks, None, Some(probe))?;
             if let Some(blocking) = inspection.unresolved_journals.first() {
-                return Err(format!(
-                    "目标目录存在未完成事务 {}（{:?}），请先完成恢复再卸载。",
-                    blocking.tx_id, blocking.state
+                return Err(WorkbenchError::new(
+                    ErrorCode::ManualReviewRequired,
+                    format!(
+                        "目标目录存在未完成事务 {}（{:?}），请先完成恢复再卸载。",
+                        blocking.tx_id, blocking.state
+                    ),
                 ));
             }
             if self
                 .reconcile_all_pending_publishes_under_lock(&pre_locks.install, &record.app_id)?
                 .recovered_any
             {
-                return Err(
-                    "已自动收尾上次中断的安装/更新发布，安装状态可能已变化；请重新生成卸载预览后再确认卸载。"
-                        .into(),
-                );
+                return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, "已自动收尾上次中断的安装/更新发布，安装状态可能已变化；请重新生成卸载预览后再确认卸载。"));
             }
         }
 
@@ -579,15 +580,11 @@ impl OperationCoordinator {
         // P1-B & P1-E: ALWAYS verify live plan (or pending interrupted `uninstall-tx.json` plan)
         // matches BOTH `expected_plan.plan_digest` AND `selection` tiers strictly!
         let live_plan =
-            build_uninstall_plan(&self.shared_state, &record, selection, &caches, &user_data)
-                .map_err(|e| e.to_string())?;
+            build_uninstall_plan(&self.shared_state, &record, selection, &caches, &user_data)?;
         if live_plan.plan_digest != expected_plan.plan_digest
             || !selection.same_tiers(&live_plan.effective_selection)
         {
-            return Err(
-                "目标安装状态、版本或所选层级自上次预览以来已发生变化（或与尚未完成的历史卸载事务不一致），请重新预览卸载清单后再确认。"
-                    .into(),
-            );
+            return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, "目标安装状态、版本或所选层级自上次预览以来已发生变化（或与尚未完成的历史卸载事务不一致），请重新预览卸载清单后再确认。"));
         }
         // P2-3: Only block on coexisting installations under L1/L3/L4 when files have NOT already
         // been deleted (`!live_plan.files_already_deleted`); inside `execute_uninstall_plan_with_hooks`,
@@ -600,7 +597,7 @@ impl OperationCoordinator {
         // right before persisting `uninstall-tx.json` or deleting a single file!
         let pre_delete_guard = || -> installer::Result<()> {
             self.assert_no_other_installs_under_deletion(&record, selection, &caches, &user_data)
-                .map_err(InstallerError::PreconditionFailed)
+                .map_err(|e| InstallerError::Hook(Box::new(e)))
         };
 
         // P1-C: Execute portable unregistration and conditional WAL-atomic Codex `localeOverride`
@@ -609,25 +606,25 @@ impl OperationCoordinator {
         // 100% retryable with exact single `app-uninstall` audit!
         let post_audit_hook = || -> installer::Result<()> {
             self.remove_registered_portable_installation(&record.app_id, &record.install_root)
-                .map_err(InstallerError::PreconditionFailed)?;
+                .map_err(|e| InstallerError::Hook(Box::new(e)))?;
             self.path_guard
                 .unregister_installation(&record.app_id, &record.install_root)
-                .map_err(InstallerError::PreconditionFailed)?;
+                .map_err(|e| InstallerError::Hook(Box::new(e)))?;
             if record.app_id == "codex" && !selection.include_l4_user_data {
                 let has_other_codex = self
                     .has_other_codex_installation(&record.install_id, &record.install_root)
-                    .map_err(InstallerError::PreconditionFailed)?;
+                    .map_err(|e| InstallerError::Hook(Box::new(e)))?;
                 if selection.include_l2_tool_state && !has_other_codex {
                     tx_engine::fault_injection::with(locale_revert_crash_point, || {
                         self.try_revert_codex_locale_on_l2_uninstall(&tx_id, probe)
                     })
-                    .map_err(InstallerError::PreconditionFailed)?;
+                    .map_err(|e| InstallerError::Hook(Box::new(e)))?;
                 } else {
                     // Even when another Codex copy now exists (e.g. B was installed after A crashed
                     // mid-`uninstall-locale-revert`), NEVER skip recovering an unfinished
                     // `uninstall-locale-revert` WAL under shared `CODEX_HOME`!
                     self.reconcile_interrupted_uninstall_locale_revert(&tx_id, probe)
-                        .map_err(InstallerError::PreconditionFailed)?;
+                        .map_err(|e| InstallerError::Hook(Box::new(e)))?;
                 }
             }
             Ok(())
@@ -646,8 +643,7 @@ impl OperationCoordinator {
             Some(&pre_delete_guard),
             Some(&post_audit_hook),
             fault,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         phase_guard.transition(OperationPhase::Finishing)?;
 
         Ok(report)
@@ -657,7 +653,7 @@ impl OperationCoordinator {
         &self,
         tx_id: &str,
         probe: &dyn ProcessProbe,
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         let Some(raw_cfg) = self.codex_config_path.as_ref() else {
             return Ok(());
         };
@@ -666,21 +662,14 @@ impl OperationCoordinator {
         let Some(cfg_parent) = cfg_path.parent() else {
             return Ok(());
         };
-        let mut cfg_lock = self
-            .shared_state
-            .try_acquire_lock(
-                cfg_parent,
-                &self.flavor_id,
-                tx_id,
-                "uninstall-locale-reconcile",
-            )
-            .map_err(|e| e.to_string())?;
-        cfg_lock
-            .allow_external_file(&cfg_path)
-            .map_err(|e| e.to_string())?;
-        cfg_lock
-            .allow_external_file(&patch_path)
-            .map_err(|e| e.to_string())?;
+        let mut cfg_lock = self.shared_state.try_acquire_lock(
+            cfg_parent,
+            &self.flavor_id,
+            tx_id,
+            "uninstall-locale-reconcile",
+        )?;
+        cfg_lock.allow_external_file(&cfg_path)?;
+        cfg_lock.allow_external_file(&patch_path)?;
         let _ =
             self.reconcile_shared_codex_config_wal_under_lock(&cfg_lock, None, true, Some(probe))?;
         drop(cfg_lock);
@@ -691,7 +680,7 @@ impl OperationCoordinator {
         &self,
         tx_id: &str,
         probe: &dyn ProcessProbe,
-    ) -> Result<(), String> {
+    ) -> Result<(), WorkbenchError> {
         let Some(raw_cfg) = self.codex_config_path.as_ref() else {
             return Ok(());
         };
@@ -700,21 +689,14 @@ impl OperationCoordinator {
         let Some(cfg_parent) = cfg_path.parent() else {
             return Ok(());
         };
-        let mut cfg_lock = self
-            .shared_state
-            .try_acquire_lock(
-                cfg_parent,
-                &self.flavor_id,
-                tx_id,
-                "uninstall-locale-revert",
-            )
-            .map_err(|e| e.to_string())?;
-        cfg_lock
-            .allow_external_file(&cfg_path)
-            .map_err(|e| e.to_string())?;
-        cfg_lock
-            .allow_external_file(&patch_path)
-            .map_err(|e| e.to_string())?;
+        let mut cfg_lock = self.shared_state.try_acquire_lock(
+            cfg_parent,
+            &self.flavor_id,
+            tx_id,
+            "uninstall-locale-revert",
+        )?;
+        cfg_lock.allow_external_file(&cfg_path)?;
+        cfg_lock.allow_external_file(&patch_path)?;
 
         let _ =
             self.reconcile_shared_codex_config_wal_under_lock(&cfg_lock, None, true, Some(probe))?;
@@ -722,8 +704,7 @@ impl OperationCoordinator {
         if cfg_lock
             .install_state_dir()
             .join("active-shared-tx.json")
-            .try_exists()
-            .map_err(|e| e.to_string())?
+            .try_exists()?
         {
             return Ok(());
         }
@@ -731,16 +712,18 @@ impl OperationCoordinator {
             return Ok(());
         }
 
-        let raw_patch = fs::read(&patch_path).map_err(|e| e.to_string())?;
-        let existing_patch: LocaleFieldPatch = serde_json::from_slice(&raw_patch)
-            .map_err(|e| format!("解析既有 LocaleFieldPatch 失败: {e}"))?;
+        let raw_patch = fs::read(&patch_path)?;
+        let existing_patch: LocaleFieldPatch = serde_json::from_slice(&raw_patch).map_err(|e| {
+            WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                format!("解析既有 LocaleFieldPatch 失败: {e}"),
+            )
+        })?;
         let current_cfg = Self::read_utf8_with_sha_if_exists(&cfg_path)?;
         let current_text = current_cfg.as_ref().map(|(t, _)| t.as_str());
 
         let mut writes: Vec<StagedFileWrite> = Vec::new();
-        match plan_revert_locale_override(current_text, &existing_patch)
-            .map_err(|e| e.to_string())?
-        {
+        match plan_revert_locale_override(current_text, &existing_patch)? {
             LocaleRevertPlan::RevertConfig {
                 new_config_bytes,
                 remove_patch_state,
@@ -772,7 +755,7 @@ impl OperationCoordinator {
         }
 
         if !writes.is_empty() {
-            let wal_tx_id = Self::unique_tx_id("uninst-loc");
+            let wal_tx_id = tx_engine::next_tx_id("uninst-loc");
             let _ = tx_engine::TxRequest::new(
                 &wal_tx_id,
                 "codex",
@@ -781,8 +764,7 @@ impl OperationCoordinator {
                 &writes,
             )
             .note("卸载最后一个 Codex 副本时原子撤销 config.toml 语言设置并清理首次基线记录")
-            .execute(&cfg_lock, &self.audit_store)
-            .map_err(|e| e.to_string())?;
+            .execute(&cfg_lock, &self.audit_store)?;
         }
         drop(cfg_lock);
         Ok(())
@@ -798,7 +780,7 @@ impl OperationCoordinator {
         options: &CodexArchiveInstallOptions,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<CodexArchiveInstallResult, String> {
+    ) -> Result<CodexArchiveInstallResult, WorkbenchError> {
         self.install_or_update_codex_portable_from_archive_with_fault(
             archive_path,
             dest_root,
@@ -822,8 +804,8 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
         fault: DirPublishFault,
-    ) -> Result<CodexArchiveInstallResult, String> {
-        let publish_tx_id = Self::unique_tx_id("install");
+    ) -> Result<CodexArchiveInstallResult, WorkbenchError> {
+        let publish_tx_id = tx_engine::next_tx_id("install");
         let phase_guard = self.operation_tracker.enter(
             "codex-archive-install",
             &publish_tx_id,
@@ -834,15 +816,14 @@ impl OperationCoordinator {
 
         let proc_report =
             check_app_processes_for_target_with_probe("codex", Some(&validated_dest), None, probe);
-        if proc_report.blocking {
-            return Err(proc_report.guidance);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
         }
 
-        let (_, root_id) =
-            tx_engine::canonical_install_root_id(&validated_dest).map_err(|e| e.to_string())?;
+        let (_, root_id) = tx_engine::canonical_install_root_id(&validated_dest)?;
         let install_id = match options.install_id.as_deref() {
             Some(explicit) if !explicit.trim().is_empty() => {
-                tx_engine::validate_id(explicit).map_err(|e| e.to_string())?;
+                tx_engine::validate_id(explicit)?;
                 explicit.to_string()
             }
             _ => format!("codex-portable-{}", &root_id[..12.min(root_id.len())]),
@@ -859,19 +840,13 @@ impl OperationCoordinator {
             &validated_dest,
             None,
             None,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
         // M2.2-H P2: Migrate verified legacy Store portable clones that exist in
         // `registered-installations.json` (created before M2.2-H added lifecycle registration)
         // into `managed-installs.json` so they can be upgraded in-place without falsely failing
         // the unmanaged non-empty directory guard. Arbitrary unmanaged folders remain blocked!
-        if validated_dest.is_dir()
-            && fs::read_dir(&validated_dest)
-                .map_err(|e| e.to_string())?
-                .next()
-                .is_some()
-        {
+        if validated_dest.is_dir() && fs::read_dir(&validated_dest)?.next().is_some() {
             let dest_key = normalized_cmp_key(&validated_dest);
             let existing_managed = self.list_managed_installations()?;
             let has_managed = existing_managed
@@ -956,8 +931,7 @@ impl OperationCoordinator {
                                                 installed_at: reg_entry.registered_at,
                                                 updated_at: now,
                                             },
-                                        )
-                                        .map_err(|e| e.to_string())?;
+                                        )?;
                                     }
                                 }
                             }
@@ -972,7 +946,7 @@ impl OperationCoordinator {
         // staging/importing the new archive!
         if let Ok((_, state_dir)) = self.shared_state.install_dir_for(&validated_dest) {
             if state_dir.join("tx").is_dir() {
-                let pre_tx_id = Self::unique_tx_id("pre-install");
+                let pre_tx_id = tx_engine::next_tx_id("pre-install");
                 let pre_locks = self.acquire_install_and_shared_locks(
                     "codex",
                     &validated_dest,
@@ -985,15 +959,18 @@ impl OperationCoordinator {
                 )?;
                 self.check_and_reconcile_shared_codex_claim(&pre_locks, None, Some(probe))?;
                 if let Some(blocking) = inspection.unresolved_journals.first() {
-                    return Err(format!(
-                        "目标目录存在未完成事务 {}（{:?}），请先完成恢复后再执行安装或更新。",
-                        blocking.tx_id, blocking.state
+                    return Err(WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        format!(
+                            "目标目录存在未完成事务 {}（{:?}），请先完成恢复后再执行安装或更新。",
+                            blocking.tx_id, blocking.state
+                        ),
                     ));
                 }
             }
         }
 
-        let import_id = Self::unique_tx_id("import");
+        let import_id = tx_engine::next_tx_id("import");
         let import_staging = self.shared_state.base_dir().join("import-staging");
         phase_guard.checkpoint()?;
         let imported = import_local_package_controlled(
@@ -1003,11 +980,7 @@ impl OperationCoordinator {
             &import_staging,
             &import_id,
             phase_guard.token(),
-        )
-        .map_err(|e| match e {
-            InstallerError::Cancelled => crate::operation_guard::OPERATION_CANCELLED.to_owned(),
-            other => other.to_string(),
-        })?;
+        )?;
         let staged_zip_path = imported.path.clone();
 
         let provenance =
@@ -1073,16 +1046,17 @@ impl OperationCoordinator {
         let cleanup = tx_engine::retry_transient_fs(|| fs::remove_file(&staged_zip_path));
         let mut outcome = match publish_res {
             Err(InstallerError::Cancelled) => {
-                cleanup.map_err(|e| e.to_string())?;
-                return Err(crate::operation_guard::OPERATION_CANCELLED.to_owned());
+                cleanup?;
+                return Err(WorkbenchError::cancelled());
             }
-            other => other.map_err(|e| e.to_string())?,
+            other => other?,
         };
         phase_guard.transition(OperationPhase::Finishing)?;
 
         // Inspect published Codex installation and confirm detected version consistency.
-        let validated = validate_codex_portable_source(&outcome.dest_root)
-            .map_err(|e| format!("已发布目录未通过 Codex 启动完整性校验：{e}"))?;
+        let validated = validate_codex_portable_source(&outcome.dest_root).map_err(|e| {
+            WorkbenchError::from(e).context("已发布目录未通过 Codex 启动完整性校验")
+        })?;
         let detected_version = validated.app_version.clone();
         if outcome.version != detected_version {
             outcome.version = detected_version.clone();
@@ -1091,7 +1065,7 @@ impl OperationCoordinator {
                 if normalized_cmp_key(&rec.install_root) == normalized_cmp_key(&outcome.dest_root) {
                     rec.version = detected_version.clone();
                     rec.updated_at = chrono::Utc::now().to_rfc3339();
-                    upsert_managed_install(&self.shared_state, rec).map_err(|e| e.to_string())?;
+                    upsert_managed_install(&self.shared_state, rec)?;
                 }
             }
         }
@@ -1135,11 +1109,11 @@ impl OperationCoordinator {
             if baseline_state_after_publish == InstallBaselineState::UnverifiedVersionChange
                 && options.accept_unverified_upgrade
             {
-                let base_id = Self::unique_tx_id("base");
+                let base_id = tx_engine::next_tx_id("base");
                 self.accept_unverified_version(&target, &base_id, sig_verifier, probe)?;
             }
 
-            let loc_tx_id = Self::unique_tx_id("handoff-loc");
+            let loc_tx_id = tx_engine::next_tx_id("handoff-loc");
             match self.execute_guarded_codex_localize(
                 &target,
                 &options.locale_options,

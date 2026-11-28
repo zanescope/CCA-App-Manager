@@ -1,15 +1,13 @@
 //! Download one artifact from a user-selected, digest-verified catalog.
+use crate::{ErrorCode, WorkbenchError};
 use std::path::PathBuf;
 
 use installer::{
     download_verified_artifact_controlled, verify_and_parse_manifest, CatalogTrustPolicy,
-    DownloadOptions, InstallerError,
+    DownloadOptions,
 };
 
-use crate::{
-    coordinator::OperationCoordinator,
-    operation_guard::{OperationPhase, OPERATION_CANCELLED},
-};
+use crate::{coordinator::OperationCoordinator, operation_guard::OperationPhase};
 
 impl OperationCoordinator {
     pub async fn download_catalog_artifact(
@@ -19,7 +17,7 @@ impl OperationCoordinator {
         app_id: &str,
         version: &str,
         platform: &str,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, WorkbenchError> {
         let guard = self
             .operation_tracker
             .enter("catalog-download", "", OperationPhase::Preparing);
@@ -31,25 +29,31 @@ impl OperationCoordinator {
                 expected_manifest_sha256: Some(manifest_sha256.into()),
                 require_pinned_digest: true,
             },
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         let mut matches = catalog
             .manifest
             .apps
             .iter()
             .filter(|a| a.id == app_id && a.version == version && a.platform == platform);
-        let entry = matches.next().ok_or("清单中没有所选应用、版本与平台。")?;
+        let entry = matches
+            .next()
+            .ok_or_else(|| WorkbenchError::precondition("清单中没有所选应用、版本与平台。"))?;
         if matches.next().is_some() {
-            return Err("清单包含多个匹配所选应用、版本与平台的条目。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "清单包含多个匹配所选应用、版本与平台的条目。",
+            ));
         }
         let id = entry.sha256.to_ascii_lowercase();
         let staging = self.shared_state.base_dir().join("downloads");
         // A content-addressed slot permits a later operation to resume a partial transfer.
         // Serialize writers across workbench instances as well as within this process.
-        let _lock = self
-            .shared_state
-            .try_acquire_lock(&staging.join(&id), &self.flavor_id, &id, "catalog-download")
-            .map_err(|e| e.to_string())?;
+        let _lock = self.shared_state.try_acquire_lock(
+            &staging.join(&id),
+            &self.flavor_id,
+            &id,
+            "catalog-download",
+        )?;
         let options = DownloadOptions {
             allowed_redirect_hosts: catalog
                 .manifest
@@ -58,7 +62,7 @@ impl OperationCoordinator {
                 .map(|host| {
                     url::Host::parse(host)
                         .map(|h| h.to_string())
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| WorkbenchError::precondition(e.to_string()))
                 })
                 .collect::<Result<_, _>>()?,
             ..DownloadOptions::default()
@@ -72,11 +76,7 @@ impl OperationCoordinator {
             guard.token(),
             &|received, total| guard.report_bytes(received, total),
         )
-        .await
-        .map_err(|e| match e {
-            InstallerError::Cancelled => OPERATION_CANCELLED.to_owned(),
-            other => other.to_string(),
-        })?;
+        .await?;
         // A completed, verified content-addressed artifact remains reusable if cancellation
         // wins this last race; an interrupted operation never hands the path to its caller.
         guard.transition(OperationPhase::Finishing)?;
@@ -130,7 +130,7 @@ mod tests {
             }
         });
         let run = || coord.download_catalog_artifact(&catalog, &pin, "codex", "1", "windows-x64");
-        assert_eq!(run().await.unwrap_err(), OPERATION_CANCELLED);
+        assert_eq!(run().await.unwrap_err().code, ErrorCode::OperationCancelled);
         let weak = Arc::downgrade(&coord);
         coord.operation_tracker.set_progress_observer(move |p| {
             if p.phase == OperationPhase::Downloading {

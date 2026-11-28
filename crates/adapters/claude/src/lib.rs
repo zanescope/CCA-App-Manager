@@ -34,7 +34,7 @@ pub type Result<T> = std::result::Result<T, ClaudeError>;
 /// in Claude Desktop frontend bundles. Shared with `i18n-pack` to keep lint and patch rules aligned.
 pub use i18n_pack::PROTECTED_JS_LITERALS as STRUCTURAL_JS_LITERALS;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeInstallation {
     pub detected: bool,

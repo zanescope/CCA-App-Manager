@@ -71,7 +71,7 @@ pub enum PackError {
 
 pub type Result<T> = std::result::Result<T, PackError>;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum TargetApp {
     Codex,
@@ -89,7 +89,7 @@ impl TargetApp {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum PackLocale {
     #[serde(rename = "zh-CN")]
     ZhCn,
@@ -127,7 +127,18 @@ pub struct LocalizationPack {
     pub description: String,
     #[serde(default)]
     pub content_skip_selectors: Vec<String>,
+    /// A reviewed preload location for one exact upstream Antigravity archive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preload_anchors: Vec<PreloadAnchor>,
     pub entries: Vec<PackEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreloadAnchor {
+    pub client_version: String,
+    pub asar_sha256: String,
+    pub preload_entry_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -148,7 +159,7 @@ pub struct PackManifest {
     pub files: Vec<PackManifestFile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PackSummary {
     pub app: TargetApp,
@@ -456,6 +467,50 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
         });
     }
 
+    let mut builds = HashSet::new();
+    for (idx, anchor) in pack.preload_anchors.iter().enumerate() {
+        let path = &anchor.preload_entry_path;
+        let is_script = path.rsplit_once('.').is_some_and(|(_, extension)| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "js" | "cjs" | "mjs"
+            )
+        });
+        let safe_path = is_script
+            && !path.contains(['\\', ':'])
+            && !path.chars().any(char::is_control)
+            && path.split('/').all(|part| {
+                !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case("node_modules")
+            });
+        let reason = if pack.app != TargetApp::Antigravity {
+            Some("preload anchors apply only to Antigravity")
+        } else if anchor.client_version.is_empty()
+            || anchor.client_version.trim() != anchor.client_version
+        {
+            Some("expected an exact client version")
+        } else if anchor.asar_sha256.len() != 64
+            || !anchor.asar_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            Some("expected the full ASAR SHA-256 as 64 hexadecimal digits")
+        } else if !safe_path {
+            Some("expected a canonical archive-relative JavaScript preload path")
+        } else if !builds.insert((
+            &anchor.client_version,
+            anchor.asar_sha256.to_ascii_lowercase(),
+        )) {
+            Some("duplicate version and ASAR SHA-256")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: format!("<preloadAnchors[{idx}]>"),
+                message: reason.into(),
+            });
+        }
+    }
+
     for (idx, selector) in pack.content_skip_selectors.iter().enumerate() {
         if !is_valid_css_selector(selector) {
             issues.push(LintIssue {
@@ -716,6 +771,7 @@ mod tests {
             pack_version: "test".into(),
             description: "bad".into(),
             content_skip_selectors: vec![],
+            preload_anchors: vec![],
             entries: vec![
                 PackEntry {
                     key: "bad.ph".into(),

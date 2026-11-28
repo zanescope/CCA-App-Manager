@@ -34,7 +34,7 @@ use crate::js_module_resolver::{
 };
 use crate::PROTECTED_JS_LITERALS;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct JsLiteralPatchStats {
     pub replaced_count: usize,

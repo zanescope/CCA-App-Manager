@@ -50,6 +50,7 @@ use crate::process_guard::{
     check_app_processes_for_target_with_probe, check_app_processes_with_probe, ProcessProbe,
 };
 use crate::signature_registry::SignatureVerifierRegistry;
+use crate::{ErrorCode, WorkbenchError};
 
 mod antigravity;
 mod claude;
@@ -159,45 +160,54 @@ impl OperationCoordinator {
     pub fn plan_codex_portable_launch(
         &self,
         install_root: &Path,
-    ) -> Result<adapter_codex::CodexPortableLaunchSpec, String> {
+    ) -> Result<adapter_codex::CodexPortableLaunchSpec, WorkbenchError> {
         let detected = self.path_guard.install_root(install_root)?;
         if detected.app != "codex" {
-            return Err("便携启动规划仅适用于已扫描授权的 Codex 安装目录。".into());
+            return Err(WorkbenchError::precondition(
+                "便携启动规划仅适用于已扫描授权的 Codex 安装目录。",
+            ));
         }
         if detected.read_only {
-            return Err("只读商店目录请先创建便携副本后再使用便携启动。".into());
+            return Err(WorkbenchError::precondition(
+                "只读商店目录请先创建便携副本后再使用便携启动。",
+            ));
         }
-        let spec = adapter_codex::plan_codex_portable_launch_with_process_env(&detected.path)
-            .map_err(|e| e.to_string())?;
+        let spec = adapter_codex::plan_codex_portable_launch_with_process_env(&detected.path)?;
         // Verify resolved executable & bundled CLI strictly reside inside the authorized install_root
         // AND match any exe_path bound during scan/registration (preventing post-scan binary swap/drift).
         let canonical_root = self.path_guard.validate_allowed(&detected.path)?;
         let canonical_exe = self.path_guard.validate_allowed(&spec.exe_path)?;
         if !canonical_exe.starts_with(&canonical_root) {
-            return Err("解析出的 Codex 主程序越出已授权的安装目录，已拒绝启动。".into());
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "解析出的 Codex 主程序越出已授权的安装目录，已拒绝启动。",
+            ));
         }
         if let Some(ref cli) = spec.bundled_cli_path {
             let canonical_cli = self.path_guard.validate_allowed(cli)?;
             if !canonical_cli.starts_with(&canonical_root) {
-                return Err("随包 CLI 路径越出已授权的安装目录，已拒绝启动。".into());
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "随包 CLI 路径越出已授权的安装目录，已拒绝启动。",
+                ));
             }
         }
-        let verify_bound_exe = |recorded_exe: &Path| -> Result<(), String> {
+        let verify_bound_exe = |recorded_exe: &Path| -> Result<(), WorkbenchError> {
             match recorded_exe.canonicalize() {
                 Ok(canonical_recorded) => {
                     if canonical_recorded != canonical_exe {
-                        return Err(format!(
+                        return Err(WorkbenchError::new(ErrorCode::UnsafePath, format!(
                             "便携目录主程序已发生变化（登记：{}，当前：{}），已拒绝回退至其他可执行文件，请核查安装目录或重新克隆后再启动。",
                             canonical_recorded.display(),
                             canonical_exe.display()
-                        ));
+                        )));
                     }
                     Ok(())
                 }
-                Err(err) => Err(format!(
+                Err(err) => Err(WorkbenchError::new(ErrorCode::UnsafePath, format!(
                     "已登记的 Codex 主程序 {} 缺失或无法访问（{err}），已拒绝回退至其他可执行文件，请核查安装目录或重新克隆后再启动。",
                     recorded_exe.display()
-                )),
+                ))),
             }
         };
         if let Some(recorded) = self
@@ -247,11 +257,11 @@ impl OperationCoordinator {
     pub fn launch_codex_portable(
         &self,
         install_root: &Path,
-    ) -> Result<adapter_codex::CodexPortableLaunchSpec, String> {
-        self.launch_codex_portable_with_spawner(install_root, |cmd| {
+    ) -> Result<adapter_codex::CodexPortableLaunchSpec, WorkbenchError> {
+        self.spawn_codex_portable(install_root, |cmd| {
             cmd.spawn()
                 .map(|_| ())
-                .map_err(|e| format!("启动便携版 Codex 失败：{e}"))
+                .map_err(|e| WorkbenchError::from(e).context("启动便携版 Codex 失败"))
         })
     }
     /// Same as `launch_codex_portable`, accepting an injectable spawner for deterministic tests
@@ -260,15 +270,24 @@ impl OperationCoordinator {
         &self,
         install_root: &Path,
         spawner: F,
-    ) -> Result<adapter_codex::CodexPortableLaunchSpec, String>
+    ) -> Result<adapter_codex::CodexPortableLaunchSpec, WorkbenchError>
     where
         F: FnOnce(&mut std::process::Command) -> Result<(), String>,
     {
+        self.spawn_codex_portable(install_root, |cmd| {
+            spawner(cmd).map_err(WorkbenchError::unknown)
+        })
+    }
+
+    fn spawn_codex_portable(
+        &self,
+        install_root: &Path,
+        spawner: impl FnOnce(&mut std::process::Command) -> Result<(), WorkbenchError>,
+    ) -> Result<adapter_codex::CodexPortableLaunchSpec, WorkbenchError> {
         let spec = self.plan_codex_portable_launch(install_root)?;
         let mut cmd = adapter_codex::build_codex_portable_command(&spec);
         spawner(&mut cmd)?;
-        let (_, root_id) =
-            tx_engine::canonical_install_root_id(&spec.install_root).map_err(|e| e.to_string())?;
+        let (_, root_id) = tx_engine::canonical_install_root_id(&spec.install_root)?;
         let cli_note = if spec.uses_user_cli_override {
             "沿用用户显式 CODEX_CLI_PATH"
         } else if spec.bundled_cli_path.is_some() {
@@ -294,35 +313,34 @@ impl OperationCoordinator {
         });
         Ok(spec)
     }
-    fn ensure_writable_installation(&self, target: &InstallTargetFiles) -> Result<(), String> {
+    fn ensure_writable_installation(
+        &self,
+        target: &InstallTargetFiles,
+    ) -> Result<(), WorkbenchError> {
         if self.path_guard.writable_app(&target.install_root)? != target.app {
-            return Err("应用与已扫描的安装目录不匹配。".into());
+            return Err(WorkbenchError::precondition(
+                "应用与已扫描的安装目录不匹配。",
+            ));
         }
         Ok(())
     }
-    fn validate_target_paths(&self, target: &InstallTargetFiles) -> Result<(), String> {
+    fn validate_target_paths(&self, target: &InstallTargetFiles) -> Result<(), WorkbenchError> {
         let root = self.path_guard.validate_allowed(&target.install_root)?;
         for path in std::iter::once(&target.primary_asar)
             .chain(target.secondary_asar.iter())
             .chain(target.exe_path.iter())
         {
             if !self.path_guard.validate_allowed(path)?.starts_with(&root) {
-                return Err("目标文件不属于所选安装目录".into());
+                return Err(WorkbenchError::precondition("目标文件不属于所选安装目录"));
             }
         }
         Ok(())
-    }
-    fn unique_tx_id(prefix: &str) -> String {
-        let nanos = chrono::Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() * 1_000_000);
-        format!("{prefix}-{nanos}")
     }
     pub fn resolve_install_target_from_asar(
         &self,
         app: &str,
         asar_path: &Path,
-    ) -> Result<InstallTargetFiles, String> {
+    ) -> Result<InstallTargetFiles, WorkbenchError> {
         let target = self.path_guard.installation_by_asar(app, asar_path)?;
         self.validate_target_paths(&target)?;
         self.ensure_writable_installation(&target)?;

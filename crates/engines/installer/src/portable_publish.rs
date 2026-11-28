@@ -89,7 +89,7 @@ pub struct DirPublishJournal {
     pub preserved_user_files_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DirPublishOutcome {
     pub tx_id: String,
@@ -101,6 +101,7 @@ pub struct DirPublishOutcome {
     pub recovered_from_interrupted_publish: bool,
     pub rolled_back_to_previous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub preserved_user_files_dir: Option<PathBuf>,
 }
 
@@ -894,13 +895,13 @@ pub fn publish_portable_zip_controlled(
     // and on any genuinely unfinished uninstall transaction (cleaning up a fully finished marker)!
     let pending = discover_pending_journals_readonly(lock.install_state_dir())?;
     if let Some(jrn) = pending.iter().find(|j| j.is_blocking()) {
-        return Err(InstallerError::PreconditionFailed(format!(
+        return Err(InstallerError::ManualReviewRequired(format!(
             "目标目录存在尚未完成恢复或收尾的事务 {}（{:?}），请先完成恢复/收尾后再执行安装或更新。",
             jrn.tx_id, jrn.state
         )));
     }
     if crate::uninstall::has_unfinished_uninstall_tx(lock.install_state_dir(), begin_publication)? {
-        return Err(InstallerError::PreconditionFailed(
+        return Err(InstallerError::ManualReviewRequired(
             "目标目录存在尚未完成的卸载事务，请先完成上次卸载后再执行安装或更新。".into(),
         ));
     }

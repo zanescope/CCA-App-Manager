@@ -29,7 +29,7 @@ use tx_engine::{write_atomic_json, TargetLockGuard};
 
 const LOCALIZATION_MARKERS: &[&str] = &["CCA_I18N_BEGIN", "CCA_APP_MANAGER_PATCH"];
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum BaselineProvenance {
     /// Verified against platform official code signature (Authenticode / macOS codesign).
@@ -38,7 +38,7 @@ pub enum BaselineProvenance {
     RecordedLocalInitialBaseline,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum InstallBaselineState {
     VerifiedOfficialBaseline,
@@ -1262,7 +1262,11 @@ pub fn create_versioned_backup_set_with_bundle_sync(
     };
     if allowed_provenance != Some(provenance) {
         return Err(InstallStateError::BaselineBlocked {
-            state: format!("{:?}", classification.state),
+            state: classification.state.clone(),
+            signature_failed: matches!(
+                classification.signature_status,
+                crate::CodeSignatureStatus::VerificationFailed { .. }
+            ),
             detail: "备份来源与基线分类不一致".into(),
         });
     }
@@ -1406,7 +1410,11 @@ pub fn accept_unverified_version_as_local_baseline_with_bundle_sync(
     let classification = classify_install_baseline(target, &lock.backups_dir(), sig_verifier)?;
     if classification.state != InstallBaselineState::UnverifiedVersionChange {
         return Err(InstallStateError::BaselineBlocked {
-            state: format!("{:?}", classification.state),
+            state: classification.state.clone(),
+            signature_failed: matches!(
+                classification.signature_status,
+                crate::CodeSignatureStatus::VerificationFailed { .. }
+            ),
             detail: "仅 UnverifiedVersionChange 状态允许通过显式确认建档为本机基线".into(),
         });
     }

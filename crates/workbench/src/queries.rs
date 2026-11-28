@@ -1,5 +1,6 @@
 //! Read-only archive inspection and built-in language-pack summaries.
 
+use crate::WorkbenchError;
 use std::path::Path;
 
 pub use asar_core::AsarSummary;
@@ -12,17 +13,17 @@ use crate::coordinator::OperationCoordinator;
 pub fn inspect_asar_summary(
     coordinator: &OperationCoordinator,
     asar_path: &Path,
-) -> Result<AsarSummary, String> {
+) -> Result<AsarSummary, WorkbenchError> {
     let path = coordinator.path_guard.validate_allowed(asar_path)?;
-    let parsed = asar_core::open_header(&path).map_err(|e| e.to_string())?;
-    parsed.summarize(&path).map_err(|e| e.to_string())
+    let parsed = asar_core::open_header(&path)?;
+    parsed.summarize(&path).map_err(WorkbenchError::from)
 }
 
-pub fn get_builtin_pack_summaries() -> Result<Vec<PackSummary>, String> {
+pub fn get_builtin_pack_summaries() -> Result<Vec<PackSummary>, WorkbenchError> {
     let mut out = Vec::new();
     for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
-        let pack = builtin_pack(app, PackLocale::ZhCn).map_err(|e| e.to_string())?;
-        out.push(pack.summarize("builtin").map_err(|e| e.to_string())?);
+        let pack = builtin_pack(app, PackLocale::ZhCn)?;
+        out.push(pack.summarize("builtin")?);
     }
     Ok(out)
 }

@@ -67,7 +67,7 @@ pub enum CodexError {
 
 pub type Result<T> = std::result::Result<T, CodexError>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexInstallation {
     pub detected: bool,

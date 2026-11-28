@@ -7,7 +7,6 @@
 
 use std::path::PathBuf;
 
-use chrono::Utc;
 use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
@@ -27,6 +26,8 @@ use crate::process_guard::{check_app_processes as run_process_check, ProcessChec
 use crate::AppState;
 
 pub use workbench::scan::AllAppsScanReport;
+
+use workbench::WorkbenchError;
 
 pub type IpcResult<T> = Result<T, IpcError>;
 
@@ -102,8 +103,9 @@ pub fn prepare_codex_portable_copy(
 ) -> IpcResult<CodexPortableCloneReport> {
     let dest = match dest_root.filter(|s| !s.trim().is_empty()) {
         Some(path) => PathBuf::from(path),
-        None => default_codex_portable_dir()
-            .ok_or_else(|| "无法确定默认 Codex 便携副本目录，请手动指定目标路径。".to_string())?,
+        None => default_codex_portable_dir().ok_or_else(|| {
+            WorkbenchError::precondition("无法确定默认 Codex 便携副本目录，请手动指定目标路径。")
+        })?,
     };
     state
         .coordinator
@@ -127,17 +129,16 @@ pub fn localize_codex(
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
-        other => return Err(format!("不支持的 Codex 语言标识: {other}").into()),
+        other => {
+            return Err(
+                WorkbenchError::precondition(format!("不支持的 Codex 语言标识: {other}")).into(),
+            )
+        }
     };
     let target = state
         .coordinator
         .resolve_install_target_from_asar("codex", &PathBuf::from(&asar_path))?;
-    let tx_id = format!(
-        "codex-loc-{}",
-        Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
-    );
+    let tx_id = workbench::next_tx_id("codex-loc");
     let options = CodexLocalizeOptions {
         locale: parsed_locale,
         override_pack_dir: override_pack_dir
@@ -167,12 +168,7 @@ pub fn restore_codex_localization(
     let target = state
         .coordinator
         .resolve_install_target_from_asar("codex", &PathBuf::from(&asar_path))?;
-    let tx_id = format!(
-        "codex-rst-{}",
-        Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
-    );
+    let tx_id = workbench::next_tx_id("codex-rst");
     let verifier = state.coordinator.signature_verifier_for("codex");
     state
         .coordinator
@@ -313,13 +309,21 @@ pub fn import_local_codex_archive(
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
-        other => return Err(format!("不支持的 Codex 语言标识: {other}").into()),
+        other => {
+            return Err(
+                WorkbenchError::precondition(format!("不支持的 Codex 语言标识: {other}")).into(),
+            )
+        }
     };
     let dest = match dest_root.filter(|s| !s.trim().is_empty()) {
         Some(path) => PathBuf::from(path),
         None => default_managed_app_dir("codex")
             .or_else(default_codex_portable_dir)
-            .ok_or_else(|| "无法确定默认 Codex 便携安装目录，请手动指定目标路径。".to_string())?,
+            .ok_or_else(|| {
+                WorkbenchError::precondition(
+                    "无法确定默认 Codex 便携安装目录，请手动指定目标路径。",
+                )
+            })?,
     };
     let options = CodexArchiveInstallOptions {
         install_id: None,
@@ -449,17 +453,16 @@ pub fn localize_claude(
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
-        other => return Err(format!("不支持的 Claude 语言标识: {other}").into()),
+        other => {
+            return Err(
+                WorkbenchError::precondition(format!("不支持的 Claude 语言标识: {other}")).into(),
+            )
+        }
     };
     let target = state
         .coordinator
         .resolve_install_target_from_asar("claude", &PathBuf::from(&asar_path))?;
-    let tx_id = format!(
-        "claude-loc-{}",
-        Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
-    );
+    let tx_id = workbench::next_tx_id("claude-loc");
     let options = ClaudeLocalizeOptions {
         locale: parsed_locale,
         override_pack_dir: override_pack_dir
@@ -487,12 +490,7 @@ pub fn restore_claude_localization(
     let target = state
         .coordinator
         .resolve_install_target_from_asar("claude", &PathBuf::from(&asar_path))?;
-    let tx_id = format!(
-        "claude-rst-{}",
-        Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
-    );
+    let tx_id = workbench::next_tx_id("claude-rst");
     let verifier = state.coordinator.signature_verifier_for("claude");
     state
         .coordinator
@@ -517,17 +515,17 @@ pub fn localize_antigravity(
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
-        other => return Err(format!("不支持的 Antigravity 语言标识: {other}").into()),
+        other => {
+            return Err(WorkbenchError::precondition(format!(
+                "不支持的 Antigravity 语言标识: {other}"
+            ))
+            .into())
+        }
     };
     let target = state
         .coordinator
         .resolve_install_target_from_asar("antigravity", &PathBuf::from(&asar_path))?;
-    let tx_id = format!(
-        "ag-loc-{}",
-        Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
-    );
+    let tx_id = workbench::next_tx_id("ag-loc");
     let options = AntigravityLocalizeOptions {
         locale: parsed_locale,
         brand_title_mode: brand_title_mode.unwrap_or(BrandTitleMode::English),
@@ -559,12 +557,7 @@ pub fn restore_antigravity_localization(
     let target = state
         .coordinator
         .resolve_install_target_from_asar("antigravity", &PathBuf::from(&asar_path))?;
-    let tx_id = format!(
-        "ag-rst-{}",
-        Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
-    );
+    let tx_id = workbench::next_tx_id("ag-rst");
     let verifier = state.coordinator.signature_verifier_for("antigravity");
     state
         .coordinator
@@ -586,5 +579,7 @@ pub fn get_config_health(state: State<'_, AppState>) -> ConfigHealthReport {
 
 #[tauri::command(async)]
 pub fn collect_diagnostics(state: State<'_, AppState>) -> IpcResult<String> {
-    workbench::export_diagnostics_json(&state.coordinator).map_err(Into::into)
+    workbench::export_diagnostics_json(&state.coordinator)
+        .map_err(WorkbenchError::unknown)
+        .map_err(Into::into)
 }

@@ -30,7 +30,7 @@ pub trait PostCommitSync {
     fn sync_post_commit(&self, state_dir: &Path, payload: &serde_json::Value) -> Result<()>;
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TxState {
     Preparing,
@@ -58,13 +58,14 @@ impl TxState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TxFileEntry {
     pub role: String,
     pub target_path: String,
     pub existed_before: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub unix_mode: Option<u32>,
     pub expected_before_sha256: Option<String>,
     /// `None` means the transaction deletes the target file.
@@ -75,7 +76,7 @@ pub struct TxFileEntry {
     pub staged_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TxJournal {
     pub schema_version: u32,
@@ -94,6 +95,7 @@ pub struct TxJournal {
         alias = "postCommitPatchedHashes",
         skip_serializing_if = "Option::is_none"
     )]
+    #[ts(optional)]
     pub post_commit_payload: Option<serde_json::Value>,
     pub created_at: String,
     pub updated_at: String,
@@ -193,7 +195,7 @@ pub struct LockInspectionSummary {
     pub unresolved_journals: Vec<TxJournal>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryOutcome {
     pub tx_id: String,

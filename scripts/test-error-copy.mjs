@@ -74,3 +74,17 @@ test("resolveFailure maps raw backend failures to localized primary copy and col
   assert.equal(okBanner.detail, null);
   assert.equal(okBanner.code, null);
 });
+
+test("explicit IPC codes control direct and serialized banners despite misleading diagnostic words", async () => {
+  const { resolveFailure, parseStatusBanner, formatFailureBanner } = await loadTsModule("src/shared/errorCopy.ts");
+  const message = "签名 / 网络 / SHA-256 / 正在运行";
+  for (const [source, expected] of [["unknown", "unknown"], ["precondition_failed", "precondition_failed"], ["future_error", "unknown"]]) {
+    for (const cause of [{ code: source, message }, Object.assign(new Error(message), { code: source })]) {
+      assert.equal(resolveFailure(cause).code, expected);
+      const banner = parseStatusBanner(formatFailureBanner("安装失败", cause));
+      assert.equal(banner.code, expected);
+      assert.equal(banner.detail, message);
+    }
+  }
+  assert.equal(resolveFailure("签名未通过").code, "signature_failed");
+});

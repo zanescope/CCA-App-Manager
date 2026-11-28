@@ -96,7 +96,7 @@ pub fn default_backup_path(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionedPatchResult {
     pub tx_id: String,
@@ -266,7 +266,11 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
         | InstallBaselineState::UpgradeIncomplete
         | InstallBaselineState::UnverifiedVersionChange => {
             return Err(InstallStateError::BaselineBlocked {
-                state: format!("{:?}", classification.state),
+                state: classification.state.clone(),
+                signature_failed: matches!(
+                    classification.signature_status,
+                    crate::CodeSignatureStatus::VerificationFailed { .. }
+                ),
                 detail: classification.detail,
             });
         }

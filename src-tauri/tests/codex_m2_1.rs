@@ -562,7 +562,7 @@ fn desktop_ipc_portable_publish_crash_recovers_after_restart_via_scanned_localiz
                     fault,
                 )
                 .unwrap_err();
-            assert!(err.contains("injected fault"));
+            assert!(err.message.contains("injected fault"));
             assert!(default_portable_dest.is_dir());
             assert!(
                 coordinator

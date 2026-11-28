@@ -473,7 +473,7 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
         )
     })
     .unwrap_err();
-    assert!(crash_err.contains("MidCommittingAfter(3)"));
+    assert!(crash_err.message.contains("MidCommittingAfter(3)"));
     assert!(
         config_path.is_file(),
         "config.toml was swapped before crash"
@@ -489,6 +489,7 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
     assert!(coord2
         .recover_pending("codex", &install_root, "tx-codex-crash-1", &running)
         .unwrap_err()
+        .message
         .contains("Codex.exe"));
 
     // Recovery #1 crashes mid-ROLLING_BACK!
@@ -496,7 +497,7 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
         coord2.recover_pending("codex", &install_root, "tx-codex-crash-1", &stopped)
     })
     .unwrap_err();
-    assert!(rb_crash.contains("MidRollingBackAfter(2)"));
+    assert!(rb_crash.message.contains("MidRollingBackAfter(2)"));
 
     // Recovery #2 resumes re-entrantly and restores all 4 targets cleanly (deleting newly created config.toml)!
     let rb_done = coord2
@@ -537,7 +538,7 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
         coord2.execute_guarded_codex_restore(&target, "tx-codex-rst-crash", &sig, &stopped)
     })
     .unwrap_err();
-    assert!(rst_crash.contains("MidCommittingAfter(3)"));
+    assert!(rst_crash.message.contains("MidCommittingAfter(3)"));
 
     // Recover interrupted restore -> returns cleanly to localized state (including config.toml + locale-patch.json)!
     let coord3 = make_codex_coordinator(&base, &target, &codex_home, "community");
@@ -587,7 +588,7 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
             &stopped,
         )
         .unwrap_err();
-    assert!(err.contains("ambiguous enable_i18n"));
+    assert!(err.to_string().contains("ambiguous enable_i18n"));
     assert_eq!(ambig_snap, snapshot_dir_sha256(&ambig_root, false).unwrap());
     assert!(!ambig_home.join("config.toml").exists());
     assert!(!coord_ambig
@@ -648,7 +649,7 @@ fn codex_msix_portable_clone_and_read_only_store_protection() {
             &stopped,
         )
         .unwrap_err();
-    assert!(ro_err.contains("仅供读取"));
+    assert!(ro_err.message.contains("仅供读取"));
 
     // 2. Cloning into unauthorized path OR inside read-only MSIX root OR while Codex runs MUST fail!
     assert!(coord
@@ -660,6 +661,7 @@ fn codex_msix_portable_clone_and_read_only_store_protection() {
     assert!(coord
         .prepare_codex_portable_copy(&msix_root, &portable_dest, &running)
         .unwrap_err()
+        .message
         .contains("Codex.exe"));
 
     // 3. Cloning into authorized writable portable directory succeeds under TargetLock!
@@ -681,6 +683,7 @@ fn codex_msix_portable_clone_and_read_only_store_protection() {
     assert!(coord
         .prepare_codex_portable_copy(&msix_root, &portable_dest, &stopped)
         .unwrap_err()
+        .message
         .contains("非空"));
 
     // 5. Cloned portable copy is immediately registered writable -> full localize & restore succeeds!
@@ -753,7 +756,7 @@ fn codex_hardening_shared_config_lock_preparing_tamper_and_corrupt_msix_source()
             &stopped,
         )
         .unwrap_err();
-    assert!(lock_err.contains("other-flavor") || lock_err.contains("locked"));
+    assert!(lock_err.message.contains("other-flavor") || lock_err.message.contains("locked"));
     drop(cfg_lock);
 
     // 2. External modification to config.toml during PREPARING -> preserve user edit & block!
@@ -767,14 +770,14 @@ fn codex_hardening_shared_config_lock_preparing_tamper_and_corrupt_msix_source()
         )
     })
     .unwrap_err();
-    assert!(prep_err.contains("AfterPreparing"));
+    assert!(prep_err.message.contains("AfterPreparing"));
     let user_concurrent_save = "model = \"saved-concurrently\"\n";
     fs::write(&config_path, user_concurrent_save).unwrap();
 
     let rec_err = coord
         .recover_pending("codex", &install_root, "tx-prep-cfg-tamper", &stopped)
         .unwrap_err();
-    assert!(rec_err.contains("受阻态"));
+    assert!(rec_err.message.contains("受阻态"));
     assert_eq!(
         fs::read_to_string(&config_path).unwrap(),
         user_concurrent_save
@@ -814,7 +817,7 @@ fn codex_hardening_shared_config_lock_preparing_tamper_and_corrupt_msix_source()
     let clone_err = coord_msix
         .prepare_codex_portable_copy(&msix_root, &clone_dest, &stopped)
         .unwrap_err();
-    assert!(clone_err.contains("不一致"));
+    assert!(clone_err.message.contains("不一致"));
     assert!(
         !clone_dest.exists(),
         "failed clone must not leave empty destination directory"
@@ -881,7 +884,8 @@ fn portable_clone_concurrent_first_creation_and_interrupted_staging_recovery() {
         .prepare_codex_portable_copy(&msix_root, &dest_contended, &stopped)
         .unwrap_err();
     assert!(
-        err_before_create.contains("locked") || err_before_create.contains("other-instance"),
+        err_before_create.message.contains("locked")
+            || err_before_create.message.contains("other-instance"),
         "unexpected error: {err_before_create}"
     );
     assert!(
@@ -898,7 +902,8 @@ fn portable_clone_concurrent_first_creation_and_interrupted_staging_recovery() {
         .prepare_codex_portable_copy(&msix_root, &dest_contended, &stopped)
         .unwrap_err();
     assert!(
-        err_during_copy.contains("locked") || err_during_copy.contains("other-instance"),
+        err_during_copy.message.contains("locked")
+            || err_during_copy.message.contains("other-instance"),
         "unexpected error: {err_during_copy}"
     );
     assert_eq!(
@@ -918,7 +923,7 @@ fn portable_clone_concurrent_first_creation_and_interrupted_staging_recovery() {
             PortableCopyFault::AfterStagingBeforePublish,
         )
         .unwrap_err();
-    assert!(fault_err.contains("AfterStagingBeforePublish"));
+    assert!(fault_err.message.contains("AfterStagingBeforePublish"));
     assert!(
         !dest_retry.exists(),
         "interrupted staging copy must not leave half-filled dest_root"
@@ -1010,7 +1015,7 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
         )
         .unwrap_err();
     assert!(
-        err_init.contains("locked") || err_init.contains("install-b"),
+        err_init.message.contains("locked") || err_init.message.contains("install-b"),
         "expected shared config lock contention before creation, got: {err_init}"
     );
     assert!(
@@ -1031,7 +1036,7 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
         )
     })
     .unwrap_err();
-    assert!(crash_err.contains("MidCommittingAfter"));
+    assert!(crash_err.message.contains("MidCommittingAfter"));
 
     let patch_path = coordinator.codex_locale_patch_path(&config_path).unwrap();
     let cfg_before_rec = fs::read(&config_path).ok();
@@ -1044,7 +1049,7 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
         .recover_pending("codex", &install_a_root, "tx-a-crash-shared", &stopped)
         .unwrap_err();
     assert!(
-        rec_locked_err.contains("locked") || rec_locked_err.contains("install-b"),
+        rec_locked_err.message.contains("locked") || rec_locked_err.message.contains("install-b"),
         "expected recovery to contend on shared config lock, got: {rec_locked_err}"
     );
     assert_eq!(fs::read(&config_path).ok(), cfg_before_rec);
@@ -1081,7 +1086,8 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
         .resolve_codex_locale_conflict(&install_a_root, "user confirmed")
         .unwrap_err();
     assert!(
-        resolve_locked_err.contains("locked") || resolve_locked_err.contains("install-b"),
+        resolve_locked_err.message.contains("locked")
+            || resolve_locked_err.message.contains("install-b"),
         "expected conflict resolution to contend on shared config lock, got: {resolve_locked_err}"
     );
     assert_eq!(
@@ -1146,7 +1152,7 @@ fn cross_install_crash_blocks_second_install_until_first_recovers() {
         )
     })
     .unwrap_err();
-    assert!(crash_err.contains("MidCommittingAfter"));
+    assert!(crash_err.message.contains("MidCommittingAfter"));
 
     let cfg_snapshot_after_crash = fs::read(&config_path).unwrap();
     let patch_path = coordinator.codex_locale_patch_path(&config_path).unwrap();
@@ -1163,7 +1169,8 @@ fn cross_install_crash_blocks_second_install_until_first_recovers() {
         )
         .unwrap_err();
     assert!(
-        b_loc_err.contains("tx-a-shared-crash") && b_loc_err.contains("另一 Codex 安装目录"),
+        b_loc_err.message.contains("tx-a-shared-crash")
+            && b_loc_err.message.contains("另一 Codex 安装目录"),
         "expected cross-install unrecovered tx block, got: {b_loc_err}"
     );
     assert_eq!(fs::read(&config_path).unwrap(), cfg_snapshot_after_crash);
@@ -1174,7 +1181,7 @@ fn cross_install_crash_blocks_second_install_until_first_recovers() {
         .resolve_codex_locale_conflict(&install_b_root, "should block")
         .unwrap_err();
     assert!(
-        b_res_err.contains("tx-a-shared-crash"),
+        b_res_err.message.contains("tx-a-shared-crash"),
         "expected cross-install block on conflict resolution, got: {b_res_err}"
     );
 
@@ -1291,7 +1298,7 @@ fn portable_clone_rejects_unlaunchable_missing_or_corrupted_codex_exe() {
         .prepare_codex_portable_copy(&msix_root, &dest_root, &StaticProbe(vec![]))
         .unwrap_err();
     assert!(
-        err.contains("Codex.exe"),
+        err.to_string().contains("Codex.exe"),
         "expected missing Codex.exe source rejection, got: {err}"
     );
     assert!(!dest_root.exists());
@@ -1351,7 +1358,10 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
         let err = coordinator
             .prepare_codex_portable_copy_with_fault(&msix_root, &dest, &stopped, fault)
             .unwrap_err();
-        assert!(err.contains("injected fault"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("injected fault"),
+            "unexpected err: {err}"
+        );
         assert!(
             dest.join("resources").join("app.asar").is_file(),
             "rename already published dest_root before injected crash"
@@ -1517,7 +1527,7 @@ fn resolve_codex_locale_conflict_via_wal_recovers_missing_audit_on_retry() {
             CrashPoint::AfterTerminalBeforeAudit,
         )
         .unwrap_err();
-    assert!(crash.contains("AfterTerminalBeforeAudit"));
+    assert!(crash.message.contains("AfterTerminalBeforeAudit"));
     assert!(!patch_path.exists());
     let count_before_retry = coordinator
         .audit_store
@@ -1615,7 +1625,7 @@ fn same_root_codex_home_crash_after_all_four_files_blocks_second_install_until_r
         )
     })
     .unwrap_err();
-    assert!(crash_err.contains("MidCommittingAfter"));
+    assert!(crash_err.message.contains("MidCommittingAfter"));
 
     // Verify all 4 files really were replaced on disk, including shared config.toml & locale-patch!
     let patch_path = coordinator.codex_locale_patch_path(&shared_cfg).unwrap();
@@ -1642,7 +1652,8 @@ fn same_root_codex_home_crash_after_all_four_files_blocks_second_install_until_r
         )
         .unwrap_err();
     assert!(
-        b_loc_err.contains("共享配置事务") && b_loc_err.contains("tx-a-4files-crash"),
+        b_loc_err.message.contains("共享配置事务")
+            && b_loc_err.message.contains("tx-a-4files-crash"),
         "Install B localization must be blocked by Install A's same-root claim, got: {b_loc_err}"
     );
 
@@ -1650,7 +1661,8 @@ fn same_root_codex_home_crash_after_all_four_files_blocks_second_install_until_r
         .resolve_codex_locale_conflict(&install_b, "try clearing during A crash")
         .unwrap_err();
     assert!(
-        b_resolve_err.contains("共享配置事务") && b_resolve_err.contains("tx-a-4files-crash"),
+        b_resolve_err.message.contains("共享配置事务")
+            && b_resolve_err.message.contains("tx-a-4files-crash"),
         "Install B conflict resolution must also be blocked, got: {b_resolve_err}"
     );
 
@@ -1742,7 +1754,7 @@ fn portable_publish_target_mutated_after_rename_preserves_target_and_marker() {
         let err = coordinator
             .prepare_codex_portable_copy_with_fault(&msix_root, &dest, &stopped, fault)
             .unwrap_err();
-        assert!(err.contains("injected fault"));
+        assert!(err.to_string().contains("injected fault"));
         assert!(dest.is_dir());
 
         let (_, state_dir) = shared.install_dir_for(&dest).unwrap();
@@ -1759,7 +1771,7 @@ fn portable_publish_target_mutated_after_rename_preserves_target_and_marker() {
             .prepare_codex_portable_copy(&msix_root, &dest, &stopped)
             .unwrap_err();
         assert!(
-            retry_err.contains("保留目标目录与恢复记录"),
+            retry_err.message.contains("保留目标目录与恢复记录"),
             "expected preserved-conflict message, got: {retry_err}"
         );
         assert!(extra_file.is_file(), "target directory must stay untouched");
@@ -1793,7 +1805,7 @@ fn portable_publish_target_mutated_after_rename_preserves_target_and_marker() {
             )
             .unwrap_err();
         assert!(
-            loc_err.contains("保留目标目录与恢复记录"),
+            loc_err.message.contains("保留目标目录与恢复记录"),
             "localize must surface publish conflict, got: {loc_err}"
         );
         assert!(extra_file.is_file());
@@ -1849,7 +1861,7 @@ fn portable_clone_rejects_mid_copy_non_core_source_mutation() {
         )
         .unwrap_err();
     assert!(
-        err.contains("混版") || err.contains("版本变更"),
+        err.to_string().contains("混版") || err.to_string().contains("版本变更"),
         "expected mixed-version drift error, got: {err}"
     );
     assert!(
@@ -1911,8 +1923,9 @@ fn portable_clone_refuses_to_overwrite_corrupt_registered_installations_file() {
     let err = coordinator
         .prepare_codex_portable_copy(&msix_root, &dest, &stopped)
         .unwrap_err();
+    assert_eq!(err.code, workbench::ErrorCode::ManualReviewRequired);
     assert!(
-        err.contains("已损坏") && err.contains("拒绝覆盖"),
+        err.to_string().contains("已损坏") && err.to_string().contains("拒绝覆盖"),
         "expected refusal to overwrite corrupt registry, got: {err}"
     );
     assert_eq!(
