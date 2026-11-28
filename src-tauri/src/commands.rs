@@ -31,11 +31,22 @@ pub use workbench::scan::AllAppsScanReport;
 pub type IpcResult<T> = Result<T, IpcError>;
 
 #[tauri::command(async)]
-pub fn scan_all_apps(
+pub fn scan_all_apps<R: tauri::Runtime>(
     state: State<'_, AppState>,
+    webview: tauri::Webview<R>,
     manual: Option<bool>,
+    on_discovery: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> IpcResult<AllAppsScanReport> {
-    workbench::scan::scan_all_apps(&state.coordinator, manual.unwrap_or(false)).map_err(Into::into)
+    workbench::scan::scan_all_apps_with_preview(
+        &state.coordinator,
+        manual.unwrap_or(false),
+        |report| {
+            if let Some(id) = on_discovery {
+                let _ = id.channel_on(webview).send(report);
+            }
+        },
+    )
+    .map_err(Into::into)
 }
 
 #[tauri::command(async)]
@@ -233,11 +244,18 @@ pub async fn verify_endpoint_models(
     base_url: String,
     api_key: String,
     protocol: String,
+    allow_same_origin_redirects: Option<bool>,
     state: State<'_, AppState>,
 ) -> IpcResult<ModelsCheckReport> {
-    workbench::verification::verify_endpoint_models(base_url, api_key, protocol, &state.coordinator)
-        .await
-        .map_err(Into::into)
+    workbench::verification::verify_endpoint_models_with_redirects(
+        base_url,
+        api_key,
+        protocol,
+        allow_same_origin_redirects.unwrap_or(false),
+        &state.coordinator,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 #[tauri::command(async)]
@@ -357,6 +375,30 @@ pub fn execute_uninstall_plan(
             state.process_probe.as_ref(),
         )
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn download_catalog_artifact(
+    catalog: String,
+    manifest_sha256: String,
+    app_id: String,
+    version: String,
+    platform: String,
+    state: State<'_, AppState>,
+) -> IpcResult<PathBuf> {
+    state
+        .coordinator
+        .download_catalog_artifact(&catalog, &manifest_sha256, &app_id, &version, &platform)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn cancel_operation(
+    operation_id: String,
+    state: State<'_, AppState>,
+) -> workbench::CancelOutcome {
+    state.coordinator.operation_tracker.cancel(&operation_id)
 }
 
 #[tauri::command]

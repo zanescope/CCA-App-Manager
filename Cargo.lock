@@ -905,6 +905,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tx-engine",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1489,6 +1490,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-transport"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1808,8 +1820,11 @@ dependencies = [
  "crc32fast",
  "directories",
  "flate2",
+ "http-transport",
  "rawzip",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2782,6 +2797,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pem"
+version = "3.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
+dependencies = [
+ "base64 0.22.1",
+ "serde_core",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3154,6 +3179,19 @@ name = "rawzip"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
+
+[[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
 
 [[package]]
 name = "redox_syscall"
@@ -4372,6 +4410,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]
@@ -4675,7 +4714,10 @@ dependencies = [
 name = "verifier"
 version = "0.1.0"
 dependencies = [
+ "http-transport",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5312,8 +5354,11 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-util",
  "tx-engine",
  "url",
+ "uuid",
  "verifier",
  "windows-sys 0.61.2",
 ]
@@ -5386,6 +5431,15 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
 ]
 
 [[package]]

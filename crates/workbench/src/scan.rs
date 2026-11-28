@@ -97,29 +97,43 @@ pub fn scan_all_apps(
     coordinator: &crate::coordinator::OperationCoordinator,
     manual: bool,
 ) -> Result<AllAppsScanReport, String> {
-    let codex_home = coordinator
-        .codex_config_path
-        .as_deref()
-        .and_then(|p| p.parent());
-    let mut codex = detect_codex_installation_in_home(codex_home);
-    if !codex.detected {
-        let registered_store_roots = coordinator
-            .signature_verifier_for("codex")
-            .discover_store_package_roots("OpenAI.Codex");
-        if !registered_store_roots.is_empty() {
-            codex = detect_codex_installation_in_home_with_registered_store_roots(
-                codex_home,
-                &registered_store_roots,
-            );
+    scan_all_apps_with_preview(coordinator, manual, |_| {})
+}
+
+/// Report discovery immediately after the native inventory is registered.
+/// Backup availability is published only in the final, fully inspected report.
+pub fn scan_all_apps_with_preview(
+    coordinator: &crate::coordinator::OperationCoordinator,
+    manual: bool,
+    preview: impl FnOnce(&AllAppsScanReport),
+) -> Result<AllAppsScanReport, String> {
+    let (codex, claude, antigravity) = std::thread::scope(|scope| {
+        let claude = scope.spawn(detect_claude_installation);
+        let antigravity = scope.spawn(detect_antigravity_installation);
+        let codex_home = coordinator
+            .codex_config_path
+            .as_deref()
+            .and_then(Path::parent);
+        let mut codex = detect_codex_installation_in_home(codex_home);
+        if !codex.detected {
+            let roots = coordinator
+                .signature_verifier_for("codex")
+                .discover_store_package_roots("OpenAI.Codex");
+            if !roots.is_empty() {
+                codex = detect_codex_installation_in_home_with_registered_store_roots(
+                    codex_home, &roots,
+                );
+            }
         }
-    }
-    scan_results(
-        coordinator,
-        manual,
-        codex,
-        detect_claude_installation(),
-        detect_antigravity_installation(),
-    )
+        let claude = claude.join();
+        let antigravity = antigravity.join();
+        Ok::<_, String>((
+            codex,
+            claude.map_err(|_| "Claude 安装探测失败")?,
+            antigravity.map_err(|_| "Antigravity 安装探测失败")?,
+        ))
+    })?;
+    scan_results(coordinator, manual, codex, claude, antigravity, preview)
 }
 
 fn scan_results(
@@ -128,6 +142,7 @@ fn scan_results(
     mut codex: CodexInstallation,
     mut claude: ClaudeInstallation,
     mut antigravity: AntigravityInstallation,
+    preview: impl FnOnce(&AllAppsScanReport),
 ) -> Result<AllAppsScanReport, String> {
     // Merge persisted custom portable installations (strictly read-only on scan!)
     // so custom portable copies created via IPC survive refreshes and restarts.
@@ -416,37 +431,10 @@ fn scan_results(
     }
 
     coordinator.path_guard.set_scan(roots, all_targets)?;
-    for (target, available, notes) in [
-        (&targets[0], &mut codex.has_backup, &mut codex.notes),
-        (&targets[1], &mut claude.has_backup, &mut claude.notes),
-        (
-            &targets[2],
-            &mut antigravity.has_backup,
-            &mut antigravity.notes,
-        ),
-    ] {
-        let had_legacy = target.as_ref().is_some_and(|t| {
-            default_backup_path(&t.primary_asar).exists()
-                || t.secondary_asar
-                    .as_ref()
-                    .is_some_and(|sec| default_backup_path(sec).exists())
-        });
-        *available = false;
-        if let Some(target) = target {
-            if target.primary_asar.is_file() {
-                let verifier = coordinator.signature_verifier_for(&target.app);
-                match coordinator.has_compatible_backup(target, verifier.as_ref()) {
-                    Ok(value) => *available = value,
-                    Err(error) => notes.push(format!("版本绑定备份校验失败：{error}")),
-                }
-            }
-        }
-        if had_legacy && !*available {
-            notes.push("旧版 .cca.bak 无法用于版本绑定还原。".into());
-        }
-    }
-
-    let report = AllAppsScanReport {
+    codex.has_backup = false;
+    claude.has_backup = false;
+    antigravity.has_backup = false;
+    let mut report = AllAppsScanReport {
         scanned_at: Utc::now().to_rfc3339(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -454,6 +442,52 @@ fn scan_results(
         claude,
         antigravity,
     };
+    preview(&report);
+    let results = std::thread::scope(|scope| {
+        let probes = targets.each_ref().map(|target| {
+            scope.spawn(move || {
+                let Some(target) = target else {
+                    return (false, Ok(false));
+                };
+                let legacy = default_backup_path(&target.primary_asar).exists()
+                    || target
+                        .secondary_asar
+                        .as_ref()
+                        .is_some_and(|p| default_backup_path(p).exists());
+                let available = if target.primary_asar.is_file() {
+                    let verifier = coordinator.signature_verifier_for(&target.app);
+                    coordinator.has_compatible_backup(target, verifier.as_ref())
+                } else {
+                    Ok(false)
+                };
+                (legacy, available)
+            })
+        });
+        probes.map(|probe| {
+            probe
+                .join()
+                .unwrap_or_else(|_| (false, Err("版本绑定备份探测异常".into())))
+        })
+    });
+    for ((available, notes), (legacy, result)) in [
+        (&mut report.codex.has_backup, &mut report.codex.notes),
+        (&mut report.claude.has_backup, &mut report.claude.notes),
+        (
+            &mut report.antigravity.has_backup,
+            &mut report.antigravity.notes,
+        ),
+    ]
+    .into_iter()
+    .zip(results)
+    {
+        match result {
+            Ok(ok) => *available = ok,
+            Err(err) => notes.push(format!("版本绑定备份校验失败：{err}")),
+        }
+        if legacy && !*available {
+            notes.push("旧版 .cca.bak 无法用于版本绑定还原。".into());
+        }
+    }
 
     if manual {
         coordinator.audit_store.try_push(AuditRecord {
@@ -504,6 +538,7 @@ mod tests {
                 serde_json::from_value(empty.clone()).unwrap(),
                 serde_json::from_value(empty.clone()).unwrap(),
                 serde_json::from_value(empty.clone()).unwrap(),
+                |_| {},
             )
             .unwrap()
         };

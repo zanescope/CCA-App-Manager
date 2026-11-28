@@ -57,6 +57,7 @@ impl OperationCoordinator {
         let phase_guard =
             self.operation_tracker
                 .enter("recover-pending", tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
         let locks =
             self.acquire_install_and_shared_locks(&expected_app, install_root, tx_id, "recover")?;
         self.check_and_reconcile_shared_codex_claim(&locks, Some(tx_id), Some(probe))?;
@@ -77,12 +78,12 @@ impl OperationCoordinator {
             }
         }
 
-        phase_guard.transition(OperationPhase::Committing);
+        phase_guard.transition(OperationPhase::Committing)?;
         let outcome = recover_journal_under_lock(lock, tx_id, &self.audit_store, &|p| {
             self.validate_recovery_path(&expected_app, tx_id, p)
         })
         .map_err(|e| e.to_string())?;
-        phase_guard.transition(OperationPhase::Finishing);
+        phase_guard.transition(OperationPhase::Finishing)?;
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         Ok(outcome)
     }
@@ -97,6 +98,7 @@ impl OperationCoordinator {
         let phase_guard =
             self.operation_tracker
                 .enter("resolve-blocked", tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
         let locks = self.acquire_install_and_shared_locks(
             &expected_app,
             install_root,
@@ -104,7 +106,7 @@ impl OperationCoordinator {
             "resolve-blocked",
         )?;
         self.check_and_reconcile_shared_codex_claim(&locks, Some(tx_id), None)?;
-        phase_guard.transition(OperationPhase::Committing);
+        phase_guard.transition(OperationPhase::Committing)?;
         let journal = resolve_blocked_journal_manually_under_lock(
             &locks.install,
             tx_id,
@@ -112,7 +114,7 @@ impl OperationCoordinator {
             &self.audit_store,
         )
         .map_err(|e| e.to_string())?;
-        phase_guard.transition(OperationPhase::Finishing);
+        phase_guard.transition(OperationPhase::Finishing)?;
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         Ok(journal)
     }

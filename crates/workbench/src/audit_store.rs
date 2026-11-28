@@ -1,31 +1,54 @@
-//! Durable JSONL audit ledger. Writers serialize replay detection, torn-tail repair and append.
+//! Durable JSONL ledger. A stable sibling lock serializes rotation, WAL replay and legacy upgrades.
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::VecDeque;
+mod segments;
+
+pub(crate) use segments::BoundedAuditTail;
+
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use tx_engine::{
-    atomic_replace_file_with_tx_id, create_synced_directories, sync_parent, AuditRecord, AuditSink,
+    atomic_replace_file_with_tx_id, create_synced_directories, sync_parent, write_atomic_json,
+    AuditRecord, AuditSink,
 };
 
 pub use crate::redaction::{mask_sensitive, redact_audit_record, sanitize_endpoint_url_for_audit};
 
 const MAX_DISPLAY_RECORDS: usize = 500;
+const ROTATE_BYTES: u64 = 10_000_000;
 
 pub struct AuditStore {
     log_path: PathBuf,
+    rotate_bytes: u64,
 }
 
-/// A crash before the newline can leave either a complete event or partial UTF-8/JSON.
 #[derive(Default)]
 struct Tail {
     valid_len: u64,
     needs_newline: bool,
 }
 
-fn scan(file: &File, mut visit: impl FnMut(AuditRecord) -> io::Result<()>) -> io::Result<Tail> {
+fn parse_line(line: &[u8], complete: bool) -> io::Result<Option<AuditRecord>> {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    match serde_json::from_slice::<AuditRecord>(line) {
+        Ok(mut record) => {
+            sanitize_record(&mut record);
+            Ok(Some(record))
+        }
+        Err(_) if !complete => Ok(None),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
+}
+
+fn scan(
+    file: &File,
+    active: bool,
+    mut visit: impl FnMut(AuditRecord) -> io::Result<()>,
+) -> io::Result<Tail> {
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut tail = Tail::default();
@@ -35,24 +58,42 @@ fn scan(file: &File, mut visit: impl FnMut(AuditRecord) -> io::Result<()>) -> io
             return Ok(tail);
         }
         let complete = line.last() == Some(&b'\n');
-        if !line.iter().all(u8::is_ascii_whitespace) {
-            match serde_json::from_slice::<AuditRecord>(&line) {
-                Ok(mut record) => {
-                    sanitize_record(&mut record);
-                    visit(record)?;
-                }
-                Err(_) if !complete => return Ok(tail),
-                Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidData, err)),
-            }
+        match parse_line(&line, complete || !active)? {
+            Some(record) => visit(record)?,
+            None if !line.iter().all(u8::is_ascii_whitespace) => return Ok(tail),
+            None => {}
         }
         tail.valid_len += line.len() as u64;
         tail.needs_newline = !complete;
     }
 }
 
+fn same_event(record: &AuditRecord, older: &AuditRecord) -> bool {
+    if record.tx_id.is_none() || older.tx_id != record.tx_id {
+        return false;
+    }
+    let legacy_rollback = record.action == "crash-recovery-rollback"
+        && older.files.is_empty()
+        && older.action.ends_with("-rollback");
+    let same_installation = match (&record.root_id, &older.root_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => {
+            record.target_path == older.target_path
+                || record
+                    .files
+                    .iter()
+                    .any(|f| f.target_path == older.target_path)
+        }
+    };
+    same_installation && (older.action == record.action || legacy_rollback)
+}
+
 impl AuditStore {
     pub fn open(log_path: PathBuf) -> Self {
-        Self { log_path }
+        Self {
+            log_path,
+            rotate_bytes: ROTATE_BYTES,
+        }
     }
 
     pub fn default_log_path() -> Result<PathBuf, String> {
@@ -72,47 +113,152 @@ impl AuditStore {
         self.append_idempotent(record)
     }
 
-    // Use a stable sibling lock: replaying a partially finalized older, per-file journal
-    // can require replacing the ledger inode. A lock on that inode would then be lost.
     fn lock_path(&self) -> PathBuf {
         self.log_path.with_added_extension("lock")
     }
 
+    fn upgrade_path(&self) -> PathBuf {
+        self.log_path.with_added_extension("upgrade.json")
+    }
+
+    /// A published intent represents exactly one complete replacement, even if the process
+    /// exited between rewriting two files. Only the writer materializes it on disk.
+    fn pending_upgrade(&self) -> io::Result<Option<AuditRecord>> {
+        match segments::open_file(&self.upgrade_path()) {
+            Ok(file) => {
+                let mut record: AuditRecord = serde_json::from_reader(file)?;
+                if record.tx_id.is_none() || record.files.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid audit upgrade intent",
+                    ));
+                }
+                sanitize_record(&mut record);
+                Ok(Some(record))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn snapshot<T>(&self, read: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        let path = self.lock_path();
+        let lock = match File::open(&path) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Opening the first writer lock can race with a read of a legacy ledger.
+                // Preserve read-only discovery; retry under the lock if a writer appeared.
+                let snapshot = read();
+                match File::open(path) {
+                    Ok(lock) => lock,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return snapshot,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        lock.lock_shared()?;
+        read()
+    }
+
+    fn paths(&self) -> io::Result<Vec<PathBuf>> {
+        let mut paths: Vec<_> = segments::archives(&self.log_path)?
+            .into_iter()
+            .map(|(_, _, p)| p)
+            .collect();
+        match fs::symlink_metadata(&self.log_path) {
+            Ok(_) => paths.push(self.log_path.clone()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(paths)
+    }
+
     fn read_records(&self, limit: Option<usize>) -> io::Result<Vec<AuditRecord>> {
-        let _lock = match File::open(self.lock_path()) {
-            Ok(lock) => {
-                lock.lock_shared()?;
-                Some(lock)
+        self.snapshot(|| {
+            let upgrade = self.pending_upgrade()?;
+            let mut records: Vec<_> = upgrade.iter().cloned().collect();
+            for path in self.paths()?.into_iter().rev() {
+                if Some(records.len()) == limit {
+                    break;
+                }
+                let mut file = segments::open_file(&path)?;
+                segments::recent(&mut file, path == self.log_path, |row| {
+                    if !upgrade.as_ref().is_some_and(|r| same_event(r, &row)) {
+                        records.push(row);
+                    }
+                    Some(records.len()) != limit
+                })?;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let file = match File::open(&self.log_path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let mut records = VecDeque::new();
-        scan(&file, |r| {
-            if limit == Some(records.len()) {
-                records.pop_front();
+            Ok(records)
+        })
+    }
+
+    /// Read the last bytes of the physical ledger as one locked snapshot, with a
+    /// single lookbehind byte for a line that starts exactly at the budget boundary.
+    pub(crate) fn tail_bytes(&self, limit: usize) -> Result<Option<BoundedAuditTail>, String> {
+        self.snapshot(|| {
+            let paths = self.paths()?;
+            if paths.is_empty() {
+                return Ok(None);
             }
-            records.push_back(r);
+            let mut remaining = limit.saturating_add(1);
+            let mut parts = Vec::new();
+            for path in paths.into_iter().rev() {
+                let mut file = segments::open_file(&path)?;
+                let len = file.metadata()?.len();
+                let count = len.min(remaining as u64) as usize;
+                if count != 0 {
+                    file.seek(SeekFrom::Start(len - count as u64))?;
+                    let mut suffix = vec![0; count];
+                    file.read_exact(&mut suffix)?;
+                    parts.push(suffix);
+                    remaining -= count;
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+            let mut buf: Vec<u8> = parts.into_iter().rev().flatten().collect();
+            let truncated = buf.len() > limit;
+            let starts_on_line_boundary = !truncated || buf.remove(0) == b'\n';
+            Ok(Some(BoundedAuditTail {
+                bytes_read: buf.len(),
+                buf,
+                truncated,
+                starts_on_line_boundary,
+            }))
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn validate_history(&self) -> Result<(), String> {
+        self.snapshot(|| {
+            self.pending_upgrade()?;
+            for path in self.paths()? {
+                scan(&segments::open_file(&path)?, path == self.log_path, |_| {
+                    Ok(())
+                })?;
+            }
             Ok(())
-        })?;
-        Ok(records.into_iter().rev().collect())
+        })
+        .map_err(|e| e.to_string())
     }
 
     pub fn list(&self) -> Result<Vec<AuditRecord>, String> {
         self.list_with_privacy(false)
     }
 
-    /// Return recent audit records, applying the single unified [`redact_audit_record`] policy
-    /// when `privacy_mode` is enabled so unredacted secrets never cross the IPC boundary.
     pub fn list_with_privacy(&self, privacy_mode: bool) -> Result<Vec<AuditRecord>, String> {
-        let mut records = self
-            .read_records(Some(MAX_DISPLAY_RECORDS))
-            .map_err(|e| e.to_string())?;
+        self.project(Some(MAX_DISPLAY_RECORDS), privacy_mode)
+    }
+
+    fn project(
+        &self,
+        limit: Option<usize>,
+        privacy_mode: bool,
+    ) -> Result<Vec<AuditRecord>, String> {
+        let mut records = self.read_records(limit).map_err(|e| e.to_string())?;
         if privacy_mode {
             for rec in &mut records {
                 redact_audit_record(rec);
@@ -122,19 +268,57 @@ impl AuditStore {
     }
 
     pub fn export_json(&self, privacy_mode: bool) -> Result<String, String> {
-        let mut records = self.read_records(None).map_err(|e| e.to_string())?;
-        if privacy_mode {
-            for rec in &mut records {
-                redact_audit_record(rec);
+        serde_json::to_string_pretty(&self.project(None, privacy_mode)?).map_err(|e| e.to_string())
+    }
+
+    fn active_writer(&self) -> io::Result<File> {
+        match segments::open_file(&self.log_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&self.log_path)
+    }
+
+    fn rotate_if_needed(&self) -> io::Result<()> {
+        if fs::metadata(&self.log_path)?.len() > self.rotate_bytes {
+            segments::rotate(&self.log_path)?;
+        }
+        Ok(())
+    }
+
+    // A legacy per-file group can straddle several archive segments. The durable intent
+    // makes the operation retryable and gives concurrent / first-after-crash readers one view.
+    fn finish_upgrade(&self, record: &AuditRecord) -> io::Result<()> {
+        for path in self.paths()? {
+            if path == self.log_path {
+                continue;
+            }
+            let file = segments::open_file(&path)?;
+            let mut matched = false;
+            scan(&file, false, |row| {
+                matched |= same_event(record, &row);
+                Ok(())
+            })?;
+            if matched {
+                rewrite_segment(&path, file, record, false)?;
             }
         }
-        serde_json::to_string_pretty(&records).map_err(|e| e.to_string())
+        rewrite_segment(&self.log_path, self.active_writer()?, record, true)?;
+        fs::remove_file(self.upgrade_path())?;
+        sync_parent(&self.log_path)?;
+        self.rotate_if_needed()
     }
 
     fn persist(&self, record: &AuditRecord) -> io::Result<()> {
-        if let Some(parent) = self.log_path.parent() {
-            create_synced_directories(parent)?;
-        }
+        create_synced_directories(segments::parent(&self.log_path))?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -142,87 +326,84 @@ impl AuditStore {
             .truncate(false)
             .open(self.lock_path())?;
         lock.lock()?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.log_path)?;
-        let matches = |r: &AuditRecord| {
-            let legacy_rollback = record.action == "crash-recovery-rollback"
-                && r.files.is_empty()
-                && r.action.ends_with("-rollback");
-            // Older per-file rows have no root ID. Match only the targets in this event.
-            let same_installation = match (&record.root_id, &r.root_id) {
-                (Some(a), Some(b)) => a == b,
-                _ => {
-                    record.target_path == r.target_path
-                        || record.files.iter().any(|f| f.target_path == r.target_path)
-                }
-            };
-            same_installation
-                && record.tx_id.is_some()
-                && r.tx_id == record.tx_id
-                && (r.action == record.action || legacy_rollback)
-        };
+        if let Some(pending) = self.pending_upgrade()? {
+            self.finish_upgrade(&pending)?;
+        }
+
         let mut found = false;
         let mut legacy = false;
-        let tail = scan(&file, |r| {
-            if matches(&r) {
+        let mut inspect = |row: AuditRecord| {
+            if same_event(record, &row) {
                 found = true;
-                legacy |= r.files.is_empty() && !record.files.is_empty();
+                legacy |= row.files.is_empty() && !record.files.is_empty();
             }
             Ok(())
-        })?;
-
+        };
+        // Non-transaction events are independent appends. WAL replay must search every
+        // segment, even when there is already a full match in the active file.
+        if record.tx_id.is_some() {
+            for (_, _, archive) in segments::archives(&self.log_path)? {
+                scan(&segments::open_file(&archive)?, false, &mut inspect)?;
+            }
+        }
+        let mut active = self.active_writer()?;
+        let tail = scan(&active, true, inspect)?;
         if legacy {
-            // Recover a legacy WAL that already wrote one or more per-file rows.
-            // Retain unrelated history while replacing that group by one complete event.
-            let tmp = self.log_path.with_added_extension("upgrade.tmp");
-            match fs::remove_file(&tmp) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
-            }
-            let mut opts = OpenOptions::new();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut staged = opts.open(&tmp)?;
-            #[cfg(unix)]
-            staged.set_permissions(file.metadata()?.permissions())?;
-            file.rewind()?;
-            scan(&file, |r| {
-                if !matches(&r) {
-                    write_event(&mut staged, &r)?;
-                }
-                Ok(())
-            })?;
-            write_event(&mut staged, record)?;
-            staged.sync_all()?;
-            drop(staged);
-            drop(file);
-            atomic_replace_file_with_tx_id(&tmp, &self.log_path, "audit-upgrade")?;
-            return Ok(());
+            drop(active);
+            write_atomic_json(&self.upgrade_path(), record, "audit-upgrade")?;
+            return self.finish_upgrade(record);
         }
-
-        if file.metadata()?.len() != tail.valid_len {
-            file.set_len(tail.valid_len)?;
+        if active.metadata()?.len() != tail.valid_len {
+            active.set_len(tail.valid_len)?;
         }
-        file.seek(SeekFrom::End(0))?;
+        active.seek(SeekFrom::End(0))?;
         if tail.needs_newline {
-            file.write_all(b"\n")?;
+            active.write_all(b"\n")?;
         }
         if !found {
-            write_event(&mut file, record)?;
+            write_event(&mut active, record)?;
         }
-        // Also sync a replay: the previous writer may have failed its own sync.
-        file.sync_all()?;
-        sync_parent(&self.log_path)
+        active.sync_all()?;
+        drop(active);
+        sync_parent(&self.log_path)?;
+        self.rotate_if_needed()
     }
+}
+
+fn rewrite_segment(
+    path: &Path,
+    mut source: File,
+    record: &AuditRecord,
+    active: bool,
+) -> io::Result<()> {
+    let tmp = path.with_added_extension("upgrade.tmp");
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut staged = opts.open(&tmp)?;
+    source.rewind()?;
+    scan(&source, active, |row| {
+        if !same_event(record, &row) {
+            write_event(&mut staged, &row)?;
+        }
+        Ok(())
+    })?;
+    if active {
+        write_event(&mut staged, record)?;
+    }
+    staged.sync_all()?;
+    drop(staged);
+    drop(source);
+    atomic_replace_file_with_tx_id(&tmp, path, "audit-upgrade")
 }
 
 fn write_event(file: &mut File, record: &AuditRecord) -> io::Result<()> {
@@ -248,6 +429,7 @@ fn sanitize_record(record: &mut AuditRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod rotation;
     use std::process::Command;
     use tx_engine::{
         load_journal_under_lock, reread_and_finalize_under_lock, AuditFileRecord, SharedStateRoot,
@@ -342,13 +524,36 @@ mod tests {
             .status()
             .unwrap();
         assert_eq!(child.code(), Some(73));
+        // The child exited after the actual fsync and before the WAL recorded
+        // auditCommitted. Age that row out of both active and latest segments.
+        let rotating = AuditStore {
+            log_path: path.clone(),
+            rotate_bytes: 1,
+        };
+        for i in 0..2 {
+            let mut filler = event();
+            filler.tx_id = Some(format!("history-{i}"));
+            rotating.try_push(filler).unwrap();
+        }
+        let segments = segments::archives(&path).unwrap();
+        assert_eq!(segments.len(), 2);
+        let mut active = event();
+        active.tx_id = Some("active-history".into());
+        store.try_push(active).unwrap();
+        assert!(fs::read_to_string(&segments[0].2)
+            .unwrap()
+            .contains("tx-exit"));
+        assert!(!fs::read_to_string(&segments[1].2)
+            .unwrap()
+            .contains("tx-exit"));
         let lock = shared
             .try_acquire_lock(&app, "recovery", "boot", "recover")
             .unwrap();
         let journal = load_journal_under_lock(&lock, "tx-exit").unwrap();
         assert_eq!(journal.state, TxState::Committed);
         assert!(!journal.audit_committed && !journal.temp_cleaned);
-        reread_and_finalize_under_lock(&lock, &store).unwrap();
+        let restarted = AuditStore::open(path.clone());
+        reread_and_finalize_under_lock(&lock, &restarted).unwrap();
         drop(lock);
         let lock = shared
             .try_acquire_lock(&app, "recovery", "boot2", "recover")
@@ -362,8 +567,14 @@ mod tests {
             assert_eq!(fs::read(app.join(name)).unwrap(), [2]);
         }
         drop(lock);
-        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
-        assert_eq!(reopened.list().unwrap()[0].files.len(), 2);
+        for privacy in [false, true] {
+            let rows: Vec<AuditRecord> =
+                serde_json::from_str(&reopened.export_json(privacy).unwrap()).unwrap();
+            let ids: Vec<_> = rows.iter().map(|r| r.tx_id.as_deref().unwrap()).collect();
+            assert_eq!(ids, ["active-history", "history-1", "history-0", "tx-exit"]);
+            assert_eq!(rows[3].files.len(), 2);
+            assert_eq!(rows, reopened.list_with_privacy(privacy).unwrap());
+        }
         store.try_push(event()).unwrap();
         let masked = store.export_json(true).unwrap();
         for private in ["alice", "bob", "private.example"] {

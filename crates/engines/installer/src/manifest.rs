@@ -65,6 +65,9 @@ pub struct CatalogManifest {
     pub schema_version: u32,
     pub published_at: String,
     pub apps: Vec<CatalogAppEntry>,
+    /// Cross-origin CDN redirects are opt-in and covered by the manifest digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_redirect_hosts: Vec<String>,
 }
 
 /// Separate trust evidence for the catalog manifest itself (independent from download mirrors).
@@ -118,6 +121,16 @@ pub fn validate_manifest_structure(manifest: &CatalogManifest) -> Result<()> {
         return Err(InstallerError::InvalidManifest(
             "清单中未包含任何应用条目".into(),
         ));
+    }
+    for host in &manifest.allowed_redirect_hosts {
+        if host.is_empty()
+            || host.contains(['/', ':', '@', '*', '?', '#', '\\'])
+            || url::Host::parse(host).is_err()
+        {
+            return Err(InstallerError::InvalidManifest(
+                "重定向白名单仅接受完整的 CDN 主机名。".into(),
+            ));
+        }
     }
     for app in &manifest.apps {
         if app.id.trim().is_empty() || app.version.trim().is_empty() {

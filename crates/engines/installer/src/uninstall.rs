@@ -185,14 +185,18 @@ fn uninstall_tx_marker(lock: &TargetLockGuard) -> PathBuf {
 /// Check whether `state_dir` has a genuinely unfinished `uninstall-tx.json`.
 /// If a leftover marker is already 100% completed (crash happened between removing `ManagedInstallRecord`
 /// and removing the marker file), cleans up the stale marker automatically so future installs are not blocked.
-pub(crate) fn has_unfinished_uninstall_tx(state_dir: &Path) -> Result<bool> {
+pub(crate) fn has_unfinished_uninstall_tx(
+    state_dir: &Path,
+    before_cleanup: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
     let marker = state_dir.join("uninstall-tx.json");
     if !marker.try_exists()? {
         return Ok(false);
     }
     let jrn: UninstallTxJournal = serde_json::from_slice(&fs::read(&marker)?)?;
     if jrn.is_fully_completed() {
-        let _ = retry_transient_fs(|| fs::remove_file(&marker));
+        before_cleanup()?;
+        retry_transient_fs(|| fs::remove_file(&marker))?;
         return Ok(false);
     }
     Ok(true)

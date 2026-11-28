@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub const OPERATION_CANCELLED: &str = "操作已取消。";
 
 /// Lifecycle phase of an active mutating operation in this workbench process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -87,6 +91,30 @@ pub struct ActiveOperationSnapshot {
     pub tx_id: Option<String>,
     #[serde(default)]
     pub active_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<OperationProgress>,
+}
+
+/// Per-operation event. A final Idle closes only this ID. Revisions order
+/// events observed from different worker threads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationProgress {
+    pub operation_id: String,
+    pub operation_kind: String,
+    pub phase: OperationPhase,
+    pub revision: u64,
+    pub cancellable: bool,
+    pub completed_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CancelOutcome {
+    Accepted,
+    PastBoundary,
+    NotActive,
 }
 
 /// Backend decision for window close / app quit requests (`CloseRequested` & `ExitRequested`).
@@ -135,12 +163,15 @@ impl QuitPolicy {
 #[derive(Debug, Clone)]
 struct TrackedOperation {
     guard_id: u64,
-    phase: OperationPhase,
-    operation_kind: String,
+    progress: OperationProgress,
+    token: CancellationToken,
+    last_bytes_event: Option<std::time::Instant>,
     tx_id: String,
 }
 
 type PhaseObserver = Arc<dyn Fn(&ActiveOperationSnapshot, &QuitPolicy) + Send + Sync>;
+
+type ProgressObserver = Arc<dyn Fn(OperationProgress) + Send + Sync>;
 
 /// Thread-safe multi-entry tracker supporting nested and concurrent operations.
 /// Every live `OperationPhaseGuard` owns a distinct slot; `snapshot()` and `evaluate_quit_policy()`
@@ -150,6 +181,7 @@ pub struct OperationStateTracker {
     next_guard_id: AtomicU64,
     active: Mutex<Vec<TrackedOperation>>,
     observer: Mutex<Option<PhaseObserver>>,
+    progress_observer: Mutex<Option<ProgressObserver>>,
 }
 
 impl std::fmt::Debug for OperationStateTracker {
@@ -179,6 +211,51 @@ impl OperationStateTracker {
         *slot = observer.map(|f| Arc::new(f) as PhaseObserver);
     }
 
+    pub fn set_progress_observer(
+        &self,
+        observer: impl Fn(OperationProgress) + Send + Sync + 'static,
+    ) {
+        *self
+            .progress_observer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(observer));
+    }
+
+    fn emit(&self, progress: OperationProgress) {
+        let observer = self
+            .progress_observer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(notify) = observer {
+            notify(progress);
+        }
+    }
+
+    /// Cancellation and the transition across the durable-write boundary share one lock.
+    pub fn cancel(&self, operation_id: &str) -> CancelOutcome {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = active
+            .iter_mut()
+            .find(|op| op.progress.operation_id == operation_id)
+        else {
+            return CancelOutcome::NotActive;
+        };
+        if entry.token.is_cancelled() {
+            return CancelOutcome::Accepted;
+        }
+        if !entry.progress.cancellable {
+            return CancelOutcome::PastBoundary;
+        }
+        entry.token.cancel();
+        entry.progress.cancellable = false;
+        entry.progress.revision += 1;
+        let event = entry.progress.clone();
+        drop(active);
+        self.emit(event);
+        CancelOutcome::Accepted
+    }
+
     fn notify_observer(&self) {
         let cb = self
             .observer
@@ -205,17 +282,33 @@ impl OperationStateTracker {
             .active
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let progress = OperationProgress {
+            operation_id: Uuid::new_v4().to_string(),
+            operation_kind: operation_kind.into(),
+            phase: initial_phase,
+            revision: 1,
+            cancellable: matches!(
+                initial_phase,
+                OperationPhase::Preparing | OperationPhase::Verifying | OperationPhase::Downloading
+            ),
+            completed_bytes: None,
+            total_bytes: None,
+        };
+        let token = CancellationToken::new();
         active.push(TrackedOperation {
             guard_id,
-            phase: initial_phase,
-            operation_kind: operation_kind.into(),
+            progress: progress.clone(),
+            token: token.clone(),
+            last_bytes_event: None,
             tx_id: tx_id.into(),
         });
         drop(active);
+        self.emit(progress);
         self.notify_observer();
         OperationPhaseGuard {
             tracker: self,
             guard_id,
+            token,
         }
     }
 
@@ -226,15 +319,16 @@ impl OperationStateTracker {
             .unwrap_or_else(|poison| poison.into_inner());
         let Some(top) = active
             .iter()
-            .max_by_key(|op| (op.phase.severity_rank(), op.guard_id))
+            .max_by_key(|op| (op.progress.phase.severity_rank(), op.guard_id))
         else {
             return ActiveOperationSnapshot::default();
         };
         ActiveOperationSnapshot {
-            busy: top.phase != OperationPhase::Idle,
-            phase: top.phase,
-            operation_kind: Some(top.operation_kind.clone()),
-            tx_id: Some(top.tx_id.clone()),
+            busy: top.progress.phase != OperationPhase::Idle,
+            phase: top.progress.phase,
+            operation_kind: Some(top.progress.operation_kind.clone()),
+            progress: Some(top.progress.clone()),
+            tx_id: (!top.tx_id.is_empty()).then(|| top.tx_id.clone()),
             active_count: active.len(),
         }
     }
@@ -244,16 +338,39 @@ impl OperationStateTracker {
         QuitPolicy::evaluate(force_quit, confirm_close, &snap)
     }
 
-    fn set_phase_by_guard_id(&self, guard_id: u64, phase: OperationPhase) {
+    fn set_phase_by_guard_id(&self, guard_id: u64, phase: OperationPhase) -> Result<(), String> {
         let mut active = self
             .active
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(entry) = active.iter_mut().find(|op| op.guard_id == guard_id) {
-            entry.phase = phase;
+        let entry = active
+            .iter_mut()
+            .find(|op| op.guard_id == guard_id)
+            .expect("live guard");
+        if entry.token.is_cancelled() {
+            return Err(OPERATION_CANCELLED.into());
         }
+        if entry.progress.phase == phase {
+            return Ok(());
+        }
+        if phase == OperationPhase::Idle
+            || (entry.progress.phase.is_point_of_no_return() && !phase.is_point_of_no_return())
+        {
+            return Err("操作越过提交边界后必须完成收尾，Idle 由作用域退出时发布。".into());
+        }
+        entry.progress.phase = phase;
+        entry.progress.cancellable &= matches!(
+            phase,
+            OperationPhase::Preparing | OperationPhase::Verifying | OperationPhase::Downloading
+        );
+        entry.progress.completed_bytes = None;
+        entry.progress.total_bytes = None;
+        entry.progress.revision += 1;
+        let event = entry.progress.clone();
         drop(active);
+        self.emit(event);
         self.notify_observer();
+        Ok(())
     }
 
     fn remove_by_guard_id(&self, guard_id: u64) {
@@ -261,8 +378,15 @@ impl OperationStateTracker {
             .active
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        active.retain(|op| op.guard_id != guard_id);
+        let Some(index) = active.iter().position(|op| op.guard_id == guard_id) else {
+            return;
+        };
+        let mut event = active.remove(index).progress;
+        event.phase = OperationPhase::Idle;
+        event.cancellable = false;
+        event.revision += 1;
         drop(active);
+        self.emit(event);
         self.notify_observer();
     }
 }
@@ -271,11 +395,53 @@ impl OperationStateTracker {
 pub struct OperationPhaseGuard<'a> {
     tracker: &'a OperationStateTracker,
     guard_id: u64,
+    token: CancellationToken,
 }
 
 impl OperationPhaseGuard<'_> {
-    pub fn transition(&self, phase: OperationPhase) {
-        self.tracker.set_phase_by_guard_id(self.guard_id, phase);
+    pub fn transition(&self, phase: OperationPhase) -> Result<(), String> {
+        self.tracker.set_phase_by_guard_id(self.guard_id, phase)
+    }
+
+    pub(crate) fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<(), String> {
+        if self.token.is_cancelled() {
+            Err(OPERATION_CANCELLED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn report_bytes(&self, completed: u64, total: u64) {
+        let mut active = self
+            .tracker
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = active.iter_mut().find(|op| op.guard_id == self.guard_id) else {
+            return;
+        };
+        if entry.token.is_cancelled() || entry.progress.phase != OperationPhase::Downloading {
+            return;
+        }
+        entry.progress.completed_bytes = Some(completed);
+        entry.progress.total_bytes = Some(total);
+        // Snapshot queries always receive the latest counts. Bound IPC fanout for small chunks.
+        if completed != total
+            && entry
+                .last_bytes_event
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(100))
+        {
+            return;
+        }
+        entry.last_bytes_event = Some(std::time::Instant::now());
+        entry.progress.revision += 1;
+        let event = entry.progress.clone();
+        drop(active);
+        self.tracker.emit(event);
     }
 }
 
@@ -289,6 +455,9 @@ impl Drop for OperationPhaseGuard<'_> {
 /// `electron-state` errors as well as Chinese coordinator messages) into a stable machine code
 /// for frontend dual-layer copy.
 pub fn classify_error_code(raw: &str) -> &'static str {
+    if raw == OPERATION_CANCELLED {
+        return "operation_cancelled";
+    }
     let lower = raw.to_ascii_lowercase();
     if raw.contains("正在运行")
         || raw.contains("请先完全退出")
@@ -399,6 +568,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancellation_and_commit_have_exactly_one_winner_and_stale_ids_are_inert() {
+        use std::sync::Barrier;
+        let tracker = OperationStateTracker::new();
+        for _ in 0..48 {
+            let guard = tracker.enter("test", "same-wal-label", OperationPhase::Preparing);
+            let id = tracker.snapshot().progress.unwrap().operation_id;
+            let start = Barrier::new(2);
+            let (cancel, crossed) = std::thread::scope(|scope| {
+                let cancel = scope.spawn(|| {
+                    start.wait();
+                    tracker.cancel(&id)
+                });
+                start.wait();
+                let crossed = guard.transition(OperationPhase::Committing).is_ok();
+                (cancel.join().unwrap(), crossed)
+            });
+            match cancel {
+                CancelOutcome::Accepted => {
+                    assert!(!crossed);
+                    assert!(guard.checkpoint().is_err());
+                }
+                CancelOutcome::PastBoundary => {
+                    assert!(crossed);
+                    guard.transition(OperationPhase::Finishing).unwrap();
+                    assert!(guard.transition(OperationPhase::Preparing).is_err());
+                    assert!(guard.transition(OperationPhase::Idle).is_err());
+                    assert_eq!(tracker.snapshot().phase, OperationPhase::Finishing);
+                    assert_eq!(tracker.cancel(&id), CancelOutcome::PastBoundary);
+                }
+                CancelOutcome::NotActive => panic!("live guard missing"),
+            }
+            drop(guard);
+            let newer = tracker.enter("test", "same-wal-label", OperationPhase::Downloading);
+            assert_eq!(tracker.cancel(&id), CancelOutcome::NotActive);
+            assert!(newer.checkpoint().is_ok());
+        }
+    }
+
+    #[test]
     fn quit_policy_preserves_outer_committing_block_across_nested_operations() {
         let tracker = OperationStateTracker::new();
         assert_eq!(
@@ -411,7 +619,7 @@ mod tests {
             "tx-outer",
             OperationPhase::Preparing,
         );
-        outer.transition(OperationPhase::Committing);
+        outer.transition(OperationPhase::Committing).unwrap();
         assert!(matches!(
             tracker.evaluate_quit_policy(false, false),
             QuitPolicy::Block {
@@ -433,7 +641,7 @@ mod tests {
                     ..
                 }
             ));
-            inner.transition(OperationPhase::Finishing);
+            inner.transition(OperationPhase::Finishing).unwrap();
             assert!(matches!(
                 tracker.evaluate_quit_policy(false, false),
                 QuitPolicy::Block {
@@ -444,7 +652,7 @@ mod tests {
         }
 
         // After inner drops, outer is STILL tracked; transitioning outer to Finishing stays Blocked!
-        outer.transition(OperationPhase::Finishing);
+        outer.transition(OperationPhase::Finishing).unwrap();
         let snap_after_inner = tracker.snapshot();
         assert!(snap_after_inner.busy);
         assert_eq!(snap_after_inner.phase, OperationPhase::Finishing);

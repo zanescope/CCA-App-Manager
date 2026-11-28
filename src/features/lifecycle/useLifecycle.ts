@@ -29,11 +29,11 @@ import {
 export { DEFAULT_UNINSTALL_SELECTION };
 
 export interface LifecycleRefreshDeps {
-  scanAllApps: (manual?: boolean) => Promise<AllAppsScanReport>;
+  scanAllApps: typeof scanAllApps;
   listManagedInstallations: () => Promise<ManagedInstallRecord[]>;
   getConfigHealth: () => Promise<ConfigHealthReport>;
   refreshAuditLogs: () => Promise<void>;
-  setScan: (report: AllAppsScanReport) => void;
+  setScan: (report: AllAppsScanReport | null) => void;
   setManagedInstalls: (records: ManagedInstallRecord[]) => void;
   setConfigHealth: (health: ConfigHealthReport) => void;
   setStatusMessage: (message: string) => void;
@@ -48,10 +48,15 @@ export interface LifecycleRefreshDeps {
 export async function runLifecycleRefresh(deps: LifecycleRefreshDeps, manual = false): Promise<void> {
   const failures: unknown[] = [];
 
+  let discovery: AllAppsScanReport | undefined;
   try {
-    const report = await deps.scanAllApps(manual);
+    const report = await deps.scanAllApps(manual, (preview) => {
+      discovery = preview;
+      deps.setScan(preview);
+    });
     deps.setScan(report);
   } catch (err) {
+    deps.setScan(discovery ? { ...discovery, backupCheckPending: false } : null);
     failures.push(err);
   }
 
@@ -104,6 +109,7 @@ export function useLifecycle({
   const [scanning, setScanning] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const lastRefreshError = useRef<string | null>(null);
+  const scanGeneration = useRef(0);
 
   const [archivePath, setArchivePath] = useState("");
   const [destRoot, setDestRoot] = useState("");
@@ -124,6 +130,7 @@ export function useLifecycle({
   }
 
   async function refreshAll(manual = false) {
+    const generation = ++scanGeneration.current;
     const statusAtStart = getStatusGeneration();
     setScanning(true);
     try {
@@ -133,7 +140,9 @@ export function useLifecycle({
           listManagedInstallations,
           getConfigHealth,
           refreshAuditLogs,
-          setScan,
+          setScan: (report) => {
+            if (scanGeneration.current === generation) setScan(report);
+          },
           setManagedInstalls,
           setConfigHealth,
           setStatusMessage: (message) => {
@@ -152,7 +161,7 @@ export function useLifecycle({
         manual,
       );
     } finally {
-      setScanning(false);
+      if (scanGeneration.current === generation) setScanning(false);
     }
   }
 

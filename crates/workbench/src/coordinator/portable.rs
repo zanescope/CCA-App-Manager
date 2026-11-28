@@ -851,6 +851,7 @@ impl OperationCoordinator {
     /// has a byte-for-byte SHA-256 identical `AppxBlockMap.xml`!
     pub(super) fn try_backfill_legacy_store_provenance_under_lock(
         &self,
+        phase_guard: &crate::operation_guard::OperationPhaseGuard<'_>,
         lock: &TargetLockGuard,
         target: &InstallTargetFiles,
         sig_verifier: &dyn SignatureVerifier,
@@ -877,6 +878,7 @@ impl OperationCoordinator {
             verified_publisher: publisher,
             recorded_at: chrono::Utc::now().to_rfc3339(),
         };
+        phase_guard.transition(OperationPhase::Committing)?;
         electron_state::write_store_provenance(lock, &record).map_err(|e| e.to_string())?;
         Ok(true)
     }
@@ -932,6 +934,7 @@ impl OperationCoordinator {
         let phase_guard =
             self.operation_tracker
                 .enter("codex-portable-clone", &tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
         let lock = self
             .shared_state
             .try_acquire_lock(
@@ -994,8 +997,14 @@ impl OperationCoordinator {
 
         // If a prior attempt already published `dest_root` and crashed before registration/audit,
         // finish that exact publish idempotently instead of failing with "non-empty directory"!
-        if let Some(finalized) = self.reconcile_existing_portable_staging(&lock)? {
-            return Ok(finalized);
+        if staging_marker_path(&lock)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            phase_guard.transition(OperationPhase::Committing)?;
+            if let Some(finalized) = self.reconcile_existing_portable_staging(&lock)? {
+                return Ok(finalized);
+            }
         }
 
         let canonical_dest = lock.install_root().to_path_buf();
@@ -1042,7 +1051,10 @@ impl OperationCoordinator {
         let dest_parent = canonical_dest
             .parent()
             .ok_or_else(|| format!("无法确定目标便携目录的父目录: {}", canonical_dest.display()))?;
-        create_synced_directories(dest_parent).map_err(|e| e.to_string())?;
+        if !dest_parent.try_exists().map_err(|e| e.to_string())? {
+            phase_guard.transition(OperationPhase::Committing)?;
+            create_synced_directories(dest_parent).map_err(|e| e.to_string())?;
+        }
         let canonical_dest = checked_path(&canonical_dest).map_err(|e| e.to_string())?;
         let staging_dir = tx_scoped_sibling_path(&canonical_dest, &tx_id, "stage");
         let marker_path = staging_marker_path(&lock);
@@ -1070,6 +1082,7 @@ impl OperationCoordinator {
             registered: false,
             audit_committed: false,
         };
+        phase_guard.transition(OperationPhase::Committing)?;
         write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))
             .map_err(|e| e.to_string())?;
 
@@ -1252,7 +1265,6 @@ impl OperationCoordinator {
         }
 
         // 5. Atomically publish verified staging directory into `canonical_dest` while still holding lock.
-        phase_guard.transition(OperationPhase::Committing);
         if dest_existed_empty {
             if let Err(err) = retry_transient_fs(|| fs::remove_dir(&canonical_dest)) {
                 cleanup_owned_staging(&staging_dir, &marker_path);
@@ -1282,7 +1294,7 @@ impl OperationCoordinator {
             return Err("injected fault: AfterPublishBeforeAudit".into());
         }
 
-        phase_guard.transition(OperationPhase::Finishing);
+        phase_guard.transition(OperationPhase::Finishing)?;
         self.finalize_published_portable(&lock, &marker_path, staging_record)
     }
 }

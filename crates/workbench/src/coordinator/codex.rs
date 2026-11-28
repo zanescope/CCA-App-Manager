@@ -496,9 +496,10 @@ impl OperationCoordinator {
             let _ = self.path_guard.validate_allowed(dir)?;
         }
 
-        let _phase_guard =
+        let phase_guard =
             self.operation_tracker
                 .enter("codex-localize", tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
         let locks = self.acquire_install_and_shared_locks(
             "codex",
             &target.install_root,
@@ -547,7 +548,12 @@ impl OperationCoordinator {
         let target = &target_owned;
         // Backfill `store-provenance.json` for legacy `287e3b8` Store clones ONLY when their
         // `AppxBlockMap.xml` matches a live, package-level verified official Store package byte-for-byte.
-        let _ = self.try_backfill_legacy_store_provenance_under_lock(lock, target, sig_verifier)?;
+        let _ = self.try_backfill_legacy_store_provenance_under_lock(
+            &phase_guard,
+            lock,
+            target,
+            sig_verifier,
+        )?;
 
         // Load verified i18n pack (builtin or SHA-256 verified override + lint gate).
         let (pack, pack_source_kind) = resolve_pack(
@@ -557,6 +563,7 @@ impl OperationCoordinator {
         )
         .map_err(|e| e.to_string())?;
 
+        phase_guard.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock).map_err(|e| e.to_string())?;
         let plan = plan_codex_asar_file(
             &target.primary_asar,
@@ -672,14 +679,14 @@ impl OperationCoordinator {
         {
             let backups_dir = lock.backups_dir();
             let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
-                .map_err(|e| self.baseline_error(lock, target, e))?;
+                .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
             if classification.state == InstallBaselineState::PatchedByCca {
                 let active_backup = classification
                     .active_backup
                     .as_ref()
                     .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(lock, target, e))?;
+                    .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
                 let primary_sha = classification
                     .current_file_hashes
                     .get("primary_asar")
@@ -689,6 +696,7 @@ impl OperationCoordinator {
                     .get("primary_asar")
                     .cloned()
                     .unwrap_or_default();
+                phase_guard.transition(OperationPhase::Finishing)?;
                 let now = chrono::Utc::now().to_rfc3339();
                 self.audit_store.try_push(AuditRecord {
                     timestamp: now.clone(),
@@ -742,7 +750,7 @@ impl OperationCoordinator {
             }
         }
 
-        _phase_guard.transition(OperationPhase::Committing);
+        phase_guard.transition(OperationPhase::Committing)?;
         if !extra_writes.is_empty() {
             self.record_shared_codex_claim(&locks, tx_id, "localize")?;
         }
@@ -761,9 +769,9 @@ impl OperationCoordinator {
             sig_verifier,
             &self.audit_store,
         )
-        .map_err(|e| self.baseline_error(lock, target, e));
+        .map_err(|e| self.baseline_error(&phase_guard, lock, target, e));
 
-        _phase_guard.transition(OperationPhase::Finishing);
+        phase_guard.transition(OperationPhase::Finishing)?;
         if !extra_writes.is_empty() {
             self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         }
@@ -800,6 +808,7 @@ impl OperationCoordinator {
         let phase_guard =
             self.operation_tracker
                 .enter("codex-restore", tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
         let locks =
             self.acquire_install_and_shared_locks("codex", &target.install_root, tx_id, "restore")?;
         let lock = &locks.install;
@@ -838,7 +847,12 @@ impl OperationCoordinator {
         let target = &target_owned;
         // Backfill `store-provenance.json` for legacy `287e3b8` Store clones before restore
         // ONLY when their `AppxBlockMap.xml` matches a live package-level verified official Store package!
-        let _ = self.try_backfill_legacy_store_provenance_under_lock(lock, target, sig_verifier)?;
+        let _ = self.try_backfill_legacy_store_provenance_under_lock(
+            &phase_guard,
+            lock,
+            target,
+            sig_verifier,
+        )?;
 
         let mut extra_writes: Vec<StagedFileWrite> = Vec::new();
         let mut extra_expected_before: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -921,7 +935,7 @@ impl OperationCoordinator {
             )
         };
 
-        phase_guard.transition(OperationPhase::Committing);
+        phase_guard.transition(OperationPhase::Committing)?;
         if !extra_writes.is_empty() {
             self.record_shared_codex_claim(&locks, tx_id, "restore")?;
         }
@@ -936,9 +950,9 @@ impl OperationCoordinator {
             sig_verifier,
             &self.audit_store,
         )
-        .map_err(|e| self.baseline_error(lock, target, e));
+        .map_err(|e| self.baseline_error(&phase_guard, lock, target, e));
 
-        phase_guard.transition(OperationPhase::Finishing);
+        phase_guard.transition(OperationPhase::Finishing)?;
         if !extra_writes.is_empty() {
             self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         }
@@ -992,6 +1006,12 @@ impl OperationCoordinator {
         tx_id: &str,
         crash_point: CrashPoint,
     ) -> Result<AuditRecord, String> {
+        let phase_guard = self.operation_tracker.enter(
+            "codex-locale-conflict-resolve",
+            tx_id,
+            OperationPhase::Preparing,
+        );
+        phase_guard.checkpoint()?;
         let app = self.path_guard.writable_app(install_root)?;
         if app != "codex" {
             return Err("此安装目录不属于 Codex，无法清理 Codex 语言配置冲突状态。".into());
@@ -1033,6 +1053,7 @@ impl OperationCoordinator {
                     if jrn.action == "codex-locale-conflict-resolved"
                         && jrn.state == TxState::Committed
                     {
+                        phase_guard.transition(OperationPhase::Finishing)?;
                         return Ok(AuditRecord {
                             timestamp: jrn.updated_at,
                             app: "codex".into(),
@@ -1073,11 +1094,7 @@ impl OperationCoordinator {
             target_path: patch_path.clone(),
             payload: None,
         }];
-        let phase_guard = self.operation_tracker.enter(
-            "codex-locale-conflict-resolve",
-            tx_id,
-            OperationPhase::Committing,
-        );
+        phase_guard.transition(OperationPhase::Committing)?;
         self.record_shared_codex_claim(&locks, tx_id, "resolve-codex-locale-conflict")?;
         let tx_res = tx_engine::fault_injection::with(crash_point, || {
             tx_engine::TxRequest::new(
@@ -1091,7 +1108,7 @@ impl OperationCoordinator {
             .execute(lock, &self.audit_store)
         })
         .map_err(|e| e.to_string());
-        phase_guard.transition(OperationPhase::Finishing);
+        phase_guard.transition(OperationPhase::Finishing)?;
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         let (journal, _) = tx_res?;
 

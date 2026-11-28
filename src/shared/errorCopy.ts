@@ -11,6 +11,7 @@
 export type FailureCode =
   | "process_running"
   | "operation_busy"
+  | "operation_cancelled"
   | "install_id_conflict"
   | "l4_confirmation_required"
   | "manual_review_required"
@@ -33,6 +34,7 @@ export interface FailureSurface {
 const FAILURE_COPY: Record<FailureCode, string> = {
   process_running: "目标客户端仍在运行，请先完全退出后再重试。",
   operation_busy: "另一个操作正在占用该安装目录，请等待完成后重试。",
+  operation_cancelled: "操作已取消。",
   install_id_conflict: "安装标识已绑定到其他安装目录，已保留原有登记与恢复记录。",
   l4_confirmation_required: "删除 L4 用户配置与聊天记录前，需要先勾选二次确认。",
   manual_review_required: "检测到未完成或需人工核查的历史状态，已保留现场未做覆盖。",

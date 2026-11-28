@@ -2,10 +2,13 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::operation_guard::{OperationPhase, OPERATION_CANCELLED};
 use crate::redaction::{sanitize_endpoint_url_for_audit_with_secrets, scrub_known_secrets_in_text};
 use chrono::Utc;
 use tx_engine::AuditRecord;
-use verifier::{verify_models_zero_cost, ApiProtocol, ModelsCheckReport, VerifierError};
+use verifier::{
+    verify_models_controlled, ApiProtocol, ModelsCheckReport, RedirectMode, VerifierError,
+};
 
 fn sanitize_content_type_for_public(raw: &str, secrets: &[&str]) -> Option<String> {
     let essence = raw.split(';').next()?.trim().to_ascii_lowercase();
@@ -105,14 +108,36 @@ pub async fn verify_endpoint_models(
     protocol: String,
     coordinator: &crate::coordinator::OperationCoordinator,
 ) -> Result<ModelsCheckReport, String> {
+    verify_endpoint_models_with_redirects(base_url, api_key, protocol, false, coordinator).await
+}
+
+pub async fn verify_endpoint_models_with_redirects(
+    base_url: String,
+    api_key: String,
+    protocol: String,
+    allow_same_origin_redirects: bool,
+    coordinator: &crate::coordinator::OperationCoordinator,
+) -> Result<ModelsCheckReport, String> {
+    let guard = coordinator
+        .operation_tracker
+        .enter("verify-models", "", OperationPhase::Verifying);
+    let mode = if allow_same_origin_redirects {
+        RedirectMode::SameHttpsOrigin
+    } else {
+        RedirectMode::None
+    };
     let proto = match protocol.as_str() {
         "anthropic" => ApiProtocol::Anthropic,
         "gemini" => ApiProtocol::Gemini,
         _ => ApiProtocol::OpenAi,
     };
-    let report = verify_models_zero_cost(&base_url, &api_key, proto)
+    let report = verify_models_controlled(&base_url, &api_key, proto, mode, guard.token())
         .await
-        .map_err(|e| sanitize_verifier_error(e, &api_key))?;
+        .map_err(|e| match e {
+            VerifierError::Cancelled => OPERATION_CANCELLED.to_owned(),
+            other => sanitize_verifier_error(other, &api_key),
+        })?;
+    guard.transition(OperationPhase::Finishing)?;
     let report = sanitize_verification_report(report, &api_key);
 
     coordinator

@@ -806,6 +806,47 @@ pub fn publish_portable_zip_install_with_cleanup(
     post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
     fault: DirPublishFault,
 ) -> Result<DirPublishOutcome> {
+    publish_portable_zip_controlled(
+        shared,
+        install_id,
+        app_id,
+        version,
+        zip_path,
+        expected_zip_sha256,
+        provenance,
+        dest_root,
+        protected_user_data,
+        tx_id,
+        flavor_id,
+        audit_sink,
+        staging_validator,
+        post_publish_cleanup,
+        &|| Ok(()),
+        fault,
+    )
+}
+
+/// The caller closes cancellation under the destination lock before the first durable
+/// publication record, or before replaying an existing interrupted publication.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_portable_zip_controlled(
+    shared: &SharedStateRoot,
+    install_id: &str,
+    app_id: &str,
+    version: &str,
+    zip_path: &Path,
+    expected_zip_sha256: &str,
+    provenance: ManifestProvenance,
+    dest_root: &Path,
+    protected_user_data: &[PathBuf],
+    tx_id: &str,
+    flavor_id: &str,
+    audit_sink: &dyn AuditSink,
+    staging_validator: Option<&dyn Fn(&Path) -> Result<Option<String>>>,
+    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
+    begin_publication: &dyn Fn() -> Result<()>,
+    fault: DirPublishFault,
+) -> Result<DirPublishOutcome> {
     validate_id(tx_id)?;
     validate_id(install_id)?;
     let actual_zip_sha = file_sha256_hex(zip_path)?;
@@ -858,12 +899,16 @@ pub fn publish_portable_zip_install_with_cleanup(
             jrn.tx_id, jrn.state
         )));
     }
-    if crate::uninstall::has_unfinished_uninstall_tx(lock.install_state_dir())? {
+    if crate::uninstall::has_unfinished_uninstall_tx(lock.install_state_dir(), begin_publication)? {
         return Err(InstallerError::PreconditionFailed(
             "目标目录存在尚未完成的卸载事务，请先完成上次卸载后再执行安装或更新。".into(),
         ));
     }
 
+    // Prior published files may already require registration and audit.
+    if dir_publish_marker(&lock).try_exists()? {
+        begin_publication()?;
+    }
     // Recover any interrupted prior publish FIRST!
     if let Some(recovered) = recover_interrupted_dir_publish_under_lock_with_cleanup(
         shared,
@@ -884,7 +929,10 @@ pub fn publish_portable_zip_install_with_cleanup(
     let parent = dest
         .parent()
         .ok_or_else(|| InstallerError::UnsafePath("无法解析安装目标父目录".into()))?;
-    create_synced_directories(parent)?;
+    if !parent.try_exists()? {
+        begin_publication()?;
+        create_synced_directories(parent)?;
+    }
     let dest = checked_path(&dest)?;
 
     let staging_dir = tx_scoped_sibling_path(&dest, tx_id, "new");
@@ -941,6 +989,7 @@ pub fn publish_portable_zip_install_with_cleanup(
         None
     };
 
+    begin_publication()?;
     let mut jrn = DirPublishJournal {
         schema_version: 1,
         tx_id: tx_id.to_string(),

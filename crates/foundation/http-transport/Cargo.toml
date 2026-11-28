@@ -1,0 +1,16 @@
+[package]
+name = "http-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pinned direct HTTP connections for artifact download and read-only endpoint checks."
+
+[features]
+test-tls = []
+
+[dependencies]
+thiserror.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url.workspace = true

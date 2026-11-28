@@ -64,6 +64,7 @@ impl OperationCoordinator {
         let phase_guard =
             self.operation_tracker
                 .enter("claude-localize", tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
         let locks = self.acquire_install_and_shared_locks(
             "claude",
             &target.install_root,
@@ -97,6 +98,7 @@ impl OperationCoordinator {
         )
         .map_err(|e| e.to_string())?;
 
+        phase_guard.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock).map_err(|e| e.to_string())?;
         let plan = plan_claude_asar_files(
             &target.primary_asar,
@@ -126,20 +128,20 @@ impl OperationCoordinator {
         {
             let backups_dir = lock.backups_dir();
             let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
-                .map_err(|e| self.baseline_error(lock, target, e))?;
+                .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
             if classification.state == InstallBaselineState::PatchedByCca {
                 let active_backup = classification
                     .active_backup
                     .as_ref()
                     .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(lock, target, e))?;
+                    .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
                 electron_state::verify_macos_bundle_sync_compatible(
                     target,
                     &classification.current_header_hashes,
                     macos_bundle_sync_mode_for("claude"),
                 )
-                .map_err(|e| self.baseline_error(lock, target, e))?;
+                .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
                 let primary_sha = classification
                     .current_file_hashes
                     .get("primary_asar")
@@ -150,6 +152,7 @@ impl OperationCoordinator {
                     .cloned()
                     .unwrap_or_default();
                 let now = chrono::Utc::now().to_rfc3339();
+                phase_guard.transition(OperationPhase::Finishing)?;
                 self.audit_store.try_push(AuditRecord {
                     timestamp: now.clone(),
                     app: "claude".into(),
@@ -203,7 +206,7 @@ impl OperationCoordinator {
             }
         }
 
-        phase_guard.transition(OperationPhase::Committing);
+        phase_guard.transition(OperationPhase::Committing)?;
         let patch = execute_versioned_asar_patch_with_bundle_sync(
             lock,
             target,
@@ -218,8 +221,8 @@ impl OperationCoordinator {
             sig_verifier,
             &self.audit_store,
         )
-        .map_err(|e| self.baseline_error(lock, target, e))?;
-        phase_guard.transition(OperationPhase::Finishing);
+        .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
+        phase_guard.transition(OperationPhase::Finishing)?;
 
         Ok(ClaudeLocalizeResult {
             patch,

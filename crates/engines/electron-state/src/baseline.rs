@@ -638,15 +638,90 @@ pub fn classify_install_baseline_with_verified_blockmap(
     sig_verifier: &dyn SignatureVerifier,
     fallback_verified_blockmap: Option<(&Path, &str)>,
 ) -> Result<BaselineClassification> {
+    classify_baseline(
+        target,
+        backups_dir,
+        sig_verifier,
+        fallback_verified_blockmap,
+        Inspection::Full,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Inspection<'a> {
+    Full,
+    Scan {
+        cache: &'a crate::ScanDigestCache,
+        legacy_blockmap: &'a dyn Fn() -> Option<(PathBuf, String)>,
+    },
+}
+
+impl Inspection<'_> {
+    fn digest(self, path: &Path) -> asar_core::Result<String> {
+        match self {
+            Self::Full => file_sha256_hex(path),
+            Self::Scan { cache, .. } => cache.digest(path),
+        }
+    }
+
+    fn archive(self, path: &Path) -> asar_core::Result<asar_core::ParsedAsar> {
+        match self {
+            Self::Full => asar_core::parse_asar_file(path),
+            Self::Scan { cache, .. } => cache.archive(path),
+        }
+    }
+}
+
+/// Read-only UI projection. Restore requires a match with the active backup's
+/// original or last-patched contents. Signed and unsigned upstream upgrades both
+/// disable Restore. Trusted Store blockmaps still require package verification.
+pub fn scan_restore_availability(
+    target: &InstallTargetFiles,
+    backups_dir: &Path,
+    verifier: &dyn SignatureVerifier,
+    legacy_blockmap: &dyn Fn() -> Option<(PathBuf, String)>,
+    cache: &crate::ScanDigestCache,
+) -> Result<bool> {
+    let inspection = Inspection::Scan {
+        cache,
+        legacy_blockmap,
+    };
+    let result = classify_baseline(target, backups_dir, verifier, None, inspection)?;
+    if !matches!(
+        result.state,
+        InstallBaselineState::PatchedByCca
+            | InstallBaselineState::VerifiedOfficialBaseline
+            | InstallBaselineState::RecordedLocalInitialBaseline
+    ) {
+        return Ok(false);
+    }
+    let Some(active) = result.active_backup else {
+        return Ok(false);
+    };
+    verify_backup_files(backups_dir, &active, inspection)?;
+    Ok(true)
+}
+
+fn classify_baseline(
+    target: &InstallTargetFiles,
+    backups_dir: &Path,
+    sig_verifier: &dyn SignatureVerifier,
+    fallback_verified_blockmap: Option<(&Path, &str)>,
+    inspection: Inspection<'_>,
+) -> Result<BaselineClassification> {
     let active_backup = load_active_backup(backups_dir)?;
-    let sig_status =
-        sig_verifier.verify_installation(&target.install_root, target.exe_path.as_deref());
+    let sig_status = match inspection {
+        Inspection::Full => {
+            sig_verifier.verify_installation(&target.install_root, target.exe_path.as_deref())
+        }
+        Inspection::Scan { .. } => CodeSignatureStatus::UnsignedOrUnverified,
+    };
 
     let mut current_file_hashes = BTreeMap::new();
     let mut current_header_hashes = BTreeMap::new();
 
     // 1. Parse primary ASAR & check unpacked sidecar completeness.
-    let primary_sha = match file_sha256_hex(&target.primary_asar) {
+    let primary_sha = match inspection.digest(&target.primary_asar) {
         Ok(b) => b,
         Err(e) => {
             return Ok(BaselineClassification {
@@ -664,7 +739,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
 
     current_file_hashes.insert("primary_asar".into(), primary_sha.clone());
 
-    let parsed_primary = match asar_core::parse_asar_file(&target.primary_asar) {
+    let parsed_primary = match inspection.archive(&target.primary_asar) {
         Ok(p) => p,
         Err(e) => {
             return Ok(BaselineClassification {
@@ -728,9 +803,22 @@ pub fn classify_install_baseline_with_verified_blockmap(
         .map(|(root, xml)| (root.as_path(), xml.as_str()))
         .or(fallback_verified_blockmap);
 
-    if let Err(e) = parsed_primary
-        .verify_unpacked_sidecar_with_trusted_blockmap(&target.primary_asar, trusted_bm_ref)
-    {
+    let mut sidecar = parsed_primary
+        .verify_unpacked_sidecar_with_trusted_blockmap(&target.primary_asar, trusted_bm_ref);
+    if sidecar.is_err() && trusted_bm_ref.is_none() {
+        if let Inspection::Scan {
+            legacy_blockmap, ..
+        } = inspection
+        {
+            if let Some((root, xml)) = legacy_blockmap() {
+                sidecar = parsed_primary.verify_unpacked_sidecar_with_trusted_blockmap(
+                    &target.primary_asar,
+                    Some((&root, &xml)),
+                );
+            }
+        }
+    }
+    if let Err(e) = sidecar {
         return Ok(BaselineClassification {
             state: InstallBaselineState::UpgradeIncomplete,
             app_version,
@@ -743,11 +831,15 @@ pub fn classify_install_baseline_with_verified_blockmap(
         });
     }
     let mut unpacked_tree_digest = compute_unpacked_tree_digest(&target.primary_asar)?;
-    let mut has_patch_markers = parsed_primary.contains_patch_markers(LOCALIZATION_MARKERS)?;
+    // These markers distinguish two *ineligible* upgrade states. The availability
+    // projection never uses this distinction, but explicit classification needs it.
+    let inspect_markers = matches!(inspection, Inspection::Full);
+    let mut has_patch_markers =
+        inspect_markers && parsed_primary.contains_patch_markers(LOCALIZATION_MARKERS)?;
 
     // 2. Optional secondary ASAR (e.g. Claude `ion-dist.asar`).
     if let Some(sec_asar) = &target.secondary_asar {
-        let secondary_sha = match file_sha256_hex(sec_asar) {
+        let secondary_sha = match inspection.digest(sec_asar) {
             Ok(b) => b,
             Err(e) => {
                 return Ok(BaselineClassification {
@@ -763,7 +855,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
             }
         };
         current_file_hashes.insert("secondary_asar".into(), secondary_sha);
-        let parsed_sec = match asar_core::parse_asar_file(sec_asar) {
+        let parsed_sec = match inspection.archive(sec_asar) {
             Ok(p) => p,
             Err(e) => {
                 return Ok(BaselineClassification {
@@ -798,7 +890,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
             );
             unpacked_tree_digest = Some(sha256_hex(pair.as_bytes()));
         }
-        if parsed_sec.contains_patch_markers(LOCALIZATION_MARKERS)? {
+        if inspect_markers && parsed_sec.contains_patch_markers(LOCALIZATION_MARKERS)? {
             has_patch_markers = true;
         }
     }
@@ -819,7 +911,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
     // 3. Optional executable hash consistency check.
     let mut exe_embedded_matches = true;
     if let Some(exe_path) = &target.exe_path {
-        let exe_sha = match file_sha256_hex(exe_path) {
+        let exe_sha = match inspection.digest(exe_path) {
             Ok(b) => b,
             Err(e) => {
                 return Ok(BaselineClassification {
@@ -871,7 +963,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
             if let Some(bak_entry) = bak.files.iter().find(|f| f.role == role_name) {
                 let path = target.install_root.join(&bak_entry.relative_path);
                 reject_linked_members(&target.install_root, &path)?;
-                let member_sha = match file_sha256_hex(&path) {
+                let member_sha = match inspection.digest(&path) {
                     Ok(b) => b,
                     Err(e) => {
                         return Ok(BaselineClassification {
@@ -1396,6 +1488,14 @@ pub(crate) fn verified_restore_basis(
 
 /// Verify the files on disk before reusing an existing BackupSet.
 pub fn verify_backup_contents(backups_dir: &Path, manifest: &BackupSetManifest) -> Result<()> {
+    verify_backup_files(backups_dir, manifest, Inspection::Full)
+}
+
+fn verify_backup_files(
+    backups_dir: &Path,
+    manifest: &BackupSetManifest,
+    inspection: Inspection<'_>,
+) -> Result<()> {
     tx_engine::validate_id(&manifest.backup_id)?;
     for f in &manifest.files {
         asar_core::parser::validate_entry_name(&f.stored_filename)?;
@@ -1407,7 +1507,7 @@ pub fn verify_backup_contents(backups_dir: &Path, manifest: &BackupSetManifest) 
                 bak_file.display().to_string(),
             ));
         }
-        let actual = file_sha256_hex(&bak_file)?;
+        let actual = inspection.digest(&bak_file)?;
         if actual != f.original_sha256 {
             return Err(InstallStateError::BackupIntegrityMismatch {
                 path: bak_file.display().to_string(),

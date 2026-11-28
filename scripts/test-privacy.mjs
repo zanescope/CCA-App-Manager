@@ -588,6 +588,35 @@ test("fault-tolerant lifecycle refresh still loads ConfigHealthBanner when manag
   assert.equal(warningHtml.includes("检测到 1 项待收尾的发布/恢复提示"), true);
 });
 
+test("scan publishes discovered roots before backup eligibility and clears pending state on failure", async () => {
+  const refresh = loadTsxComponent("src/features/lifecycle/useLifecycle.ts", "runLifecycleRefresh", {
+    "./uninstallState": {},
+  });
+  for (const fail of [false, true]) {
+    const states = [];
+    const preview = { codex: { detected: true, hasBackup: false }, backupCheckPending: true };
+    const final = { codex: { detected: true, hasBackup: true } };
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const pending = refresh({
+      scanAllApps: async (manual, onDiscovery) => {
+        assert.equal(manual, true);
+        onDiscovery(preview);
+        await gate;
+        if (fail) throw new Error("inspection failed");
+        return final;
+      },
+      setScan: (report) => states.push(report),
+      listManagedInstallations: async () => [], getConfigHealth: async () => ({}),
+      refreshAuditLogs: async () => {}, setManagedInstalls() {}, setConfigHealth() {}, setStatusMessage() {},
+    }, true);
+    assert.deepEqual(states, [preview]);
+    release();
+    await pending;
+    assert.deepEqual(states, [preview, fail ? { ...preview, backupCheckPending: false } : final]);
+  }
+});
+
 test("shared cross-language golden privacy fixture passes across maskSensitive, AuditLogPanel HTML, and clipboard export", async () => {
   const fixturePath = path.resolve("tests/fixtures/privacy_redaction_cases.json");
   const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8"));
@@ -1801,10 +1830,11 @@ test("composed workbench preserves credential privacy and audit banner ownership
     exportAuditLogs: async () => "[]",
     listManagedInstallations: async () => [],
     getConfigHealth: async () => ({}),
-    scanAllApps: async () => {
+    scanAllApps: async (_manual, onDiscovery) => {
       if (!deferredScan) return {};
       const result = deferredScan;
       deferredScan = null;
+      result.onDiscovery = onDiscovery;
       return result.promise;
     },
     listenQuitBlocked: async () => () => {},
@@ -2107,4 +2137,39 @@ test("composed workbench preserves credential privacy and audit banner ownership
   failedScan.reject(new Error("current scan failure"));
   await refresh;
   assert.equal(renderWorkbench().statusMessage, "扫描失败：current scan failure");
+
+  const preview = { codex: { detected: true, hasBackup: false }, backupCheckPending: true };
+  const verified = { codex: { detected: true, hasBackup: true }, backupCheckPending: false };
+  function startScan() {
+    const result = createDeferred();
+    deferredScan = result;
+    const done = renderWorkbench().lifecycle.refreshAll(true);
+    return { result, done };
+  }
+
+  await t.test("a newer scan failing before discovery clears an older pending preview and ignores its late results", async () => {
+    const older = startScan();
+    older.result.onDiscovery(preview);
+    assert.deepEqual(renderWorkbench().lifecycle.scan, preview);
+    const latest = startScan();
+    latest.result.reject(new Error("discovery failed"));
+    await latest.done;
+    assert.equal(renderWorkbench().lifecycle.scan, null);
+    older.result.onDiscovery(preview);
+    assert.equal(renderWorkbench().lifecycle.scan, null);
+    older.result.resolve(verified);
+    await older.done;
+    assert.equal(renderWorkbench().lifecycle.scan, null);
+  });
+
+  await t.test("a scan failing before discovery clears previously verified restore eligibility", async () => {
+    const previous = startScan();
+    previous.result.resolve(verified);
+    await previous.done;
+    assert.deepEqual(renderWorkbench().lifecycle.scan, verified);
+    const latest = startScan();
+    latest.result.reject(new Error("discovery failed"));
+    await latest.done;
+    assert.equal(renderWorkbench().lifecycle.scan, null);
+  });
 });

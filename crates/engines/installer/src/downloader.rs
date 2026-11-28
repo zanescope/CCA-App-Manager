@@ -1,7 +1,7 @@
 //! Multi-source resumable downloader and offline local package importer.
 //!
 //! Security & reliability guarantees:
-//! - Enforces `https://` for remote sources (plaintext `http://` only for loopback hosts)
+//! - Enforces `https://` for remote sources (private and loopback addresses are rejected)
 //! - Forbids arbitrary cross-origin 3xx redirects (allows only same-origin or explicit host allowlist,
 //!   never downgrading HTTPS -> HTTP)
 //! - Orders sources by preferred `regionHint` (e.g. `"cn"`) + ascending `priority`
@@ -15,10 +15,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_RANGE, LOCATION, RANGE};
-use reqwest::redirect::Policy;
+use http_transport::{AddressPolicy, CancellationToken, PinnedClients, MAX_REDIRECTS};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_RANGE, LOCATION, RANGE};
 use reqwest::StatusCode;
-use tx_engine::{create_synced_directories, file_sha256_hex, retry_transient_fs, validate_id};
+use tx_engine::{create_synced_directories, retry_transient_fs, validate_id};
 use url::Url;
 
 use crate::manifest::{CatalogAppEntry, CatalogSource};
@@ -30,6 +30,7 @@ pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 pub struct DownloadOptions {
     pub preferred_region: Option<String>,
     pub allowed_redirect_hosts: Vec<String>,
+    /// Maximum inactivity while waiting for headers or the next body chunk.
     pub timeout_secs: u64,
     pub max_artifact_bytes: u64,
 }
@@ -39,7 +40,7 @@ impl Default for DownloadOptions {
         Self {
             preferred_region: Some("cn".into()),
             allowed_redirect_hosts: Vec::new(),
-            timeout_secs: 60,
+            timeout_secs: http_transport::READ_TIMEOUT.as_secs(),
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
         }
     }
@@ -56,79 +57,94 @@ pub struct DownloadedArtifact {
 }
 
 fn sanitize_location_for_error(raw: &str) -> String {
-    match Url::parse(raw.trim()) {
-        Ok(u) => {
-            let host = u.host_str().unwrap_or("unknown");
-            match u.port() {
-                Some(port) => format!("{}://{host}:{port}{}", u.scheme(), u.path()),
-                None => format!("{}://{host}{}", u.scheme(), u.path()),
-            }
-        }
-        Err(_) => "<redacted-location>".into(),
-    }
+    Url::parse(raw.trim())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|| "<redacted-location>".into())
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+// Successful source provenance distinguishes artifacts on one mirror. Query tickets
+// and fragments are not needed to identify the verified payload.
+fn source_provenance(url: &Url) -> String {
+    let mut clean = url.clone();
+    clean.set_query(None);
+    clean.set_fragment(None);
+    clean.to_string()
+}
+
+struct DownloadPolicy<'a> {
+    pool: &'a PinnedClients,
+    address_policy: AddressPolicy,
+    redirect_hosts: &'a [String],
+}
+
+impl DownloadPolicy<'_> {
+    fn production(options: &DownloadOptions) -> DownloadPolicy<'_> {
+        DownloadPolicy {
+            pool: PinnedClients::shared(),
+            address_policy: AddressPolicy::PublicHttps,
+            redirect_hosts: &options.allowed_redirect_hosts,
+        }
+    }
+
+    fn parse(&self, raw: &str) -> Result<Url> {
+        let url = Url::parse(raw.trim()).map_err(|e| InstallerError::InvalidUrl(e.to_string()))?;
+        self.address_policy
+            .validate(&url)
+            .map_err(|e| InstallerError::InvalidUrl(e.into()))?;
+        Ok(url)
+    }
+
+    fn allows_redirect(&self, from: &Url, to: &Url) -> bool {
+        self.address_policy.validate(to).is_ok()
+            && (from.origin() == to.origin()
+                || (to.scheme() == "https"
+                    && to.host_str().is_some_and(|host| {
+                        self.redirect_hosts
+                            .iter()
+                            .any(|h| h.eq_ignore_ascii_case(host))
+                    })))
+    }
+
+    async fn get(&self, mut url: Url, resume: u64, timeout: Duration) -> Result<reqwest::Response> {
+        let mut headers = HeaderMap::new();
+        if resume > 0 {
+            headers.insert(
+                RANGE,
+                HeaderValue::from_str(&format!("bytes={resume}-")).expect("numeric range"),
+            );
+        }
+        for hop in 0..=MAX_REDIRECTS {
+            let response = self
+                .pool
+                .get(self.address_policy, &url, headers.clone(), timeout)
+                .await
+                .map_err(|e| match e {
+                    http_transport::TransportError::Http(e) => InstallerError::Http(e),
+                    http_transport::TransportError::Policy(message) => {
+                        InstallerError::InvalidUrl(message.into())
+                    }
+                    http_transport::TransportError::Dns => InstallerError::Dns,
+                })?;
+            match http_transport::redirect_target(&response) {
+                Some(next) if hop < MAX_REDIRECTS && self.allows_redirect(&url, &next) => {
+                    url = next
+                }
+                _ => return Ok(response),
+            }
+        }
+        unreachable!()
+    }
 }
 
 pub fn validate_download_url(raw: &str) -> Result<Url> {
-    let parsed = Url::parse(raw.trim()).map_err(|e| InstallerError::InvalidUrl(e.to_string()))?;
-    let Some(host) = parsed.host_str() else {
-        return Err(InstallerError::InvalidUrl("下载地址缺少主机名".into()));
-    };
-    match parsed.scheme() {
-        "https" => {}
-        "http" if is_loopback_host(host) => {}
-        "http" => {
-            return Err(InstallerError::InvalidUrl(
-                "远程下载源必须使用 https://（仅本机回环地址允许 http://）".into(),
-            ));
-        }
-        other => {
-            return Err(InstallerError::InvalidUrl(format!(
-                "不支持的下载协议: {other}"
-            )));
-        }
+    DownloadPolicy {
+        pool: PinnedClients::shared(),
+        address_policy: AddressPolicy::PublicHttps,
+        redirect_hosts: &[],
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(InstallerError::InvalidUrl("下载地址不得内嵌凭据".into()));
-    }
-    Ok(parsed)
-}
-
-fn build_download_redirect_policy(allowed_hosts: Vec<String>) -> Policy {
-    Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 3 {
-            return attempt.stop();
-        }
-        let Some(prev) = attempt.previous().last() else {
-            return attempt.stop();
-        };
-        let next = attempt.url();
-        // Never downgrade HTTPS -> HTTP.
-        if prev.scheme() == "https" && next.scheme() != "https" {
-            return attempt.stop();
-        }
-        let Some(prev_host) = prev.host_str() else {
-            return attempt.stop();
-        };
-        let Some(next_host) = next.host_str() else {
-            return attempt.stop();
-        };
-        let same_origin = prev.scheme() == next.scheme()
-            && prev_host.eq_ignore_ascii_case(next_host)
-            && prev.port_or_known_default() == next.port_or_known_default();
-        let allowlisted_https = next.scheme() == "https"
-            && allowed_hosts
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case(next_host));
-        if same_origin || allowlisted_https {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    })
+    .parse(raw)
 }
 
 pub fn rank_sources<'a>(
@@ -146,14 +162,32 @@ pub fn rank_sources<'a>(
     ranked
 }
 
-fn verify_completed_file(path: &Path, expected_size: u64, expected_sha256: &str) -> Result<String> {
+fn verify_completed_file(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel: &CancellationToken,
+) -> Result<String> {
     let actual_size = fs::metadata(path)?.len();
     if actual_size != expected_size {
         return Err(InstallerError::IntegrityMismatch(format!(
             "文件大小不符：期望 {expected_size} 字节，实际 {actual_size} 字节"
         )));
     }
-    let actual_sha = file_sha256_hex(path)?;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        check_cancelled(cancel)?;
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_sha = format!("{:x}", hasher.finalize());
     if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
         return Err(InstallerError::IntegrityMismatch(format!(
             "SHA-256 不一致：期望 {expected_sha256}，实际 {actual_sha}"
@@ -170,7 +204,108 @@ pub async fn download_verified_artifact(
     download_id: &str,
     options: &DownloadOptions,
 ) -> Result<DownloadedArtifact> {
+    download_verified_artifact_controlled(
+        entry,
+        staging_dir,
+        download_id,
+        options,
+        &CancellationToken::new(),
+        &|_, _| {},
+    )
+    .await
+}
+
+/// Download progress counts verified-size-bounded bytes received. Cancellation drops a
+/// pending DNS, header, or body future and cleans the abandoned partial file.
+pub async fn download_verified_artifact_controlled(
+    entry: &CatalogAppEntry,
+    staging_dir: &Path,
+    download_id: &str,
+    options: &DownloadOptions,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(u64, u64) + Sync),
+) -> Result<DownloadedArtifact> {
+    let policy = DownloadPolicy::production(options);
+    download_with_policy(
+        entry,
+        staging_dir,
+        download_id,
+        options,
+        cancel,
+        progress,
+        &policy,
+    )
+    .await
+}
+
+async fn download_with_policy(
+    entry: &CatalogAppEntry,
+    staging_dir: &Path,
+    download_id: &str,
+    options: &DownloadOptions,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(u64, u64) + Sync),
+    policy: &DownloadPolicy<'_>,
+) -> Result<DownloadedArtifact> {
     validate_id(download_id)?;
+    check_cancelled(cancel)?;
+    let part = staging_dir.join(format!("{download_id}.part"));
+    let verified = staging_dir.join(format!("{download_id}.verified"));
+    validate_staging_paths(staging_dir, &[&part, &verified])?;
+    let result = run_download(
+        entry,
+        staging_dir,
+        download_id,
+        options,
+        cancel,
+        progress,
+        policy,
+    )
+    .await;
+    if matches!(result, Err(InstallerError::Cancelled)) {
+        validate_staging_paths(staging_dir, &[&part])?;
+        match fs::remove_file(&part) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    result
+}
+
+// An operation owns this staging directory under its caller's lock. Revalidate it
+// after waiting for the network before opening or publishing either named file.
+fn validate_staging_paths(dir: &Path, files: &[&Path]) -> Result<()> {
+    let absolute = std::path::absolute(dir)?;
+    if dir
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(InstallerError::UnsafePath(dir.display().to_string()));
+    }
+    // The OS temporary directory may itself live below a platform alias (e.g. /var on macOS).
+    let temp = std::env::temp_dir();
+    let base = if absolute.starts_with(&temp) {
+        temp.as_path()
+    } else {
+        absolute.ancestors().last().unwrap()
+    };
+    crate::paths::reject_symlink_chain_within(base, &absolute)?;
+    for file in files {
+        crate::paths::reject_symlink_chain_within(&absolute, &std::path::absolute(file)?)?;
+    }
+    Ok(())
+}
+
+async fn run_download(
+    entry: &CatalogAppEntry,
+    staging_dir: &Path,
+    download_id: &str,
+    options: &DownloadOptions,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(u64, u64) + Sync),
+    policy: &DownloadPolicy<'_>,
+) -> Result<DownloadedArtifact> {
     if entry.size_bytes > options.max_artifact_bytes {
         return Err(InstallerError::PreconditionFailed(format!(
             "安装包声明大小 ({}) 超过允许上限 ({})",
@@ -184,7 +319,10 @@ pub async fn download_verified_artifact(
 
     // Fast path: if an already-verified file exists and still matches size + SHA-256, reuse it.
     if final_path.is_file() {
-        if let Ok(sha) = verify_completed_file(&final_path, entry.size_bytes, &entry.sha256) {
+        if let Ok(sha) = verify_completed_file(&final_path, entry.size_bytes, &entry.sha256, cancel)
+        {
+            progress(entry.size_bytes, entry.size_bytes);
+            check_cancelled(cancel)?;
             return Ok(DownloadedArtifact {
                 path: final_path,
                 source_url: "local-cache".into(),
@@ -194,6 +332,7 @@ pub async fn download_verified_artifact(
                 failed_sources: Vec::new(),
             });
         }
+        check_cancelled(cancel)?;
         let _ = fs::remove_file(&final_path);
     }
 
@@ -201,25 +340,17 @@ pub async fn download_verified_artifact(
     let mut failed_sources = Vec::new();
 
     for source in ranked {
-        let parsed = match validate_download_url(&source.url) {
+        check_cancelled(cancel)?;
+        let display_url = sanitize_location_for_error(&source.url);
+        let parsed = match policy.parse(&source.url) {
             Ok(u) => u,
             Err(err) => {
-                failed_sources.push(format!("{}: {err}", source.url));
+                failed_sources.push(format!("{}: {err}", display_url));
                 continue;
             }
         };
 
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(options.timeout_secs))
-            .redirect(build_download_redirect_policy(
-                options.allowed_redirect_hosts.clone(),
-            ))
-            .user_agent("CCA-App-Manager/0.1.0");
-        if parsed.host_str().is_some_and(is_loopback_host) {
-            builder = builder.no_proxy();
-        }
-        let client = builder.build()?;
-
+        validate_staging_paths(staging_dir, &[&part_path, &final_path])?;
         let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let resume_offset = if existing_len > 0 && existing_len < entry.size_bytes {
             existing_len
@@ -228,8 +359,11 @@ pub async fn download_verified_artifact(
                 // Might already be complete in `.part` — check before deleting!
                 if existing_len == entry.size_bytes {
                     if let Ok(sha) =
-                        verify_completed_file(&part_path, entry.size_bytes, &entry.sha256)
+                        verify_completed_file(&part_path, entry.size_bytes, &entry.sha256, cancel)
                     {
+                        progress(existing_len, entry.size_bytes);
+                        check_cancelled(cancel)?;
+                        validate_staging_paths(staging_dir, &[&part_path, &final_path])?;
                         tx_engine::atomic_replace_file_with_tx_id(
                             &part_path,
                             &final_path,
@@ -237,7 +371,7 @@ pub async fn download_verified_artifact(
                         )?;
                         return Ok(DownloadedArtifact {
                             path: final_path,
-                            source_url: source.url.clone(),
+                            source_url: source_provenance(&parsed),
                             size_bytes: entry.size_bytes,
                             sha256: sha,
                             resumed_from_bytes: existing_len,
@@ -245,20 +379,26 @@ pub async fn download_verified_artifact(
                         });
                     }
                 }
+                check_cancelled(cancel)?;
                 let _ = fs::remove_file(&part_path);
             }
             0
         };
 
-        let mut req = client.get(parsed.clone());
-        if resume_offset > 0 {
-            req = req.header(RANGE, format!("bytes={resume_offset}-"));
-        }
-
-        let resp = match req.send().await {
+        let request = policy.get(
+            parsed.clone(),
+            resume_offset,
+            Duration::from_secs(options.timeout_secs),
+        );
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
+            response = request => response,
+        };
+        let resp = match result {
             Ok(r) => r,
             Err(err) => {
-                failed_sources.push(format!("{}: {err}", source.url));
+                failed_sources.push(format!("{}: {err}", display_url));
                 continue;
             }
         };
@@ -273,30 +413,37 @@ pub async fn download_verified_artifact(
                 .unwrap_or_else(|| "unknown".into());
             failed_sources.push(format!(
                 "{}: {}",
-                source.url,
+                display_url,
                 InstallerError::RedirectBlocked(format!("HTTP {} -> {loc}", status.as_u16()))
             ));
             continue;
         }
 
+        validate_staging_paths(staging_dir, &[&part_path, &final_path])?;
         let (append_mode, actual_resumed) = match status {
             StatusCode::PARTIAL_CONTENT if resume_offset > 0 => {
                 let valid_range = resp
                     .headers()
                     .get(CONTENT_RANGE)
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|cr| cr.starts_with(&format!("bytes {resume_offset}-")));
+                    .is_some_and(|cr| {
+                        cr == format!(
+                            "bytes {resume_offset}-{}/{}",
+                            entry.size_bytes - 1,
+                            entry.size_bytes
+                        )
+                    });
                 if valid_range {
                     (true, resume_offset)
                 } else {
                     let _ = fs::remove_file(&part_path);
-                    failed_sources.push(format!("{}: Content-Range 与续传偏移不匹配", source.url));
+                    failed_sources.push(format!("{}: Content-Range 与续传偏移不匹配", display_url));
                     continue;
                 }
             }
             StatusCode::OK => (false, 0),
             other => {
-                failed_sources.push(format!("{}: HTTP {}", source.url, other.as_u16()));
+                failed_sources.push(format!("{}: HTTP {}", display_url, other.as_u16()));
                 continue;
             }
         };
@@ -316,7 +463,15 @@ pub async fn download_verified_artifact(
                     .open(&part_path)?
             };
             let mut written = actual_resumed;
-            while let Some(chunk) = resp.chunk().await? {
+            progress(written, entry.size_bytes);
+            loop {
+                let chunk = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
+                    chunk = resp.chunk() => chunk.map_err(|e|InstallerError::Http(e.without_url()))?,
+                };
+                let Some(chunk) = chunk else { break };
+
                 written = written.saturating_add(chunk.len() as u64);
                 if written > entry.size_bytes || written > options.max_artifact_bytes {
                     return Err(InstallerError::IntegrityMismatch(format!(
@@ -325,6 +480,7 @@ pub async fn download_verified_artifact(
                     )));
                 }
                 file.write_all(&chunk)?;
+                progress(written, entry.size_bytes);
             }
             file.sync_all()?;
             Ok(())
@@ -332,28 +488,35 @@ pub async fn download_verified_artifact(
         .await;
 
         if let Err(err) = write_res {
+            if matches!(err, InstallerError::Cancelled) {
+                return Err(err);
+            }
             if matches!(err, InstallerError::IntegrityMismatch(_)) {
                 let _ = fs::remove_file(&part_path);
             }
-            failed_sources.push(format!("{}: {err}", source.url));
+            failed_sources.push(format!("{}: {err}", display_url));
             continue;
         }
 
-        match verify_completed_file(&part_path, entry.size_bytes, &entry.sha256) {
+        validate_staging_paths(staging_dir, &[&part_path, &final_path])?;
+        match verify_completed_file(&part_path, entry.size_bytes, &entry.sha256, cancel) {
             Ok(sha) => {
+                check_cancelled(cancel)?;
+                validate_staging_paths(staging_dir, &[&part_path, &final_path])?;
                 tx_engine::atomic_replace_file_with_tx_id(&part_path, &final_path, download_id)?;
                 return Ok(DownloadedArtifact {
                     path: final_path,
-                    source_url: source.url.clone(),
+                    source_url: source_provenance(&parsed),
                     size_bytes: entry.size_bytes,
                     sha256: sha,
                     resumed_from_bytes: actual_resumed,
                     failed_sources,
                 });
             }
+            Err(InstallerError::Cancelled) => return Err(InstallerError::Cancelled),
             Err(err) => {
                 let _ = retry_transient_fs(|| fs::remove_file(&part_path));
-                failed_sources.push(format!("{}: {err}", source.url));
+                failed_sources.push(format!("{}: {err}", display_url));
             }
         }
     }
@@ -389,6 +552,54 @@ pub fn import_local_package_with_limit(
     import_id: &str,
     max_bytes: u64,
 ) -> Result<DownloadedArtifact> {
+    import_with_limit(
+        local_path,
+        expected_size_bytes,
+        expected_sha256,
+        staging_dir,
+        import_id,
+        max_bytes,
+        &CancellationToken::new(),
+    )
+}
+
+fn check_cancelled(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(InstallerError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn import_local_package_controlled(
+    local_path: &Path,
+    expected_size_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+    staging_dir: &Path,
+    import_id: &str,
+    cancel: &CancellationToken,
+) -> Result<DownloadedArtifact> {
+    import_with_limit(
+        local_path,
+        expected_size_bytes,
+        expected_sha256,
+        staging_dir,
+        import_id,
+        DEFAULT_MAX_ARTIFACT_BYTES,
+        cancel,
+    )
+}
+
+fn import_with_limit(
+    local_path: &Path,
+    expected_size_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+    staging_dir: &Path,
+    import_id: &str,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<DownloadedArtifact> {
+    check_cancelled(cancel)?;
     use sha2::{Digest, Sha256};
     use std::io::{BufReader, BufWriter, Read};
 
@@ -414,9 +625,10 @@ pub fn import_local_package_with_limit(
         }
     }
 
-    create_synced_directories(staging_dir)?;
     let part_copy = staging_dir.join(format!("{import_id}.import.part"));
     let staged_copy = staging_dir.join(format!("{import_id}.verified"));
+    validate_staging_paths(staging_dir, &[&part_copy, &staged_copy])?;
+    create_synced_directories(staging_dir)?;
     let _ = fs::remove_file(&part_copy);
 
     let mut reader = BufReader::new(fs::File::open(&physical)?);
@@ -427,6 +639,7 @@ pub fn import_local_package_with_limit(
 
     let stream_res: Result<()> = (|| {
         loop {
+            check_cancelled(cancel)?;
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -476,6 +689,11 @@ pub fn import_local_package_with_limit(
         }
     }
 
+    if cancel.is_cancelled() {
+        fs::remove_file(&part_copy)?;
+        return Err(InstallerError::Cancelled);
+    }
+    validate_staging_paths(staging_dir, &[&part_copy, &staged_copy])?;
     tx_engine::atomic_replace_file_with_tx_id(&part_copy, &staged_copy, import_id)?;
     Ok(DownloadedArtifact {
         path: staged_copy,
@@ -486,3 +704,6 @@ pub fn import_local_package_with_limit(
         failed_sources: Vec::new(),
     })
 }
+
+#[cfg(test)]
+mod network_tests;

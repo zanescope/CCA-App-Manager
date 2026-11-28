@@ -13,6 +13,128 @@ impl ProcessProbe for StaticProbe {
 }
 
 struct StaticSig(CodeSignatureStatus);
+
+#[test]
+fn scan_consults_the_legacy_store_only_when_sidecar_verification_needs_it() {
+    use std::cell::Cell;
+    struct CountStore(Cell<usize>);
+    impl SignatureVerifier for CountStore {
+        fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
+            panic!("restore availability never classifies an upstream upgrade as restorable");
+        }
+        fn discover_store_package_roots(&self, _: &str) -> Vec<PathBuf> {
+            self.0.set(self.0.get() + 1);
+            vec![]
+        }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "cca-scan-store-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    let mut target = build_app_fixture(&root.join("portable"));
+    target.app = "codex".into();
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(root.join("shared")),
+        PathGuard::empty(),
+        AuditStore::open(root.join("audit.jsonl")),
+        "test",
+    )
+    .with_codex_config_path(root.join("codex/config.toml"));
+    coordinator.path_guard.allow_root(&root).unwrap();
+    coordinator
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+    coordinator
+        .execute_guarded_versioned_backup(
+            "codex",
+            &target.primary_asar,
+            &StaticSig(CodeSignatureStatus::UnsignedOrUnverified),
+            &StaticProbe(vec![]),
+        )
+        .unwrap();
+    fs::write(target.install_root.join("AppxBlockMap.xml"), "<BlockMap/>").unwrap();
+    let verifier = CountStore(Cell::new(0));
+    assert!(coordinator
+        .has_compatible_backup(&target, &verifier)
+        .unwrap());
+    assert_eq!(verifier.0.get(), 0);
+    let sidecar = asar_core::unpacked_sidecar_dir(&target.primary_asar).join("native/mod.node");
+    fs::write(sidecar, b"changed").unwrap();
+    assert!(!coordinator
+        .has_compatible_backup(&target, &verifier)
+        .unwrap());
+    assert_eq!(verifier.0.get(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn scan_cache_invalidates_same_size_and_timestamp_rewrites_before_restore() {
+    let base = std::env::temp_dir().join(format!(
+        "cca-scan-cache-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    let target = build_app_fixture(&base.join("claude"));
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        "test",
+    );
+    coord
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+    let signer = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+    coord
+        .execute_guarded_versioned_backup("claude", &target.primary_asar, &signer, &stopped)
+        .unwrap();
+    let (_, state) = coord
+        .shared_state
+        .install_dir_for(&target.install_root)
+        .unwrap();
+    let backups = coord.shared_state.backups_dir_for(&state);
+    let manifest = load_active_backup(&backups).unwrap().unwrap();
+    let old = electron_state::baseline::backup_stored_file_path(
+        &backups,
+        &manifest.backup_id,
+        "primary_asar.bak",
+    );
+    let original = fs::read(&old).unwrap();
+    let modified = fs::metadata(&old).unwrap().modified().unwrap();
+    let set_time = |at| {
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(at))
+            .unwrap()
+    };
+    assert!(coord.has_compatible_backup(&target, &signer).unwrap());
+
+    let mut damaged = original.clone();
+    damaged[0] ^= 1;
+    fs::write(&old, &damaged).unwrap();
+    set_time(modified + std::time::Duration::from_secs(30));
+    assert!(coord.has_compatible_backup(&target, &signer).is_err());
+    fs::write(&old, &original).unwrap();
+    set_time(modified);
+    assert!(coord.has_compatible_backup(&target, &signer).unwrap());
+
+    fs::write(&old, damaged).unwrap();
+    set_time(modified);
+    // Same size and last-write time still invalidate via the filesystem change stamp.
+    assert!(coord.has_compatible_backup(&target, &signer).is_err());
+    assert!(coord
+        .execute_guarded_restore(&target, &[], "restore-after-scan", &signer, &stopped)
+        .is_err());
+    assert_eq!(fs::read(&target.primary_asar).unwrap(), original);
+    assert!(coord.has_compatible_backup(&target, &signer).is_err());
+    fs::remove_dir_all(base).unwrap();
+}
 impl SignatureVerifier for StaticSig {
     fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
         self.0.clone()

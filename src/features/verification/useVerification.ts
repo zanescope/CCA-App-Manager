@@ -35,6 +35,7 @@ export function useVerification({
   const [baseUrl, setBaseUrlRaw] = useState("https://api.openai.com/v1");
   const [apiKey, setApiKeyRaw] = useState("");
   const [checking, setChecking] = useState(false);
+  const [allowSameOriginRedirects, setAllowSameOriginRedirects] = useState(false);
   const [verifyReport, setVerifyReport] = useState<ModelsCheckReport | null>(null);
   // Track request sequence, error ownership, and active credential generation digest via
   // `useState` with a plain object initial value so the hook works identically under both
@@ -80,6 +81,7 @@ export function useVerification({
 
   function setBaseUrl(next: string) {
     if (next !== baseUrl) {
+      setAllowSameOriginRedirects(false);
       tracker.requestSeq += 1;
       tracker.activeKeyDigest = null;
       setVerifyReport(null);
@@ -109,11 +111,12 @@ export function useVerification({
     const requestKey = apiKey;
     const requestUrl = baseUrl;
     const requestProtocol = protocol;
+    setAllowSameOriginRedirects(false);
     tracker.activeKeyDigest = fingerprintCredential(requestKey);
     setChecking(true);
     setVerifyReport(null);
     try {
-      const rep = await verifyEndpointModels(requestUrl, requestKey, requestProtocol);
+      const rep = await verifyEndpointModels(requestUrl, requestKey, requestProtocol, allowSameOriginRedirects);
       if (reqSeq === tracker.requestSeq) {
         clearOwnedVerifyError();
         setVerifyReport(scrubReportEchoedSecret(rep, requestKey));
@@ -150,6 +153,8 @@ export function useVerification({
     checking,
     verifyReport,
     handleVerifyModels,
+    allowSameOriginRedirects,
+    setAllowSameOriginRedirects,
   };
 }
 

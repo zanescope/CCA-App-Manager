@@ -6,7 +6,9 @@
 pub mod baseline;
 pub mod error;
 pub mod platform_signature;
+mod scan_cache;
 mod scratch;
+pub use scan_cache::ScanDigestCache;
 pub mod tx;
 pub use scratch::PatchScratch;
 

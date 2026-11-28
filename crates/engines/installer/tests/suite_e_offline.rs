@@ -342,6 +342,7 @@ fn streamed_zip32_and_zip64_validate_descriptors_bounds_and_actual_output() {
 #[test]
 fn suite_e8_manifest_trust_separation_blocks_compromised_mirror() {
     let legit_manifest = CatalogManifest {
+        allowed_redirect_hosts: vec![],
         schema_version: 1,
         published_at: "2026-11-24T00:00:00Z".into(),
         apps: vec![CatalogAppEntry {

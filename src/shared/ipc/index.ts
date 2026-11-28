@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 export interface CodexInstallation {
@@ -38,6 +38,7 @@ export interface AntigravityInstallation {
 }
 
 export interface AllAppsScanReport {
+  backupCheckPending?: boolean;
   scannedAt: string;
   os: string;
   arch: string;
@@ -103,7 +104,10 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export async function scanAllApps(manual = false): Promise<AllAppsScanReport> {
+export async function scanAllApps(
+  manual = false,
+  onDiscovery?: (report: AllAppsScanReport) => void,
+): Promise<AllAppsScanReport> {
   if (!isTauriRuntime()) {
     return {
       scannedAt: new Date().toISOString(),
@@ -144,7 +148,15 @@ export async function scanAllApps(manual = false): Promise<AllAppsScanReport> {
       },
     };
   }
-  return invoke<AllAppsScanReport>("scan_all_apps", { manual });
+  let active = true;
+  const channel = onDiscovery && new Channel<AllAppsScanReport>((report) => {
+    if (active) onDiscovery({ ...report, backupCheckPending: true });
+  });
+  try {
+    return await invoke<AllAppsScanReport>("scan_all_apps", { manual, onDiscovery: channel });
+  } finally {
+    active = false;
+  }
 }
 
 export async function inspectAsarSummary(asarPath: string): Promise<AsarSummary> {
@@ -241,11 +253,13 @@ export async function verifyEndpointModels(
   baseUrl: string,
   apiKey: string,
   protocol: "openai" | "anthropic" | "gemini",
+  allowSameOriginRedirects = false,
 ): Promise<ModelsCheckReport> {
   return invoke<ModelsCheckReport>("verify_endpoint_models", {
     baseUrl,
     apiKey,
     protocol,
+    allowSameOriginRedirects,
   });
 }
 
@@ -576,7 +590,27 @@ export type OperationPhase =
   | "committing"
   | "finishing";
 
+export interface OperationProgress {
+  operationId: string;
+  operationKind: string;
+  phase: OperationPhase;
+  revision: number;
+  cancellable: boolean;
+  completedBytes: number | null;
+  totalBytes: number | null;
+}
+
+export function cancelOperation(operationId: string): Promise<"accepted" | "past-boundary" | "not-active"> {
+  return invoke("cancel_operation", { operationId });
+}
+
+export async function listenOperationProgress(onProgress: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<OperationProgress>("cca://operation-progress", onProgress);
+}
+
 export interface ActiveOperationSnapshot {
+  progress?: OperationProgress | null;
   busy: boolean;
   phase: OperationPhase;
   operationKind?: string | null;

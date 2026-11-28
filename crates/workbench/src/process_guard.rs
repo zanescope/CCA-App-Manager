@@ -98,10 +98,11 @@ fn normalize_path_cmp(path: &Path) -> String {
     }
 }
 
-fn path_is_inside_or_equal(candidate: &Path, root: &Path) -> bool {
-    let c = normalize_path_cmp(candidate);
-    let r = normalize_path_cmp(root);
-    c == r || c.starts_with(&format!("{r}/"))
+fn path_is_inside_or_equal(candidate: &str, root: &str) -> bool {
+    candidate == root
+        || candidate
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn target_uses_chatgpt_exe(install_root: Option<&Path>, target_exe_path: Option<&Path>) -> bool {
@@ -166,20 +167,18 @@ pub fn evaluate_running_processes_for_target(
 
     // 2. Target-root executable path matching (covers `ChatGPT.exe` GUI + bundled CLI/helpers
     //    belonging specifically to `install_root` without colliding with unrelated apps).
-    if let Some(root) = install_root {
-        for proc_info in active {
-            if let Some(ref exe) = proc_info.executable_path {
-                if path_is_inside_or_equal(exe, root) {
-                    push_unique(&mut running, proc_info.name.clone());
-                }
-            }
-        }
-    }
-    if let Some(target_exe) = target_exe_path {
-        for proc_info in active {
-            if let Some(ref exe) = proc_info.executable_path {
-                if normalize_path_cmp(exe) == normalize_path_cmp(target_exe) {
-                    push_unique(&mut running, proc_info.name.clone());
+    let root = install_root.map(normalize_path_cmp);
+    let target_exe = target_exe_path.map(normalize_path_cmp);
+    if root.is_some() || target_exe.is_some() {
+        for process in active {
+            if let Some(exe) = &process.executable_path {
+                let exe = normalize_path_cmp(exe);
+                if root
+                    .as_deref()
+                    .is_some_and(|root| path_is_inside_or_equal(&exe, root))
+                    || target_exe.as_deref() == Some(exe.as_str())
+                {
+                    push_unique(&mut running, process.name.clone());
                 }
             }
         }

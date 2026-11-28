@@ -1,7 +1,7 @@
 //! Full-lifecycle application and CLI installer engine (`crates/engines/installer`).
 //!
-//! Strictly depends ONLY on `foundation/tx-engine` (zero dependency on `asar-core`,
-//! `electron-state`, `verifier`, or any client adapter).
+//! Uses `foundation/tx-engine` for durable writes and `foundation/http-transport`
+//! for address filtering and pinned HTTP clients. Client rules are supplied by the workbench.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
@@ -25,11 +25,12 @@ pub use cli_manager::{
     CliInstallFault, CliInstallOutcome, FilePathEnvStore, PathEnvStore,
 };
 pub use downloader::{
-    download_verified_artifact, import_local_package, import_local_package_with_limit,
-    rank_sources, validate_download_url, DownloadOptions, DownloadedArtifact,
-    DEFAULT_MAX_ARTIFACT_BYTES,
+    download_verified_artifact, download_verified_artifact_controlled, import_local_package,
+    import_local_package_controlled, import_local_package_with_limit, rank_sources,
+    validate_download_url, DownloadOptions, DownloadedArtifact, DEFAULT_MAX_ARTIFACT_BYTES,
 };
 pub use error::{InstallerError, Result};
+pub use http_transport::CancellationToken;
 pub use manifest::{
     validate_manifest_structure, verify_and_parse_manifest, CatalogAppEntry, CatalogAppKind,
     CatalogManifest, CatalogSource, CatalogTrustPolicy, InstallerKind, ManifestProvenance,

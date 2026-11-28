@@ -18,14 +18,21 @@
 
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CONTENT_TYPE, LOCATION};
-use reqwest::redirect::Policy;
+pub use http_transport::CancellationToken;
+use http_transport::{AddressPolicy, PinnedClients, MAX_REDIRECTS};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VerifierError {
+    #[error("操作已取消")]
+    Cancelled,
+    #[error("接口核验超时")]
+    TimedOut,
+    #[error("网络请求失败：主机解析失败")]
+    Dns,
     #[error("接口地址格式无效：{0}")]
     InvalidUrl(String),
     #[error("API Key 不能为空")]
@@ -86,35 +93,12 @@ pub struct ModelsCheckReport {
     pub message: String,
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
-}
-
 fn validate_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed).map_err(|e| VerifierError::InvalidUrl(e.to_string()))?;
-    let Some(host) = parsed.host_str() else {
-        return Err(VerifierError::InvalidUrl("缺少有效的主机名".into()));
-    };
-    match parsed.scheme() {
-        "https" => {}
-        "http" if is_loopback_host(host) => {}
-        "http" => {
-            return Err(VerifierError::InvalidUrl(
-                "为防止 API Key 明文传输泄露，远程接口仅支持 https://（仅本机回环地址 127.0.0.1 / localhost / [::1] 允许 http://）".into(),
-            ));
-        }
-        _ => {
-            return Err(VerifierError::InvalidUrl(
-                "仅支持 https（或本机回环 http）协议".into(),
-            ));
-        }
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(VerifierError::InvalidUrl(
-            "接口根地址不得内嵌用户名或密码".into(),
-        ));
-    }
+    AddressPolicy::PublicHttpsOrLocalService
+        .validate(&parsed)
+        .map_err(|e| VerifierError::InvalidUrl(e.into()))?;
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(VerifierError::InvalidUrl(
             "接口根地址不得包含查询参数或锚点（密钥仅通过请求头传递）".into(),
@@ -157,28 +141,46 @@ pub fn normalize_gemini_base(raw: &str) -> Result<String> {
     }
 }
 
-fn build_redirect_policy(mode: RedirectMode) -> Policy {
-    match mode {
-        RedirectMode::None => Policy::none(),
-        RedirectMode::SameHttpsOrigin => Policy::custom(|attempt| {
-            if attempt.previous().len() >= 3 {
-                return attempt.stop();
+struct VerifyPolicy(RedirectMode);
+
+impl VerifyPolicy {
+    fn allows(&self, requested: &Url, next: &Url) -> bool {
+        self.0 == RedirectMode::SameHttpsOrigin
+            && http_transport::same_https_origin(requested, next)
+            && AddressPolicy::PublicHttpsOrLocalService
+                .validate(next)
+                .is_ok()
+    }
+
+    async fn get(
+        &self,
+        requested: &Url,
+        headers: HeaderMap,
+        pool: &PinnedClients,
+    ) -> Result<reqwest::Response> {
+        let mut url = requested.clone();
+        for hop in 0..=MAX_REDIRECTS {
+            let resp = pool
+                .get(
+                    AddressPolicy::PublicHttpsOrLocalService,
+                    &url,
+                    headers.clone(),
+                    Duration::from_secs(15),
+                )
+                .await
+                .map_err(|e| match e {
+                    http_transport::TransportError::Http(e) => VerifierError::Http(e),
+                    http_transport::TransportError::Policy(message) => {
+                        VerifierError::InvalidUrl(message.into())
+                    }
+                    http_transport::TransportError::Dns => VerifierError::Dns,
+                })?;
+            match http_transport::redirect_target(&resp) {
+                Some(next) if hop < MAX_REDIRECTS && self.allows(requested, &next) => url = next,
+                _ => return Ok(resp),
             }
-            let Some(prev) = attempt.previous().last() else {
-                return attempt.stop();
-            };
-            let next = attempt.url();
-            let same_https_origin = prev.scheme() == "https"
-                && next.scheme() == "https"
-                && prev.host_str().is_some()
-                && prev.host_str() == next.host_str()
-                && prev.port_or_known_default() == next.port_or_known_default();
-            if same_https_origin {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }),
+        }
+        unreachable!()
     }
 }
 
@@ -395,6 +397,37 @@ pub async fn verify_models_zero_cost_with_redirect_mode(
     protocol: ApiProtocol,
     redirect_mode: RedirectMode,
 ) -> Result<ModelsCheckReport> {
+    verify_models_controlled(
+        raw_base_url,
+        api_key,
+        protocol,
+        redirect_mode,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+pub async fn verify_models_controlled(
+    raw_base_url: &str,
+    api_key: &str,
+    protocol: ApiProtocol,
+    redirect_mode: RedirectMode,
+    cancel: &CancellationToken,
+) -> Result<ModelsCheckReport> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(VerifierError::Cancelled),
+        result = tokio::time::timeout(Duration::from_secs(15),verify(raw_base_url,api_key,protocol,redirect_mode, PinnedClients::shared())) => result.map_err(|_|VerifierError::TimedOut)?,
+    }
+}
+
+async fn verify(
+    raw_base_url: &str,
+    api_key: &str,
+    protocol: ApiProtocol,
+    redirect_mode: RedirectMode,
+    pool: &PinnedClients,
+) -> Result<ModelsCheckReport> {
     let key = api_key.trim();
     if key.is_empty() {
         return Err(VerifierError::EmptyApiKey);
@@ -408,36 +441,34 @@ pub async fn verify_models_zero_cost_with_redirect_mode(
 
     let parsed_requested =
         Url::parse(&requested_url).map_err(|e| VerifierError::InvalidUrl(e.to_string()))?;
-    let is_loopback = parsed_requested.host_str().is_some_and(is_loopback_host);
-    let mut client_builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(build_redirect_policy(redirect_mode))
-        .user_agent("CCA-App-Manager/0.1.0");
-    if is_loopback {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = client_builder.build()?;
-
-    let mut req = client.get(&requested_url);
-    req = match protocol {
-        ApiProtocol::OpenAi => req.bearer_auth(key),
-        ApiProtocol::Anthropic => req
-            .header("x-api-key", key)
-            .header("anthropic-version", "2023-06-01"),
-        ApiProtocol::Gemini => req.header("x-goog-api-key", key),
+    let mut headers = HeaderMap::new();
+    let mut credential = HeaderValue::from_str(&match protocol {
+        ApiProtocol::OpenAi => format!("Bearer {key}"),
+        _ => key.to_owned(),
+    })
+    .map_err(|_| VerifierError::InvalidUrl("鉴权信息包含无效字符".into()))?;
+    credential.set_sensitive(true);
+    match protocol {
+        ApiProtocol::OpenAi => headers.insert(AUTHORIZATION, credential),
+        ApiProtocol::Anthropic => {
+            headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            headers.insert("x-api-key", credential)
+        }
+        ApiProtocol::Gemini => headers.insert("x-goog-api-key", credential),
     };
-
     let started = Instant::now();
-    let resp = req.send().await?;
+    let resp = VerifyPolicy(redirect_mode)
+        .get(&parsed_requested, headers, pool)
+        .await?;
     let latency_ms = started.elapsed().as_millis() as u64;
     let status = resp.status();
     let status_code = status.as_u16();
-    let final_url = resp.url().to_string();
+    let final_url = sanitize_location_for_display(resp.url().as_str(), resp.url(), key);
     let redirect_location = resp
         .headers()
         .get(LOCATION)
         .and_then(|v| v.to_str().ok())
-        .map(|loc| sanitize_location_for_display(loc, &parsed_requested, key));
+        .map(|loc| sanitize_location_for_display(loc, resp.url(), key));
     let content_type = resp
         .headers()
         .get(CONTENT_TYPE)
@@ -595,6 +626,9 @@ pub async fn verify_models_zero_cost_with_redirect_mode(
         }),
     }
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

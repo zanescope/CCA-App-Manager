@@ -40,16 +40,7 @@ impl OperationCoordinator {
             .install_dir_for(&target.install_root)
             .map_err(|e| e.to_string())?;
         let verifier = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
-        let fallback_store_bm = if target.app == "codex"
-            && !electron_state::store_provenance_path_for_state_dir(&state_dir).exists()
-        {
-            self.find_verified_matching_store_blockmap_readonly(&target.install_root, &verifier)
-                .ok()
-                .flatten()
-                .map(|(_, xml, _, _)| (target.install_root.clone(), xml))
-        } else {
-            None
-        };
+        let fallback_store_bm = self.inspection_blockmap(target, &state_dir, &verifier);
         let fallback_ref = fallback_store_bm
             .as_ref()
             .map(|(root, xml)| (root.as_path(), xml.as_str()));
@@ -61,6 +52,23 @@ impl OperationCoordinator {
         )
         .map_err(|e| e.to_string())
     }
+    fn inspection_blockmap(
+        &self,
+        target: &InstallTargetFiles,
+        state_dir: &Path,
+        verifier: &dyn SignatureVerifier,
+    ) -> Option<(PathBuf, String)> {
+        if target.app == "codex"
+            && !electron_state::store_provenance_path_for_state_dir(state_dir).exists()
+        {
+            self.find_verified_matching_store_blockmap_readonly(&target.install_root, verifier)
+                .ok()
+                .flatten()
+                .map(|(_, xml, _, _)| (target.install_root.clone(), xml))
+        } else {
+            None
+        }
+    }
     /// Explicitly accept an `UnverifiedVersionChange` as a `RecordedLocalInitialBaseline`.
     pub fn accept_unverified_version(
         &self,
@@ -69,6 +77,12 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<BackupSetManifest, String> {
+        let phase_guard = self.operation_tracker.enter(
+            "accept-local-baseline",
+            backup_id,
+            OperationPhase::Preparing,
+        );
+        phase_guard.checkpoint()?;
         self.validate_target_paths(target)?;
         self.ensure_writable_installation(target)?;
         let locks = self.acquire_install_and_shared_locks(
@@ -107,6 +121,7 @@ impl OperationCoordinator {
         let target = &target_owned;
 
         let verifier = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
+        phase_guard.transition(OperationPhase::Committing)?;
         accept_unverified_version_as_local_baseline_with_bundle_sync(
             lock,
             target,
@@ -114,7 +129,7 @@ impl OperationCoordinator {
             backup_id,
             macos_bundle_sync_mode_for(&target.app),
         )
-        .map_err(|e| self.baseline_error(lock, target, e))
+        .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))
     }
     /// Execute a guarded versioned ASAR + EXE patch through the full unified safety pipeline.
     #[allow(clippy::too_many_arguments)]
@@ -129,6 +144,10 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<VersionedPatchResult, String> {
+        let phase_guard =
+            self.operation_tracker
+                .enter("localize", tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
         self.validate_target_paths(target)?;
         self.ensure_writable_installation(target)?;
         for w in extra_writes {
@@ -171,6 +190,7 @@ impl OperationCoordinator {
         };
         let target = &target_owned;
 
+        phase_guard.transition(OperationPhase::Committing)?;
         execute_versioned_asar_patch(
             lock,
             target,
@@ -183,7 +203,7 @@ impl OperationCoordinator {
             sig_verifier,
             &self.audit_store,
         )
-        .map_err(|e| self.baseline_error(lock, target, e))
+        .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))
     }
     /// Execute a guarded versioned restore through the full unified safety pipeline.
     #[allow(clippy::too_many_arguments)]
@@ -206,6 +226,7 @@ impl OperationCoordinator {
             tx_id,
             OperationPhase::Preparing,
         );
+        phase_guard.checkpoint()?;
         let locks = self.acquire_install_and_shared_locks(
             &target.app,
             &target.install_root,
@@ -237,6 +258,7 @@ impl OperationCoordinator {
             let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
             let refreshed = Self::apply_recovered_codex_target(target, recovery);
             let _ = self.try_backfill_legacy_store_provenance_under_lock(
+                &phase_guard,
                 lock,
                 &refreshed,
                 sig_verifier,
@@ -248,7 +270,7 @@ impl OperationCoordinator {
         let target = &target_owned;
 
         let verifier = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
-        phase_guard.transition(OperationPhase::Committing);
+        phase_guard.transition(OperationPhase::Committing)?;
         let res = execute_versioned_restore(
             lock,
             target,
@@ -258,18 +280,22 @@ impl OperationCoordinator {
             &verifier,
             &self.audit_store,
         )
-        .map_err(|e| self.baseline_error(lock, target, e));
-        phase_guard.transition(OperationPhase::Finishing);
+        .map_err(|e| self.baseline_error(&phase_guard, lock, target, e));
+        phase_guard.transition(OperationPhase::Finishing)?;
         res
     }
     /// A baseline refusal precedes creating a WAL for this attempt. Later failures belong
     /// to the journal/recovery pipeline and must not be reported as rejected writes.
     pub(super) fn baseline_error(
         &self,
+        phase_guard: &crate::operation_guard::OperationPhaseGuard<'_>,
         lock: &electron_state::TargetLockGuard,
         target: &InstallTargetFiles,
         error: electron_state::InstallStateError,
     ) -> String {
+        if let Err(cancelled) = phase_guard.checkpoint() {
+            return cancelled;
+        }
         let mut reason = error.to_string();
         if target.app == "codex"
             && matches!(
@@ -299,6 +325,9 @@ impl OperationCoordinator {
             Ok(None) => {}
             Ok(Some(_)) => return reason,
             Err(err) => return format!("{reason}；无法核对事务状态：{err}"),
+        }
+        if let Err(cancelled) = phase_guard.transition(OperationPhase::Finishing) {
+            return cancelled;
         }
         let refusal = AuditRecord {
             timestamp: chrono::Utc::now().to_rfc3339(),
@@ -330,24 +359,20 @@ impl OperationCoordinator {
             .map_err(|e| e.to_string())?;
         let backups = self.shared_state.backups_dir_for(&dir);
         if load_active_backup(&backups)
-            .map_err(|err| err.to_string())?
+            .map_err(|e| e.to_string())?
             .is_none()
         {
             return Ok(false);
         }
-        let classification = self.inspect_baseline(target, verifier)?;
-        let compatible = matches!(
-            classification.state,
-            InstallBaselineState::PatchedByCca
-                | InstallBaselineState::VerifiedOfficialBaseline
-                | InstallBaselineState::RecordedLocalInitialBaseline
-        );
-        if compatible {
-            let manifest = classification.active_backup.ok_or("未找到活动备份清单")?;
-            electron_state::baseline::verify_backup_contents(&backups, &manifest)
-                .map_err(|err| err.to_string())?;
-        }
-        Ok(compatible)
+        self.validate_target_paths(target)?;
+        electron_state::baseline::scan_restore_availability(
+            target,
+            &backups,
+            verifier,
+            &|| self.inspection_blockmap(target, &dir, verifier),
+            &self.scan_digests,
+        )
+        .map_err(|e| e.to_string())
     }
     /// Guarded version-bound backup routed through:
     /// `PathGuard` -> `TargetLock` -> lock-inner journal re-read -> `ProcessGuard`
@@ -366,6 +391,7 @@ impl OperationCoordinator {
             &tx_id,
             OperationPhase::Preparing,
         );
+        phase_guard.checkpoint()?;
         let locks = self.acquire_install_and_shared_locks(
             &target.app,
             &target.install_root,
@@ -397,6 +423,7 @@ impl OperationCoordinator {
             let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
             let refreshed = Self::apply_recovered_codex_target(&target, recovery);
             let _ = self.try_backfill_legacy_store_provenance_under_lock(
+                &phase_guard,
                 lock,
                 &refreshed,
                 sig_verifier,
@@ -410,14 +437,15 @@ impl OperationCoordinator {
         let verifier = ReadOnlyExeFallbackVerifier::for_target(&target, sig_verifier);
         let bundle_sync = macos_bundle_sync_mode_for(&target.app);
         let classification = classify_install_baseline(&target, &backups_dir, &verifier)
-            .map_err(|e| self.baseline_error(lock, &target, e))?;
+            .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?;
 
-        phase_guard.transition(OperationPhase::Committing);
+        phase_guard.transition(OperationPhase::Committing)?;
         let (manifest, created_new) = match classification.state {
             InstallBaselineState::UnknownModified
             | InstallBaselineState::UpgradeIncomplete
             | InstallBaselineState::UnverifiedVersionChange => {
                 return Err(self.baseline_error(
+                    &phase_guard,
                     lock,
                     &target,
                     electron_state::InstallStateError::BaselineBlocked {
@@ -436,13 +464,13 @@ impl OperationCoordinator {
             InstallBaselineState::VerifiedOfficialBaseline => match &classification.active_backup {
                 Some(existing) => {
                     electron_state::baseline::verify_backup_contents(&backups_dir, existing)
-                        .map_err(|e| self.baseline_error(lock, &target, e))?;
+                        .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?;
                     if electron_state::backup_needs_macos_bundle_metadata_upgrade(
                         &target,
                         existing,
                         bundle_sync,
                     )
-                    .map_err(|e| self.baseline_error(lock, &target, e))?
+                    .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?
                     {
                         (
                             create_versioned_backup_set_with_bundle_sync(
@@ -454,7 +482,7 @@ impl OperationCoordinator {
                                 true,
                                 bundle_sync,
                             )
-                            .map_err(|e| self.baseline_error(lock, &target, e))?,
+                            .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?,
                             true,
                         )
                     } else {
@@ -471,7 +499,7 @@ impl OperationCoordinator {
                         false,
                         bundle_sync,
                     )
-                    .map_err(|e| self.baseline_error(lock, &target, e))?,
+                    .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?,
                     true,
                 ),
             },
@@ -479,13 +507,13 @@ impl OperationCoordinator {
                 match &classification.active_backup {
                     Some(existing) => {
                         electron_state::baseline::verify_backup_contents(&backups_dir, existing)
-                            .map_err(|e| self.baseline_error(lock, &target, e))?;
+                            .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?;
                         if electron_state::backup_needs_macos_bundle_metadata_upgrade(
                             &target,
                             existing,
                             bundle_sync,
                         )
-                        .map_err(|e| self.baseline_error(lock, &target, e))?
+                        .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?
                         {
                             (
                                 create_versioned_backup_set_with_bundle_sync(
@@ -497,7 +525,7 @@ impl OperationCoordinator {
                                     true,
                                     bundle_sync,
                                 )
-                                .map_err(|e| self.baseline_error(lock, &target, e))?,
+                                .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?,
                                 true,
                             )
                         } else {
@@ -514,7 +542,7 @@ impl OperationCoordinator {
                             false,
                             bundle_sync,
                         )
-                        .map_err(|e| self.baseline_error(lock, &target, e))?,
+                        .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?,
                         true,
                     ),
                 }
@@ -536,7 +564,7 @@ impl OperationCoordinator {
 
         if !created_new {
             electron_state::baseline::verify_backup_contents(&backups_dir, &manifest)
-                .map_err(|e| self.baseline_error(lock, &target, e))?;
+                .map_err(|e| self.baseline_error(&phase_guard, lock, &target, e))?;
         }
         let primary_sha = classification
             .current_file_hashes
@@ -590,7 +618,7 @@ impl OperationCoordinator {
                 .collect(),
             note,
         };
-        phase_guard.transition(OperationPhase::Finishing);
+        phase_guard.transition(OperationPhase::Finishing)?;
         self.audit_store.try_push(rec.clone())?;
         Ok(rec)
     }

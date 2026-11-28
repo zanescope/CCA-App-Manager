@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use installer::{
     build_uninstall_plan, execute_uninstall_plan_with_hooks, get_managed_install,
-    import_local_package, list_managed_installs, path_contains_or_equals, upsert_managed_install,
-    verify_managed_install_binding, CatalogAppKind, DirPublishFault, DirPublishOutcome,
-    InstallerError, InstallerKind, ManagedInstallRecord, ManifestProvenance,
+    import_local_package_controlled, list_managed_installs, path_contains_or_equals,
+    upsert_managed_install, verify_managed_install_binding, CatalogAppKind, DirPublishFault,
+    DirPublishOutcome, InstallerError, InstallerKind, ManagedInstallRecord, ManifestProvenance,
     UninstallExecutionReport, UninstallFault, UninstallPlan, UninstallSelection,
 };
 
@@ -506,6 +506,11 @@ impl OperationCoordinator {
         fault: UninstallFault,
         locale_revert_crash_point: CrashPoint,
     ) -> Result<UninstallExecutionReport, String> {
+        let tx_id = Self::unique_tx_id("uninstall");
+        let phase_guard =
+            self.operation_tracker
+                .enter("managed-uninstall", &tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
         if expected_plan.install_id != install_id {
             return Err(
                 "提交执行的卸载预览清单与当前选中的目标安装不一致，请重新预览后再确认卸载。".into(),
@@ -525,8 +530,6 @@ impl OperationCoordinator {
         if proc_report.blocking {
             return Err(proc_report.guidance);
         }
-
-        let tx_id = Self::unique_tx_id("uninstall");
 
         // Pre-uninstall lock-inner check: finalize any pending terminal M1 WAL journals (audit/
         // temp/backup sync) with full external-file & shared-config lock authorization, and
@@ -630,10 +633,7 @@ impl OperationCoordinator {
             Ok(())
         };
 
-        let phase_guard =
-            self.operation_tracker
-                .enter("managed-uninstall", &tx_id, OperationPhase::Preparing);
-        phase_guard.transition(OperationPhase::Committing);
+        phase_guard.transition(OperationPhase::Committing)?;
         let report = execute_uninstall_plan_with_hooks(
             &self.shared_state,
             expected_plan,
@@ -648,7 +648,7 @@ impl OperationCoordinator {
             fault,
         )
         .map_err(|e| e.to_string())?;
-        phase_guard.transition(OperationPhase::Finishing);
+        phase_guard.transition(OperationPhase::Finishing)?;
 
         Ok(report)
     }
@@ -823,6 +823,13 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
         fault: DirPublishFault,
     ) -> Result<CodexArchiveInstallResult, String> {
+        let publish_tx_id = Self::unique_tx_id("install");
+        let phase_guard = self.operation_tracker.enter(
+            "codex-archive-install",
+            &publish_tx_id,
+            OperationPhase::Preparing,
+        );
+        phase_guard.checkpoint()?;
         let validated_dest = self.path_guard.validate_writable_destination(dest_root)?;
 
         let proc_report =
@@ -924,6 +931,7 @@ impl OperationCoordinator {
                                         (detected_ver, asar_core::file_sha256_hex(&asar_path))
                                     {
                                         let now = chrono::Utc::now().to_rfc3339();
+                                        phase_guard.transition(OperationPhase::Committing)?;
                                         let _ = upsert_managed_install(
                                             &self.shared_state,
                                             ManagedInstallRecord {
@@ -987,14 +995,19 @@ impl OperationCoordinator {
 
         let import_id = Self::unique_tx_id("import");
         let import_staging = self.shared_state.base_dir().join("import-staging");
-        let imported = import_local_package(
+        phase_guard.checkpoint()?;
+        let imported = import_local_package_controlled(
             archive_path,
             None,
             options.expected_sha256.as_deref(),
             &import_staging,
             &import_id,
+            phase_guard.token(),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e {
+            InstallerError::Cancelled => crate::operation_guard::OPERATION_CANCELLED.to_owned(),
+            other => other.to_string(),
+        })?;
         let staged_zip_path = imported.path.clone();
 
         let provenance =
@@ -1008,12 +1021,6 @@ impl OperationCoordinator {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or("unknown")
             .to_string();
-        let publish_tx_id = Self::unique_tx_id("install");
-        let phase_guard = self.operation_tracker.enter(
-            "codex-archive-install",
-            &publish_tx_id,
-            OperationPhase::Preparing,
-        );
 
         // Validate Codex payload layout, integrity AND launch readiness (including mandatory
         // bundled CLI when `codexWindowsAppContainedCore` is enabled) BEFORE swapping directories!
@@ -1040,8 +1047,12 @@ impl OperationCoordinator {
             electron_state::clear_store_provenance_in_state_dir(lk.install_state_dir())
                 .map_err(|e| format!("清理旧商店副本来源记录失败：{e}"))
         };
-        phase_guard.transition(OperationPhase::Committing);
-        let publish_res = installer::publish_portable_zip_install_with_cleanup(
+        let begin_publication = || {
+            phase_guard
+                .transition(OperationPhase::Committing)
+                .map_err(|_| InstallerError::Cancelled)
+        };
+        let publish_res = installer::portable_publish::publish_portable_zip_controlled(
             &self.shared_state,
             &install_id,
             "codex",
@@ -1056,11 +1067,18 @@ impl OperationCoordinator {
             &self.audit_store,
             Some(&validator),
             Some(&clear_store_provenance),
+            &begin_publication,
             fault,
         );
-        let _ = fs::remove_file(&staged_zip_path);
-        let mut outcome = publish_res.map_err(|e| e.to_string())?;
-        phase_guard.transition(OperationPhase::Finishing);
+        let cleanup = tx_engine::retry_transient_fs(|| fs::remove_file(&staged_zip_path));
+        let mut outcome = match publish_res {
+            Err(InstallerError::Cancelled) => {
+                cleanup.map_err(|e| e.to_string())?;
+                return Err(crate::operation_guard::OPERATION_CANCELLED.to_owned());
+            }
+            other => other.map_err(|e| e.to_string())?,
+        };
+        phase_guard.transition(OperationPhase::Finishing)?;
 
         // Inspect published Codex installation and confirm detected version consistency.
         let validated = validate_codex_portable_source(&outcome.dest_root)

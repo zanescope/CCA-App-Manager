@@ -9,6 +9,7 @@ pub mod audit_store;
 pub mod config_health;
 pub mod coordinator;
 pub mod diagnostics;
+mod download;
 pub mod operation_guard;
 pub mod path_guard;
 pub mod process_guard;
@@ -41,8 +42,8 @@ pub use installer::{
     OWNED_FILES_MANIFEST_NAME,
 };
 pub use operation_guard::{
-    classify_error_code, ActiveOperationSnapshot, IpcError, OperationPhase, OperationStateTracker,
-    QuitPolicy,
+    classify_error_code, ActiveOperationSnapshot, CancelOutcome, IpcError, OperationPhase,
+    OperationProgress, OperationStateTracker, QuitPolicy,
 };
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
 pub use tx_engine::{AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal};

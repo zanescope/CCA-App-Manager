@@ -34,8 +34,8 @@
 | **R12** | **P0** | 已实现，见实测记录 | WAL 流式预像与回滚、同级 `tx-archive/` 归档、冷热双查重、通用提交后载荷与 `TxRequest`。保留提交及恢复所需的文件完整性复核。 | Slice 1A |
 | **R13** | **P0** | 已实现，见实测记录 | ASAR 一次建索引、按需取条目、重包时完整校验。PE 按命名资源定位，XML 与 Mach-O 按格式作用域定位，哨兵由调用方指定。 | Slice 1A |
 | **R7** | **P0** | 已实现，见实测记录 | 文件载体贯通替换规划、重包与 WAL 暂存。ZIP 与 ZIP64 通过分块解压校验实际字节数与 CRC。 | Slice 1A |
-| **R8** | **P0** | 待启动 | 移除 `reqwest .timeout(60s)` 强杀、抽离 `DownloadPolicy`（生产拒环回，测试走独立测试传输）与 `VerifyPolicy`（默认禁 3xx、显式同源 HTTPS 受限放行、跨源拒绝、放行本机环回）双轨安全 HTTP 底座、`OperationProgress` 与按 `operation_id` 仲裁的 `cancel_operation` | Slice 1B |
-| **R9** | **P1** | 待启动 | 先基准实测「无备份 / 有备份 / 手动刷新」三条扫描路径，再做并发探测与 `(path, len, mtime)` 缓存、`ProcessGuard` 循环外预规范化、`AuditStore` 尾读与**跨任意次数轮转**去重（保留既有匹配语义） | Slice 1B |
+| **R8** | **P0** | 已实现，实测见下文 | 移除 `reqwest .timeout(60s)` 强杀、抽离 `DownloadPolicy`（生产拒环回，测试走独立测试传输）与 `VerifyPolicy`（默认禁 3xx、显式同源 HTTPS 受限放行、跨源拒绝、放行本机环回）双轨安全 HTTP 底座、`OperationProgress` 与按 `operation_id` 仲裁的 `cancel_operation` | Slice 1B |
+| **R9** | **P1** | 已实现，冷启动深验耗时见下文 | 先基准实测「无备份 / 有备份 / 手动刷新」三条扫描路径，再做并发探测与 `(path, len, mtime)` 缓存、`ProcessGuard` 循环外预规范化、`AuditStore` 尾读与**跨任意次数轮转**去重（保留既有匹配语义） | Slice 1B |
 | **R1** | **P0** | 待启动 | 先从源头 crate（`installer` / `electron-state` / `tx-engine`）消除 `PreconditionFailed(String)` 等字符串错误，再以 `WorkbenchError` 彻底删除 `classify_error_code` | Slice 2 |
 | **R5** | **P1** | 待启动 | `ts-rs` 自动生成 `generated.ts` 并配套断言**真实 Tauri 命令名/参数键名与向后兼容**；跨进程、跨重启全局唯一 `next_tx_id` | Slice 2 |
 | **R4** | **P1** | **部分前置完成** | `redaction.rs` 与 `privacy_redaction_cases.json` 已在 M2.2–M2.4 落地；M2.5 将**纯文本脱敏引擎下沉至 `workbench` 之下的公共基础层**（供 `verifier`/`connections` 复用，`AuditRecord` 投影留于 `workbench`）并引入 `SecretString` | Slice 2 |
@@ -78,7 +78,7 @@
 
 ### R8（P0 · Slice 1B）：双轨安全 HTTP 底座、超时修正与 `operation_id` 取消仲裁
 
-- **源码实证**：[downloader.rs](../../crates/engines/installer/src/downloader.rs) 使用整请求 `.timeout(Duration::from_secs(60))`，会强杀超 60 秒的健康大包下载；缺 DNS 私网拦截与 IP Pinning；长任务无进度与取消机制。
+- **改造前的源码实证**：基线 [downloader.rs](../../crates/engines/installer/src/downloader.rs) 使用整请求 `.timeout(Duration::from_secs(60))`，会强杀超 60 秒的健康大包下载；缺 DNS 私网拦截与 IP Pinning；长任务无进度与取消机制。
 - **目标设计**：
   1. 下载改为 `connect_timeout(15s)` + `read_timeout(30s)`（单块停滞超时）。
   2. 共享传输基元但**显式分轨策略**：
@@ -89,7 +89,7 @@
 
 ### R9（P1 · Slice 1B）：先测量再优化热路径、`ProcessGuard` 预规范化与 `AuditStore` 跨任意轮转去重
 
-- **源码实证（已纠偏）**：
+- **改造前的源码实证（已纠偏）**：
   1. 源码确认 [installations.rs](../../crates/workbench/src/coordinator/installations.rs) 的 `has_compatible_backup` 已优先通过 `load_active_backup` 检查 `backups/active.json`，无备份时不会白跑全量基线验签（故不再设立“新增 `active-backup.json` 快路径”任务）。真实开销集中在有备份/全量扫描路径的串行 PowerShell 验签与大文件摘要、以及多端串行扫描。
   2. [process_guard.rs](../../crates/workbench/src/process_guard.rs) 遍历系统进程循环内对同一 `root` 重复 `canonicalize`。
   3. [audit_store.rs](../../crates/workbench/src/audit_store.rs) 每次 `list()` 与 `persist()` 从字节 0 全扫描 `audit.jsonl`，缺少滚动归档。
@@ -139,7 +139,7 @@
 
 **Windows 本地验收通过**。以 `832777e` 为基线，冻结源码运行 `cargo test --workspace --locked --offline --no-fail-fast`，217 项通过、0 项失败。另有 4 个标记为 ignored 的子进程入口，由父测试单独启动。套件 C、套件 E 离线 25 项和网络 2 项通过。全目标编译检查、前端构建及 22 项前端测试通过，真实 Edge 的 7 组 DOM 回归通过。macOS 系统签名的实机验收仍按 M4 执行。
 
-历史样本另行重放。Claude/Codex 的 102 个预算边界结果与基线相同（96 个完整汉化、6 个保守处理），114 个扩展场景的操作键和菜单无偏差。Antigravity 用 326 个 Node 原始结果比对内存与磁盘两个规划入口，两个入口均接受 108 个、拒绝 218 个，入口错选为零。M2.1 的 34 个原始样例和 7 个相邻样例保持既有判定。后续切片从 Slice 1B 开始。
+历史样本另行重放。Claude/Codex 的 102 个预算边界结果与基线相同（96 个完整汉化、6 个保守处理），114 个扩展场景的操作键和菜单无偏差。Antigravity 用 326 个 Node 原始结果比对内存与磁盘两个规划入口，两个入口均接受 108 个、拒绝 218 个，入口错选为零。M2.1 的 34 个原始样例和 7 个相邻样例保持既有判定。
 
 **ASAR 峰值内存**。Windows Release，每个剖面的夹具生成、核心重打包、Claude 工作台汉化分别在新进程中运行。工作台经真实 JS 规划、备份、WAL 和审计，平台验签和进程检测使用夹具。各包原始载荷均为 128 MiB。下表记录进程峰值工作集，预算按十进制 120,000,000 字节比较。
 
@@ -161,6 +161,24 @@
 | Slice 1A 文件载荷 | 312 MiB | 104 MiB | 11.11% |
 
 预像和候选文件均在复制时计算摘要，省去两次独立的整文件回读。文件载荷还要读取一次外部输入。WAL 保留写入 `PREPARING` 前的原始摘要、提交前保存预像时的整组核对、逐文件替换前对候选和目标的核对及全部替换后的终态核对。这组实测未实现总 I/O 减半。可用 `cargo run --release -p tx-engine --example wal_io -- bytes` 或将末参换为 `tempfile` 复测。[WAL 测量例程](../../crates/foundation/tx-engine/examples/wal_io.rs)
+
+### Slice 1B 实测记录（2026-11-28）
+
+基线为本地 `main` 上已验收的 Slice 1A 提交 `fef6141`。Windows 本地全量验收通过。Rust 工作区 240 项通过，4 个标为 ignored 的子进程辅助入口由父测试调用。全目标编译、格式检查、前端生产构建、25 项前端测试和 7 组真实 Edge 回归通过。另行重放 Claude/Codex 的 102 + 114 个样本、Antigravity 的 326 个双入口样本和 M2.1 的 34 + 7 个样本，均与已签收基线一致。
+
+R9 先测基线，再在同一台 Windows 机器上用 Release 构建复测。三个客户端各使用 16 MiB ASAR，冷启动每轮新建协调器，手动刷新复用已完成首次扫描的协调器。下表为每条路径五轮的中位数。首屏报告已找到的安装，完整校验后才报告可用备份。[可复现的扫描例程](../../crates/workbench/examples/scan_profile.rs)
+
+| 扫描路径 | 基线完整结果 | Slice 1B 首屏 | Slice 1B 完整结果 |
+|---|---:|---:|---:|
+| 无备份冷启动 | 63 ms | 31 ms | 33 ms |
+| 有活跃备份冷启动 | 3,142 ms | 39 ms | 990 ms |
+| 同一实例手动刷新 | 3,168 ms | 70 ms | 114 ms |
+
+全部 15 次首屏低于 108 ms，手动刷新最慢为 275 ms。有备份冷启动首次完整校验为 927–1,748 ms，仍超过蓝图的 300 ms 目标。独立分段测量中，单个 Codex 夹具的文件摘要、ASAR 条目校验和备份内容校验分别为 279、494、259 ms（各三轮中位数）。可用 `cargo run --release -p workbench --example scan_profile` 复测。缓存用文件身份和系统记录的变更时间识别同长、同修改时间的内容改写，实际还原会重读目标和备份。若新扫描在首份报告到达前失败，界面会清除上次的恢复资格。若已发现安装但深验失败，界面保留安装路径并关闭恢复入口。延迟返回的旧扫描不会覆盖新结果。
+
+R8 的安装包下载默认仅允许同源公网 HTTPS 跳转，经摘要校验的清单可显式授权 CDN。核验默认拒绝全部 3xx，调用方可为当次请求显式允许同源 HTTPS 跳转。两类请求每跳都重新验证地址并固定连接，最多跟随三跳。套件 E 保留 92 秒持续传输的真实慢流回归。本机 TLS 回归同时覆盖下载向受信 CDN 仅传 Range、核验跨源与降级拒绝，以及取消对等待中连接的释放。[下载回归](../../crates/engines/installer/tests/suite_e_network.rs) · [核验回归](../../crates/engines/verifier/src/transport_tests.rs)
+
+取消按唯一操作 ID 仲裁。预检取消后无安装登记或审计，进入提交或收尾后拒绝取消，完成后的旧 ID 无法取消新的操作。Store 便携副本在目录重命名后中断，恢复登记和审计时仍受相同边界保护。R9 另用真实子进程在审计已落盘、WAL 尚未标记时中断，连续轮转两次后恢复。完整和脱敏导出均保留全部历史，终态审计各一条。[桌面 IPC 回归](../../src-tauri/tests/operation_cancel.rs) · [安装与取消回归](../../crates/workbench/tests/suite_e_lifecycle.rs) · [审计中断恢复回归](../../crates/workbench/src/audit_store.rs) · [轮转边界回归](../../crates/workbench/src/audit_store/tests/rotation.rs)
 
 ### 四切片验收门禁
 

@@ -4,8 +4,7 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::path::Path;
 
 use chrono::Utc;
@@ -18,62 +17,13 @@ use crate::coordinator::OperationCoordinator;
 
 const MAX_SHARED_STATE_DIRS_SCAN: usize = 64;
 
-pub(crate) struct BoundedAuditTail {
-    pub bytes_read: usize,
-    pub truncated: bool,
-    pub starts_on_line_boundary: bool,
-    pub buf: Vec<u8>,
-}
+pub(crate) use crate::audit_store::BoundedAuditTail;
 
-impl BoundedAuditTail {
-    pub(crate) fn complete_lines_slice(&self) -> Option<&[u8]> {
-        if !self.truncated || self.starts_on_line_boundary {
-            return Some(self.buf.as_slice());
-        }
-        self.buf
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|nl| &self.buf[nl + 1..])
-    }
-}
-
-/// Read at most the last `max_tail_bytes` bytes of `audit_path` while inspecting the single
-/// preceding byte when `start_offset > 0` so a complete trailing line of exact length
-/// `max_tail_bytes` (including `\n`) is accepted without misclassifying it as mid-line!
 pub(crate) fn read_bounded_audit_tail_bytes(
     audit_path: &Path,
     max_tail_bytes: usize,
 ) -> Result<Option<BoundedAuditTail>, String> {
-    let mut file = match File::open(audit_path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
-    let truncated = file_len > max_tail_bytes as u64;
-    let start_offset = file_len.saturating_sub(max_tail_bytes as u64);
-    let starts_on_line_boundary = if start_offset == 0 {
-        true
-    } else {
-        file.seek(SeekFrom::Start(start_offset - 1))
-            .map_err(|e| e.to_string())?;
-        let mut prev = [0u8; 1];
-        file.read_exact(&mut prev).map_err(|e| e.to_string())?;
-        prev[0] == b'\n'
-    };
-    file.seek(SeekFrom::Start(start_offset))
-        .map_err(|e| e.to_string())?;
-    let mut buf = Vec::with_capacity((file_len - start_offset) as usize);
-    file.take(max_tail_bytes as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
-    let bytes_read = buf.len();
-    Ok(Some(BoundedAuditTail {
-        bytes_read,
-        truncated,
-        starts_on_line_boundary,
-        buf,
-    }))
+    crate::audit_store::AuditStore::open(audit_path.to_owned()).tail_bytes(max_tail_bytes)
 }
 
 pub(crate) fn validate_audit_tail_slice(tail: &BoundedAuditTail) -> Result<(), String> {
@@ -344,7 +294,7 @@ pub(crate) fn inspect_config_health_with_preloaded_tail(
         Some(Ok(Some(tail))) => validate_audit_tail_slice(tail),
         Some(Ok(None)) => Ok(()),
         Some(Err(err)) => Err(err.clone()),
-        None => coordinator.audit_store.list().map(|_| ()),
+        None => coordinator.audit_store.validate_history(),
     };
     if let Err(err) = audit_check {
         issues.push(ConfigHealthIssue {

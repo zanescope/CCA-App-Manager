@@ -30,12 +30,13 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
                    │     └── antigravity/
                    ├── crates/engines/       (第 2 层：按产品能力划分的垂直引擎，彼此独立)
                    │     ├── electron-state/ (依赖 tx-engine + asar-core)
-                   │     ├── installer/      (仅依赖 tx-engine，不引入 asar-core)
-                   │     ├── verifier/       (独立只读，绝不依赖任何本地写入模块)
+                   │     ├── installer/      (依赖 tx-engine + http-transport)
+                   │     ├── verifier/       (依赖 http-transport，只读核验)
                    │     └── connections/    [后续里程碑新建，仅依赖 tx-engine]
                    └── crates/foundation/    (第 1 层：无业务语义的通用底座)
                          ├── tx-engine/      (跨进程锁、重试、原子替换、通用 WAL、审计结构)
                          ├── asar-core/      (ASAR 格式、分块哈希、可执行文件/plist 摘要槽)
+                         ├── http-transport/ (逐跳地址校验、固定 IP 和连接池)
                          └── i18n-pack/      (词库格式、内置离线词库、SHA-256 校验与质检)
 ```
 
@@ -47,9 +48,10 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
 | [crates/workbench](../crates/workbench) | 本机安装扫描、路径白名单检查、进程检查、流程编排与审计账本 | 应用层唯一入口，不依赖桌面窗口环境即可运行全部核心测试。 |
 | [crates/foundation/tx-engine](../crates/foundation/tx-engine) | 跨进程路径锁、原子发布、流式预像与回滚、终态 WAL 归档 | 写入引擎通过 `TxRequest` 声明内存或文件载荷。锁内检查事务 ID，并在终态收尾时调用业务方提供的同步回调。 |
 | [crates/foundation/asar-core](../crates/foundation/asar-core) | ASAR 头部索引、按需读取、流式重包、整项与 4 MiB 分块校验，PE、Mach-O 与 plist 摘要同步 | 负责格式解析和输出完整性。重包时也会校验未改动条目。 |
+| [crates/foundation/http-transport](../crates/foundation/http-transport) | 逐跳解析地址、检查解析结果、固定连接 IP 与复用连接 | 下载器与核验器分别决定允许的目标、环回访问和重定向。 |
 | [crates/foundation/i18n-pack](../crates/foundation/i18n-pack) | 词库格式定义、内置离线词库、外部词库 SHA-256 校验、质量检查、受保护 JS 词条清单及共享 JS 词法/结构保护引擎 | 独立数据包与词法底座模块，无磁盘写入，供各客户端适配器复用。 |
 | [crates/engines/electron-state](../crates/engines/electron-state) | Electron 应用七种状态基线分类、版本绑定备份集、版本化补丁与还原事务 | 组合 `tx-engine` 与 `asar-core`，通过提交后回调同步备份集状态。 |
-| [crates/engines/installer](../crates/engines/installer) | 开放清单校验、多源断点续传下载、防越界 ZIP 解压、两代目录切换、命令行工具与 `PATH` 引用计数、系统安装意图核对与 L1–L4 分级卸载 | **仅依赖 `tx-engine`**，不引入 `asar-core` 或各客户端规则；客户端特有的安装校验由 `workbench` 注入。 |
+| [crates/engines/installer](../crates/engines/installer) | 开放清单校验、多源断点续传下载、防越界 ZIP 解压、两代目录切换、命令行工具与 `PATH` 引用计数、系统安装意图核对与 L1–L4 分级卸载 | 依赖 `tx-engine` 和 `http-transport`。客户端特有的安装校验由 `workbench` 注入。 |
 | [crates/engines/verifier](../crates/engines/verifier) | 接口连通性与模型核验引擎（L0–L3） | 严格只读，仅使用本次输入的凭据；**不得依赖任何具备本地配置写入能力的模块**。 |
 | [codex](../crates/adapters/codex) · [claude](../crates/adapters/claude) · [antigravity](../crates/adapters/antigravity) | 各客户端的安装路径探测、目录校验、补丁变换规则与配置修改计划 | **纯规则层**。适配器向调用方注入的回调提交替换内容。工作台持锁并指定暂存位置，适配器没有输出路径或安装目录写入权限。 |
 

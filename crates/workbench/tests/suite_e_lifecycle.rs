@@ -82,6 +82,103 @@ fn build_codex_portable_zip(out_zip: &Path, version: &str, main_js: &str) {
     fs::write(out_zip, zip_bytes).unwrap();
 }
 
+#[test]
+fn slice_1b_preflight_cancel_is_clean_and_publish_finishes_despite_late_and_stale_requests() {
+    use std::sync::{Arc, Mutex};
+    use workbench::{CancelOutcome, OperationPhase};
+    let root = fresh_base("slice1b-cancel");
+    let dest = root.join("apps").join("codex");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let archive = root.join("release.zip");
+    build_codex_portable_zip(&archive, "1.0.0", VALID_CODEX_MAIN_JS);
+    let paths = PathGuard::empty();
+    paths.allow_root(dest.parent().unwrap()).unwrap();
+    let coordinator = Arc::new(OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(root.join("state")),
+        paths,
+        AuditStore::open(root.join("audit.jsonl")),
+        "community",
+    ));
+    let install = || {
+        coordinator.install_or_update_codex_portable_from_archive(
+            &archive,
+            &dest,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: false,
+                ..Default::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &StaticProbe(vec![]),
+        )
+    };
+    let weak = Arc::downgrade(&coordinator);
+    let cancelled_id = Arc::new(Mutex::new(String::new()));
+    let remember = cancelled_id.clone();
+    coordinator
+        .operation_tracker
+        .set_progress_observer(move |event| {
+            if event.phase == OperationPhase::Preparing && event.cancellable {
+                *remember.lock().unwrap() = event.operation_id.clone();
+                assert_eq!(
+                    weak.upgrade()
+                        .unwrap()
+                        .operation_tracker
+                        .cancel(&event.operation_id),
+                    CancelOutcome::Accepted
+                );
+            }
+        });
+    assert_eq!(
+        install().unwrap_err(),
+        workbench::operation_guard::OPERATION_CANCELLED
+    );
+    assert!(!dest.exists());
+    assert!(!root.join("state/import-staging").exists());
+    assert!(coordinator.list_managed_installations().unwrap().is_empty());
+    assert!(coordinator.audit_store.list().unwrap().is_empty());
+
+    let weak = Arc::downgrade(&coordinator);
+    let phases = Arc::new(Mutex::new(Vec::new()));
+    let seen = phases.clone();
+    coordinator
+        .operation_tracker
+        .set_progress_observer(move |event| {
+            if event.operation_kind != "codex-archive-install" {
+                return;
+            }
+            let coord = weak.upgrade().unwrap();
+            assert_eq!(
+                coord
+                    .operation_tracker
+                    .cancel(&cancelled_id.lock().unwrap()),
+                CancelOutcome::NotActive
+            );
+            if event.phase.is_point_of_no_return() {
+                assert_eq!(
+                    coord.operation_tracker.cancel(&event.operation_id),
+                    CancelOutcome::PastBoundary
+                );
+                seen.lock().unwrap().push(event.phase);
+            }
+        });
+    assert_eq!(install().unwrap().detected_version, "1.0.0");
+    assert_eq!(
+        *phases.lock().unwrap(),
+        vec![OperationPhase::Committing, OperationPhase::Finishing]
+    );
+    assert_eq!(coordinator.list_managed_installations().unwrap().len(), 1);
+    assert_eq!(
+        coordinator
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|r| r.action == "app-install")
+            .count(),
+        1
+    );
+}
+
 fn fresh_base(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "cca-suite-e2-{name}-{}-{}",

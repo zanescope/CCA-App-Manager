@@ -46,7 +46,7 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
             <li>
               <strong>Codex CLI：</strong>
               {scan?.codex.cliDetected ? "已在 PATH 检测到" : "未检测到"} ｜ <strong>版本绑定备份：</strong>
-              {scan?.codex.hasBackup ? "已就绪" : "无可用备份"}
+              {scan?.backupCheckPending && scan.codex.detected ? "校验中" : scan?.codex.hasBackup ? "已就绪" : "无可用备份"}
             </li>
           </ul>
           <div className="card-actions">
@@ -197,7 +197,7 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
             <li>
               <strong>发现缓存目录：</strong>
               {scan?.antigravity.cacheDirsFound ?? 0} 处 ｜ <strong>版本绑定备份：</strong>
-              {scan?.antigravity.hasBackup ? "已就绪" : "无可用备份"}
+              {scan?.backupCheckPending && scan.antigravity.detected ? "校验中" : scan?.antigravity.hasBackup ? "已就绪" : "无可用备份"}
             </li>
             <li>
               <strong>品牌标题策略：</strong>

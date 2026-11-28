@@ -52,6 +52,16 @@ pub fn configure<R: tauri::Runtime>(
 ) -> tauri::Builder<R> {
     builder
         .manage(state)
+        .setup(|app| {
+            let handle = app.handle().clone();
+            app.state::<AppState>()
+                .coordinator
+                .operation_tracker
+                .set_progress_observer(move |progress| {
+                    let _ = handle.emit("cca://operation-progress", progress);
+                });
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
@@ -83,6 +93,8 @@ pub fn configure<R: tauri::Runtime>(
             commands::preview_uninstall_plan,
             commands::execute_uninstall_plan,
             commands::get_operation_snapshot,
+            commands::cancel_operation,
+            commands::download_catalog_artifact,
             commands::evaluate_quit_policy,
             commands::plan_codex_portable_launch,
             commands::launch_codex_portable,

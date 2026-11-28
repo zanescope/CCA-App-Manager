@@ -1314,26 +1314,26 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
 
     let portable_parent = base.join("portable_home");
     fs::create_dir_all(&portable_parent).unwrap();
-    let guard = PathGuard::empty();
-    guard.allow_root(&portable_parent).unwrap();
-    guard
-        .set_scan(
-            vec![DetectedRoot {
-                app: "codex".into(),
-                path: msix_root.clone(),
-                read_only: true,
-            }],
-            vec![msix_target],
+    let make_coordinator = || {
+        let guard = PathGuard::empty();
+        guard.allow_root(&portable_parent).unwrap();
+        guard
+            .set_scan(
+                vec![DetectedRoot {
+                    app: "codex".into(),
+                    path: msix_root.clone(),
+                    read_only: true,
+                }],
+                vec![msix_target.clone()],
+            )
+            .unwrap();
+        OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(base.join("shared")),
+            guard,
+            AuditStore::open(base.join("audit.jsonl")),
+            "community",
         )
-        .unwrap();
-
-    let audit_path = base.join("audit.jsonl");
-    let coordinator = OperationCoordinator::new(
-        SharedStateRoot::with_base_dir(base.join("shared")),
-        guard,
-        AuditStore::open(audit_path),
-        "community",
-    );
+    };
     let stopped = StaticProbe(vec![]);
 
     for (name, fault) in [
@@ -1347,6 +1347,7 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
         ),
     ] {
         let dest = portable_parent.join(name);
+        let coordinator = make_coordinator();
         let err = coordinator
             .prepare_codex_portable_copy_with_fault(&msix_root, &dest, &stopped, fault)
             .unwrap_err();
@@ -1367,13 +1368,61 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
             "audit was not yet persisted before crash"
         );
 
-        // Retry MUST recognize already-published dest, finish registration + idempotent audit!
+        drop(coordinator);
+        let coordinator = std::sync::Arc::new(make_coordinator());
+        let weak = std::sync::Arc::downgrade(&coordinator);
+        let (send, observed) = std::sync::mpsc::channel();
+        coordinator
+            .operation_tracker
+            .set_progress_observer(move |progress| {
+                if progress.operation_kind != "codex-portable-clone" {
+                    return;
+                }
+                if progress.phase == workbench::OperationPhase::Committing {
+                    let coordinator = weak.upgrade().unwrap();
+                    // The cancel arrives synchronously at the real recovery boundary,
+                    // after discovering the published copy and before registration/audit.
+                    assert!(!progress.cancellable);
+                    assert!(!coordinator
+                        .load_registered_portable_installations_checked()
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.install_root.ends_with(name)));
+                    assert!(!coordinator
+                        .audit_store
+                        .list()
+                        .unwrap()
+                        .iter()
+                        .any(
+                            |r| r.action == "codex-portable-clone" && r.target_path.contains(name)
+                        ));
+                    assert_eq!(
+                        coordinator.operation_tracker.cancel(&progress.operation_id),
+                        workbench::CancelOutcome::PastBoundary
+                    );
+                }
+                send.send((progress.phase, progress.operation_id)).unwrap();
+            });
         let report = coordinator
             .prepare_codex_portable_copy(&msix_root, &dest, &stopped)
             .unwrap();
         assert_eq!(report.app_version, "1.9.0");
         assert!(report.exe_path.is_some());
+        let states: Vec<_> = observed.try_iter().collect();
+        let (phase, id) = states.first().unwrap();
+        assert_eq!(*phase, workbench::OperationPhase::Preparing);
+        assert!(states.iter().all(|(_, observed_id)| observed_id == id));
+        assert!(states
+            .iter()
+            .any(|(p, _)| *p == workbench::OperationPhase::Committing));
+        assert_eq!(states.last().unwrap().0, workbench::OperationPhase::Idle);
+        assert_eq!(
+            coordinator.operation_tracker.cancel(id),
+            workbench::CancelOutcome::NotActive
+        );
 
+        drop(coordinator);
+        let coordinator = make_coordinator();
         let after_retry_count = coordinator
             .audit_store
             .list()
@@ -1387,10 +1436,26 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
         );
 
         // Registered persistently so future scans/restarts find it.
-        assert!(coordinator
-            .load_registered_portable_installations()
-            .iter()
-            .any(|e| e.install_root.contains(name)));
+        assert_eq!(
+            coordinator
+                .load_registered_portable_installations_checked()
+                .unwrap()
+                .iter()
+                .filter(|e| e.install_root.ends_with(name))
+                .count(),
+            1
+        );
+        assert_eq!(
+            coordinator
+                .list_managed_installations()
+                .unwrap()
+                .iter()
+                .filter(|e| e.install_root.ends_with(name))
+                .count(),
+            1
+        );
+        let (_, state_dir) = coordinator.shared_state.install_dir_for(&dest).unwrap();
+        assert!(!state_dir.join("portable-staging.json").exists());
     }
 
     let _ = fs::remove_dir_all(&base);

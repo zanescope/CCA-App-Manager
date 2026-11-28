@@ -259,6 +259,7 @@ impl OperationCoordinator {
         let phase_guard =
             self.operation_tracker
                 .enter("antigravity-localize", tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
         let locks = self.acquire_install_and_shared_locks(
             "antigravity",
             &pure_target.install_root,
@@ -289,6 +290,7 @@ impl OperationCoordinator {
         )
         .map_err(|e| e.to_string())?;
 
+        phase_guard.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock).map_err(|e| e.to_string())?;
         let plan = plan_antigravity_asar_file(
             &pure_target.primary_asar,
@@ -321,14 +323,14 @@ impl OperationCoordinator {
             let backups_dir = lock.backups_dir();
             let classification =
                 classify_install_baseline(&pure_target, &backups_dir, sig_verifier)
-                    .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
+                    .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
             if classification.state == InstallBaselineState::PatchedByCca {
                 let active_backup = classification
                     .active_backup
                     .as_ref()
                     .ok_or_else(|| "已汉化状态缺少活动 BackupSet".to_string())?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
+                    .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
                 // Re-verify macOS `.app` Info.plist and pure-ASAR Electron Framework constraints
                 // even on the idempotent path (e.g. if an app repair swapped back an Electron
                 // Framework binary with an active 66-byte digest slot) BEFORE reporting success
@@ -338,7 +340,7 @@ impl OperationCoordinator {
                     &classification.current_header_hashes,
                     macos_bundle_sync_mode_for("antigravity"),
                 )
-                .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
+                .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
                 let (cleared_cache_dirs, skipped_cache_dirs) = if options.clear_caches {
                     self.clean_antigravity_caches_guarded(&cache_roots)
                 } else {
@@ -354,6 +356,7 @@ impl OperationCoordinator {
                     .cloned()
                     .unwrap_or_default();
                 let now = chrono::Utc::now().to_rfc3339();
+                phase_guard.transition(OperationPhase::Finishing)?;
                 self.audit_store.try_push(AuditRecord {
                     timestamp: now.clone(),
                     app: "antigravity".into(),
@@ -411,7 +414,7 @@ impl OperationCoordinator {
             }
         }
 
-        phase_guard.transition(OperationPhase::Committing);
+        phase_guard.transition(OperationPhase::Committing)?;
         let patch = execute_versioned_asar_patch_with_bundle_sync(
             lock,
             &pure_target,
@@ -426,9 +429,9 @@ impl OperationCoordinator {
             sig_verifier,
             &self.audit_store,
         )
-        .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
+        .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
 
-        phase_guard.transition(OperationPhase::Finishing);
+        phase_guard.transition(OperationPhase::Finishing)?;
         let (cleared_cache_dirs, skipped_cache_dirs) = if options.clear_caches {
             self.clean_antigravity_caches_guarded(&cache_roots)
         } else {

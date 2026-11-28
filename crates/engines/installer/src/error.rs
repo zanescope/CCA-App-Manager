@@ -4,6 +4,10 @@
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstallerError {
+    #[error("操作已取消")]
+    Cancelled,
+    #[error("网络请求失败：主机解析失败")]
+    Dns,
     #[error("软件清单校验失败：{0}")]
     InvalidManifest(String),
     #[error("软件清单信任摘要不匹配：期望 {expected}，实际 {actual}")]

@@ -114,6 +114,7 @@ pub struct OperationCoordinator {
     pub codex_config_path: Option<PathBuf>,
     pub operation_tracker: OperationStateTracker,
     pub signature_verifiers: SignatureVerifierRegistry,
+    pub(super) scan_digests: electron_state::ScanDigestCache,
 }
 
 impl OperationCoordinator {
@@ -131,6 +132,7 @@ impl OperationCoordinator {
             codex_config_path: None,
             operation_tracker: OperationStateTracker::new(),
             signature_verifiers: SignatureVerifierRegistry::conservative(),
+            scan_digests: Default::default(),
         }
     }
     pub fn with_codex_config_path(mut self, path: PathBuf) -> Self {

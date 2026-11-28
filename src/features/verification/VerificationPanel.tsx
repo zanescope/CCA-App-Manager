@@ -28,7 +28,7 @@ export function VerificationPanel({ privacyMode, verification }: VerificationPan
     <section className="card">
       <h2 className="card-title">L0 接口连通性与模型列表核验（不消耗对话 Token）</h2>
       <p className="brand-sub" style={{ marginBottom: 12 }}>
-        可自由测试任意官方或兼容接口；远程接口强制使用 HTTPS，默认禁止跨源重定向以防密钥泄露，且绝不保存或向第三方上报你输入的 API Key。
+        可自由测试任意官方或兼容接口；远程接口强制使用 HTTPS，默认拦截所有重定向以保护密钥，且绝不保存或向第三方上报你输入的 API Key。
       </p>
       <div className="form-grid">
         <div className="field">
@@ -61,6 +61,12 @@ export function VerificationPanel({ privacyMode, verification }: VerificationPan
           placeholder="sk-..."
         />
       </div>
+      <label className="field">
+        <span><input type="checkbox" checked={verification.allowSameOriginRedirects}
+          disabled={checking} onChange={(event) => verification.setAllowSameOriginRedirects(event.target.checked)} />
+          允许本次核验跟随同源 HTTPS 重定向
+        </span>
+      </label>
       <button
         className="btn btn-primary"
         disabled={checking || !apiKey.trim()}

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { OperationCancellation } from "./OperationCancellation";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import { InstallationPage } from "../features/lifecycle/InstallationPage";
@@ -28,6 +29,7 @@ export default function App() {
       />
       <WorkbenchNavigation tab={tab} setTab={setTab} auditCount={audit.auditLogs.length} />
 
+      <OperationCancellation />
       <ConfigHealthBanner
         health={lifecycle.configHealth}
         privacyMode={privacyMode}

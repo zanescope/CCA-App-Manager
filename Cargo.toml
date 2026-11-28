@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "src-tauri",
     "crates/foundation/tx-engine",
+    "crates/foundation/http-transport",
     "crates/foundation/asar-core",
     "crates/foundation/i18n-pack",
     "crates/engines/electron-state",
