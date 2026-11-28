@@ -30,6 +30,7 @@ impl ProcessProbe for StaticProbe {
 }
 
 const CODEX_JS: &str = r#"
+const statsig = { get: (key, fallback) => fallback };
 const i18nEnabled = statsig.get("enable_i18n", false);
 const menu = [{ label: "New Thread" }, { label: "Quit Codex" }];
 "#;

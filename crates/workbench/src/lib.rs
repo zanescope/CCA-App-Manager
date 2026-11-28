@@ -13,6 +13,7 @@ pub mod operation_guard;
 pub mod path_guard;
 pub mod process_guard;
 pub mod queries;
+pub mod redaction;
 pub mod scan;
 pub mod signature_registry;
 pub mod verification;

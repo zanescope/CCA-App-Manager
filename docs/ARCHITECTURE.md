@@ -10,7 +10,7 @@
 |---|---|---|
 | 安装检测、备份、崩溃恢复与汉化 | 已实现跨进程文件锁、多文件事务与恢复、版本化备份，以及 Codex Desktop 汉化与还原闭环。Claude 与 Antigravity 已完成检测与基础规则框架。 | [客户端适配与词库](design/localization.md) · [文件事务与恢复协议](design/transactions.md) · 套件 A/B/C |
 | 桌面端与命令行工具的安装、更新与卸载 | 已实现 `crates/engines/installer`、`workbench` 升级衔接汉化编排、桌面端 IPC 与 Tab 2 界面，覆盖多源断点续传下载、本地离线压缩包导入、两代目录切换恢复、命令行工具与共享 `PATH` 引用计数、系统安装意图核对及 L1–L4 分级安全卸载，通过套件 E 全部回归验证。 | [安装生命周期设计](design/lifecycle.md) · 套件 E |
-| 接口配置与发行版定制 | 已具备部分客户端配置规划辅助函数。完整的配置变更预览、系统钥匙串凭据管理、深链导入与构建期发行版配置将在 M3A 交付。 | [接口配置与发行版定制](design/connections.md) · M3A |
+| 接口配置与发行版定制 | 已具备部分客户端配置规划辅助函数。完整的配置变更预览、官方订阅 ⇄ 第三方 API 双槽位无损互切、系统钥匙串凭据管理、深链导入、构建期发行版配置与可选三端快捷入口将在 M3A 交付（前置 M2.5 架构整固见[M2.5 架构整固蓝图](design/architecture-review-m2.5.md)）。 | [接口配置与发行版定制](design/connections.md) · [客户端快捷入口](design/client-portal.md) · M2.5 / M3A |
 | 模型核验与操作审计 | 已具备本地 JSONL 审计日志与防重定向、严格校验响应结构的 L0 核验能力；L1–L3 深度协议与统计核验将在 M3B 交付。 | [模型核验设计](design/verification.md) · 套件 D |
 
 各阶段里程碑与具体验收条件见[路线图与验收标准](roadmap.md)。

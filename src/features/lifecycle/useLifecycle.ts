@@ -37,6 +37,7 @@ export interface LifecycleRefreshDeps {
   setManagedInstalls: (records: ManagedInstallRecord[]) => void;
   setConfigHealth: (health: ConfigHealthReport) => void;
   setStatusMessage: (message: string) => void;
+  clearRefreshError?: () => void;
 }
 
 /**
@@ -79,20 +80,30 @@ export async function runLifecycleRefresh(deps: LifecycleRefreshDeps, manual = f
 
   if (failures.length > 0) {
     deps.setStatusMessage(formatFailureBanner("扫描失败", failures[0]));
+  } else {
+    deps.clearRefreshError?.();
   }
 }
 
 interface LifecycleDependencies {
   onStatus: (message: string) => void;
+  getStatusGeneration: () => number;
+  clearOwnedStatus: (expected: string) => void;
   refreshAuditLogs: () => Promise<void>;
 }
 
-export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: LifecycleDependencies) {
+export function useLifecycle({
+  onStatus: setStatusMessage,
+  getStatusGeneration,
+  clearOwnedStatus,
+  refreshAuditLogs,
+}: LifecycleDependencies) {
   const [scan, setScan] = useState<AllAppsScanReport | null>(null);
   const [managedInstalls, setManagedInstalls] = useState<ManagedInstallRecord[]>([]);
   const [configHealth, setConfigHealth] = useState<ConfigHealthReport | null>(null);
   const [scanning, setScanning] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const lastRefreshError = useRef<string | null>(null);
 
   const [archivePath, setArchivePath] = useState("");
   const [destRoot, setDestRoot] = useState("");
@@ -113,6 +124,7 @@ export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: L
   }
 
   async function refreshAll(manual = false) {
+    const statusAtStart = getStatusGeneration();
     setScanning(true);
     try {
       await runLifecycleRefresh(
@@ -124,7 +136,18 @@ export function useLifecycle({ onStatus: setStatusMessage, refreshAuditLogs }: L
           setScan,
           setManagedInstalls,
           setConfigHealth,
-          setStatusMessage,
+          setStatusMessage: (message) => {
+            if (statusAtStart === getStatusGeneration()) {
+              lastRefreshError.current = message;
+              setStatusMessage(message);
+            }
+          },
+          clearRefreshError: () => {
+            if (statusAtStart === getStatusGeneration() && lastRefreshError.current !== null) {
+              clearOwnedStatus(lastRefreshError.current);
+              lastRefreshError.current = null;
+            }
+          },
         },
         manual,
       );

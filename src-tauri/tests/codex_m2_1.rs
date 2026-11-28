@@ -33,6 +33,7 @@ const CODEX_SYNTHETIC_MAIN_JS: &str = r#"
 import modA from "New Thread";
 const modB = require("Quit Codex");
 const rx = /"New Thread"/g;
+const statsig = { get: (key, fallback) => fallback }, flags = statsig;
 const i18nEnabled = statsig.get("enable_i18n", false);
 const i18nAlt = flags?.get('enable_i18n', !1);
 if (item.role === "Quit Codex" || label !== "New Thread") {

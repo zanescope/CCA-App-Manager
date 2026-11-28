@@ -47,6 +47,7 @@ impl SignatureVerifier for VerifiedOfficialSig {
 }
 
 const VALID_CODEX_MAIN_JS: &str = r#"
+const statsig = { get: (key, fallback) => fallback };
 const i18nEnabled = statsig.get("enable_i18n", false);
 const menuTemplate = [
   { label: "New Thread" },

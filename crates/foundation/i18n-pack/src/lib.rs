@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub mod js_lexer;
+pub mod js_module_resolver;
 pub mod js_patch;
 
 /// Structural JS literals that must never be statically replaced in minified bundles

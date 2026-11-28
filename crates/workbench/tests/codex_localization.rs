@@ -55,6 +55,7 @@ const CODEX_SYNTHETIC_MAIN_JS: &str = r#"
 import modA from "New Thread";
 const modB = require("Quit Codex");
 const rx = /"New Thread"/g;
+const statsig = { get: (key, fallback) => fallback }, flags = statsig;
 const i18nEnabled = statsig.get("enable_i18n", false);
 const i18nAlt = flags?.get('enable_i18n', !1);
 if (item.role === "Quit Codex" || label !== "New Thread") {
@@ -625,7 +626,7 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
     let ambig_root = ambig_dir.join("CodexAmbig");
     let ambig_home = ambig_dir.join("codex_home");
     fs::create_dir_all(&ambig_home).unwrap();
-    let ambig_js = r#"const k = "enable_i18n"; statsig.get("enable_i18n", false);"#;
+    let ambig_js = r#"const statsig={get:(key,fallback)=>fallback};const k = "enable_i18n"; statsig.get("enable_i18n", false);"#;
     let ambig_target = build_synthetic_codex_install(&ambig_root, "1.2.0", ambig_js);
     let ambig_snap = snapshot_dir_sha256(&ambig_root, false).unwrap();
     let coord_ambig = make_codex_coordinator(&ambig_dir, &ambig_target, &ambig_home, "community");

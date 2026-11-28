@@ -341,18 +341,34 @@ mod tests {
 
     #[test]
     fn patch_i18n_gate_handles_safe_and_ambiguous_cases() {
-        let safe = r#"const flag = statsig.get("enable_i18n", false); const b = cfg.get('enable_i18n', !1);"#;
+        let safe = r#"const statsig = {get: (key, fallback) => fallback}, cfg = statsig; const flag = statsig.get("enable_i18n", false); const b = cfg.get('enable_i18n', !1);"#;
         let (res, out) = patch_i18n_gate_source(safe);
         assert_eq!(res.status, I18nGateStatus::Patched);
         assert_eq!(res.changed_count, 2);
         assert!(out.contains(r#"get("enable_i18n", true)"#));
         assert!(out.contains(r#"get('enable_i18n', !0)"#));
 
-        let ambiguous = r#"const k = "enable_i18n"; statsig.get("enable_i18n", false);"#;
+        let ambiguous = r#"const statsig={get:(key,fallback)=>fallback};const k = "enable_i18n"; statsig.get("enable_i18n", false);"#;
         let (res2, out2) = patch_i18n_gate_source(ambiguous);
         assert_eq!(res2.status, I18nGateStatus::Ambiguous);
         assert_eq!(res2.ambiguous_count, 1);
         assert_eq!(out2, ambiguous);
+
+        let comment_only = "// stats.get('enable_i18n', false)\nconst ok = 1;";
+        let (res3, out3) = patch_i18n_gate_source(comment_only);
+        assert_eq!(res3.status, I18nGateStatus::Missing);
+        assert_eq!(out3, comment_only);
+
+        let helptext = r#"const help = "stats.get('enable_i18n', false)";"#;
+        let (res4, out4) = patch_i18n_gate_source(helptext);
+        assert_eq!(res4.status, I18nGateStatus::Missing);
+        assert_eq!(out4, helptext);
+
+        let suffix_fn = r#"function forget(a, b) { return [a, b]; } forget("enable_i18n", false);"#;
+        let (res5, out5) = patch_i18n_gate_source(suffix_fn);
+        assert_eq!(res5.status, I18nGateStatus::Ambiguous);
+        assert_eq!(res5.ambiguous_count, 1);
+        assert_eq!(out5, suffix_fn);
     }
 
     #[test]

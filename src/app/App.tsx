@@ -14,7 +14,7 @@ import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
 export default function App() {
   const [tab, setTab] = useState<TabKey>("localize");
   const [privacyMode, setPrivacyMode] = useState(false);
-  const { statusMessage, audit, lifecycle, localization, verification } = useWorkbench();
+  const { statusMessage, audit, lifecycle, localization, verification } = useWorkbench(privacyMode);
   const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
   const parsedBanner = statusMessage ? parseStatusBanner(statusMessage) : null;
 

@@ -1,5 +1,5 @@
 import { AuditRecord } from "../../shared/ipc";
-import { maskSensitive, maskSensitiveJson } from "../../shared/privacy";
+import { maskSensitive, maskSensitiveJson, maskUrlOrPathField } from "../../shared/privacy";
 
 interface AuditLogPanelProps {
   auditLogs: AuditRecord[];
@@ -77,7 +77,7 @@ export function AuditLogPanel({
                 <td className="mono">{rec.timestamp.slice(11, 19)}</td>
                 <td>{rec.app}</td>
                 <td className="mono">{rec.action}</td>
-                <td className="mono">{maskSensitive(rec.targetPath, privacyMode)}</td>
+                <td className="mono">{maskUrlOrPathField(rec.targetPath, privacyMode)}</td>
                 <td>
                   {maskSensitive(rec.note, privacyMode)}
                   {rec.files?.length ? (
@@ -85,7 +85,7 @@ export function AuditLogPanel({
                       <summary>查看 {rec.files.length} 个文件的 SHA-256</summary>
                       {rec.files.map((file) => (
                         <div key={file.targetPath} className="mono">
-                          <div>{maskSensitive(file.targetPath, privacyMode)}</div>
+                          <div>{maskUrlOrPathField(file.targetPath, privacyMode)}</div>
                           <div>变更前：{file.beforeSha256 ?? "不存在"}</div>
                           <div>变更后：{file.afterSha256 ?? "不存在"}</div>
                         </div>

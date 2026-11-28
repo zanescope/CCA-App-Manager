@@ -10,6 +10,8 @@ use tx_engine::{
     atomic_replace_file_with_tx_id, create_synced_directories, sync_parent, AuditRecord, AuditSink,
 };
 
+pub use crate::redaction::{mask_sensitive, redact_audit_record, sanitize_endpoint_url_for_audit};
+
 const MAX_DISPLAY_RECORDS: usize = 500;
 
 pub struct AuditStore {
@@ -102,20 +104,28 @@ impl AuditStore {
     }
 
     pub fn list(&self) -> Result<Vec<AuditRecord>, String> {
-        self.read_records(Some(MAX_DISPLAY_RECORDS))
-            .map_err(|e| e.to_string())
+        self.list_with_privacy(false)
+    }
+
+    /// Return recent audit records, applying the single unified [`redact_audit_record`] policy
+    /// when `privacy_mode` is enabled so unredacted secrets never cross the IPC boundary.
+    pub fn list_with_privacy(&self, privacy_mode: bool) -> Result<Vec<AuditRecord>, String> {
+        let mut records = self
+            .read_records(Some(MAX_DISPLAY_RECORDS))
+            .map_err(|e| e.to_string())?;
+        if privacy_mode {
+            for rec in &mut records {
+                redact_audit_record(rec);
+            }
+        }
+        Ok(records)
     }
 
     pub fn export_json(&self, privacy_mode: bool) -> Result<String, String> {
         let mut records = self.read_records(None).map_err(|e| e.to_string())?;
         if privacy_mode {
             for rec in &mut records {
-                rec.target_path = mask_sensitive(&rec.target_path);
-                rec.backup_path = rec.backup_path.as_deref().map(mask_sensitive);
-                rec.note = mask_sensitive(&rec.note);
-                for f in &mut rec.files {
-                    f.target_path = mask_sensitive(&f.target_path);
-                }
+                redact_audit_record(rec);
             }
         }
         serde_json::to_string_pretty(&records).map_err(|e| e.to_string())
@@ -229,607 +239,10 @@ impl AuditSink for AuditStore {
     }
 }
 
-/// Strip URL credentials (`user:pass@`), query parameters (`?key=...`), and fragments (`#...`)
-/// before persisting any verification endpoint URL into `audit.jsonl`.
-pub fn sanitize_endpoint_url_for_audit(raw: &str) -> String {
-    match url::Url::parse(raw.trim()) {
-        Ok(mut parsed) => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-            parsed.to_string()
-        }
-        Err(_) => "<redacted-invalid-url>".to_string(),
-    }
-}
-
 fn sanitize_record(record: &mut AuditRecord) {
     if record.action == "verify-models" {
         record.target_path = sanitize_endpoint_url_for_audit(&record.target_path);
     }
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return None;
-    }
-    for idx in 0..=(h.len() - n.len()) {
-        if h[idx..idx + n.len()]
-            .iter()
-            .zip(n.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        {
-            return Some(idx);
-        }
-    }
-    None
-}
-
-fn is_preceded_by_quote(text: &str, prefix_start: usize, is_windows: bool, quote: char) -> bool {
-    let before = &text[..prefix_start];
-    if is_windows {
-        let mut chars = before.chars().rev();
-        if chars.next() == Some(':') && chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
-            return chars.next() == Some(quote);
-        }
-    }
-    before.ends_with(quote)
-}
-
-fn find_closing_single_quote_end(tail: &str) -> Option<usize> {
-    let mut iter = tail.char_indices().peekable();
-    while let Some((idx, c)) = iter.next() {
-        if is_hard_path_segment_boundary(c) {
-            return None;
-        }
-        if c == '\'' {
-            let is_inner_apostrophe = iter
-                .peek()
-                .is_some_and(|(_, next_c)| next_c.is_alphanumeric());
-            if !is_inner_apostrophe {
-                return (idx > 0).then_some(idx);
-            }
-        }
-    }
-    None
-}
-
-/// Check whether `before_colon` ends with `<whitespace>http` or `<whitespace>https`
-/// (case-insensitive) using byte-level ASCII suffix checks so multibyte whitespace such as
-/// full-width space `U+3000` can NEVER panic on UTF-8 char-boundary slicing.
-fn find_url_prefix_end_before_colon(before_colon: &str) -> Option<usize> {
-    let bytes = before_colon.as_bytes();
-    let scheme_len = if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"https")
-    {
-        5
-    } else if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"http") {
-        4
-    } else {
-        return None;
-    };
-    // Pure ASCII suffix guarantees `bytes.len() - scheme_len` is a valid UTF-8 char boundary.
-    let before_scheme = &before_colon[..bytes.len() - scheme_len];
-    if before_scheme.ends_with(char::is_whitespace) {
-        let trimmed = before_scheme.trim_end();
-        if !trimmed.is_empty() {
-            return Some(trimmed.len());
-        }
-    }
-    None
-}
-
-fn is_hard_path_segment_boundary(c: char) -> bool {
-    matches!(
-        c,
-        '\\' | '/'
-            | ':'
-            | '"'
-            | '*'
-            | '?'
-            | '<'
-            | '>'
-            | '|'
-            | '\r'
-            | '\n'
-            | '\t'
-            | ';'
-            | ','
-            | '，'
-            | '；'
-            | '。'
-            | '：'
-            | '（'
-            | '）'
-            | '【'
-            | '】'
-    )
-}
-
-fn mask_user_path_segments(out: &mut String, prefix: &str, sep: char, is_windows: bool) {
-    let mut start = 0usize;
-    while let Some(rel) = find_ascii_case_insensitive(&out[start..], prefix) {
-        let prefix_start = start + rel;
-        let abs = prefix_start + prefix.len();
-        let tail = &out[abs..];
-        let double_quoted_start = is_preceded_by_quote(out, prefix_start, is_windows, '"');
-        let single_quoted_start = is_preceded_by_quote(out, prefix_start, is_windows, '\'');
-
-        // Pass 1: Separator-terminated path segment (`C:\Users\John O'Connor\AppData`,
-        // `/Users/Jane Doe/Library`, JSON-escaped `C:\\Users\\John Doe\\AppData`).
-        // Stops before forbidden path/clause chars (`:`, `/`, `\`, `"`, newlines, punctuation)
-        // so spaces and apostrophes inside usernames are fully masked without crossing into
-        // a second path or unrelated text.
-        let mut hard_stop: Option<(usize, char)> = None;
-        for (idx, c) in tail.char_indices() {
-            if is_hard_path_segment_boundary(c) {
-                hard_stop = Some((idx, c));
-                break;
-            }
-        }
-
-        let single_quote_end = if single_quoted_start {
-            find_closing_single_quote_end(tail)
-        } else {
-            None
-        };
-
-        let end = match hard_stop {
-            Some((idx, c)) if c == sep && idx > 0 => abs + idx,
-            // Pass 2a: Double-quoted path ending directly at the username (`"C:\\Users\\John Doe"`).
-            Some((idx, '"')) if double_quoted_start && idx > 0 => abs + idx,
-            // Pass 2b: Single-quoted path ending directly at the username (`'C:\Users\Test Surname'`,
-            // `'C:\Users\D'Élodie Martin'`, `'C:\Users\alice' and 'D:\Users\Bob Smith'`).
-            _ if single_quote_end.is_some() => abs + single_quote_end.unwrap(),
-            // Pass 2c: Unquoted path ending directly at the username at end-of-string / end-of-line
-            // or Chinese clause punctuation (`failed to open C:\Users\Test Surname`, `无法打开 C:\Users\D'Élodie Martin。`)
-            // without crossing another path (`:` / `\` / `/`) or quotes.
-            None if !tail.is_empty() && !tail.contains('\'') => abs + tail.len(),
-            None if !tail.is_empty() && !single_quoted_start => {
-                // Allow Unicode inner apostrophes (`D'Élodie Martin`) right up to end-of-string.
-                let mut end_rel = tail.len();
-                let mut iter = tail.char_indices().peekable();
-                while let Some((idx, c)) = iter.next() {
-                    if c == '\''
-                        && !iter
-                            .peek()
-                            .is_some_and(|(_, next_c)| next_c.is_alphanumeric())
-                    {
-                        end_rel = idx;
-                        break;
-                    }
-                }
-                abs + end_rel
-            }
-            Some((idx, c))
-                if idx > 0
-                    && !single_quoted_start
-                    && (matches!(
-                        c,
-                        '\r' | '\n' | '\t' | ',' | ';' | '，' | '；' | '。' | '：'
-                    ) || (c == ':'
-                        && !matches!(
-                            tail[idx + c.len_utf8()..].chars().next(),
-                            Some('\\' | '/')
-                        ))) =>
-            {
-                let mut end_rel = idx;
-                let mut iter = tail[..idx].char_indices().peekable();
-                while let Some((ci, ch)) = iter.next() {
-                    if ch == '\''
-                        && !iter
-                            .peek()
-                            .is_some_and(|(_, next_c)| next_c.is_alphanumeric())
-                    {
-                        end_rel = ci;
-                        break;
-                    }
-                }
-                abs + end_rel
-            }
-            // Pass 2d: Unquoted path followed by whitespace (including full-width U+3000)
-            // and an HTTP(S) URL (`C:\Users\Test Surname https://example.com/v1/test`):
-            // stop right before the whitespace preceding `http://` / `https://`.
-            Some((idx, ':'))
-                if idx > 0
-                    && !single_quoted_start
-                    && tail[idx..].starts_with("://")
-                    && find_url_prefix_end_before_colon(&tail[..idx]).is_some() =>
-            {
-                let user_end = find_url_prefix_end_before_colon(&tail[..idx]).unwrap_or(0);
-                let user_slice = &tail[..user_end];
-                let mut end_rel = user_slice.len();
-                let mut iter = user_slice.char_indices().peekable();
-                while let Some((ci, ch)) = iter.next() {
-                    if ch == '\''
-                        && !iter
-                            .peek()
-                            .is_some_and(|(_, next_c)| next_c.is_alphanumeric())
-                    {
-                        end_rel = ci;
-                        break;
-                    }
-                }
-                abs + end_rel
-            }
-            // Pass 3: Unquoted trailing path fallback — preserve Unicode inner apostrophes (`O'Connor`,
-            // `D'Élodie`) while stopping at whitespace, closing quotes, or punctuation.
-            _ => {
-                let mut end_rel = tail.len();
-                let mut iter = tail.char_indices().peekable();
-                while let Some((idx, c)) = iter.next() {
-                    let is_inner_apostrophe = c == '\''
-                        && iter
-                            .peek()
-                            .is_some_and(|(_, next_c)| next_c.is_alphanumeric());
-                    if c.is_whitespace()
-                        || is_hard_path_segment_boundary(c)
-                        || matches!(c, ')' | ']' | '}')
-                        || (c == '\'' && !is_inner_apostrophe)
-                    {
-                        end_rel = idx;
-                        break;
-                    }
-                }
-                abs + end_rel
-            }
-        };
-
-        if end > abs && &out[abs..end] != "***" {
-            out.replace_range(abs..end, "***");
-            start = abs + 3;
-        } else {
-            start = end.max(abs);
-        }
-    }
-}
-
-/// Mask Windows/macOS/Linux usernames (including spaces, apostrophes, and JSON-escaped
-fn is_hard_url_stop(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '"' | '\\'
-                | '<'
-                | '>'
-                | '{'
-                | '}'
-                | '，'
-                | '；'
-                | '。'
-                | '：'
-                | '（'
-                | '）'
-                | '【'
-                | '】'
-        )
-}
-
-fn starts_with_http_scheme(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    if b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://") {
-        Some(8)
-    } else if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://") {
-        Some(7)
-    } else {
-        None
-    }
-}
-
-fn find_next_http_scheme(s: &str) -> Option<(usize, usize)> {
-    let bytes = s.as_bytes();
-    for idx in 0..bytes.len() {
-        if (bytes[idx] == b'h' || bytes[idx] == b'H') && bytes.len() - idx >= 7 {
-            if bytes.len() - idx >= 8 && bytes[idx..idx + 8].eq_ignore_ascii_case(b"https://") {
-                return Some((idx, 8));
-            }
-            if bytes[idx..idx + 7].eq_ignore_ascii_case(b"http://") {
-                return Some((idx, 7));
-            }
-        }
-    }
-    None
-}
-
-/// True when a punctuation character (`,`, `;`, `'`, unbalanced `)` / `]`) is immediately
-/// followed by EOF, whitespace/hard stop, another closing wrapper, or the next `http(s)://` URL.
-/// Keeps RFC 3986 sub-delims inside tokens (`?token=x,FICTITIOUS_SUFFIX`, `?a=1;b=2`, `p'w`)
-/// from truncating redaction while preserving comma-separated URLs and sentence punctuation.
-fn is_trailing_boundary_after_punct(rest_after_punct: &str) -> bool {
-    if rest_after_punct.is_empty() || starts_with_http_scheme(rest_after_punct).is_some() {
-        return true;
-    }
-    let Some(next_c) = rest_after_punct.chars().next() else {
-        return true;
-    };
-    if is_hard_url_stop(next_c) || matches!(next_c, '\'' | ')' | ']' | '}' | '>') {
-        return true;
-    }
-    if matches!(next_c, ',' | ';') {
-        let after_delim = &rest_after_punct[next_c.len_utf8()..];
-        return after_delim.is_empty()
-            || starts_with_http_scheme(after_delim).is_some()
-            || after_delim.chars().next().is_some_and(is_hard_url_stop);
-    }
-    false
-}
-
-fn is_host_terminator(c: char) -> bool {
-    matches!(c, ',' | ';' | '(' | ')' | ']' | '\'')
-}
-
-fn find_sensitive_value_end(
-    tail: &str,
-    stop_at_amp_or_hash: bool,
-    opening_single_quote: bool,
-) -> usize {
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    for (idx, c) in tail.char_indices() {
-        if is_hard_url_stop(c) {
-            return idx;
-        }
-        if stop_at_amp_or_hash && (c == '&' || c == '#') {
-            return idx;
-        }
-        let after = &tail[idx + c.len_utf8()..];
-        match c {
-            '\'' => {
-                if opening_single_quote && is_trailing_boundary_after_punct(after) {
-                    return idx;
-                }
-            }
-            ',' | ';' => {
-                if is_trailing_boundary_after_punct(after) {
-                    return idx;
-                }
-            }
-            '(' => paren_depth += 1,
-            ')' => {
-                if paren_depth > 0 {
-                    paren_depth -= 1;
-                } else if is_trailing_boundary_after_punct(after) {
-                    return idx;
-                }
-            }
-            '[' => bracket_depth += 1,
-            ']' => {
-                if bracket_depth > 0 {
-                    bracket_depth -= 1;
-                } else if is_trailing_boundary_after_punct(after) {
-                    return idx;
-                }
-            }
-            _ => {}
-        }
-    }
-    tail.len()
-}
-
-fn mask_token_prefix(out: &mut String, prefix: &str, min_tail_len: usize) {
-    let mut start = 0usize;
-    while let Some(rel) = out[start..].find(prefix) {
-        let abs = start + rel;
-        let prev_is_ident = abs > 0
-            && out[..abs]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        let tail_start = abs + prefix.len();
-        let tail_len = out[tail_start..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .unwrap_or(out.len() - tail_start);
-        if !prev_is_ident && tail_len >= min_tail_len {
-            out.replace_range(abs..tail_start + tail_len, "***");
-            start = abs + 3;
-        } else {
-            start = tail_start;
-        }
-    }
-}
-
-fn mask_sensitive_query_and_bearer_tokens(out: &mut String) {
-    // 1. Mask `Bearer <token>` headers / notes (case-insensitive, RFC 3986 / multi-space safe).
-    let mut start = 0usize;
-    while let Some(rel) = find_ascii_case_insensitive(&out[start..], "bearer ") {
-        let mut abs = start + rel + "bearer ".len();
-        let opening_sq = out[..start + rel].ends_with('\'');
-        while out[abs..].starts_with(' ') || out[abs..].starts_with('\t') {
-            abs += 1;
-        }
-        let end = abs + find_sensitive_value_end(&out[abs..], false, opening_sq);
-        if end > abs {
-            out.replace_range(abs..end, "***");
-            start = abs + 3;
-        } else {
-            start = abs;
-        }
-    }
-
-    // 2. Mask standalone sensitive query/form parameters (`?token=...`, `&api_key=...`, etc.),
-    // preserving internal RFC 3986 sub-delims (`,`, `;`, `'`, balanced `()`/`[]`) inside values.
-    for param in [
-        "access_token=",
-        "api_key=",
-        "apikey=",
-        "password=",
-        "signature=",
-        "secret=",
-        "token=",
-        "auth=",
-        "key=",
-        "sig=",
-    ] {
-        let mut start = 0usize;
-        while let Some(rel) = find_ascii_case_insensitive(&out[start..], param) {
-            let abs = start + rel;
-            let preceded_by_sep = abs > 0 && matches!(out.as_bytes()[abs - 1], b'?' | b'&' | b'#');
-            let val_start = abs + param.len();
-            if preceded_by_sep {
-                let opening_sq = abs >= 2 && out.as_bytes()[abs - 2] == b'\'';
-                let end = val_start + find_sensitive_value_end(&out[val_start..], true, opening_sq);
-                if end > val_start {
-                    out.replace_range(val_start..end, "***");
-                    start = val_start + 3;
-                    continue;
-                }
-            }
-            start = val_start;
-        }
-    }
-
-    // 3. Mask well-known API key prefixes (`sk-...`, `AIza...`).
-    mask_token_prefix(out, "sk-", 6);
-    mask_token_prefix(out, "AIza", 8);
-}
-
-/// Redact local user home directory segments (both plain `\Users\` and JSON-escaped
-/// `\\Users\\`), HTTP(S) authorities (including full RFC 3986 userinfo with `'`, `,`, `;`, `()`),
-/// nested proxy-path URLs (`https://a/v1/https://b/v1`), URL query/fragment credentials
-/// (`?token=x,suffix`, `#...`), and echoed API keys for livestream-safe export.
-pub fn mask_sensitive(input: &str) -> String {
-    let mut out = input.to_string();
-    for (prefix, sep, is_windows) in [
-        ("\\\\Users\\\\", '\\', true),
-        ("\\Users\\", '\\', true),
-        ("\\/Users\\/", '\\', false),
-        ("\\/home\\/", '\\', false),
-        ("/Users/", '/', false),
-        ("/home/", '/', false),
-    ] {
-        mask_user_path_segments(&mut out, prefix, sep, is_windows);
-    }
-
-    // Single left-to-right pass over the earliest `http://` or `https://` occurrence so mixed
-    // schemes and proxy-path nested URLs (`https://first/v1/http://second/v1`) are always caught.
-    let mut start = 0usize;
-    while let Some((rel, scheme_len)) = find_next_http_scheme(&out[start..]) {
-        let scheme_start = start + rel;
-        let opening_sq = out[..scheme_start].ends_with('\'');
-        let abs = scheme_start + scheme_len;
-        let rest = &out[abs..];
-
-        // Step 1: Bound authority candidate before `/`, `?`, `#`, hard URL stops (including `\`,
-        // `"`, whitespace, CJK), or list-separated next URL (`,` / `;` followed by `http(s)://`).
-        // Notice `'` and `,` / `;` / `(` / `)` are NOT stopped here so RFC 3986 userinfo
-        // passwords like `user:p'w@host` or `user:p,w@host` are captured in full up to `@`.
-        let mut auth_limit = rest.len();
-        for (idx, c) in rest.char_indices() {
-            if matches!(c, '/' | '?' | '#') || is_hard_url_stop(c) {
-                auth_limit = idx;
-                break;
-            }
-            if (c == ',' || c == ';')
-                && starts_with_http_scheme(&rest[idx + c.len_utf8()..]).is_some()
-            {
-                auth_limit = idx;
-                break;
-            }
-        }
-        let cand = &rest[..auth_limit];
-        let auth_rel_end = if let Some(at_pos) = cand.rfind('@') {
-            let after_at = &cand[at_pos + 1..];
-            let ipv6_skip = if after_at.starts_with('[') {
-                after_at.find(']').map(|p| p + 1).unwrap_or(0)
-            } else {
-                0
-            };
-            after_at[ipv6_skip..]
-                .find(is_host_terminator)
-                .map(|o| at_pos + 1 + ipv6_skip + o)
-                .unwrap_or(auth_limit)
-        } else {
-            let ipv6_skip = if cand.starts_with('[') {
-                cand.find(']').map(|p| p + 1).unwrap_or(0)
-            } else {
-                0
-            };
-            cand[ipv6_skip..]
-                .find(is_host_terminator)
-                .map(|o| ipv6_skip + o)
-                .unwrap_or(auth_limit)
-        };
-        let auth_end = abs + auth_rel_end;
-        let after_auth = if auth_end > abs {
-            out.replace_range(abs..auth_end, "***");
-            abs + 3
-        } else {
-            abs
-        };
-
-        // Step 2: Scan path + `?query` / `#fragment` with RFC 3986 sub-delim awareness,
-        // stopping before any nested `http(s)://` embedded in the path (e.g. proxy URLs
-        // `https://first/v1/https://second/v1`) so the loop immediately redacts the inner URL too.
-        let tail = &out[after_auth..];
-        let mut first_qf: Option<usize> = None;
-        let mut paren_depth = 0usize;
-        let mut bracket_depth = 0usize;
-        let mut rel_end = tail.len();
-        for (idx, c) in tail.char_indices() {
-            if first_qf.is_none() && starts_with_http_scheme(&tail[idx..]).is_some() {
-                rel_end = idx;
-                break;
-            }
-            if is_hard_url_stop(c) {
-                rel_end = idx;
-                break;
-            }
-            if first_qf.is_none() && (c == '?' || c == '#') {
-                first_qf = Some(idx);
-                continue;
-            }
-            let after = &tail[idx + c.len_utf8()..];
-            match c {
-                '\'' => {
-                    if opening_sq && is_trailing_boundary_after_punct(after) {
-                        rel_end = idx;
-                        break;
-                    }
-                }
-                ',' | ';' => {
-                    if is_trailing_boundary_after_punct(after) {
-                        rel_end = idx;
-                        break;
-                    }
-                }
-                '(' => paren_depth += 1,
-                ')' => {
-                    if paren_depth > 0 {
-                        paren_depth -= 1;
-                    } else if is_trailing_boundary_after_punct(after) {
-                        rel_end = idx;
-                        break;
-                    }
-                }
-                '[' => bracket_depth += 1,
-                ']' => {
-                    if bracket_depth > 0 {
-                        bracket_depth -= 1;
-                    } else if is_trailing_boundary_after_punct(after) {
-                        rel_end = idx;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let url_tail_end = after_auth + rel_end;
-        if let Some(qf_rel) = first_qf {
-            let qf_abs = after_auth + qf_rel + 1;
-            if url_tail_end > qf_abs {
-                out.replace_range(qf_abs..url_tail_end, "***");
-                start = qf_abs + 3;
-            } else {
-                start = qf_abs;
-            }
-        } else {
-            start = url_tail_end;
-        }
-    }
-    mask_sensitive_query_and_bearer_tokens(&mut out);
-    out
 }
 
 #[cfg(test)]
@@ -1269,12 +682,23 @@ mod tests {
         let store = AuditStore::open(log_path);
         let mut rec = event();
         rec.target_path = "C:\\Users\\Test Surname\u{3000}HTTP://example.test/v1".into();
-        rec.note = "failed\tC:\\Users\\Test Surname\tHTTPS://first.example,https://second.example/v1 https://service.example?token=x,FICTITIOUS_SUFFIX https://user:p'w@secret-sq.host/v1 https://user:pass,word@secret.host/v1 https://proxy1.example/v1/https://proxy2.example/v1 GET \"https://quoted.example/v1\" failed".into();
+        rec.note = "failed\tC:\\Users\\Test Surname\tHTTPS://first.example,https://second.example/v1 https://service.example?token=x,FICTITIOUS_SUFFIX https://user:p'w@secret-sq.host/v1 https://user:pass,word@secret.host/v1 https://proxy1.example/v1/https://proxy2.example/v1 GET \"https://quoted.example/v1\" failed İstanbul response ?token=FICTITIOUS_SECRET standalone ?token=abc,'FICTITIOUS_QUOTE_SUFFIX https://user:pass。FICTITIOUS_PW@idna-pw.example/v1 https://sub。idna-host.example/v1 无法打开 https://api.example.com/v1。请重试".into();
         store.try_push(rec).unwrap();
+        let listed_private = store.list_with_privacy(true).unwrap();
+        assert_eq!(listed_private.len(), 1);
         let exported = store.export_json(true).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&exported)
             .expect("AuditStore::export_json(true) must produce valid JSON");
         assert_eq!(parsed.as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            parsed[0]["note"].as_str(),
+            Some(listed_private[0].note.as_str()),
+            "list_with_privacy(true) and export_json(true) MUST share identical redaction policy"
+        );
+        assert_eq!(
+            parsed[0]["targetPath"].as_str(),
+            Some(listed_private[0].target_path.as_str())
+        );
         for leak in [
             "Test",
             "Surname",
@@ -1283,6 +707,12 @@ mod tests {
             "second.example",
             "service.example",
             "FICTITIOUS_SUFFIX",
+            "FICTITIOUS_SECRET",
+            "FICTITIOUS_QUOTE_SUFFIX",
+            "FICTITIOUS_PW",
+            "idna-pw.example",
+            "idna-host.example",
+            "api.example.com",
             "p'w",
             "secret-sq.host",
             "pass",
@@ -1296,7 +726,14 @@ mod tests {
                 !exported.contains(leak),
                 "AuditStore::export_json(true) leaked '{leak}': {exported}"
             );
+            assert!(
+                !listed_private[0].note.contains(leak)
+                    && !listed_private[0].target_path.contains(leak),
+                "AuditStore::list_with_privacy(true) leaked '{leak}': {:?}",
+                listed_private[0]
+            );
         }
+        assert!(exported.contains("。请重试"));
         assert!(exported.contains("HTTP://***/v1"));
         assert!(exported.contains("HTTPS://***,https://***/v1"));
         assert!(exported.contains("https://***?***"));

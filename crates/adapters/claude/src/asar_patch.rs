@@ -4,11 +4,20 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use asar_core::{parse_asar_bytes, AsarPatchSpec};
+use i18n_pack::js_module_resolver::{
+    extract_imports_bare_packages, is_readonly_js_consumer_candidate, normalize_archive_rel_path,
+    ArchiveModuleIndex, ResolveOutcome,
+};
 pub use i18n_pack::js_patch::JsLiteralPatchStats;
-use i18n_pack::js_patch::{patch_js_menu_literals_with_options, JsPatchOptions};
+use i18n_pack::js_patch::{
+    extract_module_loader_hints, patch_js_menu_literals_with_options,
+    patch_js_modules_with_archive_context_report, prioritize_nm_candidates,
+    scan_over_budget_readonly_imports, ArchiveAnalysisLimits, ArchiveJsModule, JsPatchOptions,
+    OverBudgetReadonlyScan,
+};
 use i18n_pack::{lint_pack, LocalizationPack, TargetApp};
 
 use crate::{should_skip_js_replacement, ClaudeError, Result, STRUCTURAL_JS_LITERALS};
@@ -22,6 +31,8 @@ pub struct ClaudeDualAsarPatchPlan {
     pub total_stats: JsLiteralPatchStats,
     pub patched_primary_entries: Vec<String>,
     pub patched_secondary_entries: Vec<String>,
+    pub analysis_degradations: Vec<String>,
+    pub conservative_export_protection: bool,
     pub pack_version: String,
     pub pack_sha256: String,
 }
@@ -46,45 +57,498 @@ pub fn patch_claude_js_literals(
     )
 }
 
-fn is_patchable_js_entry(relative_path: &str) -> bool {
+const MAX_READONLY_NM_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_OVER_BUDGET_SCAN_BYTES: usize = 32 * 1024 * 1024;
+const FULL_LOAD_NM_THRESHOLD: usize = 64;
+const MAX_DEMAND_NM_FILES: usize = 256;
+
+fn is_js_file_path(relative_path: &str) -> bool {
     let lower = relative_path.to_ascii_lowercase();
-    if lower.starts_with("node_modules/") || lower.contains("/node_modules/") {
-        return false;
-    }
     lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")
 }
 
-fn plan_single_asar(
-    asar_bytes: &[u8],
+fn is_node_modules_path(relative_path: &str) -> bool {
+    let lower = relative_path.to_ascii_lowercase();
+    lower.starts_with("node_modules/") || lower.contains("/node_modules/")
+}
+
+fn is_package_json_path(relative_path: &str) -> bool {
+    let lower = relative_path.to_ascii_lowercase();
+    lower == "package.json" || lower.ends_with("/package.json")
+}
+
+fn node_modules_package_name(relative_path: &str) -> Option<String> {
+    let norm = relative_path.replace('\\', "/");
+    let after_nm = norm.rsplit_once("node_modules/").map(|(_, rest)| rest)?;
+    let mut segs = after_nm.split('/').filter(|s| !s.is_empty());
+    let first = segs.next()?;
+    if first.starts_with('@') {
+        let second = segs.next()?;
+        Some(format!("{first}/{second}"))
+    } else {
+        Some(first.to_owned())
+    }
+}
+
+fn plan_combined_asars(
+    primary_asar_bytes: &[u8],
+    secondary_asar_bytes: Option<&[u8]>,
     dictionary: &BTreeMap<String, String>,
-) -> Result<(AsarPatchSpec, JsLiteralPatchStats, Vec<String>)> {
-    let parsed = parse_asar_bytes(asar_bytes.to_vec())?;
-    let entries = parsed.list_entries()?;
+) -> Result<(
+    AsarPatchSpec,
+    JsLiteralPatchStats,
+    Vec<String>,
+    Option<(AsarPatchSpec, JsLiteralPatchStats, Vec<String>)>,
+    Vec<String>,
+    bool,
+)> {
+    let parsed_primary = parse_asar_bytes(primary_asar_bytes.to_vec())?;
+    let parsed_secondary = match secondary_asar_bytes {
+        Some(sec) => Some(parse_asar_bytes(sec.to_vec())?),
+        None => None,
+    };
+    let dual = parsed_secondary.is_some();
 
-    let mut spec = AsarPatchSpec::new();
-    let mut stats = JsLiteralPatchStats::default();
-    let mut patched_entries = Vec::new();
+    let mut package_jsons: BTreeMap<String, String> = BTreeMap::new();
+    let mut modules: Vec<ArchiveJsModule> = Vec::new();
+    // Parallel origin tracking: `(is_secondary, original_relative_path)`.
+    let mut module_origins: Vec<(bool, String)> = Vec::new();
+    // Candidate read-only `node_modules/` files: `(prefixed_path, size, is_secondary, orig_path)`.
+    let mut nm_candidates: Vec<(String, usize, bool, String)> = Vec::new();
+    // All remaining non-JS archive files indexed for explicit runtime `require`/`import` edges
+    // (e.g. `require('./reader.txt')`, `require('./reader.css')`, `require('./README')`).
+    // Map: normalized_prefixed_path -> `(prefixed_path, size, is_secondary, orig_path, unpacked, symlink)`.
+    let mut other_entries: HashMap<String, (String, usize, bool, String, bool, bool)> =
+        HashMap::new();
+    let mut limits = ArchiveAnalysisLimits::default();
 
-    for entry in entries {
-        if entry.unpacked || entry.is_symlink || !is_patchable_js_entry(&entry.relative_path) {
-            continue;
+    let mut ingest_archive = |parsed: &asar_core::ParsedAsar,
+                              prefix: &str,
+                              is_secondary: bool|
+     -> Result<()> {
+        for entry in parsed.list_entries()? {
+            let prefixed = if prefix.is_empty() {
+                entry.relative_path.clone()
+            } else {
+                format!("{prefix}{}", entry.relative_path)
+            };
+            let is_pkg_json = is_package_json_path(&entry.relative_path);
+            let is_patchable_js = is_js_file_path(&entry.relative_path);
+            let is_readonly_js =
+                !is_patchable_js && is_readonly_js_consumer_candidate(&entry.relative_path);
+            if entry.unpacked || entry.is_symlink {
+                let kind = if entry.unpacked {
+                    "unpacked"
+                } else {
+                    "symlink"
+                };
+                if is_pkg_json {
+                    limits.omitted_package_jsons.insert(prefixed.clone());
+                    if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
+                        limits.omitted_readonly_pkgs.insert(pkg);
+                    }
+                    limits
+                        .degraded_reasons
+                        .push(format!("{prefixed}:{kind}_package_json"));
+                } else if is_patchable_js || is_readonly_js {
+                    if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
+                        limits.omitted_readonly_pkgs.insert(pkg);
+                    }
+                    limits.omitted_readonly_paths.insert(prefixed.clone());
+                    limits.degraded_reasons.push(format!("{prefixed}:{kind}"));
+                } else {
+                    other_entries.insert(
+                        normalize_archive_rel_path(&prefixed),
+                        (
+                            prefixed,
+                            entry.size,
+                            is_secondary,
+                            entry.relative_path,
+                            entry.unpacked,
+                            entry.is_symlink,
+                        ),
+                    );
+                }
+                continue;
+            }
+            if is_pkg_json {
+                if let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) {
+                    package_jsons.insert(prefixed, raw);
+                } else {
+                    limits.omitted_package_jsons.insert(prefixed.clone());
+                    if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
+                        limits.omitted_readonly_pkgs.insert(pkg);
+                    }
+                    limits
+                        .degraded_reasons
+                        .push(format!("{prefixed}:unreadable_package_json"));
+                }
+                continue;
+            }
+            if !is_patchable_js && !is_readonly_js {
+                other_entries.insert(
+                    normalize_archive_rel_path(&prefixed),
+                    (
+                        prefixed,
+                        entry.size,
+                        is_secondary,
+                        entry.relative_path,
+                        false,
+                        false,
+                    ),
+                );
+                continue;
+            }
+            if is_node_modules_path(&entry.relative_path) {
+                if entry.size <= MAX_READONLY_NM_FILE_BYTES {
+                    nm_candidates.push((prefixed, entry.size, is_secondary, entry.relative_path));
+                } else {
+                    let bounded = (entry.size <= MAX_OVER_BUDGET_SCAN_BYTES)
+                        .then(|| parsed.read_entry_utf8(&entry.relative_path).ok())
+                        .flatten()
+                        .and_then(|raw| match scan_over_budget_readonly_imports(&raw) {
+                            OverBudgetReadonlyScan::BoundedStaticImports(specs) => Some(specs),
+                            OverBudgetReadonlyScan::Unbounded => None,
+                        });
+                    limits.omitted_readonly_paths.insert(prefixed.clone());
+                    if let Some(specs) = bounded {
+                        limits
+                            .bounded_omitted_imports
+                            .insert(prefixed.clone(), specs);
+                        limits
+                            .degraded_reasons
+                            .push(format!("{prefixed}:size_budget_bounded_imports"));
+                    } else {
+                        if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
+                            limits.omitted_readonly_pkgs.insert(pkg);
+                        }
+                        limits
+                            .degraded_reasons
+                            .push(format!("{prefixed}:size_budget_exceeded"));
+                    }
+                }
+                continue;
+            }
+            if is_readonly_js {
+                if entry.size <= MAX_READONLY_NM_FILE_BYTES {
+                    if let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) {
+                        module_origins.push((is_secondary, entry.relative_path));
+                        modules.push(ArchiveJsModule {
+                            relative_path: prefixed,
+                            source: raw,
+                            read_only: true,
+                        });
+                    }
+                } else {
+                    let bounded = (entry.size <= MAX_OVER_BUDGET_SCAN_BYTES)
+                        .then(|| parsed.read_entry_utf8(&entry.relative_path).ok())
+                        .flatten()
+                        .and_then(|raw| match scan_over_budget_readonly_imports(&raw) {
+                            OverBudgetReadonlyScan::BoundedStaticImports(specs) => Some(specs),
+                            OverBudgetReadonlyScan::Unbounded => None,
+                        });
+                    limits.omitted_readonly_paths.insert(prefixed.clone());
+                    if let Some(specs) = bounded {
+                        limits
+                            .bounded_omitted_imports
+                            .insert(prefixed.clone(), specs);
+                        limits
+                            .degraded_reasons
+                            .push(format!("{prefixed}:size_budget_bounded_imports"));
+                    } else {
+                        limits
+                            .degraded_reasons
+                            .push(format!("{prefixed}:size_budget_exceeded"));
+                    }
+                }
+                continue;
+            }
+            let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) else {
+                continue;
+            };
+            module_origins.push((is_secondary, entry.relative_path));
+            modules.push(ArchiveJsModule {
+                relative_path: prefixed,
+                source: raw,
+                read_only: false,
+            });
         }
-        let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) else {
-            continue;
-        };
-        let (file_stats, updated) = patch_claude_js_literals(&raw, dictionary);
-        stats.add_assign(&file_stats);
-        if updated != raw {
-            patched_entries.push(entry.relative_path.clone());
-            spec.replace(entry.relative_path, updated.into_bytes());
+        Ok(())
+    };
+
+    ingest_archive(&parsed_primary, if dual { "app.asar/" } else { "" }, false)?;
+    if let Some(ref parsed_sec) = parsed_secondary {
+        ingest_archive(parsed_sec, "ion-dist.asar/", true)?;
+    }
+
+    let read_nm_entry = |is_sec: bool, orig_rel: &str| -> Option<String> {
+        if is_sec {
+            parsed_secondary
+                .as_ref()
+                .and_then(|p| p.read_entry_utf8(orig_rel).ok())
+        } else {
+            parsed_primary.read_entry_utf8(orig_rel).ok()
+        }
+    };
+
+    // Demand-load `node_modules/` JS files as read-only analysis context, prioritizing each
+    // package's `"main"`/`"exports"`/root `index.*` and recording any omitted packages/files so
+    // the analyzer fails closed on app exports whenever a referenced package was truncated.
+    if nm_candidates.len() <= FULL_LOAD_NM_THRESHOLD {
+        for (prefixed, _, is_sec, orig_rel) in nm_candidates {
+            if let Some(raw) = read_nm_entry(is_sec, &orig_rel) {
+                module_origins.push((is_sec, orig_rel));
+                modules.push(ArchiveJsModule {
+                    relative_path: prefixed,
+                    source: raw,
+                    read_only: true,
+                });
+            } else {
+                if let Some(pkg) = node_modules_package_name(&orig_rel) {
+                    limits.omitted_readonly_pkgs.insert(pkg);
+                }
+                limits.omitted_readonly_paths.insert(prefixed);
+            }
+        }
+    } else {
+        let mut prioritized_keys: Vec<(String, usize)> = nm_candidates
+            .iter()
+            .map(|(p, sz, _, _)| (p.clone(), *sz))
+            .collect();
+        prioritize_nm_candidates(&mut prioritized_keys, &package_jsons);
+        let nm_meta: HashMap<String, (bool, String)> = nm_candidates
+            .into_iter()
+            .map(|(p, _, is_sec, orig)| (p, (is_sec, orig)))
+            .collect();
+
+        let mut wanted_pkgs: HashSet<String> = extract_imports_bare_packages(&package_jsons)
+            .into_iter()
+            .collect();
+        let mut any_dynamic_loader = false;
+        for m in &modules {
+            let hints = extract_module_loader_hints(&m.source);
+            if hints.has_dynamic_loader {
+                any_dynamic_loader = true;
+            }
+            for pkg in hints.packages {
+                wanted_pkgs.insert(pkg);
+            }
+        }
+        let mut loaded_nm: HashSet<String> = HashSet::new();
+        let mut loaded_count = 0usize;
+        let mut progress = true;
+        while progress && loaded_count < MAX_DEMAND_NM_FILES {
+            progress = false;
+            let mut next_pkgs: Vec<String> = Vec::new();
+            for (prefixed, _) in &prioritized_keys {
+                if loaded_count >= MAX_DEMAND_NM_FILES {
+                    break;
+                }
+                if loaded_nm.contains(prefixed) {
+                    continue;
+                }
+                let Some(pkg) = node_modules_package_name(prefixed) else {
+                    continue;
+                };
+                if !wanted_pkgs.contains(&pkg) {
+                    continue;
+                }
+                loaded_nm.insert(prefixed.clone());
+                let Some((is_sec, orig_rel)) = nm_meta.get(prefixed) else {
+                    continue;
+                };
+                if let Some(raw) = read_nm_entry(*is_sec, orig_rel) {
+                    let hints = extract_module_loader_hints(&raw);
+                    if hints.has_dynamic_loader {
+                        any_dynamic_loader = true;
+                    }
+                    for dep in hints.packages {
+                        if !wanted_pkgs.contains(&dep) {
+                            next_pkgs.push(dep);
+                        }
+                    }
+                    module_origins.push((*is_sec, orig_rel.clone()));
+                    modules.push(ArchiveJsModule {
+                        relative_path: prefixed.clone(),
+                        source: raw,
+                        read_only: true,
+                    });
+                    loaded_count += 1;
+                    progress = true;
+                } else {
+                    limits.omitted_readonly_pkgs.insert(pkg);
+                    limits.omitted_readonly_paths.insert(prefixed.clone());
+                }
+            }
+            for dep in next_pkgs {
+                wanted_pkgs.insert(dep);
+            }
+        }
+        let mut any_unloaded_nm = false;
+        for (prefixed, _) in &prioritized_keys {
+            if !loaded_nm.contains(prefixed) {
+                any_unloaded_nm = true;
+                if let Some(pkg) = node_modules_package_name(prefixed) {
+                    if wanted_pkgs.contains(&pkg) {
+                        limits.omitted_readonly_pkgs.insert(pkg);
+                        limits.omitted_readonly_paths.insert(prefixed.clone());
+                    }
+                }
+            }
+        }
+        if any_dynamic_loader && (any_unloaded_nm || !limits.omitted_readonly_pkgs.is_empty()) {
+            limits.has_unloaded_nm_for_dynamic = true;
         }
     }
 
-    Ok((spec, stats, patched_entries))
+    // Explicit runtime load edges override general non-JS filename filtering: if any loaded JS
+    // file explicitly `require()`s or `import`s a packed/unpacked non-JS file (e.g. `.txt`,
+    // `.css`, `README`), resolve and load it as read-only context (or record omission/budget).
+    if !other_entries.is_empty() {
+        let mut explicit_index = ArchiveModuleIndex::new(false);
+        let mut loaded_norm: HashSet<String> = HashSet::new();
+        for m in &modules {
+            let norm = normalize_archive_rel_path(&m.relative_path);
+            explicit_index.add_file(&norm);
+            loaded_norm.insert(norm);
+        }
+        for norm in other_entries.keys() {
+            explicit_index.add_file(norm);
+        }
+        for (pkg_p, raw) in &package_jsons {
+            explicit_index.add_package_json(pkg_p, raw);
+        }
+        let mut scan_idx = 0usize;
+        while scan_idx < modules.len() {
+            let dir = normalize_archive_rel_path(&modules[scan_idx].relative_path)
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_owned())
+                .unwrap_or_default();
+            let hints = extract_module_loader_hints(&modules[scan_idx].source);
+            for (spec, is_esm) in hints.explicit_specs {
+                if let ResolveOutcome::Found(target) =
+                    explicit_index.resolve_specifier(&dir, &spec, is_esm)
+                {
+                    let norm_t = normalize_archive_rel_path(&target);
+                    if loaded_norm.contains(&norm_t) {
+                        continue;
+                    }
+                    if let Some((prefixed, size, is_sec, orig_rel, unpacked, is_symlink)) =
+                        other_entries.get(&norm_t).cloned()
+                    {
+                        loaded_norm.insert(norm_t);
+                        if unpacked || is_symlink {
+                            let kind = if unpacked { "unpacked" } else { "symlink" };
+                            limits.omitted_readonly_paths.insert(prefixed.clone());
+                            limits.degraded_reasons.push(format!("{prefixed}:{kind}"));
+                        } else if size <= MAX_READONLY_NM_FILE_BYTES {
+                            if let Some(raw) = read_nm_entry(is_sec, &orig_rel) {
+                                module_origins.push((is_sec, orig_rel));
+                                modules.push(ArchiveJsModule {
+                                    relative_path: prefixed,
+                                    source: raw,
+                                    read_only: true,
+                                });
+                            } else {
+                                limits.omitted_readonly_paths.insert(prefixed);
+                            }
+                        } else {
+                            let bounded = (size <= MAX_OVER_BUDGET_SCAN_BYTES)
+                                .then(|| read_nm_entry(is_sec, &orig_rel))
+                                .flatten()
+                                .and_then(|raw| match scan_over_budget_readonly_imports(&raw) {
+                                    OverBudgetReadonlyScan::BoundedStaticImports(specs) => {
+                                        Some(specs)
+                                    }
+                                    OverBudgetReadonlyScan::Unbounded => None,
+                                });
+                            limits.omitted_readonly_paths.insert(prefixed.clone());
+                            if let Some(specs) = bounded {
+                                limits
+                                    .bounded_omitted_imports
+                                    .insert(prefixed.clone(), specs);
+                                limits
+                                    .degraded_reasons
+                                    .push(format!("{prefixed}:size_budget_bounded_imports"));
+                            } else {
+                                limits
+                                    .degraded_reasons
+                                    .push(format!("{prefixed}:size_budget_exceeded"));
+                            }
+                        }
+                    }
+                }
+            }
+            scan_idx += 1;
+        }
+    }
+
+    let skip_fn = |decoded: &str, preceding_ctx: &str| {
+        STRUCTURAL_JS_LITERALS.contains(&decoded.trim())
+            || should_skip_js_replacement(decoded, preceding_ctx)
+    };
+    let options = JsPatchOptions {
+        extra_structural_props: &["aria-keyshortcuts"],
+        extra_skip_literal: Some(&skip_fn),
+    };
+    let report = patch_js_modules_with_archive_context_report(
+        &modules,
+        &package_jsons,
+        dictionary,
+        &options,
+        &limits,
+    );
+    let results = report.results;
+    let conservative_export_protection = report.conservative_export_protection;
+
+    let mut primary_spec = AsarPatchSpec::new();
+    let mut primary_stats = JsLiteralPatchStats::default();
+    let mut patched_primary = Vec::new();
+    let mut secondary_spec = AsarPatchSpec::new();
+    let mut secondary_stats = JsLiteralPatchStats::default();
+    let mut patched_secondary = Vec::new();
+
+    for ((module, (is_sec, orig_rel)), (file_stats, updated)) in
+        modules.into_iter().zip(module_origins).zip(results)
+    {
+        if module.read_only {
+            continue;
+        }
+        if is_sec {
+            secondary_stats.add_assign(&file_stats);
+            if updated != module.source {
+                patched_secondary.push(orig_rel.clone());
+                secondary_spec.replace(orig_rel, updated.into_bytes());
+            }
+        } else {
+            primary_stats.add_assign(&file_stats);
+            if updated != module.source {
+                patched_primary.push(orig_rel.clone());
+                primary_spec.replace(orig_rel, updated.into_bytes());
+            }
+        }
+    }
+
+    let secondary_out = if dual {
+        Some((secondary_spec, secondary_stats, patched_secondary))
+    } else {
+        None
+    };
+
+    Ok((
+        primary_spec,
+        primary_stats,
+        patched_primary,
+        secondary_out,
+        limits.degraded_reasons,
+        conservative_export_protection,
+    ))
 }
 
 /// Build a dual-ASAR patch plan for Claude Desktop (`app.asar` + optional `ion-dist.asar`):
 /// - Verifies `pack.app == TargetApp::Claude` and `i18n_pack::lint_pack(pack)`
+/// - Jointly analyzes primary (`app.asar`) and secondary (`ion-dist.asar`) archives so cross-archive
+///   imports (`require("../ion-dist.asar/...")`) preserve operation keys end-to-end
 /// - Lexically replaces only non-structural JS UI strings (`static_js == true`)
 /// - Aborts with `ClaudeError::NoPatchTargetsFound` if neither package contains matching strings
 pub fn build_claude_asar_patch_plan(
@@ -118,13 +582,18 @@ pub fn build_claude_asar_patch_plan(
         }
     }
 
-    let (primary_spec, primary_stats, patched_primary_entries) =
-        plan_single_asar(primary_asar_bytes, &dictionary)?;
+    let (
+        primary_spec,
+        primary_stats,
+        patched_primary_entries,
+        secondary_out,
+        analysis_degradations,
+        conservative_export_protection,
+    ) = plan_combined_asars(primary_asar_bytes, secondary_asar_bytes, &dictionary)?;
 
     let mut total_stats = primary_stats.clone();
     let (secondary_spec, secondary_stats, patched_secondary_entries) =
-        if let Some(sec_bytes) = secondary_asar_bytes {
-            let (sec_spec, sec_stats, sec_entries) = plan_single_asar(sec_bytes, &dictionary)?;
+        if let Some((sec_spec, sec_stats, sec_entries)) = secondary_out {
             total_stats.add_assign(&sec_stats);
             (Some(sec_spec), Some(sec_stats), sec_entries)
         } else {
@@ -147,6 +616,8 @@ pub fn build_claude_asar_patch_plan(
         total_stats,
         patched_primary_entries,
         patched_secondary_entries,
+        analysis_degradations,
+        conservative_export_protection,
         pack_version: pack.pack_version.clone(),
         pack_sha256,
     })
@@ -330,15 +801,190 @@ const nestedCallLookupVal = items[String("Quit Claude")];
 const objLiteralSubscriptVal = items[({ label: "Quit Claude" }).label];
 const condComputedDef = { [flag ? "Quit Claude" : "Other"]: 7 };
 const condComputedVal = condComputedDef["Quit Claude"];
-const uiTernary = flag ? "Quit Claude" : "New Conversation";
-const uiArrTernary = [flag ? "Quit Claude" : "New Conversation"];
-const uiTopString = String("Quit Claude");
-const renderLabel = (s) => s;
-const uiOptCallLabel = renderLabel?.("New Conversation");
-const uiReflectApplyLabel = Reflect.apply(renderLabel, null, ["New Conversation"]);
+const classExprStaticVal = (class { static ["Quit Claude"] = 17 })["Quit Claude"];
+const quotedObjMethodHost = { "Quit Claude"() { return { n: 17, label: "Quit Claude" }; } };
+const quotedObjMethodRes = quotedObjMethodHost["Quit Claude"]();
+const quotedObjMethodVal = quotedObjMethodRes.n;
+const quotedObjMethodLabel = quotedObjMethodRes.label;
+const quotedObjGetterHost = { get "Quit Claude"() { return { n: 17, label: "New Conversation" }; } };
+const quotedObjGetterVal = quotedObjGetterHost["Quit Claude"].n;
+const quotedObjGetterLabel = quotedObjGetterHost["Quit Claude"].label;
+const localKey = "Quit Claude";
+const localKeyObjVal = items[localKey];
+const localKeyClassVal = (class { static ["Quit Claude"] = 17 })[localKey];
+const tryKeyHasOwn = Object.hasOwn(items, (() => { try { return "Quit Claude"; } catch { return ""; } })());
+const switchKeyHasOwn = Object.hasOwn(items, (() => { switch (flag) { case true: return "Quit Claude"; default: return ""; } })());
+const tryLabelKeyHasOwn = Object.hasOwn(items, (() => { try { return ({ label: "Quit Claude" }).label; } catch { return ""; } })());
+const switchLabelKeyHasOwn = Object.hasOwn(items, (() => { switch (flag) { case true: return ({ label: "Quit Claude" }).label; default: return ""; } })());
+const unknownRoleVar = "Quit Claude";
+const uiTernary = { label: flag ? "Quit Claude" : "New Conversation" }.label;
+const uiButtons = { buttons: [flag ? "Quit Claude" : "New Conversation"] }.buttons;
+const uiWrappedString = { label: String("Quit Claude") }.label;
+const React = { createElement: (_t, props, child) => ({ title: props.title, role: props.role, child }) };
+const uiCreatedEl = React.createElement("button", { title: "New Conversation", role: "Quit Claude" }, "Quit Claude");
 const obj = { "role": "Quit Claude", "icon": "New Conversation", "label": "Quit Claude" };
 obj["icon"] = "New Conversation";
-const list = ["Quit Claude"];
+obj["title"] = "New Conversation";
+const cfgFlow = { label: "Quit Claude" };
+const cfgFlowKey = cfgFlow.label;
+const cfgFlowLookup = ({ "Quit Claude": 17 })[cfgFlowKey];
+const cfgFlowHasOwn = Object.hasOwn({ "Quit Claude": 17 }, cfgFlowKey);
+const cfgDestruct = { label: "Quit Claude" };
+const { label: cfgDestructKey } = cfgDestruct;
+const cfgDestructLookup = ({ "Quit Claude": 17 })[cfgDestructKey];
+const cfgHelper = { label: "Quit Claude" };
+function extractLabelKey(o) { return o?.label; }
+const cfgHelperHasOwn = Object.hasOwn({ "Quit Claude": 17 }, extractLabelKey(cfgHelper));
+const cfgSpread = { ...{ label: "Quit Claude" } };
+const cfgSpreadLookup = ({ "Quit Claude": 17 })[cfgSpread.label];
+const cfgNested = { inner: { label: "Quit Claude" } };
+const cfgNestedLookup = ({ "Quit Claude": 17 })[cfgNested.inner.label];
+const cfgMap = new Map([[cfgFlow.label, 17]]);
+const cfgMapVal = cfgMap.get("Quit Claude");
+const rows = [];
+const rowCfg = { label: "Quit Claude" };
+rows.push(rowCfg);
+const rowsPushLookup = ({ "Quit Claude": 17 })[rows[0].label];
+const rowsPushHasOwn = Object.hasOwn({ "Quit Claude": 17 }, rows[0].label);
+const storeMap = new Map();
+const mapCfg = { label: "Quit Claude" };
+storeMap.set("main", mapCfg);
+const mapGetLookup = ({ "Quit Claude": 17 })[storeMap.get("main").label];
+const mapGetHasOwn = Object.hasOwn({ "Quit Claude": 17 }, storeMap.get("main").label);
+const mapCtor = new Map([["main", { label: "Quit Claude" }]]);
+const mapCtorLookup = ({ "Quit Claude": 17 })[mapCtor.get("main").label];
+const customGetCfg = { label: "Quit Claude" };
+const customGetBox = { get() { return customGetCfg; } };
+const customGetLookup = ({ "Quit Claude": 17 })[customGetBox.get().label];
+const customGetHasOwn = Object.hasOwn({ "Quit Claude": 17 }, customGetBox.get().label);
+const customThisBox = { inner: { label: "Quit Claude" }, get() { return this.inner; } };
+const customThisLookup = ({ "Quit Claude": 17 })[customThisBox.get().label];
+const bigRows = [];
+bigRows.push({ label: "Row 0" }); bigRows.push({ label: "Row 1" }); bigRows.push({ label: "Row 2" }); bigRows.push({ label: "Row 3" });
+bigRows.push({ label: "Row 4" }); bigRows.push({ label: "Row 5" }); bigRows.push({ label: "Row 6" }); bigRows.push({ label: "Row 7" });
+bigRows.push({ label: "Row 8" }); bigRows.push({ label: "Row 9" }); bigRows.push({ label: "Row 10" }); bigRows.push({ label: "Row 11" });
+bigRows.push({ label: "Row 12" }); bigRows.push({ label: "Row 13" }); bigRows.push({ label: "Row 14" }); bigRows.push({ label: "Row 15" });
+bigRows.push({ label: "Row 16" }); bigRows.push({ label: "Row 17" }); bigRows.push({ label: "Row 18" }); bigRows.push({ label: "Row 19" });
+bigRows.push({ label: "Row 20" }); bigRows.push({ label: "Row 21" }); bigRows.push({ label: "Row 22" }); bigRows.push({ label: "Row 23" });
+bigRows.push({ label: "Row 24" }); bigRows.push({ label: "Row 25" }); bigRows.push({ label: "Row 26" }); bigRows.push({ label: "Row 27" });
+bigRows.push({ label: "Row 28" }); bigRows.push({ label: "Row 29" }); bigRows.push({ label: "Row 30" }); bigRows.push({ label: "Row 31" });
+bigRows.push({ label: "Row 32" }); bigRows.push({ label: "Row 33" }); bigRows.push({ label: "Row 34" }); bigRows.push({ label: "Row 35" });
+bigRows.push({ label: "Row 36" }); bigRows.push({ label: "Row 37" }); bigRows.push({ label: "Row 38" }); bigRows.push({ label: "Quit Claude" });
+const bigRowsLookup = ({ "Quit Claude": 17 })[bigRows[39].label];
+const bigRowsHasOwn = Object.hasOwn({ "Quit Claude": 17 }, bigRows[39].label);
+const rows32 = [];
+rows32.push({ label: "R0" }); rows32.push({ label: "R1" }); rows32.push({ label: "R2" }); rows32.push({ label: "R3" });
+rows32.push({ label: "R4" }); rows32.push({ label: "R5" }); rows32.push({ label: "R6" }); rows32.push({ label: "R7" });
+rows32.push({ label: "R8" }); rows32.push({ label: "R9" }); rows32.push({ label: "R10" }); rows32.push({ label: "R11" });
+rows32.push({ label: "R12" }); rows32.push({ label: "R13" }); rows32.push({ label: "R14" }); rows32.push({ label: "R15" });
+rows32.push({ label: "R16" }); rows32.push({ label: "R17" }); rows32.push({ label: "R18" }); rows32.push({ label: "R19" });
+rows32.push({ label: "R20" }); rows32.push({ label: "R21" }); rows32.push({ label: "R22" }); rows32.push({ label: "R23" });
+rows32.push({ label: "R24" }); rows32.push({ label: "R25" }); rows32.push({ label: "R26" }); rows32.push({ label: "R27" });
+rows32.push({ label: "R28" }); rows32.push({ label: "R29" }); rows32.push({ label: "R30" }); rows32.push({ label: "Quit Claude" });
+const rows32Lookup = ({ "Quit Claude": 17 })[rows32[31].label];
+const rows32HasOwn = Object.hasOwn({ "Quit Claude": 17 }, rows32[31].label);
+const protoGetCfg = { label: "Quit Claude" };
+const protoGetBox = { __proto__: { get() { return protoGetCfg.label; } } };
+const protoGetLookup = ({ "Quit Claude": 17 })[protoGetBox.get()];
+const protoGetHasOwn = Object.hasOwn({ "Quit Claude": 17 }, protoGetBox.get());
+const proxyGetCfg = { label: "Quit Claude" };
+const proxyGetBox = new Proxy({ get() { return proxyGetCfg.label; } }, {});
+const proxyGetLookup = ({ "Quit Claude": 17 })[proxyGetBox.get()];
+const proxyGetHasOwn = Object.hasOwn({ "Quit Claude": 17 }, proxyGetBox.get());
+const protoDescSingleCfg = { label: "Quit Claude" };
+const protoDescSingleBox = { __proto__: { get() { return Object.getOwnPropertyDescriptor(protoDescSingleCfg, "label").value; } } };
+const protoDescSingleLookup = ({ "Quit Claude": 17 })[protoDescSingleBox.get()];
+const protoDescSingleHasOwn = Object.hasOwn({ "Quit Claude": 17 }, protoDescSingleBox.get());
+const protoDescPluralCfg = { label: "Quit Claude" };
+const protoDescPluralBox = { __proto__: { get() { return Object.getOwnPropertyDescriptors(protoDescPluralCfg).label.value; } } };
+const protoDescPluralLookup = ({ "Quit Claude": 17 })[protoDescPluralBox.get()];
+const protoDescPluralHasOwn = Object.hasOwn({ "Quit Claude": 17 }, protoDescPluralBox.get());
+const proxyDescSingleCfg = { label: "Quit Claude" };
+const proxyDescSingleBox = new Proxy({ get() { return Object.getOwnPropertyDescriptor(proxyDescSingleCfg, "label").value; } }, {});
+const proxyDescSingleLookup = ({ "Quit Claude": 17 })[proxyDescSingleBox.get()];
+const proxyDescSingleHasOwn = Object.hasOwn({ "Quit Claude": 17 }, proxyDescSingleBox.get());
+const proxyDescPluralCfg = { label: "Quit Claude" };
+const proxyDescPluralBox = new Proxy({ get() { return Object.getOwnPropertyDescriptors(proxyDescPluralCfg).label.value; } }, {});
+const proxyDescPluralLookup = ({ "Quit Claude": 17 })[proxyDescPluralBox.get()];
+const proxyDescPluralHasOwn = Object.hasOwn({ "Quit Claude": 17 }, proxyDescPluralBox.get());
+const protoDescSpreadCfg = { label: "Quit Claude" };
+const protoDescSpreadBox = { __proto__: { get() { return Object.getOwnPropertyDescriptors(...[protoDescSpreadCfg]).label.value; } } };
+const protoDescSpreadLookup = ({ "Quit Claude": 17 })[protoDescSpreadBox.get()];
+const protoDescSpreadHasOwn = Object.hasOwn({ "Quit Claude": 17 }, protoDescSpreadBox.get());
+const proxyDescSpreadCfg = { label: "Quit Claude" };
+const proxyDescSpreadBox = new Proxy({ get() { return Object.getOwnPropertyDescriptors(...[proxyDescSpreadCfg]).label.value; } }, {});
+const proxyDescSpreadLookup = ({ "Quit Claude": 17 })[proxyDescSpreadBox.get()];
+const proxyDescSpreadHasOwn = Object.hasOwn({ "Quit Claude": 17 }, proxyDescSpreadBox.get());
+const protoCreateDescCfg = { label: "Quit Claude" };
+const protoCreateDescBox = { __proto__: { get() { return Object.create(null, Object.getOwnPropertyDescriptors(protoCreateDescCfg)).label; } } };
+const protoCreateDescLookup = ({ "Quit Claude": 17 })[protoCreateDescBox.get()];
+const protoCreateDescHasOwn = Object.hasOwn({ "Quit Claude": 17 }, protoCreateDescBox.get());
+const proxyCreateDescCfg = { label: "Quit Claude" };
+const proxyCreateDescBox = new Proxy({ get() { return Object.create(null, Object.getOwnPropertyDescriptors(proxyCreateDescCfg)).label; } }, {});
+const proxyCreateDescLookup = ({ "Quit Claude": 17 })[proxyCreateDescBox.get()];
+const proxyCreateDescHasOwn = Object.hasOwn({ "Quit Claude": 17 }, proxyCreateDescBox.get());
+const protoCreateGetterCfg = { label: "Quit Claude" };
+const protoCreateGetterBox = { __proto__: { get() { return Object.create(protoCreateGetterCfg, { action: { get() { return this.label; } } }).action; } } };
+const protoCreateGetterLookup = ({ "Quit Claude": 17 })[protoCreateGetterBox.get()];
+const protoCreateGetterHasOwn = Object.hasOwn({ "Quit Claude": 17 }, protoCreateGetterBox.get());
+const proxyCreateGetterCfg = { label: "Quit Claude" };
+const proxyCreateGetterBox = new Proxy({ get() { return Object.create(proxyCreateGetterCfg, { action: { get() { return this.label; } } }).action; } }, {});
+const proxyCreateGetterLookup = ({ "Quit Claude": 17 })[proxyCreateGetterBox.get()];
+const proxyCreateGetterHasOwn = Object.hasOwn({ "Quit Claude": 17 }, proxyCreateGetterBox.get());
+const claudeAccessorSrc = { get action() { return this.label; } };
+const protoCopiedGetterCfg = { label: "Quit Claude" };
+const protoCopiedGetterBox = { __proto__: { get() { return Object.create(protoCopiedGetterCfg, Object.getOwnPropertyDescriptors(claudeAccessorSrc)).action; } } };
+const protoCopiedGetterLookup = ({ "Quit Claude": 17 })[protoCopiedGetterBox.get()];
+const protoCopiedGetterHasOwn = Object.hasOwn({ "Quit Claude": 17 }, protoCopiedGetterBox.get());
+const proxyCopiedGetterCfg = { label: "Quit Claude" };
+const proxyCopiedGetterBox = new Proxy({ get() { return Object.create(proxyCopiedGetterCfg, Object.getOwnPropertyDescriptors(claudeAccessorSrc)).action; } }, {});
+const proxyCopiedGetterLookup = ({ "Quit Claude": 17 })[proxyCopiedGetterBox.get()];
+const proxyCopiedGetterHasOwn = Object.hasOwn({ "Quit Claude": 17 }, proxyCopiedGetterBox.get());
+const describeOwn = Object.getOwnPropertyDescriptors;
+const aliasDescribeCfg = { label: "Quit Claude" };
+const aliasDescribeBox = new Proxy({ get() { return describeOwn(...[aliasDescribeCfg]).label.value; } }, {});
+const aliasDescribeLookup = ({ "Quit Claude": 17 })[aliasDescribeBox.get()];
+const aliasDescribeHasOwn = Object.hasOwn({ "Quit Claude": 17 }, aliasDescribeBox.get());
+let rebindDescribe = Object.getOwnPropertyDescriptors;
+const rebindDescribeCfg = { label: "Quit Claude" };
+function readReboundDescribe() { return rebindDescribe(rebindDescribeCfg); }
+rebindDescribe = (o) => o.label;
+const rebindDescribeLookup = ({ "Quit Claude": 17 })[readReboundDescribe()];
+const rebindDescribeHasOwn = Object.hasOwn({ "Quit Claude": 17 }, readReboundDescribe());
+const protoCallSpreadCfg = { label: "Quit Claude" };
+const protoCallSpreadArgs = [null, protoCallSpreadCfg];
+const protoCallSpreadBox = { __proto__: { get() { return describeOwn.call(...protoCallSpreadArgs).label.value; } } };
+const protoCallSpreadLookup = ({ "Quit Claude": 17 })[protoCallSpreadBox.get()];
+const protoCallSpreadHasOwn = Object.hasOwn({ "Quit Claude": 17 }, protoCallSpreadBox.get());
+const proxyCallSpreadCfg = { label: "Quit Claude" };
+const proxyCallSpreadArgs = [null, proxyCallSpreadCfg];
+const proxyCallSpreadBox = new Proxy({ get() { return describeOwn.call(...proxyCallSpreadArgs).label.value; } }, {});
+const proxyCallSpreadLookup = ({ "Quit Claude": 17 })[proxyCallSpreadBox.get()];
+const proxyCallSpreadHasOwn = Object.hasOwn({ "Quit Claude": 17 }, proxyCallSpreadBox.get());
+let sepDescribe;
+sepDescribe = Object.getOwnPropertyDescriptors;
+const sepDescribeCfg = { label: "Quit Claude" };
+const sepDescribeBox = new Proxy({ get() { return sepDescribe(...[sepDescribeCfg]).label.value; } }, {});
+const sepDescribeLookup = ({ "Quit Claude": 17 })[sepDescribeBox.get()];
+const sepDescribeHasOwn = Object.hasOwn({ "Quit Claude": 17 }, sepDescribeBox.get());
+function forwardDescribeArgs() { return describeOwn.call(...arguments).label.value; }
+const argsForwardProtoCfg = { label: "Quit Claude" };
+const argsForwardProtoBox = { __proto__: { get() { return forwardDescribeArgs(null, argsForwardProtoCfg); } } };
+const argsForwardProtoLookup = ({ "Quit Claude": 17 })[argsForwardProtoBox.get()];
+const argsForwardProtoHasOwn = Object.hasOwn({ "Quit Claude": 17 }, argsForwardProtoBox.get());
+const argsForwardProxyCfg = { label: "Quit Claude" };
+const argsForwardProxyBox = new Proxy({ get() { return forwardDescribeArgs(null, argsForwardProxyCfg); } }, {});
+const argsForwardProxyLookup = ({ "Quit Claude": 17 })[argsForwardProxyBox.get()];
+const argsForwardProxyHasOwn = Object.hasOwn({ "Quit Claude": 17 }, argsForwardProxyBox.get());
+const callDescribeBound = Function.prototype.call.bind(Object.getOwnPropertyDescriptors);
+const boundCallDescribeProtoCfg = { label: "Quit Claude" };
+const boundCallDescribeProtoBox = { __proto__: { get() { return callDescribeBound(null, boundCallDescribeProtoCfg).label.value; } } };
+const boundCallDescribeProtoLookup = ({ "Quit Claude": 17 })[boundCallDescribeProtoBox.get()];
+const boundCallDescribeProtoHasOwn = Object.hasOwn({ "Quit Claude": 17 }, boundCallDescribeProtoBox.get());
+const boundCallDescribeProxyCfg = { label: "Quit Claude" };
+const boundCallDescribeProxyBox = new Proxy({ get() { return callDescribeBound(null, boundCallDescribeProxyCfg).label.value; } }, {});
+const boundCallDescribeProxyLookup = ({ "Quit Claude": 17 })[boundCallDescribeProxyBox.get()];
+const boundCallDescribeProxyHasOwn = Object.hasOwn({ "Quit Claude": 17 }, boundCallDescribeProxyBox.get());
 console.log(JSON.stringify({
   val, optVal, parenOptVal, nestedParenVal, val2, optVal2,
   computedLookup, parenComputedLookup, destructured, methodVal, fieldVal,
@@ -360,12 +1006,35 @@ console.log(JSON.stringify({
   getterMenuLabel, getterApplyMenuLabel, defineApplyArrayOfLabel,
   condLookupVal, condOptLookupVal, nestedCallLookupVal,
   objLiteralSubscriptVal, condComputedVal,
-  uiTernary, firstArrTernary: uiArrTernary[0], uiTopString, uiOptCallLabel, uiReflectApplyLabel,
-  role: obj.role, icon: obj.icon, label: obj.label, firstList: list[0],
+  classExprStaticVal, quotedObjMethodVal, quotedObjMethodLabel, quotedObjGetterVal, quotedObjGetterLabel,
+  localKeyObjVal, localKeyClassVal, tryKeyHasOwn, switchKeyHasOwn, tryLabelKeyHasOwn, switchLabelKeyHasOwn,
+  cfgFlowLookup, cfgFlowHasOwn, cfgDestructLookup, cfgHelperHasOwn, cfgSpreadLookup, cfgNestedLookup, cfgMapVal,
+  rowsPushLookup, rowsPushHasOwn, mapGetLookup, mapGetHasOwn, mapCtorLookup,
+  customGetLookup, customGetHasOwn, customThisLookup, bigRowsLookup, bigRowsHasOwn,
+  rows32Lookup, rows32HasOwn, protoGetLookup, protoGetHasOwn, proxyGetLookup, proxyGetHasOwn,
+  protoDescSingleLookup, protoDescSingleHasOwn, protoDescPluralLookup, protoDescPluralHasOwn,
+  proxyDescSingleLookup, proxyDescSingleHasOwn, proxyDescPluralLookup, proxyDescPluralHasOwn,
+  protoDescSpreadLookup, protoDescSpreadHasOwn, proxyDescSpreadLookup, proxyDescSpreadHasOwn,
+  protoCreateDescLookup, protoCreateDescHasOwn, proxyCreateDescLookup, proxyCreateDescHasOwn,
+  protoCreateGetterLookup, protoCreateGetterHasOwn, proxyCreateGetterLookup, proxyCreateGetterHasOwn,
+  protoCopiedGetterLookup, protoCopiedGetterHasOwn, proxyCopiedGetterLookup, proxyCopiedGetterHasOwn,
+  aliasDescribeLookup, aliasDescribeHasOwn,
+  rebindDescribeLookup, rebindDescribeHasOwn,
+  protoCallSpreadLookup, protoCallSpreadHasOwn,
+  proxyCallSpreadLookup, proxyCallSpreadHasOwn,
+  sepDescribeLookup, sepDescribeHasOwn,
+  argsForwardProtoLookup, argsForwardProtoHasOwn,
+  argsForwardProxyLookup, argsForwardProxyHasOwn,
+  boundCallDescribeProtoLookup, boundCallDescribeProtoHasOwn,
+  boundCallDescribeProxyLookup, boundCallDescribeProxyHasOwn,
+  unknownRoleVar,
+  uiTernary, firstButton: uiButtons[0], uiWrappedString,
+  uiCreatedTitle: uiCreatedEl.title, uiCreatedRole: uiCreatedEl.role, uiCreatedChild: uiCreatedEl.child,
+  role: obj.role, icon: obj.icon, label: obj.label, assignedTitle: obj.title,
 }));
 "#;
         let (stats, patched) = patch_claude_js_literals(js, &dict);
-        assert_eq!(stats.replaced_count, 19, "patched:\n{patched}");
+        assert_eq!(stats.replaced_count, 21, "patched:\n{patched}");
         assert!(patched
             .contains(r#"Object.hasOwn.apply(Object, ([null, items, "Quit Claude"]).slice(1))"#));
         assert!(patched
@@ -482,6 +1151,14 @@ console.log(JSON.stringify({
                 "patched {bool_key} broke runtime property existence check! before={before}, after={after}"
             );
         }
+        assert_eq!(before["classExprStaticVal"], 17);
+        assert_eq!(after["classExprStaticVal"], 17);
+        assert_eq!(before["quotedObjMethodVal"], 17);
+        assert_eq!(after["quotedObjMethodVal"], 17);
+        assert_eq!(after["quotedObjMethodLabel"], "退出 Claude");
+        assert_eq!(before["quotedObjGetterVal"], 17);
+        assert_eq!(after["quotedObjGetterVal"], 17);
+        assert_eq!(after["quotedObjGetterLabel"], "新建对话");
         assert_eq!(after["reflectGetApplyMenuLabel"], "退出 Claude");
         assert_eq!(after["reflectApplyGetMenuLabel"], "退出 Claude");
         assert_eq!(after["reflectGetSpreadMenuLabel"], "退出 Claude");
@@ -492,15 +1169,125 @@ console.log(JSON.stringify({
         assert_eq!(after["getterMenuLabel"], "退出 Claude");
         assert_eq!(after["getterApplyMenuLabel"], "退出 Claude");
         assert_eq!(after["defineApplyArrayOfLabel"], "退出 Claude");
+        assert_eq!(before["localKeyObjVal"], 7);
+        assert_eq!(after["localKeyObjVal"], 7);
+        assert_eq!(before["localKeyClassVal"], 17);
+        assert_eq!(after["localKeyClassVal"], 17);
+        assert_eq!(after["tryKeyHasOwn"], true);
+        assert_eq!(after["switchKeyHasOwn"], true);
+        assert_eq!(after["tryLabelKeyHasOwn"], true);
+        assert_eq!(after["switchLabelKeyHasOwn"], true);
+        assert_eq!(before["cfgFlowLookup"], 17);
+        assert_eq!(after["cfgFlowLookup"], 17);
+        assert_eq!(after["cfgFlowHasOwn"], true);
+        assert_eq!(before["cfgDestructLookup"], 17);
+        assert_eq!(after["cfgDestructLookup"], 17);
+        assert_eq!(after["cfgHelperHasOwn"], true);
+        assert_eq!(before["cfgSpreadLookup"], 17);
+        assert_eq!(after["cfgSpreadLookup"], 17);
+        assert_eq!(before["cfgNestedLookup"], 17);
+        assert_eq!(after["cfgNestedLookup"], 17);
+        assert_eq!(before["cfgMapVal"], 17);
+        assert_eq!(after["cfgMapVal"], 17);
+        assert_eq!(before["rowsPushLookup"], 17);
+        assert_eq!(after["rowsPushLookup"], 17);
+        assert_eq!(after["rowsPushHasOwn"], true);
+        assert_eq!(before["mapGetLookup"], 17);
+        assert_eq!(after["mapGetLookup"], 17);
+        assert_eq!(after["mapGetHasOwn"], true);
+        assert_eq!(before["mapCtorLookup"], 17);
+        assert_eq!(after["mapCtorLookup"], 17);
+        assert_eq!(before["customGetLookup"], 17);
+        assert_eq!(after["customGetLookup"], 17);
+        assert_eq!(after["customGetHasOwn"], true);
+        assert_eq!(before["customThisLookup"], 17);
+        assert_eq!(after["customThisLookup"], 17);
+        assert_eq!(before["bigRowsLookup"], 17);
+        assert_eq!(after["bigRowsLookup"], 17);
+        assert_eq!(after["bigRowsHasOwn"], true);
+        assert_eq!(before["rows32Lookup"], 17);
+        assert_eq!(after["rows32Lookup"], 17);
+        assert_eq!(after["rows32HasOwn"], true);
+        assert_eq!(before["protoGetLookup"], 17);
+        assert_eq!(after["protoGetLookup"], 17);
+        assert_eq!(after["protoGetHasOwn"], true);
+        assert_eq!(before["proxyGetLookup"], 17);
+        assert_eq!(after["proxyGetLookup"], 17);
+        assert_eq!(after["proxyGetHasOwn"], true);
+        assert_eq!(before["protoDescSingleLookup"], 17);
+        assert_eq!(after["protoDescSingleLookup"], 17);
+        assert_eq!(after["protoDescSingleHasOwn"], true);
+        assert_eq!(before["protoDescPluralLookup"], 17);
+        assert_eq!(after["protoDescPluralLookup"], 17);
+        assert_eq!(after["protoDescPluralHasOwn"], true);
+        assert_eq!(before["proxyDescSingleLookup"], 17);
+        assert_eq!(after["proxyDescSingleLookup"], 17);
+        assert_eq!(after["proxyDescSingleHasOwn"], true);
+        assert_eq!(before["proxyDescPluralLookup"], 17);
+        assert_eq!(after["proxyDescPluralLookup"], 17);
+        assert_eq!(after["proxyDescPluralHasOwn"], true);
+        assert_eq!(before["protoDescSpreadLookup"], 17);
+        assert_eq!(after["protoDescSpreadLookup"], 17);
+        assert_eq!(after["protoDescSpreadHasOwn"], true);
+        assert_eq!(before["proxyDescSpreadLookup"], 17);
+        assert_eq!(after["proxyDescSpreadLookup"], 17);
+        assert_eq!(after["proxyDescSpreadHasOwn"], true);
+        assert_eq!(before["protoCreateDescLookup"], 17);
+        assert_eq!(after["protoCreateDescLookup"], 17);
+        assert_eq!(after["protoCreateDescHasOwn"], true);
+        assert_eq!(before["proxyCreateDescLookup"], 17);
+        assert_eq!(after["proxyCreateDescLookup"], 17);
+        assert_eq!(after["proxyCreateDescHasOwn"], true);
+        assert_eq!(before["protoCreateGetterLookup"], 17);
+        assert_eq!(after["protoCreateGetterLookup"], 17);
+        assert_eq!(after["protoCreateGetterHasOwn"], true);
+        assert_eq!(before["proxyCreateGetterLookup"], 17);
+        assert_eq!(after["proxyCreateGetterLookup"], 17);
+        assert_eq!(after["proxyCreateGetterHasOwn"], true);
+        assert_eq!(before["protoCopiedGetterLookup"], 17);
+        assert_eq!(after["protoCopiedGetterLookup"], 17);
+        assert_eq!(after["protoCopiedGetterHasOwn"], true);
+        assert_eq!(before["proxyCopiedGetterLookup"], 17);
+        assert_eq!(after["proxyCopiedGetterLookup"], 17);
+        assert_eq!(after["proxyCopiedGetterHasOwn"], true);
+        assert_eq!(before["aliasDescribeLookup"], 17);
+        assert_eq!(after["aliasDescribeLookup"], 17);
+        assert_eq!(after["aliasDescribeHasOwn"], true);
+        assert_eq!(before["rebindDescribeLookup"], 17);
+        assert_eq!(after["rebindDescribeLookup"], 17);
+        assert_eq!(after["rebindDescribeHasOwn"], true);
+        assert_eq!(before["protoCallSpreadLookup"], 17);
+        assert_eq!(after["protoCallSpreadLookup"], 17);
+        assert_eq!(after["protoCallSpreadHasOwn"], true);
+        assert_eq!(before["proxyCallSpreadLookup"], 17);
+        assert_eq!(after["proxyCallSpreadLookup"], 17);
+        assert_eq!(after["proxyCallSpreadHasOwn"], true);
+        assert_eq!(before["sepDescribeLookup"], 17);
+        assert_eq!(after["sepDescribeLookup"], 17);
+        assert_eq!(after["sepDescribeHasOwn"], true);
+        assert_eq!(before["argsForwardProtoLookup"], 17);
+        assert_eq!(after["argsForwardProtoLookup"], 17);
+        assert_eq!(after["argsForwardProtoHasOwn"], true);
+        assert_eq!(before["argsForwardProxyLookup"], 17);
+        assert_eq!(after["argsForwardProxyLookup"], 17);
+        assert_eq!(after["argsForwardProxyHasOwn"], true);
+        assert_eq!(before["boundCallDescribeProtoLookup"], 17);
+        assert_eq!(after["boundCallDescribeProtoLookup"], 17);
+        assert_eq!(after["boundCallDescribeProtoHasOwn"], true);
+        assert_eq!(before["boundCallDescribeProxyLookup"], 17);
+        assert_eq!(after["boundCallDescribeProxyLookup"], 17);
+        assert_eq!(after["boundCallDescribeProxyHasOwn"], true);
+        assert_eq!(after["unknownRoleVar"], "Quit Claude");
         assert_eq!(after["uiTernary"], "退出 Claude");
-        assert_eq!(after["firstArrTernary"], "退出 Claude");
-        assert_eq!(after["uiTopString"], "退出 Claude");
-        assert_eq!(after["uiOptCallLabel"], "新建对话");
-        assert_eq!(after["uiReflectApplyLabel"], "新建对话");
+        assert_eq!(after["firstButton"], "退出 Claude");
+        assert_eq!(after["uiWrappedString"], "退出 Claude");
+        assert_eq!(after["uiCreatedTitle"], "新建对话");
+        assert_eq!(after["uiCreatedRole"], "Quit Claude");
+        assert_eq!(after["uiCreatedChild"], "退出 Claude");
         assert_eq!(after["role"], "Quit Claude");
         assert_eq!(after["icon"], "New Conversation");
         assert_eq!(after["label"], "退出 Claude");
-        assert_eq!(after["firstList"], "退出 Claude");
+        assert_eq!(after["assignedTitle"], "新建对话");
     }
 
     #[test]
@@ -552,5 +1339,1049 @@ console.log(JSON.stringify({
         assert!(second_plan.secondary_spec.as_ref().unwrap().is_empty());
         assert_eq!(second_plan.total_stats.replaced_count, 0);
         assert_eq!(second_plan.total_stats.already_localized_count, 4);
+    }
+
+    #[test]
+    fn claude_public_asar_planner_handles_cross_file_cjs_esm_mapped_args_defaults_bound_fns_and_slice_call(
+    ) {
+        let pack = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+
+        let run_node_dir = |files: &[(&str, &str)], entry: &str| -> serde_json::Value {
+            let tmp = std::env::temp_dir().join(format!(
+                "cca_claude_mod_node_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&tmp).unwrap();
+            for (rel, body) in files {
+                let p = tmp.join(rel);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&p, body).unwrap();
+            }
+            let out = std::process::Command::new("node")
+                .arg(tmp.join(entry))
+                .output()
+                .expect("node executable must be available");
+            let _ = std::fs::remove_dir_all(&tmp);
+            assert!(
+                out.status.success(),
+                "node {entry} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).expect("parse node JSON")
+        };
+
+        // 1. Cross-file CJS & ESM through public `build_claude_asar_patch_plan`.
+        for (ext, defs, use_src) in [
+            (
+                "cjs",
+                r#"module.exports = { cfg: { label: "Quit Claude" } };"#,
+                r#"
+const { cfg } = require("./defs.cjs");
+const items = { "Quit Claude": 17 };
+const menu = { label: "New Conversation" };
+console.log(JSON.stringify([items[cfg.label] ?? null, menu.label]));
+"#,
+            ),
+            (
+                "mjs",
+                r#"export const cfg = { label: "Quit Claude" };"#,
+                r#"
+import { cfg } from "./defs.mjs";
+const items = { "Quit Claude": 17 };
+const menu = { label: "New Conversation" };
+console.log(JSON.stringify([items[cfg.label] ?? null, menu.label]));
+"#,
+            ),
+        ] {
+            let defs_rel = format!("dist/defs.{ext}");
+            let use_rel = format!("dist/use.{ext}");
+            let mut builder = AsarFixtureBuilder::new();
+            builder
+                .with_package_version("claude", "1.0.20")
+                .add_text(&defs_rel, defs)
+                .add_text(&use_rel, use_src);
+            let (asar_bytes, _) = builder.build_bytes().unwrap();
+            let plan = build_claude_asar_patch_plan(&asar_bytes, None, &pack)
+                .unwrap_or_else(|e| panic!("Claude {ext} plan failed: {e:?}"));
+            let patched = asar_core::patch_asar_with_spec(asar_bytes, &plan.primary_spec).unwrap();
+            let parsed = asar_core::parse_asar_bytes(patched.bytes).unwrap();
+            let p_defs = parsed.read_entry_utf8(&defs_rel).unwrap();
+            let p_use = parsed.read_entry_utf8(&use_rel).unwrap();
+            let actual = run_node_dir(&[(&defs_rel, &p_defs), (&use_rel, &p_use)], &use_rel);
+            assert_eq!(
+                actual,
+                serde_json::json!([17, "新建对话"]),
+                "Claude cross-file {ext} mismatch:\ndefs={p_defs}\nuse={p_use}"
+            );
+        }
+
+        // 2. Single-file semantic cases through public `build_claude_asar_patch_plan`.
+        for (name, js) in [
+            (
+                "mapped_param_to_args",
+                r#"const items={"Quit Claude":17},desc=Object.getOwnPropertyDescriptors,cfg={label:"Quit Claude"};function f(x){x=cfg;return desc(arguments[0]).label.value;}const k=f({label:"other"});const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([items[k]??null,Object.hasOwn(items,k),menu.label,menu.title]));"#,
+            ),
+            (
+                "mapped_args_to_param",
+                r#"const items={"Quit Claude":17},desc=Object.getOwnPropertyDescriptors,cfg={label:"Quit Claude"};function f(x){arguments[0]=cfg;return desc(x).label.value;}const k=f({label:"other"});const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([items[k]??null,Object.hasOwn(items,k),menu.label,menu.title]));"#,
+            ),
+            (
+                "default_mixed",
+                r#"const items={"Quit Claude":17},desc=Object.getOwnPropertyDescriptors,cfg={label:"Quit Claude"};function f(copy=cfg){return desc(copy).label.value;}f({label:"other"});const k=f();const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([items[k]??null,Object.hasOwn(items,k),menu.label,menu.title]));"#,
+            ),
+            (
+                "default_only_omitted",
+                r#"const items={"Quit Claude":17},desc=Object.getOwnPropertyDescriptors,cfg={label:"Quit Claude"};function f(copy=cfg){return desc(copy).label.value;}const k=f();const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([items[k]??null,Object.hasOwn(items,k),menu.label,menu.title]));"#,
+            ),
+            (
+                "bind_apply_and_reflect",
+                r#"const items={"Quit Claude":17},desc=Object.getOwnPropertyDescriptors,cfg1={label:"Quit Claude"},cfg2={label:"Quit Claude"};const c1=Function.prototype.bind.apply(Function.prototype.call,[desc]);const c2=Reflect.apply(Function.prototype.bind,Function.prototype.call,[desc]);const k1=c1(null,cfg1).label.value,k2=c2(null,cfg2).label.value;const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([items[k1]&&items[k2]?17:null,Object.hasOwn(items,k1)&&Object.hasOwn(items,k2),menu.label,menu.title]));"#,
+            ),
+            (
+                "user_partial_bind_simple",
+                r#"const items={"Quit Claude":17},desc=Object.getOwnPropertyDescriptors,cfg={label:"Quit Claude"};function f(first,x){return desc(x).label.value;}const g=f.bind(null,0);const k=g(cfg);const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([items[k]??null,Object.hasOwn(items,k),menu.label,menu.title]));"#,
+            ),
+            (
+                "user_partial_bind_mixed",
+                r#"const items={"Quit Claude":17},desc=Object.getOwnPropertyDescriptors,cfg={label:"Quit Claude"};function f(first,x){return desc(x).label.value;}f(0,{label:"other"});const g=f.bind(null,0);const k=g(cfg);const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([items[k]??null,Object.hasOwn(items,k),menu.label,menu.title]));"#,
+            ),
+            (
+                "slice_call_arguments",
+                r#"const items={"Quit Claude":17},desc=Object.getOwnPropertyDescriptors,cfg={label:"Quit Claude"};function f(){return desc(Array.prototype.slice.call(arguments)[0]).label.value;}const k=f(cfg);const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([items[k]??null,Object.hasOwn(items,k),menu.label,menu.title]));"#,
+            ),
+            (
+                "slice_prebound_arguments",
+                r#"const items={"Quit Claude":17},desc=Object.getOwnPropertyDescriptors,cfg={label:"Quit Claude"};const toArr=Function.prototype.call.bind(Array.prototype.slice);function f(){return desc(toArr(arguments)[0]).label.value;}const k=f(cfg);const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([items[k]??null,Object.hasOwn(items,k),menu.label,menu.title]));"#,
+            ),
+        ] {
+            let mut builder = AsarFixtureBuilder::new();
+            builder
+                .with_package_version("claude", "1.0.21")
+                .add_text("dist/main.js", js);
+            let (asar_bytes, _) = builder.build_bytes().unwrap();
+            let plan = build_claude_asar_patch_plan(&asar_bytes, None, &pack)
+                .unwrap_or_else(|e| panic!("Claude '{name}' plan failed: {e:?}"));
+            let patched = asar_core::patch_asar_with_spec(asar_bytes, &plan.primary_spec).unwrap();
+            let parsed = asar_core::parse_asar_bytes(patched.bytes).unwrap();
+            let p_js = parsed.read_entry_utf8("dist/main.js").unwrap();
+            let actual = run_node_dir(&[("dist/main.js", &p_js)], "dist/main.js");
+            assert_eq!(
+                actual,
+                serde_json::json!([17, true, "新建对话", "新建对话"]),
+                "Claude '{name}' mismatch:\n{p_js}"
+            );
+        }
+
+        // 3. Archive-level module graph regressions: directory package.json "main", extension
+        //    priority (`.js` before `/index.js`, never `.cjs`), `#imports`, ESM `?query#hash`,
+        //    CJS-to-ESM default/namespace/`await import` interop, indirect/computed `require`,
+        //    `node_modules/` read-only consumers (never written to `primary_spec`), component
+        //    isolation, and `"type": "module"` strict-mode single/multi-file modules.
+        let run_archive_case = |case_name: &str,
+                                files: &[(&str, &str)],
+                                entry: &str,
+                                forbidden_patched: &[&str]| {
+            let mut builder = AsarFixtureBuilder::new();
+            for &(path, body) in files {
+                builder.add_text(path, body);
+            }
+            let (asar_bytes, _) = builder.build_bytes().unwrap();
+            let plan = build_claude_asar_patch_plan(&asar_bytes, None, &pack)
+                .unwrap_or_else(|e| panic!("Claude archive case '{case_name}' failed: {e:?}"));
+            for &ro in forbidden_patched {
+                assert!(
+                    !plan.primary_spec.replacements.contains_key(ro),
+                    "Claude case '{case_name}' must NOT patch read-only entry {ro}"
+                );
+            }
+            let patched = asar_core::patch_asar_with_spec(asar_bytes, &plan.primary_spec).unwrap();
+            let parsed = asar_core::parse_asar_bytes(patched.bytes).unwrap();
+            let rendered: Vec<(&str, String)> = files
+                .iter()
+                .map(|&(p, _)| (p, parsed.read_entry_utf8(p).unwrap()))
+                .collect();
+            let refs: Vec<(&str, &str)> = rendered.iter().map(|(p, s)| (*p, s.as_str())).collect();
+            let actual = run_node_dir(&refs, entry);
+            assert_eq!(
+                actual,
+                serde_json::json!([17, true, "新建对话", "新建对话"]),
+                "Claude archive case '{case_name}' runtime mismatch:\n{rendered:?}"
+            );
+        };
+
+        run_archive_case(
+            "dir_package_main_and_mixed_ext",
+            &[
+                ("package.json", r#"{"name":"claude","version":"1.0.25"}"#),
+                ("dist/pkg/package.json", r#"{"main":"entry.cjs"}"#),
+                (
+                    "dist/pkg/entry.cjs",
+                    r#"module.exports = { label: "Quit Claude" };"#,
+                ),
+                (
+                    "dist/pkg/index.js",
+                    r#"module.exports = { label: "decoy" };"#,
+                ),
+                (
+                    "dist/cfg.js",
+                    r#"module.exports = { label: "Quit Claude" };"#,
+                ),
+                (
+                    "dist/cfg/index.js",
+                    r#"module.exports = { label: "decoy" };"#,
+                ),
+                (
+                    "dist/onlydir.cjs",
+                    r#"module.exports = { label: "decoy" };"#,
+                ),
+                (
+                    "dist/onlydir/index.js",
+                    r#"module.exports = { label: "Quit Claude" };"#,
+                ),
+                (
+                    "dist/main.cjs",
+                    r#"
+const a = require("./pkg");
+const b = require("./cfg");
+const c = require("./onlydir");
+const items = { "Quit Claude": 17 };
+const ok = [a.label, b.label, c.label].every((k) => items[k] === 17 && Object.hasOwn(items, k));
+const menu = { label: "New Conversation", title: "New Conversation" };
+console.log(JSON.stringify([ok ? 17 : null, ok, menu.label, menu.title]));
+"#,
+                ),
+            ],
+            "dist/main.cjs",
+            &[],
+        );
+
+        run_archive_case(
+            "subpath_imports_node_modules_and_interop",
+            &[
+                (
+                    "package.json",
+                    r##"{"name":"claude","version":"1.0.25","imports":{"#cfg":"./dist/sub.cjs"}}"##,
+                ),
+                (
+                    "node_modules/ext-reader/package.json",
+                    r#"{"name":"ext-reader","exports":{".":"./index.cjs"}}"#,
+                ),
+                (
+                    "node_modules/ext-reader/index.cjs",
+                    r#"module.exports = { readLabel(x) { return x.label; }, menu: { label: "New Conversation" } };"#,
+                ),
+                (
+                    "dist/sub.cjs",
+                    r#"module.exports = { label: "Quit Claude", default: { label: "dummy" } };"#,
+                ),
+                (
+                    "dist/esm.mjs",
+                    r#"export const cfg = { label: "Quit Claude" };"#,
+                ),
+                (
+                    "dist/barrel.mjs",
+                    r#"export { default as def } from "./sub.cjs";"#,
+                ),
+                (
+                    "dist/use.mjs",
+                    r##"
+import * as ns from "./sub.cjs";
+import { def } from "./barrel.mjs";
+import { cfg as qCfg } from "./esm.mjs?v=2#h";
+import { createRequire } from "node:module";
+const req = createRequire(import.meta.url);
+const load = req;
+const ext = load("ext-reader");
+const sub = req("#cfg");
+const comp = req("./sub" + ".cjs");
+const dyn = await import("./sub.cjs");
+const local = { label: "Quit Claude" };
+const items = { "Quit Claude": 17 };
+const keys = [ns.default.label, def.label, dyn.default.label, qCfg.label, sub.label, comp.label, ext.readLabel(local)];
+const ok = keys.every((k) => items[k] === 17 && Object.hasOwn(items, k));
+const menu = { label: "New Conversation", title: "New Conversation" };
+console.log(JSON.stringify([ok ? 17 : null, ok, menu.label, menu.title]));
+"##,
+                ),
+            ],
+            "dist/use.mjs",
+            &["node_modules/ext-reader/index.cjs"],
+        );
+
+        run_archive_case(
+            "single_type_module_strict_and_component_isolation",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"claude","version":"1.0.25","type":"module"}"#,
+                ),
+                (
+                    "dist/unres.cjs",
+                    r#"const p = process.env.NONE || "./never.cjs"; try { require(p); } catch {}"#,
+                ),
+                (
+                    "dist/main.js",
+                    r#"
+const items = { "Quit Claude": 17 };
+const cfg = { label: "Quit Claude" };
+function f(x) { arguments[0] = { label: "other" }; return x.label; }
+const k = f(cfg);
+const menu = { label: "New Conversation", title: "New Conversation" };
+console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.label, menu.title]));
+"#,
+                ),
+            ],
+            "dist/main.js",
+            &[],
+        );
+
+        // 4. Round 8 archive regressions: large-archive `node_modules/` demand-loading (relative
+        //    `./node_modules/reader`, constant variable `'rea'+'der'`, template `` `reader` ``),
+        //    size-cap (`> 2 MiB`) and file-budget (`256+`) omission completeness with plugin
+        //    reverse-`require('../../cfg.cjs')`, variable `require` merged with known object, AND
+        //    Claude dual-ASAR joint planning (`app.asar/main.cjs` -> `../ion-dist.asar/cfg.cjs`).
+        for (case_name, main_src, big_plugin, extra_reader_files) in [
+            (
+                "demand_large_relative_reverse_require",
+                r#"const p=require('./node_modules/reader');const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...p.run(),menu.label,menu.title]));"#,
+                false,
+                0usize,
+            ),
+            (
+                "demand_large_variable_reverse_require",
+                r#"const key='rea'+'der';const p=require(key);const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...p.run(),menu.label,menu.title]));"#,
+                false,
+                0usize,
+            ),
+            (
+                "demand_large_template_reverse_require",
+                r#"const p=require(`reader`);const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...p.run(),menu.label,menu.title]));"#,
+                false,
+                0usize,
+            ),
+            (
+                "budget_source_2m_reverse_require",
+                r#"const p=require('reader');const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...p.run(),menu.label,menu.title]));"#,
+                true,
+                0usize,
+            ),
+            (
+                "budget_files_256_reverse_require",
+                r#"const p=require('reader');const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...p.run(),menu.label,menu.title]));"#,
+                false,
+                256usize,
+            ),
+            (
+                "variable_require_merged_with_known_obj",
+                r#"const spec='./cfg.cjs';const known={label:'other'};const merged=process.version?require(spec):known;const items={'Quit Claude':17};const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([items[merged.label]??null,Object.hasOwn(items,merged.label),menu.label,menu.title]));"#,
+                false,
+                0usize,
+            ),
+        ] {
+            let mut builder = AsarFixtureBuilder::new();
+            builder.add_text("package.json", r#"{"type":"commonjs"}"#);
+            builder.add_text("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#);
+            builder.add_text("node_modules/reader/package.json", r#"{"main":"z.cjs"}"#);
+            let base_plugin = r#"const cfg=require('../../cfg.cjs');const table={'Quit Claude':17};module.exports={run(){return [table[cfg.label]??null,Object.hasOwn(table,cfg.label)]}};"#;
+            let plugin_src = if big_plugin {
+                format!("{base_plugin}\n/*{}*/", " ".repeat(2 * 1024 * 1024))
+            } else {
+                base_plugin.to_owned()
+            };
+            builder.add_text("node_modules/reader/z.cjs", &plugin_src);
+            for i in 0..65 {
+                builder.add_text(
+                    &format!("node_modules/noise/tool{i}.js"),
+                    "module.exports={}",
+                );
+            }
+            for i in 0..extra_reader_files {
+                builder.add_text(
+                    &format!("node_modules/reader/a{i:03}.js"),
+                    "module.exports={}",
+                );
+            }
+            builder.add_text("main.cjs", main_src);
+            let (asar_bytes, _) = builder.build_bytes().unwrap();
+            let plan = build_claude_asar_patch_plan(&asar_bytes, None, &pack)
+                .unwrap_or_else(|e| panic!("Claude '{case_name}' plan failed: {e:?}"));
+            assert!(
+                !plan
+                    .primary_spec
+                    .replacements
+                    .contains_key("node_modules/reader/z.cjs"),
+                "Claude '{case_name}' must never patch node_modules"
+            );
+            let patched = asar_core::patch_asar_with_spec(asar_bytes, &plan.primary_spec).unwrap();
+            let parsed = asar_core::parse_asar_bytes(patched.bytes).unwrap();
+            let actual = run_node_dir(
+                &[
+                    (
+                        "package.json",
+                        &parsed.read_entry_utf8("package.json").unwrap(),
+                    ),
+                    ("cfg.cjs", &parsed.read_entry_utf8("cfg.cjs").unwrap()),
+                    (
+                        "node_modules/reader/package.json",
+                        &parsed
+                            .read_entry_utf8("node_modules/reader/package.json")
+                            .unwrap(),
+                    ),
+                    (
+                        "node_modules/reader/z.cjs",
+                        &parsed.read_entry_utf8("node_modules/reader/z.cjs").unwrap(),
+                    ),
+                    ("main.cjs", &parsed.read_entry_utf8("main.cjs").unwrap()),
+                ],
+                "main.cjs",
+            );
+            assert_eq!(
+                actual,
+                serde_json::json!([17, true, "新建对话", "新建对话"]),
+                "Claude '{case_name}' runtime mismatch"
+            );
+        }
+
+        // 5. Dual-ASAR joint analysis: `app.asar/main.cjs` requiring `../ion-dist.asar/cfg.cjs`
+        //    must protect the cross-archive operation key while translating independent UI menus.
+        let mut primary_b = AsarFixtureBuilder::new();
+        primary_b.add_text(
+            "main.cjs",
+            r#"const cfg=require('../ion-dist.asar/cfg.cjs');const table={'Quit Claude':17};const ui={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([table[cfg.label]??null,Object.hasOwn(table,cfg.label),ui.label,ui.title]));"#,
+        );
+        let mut secondary_b = AsarFixtureBuilder::new();
+        secondary_b.add_text("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#);
+        let (p_bytes, _) = primary_b.build_bytes().unwrap();
+        let (s_bytes, _) = secondary_b.build_bytes().unwrap();
+        let dual_plan = build_claude_asar_patch_plan(&p_bytes, Some(&s_bytes), &pack).unwrap();
+        let patched_p = asar_core::patch_asar_with_spec(p_bytes, &dual_plan.primary_spec).unwrap();
+        let patched_s =
+            asar_core::patch_asar_with_spec(s_bytes, dual_plan.secondary_spec.as_ref().unwrap())
+                .unwrap();
+        let parsed_p = asar_core::parse_asar_bytes(patched_p.bytes).unwrap();
+        let parsed_s = asar_core::parse_asar_bytes(patched_s.bytes).unwrap();
+        let dual_actual = run_node_dir(
+            &[
+                (
+                    "app.asar/main.cjs",
+                    &parsed_p.read_entry_utf8("main.cjs").unwrap(),
+                ),
+                (
+                    "ion-dist.asar/cfg.cjs",
+                    &parsed_s.read_entry_utf8("cfg.cjs").unwrap(),
+                ),
+            ],
+            "app.asar/main.cjs",
+        );
+        assert_eq!(
+            dual_actual,
+            serde_json::json!([17, true, "新建对话", "新建对话"]),
+            "Claude dual-ASAR joint planning must preserve cross-archive operation key"
+        );
+
+        // 6. Round 9 Node.js v24 differential archive regressions: `module-sync` & `node-addons`
+        //    conditions, declaration-scoped `#imports` bare target + cycle safety, single-pass
+        //    ESM `%2520` URL decoding, `createRequire(new URL('./dir/.', ...).href)`, unpacked
+        //    app/plugin read-only consumers, extensionless `./reader`, and CJS `require()` of
+        //    ESM `export { cfg as 'module.exports' }`.
+        for (case_name, entry, files) in [
+            (
+                "r9_module_sync_and_node_addons_conditions",
+                "main.cjs",
+                vec![
+                    ("package.json", r#"{"type":"commonjs"}"#),
+                    (
+                        "node_modules/condpkg/package.json",
+                        r#"{"name":"condpkg","exports":{".":{"module-sync":"./sync.cjs","require":"./decoy.cjs"},"./addon":{"node-addons":"./addon.cjs","default":"./decoy.cjs"}}}"#,
+                    ),
+                    (
+                        "node_modules/condpkg/sync.cjs",
+                        r#"module.exports={label:"Quit Claude"};"#,
+                    ),
+                    (
+                        "node_modules/condpkg/addon.cjs",
+                        r#"module.exports={label:"Quit Claude"};"#,
+                    ),
+                    (
+                        "node_modules/condpkg/decoy.cjs",
+                        r#"module.exports={label:"decoy"};"#,
+                    ),
+                    (
+                        "main.cjs",
+                        r#"const a=require("condpkg"),b=require("condpkg/addon");const items={"Quit Claude":17},menu={label:"New Conversation",title:"New Conversation"};const ok=items[a.label]===17&&Object.hasOwn(items,a.label)&&items[b.label]===17&&Object.hasOwn(items,b.label);console.log(JSON.stringify([ok?17:null,ok,menu.label,menu.title]));"#,
+                    ),
+                ],
+            ),
+            (
+                "r9_imports_bare_scope_cycle_and_single_decode_percent2520",
+                "sub/main.mjs",
+                vec![
+                    (
+                        "package.json",
+                        r##"{"imports":{"#dep":"dep-pkg","#loop":"#loop"}}"##,
+                    ),
+                    (
+                        "node_modules/dep-pkg/index.js",
+                        r#"module.exports={label:"Quit Claude"};"#,
+                    ),
+                    (
+                        "sub/node_modules/dep-pkg/index.js",
+                        r#"module.exports={label:"decoy"};"#,
+                    ),
+                    (
+                        "sub/plan%20v2.cjs",
+                        r#"module.exports={label:"Quit Claude"};"#,
+                    ),
+                    ("sub/plan v2.cjs", r#"module.exports={label:"decoy"};"#),
+                    (
+                        "sub/dir/cfg.cjs",
+                        r#"module.exports={label:"Quit Claude"};"#,
+                    ),
+                    (
+                        "sub/main.mjs",
+                        r##"import p from "./plan%2520v2.cjs";import {createRequire} from "node:module";const r1=createRequire(import.meta.url);const r2=createRequire(new URL("./dir/.",import.meta.url).href);const dep=r1("#dep"),dcfg=r2("./cfg.cjs");const items={"Quit Claude":17},menu={label:"New Conversation",title:"New Conversation"};const ok=[p.label,dep.label,dcfg.label].every(k=>items[k]===17&&Object.hasOwn(items,k));console.log(JSON.stringify([ok?17:null,ok,menu.label,menu.title]));"##,
+                    ),
+                ],
+            ),
+            (
+                "r9_esm_module_exports_override_and_extensionless_reader",
+                "main.cjs",
+                vec![
+                    ("package.json", r#"{"type":"commonjs"}"#),
+                    (
+                        "target.mjs",
+                        r#"const cfg={label:"Quit Claude"};export {cfg as "module.exports"};"#,
+                    ),
+                    ("cfg.cjs", r#"module.exports={label:"Quit Claude"};"#),
+                    (
+                        "reader",
+                        r#"const cfg=require("./cfg.cjs");const t={"Quit Claude":17};module.exports=()=>[t[cfg.label]??null,Object.hasOwn(t,cfg.label)];"#,
+                    ),
+                    (
+                        "main.cjs",
+                        r#"const mod=require("./target.mjs");const read=require("./reader");const items={"Quit Claude":17},menu={label:"New Conversation",title:"New Conversation"};const r=read();const ok=items[mod.label]===17&&Object.hasOwn(items,mod.label)&&r[0]===17&&r[1]===true;console.log(JSON.stringify([ok?17:null,ok,menu.label,menu.title]));"#,
+                    ),
+                ],
+            ),
+        ] {
+            run_archive_case(case_name, &files, entry, &[]);
+        }
+
+        // Unpacked read-only consumer must protect exported operation keys while still translating local UI!
+        let consumer_src = r#"const cfg=require("./cfg.cjs");const items={"Quit Claude":17};module.exports=()=>[items[cfg.label]??null,Object.hasOwn(items,cfg.label)];"#;
+        let mut unpacked_b = AsarFixtureBuilder::new();
+        unpacked_b.add_text("package.json", r#"{"type":"commonjs"}"#);
+        unpacked_b.add_text("cfg.cjs", r#"module.exports={label:"Quit Claude"};"#);
+        unpacked_b.add_unpacked_file("consumer.cjs", consumer_src.as_bytes().to_vec());
+        unpacked_b.add_text(
+            "main.cjs",
+            r#"const run=require("./consumer.cjs");const menu={label:"New Conversation",title:"New Conversation"};console.log(JSON.stringify([...run(),menu.label,menu.title]));"#,
+        );
+        let (unpacked_bytes, _) = unpacked_b.build_bytes().unwrap();
+        let unpacked_plan = build_claude_asar_patch_plan(&unpacked_bytes, None, &pack).unwrap();
+        let unpacked_patched =
+            asar_core::patch_asar_with_spec(unpacked_bytes, &unpacked_plan.primary_spec).unwrap();
+        let unpacked_parsed = asar_core::parse_asar_bytes(unpacked_patched.bytes).unwrap();
+        let unpacked_actual = run_node_dir(
+            &[
+                ("package.json", r#"{"type":"commonjs"}"#),
+                (
+                    "cfg.cjs",
+                    &unpacked_parsed.read_entry_utf8("cfg.cjs").unwrap(),
+                ),
+                ("consumer.cjs", consumer_src),
+                (
+                    "main.cjs",
+                    &unpacked_parsed.read_entry_utf8("main.cjs").unwrap(),
+                ),
+            ],
+            "main.cjs",
+        );
+        assert_eq!(
+            unpacked_actual,
+            serde_json::json!([17, true, "新建对话", "新建对话"]),
+            "Claude unpacked consumer must protect exported key while translating local menu"
+        );
+    }
+
+    #[test]
+    fn r10_claude_resolver_unpacked_interop_cache_and_budget_export_regressions() {
+        let pack = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+
+        let run_node_dir = |files: &[(&str, &str)], entry: &str| -> serde_json::Value {
+            let tmp = std::env::temp_dir().join(format!(
+                "cca_claude_r10_node_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&tmp).unwrap();
+            for (rel, body) in files {
+                let p = tmp.join(rel);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&p, body).unwrap();
+            }
+            let out = std::process::Command::new("node")
+                .arg(tmp.join(entry))
+                .output()
+                .expect("node executable must be available");
+            let _ = std::fs::remove_dir_all(&tmp);
+            assert!(
+                out.status.success(),
+                "node {entry} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).expect("parse node JSON")
+        };
+
+        // Helper asserting BOTH unpatched baseline and patched output using mutable root app keys
+        // (so mis-resolving to a decoy candidate breaks the test).
+        let run_case = |name: &str,
+                        packed: &[(&str, &str)],
+                        unpacked: &[(&str, &str)],
+                        entry: &str,
+                        expected_pre: serde_json::Value,
+                        expected_post: serde_json::Value| {
+            let mut pre_files: Vec<(&str, &str)> = Vec::new();
+            pre_files.extend_from_slice(packed);
+            pre_files.extend_from_slice(unpacked);
+            let pre_actual = run_node_dir(&pre_files, entry);
+            assert_eq!(
+                pre_actual, expected_pre,
+                "Claude r10 '{name}' baseline mismatch"
+            );
+
+            let mut b = AsarFixtureBuilder::new();
+            for &(p, s) in packed {
+                b.add_text(p, s);
+            }
+            for &(p, s) in unpacked {
+                b.add_unpacked_file(p, s.as_bytes().to_vec());
+            }
+            let (bytes, _) = b.build_bytes().unwrap();
+            let plan = build_claude_asar_patch_plan(&bytes, None, &pack)
+                .unwrap_or_else(|e| panic!("Claude r10 '{name}' plan failed: {e:?}"));
+            let patched = asar_core::patch_asar_with_spec(bytes, &plan.primary_spec).unwrap();
+            let parsed = asar_core::parse_asar_bytes(patched.bytes).unwrap();
+            let mut post_owned: Vec<(&str, String)> = packed
+                .iter()
+                .map(|&(p, _)| (p, parsed.read_entry_utf8(p).unwrap()))
+                .collect();
+            for &(p, s) in unpacked {
+                post_owned.push((p, s.to_owned()));
+            }
+            let post_refs: Vec<(&str, &str)> =
+                post_owned.iter().map(|(p, s)| (*p, s.as_str())).collect();
+            let post_actual = run_node_dir(&post_refs, entry);
+            assert_eq!(
+                post_actual, expected_post,
+                "Claude r10 '{name}' patched runtime mismatch"
+            );
+            plan
+        };
+
+        // 1. Implicit `.jsx` vs `dir/index.js`: extensionless `./mod` resolves to `mod/index.js`,
+        //    NOT `mod.jsx`; explicit `./mod.jsx` still resolves to `mod.jsx`.
+        run_case(
+            "implicit_dir_beats_jsx_and_explicit_jsx",
+            &[
+                ("package.json", r#"{"type":"commonjs"}"#),
+                ("mod.jsx", r#"module.exports={label:"decoy"};"#),
+                ("mod/index.js", r#"module.exports={label:"Quit Claude"};"#),
+                (
+                    "main.cjs",
+                    r#"const cfg=require('./mod');const t={'Quit Claude':17};const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([t[cfg.label]??null,Object.hasOwn(t,cfg.label),menu.label,menu.title]));"#,
+                ),
+            ],
+            &[],
+            "main.cjs",
+            serde_json::json!([17, true, "New Conversation", "New Conversation"]),
+            serde_json::json!([17, true, "新建对话", "新建对话"]),
+        );
+
+        // 2. CJS `#imports` percent-decodes once (`asset%20x.cjs` -> `asset x.cjs`) while direct
+        //    CJS relative `require('./asset%20x.cjs')` keeps the literal filename.
+        run_case(
+            "cjs_imports_percent_decode_vs_direct_literal",
+            &[
+                (
+                    "package.json",
+                    r##"{"type":"commonjs","imports":{"#asset":"./asset%20x.cjs"}}"##,
+                ),
+                ("asset x.cjs", r#"module.exports={label:"Quit Claude"};"#),
+                ("asset%20x.cjs", r#"module.exports={label:"Quit Claude"};"#),
+                (
+                    "main.cjs",
+                    r##"const a=require('#asset'),b=require('./asset%20x.cjs');const t={'Quit Claude':17};const ok=t[a.label]===17&&Object.hasOwn(t,a.label)&&t[b.label]===17&&Object.hasOwn(t,b.label);const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([ok?17:null,ok,menu.label,menu.title]));"##,
+                ),
+            ],
+            &[],
+            "main.cjs",
+            serde_json::json!([17, true, "New Conversation", "New Conversation"]),
+            serde_json::json!([17, true, "新建对话", "新建对话"]),
+        );
+
+        // 3. Unpacked `package.json` metadata + dynamic unpacked consumer (`path.join` / env fallback)
+        //    + `.ts`/`.coffee` read-only consumers.
+        run_case(
+            "unpacked_package_json_and_dynamic_unpacked_consumer",
+            &[
+                ("package.json", r#"{"type":"commonjs"}"#),
+                ("cfg.cjs", r#"module.exports={label:"Quit Claude"};"#),
+                (
+                    "node_modules/bridge/real.cjs",
+                    r#"module.exports=require('../../cfg.cjs');"#,
+                ),
+                (
+                    "main.cjs",
+                    r#"const path=require('node:path');const b=require('bridge');const run=require(path.join(__dirname,'consumer.cjs'));const t={'Quit Claude':17};const r=run();const ok=t[b.label]===17&&Object.hasOwn(t,b.label)&&r[0]===17&&r[1]===true;const menu={title:'New Conversation'};console.log(JSON.stringify([ok?17:null,ok,menu.title]));"#,
+                ),
+            ],
+            &[
+                ("node_modules/bridge/package.json", r#"{"main":"real.cjs"}"#),
+                (
+                    "consumer.cjs",
+                    r#"const cfg=require('./cfg.cjs');const t={'Quit Claude':17};module.exports=()=>[t[cfg.label]??null,Object.hasOwn(t,cfg.label)];"#,
+                ),
+            ],
+            "main.cjs",
+            serde_json::json!([17, true, "New Conversation"]),
+            serde_json::json!([17, true, "新建对话"]),
+        );
+
+        // 4. ESM `export *` forwarding `'module.exports'` into CJS + `require.cache` live replace.
+        run_case(
+            "esm_export_star_module_exports_and_require_cache_replace",
+            &[
+                ("package.json", r#"{"type":"commonjs"}"#),
+                (
+                    "target.mjs",
+                    r#"const cfg={label:"Quit Claude"};export {cfg as "module.exports"};"#,
+                ),
+                ("barrel.mjs", r#"export * from "./target.mjs";"#),
+                ("cached.cjs", r#"module.exports={label:"decoy"};"#),
+                ("fresh.cjs", r#"module.exports={label:"Quit Claude"};"#),
+                (
+                    "main.cjs",
+                    r#"const a=require('./barrel.mjs');require('./cached.cjs');require.cache[require.resolve('./cached.cjs')].exports=require('./fresh.cjs');const b=require('./cached.cjs');const t={'Quit Claude':17};const ok=t[a.label]===17&&Object.hasOwn(t,a.label)&&t[b.label]===17&&Object.hasOwn(t,b.label);const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([ok?17:null,ok,menu.label,menu.title]));"#,
+                ),
+            ],
+            &[],
+            "main.cjs",
+            serde_json::json!([17, true, "New Conversation", "New Conversation"]),
+            serde_json::json!([17, true, "新建对话", "新建对话"]),
+        );
+
+        // 5. Over-2-MiB comment-padded read-only plugin (`budget-exported-valid-large`):
+        //    unrelated cross-file exported `view.menu` MUST STILL translate, `analysis_degradations`
+        //    must report the over-budget entry, and `conservative_export_protection` stays false.
+        let large_bounded_plugin = format!(
+            "const cfg=require('../../cfg.cjs');const table={{'Quit Claude':17}};module.exports={{run(){{return [table[cfg.label]??null,Object.hasOwn(table,cfg.label)]}}}};\n/*{}*/",
+            " ".repeat(2 * 1024 * 1024)
+        );
+        let bounded_plan = run_case(
+            "budget_exported_valid_large_bounded_static_imports",
+            &[
+                ("package.json", r#"{"type":"commonjs"}"#),
+                ("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#),
+                (
+                    "view.cjs",
+                    r#"module.exports={menu:{label:'New Conversation',title:'New Conversation'}};"#,
+                ),
+                ("node_modules/reader/package.json", r#"{"main":"z.cjs"}"#),
+                ("node_modules/reader/z.cjs", &large_bounded_plugin),
+                (
+                    "main.cjs",
+                    r#"const p=require('reader');const view=require('./view.cjs');const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...p.run(),menu.label,menu.title,view.menu.label,view.menu.title]));"#,
+                ),
+            ],
+            &[],
+            "main.cjs",
+            serde_json::json!([
+                17,
+                true,
+                "New Conversation",
+                "New Conversation",
+                "New Conversation",
+                "New Conversation"
+            ]),
+            serde_json::json!([17, true, "新建对话", "新建对话", "新建对话", "新建对话"]),
+        );
+        assert!(
+            !bounded_plan.analysis_degradations.is_empty(),
+            "over-2MiB plugin must be surfaced in plan.analysis_degradations"
+        );
+        assert!(
+            !bounded_plan.conservative_export_protection,
+            "bounded static-import over-2MiB plugin must NOT degrade unrelated exported menus"
+        );
+
+        // Unbounded dynamic over-2-MiB plugin must degrade safely and flag `conservative_export_protection`.
+        let large_unbounded_plugin = format!(
+            "const spec='../../'+'cfg.cjs';const cfg=require(spec);const table={{'Quit Claude':17}};module.exports={{run(){{return [table[cfg.label]??null,Object.hasOwn(table,cfg.label)]}}}};\n/*{}*/",
+            " ".repeat(2 * 1024 * 1024)
+        );
+        let unbounded_plan = run_case(
+            "budget_exported_large_unbounded_dynamic_require",
+            &[
+                ("package.json", r#"{"type":"commonjs"}"#),
+                ("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#),
+                ("node_modules/reader/package.json", r#"{"main":"z.cjs"}"#),
+                ("node_modules/reader/z.cjs", &large_unbounded_plugin),
+                (
+                    "main.cjs",
+                    r#"const p=require('reader');const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...p.run(),menu.label,menu.title]));"#,
+                ),
+            ],
+            &[],
+            "main.cjs",
+            serde_json::json!([17, true, "New Conversation", "New Conversation"]),
+            serde_json::json!([17, true, "新建对话", "新建对话"]),
+        );
+        assert!(unbounded_plan.conservative_export_protection);
+        assert!(!unbounded_plan.analysis_degradations.is_empty());
+
+        // 6. Round 11 Claude JS regressions: over-2MiB createRequire/helper/method/ESM conditional,
+        //    CJS wrapper `arguments[1]`, `#imports` `?query`/`#hash`, `exports` invalid-first
+        //    fallback array, `module.require` receiver forwarding, `require.resolve({ paths })`,
+        //    explicit `.txt`/`.css`/`.cts`/`README` runtime load edges, and unpacked metadata.
+        mod shared_js_cases {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../tests/fixtures/js_patch_boundaries.rs"
+            ));
+        }
+        shared_js_cases::check_boundaries(
+            "Quit Claude",
+            "New Conversation",
+            |name, files, unpacked, before, after| {
+                run_case(name, files, unpacked, "main.cjs", before, after)
+                    .conservative_export_protection
+            },
+        );
+
+        let pad = " ".repeat(2_097_200);
+        for (case_name, plugin_rel, plugin_body, main_body, expect_conservative) in [
+            (
+                "r11_budget_wrapper_small",
+                "node_modules/plugin/index.cjs",
+                "const load=arguments[1];const cfg=load('../../cfg.cjs');exports.run=()=>{const a={'Quit Claude':17};return [a[cfg.label]??null,Object.hasOwn(a,cfg.label)];};".to_owned(),
+                "const plugin=require('./node_modules/plugin/index.cjs');const view=require('./view.cjs'),local={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...plugin.run(),view.menu.label,view.menu.title,local.label,local.title]));",
+                false,
+            ),
+            (
+                "r11_budget_create_require_large",
+                "node_modules/plugin/index.cjs",
+                format!("const {{createRequire}}=require('node:module');const load=createRequire(__filename);const cfg=load('../../cfg.cjs');exports.run=()=>{{const a={{'Quit Claude':17}};return [a[cfg.label]??null,Object.hasOwn(a,cfg.label)];}};/*{pad}*/"),
+                "const plugin=require('./node_modules/plugin/index.cjs');const view=require('./view.cjs'),local={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...plugin.run(),view.menu.label,view.menu.title,local.label,local.title]));",
+                true,
+            ),
+            (
+                "r11_budget_return_via_helper_large",
+                "node_modules/plugin/index.cjs",
+                format!("const read=require('./helper.cjs');const cfg=read();exports.run=()=>{{const a={{'Quit Claude':17}};return [a[cfg.label]??null,Object.hasOwn(a,cfg.label)];}};/*{pad}*/"),
+                "const plugin=require('./node_modules/plugin/index.cjs');const view=require('./view.cjs'),local={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...plugin.run(),view.menu.label,view.menu.title,local.label,local.title]));",
+                false,
+            ),
+            (
+                "r11_budget_properties_large",
+                "node_modules/plugin/index.cjs",
+                format!("const read=require('./helper_obj.cjs');const cfg=read.pick();exports.run=()=>{{const a={{'Quit Claude':17}};return [a[cfg.label]??null,Object.hasOwn(a,cfg.label)];}};/*{pad}*/"),
+                "const plugin=require('./node_modules/plugin/index.cjs');const view=require('./view.cjs'),local={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...plugin.run(),view.menu.label,view.menu.title,local.label,local.title]));",
+                false,
+            ),
+            (
+                "r11_budget_esm_conditional_large",
+                "node_modules/plugin/index.mjs",
+                format!("import cfg from '#data';export function run(){{const a={{'Quit Claude':17}};return [a[cfg.label]??null,Object.hasOwn(a,cfg.label)];}}/*{pad}*/"),
+                "const plugin=require('./node_modules/plugin/index.mjs');const view=require('./view.cjs'),local={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([...plugin.run(),view.menu.label,view.menu.title,local.label,local.title]));",
+                false,
+            ),
+        ] {
+            let expected_post = if expect_conservative {
+                serde_json::json!([17, true, "New Conversation", "New Conversation", "新建对话", "新建对话"])
+            } else {
+                serde_json::json!([17, true, "新建对话", "新建对话", "新建对话", "新建对话"])
+            };
+            let plan = run_case(
+                case_name,
+                &[
+                    ("package.json", r#"{"type":"commonjs"}"#),
+                    ("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#),
+                    ("view.cjs", r#"exports.menu={label:'New Conversation',title:'New Conversation'};"#),
+                    (
+                        "node_modules/plugin/package.json",
+                        r##"{"type":"commonjs","imports":{"#data":{"import":"./yes.cjs","require":"./no.cjs"}}}"##,
+                    ),
+                    (plugin_rel, &plugin_body),
+                    ("node_modules/plugin/yes.cjs", r#"module.exports=require('../../cfg.cjs');"#),
+                    ("node_modules/plugin/no.cjs", r#"module.exports={label:'unused'};"#),
+                    ("node_modules/plugin/helper.cjs", r#"module.exports=()=>require('../../cfg.cjs');"#),
+                    ("node_modules/plugin/helper_obj.cjs", r#"exports.pick=()=>require('../../cfg.cjs');"#),
+                    ("main.cjs", main_body),
+                ],
+                &[],
+                "main.cjs",
+                serde_json::json!([17, true, "New Conversation", "New Conversation", "New Conversation", "New Conversation"]),
+                expected_post,
+            );
+            assert_eq!(plan.conservative_export_protection, expect_conservative);
+        }
+
+        for (case_name, entry, files, unpacked) in [
+            (
+                "r11_imports_query_and_hash_cjs",
+                "main.cjs",
+                vec![
+                    (
+                        "package.json",
+                        r##"{"type":"commonjs","imports":{"#q":"./cfg.cjs?v=1","#h":"./cfg.cjs#v=1"}}"##,
+                    ),
+                    ("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#),
+                    (
+                        "main.cjs",
+                        r##"const a=require('#q'),b=require('#h');const t={'Quit Claude':17},menu={label:'New Conversation',title:'New Conversation'};const ok=t[a.label]===17&&t[b.label]===17&&Object.hasOwn(t,a.label)&&Object.hasOwn(t,b.label);console.log(JSON.stringify([ok?17:null,ok,menu.label,menu.title]));"##,
+                    ),
+                ],
+                vec![],
+            ),
+            (
+                "r11_imports_query_and_hash_mjs",
+                "main.mjs",
+                vec![
+                    (
+                        "package.json",
+                        r##"{"type":"commonjs","imports":{"#q":"./cfg.cjs?v=1","#h":"./cfg.cjs#v=1"}}"##,
+                    ),
+                    ("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#),
+                    (
+                        "main.mjs",
+                        r##"import a from '#q';import b from '#h';const t={'Quit Claude':17},menu={label:'New Conversation',title:'New Conversation'};const ok=t[a.label]===17&&t[b.label]===17&&Object.hasOwn(t,a.label)&&Object.hasOwn(t,b.label);console.log(JSON.stringify([ok?17:null,ok,menu.label,menu.title]));"##,
+                    ),
+                ],
+                vec![],
+            ),
+            (
+                "r11_exports_invalid_first_fallback_cjs",
+                "main.cjs",
+                vec![
+                    ("package.json", r#"{"type":"commonjs"}"#),
+                    (
+                        "node_modules/pkg/package.json",
+                        r#"{"type":"commonjs","exports":["wrong","./cfg.cjs"]}"#,
+                    ),
+                    (
+                        "node_modules/pkg/cfg.cjs",
+                        r#"module.exports=require('../../cfg.cjs');"#,
+                    ),
+                    (
+                        "node_modules/pkg/index.js",
+                        r#"module.exports={label:'unused'};"#,
+                    ),
+                    ("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#),
+                    (
+                        "main.cjs",
+                        r#"const cfg=require('pkg');const t={'Quit Claude':17},menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([t[cfg.label]??null,Object.hasOwn(t,cfg.label),menu.label,menu.title]));"#,
+                    ),
+                ],
+                vec![],
+            ),
+            (
+                "r11_module_require_receiver_and_resolve_paths",
+                "main.cjs",
+                vec![
+                    ("package.json", r#"{"type":"commonjs"}"#),
+                    ("cfg.cjs", r#"module.exports={label:'unused'};"#),
+                    ("sub/cfg.cjs", r#"module.exports={label:'Quit Claude'};"#),
+                    ("sub/owner.cjs", r#"module.exports=module;"#),
+                    (
+                        "node_modules/pkg/index.js",
+                        r#"module.exports={label:'unused'};"#,
+                    ),
+                    (
+                        "sub/node_modules/pkg/index.js",
+                        r#"module.exports=require('../../cfg.cjs');"#,
+                    ),
+                    (
+                        "main.cjs",
+                        r#"const other=require('./sub/owner.cjs');const c1=other.require('./cfg.cjs');const c2=module.require.call(other,'./cfg.cjs');const c3=module.require.bind(other)('./cfg.cjs');const c4=require(require.resolve('pkg',{paths:[require('node:path').join(__dirname,'sub')]}));const t={'Quit Claude':17},menu={label:'New Conversation',title:'New Conversation'};const ok=[c1,c2,c3,c4].every(c=>t[c.label]===17&&Object.hasOwn(t,c.label));console.log(JSON.stringify([ok?17:null,ok,menu.label,menu.title]));"#,
+                    ),
+                ],
+                vec![],
+            ),
+            (
+                "r11_explicit_non_js_runtime_load_edges",
+                "main.cjs",
+                vec![
+                    ("package.json", r#"{"type":"commonjs"}"#),
+                    ("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#),
+                    (
+                        "reader.txt",
+                        r#"const cfg=require('./cfg.cjs');module.exports=()=>{const a={'Quit Claude':17};return [a[cfg.label]??null,Object.hasOwn(a,cfg.label)];};"#,
+                    ),
+                    (
+                        "reader.css",
+                        r#"const cfg=require('./cfg.cjs');module.exports=()=>{const a={'Quit Claude':17};return [a[cfg.label]??null,Object.hasOwn(a,cfg.label)];};"#,
+                    ),
+                    (
+                        "reader.cts",
+                        r#"const num: number = 17;const cfg=require('./cfg.cjs');module.exports=()=>{const a={'Quit Claude':num};return [a[cfg.label]??null,Object.hasOwn(a,cfg.label)];};"#,
+                    ),
+                    (
+                        "README",
+                        r#"const cfg=require('./cfg.cjs');module.exports=()=>{const a={'Quit Claude':17};return [a[cfg.label]??null,Object.hasOwn(a,cfg.label)];};"#,
+                    ),
+                    (
+                        "main.cjs",
+                        r#"const rs=[require('./reader.txt')(),require('./reader.css')(),require('./reader.cts')(),require('./README')()];const ok=rs.every(r=>r[0]===17&&r[1]===true);const menu={label:'New Conversation',title:'New Conversation'};console.log(JSON.stringify([ok?17:null,ok,menu.label,menu.title]));"#,
+                    ),
+                ],
+                vec![],
+            ),
+            (
+                "r11_unpacked_metadata_preserves_local_menu_label_and_title",
+                "main.cjs",
+                vec![
+                    ("package.json", r#"{"type":"commonjs"}"#),
+                    (
+                        "node_modules/bridge/index.js",
+                        r#"module.exports=require('../../decoy.cjs');"#,
+                    ),
+                    (
+                        "node_modules/bridge/live.cjs",
+                        r#"module.exports=require('../../cfg.cjs');"#,
+                    ),
+                    ("cfg.cjs", r#"module.exports={label:'Quit Claude'};"#),
+                    ("decoy.cjs", r#"module.exports={label:'decoy'};"#),
+                    (
+                        "main.cjs",
+                        r#"const cfg=require('bridge');const t={'Quit Claude':17},menu={label:'New Conversation',title:'New Conversation'};const k=cfg.label;console.log(JSON.stringify([t[k]??null,Object.hasOwn(t,k),menu.label,menu.title]));"#,
+                    ),
+                ],
+                vec![(
+                    "node_modules/bridge/package.json",
+                    r#"{"exports":"./live.cjs"}"#,
+                )],
+            ),
+        ] {
+            run_case(
+                case_name,
+                &files,
+                &unpacked,
+                entry,
+                serde_json::json!([17, true, "New Conversation", "New Conversation"]),
+                serde_json::json!([17, true, "新建对话", "新建对话"]),
+            );
+        }
     }
 }

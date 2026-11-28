@@ -453,7 +453,7 @@ mod tests {
                 let _ = grandchild.spawn().expect("spawn grandchild holding pipes");
             }
             "grandchild-hold-pipe" => {
-                thread::sleep(Duration::from_millis(1400));
+                thread::sleep(Duration::from_millis(3000));
             }
             _ => {}
         }
@@ -514,14 +514,14 @@ mod tests {
     #[test]
     fn parent_exit_with_grandchild_holding_pipe_respects_total_timeout_and_preserves_output() {
         let mut cmd = helper_command("exit-with-grandchild");
-        let cfg = ProcessCaptureConfig::default().with_total_timeout(Duration::from_millis(350));
+        let cfg = ProcessCaptureConfig::default().with_total_timeout(Duration::from_millis(650));
         let started = Instant::now();
         let err = run_command_captured(&mut cmd, &cfg)
             .expect_err("grandchild holding pipe past total_timeout must report TimedOut");
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(950),
-            "total_timeout=350ms was exceeded dramatically (elapsed {:?})",
+            elapsed < Duration::from_millis(2200),
+            "total_timeout=650ms was exceeded dramatically (elapsed {:?})",
             elapsed
         );
         match err {

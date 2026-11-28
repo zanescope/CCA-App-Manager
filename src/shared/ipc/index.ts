@@ -375,11 +375,11 @@ export async function executeUninstallPlan(
   });
 }
 
-export async function getAuditLogs(): Promise<AuditRecord[]> {
+export async function getAuditLogs(privacyMode = false): Promise<AuditRecord[]> {
   if (!isTauriRuntime()) {
     return [];
   }
-  return invoke<AuditRecord[]>("get_audit_logs");
+  return invoke<AuditRecord[]>("get_audit_logs", { privacyMode });
 }
 
 export async function exportAuditLogs(privacyMode: boolean): Promise<string> {

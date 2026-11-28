@@ -33,4 +33,7 @@ jobs:
       - run: npm run build
       - run: npm run test:privacy
       - run: cargo test --workspace
+      - name: Test Antigravity DOM in headless Edge
+        if: runner.os == 'Windows'
+        run: npm run test:dom-edge
       - run: cargo check --workspace

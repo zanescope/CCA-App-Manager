@@ -5,34 +5,152 @@ import { scrubReportEchoedSecret } from "../../shared/privacy";
 
 interface VerificationDependencies {
   onStatus: (message: string) => void;
-  refreshAuditLogs: () => Promise<void>;
+  clearOwnedStatus?: (expectedMessage: string) => void;
+  refreshAuditLogs: (isCurrent: () => boolean) => Promise<void>;
 }
 
 export type VerificationProtocol = "openai" | "anthropic" | "gemini";
 
-export function useVerification({ onStatus: setStatusMessage, refreshAuditLogs }: VerificationDependencies) {
-  const [protocol, setProtocol] = useState<VerificationProtocol>("openai");
-  const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
-  const [apiKey, setApiKey] = useState("");
+/**
+ * Comparison token for re-entered credentials. Clearing the input leaves no raw key in mounted state.
+ */
+function fingerprintCredential(raw: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b) >>> 0;
+  }
+  return `${raw.length}:${h1.toString(16)}:${h2.toString(16)}`;
+}
+
+export function useVerification({
+  onStatus: setStatusMessage,
+  clearOwnedStatus,
+  refreshAuditLogs,
+}: VerificationDependencies) {
+  const [protocol, setProtocolRaw] = useState<VerificationProtocol>("openai");
+  const [baseUrl, setBaseUrlRaw] = useState("https://api.openai.com/v1");
+  const [apiKey, setApiKeyRaw] = useState("");
   const [checking, setChecking] = useState(false);
   const [verifyReport, setVerifyReport] = useState<ModelsCheckReport | null>(null);
+  // Track request sequence, error ownership, and active credential generation digest via
+  // `useState` with a plain object initial value so the hook works identically under both
+  // React 19 and minimal `useState`-only test harnesses without retaining plaintext secrets.
+  const [tracker] = useState<{
+    requestSeq: number;
+    lastVerifyError: string | null;
+    activeKeyDigest: string | null;
+  }>({
+    requestSeq: 0,
+    lastVerifyError: null,
+    activeKeyDigest: null,
+  });
 
-  async function handleVerifyModels() {
-    const requestKey = apiKey;
-    setChecking(true);
-    setVerifyReport(null);
-    try {
-      const rep = await verifyEndpointModels(baseUrl, requestKey, protocol);
-      setVerifyReport(scrubReportEchoedSecret(rep, requestKey));
-      await refreshAuditLogs();
-    } catch (err) {
-      setStatusMessage(formatFailureBanner("接口核验失败", err));
-    } finally {
-      setChecking(false);
+  function publishVerifyError(message: string) {
+    tracker.lastVerifyError = message;
+    setStatusMessage(message);
+  }
+
+  function clearOwnedVerifyError() {
+    const owned = tracker.lastVerifyError;
+    if (owned === null) {
+      return;
+    }
+    tracker.lastVerifyError = null;
+    if (clearOwnedStatus) {
+      clearOwnedStatus(owned);
+    } else {
+      setStatusMessage("");
     }
   }
 
-  return { protocol, setProtocol, baseUrl, setBaseUrl, apiKey, setApiKey, checking, verifyReport, handleVerifyModels };
+  function setProtocol(next: VerificationProtocol) {
+    if (next !== protocol) {
+      tracker.requestSeq += 1;
+      tracker.activeKeyDigest = null;
+      setVerifyReport(null);
+      setChecking(false);
+      clearOwnedVerifyError();
+    }
+    setProtocolRaw(next);
+  }
+
+  function setBaseUrl(next: string) {
+    if (next !== baseUrl) {
+      tracker.requestSeq += 1;
+      tracker.activeKeyDigest = null;
+      setVerifyReport(null);
+      setChecking(false);
+      clearOwnedVerifyError();
+    }
+    setBaseUrlRaw(next);
+  }
+
+  function setApiKey(next: string) {
+    const trimmed = next.trim();
+    if (trimmed !== "") {
+      const nextDigest = fingerprintCredential(next);
+      if (tracker.activeKeyDigest !== null && nextDigest !== tracker.activeKeyDigest) {
+        tracker.requestSeq += 1;
+        tracker.activeKeyDigest = null;
+        setVerifyReport(null);
+        setChecking(false);
+        clearOwnedVerifyError();
+      }
+    }
+    setApiKeyRaw(next);
+  }
+
+  async function handleVerifyModels() {
+    const reqSeq = ++tracker.requestSeq;
+    const requestKey = apiKey;
+    const requestUrl = baseUrl;
+    const requestProtocol = protocol;
+    tracker.activeKeyDigest = fingerprintCredential(requestKey);
+    setChecking(true);
+    setVerifyReport(null);
+    try {
+      const rep = await verifyEndpointModels(requestUrl, requestKey, requestProtocol);
+      if (reqSeq === tracker.requestSeq) {
+        clearOwnedVerifyError();
+        setVerifyReport(scrubReportEchoedSecret(rep, requestKey));
+      }
+    } catch (err) {
+      if (reqSeq === tracker.requestSeq) {
+        publishVerifyError(formatFailureBanner("接口核验失败", err));
+      }
+      return;
+    } finally {
+      if (reqSeq === tracker.requestSeq) {
+        setChecking(false);
+      }
+    }
+
+    // Every successful backend request persisted an audit row, even if its UI context changed.
+    const isCurrent = () => reqSeq === tracker.requestSeq;
+    try {
+      await refreshAuditLogs(isCurrent);
+    } catch (auditErr) {
+      if (isCurrent()) {
+        setStatusMessage(formatFailureBanner("读取审计日志失败", auditErr));
+      }
+    }
+  }
+
+  return {
+    protocol,
+    setProtocol,
+    baseUrl,
+    setBaseUrl,
+    apiKey,
+    setApiKey,
+    checking,
+    verifyReport,
+    handleVerifyModels,
+  };
 }
 
 export type VerificationController = ReturnType<typeof useVerification>;

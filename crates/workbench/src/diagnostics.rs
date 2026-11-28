@@ -9,21 +9,18 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-
 use chrono::Utc;
 use electron_state::{discover_pending_journals_readonly, load_active_backup};
 use serde::{Deserialize, Serialize};
 use tx_engine::AuditRecord;
 
-use crate::audit_store::mask_sensitive;
 use crate::config_health::{
-    inspect_config_health_with_audit_limit, ConfigHealthReport, ConfigHealthStatus,
+    inspect_config_health_with_preloaded_tail, read_bounded_audit_tail_bytes, BoundedAuditTail,
+    ConfigHealthReport, ConfigHealthStatus,
 };
 use crate::coordinator::OperationCoordinator;
 use crate::operation_guard::ActiveOperationSnapshot;
+use crate::redaction::mask_sensitive;
 use crate::signature_registry::SignatureVerifierPolicy;
 
 /// Maximum tail bytes read from `audit.jsonl` when assembling diagnostics (16 KiB).
@@ -225,40 +222,14 @@ fn sanitize_sha_prefix(raw: &str) -> String {
     prefix
 }
 
-/// Read at most the last `MAX_AUDIT_TAIL_BYTES` (16 KiB) of `audit_path` and parse only
-/// allowlisted event metadata (never copying raw paths, URLs, or free-form notes).
-fn read_bounded_audit_tail(audit_path: &Path) -> (usize, bool, Vec<DiagnosticAuditEvent>) {
-    let Ok(mut file) = File::open(audit_path) else {
-        return (0, false, Vec::new());
+/// Parse allowlisted event metadata from a preloaded bounded 16 KiB `audit.jsonl` tail
+/// (never copying raw paths, URLs, or free-form notes).
+fn extract_audit_events_from_tail(
+    tail: &BoundedAuditTail,
+) -> (usize, bool, Vec<DiagnosticAuditEvent>) {
+    let Some(slice) = tail.complete_lines_slice() else {
+        return (tail.bytes_read, tail.truncated, Vec::new());
     };
-    let Ok(meta) = file.metadata() else {
-        return (0, false, Vec::new());
-    };
-    let file_len = meta.len();
-    let truncated = file_len > MAX_AUDIT_TAIL_BYTES as u64;
-    let start_offset = file_len.saturating_sub(MAX_AUDIT_TAIL_BYTES as u64);
-    if file.seek(SeekFrom::Start(start_offset)).is_err() {
-        return (0, truncated, Vec::new());
-    }
-    let mut buf = Vec::with_capacity((file_len - start_offset) as usize);
-    if file
-        .take(MAX_AUDIT_TAIL_BYTES as u64)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return (0, truncated, Vec::new());
-    }
-    let bytes_read = buf.len();
-    let mut slice = buf.as_slice();
-    // If we started mid-file, discard the leading partial line up to the first newline.
-    if truncated {
-        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
-            slice = &slice[nl + 1..];
-        } else {
-            return (bytes_read, truncated, Vec::new());
-        }
-    }
-
     let mut events = Vec::new();
     for line in slice.split(|&b| b == b'\n') {
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -279,7 +250,7 @@ fn read_bounded_audit_tail(audit_path: &Path) -> (usize, bool, Vec<DiagnosticAud
         events = events.split_off(events.len() - MAX_DIAGNOSTIC_AUDIT_EVENTS);
     }
     events.reverse();
-    (bytes_read, truncated, events)
+    (tail.bytes_read, tail.truncated, events)
 }
 
 fn summarize_health_for_diagnostics(report: &ConfigHealthReport) -> Vec<DiagnosticHealthIssue> {
@@ -299,7 +270,9 @@ fn summarize_health_for_diagnostics(report: &ConfigHealthReport) -> Vec<Diagnost
 /// Assemble a strictly privacy-safe, read-only diagnostic snapshot containing zero raw paths,
 /// zero usernames, zero API keys, and zero user chat content.
 pub fn collect_diagnostics(coordinator: &OperationCoordinator) -> DiagnosticReport {
-    let health = inspect_config_health_with_audit_limit(coordinator, Some(MAX_AUDIT_TAIL_BYTES));
+    let preloaded_tail =
+        read_bounded_audit_tail_bytes(coordinator.audit_store.log_path(), MAX_AUDIT_TAIL_BYTES);
+    let health = inspect_config_health_with_preloaded_tail(coordinator, Some(&preloaded_tail));
 
     let mut scanned_roots = Vec::new();
     for root in coordinator
@@ -342,8 +315,10 @@ pub fn collect_diagnostics(coordinator: &OperationCoordinator) -> DiagnosticRepo
         })
         .collect();
 
-    let (audit_tail_bytes_read, audit_tail_truncated, recent_audit_events) =
-        read_bounded_audit_tail(coordinator.audit_store.log_path());
+    let (audit_tail_bytes_read, audit_tail_truncated, recent_audit_events) = match &preloaded_tail {
+        Ok(Some(tail)) => extract_audit_events_from_tail(tail),
+        _ => (0, false, Vec::new()),
+    };
 
     let signature_policy = match coordinator.signature_verifiers.policy() {
         SignatureVerifierPolicy::Production => "production",
@@ -579,6 +554,77 @@ mod tests {
             assert!(
                 !json.contains(forbidden),
                 "diagnostics leaked forbidden string '{forbidden}':\n{json}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diagnostics_exact_16384_byte_tail_boundary_keeps_complete_last_line_and_drops_truncated_16385(
+    ) {
+        let base = std::env::temp_dir().join(format!(
+            "cca_diagnostics_tail_boundary_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let make_line_of_len = |target_len: usize| -> String {
+            let mut rec = AuditRecord {
+                timestamp: "2026-11-27T10:00:00Z".into(),
+                app: "codex".into(),
+                action: "localize".into(),
+                root_id: Some("root-tail".into()),
+                tx_id: Some("tx-tail-boundary".into()),
+                target_path: "/tmp/app.asar".into(),
+                before_sha256: None,
+                after_sha256: None,
+                backup_path: None,
+                files: vec![],
+                note: String::new(),
+            };
+            let base_len = serde_json::to_string(&rec).unwrap().len() + 1;
+            assert!(target_len > base_len);
+            rec.note = "x".repeat(target_len - base_len);
+            let mut line = serde_json::to_string(&rec).unwrap();
+            line.push('\n');
+            assert_eq!(line.len(), target_len);
+            line
+        };
+
+        let history_line = make_line_of_len(512);
+        for (last_len, expected_count) in [(16_383usize, 1usize), (16_384, 1), (16_385, 0)] {
+            let case_dir = base.join(format!("case-{last_len}"));
+            fs::create_dir_all(&case_dir).unwrap();
+            let audit_path = case_dir.join("audit.jsonl");
+            let mut content = history_line.clone();
+            content.push_str(&make_line_of_len(last_len));
+            fs::write(&audit_path, content).unwrap();
+
+            let shared = SharedStateRoot::with_base_dir(case_dir.join("shared"));
+            let coord = OperationCoordinator::new(
+                shared,
+                PathGuard::empty(),
+                AuditStore::open(audit_path),
+                "community",
+            );
+            let report = collect_diagnostics(&coord);
+            assert!(report.audit_tail_truncated);
+            assert_eq!(report.audit_tail_bytes_read, MAX_AUDIT_TAIL_BYTES);
+            assert_eq!(
+                report.recent_audit_events.len(),
+                expected_count,
+                "last_len={last_len} should produce {expected_count} recent events"
+            );
+            assert!(
+                !report
+                    .health_issues
+                    .iter()
+                    .any(|i| i.code == "corrupt_audit_log"),
+                "valid line of {last_len} bytes must not raise false corrupt_audit_log: {:?}",
+                report.health_issues
             );
         }
 

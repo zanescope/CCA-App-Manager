@@ -1,0 +1,587 @@
+{
+  "description": "Cross-language golden fixture for CCA-App-Manager privacy redaction (shared by Rust workbench::redaction, AuditStore::list_with_privacy/export_json, Tauri IPC m24_ipc, and TS src/shared/privacy.ts + AuditLogPanel + useAuditLogs).",
+  "cases": [
+    {
+      "id": "turkish_dotted_i_query_token",
+      "input": "İstanbul response ?token=FICTITIOUS_SECRET",
+      "expectedRust": "İstanbul response ?token=***",
+      "expectedTs": "İstanbul response ?token=***",
+      "forbidden": ["FICTITIOUS_SECRET"]
+    },
+    {
+      "id": "turkish_dotted_i_bearer_token",
+      "input": "İstanbul Authorization: Bearer FICTITIOUS_BEARER_99",
+      "expectedRust": "İstanbul Authorization: Bearer ***",
+      "expectedTs": "İstanbul Authorization: Bearer ***",
+      "forbidden": ["FICTITIOUS_BEARER_99"]
+    },
+    {
+      "id": "comma_single_quote_token_suffix",
+      "input": "standalone ?token=abc,'FICTITIOUS_SUFFIX",
+      "expectedRust": "standalone ?token=***",
+      "expectedTs": "standalone ?token=***",
+      "forbidden": ["FICTITIOUS_SUFFIX"]
+    },
+    {
+      "id": "url_comma_single_quote_token_suffix",
+      "input": "https://service.example/v1?token=abc,'FICTITIOUS_SUFFIX",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["service.example", "FICTITIOUS_SUFFIX"]
+    },
+    {
+      "id": "single_quoted_token_with_inner_comma_and_quote",
+      "input": "error for '?token=abc,'FICTITIOUS_SUFFIX', retry",
+      "expectedRust": "error for '?token=***', retry",
+      "expectedTs": "error for '?token=***', retry",
+      "forbidden": ["FICTITIOUS_SUFFIX"],
+      "mustContain": ["', retry"]
+    },
+    {
+      "id": "comma_paren_token_suffix",
+      "input": "standalone ?token=abc,)FICTITIOUS_SUFFIX",
+      "expectedRust": "standalone ?token=***",
+      "expectedTs": "standalone ?token=***",
+      "forbidden": ["FICTITIOUS_SUFFIX"]
+    },
+    {
+      "id": "ideographic_dot_in_password",
+      "input": "https://user:pass。FICTITIOUS_PW@secret.example/v1",
+      "expectedRust": "https://***/v1",
+      "expectedTs": "https://***",
+      "forbidden": ["pass", "FICTITIOUS_PW", "secret.example"]
+    },
+    {
+      "id": "ideographic_dot_cjk_in_password",
+      "input": "https://user:pass。中文密码@secret.example/v1",
+      "expectedRust": "https://***/v1",
+      "expectedTs": "https://***",
+      "forbidden": ["pass", "中文密码", "secret.example"]
+    },
+    {
+      "id": "ideographic_dot_in_domain",
+      "input": "https://sub。secret.example/v1",
+      "expectedRust": "https://***/v1",
+      "expectedTs": "https://***",
+      "forbidden": ["sub", "secret.example"]
+    },
+    {
+      "id": "ideographic_dot_cjk_in_domain",
+      "input": "https://sub。秘密.example/v1",
+      "expectedRust": "https://***/v1",
+      "expectedTs": "https://***",
+      "forbidden": ["sub", "秘密", "example"]
+    },
+    {
+      "id": "fullwidth_dot_in_domain",
+      "input": "https://sub．secret.example/v1",
+      "expectedRust": "https://***/v1",
+      "expectedTs": "https://***",
+      "forbidden": ["sub", "secret.example"]
+    },
+    {
+      "id": "halfwidth_dot_in_domain",
+      "input": "https://sub｡secret.example/v1",
+      "expectedRust": "https://***/v1",
+      "expectedTs": "https://***",
+      "forbidden": ["sub", "secret.example"]
+    },
+    {
+      "id": "ideographic_dot_in_query_token",
+      "input": "https://service.example/v1?token=abc。FICTITIOUS_SUFFIX",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["service.example", "FICTITIOUS_SUFFIX"]
+    },
+    {
+      "id": "ideographic_dot_cjk_marker_in_url_query",
+      "input": "https://service.example/v1?token=abc。秘密MARKER",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["service.example", "秘密", "MARKER"]
+    },
+    {
+      "id": "standalone_ideographic_dot_in_query_token",
+      "input": "standalone ?token=abc。FICTITIOUS_SUFFIX",
+      "expectedRust": "standalone ?token=***",
+      "expectedTs": "standalone ?token=***",
+      "forbidden": ["FICTITIOUS_SUFFIX"]
+    },
+    {
+      "id": "standalone_ideographic_dot_cjk_marker_in_query_token",
+      "input": "standalone ?token=abc。秘密MARKER",
+      "expectedRust": "standalone ?token=***",
+      "expectedTs": "standalone ?token=***",
+      "forbidden": ["秘密", "MARKER"]
+    },
+    {
+      "id": "standalone_ideographic_dot_cjk_before_amp",
+      "input": "standalone ?token=abc。秘密&ok=1",
+      "expectedRust": "standalone ?token=***&ok=1",
+      "expectedTs": "standalone ?token=***&ok=1",
+      "forbidden": ["秘密"],
+      "mustContain": ["&ok=1"]
+    },
+    {
+      "id": "url_query_pure_cjk_tail_at_eof",
+      "input": "https://service.example/v1?token=abc。测试密钥",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["service.example", "abc", "测试密钥"]
+    },
+    {
+      "id": "url_query_pure_cjk_tail_before_whitespace",
+      "input": "https://service.example/v1?token=abc。测试密钥 请重试",
+      "expectedRust": "https://***/v1?*** 请重试",
+      "expectedTs": "https://*** 请重试",
+      "forbidden": ["service.example", "abc", "测试密钥"],
+      "mustContain": [" 请重试"]
+    },
+    {
+      "id": "url_query_punct_then_cjk_tail_at_eof",
+      "input": "https://service.example/v1?token=abc,'。测试密钥",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["service.example", "abc", "测试密钥"]
+    },
+    {
+      "id": "standalone_query_pure_cjk_tail_at_eof",
+      "input": "standalone ?token=abc。测试密钥",
+      "expectedRust": "standalone ?token=***",
+      "expectedTs": "standalone ?token=***",
+      "forbidden": ["abc", "测试密钥"]
+    },
+    {
+      "id": "standalone_query_pure_cjk_tail_before_whitespace",
+      "input": "standalone ?token=abc。测试密钥 请重试",
+      "expectedRust": "standalone ?token=*** 请重试",
+      "expectedTs": "standalone ?token=*** 请重试",
+      "forbidden": ["abc", "测试密钥"],
+      "mustContain": [" 请重试"]
+    },
+    {
+      "id": "bearer_pure_cjk_tail_before_whitespace",
+      "input": "Authorization: Bearer abc。测试密钥 retry",
+      "expectedRust": "Authorization: Bearer *** retry",
+      "expectedTs": "Authorization: Bearer *** retry",
+      "forbidden": ["abc", "测试密钥"],
+      "mustContain": [" retry"]
+    },
+    {
+      "id": "standalone_token_glued_cjk_after_dot_fails_closed",
+      "input": "核验失败 ?token=abc。紧邻正文",
+      "expectedRust": "核验失败 ?token=***",
+      "expectedTs": "核验失败 ?token=***",
+      "forbidden": ["abc", "紧邻正文"]
+    },
+    {
+      "id": "standalone_token_trailing_period_before_space_preserved",
+      "input": "核验失败 ?token=abc。 请重试",
+      "expectedRust": "核验失败 ?token=***。 请重试",
+      "expectedTs": "核验失败 ?token=***。 请重试",
+      "forbidden": ["abc"],
+      "mustContain": ["。 请重试"]
+    },
+    {
+      "id": "url_query_fullwidth_comma_cjk_tail_at_eof",
+      "input": "https://service.example/v1?token=abc，测试密钥",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["service.example", "abc", "测试密钥"]
+    },
+    {
+      "id": "url_query_fullwidth_comma_cjk_tail_before_whitespace",
+      "input": "https://service.example/v1?token=abc，测试密钥 请重试",
+      "expectedRust": "https://***/v1?*** 请重试",
+      "expectedTs": "https://*** 请重试",
+      "forbidden": ["service.example", "abc", "测试密钥"],
+      "mustContain": [" 请重试"]
+    },
+    {
+      "id": "url_query_fullwidth_semicolon_cjk_tail_at_eof",
+      "input": "https://service.example/v1?token=abc；测试密钥",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["service.example", "abc", "测试密钥"]
+    },
+    {
+      "id": "standalone_query_fullwidth_comma_before_amp",
+      "input": "standalone ?token=abc，测试密钥&ok=1",
+      "expectedRust": "standalone ?token=***&ok=1",
+      "expectedTs": "standalone ?token=***&ok=1",
+      "forbidden": ["abc", "测试密钥"],
+      "mustContain": ["&ok=1"]
+    },
+    {
+      "id": "standalone_query_fullwidth_semicolon_before_whitespace",
+      "input": "standalone ?token=abc；测试密钥 请重试",
+      "expectedRust": "standalone ?token=*** 请重试",
+      "expectedTs": "standalone ?token=*** 请重试",
+      "forbidden": ["abc", "测试密钥"],
+      "mustContain": [" 请重试"]
+    },
+    {
+      "id": "standalone_query_lenticular_brackets_at_eof",
+      "input": "standalone ?token=abc【测试密钥】",
+      "expectedRust": "standalone ?token=***",
+      "expectedTs": "standalone ?token=***",
+      "forbidden": ["abc", "测试密钥"]
+    },
+    {
+      "id": "url_query_lenticular_brackets_at_eof",
+      "input": "https://service.example/v1?token=abc【测试密钥】",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["service.example", "abc", "测试密钥"]
+    },
+    {
+      "id": "url_query_lenticular_brackets_before_whitespace",
+      "input": "https://service.example/v1?token=abc【测试密钥】 请重试",
+      "expectedRust": "https://***/v1?*** 请重试",
+      "expectedTs": "https://*** 请重试",
+      "forbidden": ["service.example", "abc", "测试密钥"],
+      "mustContain": [" 请重试"]
+    },
+    {
+      "id": "url_query_unmatched_closing_lenticular_bracket_fails_closed",
+      "input": "https://service.example/v1?token=abc】测试密钥",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["service.example", "abc", "测试密钥"]
+    },
+    {
+      "id": "outer_fullwidth_paren_wrapper_around_url_preserved",
+      "input": "接口返回 HTTP 302 重定向（目标：https://evil.example.test/auth?token=abc123&key=xyz），已拦截跳转。",
+      "expectedRust": "接口返回 HTTP 302 重定向（目标：https://***/auth?***），已拦截跳转。",
+      "expectedTs": "接口返回 HTTP 302 重定向（目标：https://***），已拦截跳转。",
+      "forbidden": ["evil.example.test", "abc123", "xyz"],
+      "mustContain": ["），已拦截跳转。"]
+    },
+    {
+      "id": "outer_lenticular_wrapper_with_nested_inner_lenticular_secret",
+      "input": "【日志：https://service.example/v1?token=abc【内嵌密钥】】，请检查",
+      "expectedRust": "【日志：https://***/v1?***】，请检查",
+      "expectedTs": "【日志：https://***】，请检查",
+      "forbidden": ["service.example", "abc", "内嵌密钥"],
+      "mustContain": ["】，请检查"]
+    },
+    {
+      "id": "outer_lenticular_wrapper_with_inner_comma_and_trailing_secret",
+      "input": "【日志：https://service.example/v1?token=abc【x，】内部密钥】，结束",
+      "expectedRust": "【日志：https://***/v1?***】，结束",
+      "expectedTs": "【日志：https://***】，结束",
+      "forbidden": ["service.example", "abc", "内部密钥"],
+      "mustContain": ["】，结束"]
+    },
+    {
+      "id": "outer_lenticular_wrapper_with_triple_nested_inner_comma_secret",
+      "input": "【日志：https://service.example/v1?token=abc【【嵌套，】x，】内部密钥】，结束",
+      "expectedRust": "【日志：https://***/v1?***】，结束",
+      "expectedTs": "【日志：https://***】，结束",
+      "forbidden": ["service.example", "abc", "嵌套", "内部密钥"],
+      "mustContain": ["】，结束"]
+    },
+    {
+      "id": "outer_lenticular_wrapper_with_inner_curly_braces_comma_and_trailing_secret",
+      "input": "【日志：https://service.example/v1?token=abc【x{内部密钥}，】尾部密钥】，结束",
+      "expectedRust": "【日志：https://***/v1?***】，结束",
+      "expectedTs": "【日志：https://***】，结束",
+      "forbidden": ["service.example", "abc", "内部密钥", "尾部密钥"],
+      "mustContain": ["】，结束"]
+    },
+    {
+      "id": "outer_curly_wrapper_with_inner_curly_secret_preserved",
+      "input": "{url: https://service.example/v1?token=abc{内嵌密钥}}, rest",
+      "expectedRust": "{url: https://***/v1?***}, rest",
+      "expectedTs": "{url: https://***}, rest",
+      "forbidden": ["service.example", "abc", "内嵌密钥"],
+      "mustContain": ["}, rest"]
+    },
+    {
+      "id": "standalone_mixed_ascii_single_idna_domain",
+      "input": "https://api.service。客户专域",
+      "expectedRust": "https://***",
+      "expectedTs": "https://***",
+      "forbidden": ["api.service", "客户专域"]
+    },
+    {
+      "id": "double_quoted_single_idna_domain_in_prose",
+      "input": "请求地址=\"https://api.service。客户专域\"，结束",
+      "expectedRust": "请求地址=\"https://***\"，结束",
+      "expectedTs": "请求地址=\"https://***\"，结束",
+      "forbidden": ["api.service", "客户专域"],
+      "mustContain": ["\"，结束"]
+    },
+    {
+      "id": "single_quoted_single_idna_domain_in_prose",
+      "input": "请求地址='https://api.service。客户专域'，结束",
+      "expectedRust": "请求地址='https://***'，结束",
+      "expectedTs": "请求地址='https://***'，结束",
+      "forbidden": ["api.service", "客户专域"],
+      "mustContain": ["'，结束"]
+    },
+    {
+      "id": "lenticular_delimited_single_idna_domain_in_prose",
+      "input": "请求地址=【https://api.service。客户专域】，结束",
+      "expectedRust": "请求地址=【https://***】，结束",
+      "expectedTs": "请求地址=【https://***】，结束",
+      "forbidden": ["api.service", "客户专域"],
+      "mustContain": ["】，结束"]
+    },
+    {
+      "id": "chinese_curly_double_quoted_single_idna_domain_in_prose",
+      "input": "请求地址=“https://api.service。示例租户”，结束",
+      "expectedRust": "请求地址=“https://***”，结束",
+      "expectedTs": "请求地址=“https://***”，结束",
+      "forbidden": ["api.service", "示例租户"],
+      "mustContain": ["”，结束"]
+    },
+    {
+      "id": "chinese_curly_single_quoted_single_idna_domain_in_prose",
+      "input": "请求地址=‘https://api.service。示例租户’，结束",
+      "expectedRust": "请求地址=‘https://***’，结束",
+      "expectedTs": "请求地址=‘https://***’，结束",
+      "forbidden": ["api.service", "示例租户"],
+      "mustContain": ["’，结束"]
+    },
+    {
+      "id": "chinese_curly_single_quoted_followed_directly_by_cjk",
+      "input": "地址‘https://test.example。示例租户’已停用。",
+      "expectedRust": "地址‘https://***’已停用。",
+      "expectedTs": "地址‘https://***’已停用。",
+      "forbidden": ["test.example", "示例租户"],
+      "mustContain": ["’已停用。"]
+    },
+    {
+      "id": "ascii_single_quoted_surrounded_directly_by_cjk",
+      "input": "地址'https://test.example。示例租户'已停用。",
+      "expectedRust": "地址'https://***'已停用。",
+      "expectedTs": "地址'https://***'已停用。",
+      "forbidden": ["test.example", "示例租户"],
+      "mustContain": ["'已停用。"]
+    },
+    {
+      "id": "curly_single_quoted_non_ascii_inner_apostrophe_followed_by_cjk",
+      "input": "地址‘https://test.example/search?q=d’été’已停用。",
+      "expectedRust": "地址‘https://***/search?***’已停用。",
+      "expectedTs": "地址‘https://***’已停用。",
+      "forbidden": ["test.example", "été", "d’été"],
+      "mustContain": ["’已停用。"]
+    },
+    {
+      "id": "curly_single_quoted_non_ascii_inner_apostrophe_at_eof",
+      "input": "‘https://test.example/search?q=d’été’",
+      "expectedRust": "‘https://***/search?***’",
+      "expectedTs": "‘https://***’",
+      "forbidden": ["test.example", "été", "d’été"]
+    },
+    {
+      "id": "curly_single_quoted_ascii_inner_apostrophe_control",
+      "input": "‘https://test.example/search?q=d’hiver’",
+      "expectedRust": "‘https://***/search?***’",
+      "expectedTs": "‘https://***’",
+      "forbidden": ["test.example", "hiver", "d’hiver"]
+    },
+    {
+      "id": "curly_double_quoted_non_ascii_inner_apostrophe_control",
+      "input": "“https://test.example/search?q=d’été”",
+      "expectedRust": "“https://***/search?***”",
+      "expectedTs": "“https://***”",
+      "forbidden": ["test.example", "été", "d’été"]
+    },
+    {
+      "id": "curly_single_quoted_prefixed_non_ascii_inner_apostrophe_followed_by_cjk",
+      "input": "‘错误：https://test.example/search?q=d’été’已停用。",
+      "expectedRust": "‘错误：https://***/search?***’已停用。",
+      "expectedTs": "‘错误：https://***’已停用。",
+      "forbidden": ["test.example", "été", "d’été"],
+      "mustContain": ["’已停用。"]
+    },
+    {
+      "id": "ascii_single_quoted_non_ascii_inner_apostrophe_followed_by_cjk",
+      "input": "地址'https://test.example/search?q=d'été'已停用。",
+      "expectedRust": "地址'https://***/search?***'已停用。",
+      "expectedTs": "地址'https://***'已停用。",
+      "forbidden": ["test.example", "été", "d'été"],
+      "mustContain": ["'已停用。"]
+    },
+    {
+      "id": "ascii_single_quoted_percent_encoded_inner_apostrophe_followed_by_cjk",
+      "input": "地址'https://test.example/search?q=d'%C3%A9t%C3%A9'已停用。",
+      "expectedRust": "地址'https://***/search?***'已停用。",
+      "expectedTs": "地址'https://***'已停用。",
+      "forbidden": ["test.example", "%C3%A9t%C3%A9", "C3", "A9"],
+      "mustContain": ["'已停用。"]
+    },
+    {
+      "id": "ascii_single_quoted_percent_encoded_inner_apostrophe_at_eof",
+      "input": "'https://test.example/search?q=d'%C3%A9t%C3%A9'",
+      "expectedRust": "'https://***/search?***'",
+      "expectedTs": "'https://***'",
+      "forbidden": ["test.example", "%C3%A9t%C3%A9", "C3", "A9"]
+    },
+    {
+      "id": "curly_single_quoted_percent_encoded_inner_apostrophe_followed_by_cjk",
+      "input": "地址‘https://test.example/search?q=d’%C3%A9t%C3%A9’已停用。",
+      "expectedRust": "地址‘https://***/search?***’已停用。",
+      "expectedTs": "地址‘https://***’已停用。",
+      "forbidden": ["test.example", "%C3%A9t%C3%A9", "C3", "A9"],
+      "mustContain": ["’已停用。"]
+    },
+    {
+      "id": "ascii_single_quoted_amp_after_inner_apostrophe_query_secret",
+      "input": "'https://test.example/search?q=a'&token=FICTITIOUS_AMP_SECRET'",
+      "expectedRust": "'https://***/search?***'",
+      "expectedTs": "'https://***'",
+      "forbidden": ["test.example", "FICTITIOUS_AMP_SECRET"]
+    },
+    {
+      "id": "chinese_curly_double_quoted_prefixed_nested_secret_preserved",
+      "input": "“日志：https://service.example/v1?token=abc【x{内部密钥}，】尾部密钥”，结束",
+      "expectedRust": "“日志：https://***/v1?***”，结束",
+      "expectedTs": "“日志：https://***”，结束",
+      "forbidden": ["service.example", "abc", "内部密钥", "尾部密钥"],
+      "mustContain": ["”，结束"]
+    },
+    {
+      "id": "standalone_url_path_with_sk_and_aiza_tokens_redacted",
+      "input": "https://api.example.com/v1/sk-testsecret123456/AIzaSyFakeSecret999",
+      "expectedRust": "https://***/v1/***/***",
+      "expectedTs": "https://***",
+      "forbidden": ["api.example.com", "sk-testsecret123456", "AIzaSyFakeSecret999"]
+    },
+    {
+      "id": "mixed_ascii_and_idna_multi_label_domain_with_path",
+      "input": "https://api.service。客户专域。中国/v1",
+      "expectedRust": "https://***/v1",
+      "expectedTs": "https://***",
+      "forbidden": ["api.service", "客户专域", "中国"]
+    },
+    {
+      "id": "mixed_ascii_and_idna_multi_label_domain_with_path_and_bracket_query",
+      "input": "https://api.service。客户专域。中国/v1?token=abc【测试密钥】",
+      "expectedRust": "https://***/v1?***",
+      "expectedTs": "https://***",
+      "forbidden": ["api.service", "客户专域", "中国", "abc", "测试密钥"]
+    },
+    {
+      "id": "mixed_ascii_and_idna_multi_label_domain_bare",
+      "input": "无法连接 https://api.service。客户专域。中国，请重试",
+      "expectedRust": "无法连接 https://***，请重试",
+      "expectedTs": "无法连接 https://***，请重试",
+      "forbidden": ["api.service", "客户专域", "中国"],
+      "mustContain": ["，请重试"]
+    },
+    {
+      "id": "chinese_sentence_period_with_trailing_period_preserved",
+      "input": "无法打开 https://api.example.com。请重试。",
+      "expectedRust": "无法打开 https://***。请重试。",
+      "expectedTs": "无法打开 https://***。请重试。",
+      "forbidden": ["api.example.com"],
+      "mustContain": ["。请重试。"]
+    },
+    {
+      "id": "bare_idn_domain_multi_label_at_eof",
+      "input": "https://api。客户专域。中国",
+      "expectedRust": "https://***",
+      "expectedTs": "https://***",
+      "forbidden": ["客户专域", "中国"]
+    },
+    {
+      "id": "bare_idn_domain_before_chinese_comma_prose",
+      "input": "无法连接 https://api。客户专域。中国，请重试",
+      "expectedRust": "无法连接 https://***，请重试",
+      "expectedTs": "无法连接 https://***，请重试",
+      "forbidden": ["客户专域", "中国"],
+      "mustContain": ["，请重试"]
+    },
+    {
+      "id": "bare_idn_domain_before_whitespace_prose",
+      "input": "无法连接 https://api。客户专域。中国 请重试",
+      "expectedRust": "无法连接 https://*** 请重试",
+      "expectedTs": "无法连接 https://*** 请重试",
+      "forbidden": ["客户专域", "中国"],
+      "mustContain": [" 请重试"]
+    },
+    {
+      "id": "ascii_host_fullwidth_comma_prose_preserved",
+      "input": "访问 https://api.example.com，请重试",
+      "expectedRust": "访问 https://***，请重试",
+      "expectedTs": "访问 https://***，请重试",
+      "forbidden": ["api.example.com"],
+      "mustContain": ["，请重试"]
+    },
+    {
+      "id": "chinese_sentence_period_after_url_preserved",
+      "input": "无法打开 https://api.example.com/v1。请重试",
+      "expectedRust": "无法打开 https://***/v1。请重试",
+      "expectedTs": "无法打开 https://***。请重试",
+      "forbidden": ["api.example.com"],
+      "mustContain": ["。请重试"]
+    },
+    {
+      "id": "chinese_sentence_period_after_host_preserved",
+      "input": "无法打开 https://api.example.com。请重试",
+      "expectedRust": "无法打开 https://***。请重试",
+      "expectedTs": "无法打开 https://***。请重试",
+      "forbidden": ["api.example.com"],
+      "mustContain": ["。请重试"]
+    },
+    {
+      "id": "quoted_url_json_safe",
+      "input": "GET \"https://service.example/v1\" failed",
+      "expectedRust": "GET \"https://***/v1\" failed",
+      "expectedTs": "GET \"https://***\" failed",
+      "forbidden": ["service.example"]
+    },
+    {
+      "id": "nested_proxy_url_with_comma_token",
+      "input": "https://proxy1.example/v1/http://proxy2.example/v1?token=x,FICTITIOUS_SUFFIX",
+      "expectedRust": "https://***/v1/http://***/v1?***",
+      "expectedTs": "https://***https://***",
+      "forbidden": ["proxy1.example", "proxy2.example", "FICTITIOUS_SUFFIX"]
+    },
+    {
+      "id": "comma_separated_urls_with_userinfo",
+      "input": "https://u:p,w@first.example,https://u2:p2;w2@second.example/v1?token=s2",
+      "expectedRust": "https://***,https://***/v1?***",
+      "expectedTs": "https://***,https://***",
+      "forbidden": ["p,w", "first.example", "p2;w2", "second.example", "s2"]
+    },
+    {
+      "id": "rfc3986_single_quote_password",
+      "input": "https://user:p'w@secret-sq.example/v1",
+      "expectedRust": "https://***/v1",
+      "expectedTs": "https://***",
+      "forbidden": ["user", "p'w", "secret-sq.example"]
+    },
+    {
+      "id": "fullwidth_space_tab_uppercase_http",
+      "input": "C:\\Users\\Test Surname\u3000HTTP://example.test/v1",
+      "expectedRust": "C:\\Users\\***\u3000HTTP://***/v1",
+      "expectedTs": "C:\\Users\\***\u3000https://***",
+      "forbidden": ["Test", "Surname", "example.test"]
+    },
+    {
+      "id": "windows_apostrophe_username_and_api_keys",
+      "input": "C:\\Users\\John O'Connor\\AppData Authorization: Bearer jwt_tok_123 sk-live-secret-987654 AIzaSyFakeSecretKey999999",
+      "expectedRust": "C:\\Users\\***\\AppData Authorization: Bearer *** *** ***",
+      "expectedTs": "C:\\Users\\***\\AppData Authorization: Bearer *** *** ***",
+      "forbidden": ["John", "Connor", "jwt_tok_123", "sk-live-secret-987654", "AIzaSyFakeSecretKey999999"]
+    },
+    {
+      "id": "unix_comma_username_path",
+      "input": "/Users/Doe, Jane/work/app.asar",
+      "expectedRust": "/Users/***/work/app.asar",
+      "expectedTs": "/Users/***/work/app.asar",
+      "forbidden": ["Doe", "Jane"]
+    },
+    {
+      "id": "windows_curly_apostrophe_username_path",
+      "input": "C:\\Users\\O’Connor\\AppData\\Local\\Codex\\app.asar",
+      "expectedRust": "C:\\Users\\***\\AppData\\Local\\Codex\\app.asar",
+      "expectedTs": "C:\\Users\\***\\AppData\\Local\\Codex\\app.asar",
+      "forbidden": ["O’Connor", "Connor"]
+    }
+  ]
+}

@@ -18,29 +18,68 @@ use crate::coordinator::OperationCoordinator;
 
 const MAX_SHARED_STATE_DIRS_SCAN: usize = 64;
 
-fn validate_audit_tail_readonly(audit_path: &Path, max_tail_bytes: usize) -> Result<(), String> {
+pub(crate) struct BoundedAuditTail {
+    pub bytes_read: usize,
+    pub truncated: bool,
+    pub starts_on_line_boundary: bool,
+    pub buf: Vec<u8>,
+}
+
+impl BoundedAuditTail {
+    pub(crate) fn complete_lines_slice(&self) -> Option<&[u8]> {
+        if !self.truncated || self.starts_on_line_boundary {
+            return Some(self.buf.as_slice());
+        }
+        self.buf
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|nl| &self.buf[nl + 1..])
+    }
+}
+
+/// Read at most the last `max_tail_bytes` bytes of `audit_path` while inspecting the single
+/// preceding byte when `start_offset > 0` so a complete trailing line of exact length
+/// `max_tail_bytes` (including `\n`) is accepted without misclassifying it as mid-line!
+pub(crate) fn read_bounded_audit_tail_bytes(
+    audit_path: &Path,
+    max_tail_bytes: usize,
+) -> Result<Option<BoundedAuditTail>, String> {
     let mut file = match File::open(audit_path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     let truncated = file_len > max_tail_bytes as u64;
     let start_offset = file_len.saturating_sub(max_tail_bytes as u64);
+    let starts_on_line_boundary = if start_offset == 0 {
+        true
+    } else {
+        file.seek(SeekFrom::Start(start_offset - 1))
+            .map_err(|e| e.to_string())?;
+        let mut prev = [0u8; 1];
+        file.read_exact(&mut prev).map_err(|e| e.to_string())?;
+        prev[0] == b'\n'
+    };
     file.seek(SeekFrom::Start(start_offset))
         .map_err(|e| e.to_string())?;
     let mut buf = Vec::with_capacity((file_len - start_offset) as usize);
     file.take(max_tail_bytes as u64)
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
-    let mut slice = buf.as_slice();
-    if truncated {
-        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
-            slice = &slice[nl + 1..];
-        } else {
-            return Ok(());
-        }
-    }
+    let bytes_read = buf.len();
+    Ok(Some(BoundedAuditTail {
+        bytes_read,
+        truncated,
+        starts_on_line_boundary,
+        buf,
+    }))
+}
+
+pub(crate) fn validate_audit_tail_slice(tail: &BoundedAuditTail) -> Result<(), String> {
+    let Some(slice) = tail.complete_lines_slice() else {
+        return Ok(());
+    };
     let lines: Vec<&[u8]> = slice.split(|&b| b == b'\n').collect();
     let last_idx = lines.len().saturating_sub(1);
     let ends_with_newline = slice.ends_with(b"\n");
@@ -254,6 +293,17 @@ pub fn inspect_config_health_with_audit_limit(
     coordinator: &OperationCoordinator,
     max_audit_tail_bytes: Option<usize>,
 ) -> ConfigHealthReport {
+    let preloaded_tail = max_audit_tail_bytes
+        .map(|limit| read_bounded_audit_tail_bytes(coordinator.audit_store.log_path(), limit));
+    inspect_config_health_with_preloaded_tail(coordinator, preloaded_tail.as_ref())
+}
+
+/// Share a single bounded `audit.jsonl` tail read between health inspection and diagnostics event
+/// extraction so both observe the exact same snapshot and pay at most one 16 KiB I/O read.
+pub(crate) fn inspect_config_health_with_preloaded_tail(
+    coordinator: &OperationCoordinator,
+    preloaded_tail: Option<&Result<Option<BoundedAuditTail>, String>>,
+) -> ConfigHealthReport {
     let mut issues = Vec::new();
     let mut pending_transactions = Vec::new();
 
@@ -290,8 +340,10 @@ pub fn inspect_config_health_with_audit_limit(
     }
 
     // 3. Check persistent audit ledger (`audit.jsonl`) — bounded to tail when requested.
-    let audit_check = match max_audit_tail_bytes {
-        Some(limit) => validate_audit_tail_readonly(coordinator.audit_store.log_path(), limit),
+    let audit_check = match preloaded_tail {
+        Some(Ok(Some(tail))) => validate_audit_tail_slice(tail),
+        Some(Ok(None)) => Ok(()),
+        Some(Err(err)) => Err(err.clone()),
         None => coordinator.audit_store.list().map(|_| ()),
     };
     if let Err(err) = audit_check {

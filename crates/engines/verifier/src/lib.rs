@@ -192,7 +192,60 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Strip userinfo, query parameters, fragments, and any echoed API key from a redirect Location.
+fn whatwg_path_segment_encode(secret: &str) -> Option<String> {
+    let mut url = Url::parse("https://placeholder.invalid/p").ok()?;
+    url.path_segments_mut().ok()?.push(secret);
+    url.path_segments()
+        .and_then(|mut s| s.next_back())
+        .map(str::to_owned)
+}
+
+fn percent_encode_secret_rfc3986(secret: &str) -> String {
+    let mut encoded = String::with_capacity(secret.len());
+    for &b in secret.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    encoded
+}
+
+fn scrub_secret_variants(text: &str, secret: &str) -> String {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    let mut variants = vec![secret.to_string()];
+    let pct = percent_encode_secret_rfc3986(secret);
+    if !variants.contains(&pct) {
+        variants.push(pct.clone());
+    }
+    let pct_lower = pct.to_ascii_lowercase();
+    if !variants.contains(&pct_lower) {
+        variants.push(pct_lower);
+    }
+    if let Some(whatwg) = whatwg_path_segment_encode(secret) {
+        if !variants.contains(&whatwg) {
+            variants.push(whatwg.clone());
+        }
+        let wl = whatwg.to_ascii_lowercase();
+        if !variants.contains(&wl) {
+            variants.push(wl);
+        }
+    }
+    let mut out = text.to_string();
+    for v in variants {
+        if v.len() >= 3 && out.contains(&v) {
+            out = out.replace(&v, "***");
+        }
+    }
+    out
+}
+
+/// Strip userinfo, query parameters, fragments, and any echoed API key (raw, RFC 3986, or
+/// WHATWG path-segment encoded) from a redirect Location.
 fn sanitize_location_for_display(raw_location: &str, base: &Url, secret: &str) -> String {
     let candidate = if let Ok(mut parsed) = base.join(raw_location.trim()) {
         let _ = parsed.set_username("");
@@ -208,12 +261,22 @@ fn sanitize_location_for_display(raw_location: &str, base: &Url, secret: &str) -
             .unwrap_or("")
             .to_string()
     };
-    let scrubbed = if !secret.is_empty() {
-        candidate.replace(secret, "***")
-    } else {
-        candidate
-    };
+    let scrubbed = scrub_secret_variants(&candidate, secret);
     truncate_chars(&scrubbed, 160)
+}
+
+fn sanitize_content_type_essence(raw: &str) -> Option<String> {
+    let essence = raw.split(';').next()?.trim().to_ascii_lowercase();
+    if essence.is_empty()
+        || essence.len() > 128
+        || !essence.contains('/')
+        || essence
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b';'))
+    {
+        return None;
+    }
+    Some(essence)
 }
 
 /// Scrub the active API key and strip query/fragment/userinfo from any embedded URLs
@@ -379,7 +442,7 @@ pub async fn verify_models_zero_cost_with_redirect_mode(
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+        .and_then(sanitize_content_type_essence);
 
     if status.is_redirection() {
         let loc_display = redirect_location.as_deref().unwrap_or("未提供 Location");
@@ -404,32 +467,10 @@ pub async fn verify_models_zero_cost_with_redirect_mode(
         });
     }
 
-    let body_bytes = match resp.bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let safe_err = scrub_error_detail(&err.to_string(), key);
-            return Ok(ModelsCheckReport {
-                ok: false,
-                status_code,
-                latency_ms,
-                endpoint_checked: requested_url.clone(),
-                requested_url,
-                final_url,
-                redirect_location,
-                content_type,
-                network_reachable: true,
-                response_schema_valid: false,
-                auth_evidence: AuthEvidence::InvalidPayload,
-                model_count: 0,
-                sample_models: Vec::new(),
-                message: format!(
-                    "HTTP {status_code} 响应体读取失败或传输被截断（耗时 {latency_ms} ms）：{safe_err}"
-                ),
-            });
-        }
-    };
-
+    // Status headers already determine `AuthRejected` (401/403) and `HttpError` (other non-2xx);
+    // return immediately without waiting on potentially slow, unbounded, or truncated error bodies.
     if matches!(status_code, 401 | 403) {
+        drop(resp);
         return Ok(ModelsCheckReport {
             ok: false,
             status_code,
@@ -451,6 +492,7 @@ pub async fn verify_models_zero_cost_with_redirect_mode(
     }
 
     if !status.is_success() {
+        drop(resp);
         return Ok(ModelsCheckReport {
             ok: false,
             status_code,
@@ -470,6 +512,31 @@ pub async fn verify_models_zero_cost_with_redirect_mode(
             ),
         });
     }
+
+    let body_bytes = match resp.bytes().await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let safe_err = scrub_error_detail(&err.without_url().to_string(), key);
+            return Ok(ModelsCheckReport {
+                ok: false,
+                status_code,
+                latency_ms,
+                endpoint_checked: requested_url.clone(),
+                requested_url,
+                final_url,
+                redirect_location,
+                content_type,
+                network_reachable: true,
+                response_schema_valid: false,
+                auth_evidence: AuthEvidence::InvalidPayload,
+                model_count: 0,
+                sample_models: Vec::new(),
+                message: format!(
+                    "HTTP {status_code} 响应体读取失败或传输被截断（耗时 {latency_ms} ms）：{safe_err}"
+                ),
+            });
+        }
+    };
 
     match parse_protocol_models(protocol, &body_bytes, key) {
         Ok((model_count, sample_models)) if model_count > 0 => Ok(ModelsCheckReport {
@@ -909,5 +976,91 @@ mod tests {
             .all(|m| !m.contains(non_std_secret)));
         assert!(report.sample_models[0].contains("***"));
         assert_eq!(report.sample_models[1], "gpt-5-codex");
+    }
+
+    #[tokio::test]
+    async fn content_type_strips_mime_parameters_and_truncated_non_2xx_preserves_http_classification(
+    ) {
+        // 1. MIME parameters on Content-Type (which may carry profile URLs or echoed secrets)
+        //    must be stripped down to `type/subtype` essence.
+        let secret = "sk-mime-param-secret-77";
+        let ok_body = r#"{"object":"list","data":[{"id":"gpt-5"}]}"#;
+        let mime_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; profile=\"https://tenant.example/{secret}\"; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+            ok_body.len()
+        )
+        .into_bytes();
+        let (u_mime, _, h_mime) = spawn_single_response_server(mime_resp);
+        let r_mime = verify_models_zero_cost(&u_mime, secret, ApiProtocol::OpenAi)
+            .await
+            .unwrap();
+        h_mime.join().unwrap();
+        assert!(r_mime.ok);
+        assert_eq!(r_mime.content_type.as_deref(), Some("application/json"));
+
+        // 2. Truncated 401/403 must classify as AuthRejected, truncated 503 as HttpError,
+        //    while truncated 200 stays InvalidPayload.
+        for (status_line, expected_status, expected_evidence) in [
+            ("401 Unauthorized", 401u16, AuthEvidence::AuthRejected),
+            ("403 Forbidden", 403u16, AuthEvidence::AuthRejected),
+            ("503 Service Unavailable", 503u16, AuthEvidence::HttpError),
+            ("200 OK", 200u16, AuthEvidence::InvalidPayload),
+        ] {
+            let trunc = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{{\"partial\":true"
+            )
+            .into_bytes();
+            let (url, _, handle) = spawn_single_response_server(trunc);
+            let rep = verify_models_zero_cost(&url, "sk-trunc-test", ApiProtocol::OpenAi)
+                .await
+                .unwrap();
+            handle.join().unwrap();
+            assert!(!rep.ok, "{status_line} must not report ok");
+            assert_eq!(rep.status_code, expected_status);
+            assert_eq!(
+                rep.auth_evidence, expected_evidence,
+                "truncated {status_line} misclassified: {:?}",
+                rep
+            );
+            assert_eq!(rep.content_type.as_deref(), Some("application/json"));
+        }
+
+        // 3. Non-2xx responses with slow/stalled error bodies must return immediately once headers
+        //    arrive instead of blocking on `resp.bytes()` for the full body duration.
+        for (code, reason, expected_evidence) in [
+            (401u16, "Unauthorized", AuthEvidence::AuthRejected),
+            (503u16, "Service Unavailable", AuthEvidence::HttpError),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let headers = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(headers.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                thread::sleep(Duration::from_millis(400));
+                let _ = stream.write_all(b"x");
+            });
+            let started = std::time::Instant::now();
+            let rep = verify_models_zero_cost(
+                &format!("http://{addr}"),
+                "sk-slow-body-test",
+                ApiProtocol::OpenAi,
+            )
+            .await
+            .unwrap();
+            let elapsed_ms = started.elapsed().as_millis();
+            assert_eq!(rep.status_code, code);
+            assert_eq!(rep.auth_evidence, expected_evidence);
+            assert!(
+                elapsed_ms < 250,
+                "HTTP {code} waited for delayed error body ({elapsed_ms} ms >= 250 ms)"
+            );
+            server.join().unwrap();
+        }
     }
 }

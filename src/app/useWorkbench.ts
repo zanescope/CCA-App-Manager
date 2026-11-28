@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAuditLogs } from "../features/audit/useAuditLogs";
 import { useLifecycle } from "../features/lifecycle/useLifecycle";
 import { useLocalization } from "../features/localization/useLocalization";
@@ -6,20 +6,51 @@ import { useVerification } from "../features/verification/useVerification";
 import { listenQuitBlocked } from "../shared/ipc";
 
 // Keep feature state mounted across tab changes, including unfinished verifier inputs.
-export function useWorkbench() {
+export function useWorkbench(privacyMode = false) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const audit = useAuditLogs({ onStatus: setStatusMessage });
+  const statusOwnerRef = useRef<{ source: string; message: string } | null>(null);
+  const statusGeneration = useRef(0);
+  const getStatusGeneration = () => statusGeneration.current;
+
+  function publishStatus(source: string, message: string) {
+    statusGeneration.current += 1;
+    statusOwnerRef.current = message ? { source, message } : null;
+    setStatusMessage(message);
+  }
+
+  function clearOwnedStatus(source: string, expectedMessage: string) {
+    if (
+      statusOwnerRef.current &&
+      statusOwnerRef.current.source === source &&
+      statusOwnerRef.current.message === expectedMessage
+    ) {
+      statusOwnerRef.current = null;
+      // Clearing the banner a retry repaired does not publish a newer message.
+      setStatusMessage("");
+    }
+  }
+
+  const audit = useAuditLogs({
+    getStatusGeneration,
+    onStatus: (msg) => publishStatus("audit", msg),
+    clearOwnedStatus: (expected) => clearOwnedStatus("audit", expected),
+    currentStatus: statusMessage,
+    privacyMode,
+  });
   const lifecycle = useLifecycle({
-    onStatus: setStatusMessage,
+    getStatusGeneration,
+    onStatus: (msg) => publishStatus("lifecycle", msg),
+    clearOwnedStatus: (expected) => clearOwnedStatus("lifecycle", expected),
     refreshAuditLogs: audit.refreshAuditLogs,
   });
   const localization = useLocalization({
-    onStatus: setStatusMessage,
+    onStatus: (msg) => publishStatus("localization", msg),
     refreshAll: lifecycle.refreshAll,
   });
   const verification = useVerification({
-    onStatus: setStatusMessage,
-    refreshAuditLogs: audit.refreshAuditLogs,
+    onStatus: (msg) => publishStatus("verification", msg),
+    clearOwnedStatus: (expected) => clearOwnedStatus("verification", expected),
+    refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, isCurrent),
   });
 
   useEffect(() => {
@@ -27,7 +58,7 @@ export function useWorkbench() {
     let unlisten: (() => void) | null = null;
     void listenQuitBlocked((policy) => {
       if (active) {
-        setStatusMessage(`暂时无法关闭窗口：${policy.reason}`);
+        publishStatus("quit-guard", `暂时无法关闭窗口：${policy.reason}`);
       }
     }).then((dispose) => {
       if (active) {

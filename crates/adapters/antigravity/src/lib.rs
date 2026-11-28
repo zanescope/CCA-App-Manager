@@ -10,9 +10,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod asar_patch;
-pub use asar_patch::{
-    build_antigravity_asar_patch_plan, render_antigravity_i18n_runtime, upsert_sentinel_block,
-    AntigravityAsarPatchPlan, CCA_I18N_BEGIN, CCA_I18N_END,
+pub mod preload_resolver;
+pub mod runtime;
+
+pub use asar_patch::{build_antigravity_asar_patch_plan, AntigravityAsarPatchPlan};
+pub use preload_resolver::find_primary_preload_entry;
+pub use runtime::{
+    render_antigravity_i18n_runtime, upsert_sentinel_block, CCA_I18N_BEGIN, CCA_I18N_END,
 };
 
 /// Allowlisted Electron bytecode/HTTP cache subdirectory names eligible for post-patch cleanup.

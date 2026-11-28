@@ -24,6 +24,11 @@ repository = "https://github.com/zanescope/CCA-App-Manager"
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
+oxc_allocator = "0.160.0"
+oxc_ast = "0.160.0"
+oxc_parser = "0.160.0"
+oxc_span = "0.160.0"
+oxc_syntax = "0.160.0"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }

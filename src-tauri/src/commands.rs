@@ -245,8 +245,15 @@ pub async fn verify_endpoint_models(
 }
 
 #[tauri::command(async)]
-pub fn get_audit_logs(state: State<'_, AppState>) -> IpcResult<Vec<AuditRecord>> {
-    state.coordinator.audit_store.list().map_err(Into::into)
+pub fn get_audit_logs(
+    privacy_mode: Option<bool>,
+    state: State<'_, AppState>,
+) -> IpcResult<Vec<AuditRecord>> {
+    state
+        .coordinator
+        .audit_store
+        .list_with_privacy(privacy_mode.unwrap_or(false))
+        .map_err(Into::into)
 }
 
 #[tauri::command(async)]
