@@ -250,8 +250,7 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tx_engine::{
-        execute_journaled_file_transaction, load_journal_under_lock,
-        reread_and_finalize_under_lock, AuditFileRecord, CrashPoint, SharedStateRoot,
+        load_journal_under_lock, reread_and_finalize_under_lock, AuditFileRecord, SharedStateRoot,
         StagedFileWrite, TxState,
     };
 
@@ -312,21 +311,12 @@ mod tests {
             .map(|name| StagedFileWrite {
                 role: name.into(),
                 target_path: app.join(name),
-                new_bytes: Some(vec![2]),
+                payload: Some(vec![2].into()),
             })
             .collect();
-        execute_journaled_file_transaction(
-            &lock,
-            "tx-exit",
-            "codex",
-            "localize",
-            "writer",
-            "",
-            &writes,
-            &ExitAfterSync(AuditStore::open(path)),
-            CrashPoint::None,
-        )
-        .unwrap();
+        tx_engine::TxRequest::new("tx-exit", "codex", "localize", "writer", &writes)
+            .execute(&lock, &ExitAfterSync(AuditStore::open(path)))
+            .unwrap();
         panic!("child must exit immediately after audit sync");
     }
 

@@ -61,7 +61,7 @@ fn baseline_requires_version_matching_exe_marker_and_secondary_sidecar() {
 fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
     use electron_state::{
         create_versioned_backup_set, execute_versioned_asar_patch, execute_versioned_restore,
-        AuditRecord, AuditSink, BaselineProvenance, CrashPoint, SharedStateRoot,
+        AuditRecord, AuditSink, BaselineProvenance, SharedStateRoot,
     };
     struct Audit;
     impl AuditSink for Audit {
@@ -141,8 +141,7 @@ fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
         "community",
         "protected bundle",
         &verifier,
-        &Audit,
-        CrashPoint::None
+        &Audit
     )
     .is_err());
     assert_eq!(fs::read(&target.primary_asar).unwrap(), original);
@@ -175,8 +174,7 @@ fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
         "incompatible-restore",
         "community",
         &verifier,
-        &Audit,
-        CrashPoint::None
+        &Audit
     )
     .is_err());
     assert_eq!(fs::read(&target.primary_asar).unwrap(), changed);
@@ -195,8 +193,7 @@ fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
         "bad-restore",
         "community",
         &verifier,
-        &Audit,
-        CrashPoint::None
+        &Audit
     )
     .is_err());
     write_info(&hash);
@@ -208,7 +205,6 @@ fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
         "community",
         &verifier,
         &Audit,
-        CrashPoint::None,
     )
     .unwrap();
     assert_eq!(fs::read(&target.primary_asar).unwrap(), original);

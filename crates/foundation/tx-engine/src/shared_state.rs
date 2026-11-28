@@ -39,6 +39,7 @@ pub struct TargetLockGuard {
     owner_meta_path: PathBuf,
     install_root: PathBuf,
     external_files: Vec<PathBuf>,
+    pub(crate) active_scratch: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     owner: LockOwnerMetadata,
 }
 
@@ -206,6 +207,7 @@ impl SharedStateRoot {
                     owner_meta_path,
                     install_root: canonical,
                     external_files: Vec::new(),
+                    active_scratch: Default::default(),
                     owner,
                 })
             }

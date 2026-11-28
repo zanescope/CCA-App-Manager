@@ -14,8 +14,8 @@ use thiserror::Error;
 
 pub mod asar_patch;
 pub use asar_patch::{
-    build_claude_asar_patch_plan, patch_claude_js_literals, ClaudeDualAsarPatchPlan,
-    JsLiteralPatchStats,
+    build_claude_asar_patch_plan, patch_claude_js_literals, plan_claude_asar_files,
+    ClaudeDualAsarPatchPlan, JsLiteralPatchStats,
 };
 
 #[derive(Debug, Error)]

@@ -20,6 +20,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::paths::is_symlink_or_reparse;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,7 +35,6 @@ use tx_engine::{
 use crate::cli_manager::{reconcile_path_entries_after_removal, PathEnvStore};
 use crate::manifest::InstallerKind;
 use crate::native_installer::NativeInstallerDriver;
-use crate::portable_publish::is_wal_journal_blocking;
 use crate::records::{
     get_managed_install, list_managed_installs, normalize_path_key, remove_managed_install,
     ManagedInstallRecord, OwnedPathEntry,
@@ -227,19 +227,6 @@ pub fn path_contains_or_equals(container: &Path, inner: &Path) -> bool {
     let c_trimmed = c.trim_end_matches('/');
     let i_trimmed = i.trim_end_matches('/');
     i_trimmed == c_trimmed || i_trimmed.starts_with(&format!("{c_trimmed}/"))
-}
-
-fn is_symlink_or_reparse(path: &Path) -> std::io::Result<bool> {
-    let meta = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        Ok(meta.file_attributes() & 0x400 != 0)
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(meta.file_type().is_symlink())
-    }
 }
 
 fn measure_path_bytes_no_follow(path: &Path) -> u64 {
@@ -863,7 +850,7 @@ pub fn execute_uninstall_plan_with_hooks(
 
     // P1-4: Block on ANY unresolved OR unfinalized terminal WAL journal and pending `dir-publish.json`!
     let pending = discover_pending_journals_readonly(lock.install_state_dir())?;
-    if let Some(jrn) = pending.iter().find(|j| is_wal_journal_blocking(j)) {
+    if let Some(jrn) = pending.iter().find(|j| j.is_blocking()) {
         return Err(InstallerError::PreconditionFailed(format!(
             "目标目录存在尚未完成恢复或收尾的事务 {}（{:?}），请先完成恢复/收尾后再卸载。",
             jrn.tx_id, jrn.state

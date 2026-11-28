@@ -12,7 +12,7 @@ use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
     default_codex_portable_dir, ActiveOperationSnapshot, AuditRecord, BrandTitleMode,
-    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, CrashPoint, IpcError,
+    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, IpcError,
     ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome, TxJournal,
     UninstallExecutionReport, UninstallPlan, UninstallSelection,
 };
@@ -79,7 +79,6 @@ pub fn restore_asar_backup(
             &PathBuf::from(&asar_path),
             verifier.as_ref(),
             state.process_probe.as_ref(),
-            CrashPoint::None,
         )
         .map_err(Into::into)
 }
@@ -145,7 +144,6 @@ pub fn localize_codex(
             &tx_id,
             verifier.as_ref(),
             state.process_probe.as_ref(),
-            CrashPoint::None,
         )
         .map_err(Into::into)
 }
@@ -172,7 +170,6 @@ pub fn restore_codex_localization(
             &tx_id,
             verifier.as_ref(),
             state.process_probe.as_ref(),
-            CrashPoint::None,
         )
         .map_err(Into::into)
 }
@@ -214,7 +211,6 @@ pub fn recover_pending_transaction(
             &PathBuf::from(&install_root),
             &tx_id,
             state.process_probe.as_ref(),
-            CrashPoint::None,
         )
         .map_err(Into::into)
 }
@@ -437,7 +433,6 @@ pub fn localize_claude(
             &tx_id,
             verifier.as_ref(),
             state.process_probe.as_ref(),
-            CrashPoint::None,
         )
         .map_err(Into::into)
 }
@@ -464,7 +459,6 @@ pub fn restore_claude_localization(
             &tx_id,
             verifier.as_ref(),
             state.process_probe.as_ref(),
-            CrashPoint::None,
         )
         .map_err(Into::into)
 }
@@ -510,7 +504,6 @@ pub fn localize_antigravity(
             &tx_id,
             verifier.as_ref(),
             state.process_probe.as_ref(),
-            CrashPoint::None,
         )
         .map_err(Into::into)
 }
@@ -540,7 +533,6 @@ pub fn restore_antigravity_localization(
             None,
             verifier.as_ref(),
             state.process_probe.as_ref(),
-            CrashPoint::None,
         )
         .map_err(Into::into)
 }

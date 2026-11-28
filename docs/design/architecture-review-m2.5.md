@@ -2,7 +2,7 @@
 
 [架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md) · [接口配置与发行版定制](connections.md) · [客户端快捷入口](client-portal.md)
 
-> **统一执行基线（已定稿）**：以 M2.2–M2.4 复验签收后的 `main` 为起点，按 **Slice 1A → Slice 1B → Slice 2 → Slice 3** 四个可独立验收的最小切片顺序推进 **M2.5 架构整固（覆盖 R1–R13 剩余项）**，随后进入 M3A（不从历史提交提前拉出并行重构分支，避免与当前复验工作区产生合并冲突）。实施顺序及 R9 / R8 / R3 / R12 全部验收条件均已完成复核定稿，M2.2–M2.4 已通过复验，Slice 1A 从包含本轮修复和正式回归的 `main` 基线启动。
+> **统一执行基线（已定稿）**：M2.2–M2.4 已签收，M2.1 门控已关闭。本地 `main` 提交 `832777e` 收录签收范围内的实现、正式回归和文档。M2.5 按 **Slice 1A → Slice 1B → Slice 2 → Slice 3** 顺序独立验收，完成后进入 M3A。R9、R8、R3、R12 的验收条件沿用本蓝图。
 > **前置完成说明**：R2 的 `oxc_parser` AST 迁移、单遍历补丁器与 `antigravity` 三模块拆分，以及 R4 的独立 `redaction.rs` 与跨语言黄金隐私夹具 `tests/fixtures/privacy_redaction_cases.json`，已在 M2.2–M2.4 复验修复中前置落地；下文仅将剩余工作计入 M2.5 范围。
 
 ---
@@ -31,9 +31,9 @@
 
 | 编号 | 级别 | 当前状态 | 剩余痛点与 M2.5 改造范围 | 目标切片 |
 |---|:---:|---|---|---|
-| **R12** | **P0** | 待启动 | `tx-engine` WAL `pending_preimages` 全量内存缓存、单事务 7 遍磁盘哈希、历史 `tx/` 永不归档与同级 `tx-archive/` 归档（不占用合法旧 `tx_id = "archive"`）、Electron 字段解耦与 `TxRequest` builder | Slice 1A |
-| **R13** | **P0** | 待启动 | `asar-core` `read_entry_bytes` O(N²) 树克隆、只读打开期全包重算哈希、Windows PE 6 遍盲扫且硬编码 JSON 键序、XML `Info.plist` 作用域与第 1 层业务哨兵硬编码 | Slice 1A |
-| **R7** | **P0** | 待启动 | 全链路流式内存管道（含流式 `AsarPatchSpec` 替换载体 + `StagedPayload::TempFile`）、流式安全 ZIP 解压与 **ZIP64** 支持（现有实现已兼容 32-bit Data Descriptor） | Slice 1A |
+| **R12** | **P0** | 已实现，见实测记录 | WAL 流式预像与回滚、同级 `tx-archive/` 归档、冷热双查重、通用提交后载荷与 `TxRequest`。保留提交及恢复所需的文件完整性复核。 | Slice 1A |
+| **R13** | **P0** | 已实现，见实测记录 | ASAR 一次建索引、按需取条目、重包时完整校验。PE 按命名资源定位，XML 与 Mach-O 按格式作用域定位，哨兵由调用方指定。 | Slice 1A |
+| **R7** | **P0** | 已实现，见实测记录 | 文件载体贯通替换规划、重包与 WAL 暂存。ZIP 与 ZIP64 通过分块解压校验实际字节数与 CRC。 | Slice 1A |
 | **R8** | **P0** | 待启动 | 移除 `reqwest .timeout(60s)` 强杀、抽离 `DownloadPolicy`（生产拒环回，测试走独立测试传输）与 `VerifyPolicy`（默认禁 3xx、显式同源 HTTPS 受限放行、跨源拒绝、放行本机环回）双轨安全 HTTP 底座、`OperationProgress` 与按 `operation_id` 仲裁的 `cancel_operation` | Slice 1B |
 | **R9** | **P1** | 待启动 | 先基准实测「无备份 / 有备份 / 手动刷新」三条扫描路径，再做并发探测与 `(path, len, mtime)` 缓存、`ProcessGuard` 循环外预规范化、`AuditStore` 尾读与**跨任意次数轮转**去重（保留既有匹配语义） | Slice 1B |
 | **R1** | **P0** | 待启动 | 先从源头 crate（`installer` / `electron-state` / `tx-engine`）消除 `PreconditionFailed(String)` 等字符串错误，再以 `WorkbenchError` 彻底删除 `classify_error_code` | Slice 2 |
@@ -134,6 +134,35 @@
 ---
 
 ## 五、M2.5 四切片落地路线与验收门禁
+
+### Slice 1A 实测记录（2026-11-28）
+
+**Windows 本地验收通过**。以 `832777e` 为基线，冻结源码运行 `cargo test --workspace --locked --offline --no-fail-fast`，217 项通过、0 项失败。另有 4 个标记为 ignored 的子进程入口，由父测试单独启动。套件 C、套件 E 离线 25 项和网络 2 项通过。全目标编译检查、前端构建及 22 项前端测试通过，真实 Edge 的 7 组 DOM 回归通过。macOS 系统签名的实机验收仍按 M4 执行。
+
+历史样本另行重放。Claude/Codex 的 102 个预算边界结果与基线相同（96 个完整汉化、6 个保守处理），114 个扩展场景的操作键和菜单无偏差。Antigravity 用 326 个 Node 原始结果比对内存与磁盘两个规划入口，两个入口均接受 108 个、拒绝 218 个，入口错选为零。M2.1 的 34 个原始样例和 7 个相邻样例保持既有判定。后续切片从 Slice 1B 开始。
+
+**ASAR 峰值内存**。Windows Release，每个剖面的夹具生成、核心重打包、Claude 工作台汉化分别在新进程中运行。工作台经真实 JS 规划、备份、WAL 和审计，平台验签和进程检测使用夹具。各包原始载荷均为 128 MiB。下表记录进程峰值工作集，预算按十进制 120,000,000 字节比较。
+
+| 修改 JS 的分布 | 核心重打包峰值 | 工作台峰值 |
+|---|---:|---:|
+| 大量静态资源，1 × 8 KiB JS | 5.28 MiB | 7.85 MiB |
+| 1 × 12 MiB JS | 5.18 MiB | 43.18 MiB |
+| 3 × 8 MiB JS | 5.17 MiB | 47.26 MiB |
+| 1 × 3 MiB 高密度 JS，9,042 个菜单命令 | 5.29 MiB | 100.89 MiB |
+
+前三档每 32 KiB 包含一条菜单声明，另以高密度档测量 AST 节点数量增加时的开销。八个测量值均低于预算，最高为 105,791,488 字节。可运行 `cargo run --release -p workbench --example slice_1a_profile` 复测。[内存测量例程](../../crates/workbench/examples/slice_1a_profile.rs)
+
+**WAL I/O**。以 `832777e` 与本切片的 Windows Release 构建各执行三轮完整事务。三个已有文件分别为 32、16、4 MiB，替换前后长度相同。取得目标锁后读取进程 I/O 计数器，包含事务日志及清理，排除夹具生成与输入摘要预计算。下表为逻辑读写量，按 MiB 取整。
+
+| 载荷 | 读取 | 写入 | 相对基线的总读写降幅 |
+|---|---:|---:|---:|
+| 基线内存载荷 | 364 MiB | 104 MiB | — |
+| Slice 1A 内存载荷 | 260 MiB | 104 MiB | 22.22% |
+| Slice 1A 文件载荷 | 312 MiB | 104 MiB | 11.11% |
+
+预像和候选文件均在复制时计算摘要，省去两次独立的整文件回读。文件载荷还要读取一次外部输入。WAL 保留写入 `PREPARING` 前的原始摘要、提交前保存预像时的整组核对、逐文件替换前对候选和目标的核对及全部替换后的终态核对。这组实测未实现总 I/O 减半。可用 `cargo run --release -p tx-engine --example wal_io -- bytes` 或将末参换为 `tempfile` 复测。[WAL 测量例程](../../crates/foundation/tx-engine/examples/wal_io.rs)
+
+### 四切片验收门禁
 
 | 切片 | 包含项 | 预计工期 | 核心验收门禁 |
 |---|---|---:|---|

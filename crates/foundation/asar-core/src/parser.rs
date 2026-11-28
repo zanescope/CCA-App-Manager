@@ -4,8 +4,10 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,11 +52,20 @@ pub struct AsarSummary {
 
 #[derive(Debug, Clone)]
 pub struct ParsedAsar {
-    pub data: Vec<u8>,
-    pub header_size: usize,
-    pub payload_start: usize,
-    pub header_json_raw: String,
-    pub header: Value,
+    source: ArchiveSource,
+    source_len: usize,
+    entries: Vec<AsarEntryMeta>,
+    index: BTreeMap<String, usize>,
+    header_size: usize,
+    payload_start: usize,
+    header_json_raw: String,
+    pub(crate) header: Value,
+}
+
+#[derive(Debug, Clone)]
+enum ArchiveSource {
+    Bytes(Arc<Vec<u8>>),
+    File(Arc<Mutex<File>>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,35 +88,28 @@ pub struct AsarEntryMeta {
     pub integrity: Option<AsarFileIntegrity>,
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
+pub use tx_engine::sha256_hex;
 
 pub fn file_sha256_hex(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)?;
-    Ok(sha256_hex(&bytes))
+    Ok(tx_engine::file_sha256_hex(path)?)
 }
 
 pub fn compute_file_integrity(bytes: &[u8]) -> AsarFileIntegrity {
-    let mut blocks = Vec::new();
-    if bytes.is_empty() {
-        blocks.push(sha256_hex(&[]));
+    let (hash, blocks) = if bytes.len() <= ASAR_BLOCK_SIZE {
+        let hash = sha256_hex(bytes);
+        (hash.clone(), vec![hash])
     } else {
+        let mut whole = Sha256::new();
+        let mut blocks = Vec::with_capacity(bytes.len().div_ceil(ASAR_BLOCK_SIZE));
         for chunk in bytes.chunks(ASAR_BLOCK_SIZE) {
+            whole.update(chunk);
             blocks.push(sha256_hex(chunk));
         }
-    }
+        (format!("{:x}", whole.finalize()), blocks)
+    };
     AsarFileIntegrity {
-        algorithm: "SHA256".to_string(),
-        hash: sha256_hex(bytes),
+        algorithm: "SHA256".into(),
+        hash,
         block_size: ASAR_BLOCK_SIZE,
         blocks,
     }
@@ -125,58 +129,102 @@ fn read_u32_le(data: &[u8], offset: usize) -> Result<usize> {
     Ok(u32::from_le_bytes(arr) as usize)
 }
 
-pub fn parse_asar_bytes(data: Vec<u8>) -> Result<ParsedAsar> {
-    if data.len() < 16 {
-        return Err(AsarError::InvalidArchive(
-            "archive smaller than 16 bytes".into(),
-        ));
-    }
-    let magic = read_u32_le(&data, 0)?;
-    if magic != 4 {
-        return Err(AsarError::InvalidArchive(format!(
-            "unexpected pickle header prefix {magic}, expected 4"
-        )));
-    }
-    let header_size = read_u32_le(&data, 4)?;
-    let header_size2 = read_u32_le(&data, 8)?;
-    let json_size = read_u32_le(&data, 12)?;
-
-    if header_size < 8
-        || header_size.checked_sub(4) != Some(header_size2)
-        || header_size2
-            .checked_sub(4)
-            .is_none_or(|maximum| json_size > maximum)
-        || header_size > data.len() - 8
+fn read_header(reader: &mut impl Read, len: usize) -> Result<(usize, String, Value)> {
+    let mut prefix = [0; 16];
+    reader
+        .read_exact(&mut prefix)
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::UnexpectedEof => {
+                AsarError::InvalidArchive("truncated ASAR pickle".into())
+            }
+            _ => err.into(),
+        })?;
+    let header_size = read_u32_le(&prefix, 4)?;
+    let inner_size = read_u32_le(&prefix, 8)?;
+    let json_size = read_u32_le(&prefix, 12)?;
+    if read_u32_le(&prefix, 0)? != 4
+        || header_size < 8
+        || header_size.checked_sub(4) != Some(inner_size)
+        || json_size > inner_size - 4
+        || header_size > len.saturating_sub(8)
     {
         return Err(AsarError::InvalidArchive(
             "invalid or truncated ASAR pickle header bounds".into(),
         ));
     }
+    let mut json = String::new();
+    reader
+        .take(json_size as u64)
+        .read_to_string(&mut json)
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::InvalidData {
+                AsarError::InvalidArchive(format!("header is not valid UTF-8: {err}"))
+            } else {
+                err.into()
+            }
+        })?;
+    if json.len() != json_size {
+        return Err(AsarError::InvalidArchive("truncated ASAR header".into()));
+    }
+    let header = serde_json::from_str(&json)?;
+    Ok((header_size, json, header))
+}
 
+fn indexed_archive(
+    source: ArchiveSource,
+    len: usize,
+    (header_size, header_json_raw, header): (usize, String, Value),
+) -> Result<ParsedAsar> {
     let payload_start = 8 + header_size;
-    let json_bytes = &data[16..16 + json_size];
-    let header_json_raw = String::from_utf8(json_bytes.to_vec())
-        .map_err(|e| AsarError::InvalidArchive(format!("header is not valid UTF-8: {e}")))?;
-    let header: Value = serde_json::from_str(&header_json_raw)?;
-
-    let archive = ParsedAsar {
-        data,
+    let body_len = len - payload_start;
+    let mut entries = Vec::new();
+    collect_entries(&header, "", false, &mut entries)?;
+    let mut index = BTreeMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if let Some(offset) = entry.offset {
+            if offset > body_len || entry.size > body_len - offset {
+                return Err(AsarError::InvalidArchive(format!(
+                    "file range exceeds archive body: {}",
+                    entry.relative_path
+                )));
+            }
+        }
+        index.insert(entry.relative_path.clone(), i);
+    }
+    Ok(ParsedAsar {
+        source,
+        source_len: len,
         header_size,
         payload_start,
         header_json_raw,
         header,
-    };
-    for entry in archive.list_entries()? {
-        if !entry.unpacked && !entry.is_symlink {
-            verify_entry_integrity(&entry, archive.entry_slice(&entry)?)?;
-        }
-    }
+        entries,
+        index,
+    })
+}
+
+pub fn parse_asar_bytes(data: Vec<u8>) -> Result<ParsedAsar> {
+    let len = data.len();
+    let header = read_header(&mut data.as_slice(), len)?;
+    let archive = indexed_archive(ArchiveSource::Bytes(Arc::new(data)), len, header)?;
+    archive.verify_integrity()?;
     Ok(archive)
 }
 
+/// Read the pickle header and validate every entry range. Keep the file handle
+/// pinned across renames and verify each requested payload as it is consumed.
+pub fn open_header(path: &Path) -> Result<ParsedAsar> {
+    let mut file = File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len())
+        .map_err(|_| AsarError::InvalidArchive("archive exceeds addressable size".into()))?;
+    let header = read_header(&mut file, len)?;
+    indexed_archive(ArchiveSource::File(Arc::new(Mutex::new(file))), len, header)
+}
+
 pub fn parse_asar_file(path: &Path) -> Result<ParsedAsar> {
-    let data = fs::read(path)?;
-    parse_asar_bytes(data)
+    let archive = open_header(path)?;
+    archive.verify_integrity()?;
+    Ok(archive)
 }
 
 pub fn encode_asar_header(header_json: &str) -> Vec<u8> {
@@ -315,58 +363,93 @@ fn collect_entries(
     Ok(())
 }
 
-pub(crate) fn archive_slice(
-    data: &[u8],
-    payload_start: usize,
-    offset: usize,
-    size: usize,
-) -> Result<&[u8]> {
-    data.get(payload_start..)
-        .and_then(|body| body.get(offset..))
-        .and_then(|tail| tail.get(..size))
-        .ok_or_else(|| AsarError::InvalidArchive("file range exceeds archive body".into()))
+/// Hash the whole file and its declared blocks in the same streaming pass.
+pub(crate) fn copy_hashed(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    block_size: usize,
+    mut block: impl FnMut(String) -> Result<()>,
+) -> Result<(u64, String)> {
+    if block_size == 0 {
+        return Err(AsarError::InvalidArchive(
+            "zero integrity block size".into(),
+        ));
+    }
+    let mut whole = Sha256::new();
+    let mut part = Sha256::new();
+    let mut used = 0usize;
+    let mut length = 0u64;
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let count = match input.read(&mut buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            n => n?,
+        };
+        if count == 0 {
+            break;
+        }
+        let mut chunk = &buf[..count];
+        output.write_all(chunk)?;
+        whole.update(chunk);
+        length += count as u64;
+        while !chunk.is_empty() {
+            let n = chunk.len().min(block_size - used);
+            part.update(&chunk[..n]);
+            used += n;
+            chunk = &chunk[n..];
+            if used == block_size {
+                block(format!("{:x}", part.finalize_reset()))?;
+                used = 0;
+            }
+        }
+    }
+    if used != 0 || length == 0 {
+        block(format!("{:x}", part.finalize()))?;
+    }
+    Ok((length, format!("{:x}", whole.finalize())))
 }
 
-fn verify_entry_integrity(entry: &AsarEntryMeta, bytes: &[u8]) -> Result<()> {
-    let Some(expected) = &entry.integrity else {
-        return Ok(());
-    };
-    if expected.algorithm != "SHA256"
-        || expected.block_size == 0
-        || !expected.hash.eq_ignore_ascii_case(&sha256_hex(bytes))
-    {
-        return Err(AsarError::InvalidArchive(format!(
-            "invalid integrity for {}",
+fn copy_verified(
+    entry: &AsarEntryMeta,
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let bad = || {
+        AsarError::InvalidArchive(format!(
+            "invalid size or integrity for {}",
             entry.relative_path
-        )));
-    }
-    let mut blocks = expected.blocks.iter();
-    let valid = if bytes.is_empty() {
-        blocks
-            .next()
-            .is_some_and(|hash| hash.eq_ignore_ascii_case(&expected.hash))
-    } else {
-        bytes.chunks(expected.block_size).all(|chunk| {
-            blocks
-                .next()
-                .is_some_and(|hash| hash.eq_ignore_ascii_case(&sha256_hex(chunk)))
-        })
+        ))
     };
-    // @electron/asar 3.x flushed one final empty block after an exact block boundary.
-    let trailing_valid = match blocks.next() {
-        None => true,
-        Some(hash) => {
-            !bytes.is_empty()
-                && bytes.len() % expected.block_size == 0
-                && hash.eq_ignore_ascii_case(&sha256_hex(&[]))
-                && blocks.next().is_none()
+    let length = if let Some(expected) = &entry.integrity {
+        if expected.algorithm != "SHA256" || expected.block_size == 0 {
+            return Err(bad());
         }
+        let mut blocks = expected.blocks.iter();
+        let (len, hash) = copy_hashed(reader, writer, expected.block_size, |hash| {
+            if !blocks.next().is_some_and(|b| b.eq_ignore_ascii_case(&hash)) {
+                return Err(bad());
+            }
+            Ok(())
+        })?;
+        if !expected.hash.eq_ignore_ascii_case(&hash) {
+            return Err(bad());
+        }
+        // @electron/asar 3.x emitted an empty trailing digest at exact block boundaries.
+        if let Some(extra) = blocks.next() {
+            if len == 0
+                || len % expected.block_size as u64 != 0
+                || !extra.eq_ignore_ascii_case(&sha256_hex(&[]))
+                || blocks.next().is_some()
+            {
+                return Err(bad());
+            }
+        }
+        len
+    } else {
+        io::copy(reader, writer)?
     };
-    if !valid || !trailing_valid {
-        return Err(AsarError::InvalidArchive(format!(
-            "invalid integrity blocks for {}",
-            entry.relative_path
-        )));
+    if length != entry.size as u64 {
+        return Err(bad());
     }
     Ok(())
 }
@@ -428,8 +511,9 @@ pub fn compute_unpacked_tree_digest(asar_path: &Path) -> Result<Option<String>> 
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                let bytes = fs::read(&path)?;
-                out.insert(rel, (bytes.len() as u64, sha256_hex(&bytes)));
+                let mut hash = Sha256::new();
+                let len = io::copy(&mut File::open(path)?, &mut hash)?;
+                out.insert(rel, (len, format!("{:x}", hash.finalize())));
             }
         }
         Ok(())
@@ -511,6 +595,20 @@ pub fn verify_file_against_appx_blockmap(
     candidate_rel_paths: &[&str],
     file_bytes: &[u8],
 ) -> Option<bool> {
+    verify_reader_against_appx_blockmap(
+        blockmap_xml,
+        candidate_rel_paths,
+        &mut Cursor::new(file_bytes),
+        file_bytes.len(),
+    )
+}
+
+fn verify_reader_against_appx_blockmap(
+    blockmap_xml: &str,
+    candidate_rel_paths: &[&str],
+    reader: &mut dyn Read,
+    size: usize,
+) -> Option<bool> {
     let targets: Vec<String> = candidate_rel_paths
         .iter()
         .map(|p| {
@@ -557,7 +655,7 @@ pub fn verify_file_against_appx_blockmap(
         else {
             return Some(false);
         };
-        if declared_size != file_bytes.len() {
+        if declared_size != size {
             return Some(false);
         }
 
@@ -575,61 +673,210 @@ pub fn verify_file_against_appx_blockmap(
             }
         }
 
-        let chunks: Vec<&[u8]> = if file_bytes.is_empty() {
-            Vec::new()
-        } else {
-            file_bytes.chunks(APPX_BLOCKMAP_CHUNK_SIZE).collect()
-        };
-        if chunks.len() != expected_hashes.len() {
+        if size.div_ceil(APPX_BLOCKMAP_CHUNK_SIZE) != expected_hashes.len() {
             return Some(false);
         }
-        for (chunk, expected_b64) in chunks.iter().zip(expected_hashes.iter()) {
-            let digest = Sha256::digest(chunk);
-            if base64_encode_standard(&digest) != *expected_b64 {
+        let mut remaining = size;
+        let mut buffer = [0; APPX_BLOCKMAP_CHUNK_SIZE];
+        for expected in expected_hashes {
+            let n = remaining.min(buffer.len());
+            let chunk = &mut buffer[..n];
+            if reader.read_exact(chunk).is_err()
+                || base64_encode_standard(&Sha256::digest(chunk)) != expected
+            {
                 return Some(false);
             }
+            remaining -= n;
         }
+        if reader.read(&mut buffer[..1]).ok()? != 0 {
+            return Some(false);
+        }
+
         return Some(true);
     }
 
     None
 }
 
+struct MarkerSearch<'a> {
+    markers: &'a [&'a str],
+    overlap: usize,
+    tail: Vec<u8>,
+    utf8_tail: Vec<u8>,
+    valid_utf8: bool,
+    found: bool,
+}
+impl Write for MarkerSearch<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // In-memory readers may offer their entire archive entry in one write.
+        for chunk in bytes.chunks(64 * 1024) {
+            if self.valid_utf8 {
+                self.utf8_tail.extend_from_slice(chunk);
+                match std::str::from_utf8(&self.utf8_tail) {
+                    Ok(_) => self.utf8_tail.clear(),
+                    Err(err) if err.error_len().is_none() => {
+                        self.utf8_tail.drain(..err.valid_up_to());
+                    }
+                    Err(_) => self.valid_utf8 = false,
+                }
+            }
+            if !self.found && self.valid_utf8 {
+                self.tail.extend_from_slice(chunk);
+                self.found = self
+                    .markers
+                    .iter()
+                    .any(|m| memchr::memmem::find(&self.tail, m.as_bytes()).is_some());
+                self.tail
+                    .drain(..self.tail.len().saturating_sub(self.overlap));
+            }
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ParsedAsar {
+    pub fn header(&self) -> &Value {
+        &self.header
+    }
     pub fn header_sha256(&self) -> String {
         sha256_hex(self.header_json_raw.as_bytes())
     }
+    pub(crate) fn file_header_identity(&self) -> Option<String> {
+        matches!(self.source, ArchiveSource::File(_)).then(|| self.header_sha256())
+    }
 
-    pub fn archive_sha256(&self) -> String {
-        sha256_hex(&self.data)
+    pub fn archive_sha256(&self) -> Result<String> {
+        match &self.source {
+            ArchiveSource::Bytes(bytes) => Ok(sha256_hex(bytes)),
+            ArchiveSource::File(holder) => {
+                let mut file = holder
+                    .lock()
+                    .map_err(|_| io::Error::other("archive handle poisoned"))?;
+                file.rewind()?;
+                let mut hash = Sha256::new();
+                io::copy(&mut *file, &mut hash)?;
+                Ok(format!("{:x}", hash.finalize()))
+            }
+        }
     }
 
     pub fn list_entries(&self) -> Result<Vec<AsarEntryMeta>> {
-        let mut entries = Vec::new();
-        collect_entries(&self.header, "", false, &mut entries)?;
-        Ok(entries)
+        Ok(self.entries.clone())
+    }
+
+    pub fn entries(&self) -> &[AsarEntryMeta] {
+        &self.entries
+    }
+
+    pub fn entry(&self, path: &str) -> Option<&AsarEntryMeta> {
+        self.index.get(path).map(|i| &self.entries[*i])
+    }
+
+    pub(crate) fn copy_entry(&self, entry: &AsarEntryMeta, out: &mut dyn Write) -> Result<()> {
+        let offset = self.payload_start
+            + entry.offset.ok_or_else(|| {
+                AsarError::InvalidArchive(format!(
+                    "entry {} is not an embedded file",
+                    entry.relative_path
+                ))
+            })?;
+        match &self.source {
+            ArchiveSource::Bytes(bytes) => {
+                copy_verified(entry, &mut &bytes[offset..offset + entry.size], out)
+            }
+            ArchiveSource::File(holder) => {
+                let mut file = holder
+                    .lock()
+                    .map_err(|_| io::Error::other("archive handle poisoned"))?;
+                file.seek(SeekFrom::Start(offset as u64))?;
+                copy_verified(entry, &mut (&mut *file).take(entry.size as u64), out)
+            }
+        }
+    }
+
+    pub(crate) fn copy_for_repack(&self, entry: &AsarEntryMeta, out: &mut dyn Write) -> Result<()> {
+        if let ArchiveSource::Bytes(bytes) = &self.source {
+            // In-memory input was verified before exposing its immutable index.
+            let offset = self.payload_start
+                + entry
+                    .offset
+                    .ok_or_else(|| AsarError::EntryNotFound(entry.relative_path.clone()))?;
+            out.write_all(&bytes[offset..offset + entry.size])?;
+            Ok(())
+        } else {
+            self.copy_entry(entry, out)
+        }
+    }
+
+    pub fn verify_integrity(&self) -> Result<()> {
+        self.verify_header_snapshot()?;
+        for entry in &self.entries {
+            if entry.offset.is_some() {
+                self.copy_entry(entry, &mut io::sink())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_header_snapshot(&self) -> Result<()> {
+        if let ArchiveSource::File(holder) = &self.source {
+            let mut file = holder
+                .lock()
+                .map_err(|_| io::Error::other("archive handle poisoned"))?;
+            file.rewind()?;
+            if file.metadata()?.len() != self.source_len as u64 {
+                return Err(AsarError::ValidationFailed(
+                    "source archive size changed".into(),
+                ));
+            }
+            let mut prefix = [0; 16];
+            file.read_exact(&mut prefix)?;
+            if read_u32_le(&prefix, 0)? != 4
+                || read_u32_le(&prefix, 4)? != self.header_size
+                || read_u32_le(&prefix, 8)? != self.header_size - 4
+                || read_u32_le(&prefix, 12)? != self.header_json_raw.len()
+            {
+                return Err(AsarError::ValidationFailed(
+                    "source pickle header changed".into(),
+                ));
+            }
+            let mut hash = Sha256::new();
+            io::copy(
+                &mut (&mut *file).take(self.header_json_raw.len() as u64),
+                &mut hash,
+            )?;
+            if format!("{:x}", hash.finalize()) != self.header_sha256() {
+                return Err(AsarError::ValidationFailed(
+                    "source ASAR header changed".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn read_entry_bytes(&self, relative_path: &str) -> Result<Vec<u8>> {
         let normalized = relative_path.replace('\\', "/");
-        let entries = self.list_entries()?;
-        let meta = entries
-            .into_iter()
-            .find(|e| e.relative_path == normalized)
-            .ok_or_else(|| AsarError::EntryNotFound(normalized.clone()))?;
-        if meta.unpacked || meta.is_symlink {
-            return Err(AsarError::InvalidArchive(format!(
-                "entry {normalized} is unpacked or symlink and not embedded in ASAR body"
-            )));
-        }
-        Ok(self.entry_slice(&meta)?.to_vec())
-    }
-
-    fn entry_slice(&self, meta: &AsarEntryMeta) -> Result<&[u8]> {
-        let offset = meta.offset.ok_or_else(|| {
-            AsarError::InvalidArchive(format!("entry {} has no body offset", meta.relative_path))
+        let i = self
+            .index
+            .get(&normalized)
+            .ok_or(AsarError::EntryNotFound(normalized))?;
+        let entry = &self.entries[*i];
+        let offset = entry.offset.ok_or_else(|| {
+            AsarError::InvalidArchive(format!("entry {} is not embedded", entry.relative_path))
         })?;
-        archive_slice(&self.data, self.payload_start, offset, meta.size)
+        if let ArchiveSource::Bytes(bytes) = &self.source {
+            // Immutable input was verified by parse_asar_bytes.
+            let start = self.payload_start + offset;
+            return Ok(bytes[start..start + entry.size].to_vec());
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(entry.size)
+            .map_err(|err| AsarError::InvalidArchive(err.to_string()))?;
+        self.copy_entry(entry, &mut out)?;
+        Ok(out)
     }
 
     pub fn read_entry_utf8(&self, relative_path: &str) -> Result<String> {
@@ -649,29 +896,32 @@ impl ParsedAsar {
             .filter(|s| !s.is_empty())
     }
 
-    /// Check whether any embedded JS file contains known CCA localization sentinel markers.
-    pub fn contains_known_patch_markers(&self) -> bool {
-        let Ok(entries) = self.list_entries() else {
-            return false;
+    /// Search JavaScript entries, including matches straddling read boundaries.
+    pub fn contains_patch_markers(&self, markers: &[&str]) -> Result<bool> {
+        let Some(longest) = markers.iter().map(|m| m.len()).max() else {
+            return Ok(false);
         };
-        for e in entries {
-            if e.unpacked || e.is_symlink {
+        for entry in &self.entries {
+            let lower = entry.relative_path.to_ascii_lowercase();
+            if entry.offset.is_none()
+                || !(lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs"))
+            {
                 continue;
             }
-            let lower = e.relative_path.to_ascii_lowercase();
-            if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
-                if let Some(text) = self
-                    .entry_slice(&e)
-                    .ok()
-                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                {
-                    if text.contains("CCA_I18N_BEGIN") || text.contains("CCA_APP_MANAGER_PATCH") {
-                        return true;
-                    }
-                }
+            let mut search = MarkerSearch {
+                markers,
+                overlap: longest.saturating_sub(1),
+                tail: Vec::new(),
+                utf8_tail: Vec::new(),
+                valid_utf8: true,
+                found: false,
+            };
+            self.copy_entry(entry, &mut search)?;
+            if search.found && search.valid_utf8 && search.utf8_tail.is_empty() {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// Verify that every non-symlink `unpacked` entry declared in the ASAR header exists
@@ -726,13 +976,10 @@ impl ParsedAsar {
                 return Err(AsarError::UnsafePath(full.display().to_string()));
             }
             let disk_len = fs::metadata(&full)?.len() as usize;
-            let bytes = fs::read(&full)?;
-            let asar_integrity_ok = if meta.integrity.is_some() {
-                verify_entry_integrity(meta, &bytes).is_ok()
-            } else {
-                true
-            };
-            if disk_len == meta.size && asar_integrity_ok {
+            if disk_len == meta.size {
+                if meta.integrity.is_some() {
+                    copy_verified(meta, &mut File::open(&full)?, &mut io::sink())?;
+                }
                 continue;
             }
 
@@ -742,7 +989,13 @@ impl ParsedAsar {
             // 1. File strictly grew (`disk_len > meta.size`) and is a Windows PE (`MZ`), AND
             // 2. Caller explicitly supplied an authenticated Store `AppxBlockMap.xml` whose
             //    64 KiB SHA-256 block digests match 100% of `bytes`.
-            let verified_store_resigned = if disk_len > meta.size && bytes.starts_with(b"MZ") {
+            let mut pe = File::open(&full)?;
+            let mut signature = [0; 2];
+            let verified_store_resigned = if disk_len > meta.size
+                && canonical_bm.is_some()
+                && pe.read_exact(&mut signature).is_ok()
+                && &signature == b"MZ"
+            {
                 if let Some((ref bm_root, bm_xml)) = canonical_bm {
                     let mut rel_candidates: Vec<String> = Vec::new();
                     if let Ok(rel_from_bm) = full.strip_prefix(bm_root) {
@@ -753,7 +1006,9 @@ impl ParsedAsar {
                         }
                     }
                     let refs: Vec<&str> = rel_candidates.iter().map(String::as_str).collect();
-                    verify_file_against_appx_blockmap(bm_xml, &refs, &bytes) == Some(true)
+                    pe.rewind()?;
+                    verify_reader_against_appx_blockmap(bm_xml, &refs, &mut pe, disk_len)
+                        == Some(true)
                 } else {
                     false
                 }
@@ -765,9 +1020,6 @@ impl ParsedAsar {
                 continue;
             }
 
-            if !asar_integrity_ok {
-                verify_entry_integrity(meta, &bytes)?;
-            }
             return Err(AsarError::UnpackedSidecarMissing(format!(
                 "{} (size mismatch: expected {}, actual {})",
                 full.display(),
@@ -804,7 +1056,7 @@ impl ParsedAsar {
             unpacked_count,
             symlink_count,
             header_sha256: self.header_sha256(),
-            archive_sha256: self.archive_sha256(),
+            archive_sha256: self.archive_sha256()?,
             sample_entries,
         })
     }

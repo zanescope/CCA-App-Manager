@@ -12,7 +12,7 @@ use std::fs::OpenOptions;
 use super::*;
 use tx_engine::{
     checked_path, create_synced_directories, file_sha256_hex, retry_transient_fs, sync_parent,
-    validate_id, write_atomic_json, write_synced_bytes, AuditSink,
+    validate_id, write_atomic_json, AuditSink,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1115,15 +1115,15 @@ impl OperationCoordinator {
             for (rel, expected_sha) in &pre_copy_hashes {
                 let src = canonical_payload.join(rel);
                 let dst = staging_dir.join(rel);
-                let bytes = retry_transient_fs(|| fs::read(&src)).map_err(|e| e.to_string())?;
-                let read_sha = sha256_hex(&bytes);
+                let read_sha =
+                    tx_engine::copy_synced_with_hash(&src, &dst).map_err(|e| e.to_string())?;
                 if &read_sha != expected_sha {
                     return Err(format!(
                         "复制期间源文件发生变化，已拒绝发布混版目录: {}",
                         src.display()
                     ));
                 }
-                write_synced_bytes(&dst, &bytes).map_err(|e| e.to_string())?;
+
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;

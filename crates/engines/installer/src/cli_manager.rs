@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tx_engine::{
-    checked_path, create_synced_directories, execute_journaled_file_transaction, file_sha256_hex,
-    recover_journal_under_lock, reread_and_finalize_under_lock, validate_id, write_atomic_json,
-    write_synced_bytes, AuditSink, CrashPoint, SharedStateRoot, StagedFileWrite,
+    checked_path, create_synced_directories, file_sha256_hex, recover_journal_under_lock,
+    reread_and_finalize_under_lock, validate_id, write_atomic_json, write_synced_bytes, AuditSink,
+    CrashPoint, SharedStateRoot, StagedFileWrite,
 };
 
 use crate::manifest::{CatalogAppKind, InstallerKind, ManifestProvenance};
@@ -199,18 +199,12 @@ fn reconcile_cli_wal_under_lock(
             jrn.action.as_str(),
             "cli-install" | "cli-upgrade" | "cli-uninstall"
         ) {
-            let _ = recover_journal_under_lock(
-                bin_lock,
-                &jrn.tx_id,
-                audit_sink,
-                &|p| {
-                    bin_lock
-                        .validate_target(p)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                },
-                CrashPoint::None,
-            )?;
+            let _ = recover_journal_under_lock(bin_lock, &jrn.tx_id, audit_sink, &|p| {
+                bin_lock
+                    .validate_target(p)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })?;
         } else {
             return Err(InstallerError::PreconditionFailed(format!(
                 "目标命令行目录存在尚未解决的非 CLI 事务 {}（{:?}），请先完成恢复后再操作。",
@@ -242,18 +236,19 @@ pub fn install_or_upgrade_cli_binary_with_fault(
     validate_id(tx_id)?;
     validate_id(binary_name)?;
 
-    // P2-2: Read the staged binary ONCE and verify SHA-256 over the exact buffer passed to WAL
-    // so a concurrent change to `staged_binary_path` can never cause digest/content divergence!
-    let bin_bytes = fs::read(staged_binary_path)?;
-    let actual_sha = tx_engine::sha256_hex(&bin_bytes);
+    // Fixed lock order: managed bin dir lock FIRST, shared user PATH lock SECOND.
+    let bin_lock = shared.try_acquire_lock(managed_bin_dir, flavor_id, tx_id, "cli-install")?;
+    // Accept one-shot inputs such as a pipe. Pin the bytes while streaming into
+    // a private regular file that stays owned by this lock through WAL staging.
+    let scratch = tx_engine::LockedScratch::new(&bin_lock, "cli-install")?;
+    let snapshot = scratch.path().join("payload");
+    let actual_sha = tx_engine::copy_synced_with_hash(staged_binary_path, &snapshot)?;
     if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
         return Err(InstallerError::IntegrityMismatch(format!(
             "CLI 二进制 SHA-256 不一致：期望 {expected_sha256}，实际 {actual_sha}"
         )));
     }
 
-    // Fixed lock order: managed bin dir lock FIRST, shared user PATH lock SECOND.
-    let bin_lock = shared.try_acquire_lock(managed_bin_dir, flavor_id, tx_id, "cli-install")?;
     let path_lock = shared.try_acquire_lock(
         &path_lock_resource(shared),
         flavor_id,
@@ -347,18 +342,6 @@ pub fn install_or_upgrade_cli_binary_with_fault(
         }
     }
 
-    // Persist durable CLI install intent BEFORE touching `target_bin` or user PATH!
-    let cli_tx = CliInstallTxJournal {
-        schema_version: 1,
-        tx_id: tx_id.to_string(),
-        install_id: install_id.to_string(),
-        app_id: app_id.to_string(),
-        binary_name: binary_name.to_string(),
-        expected_sha256: actual_sha.clone(),
-        version: version.to_string(),
-    };
-    write_atomic_json(&tx_marker, &cli_tx, &format!("cli-tx-{tx_id}"))?;
-
     let action = if existing_rec.is_some() {
         "cli-upgrade"
     } else {
@@ -374,27 +357,39 @@ pub fn install_or_upgrade_cli_binary_with_fault(
                 .ok()
                 .is_some_and(|s| s.eq_ignore_ascii_case(&actual_sha)));
     if !already_committed_exact {
+        tx_engine::require_new_tx_id(&bin_lock, tx_id)?;
+    }
+
+    // Persist durable CLI install intent BEFORE touching `target_bin` or user PATH!
+    let cli_tx = CliInstallTxJournal {
+        schema_version: 1,
+        tx_id: tx_id.to_string(),
+        install_id: install_id.to_string(),
+        app_id: app_id.to_string(),
+        binary_name: binary_name.to_string(),
+        expected_sha256: actual_sha.clone(),
+        version: version.to_string(),
+    };
+    write_atomic_json(&tx_marker, &cli_tx, &format!("cli-tx-{tx_id}"))?;
+
+    if !already_committed_exact {
         let writes = [StagedFileWrite {
             role: "cli_binary".into(),
             target_path: target_bin.clone(),
-            new_bytes: Some(bin_bytes),
+            payload: Some(tx_engine::StagedPayload::TempFile(snapshot)),
         }];
         let note = format!("安装/更新受管 CLI {app_id}（版本 {version}）");
         let crash_point = match fault {
             CliInstallFault::MidFileCommitBeforeCommitted => CrashPoint::MidCommittingAfter(1),
             _ => CrashPoint::None,
         };
-        execute_journaled_file_transaction(
-            &bin_lock,
-            tx_id,
-            app_id,
-            action,
-            flavor_id,
-            &note,
-            &writes,
-            audit_sink,
-            crash_point,
-        )?;
+        let pins = std::collections::BTreeMap::from([("cli_binary".into(), actual_sha.clone())]);
+        tx_engine::fault_injection::with(crash_point, || {
+            tx_engine::TxRequest::new(tx_id, app_id, action, flavor_id, &writes)
+                .note(&note)
+                .expected_outputs(&pins)
+                .execute(&bin_lock, audit_sink)
+        })?;
     }
 
     #[cfg(unix)]
@@ -571,20 +566,12 @@ pub fn uninstall_managed_cli(
         let writes = [StagedFileWrite {
             role: "cli_binary".into(),
             target_path: bin_path,
-            new_bytes: None,
+            payload: None,
         }];
         let note = format!("卸载受管 CLI {}（版本 {}）", record.app_id, record.version);
-        execute_journaled_file_transaction(
-            &bin_lock,
-            tx_id,
-            &record.app_id,
-            "cli-uninstall",
-            flavor_id,
-            &note,
-            &writes,
-            audit_sink,
-            CrashPoint::None,
-        )?;
+        tx_engine::TxRequest::new(tx_id, &record.app_id, "cli-uninstall", flavor_id, &writes)
+            .note(&note)
+            .execute(&bin_lock, audit_sink)?;
     }
 
     // Reconcile shared PATH BEFORE removing the install record so a crash in PATH cleanup

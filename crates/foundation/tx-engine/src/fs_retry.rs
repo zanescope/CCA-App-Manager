@@ -5,7 +5,7 @@
 //! Inspired by `Wangnov/Codex-App-Manager` (MIT) backoff policy.
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -60,6 +60,13 @@ pub fn tx_scoped_sibling_path(target: &Path, tx_id: &str, ext: &str) -> PathBuf 
 /// Write raw bytes to `path` and flush OS file buffers (`sync_all`) so power loss
 /// cannot leave truncated data in a staged artifact or WAL journal.
 pub fn write_synced_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = create_private_file(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    sync_parent(path)
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
         create_synced_directories(parent)?;
     }
@@ -70,10 +77,17 @@ pub fn write_synced_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut f = retry_transient_fs(|| options.open(path))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    sync_parent(path)
+    retry_transient_fs(|| options.open(path))
+}
+
+/// Create a new synced file, returning the SHA-256 computed as its contents were copied.
+pub fn copy_synced_with_hash(src: &Path, dst: &Path) -> io::Result<String> {
+    let input = retry_transient_fs(|| File::open(src))?;
+    let mut output = create_private_file(dst)?;
+    let hash = crate::hash::copy_and_hash(input, &mut output)?;
+    output.sync_all()?;
+    sync_parent(dst)?;
+    Ok(hash)
 }
 
 /// Persist every newly created directory entry in its parent before relying on children.
@@ -218,6 +232,18 @@ pub fn publish_new(src: &Path, dst: &Path) -> io::Result<()> {
     {
         fs::hard_link(src, dst)?;
         sync_parent(dst)
+    }
+}
+
+/// Move a completed directory under the installation lock. Persist both directory entries.
+pub(crate) fn archive_directory(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return retry_transient_fs(|| win32_atomic::move_new(src, dst));
+    #[cfg(not(windows))]
+    {
+        retry_transient_fs(|| fs::rename(src, dst))?;
+        sync_parent(dst)?;
+        sync_parent(src)
     }
 }
 

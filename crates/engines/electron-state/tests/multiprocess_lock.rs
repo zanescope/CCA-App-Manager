@@ -164,19 +164,20 @@ fn child_commit_then_crash_before_audit() {
     let lock = shared
         .try_acquire_lock(&app_root, "community", "tx-mp-crash-commit", "localize")
         .expect("child 2 should acquire OS lock");
-    let err = execute_versioned_asar_patch(
-        &lock,
-        &target,
-        &spec,
-        None,
-        &[],
-        "tx-mp-crash-commit",
-        "community",
-        "cross-process commit crash test",
-        &sig,
-        &audit,
-        CrashPoint::AfterTerminalBeforeAudit,
-    )
+    let err = tx_engine::fault_injection::with(CrashPoint::AfterTerminalBeforeAudit, || {
+        execute_versioned_asar_patch(
+            &lock,
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-mp-crash-commit",
+            "community",
+            "cross-process commit crash test",
+            &sig,
+            &audit,
+        )
+    })
     .unwrap_err();
     assert!(err.to_string().contains("AfterTerminalBeforeAudit"));
     assert!(!audit_file.exists(), "child must exit BEFORE writing audit");

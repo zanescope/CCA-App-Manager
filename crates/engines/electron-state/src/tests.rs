@@ -102,19 +102,20 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
         let lock = shared
             .try_acquire_lock(&app1, "community", "tx-prep-1", "localize")
             .unwrap();
-        let err = execute_versioned_asar_patch(
-            &lock,
-            &target1,
-            &spec,
-            None,
-            &[],
-            "tx-prep-1",
-            "community",
-            "prep crash",
-            &sig,
-            &audit,
-            CrashPoint::AfterPreparing,
-        )
+        let err = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
+            execute_versioned_asar_patch(
+                &lock,
+                &target1,
+                &spec,
+                None,
+                &[],
+                "tx-prep-1",
+                "community",
+                "prep crash",
+                &sig,
+                &audit,
+            )
+        })
         .unwrap_err();
         assert!(err.to_string().contains("AfterPreparing"));
     }
@@ -130,14 +131,9 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
         let lock = shared
             .try_acquire_lock(&app1, "community", "rec-1", "recover")
             .unwrap();
-        let outcome =
-            recover_journal_under_lock(&lock, "tx-prep-1", &audit, &|_| Ok(()), CrashPoint::None)
-                .unwrap();
+        let outcome = recover_journal_under_lock(&lock, "tx-prep-1", &audit, &|_| Ok(())).unwrap();
         assert_eq!(outcome.final_state, TxState::RolledBack);
-        let jrn: TxJournal = serde_json::from_slice(
-            &fs::read(journal_file_path(&lock.tx_dir(), "tx-prep-1")).unwrap(),
-        )
-        .unwrap();
+        let jrn = load_journal_under_lock(&lock, "tx-prep-1").unwrap();
         assert!(jrn.audit_committed && jrn.temp_cleaned);
     }
     assert_eq!(snap1, snapshot_dir_sha256(&app1, false).unwrap());
@@ -150,19 +146,20 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
         let lock = shared
             .try_acquire_lock(&app2, "community", "tx-prep-2", "localize")
             .unwrap();
-        let _ = execute_versioned_asar_patch(
-            &lock,
-            &target2,
-            &spec,
-            None,
-            &[],
-            "tx-prep-2",
-            "community",
-            "prep crash ext",
-            &sig,
-            &audit,
-            CrashPoint::AfterPreparing,
-        );
+        let _ = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
+            execute_versioned_asar_patch(
+                &lock,
+                &target2,
+                &spec,
+                None,
+                &[],
+                "tx-prep-2",
+                "community",
+                "prep crash ext",
+                &sig,
+                &audit,
+            )
+        });
     }
     // External tool alters app.asar while app is crashed!
     fs::write(&target2.primary_asar, b"EXTERNALLY_MODIFIED_CONTENT").unwrap();
@@ -173,9 +170,7 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
         let lock = shared
             .try_acquire_lock(&app2, "community", "rec-2", "recover")
             .unwrap();
-        let err =
-            recover_journal_under_lock(&lock, "tx-prep-2", &audit, &|_| Ok(()), CrashPoint::None)
-                .unwrap_err();
+        let err = recover_journal_under_lock(&lock, "tx-prep-2", &audit, &|_| Ok(())).unwrap_err();
         assert!(matches!(
             err,
             InstallStateError::RecoveryBlockedExternalChange(_)
@@ -194,18 +189,10 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
         assert_eq!(jrn.state, TxState::RecoveryBlockedExternalChange);
 
         // Subsequent new mutations MUST remain blocked across restarts!
-        let block_err = tx_engine::execute_journaled_file_transaction(
-            &lock,
-            "tx-new",
-            "demo",
-            "localize",
-            "community",
-            "should block",
-            &[],
-            &audit,
-            CrashPoint::None,
-        )
-        .unwrap_err();
+        let block_err = tx_engine::TxRequest::new("tx-new", "demo", "localize", "community", &[])
+            .note("should block")
+            .execute(&lock, &audit)
+            .unwrap_err();
         assert!(matches!(
             block_err,
             tx_engine::TxError::UnresolvedTransaction { .. }
@@ -235,19 +222,20 @@ fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
         let lock = shared
             .try_acquire_lock(&app, "community", "tx-term-1", "localize")
             .unwrap();
-        let err = execute_versioned_asar_patch(
-            &lock,
-            &target,
-            &spec,
-            None,
-            &[],
-            "tx-term-1",
-            "community",
-            "commit before audit crash",
-            &sig,
-            &audit,
-            CrashPoint::AfterTerminalBeforeAudit,
-        )
+        let err = tx_engine::fault_injection::with(CrashPoint::AfterTerminalBeforeAudit, || {
+            execute_versioned_asar_patch(
+                &lock,
+                &target,
+                &spec,
+                None,
+                &[],
+                "tx-term-1",
+                "community",
+                "commit before audit crash",
+                &sig,
+                &audit,
+            )
+        })
         .unwrap_err();
         assert!(err.to_string().contains("AfterTerminalBeforeAudit"));
     }
@@ -323,27 +311,24 @@ fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
         let lock = shared
             .try_acquire_lock(&app_rb, "community", "tx-rb-term", "localize")
             .unwrap();
-        let _ = execute_versioned_asar_patch(
-            &lock,
-            &target_rb,
-            &spec,
-            None,
-            &[],
-            "tx-rb-term",
-            "community",
-            "mid commit crash",
-            &sig,
-            &audit,
-            CrashPoint::MidCommittingAfter(1),
-        );
+        let _ = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
+            execute_versioned_asar_patch(
+                &lock,
+                &target_rb,
+                &spec,
+                None,
+                &[],
+                "tx-rb-term",
+                "community",
+                "mid commit crash",
+                &sig,
+                &audit,
+            )
+        });
         // Crash RIGHT AFTER writing ROLLED_BACK terminal state, before audit & temp cleanup!
-        let err = recover_journal_under_lock(
-            &lock,
-            "tx-rb-term",
-            &audit,
-            &|_| Ok(()),
-            CrashPoint::AfterTerminalBeforeAudit,
-        )
+        let err = tx_engine::fault_injection::with(CrashPoint::AfterTerminalBeforeAudit, || {
+            recover_journal_under_lock(&lock, "tx-rb-term", &audit, &|_| Ok(()))
+        })
         .unwrap_err();
         assert!(err.to_string().contains("AfterTerminalBeforeAudit"));
     }
@@ -415,7 +400,6 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
             "apply pack A",
             &sig,
             &audit,
-            CrashPoint::None,
         )
         .unwrap();
     }
@@ -429,19 +413,20 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
         let lock = shared
             .try_acquire_lock(&app, "community", "tx-b", "localize")
             .unwrap();
-        let err = execute_versioned_asar_patch(
-            &lock,
-            &target,
-            &spec_b,
-            None,
-            &[],
-            "tx-b",
-            "community",
-            "upgrade A -> B",
-            &sig,
-            &audit,
-            CrashPoint::MidCommittingAfter(1),
-        )
+        let err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
+            execute_versioned_asar_patch(
+                &lock,
+                &target,
+                &spec_b,
+                None,
+                &[],
+                "tx-b",
+                "community",
+                "upgrade A -> B",
+                &sig,
+                &audit,
+            )
+        })
         .unwrap_err();
         assert!(err.to_string().contains("MidCommittingAfter(1)"));
     }
@@ -451,13 +436,9 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
         let lock = shared
             .try_acquire_lock(&app, "community", "rec-b1", "recover")
             .unwrap();
-        let err = recover_journal_under_lock(
-            &lock,
-            "tx-b",
-            &audit,
-            &|_| Ok(()),
-            CrashPoint::MidRollingBackAfter(1),
-        )
+        let err = tx_engine::fault_injection::with(CrashPoint::MidRollingBackAfter(1), || {
+            recover_journal_under_lock(&lock, "tx-b", &audit, &|_| Ok(()))
+        })
         .unwrap_err();
         assert!(err.to_string().contains("MidRollingBackAfter(1)"));
         let jrn: TxJournal =
@@ -471,9 +452,7 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
         let lock = shared
             .try_acquire_lock(&app, "community", "rec-b2", "recover")
             .unwrap();
-        let outcome =
-            recover_journal_under_lock(&lock, "tx-b", &audit, &|_| Ok(()), CrashPoint::None)
-                .unwrap();
+        let outcome = recover_journal_under_lock(&lock, "tx-b", &audit, &|_| Ok(())).unwrap();
         assert_eq!(outcome.final_state, TxState::RolledBack);
 
         // Installation STILL classifies cleanly as PatchedByCca (Pack A)!
@@ -517,7 +496,6 @@ fn suite_c_lock_inner_reread_prevents_rolling_back_completed_commit() {
             "A commits",
             &sig,
             &audit,
-            CrashPoint::None,
         )
         .unwrap();
     }
@@ -530,8 +508,7 @@ fn suite_c_lock_inner_reread_prevents_rolling_back_completed_commit() {
             .try_acquire_lock(&app, "custom-edition", "rec-b", "recover")
             .unwrap();
         let outcome =
-            recover_journal_under_lock(&lock_b, "tx-a-done", &audit, &|_| Ok(()), CrashPoint::None)
-                .unwrap();
+            recover_journal_under_lock(&lock_b, "tx-a-done", &audit, &|_| Ok(())).unwrap();
         assert_eq!(outcome.final_state, TxState::Committed);
         assert_eq!(outcome.rolled_back_files, 0);
     }
@@ -577,7 +554,6 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             "first localize",
             &sig_unsigned,
             &audit,
-            CrashPoint::None,
         )
         .unwrap();
         assert_eq!(
@@ -598,7 +574,6 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             "community",
             &sig_unsigned,
             &audit,
-            CrashPoint::None,
         )
         .unwrap();
         assert_eq!(
@@ -625,7 +600,6 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             "re-localize after restore",
             &sig_unsigned,
             &audit,
-            CrashPoint::None,
         )
         .unwrap();
         assert_eq!(
@@ -660,7 +634,6 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             "signed v1",
             &sig_ok,
             &audit,
-            CrashPoint::None,
         )
         .unwrap();
         assert_eq!(
@@ -695,7 +668,6 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             "should refuse unverified v2",
             &sig_fail,
             &audit,
-            CrashPoint::None,
         )
         .unwrap_err();
         assert!(matches!(err, InstallStateError::BaselineBlocked { .. }));
@@ -762,18 +734,22 @@ fn preparing_journal_precedes_preimages_and_orphan_tx_dir_blocks_new_writes() {
         let lock = shared
             .try_acquire_lock(&app, "community", "tx-first-jrn", "localize")
             .unwrap();
-        let err = execute_versioned_asar_patch(
-            &lock,
-            &target,
-            &spec,
-            None,
-            &[],
-            "tx-first-jrn",
-            "community",
-            "crash before preimages",
-            &sig,
-            &audit,
+        let err = tx_engine::fault_injection::with(
             CrashPoint::AfterPreparingJournalBeforePreimages,
+            || {
+                execute_versioned_asar_patch(
+                    &lock,
+                    &target,
+                    &spec,
+                    None,
+                    &[],
+                    "tx-first-jrn",
+                    "community",
+                    "crash before preimages",
+                    &sig,
+                    &audit,
+                )
+            },
         )
         .unwrap_err();
         assert!(err
@@ -789,14 +765,7 @@ fn preparing_journal_precedes_preimages_and_orphan_tx_dir_blocks_new_writes() {
             .exists());
 
         // Recovering this PREPARING journal cleanly rolls back without needing preimages!
-        let rec = recover_journal_under_lock(
-            &lock,
-            "tx-first-jrn",
-            &audit,
-            &|_| Ok(()),
-            CrashPoint::None,
-        )
-        .unwrap();
+        let rec = recover_journal_under_lock(&lock, "tx-first-jrn", &audit, &|_| Ok(())).unwrap();
         assert_eq!(rec.final_state, TxState::RolledBack);
         assert_eq!(orig_snap, snapshot_dir_sha256(&app, false).unwrap());
     }
@@ -829,7 +798,6 @@ fn preparing_journal_precedes_preimages_and_orphan_tx_dir_blocks_new_writes() {
             "should block on orphan",
             &sig,
             &audit,
-            CrashPoint::None,
         )
         .unwrap_err();
         assert!(matches!(
@@ -878,19 +846,20 @@ fn cleanup_failure_keeps_temp_cleaned_false_and_retries_after_unlock() {
         let lock = shared
             .try_acquire_lock(&app, "community", "tx-clean-lock", "localize")
             .unwrap();
-        let err = execute_versioned_asar_patch(
-            &lock,
-            &target,
-            &spec,
-            None,
-            &[],
-            "tx-clean-lock",
-            "community",
-            "after audit crash",
-            &sig,
-            &audit,
-            CrashPoint::AfterAuditBeforeCleanup,
-        )
+        let err = tx_engine::fault_injection::with(CrashPoint::AfterAuditBeforeCleanup, || {
+            execute_versioned_asar_patch(
+                &lock,
+                &target,
+                &spec,
+                None,
+                &[],
+                "tx-clean-lock",
+                "community",
+                "after audit crash",
+                &sig,
+                &audit,
+            )
+        })
         .unwrap_err();
         assert!(err.to_string().contains("AfterAuditBeforeCleanup"));
     }
@@ -950,10 +919,7 @@ fn cleanup_failure_keeps_temp_cleaned_false_and_retries_after_unlock() {
         let summary = reread_and_finalize_under_lock(&lock, &audit).unwrap();
         assert_eq!(summary.finalized_terminal_tx_ids, vec!["tx-clean-lock"]);
 
-        let jrn: TxJournal = serde_json::from_slice(
-            &fs::read(journal_file_path(&lock.tx_dir(), "tx-clean-lock")).unwrap(),
-        )
-        .unwrap();
+        let jrn = load_journal_under_lock(&lock, "tx-clean-lock").unwrap();
         assert!(jrn.temp_cleaned);
         assert!(!preimage_path.exists());
     }

@@ -21,11 +21,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{InstallStateError, Result};
 use asar_core::integrity::{
-    compute_macos_integrity_dictionary_digest, read_electron_framework_active_digests,
-    read_embedded_asar_hash_bytes,
+    compute_macos_integrity_dictionary_digest, read_embedded_asar_hash_file,
+    read_framework_digests_file,
 };
 use asar_core::parser::{compute_unpacked_tree_digest, file_sha256_hex, sha256_hex};
-use tx_engine::{write_atomic_json, write_synced_bytes, TargetLockGuard};
+use tx_engine::{write_atomic_json, TargetLockGuard};
+
+const LOCALIZATION_MARKERS: &[&str] = &["CCA_I18N_BEGIN", "CCA_APP_MANAGER_PATCH"];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -454,8 +456,7 @@ pub(crate) fn discover_macos_bundle_sync_targets(
     let active_framework = if fw.try_exists()? {
         reject_linked_members(&bundle_root, &fw)?;
         if fw.is_file() {
-            let fw_bytes = fs::read(&fw)?;
-            match read_electron_framework_active_digests(&fw_bytes)? {
+            match read_framework_digests_file(&fw)? {
                 Some(active_digests) => Some((fw, active_digests.len())),
                 None => None,
             }
@@ -545,8 +546,7 @@ pub fn verify_macos_bundle_sync_compatible(
                 )
             })?;
         let expected_digest = compute_macos_integrity_dictionary_digest(&entries);
-        let fw_bytes = fs::read(fw)?;
-        let active = read_electron_framework_active_digests(&fw_bytes)?.ok_or_else(|| {
+        let active = read_framework_digests_file(fw)?.ok_or_else(|| {
             InstallStateError::ValidationFailed(
                 "Electron Framework missing active IntegrityDictionaryDigestSlot".into(),
             )
@@ -646,7 +646,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
     let mut current_header_hashes = BTreeMap::new();
 
     // 1. Parse primary ASAR & check unpacked sidecar completeness.
-    let primary_bytes = match fs::read(&target.primary_asar) {
+    let primary_sha = match file_sha256_hex(&target.primary_asar) {
         Ok(b) => b,
         Err(e) => {
             return Ok(BaselineClassification {
@@ -661,10 +661,10 @@ pub fn classify_install_baseline_with_verified_blockmap(
             });
         }
     };
-    let primary_sha = sha256_hex(&primary_bytes);
+
     current_file_hashes.insert("primary_asar".into(), primary_sha.clone());
 
-    let parsed_primary = match asar_core::parser::parse_asar_bytes(primary_bytes) {
+    let parsed_primary = match asar_core::parse_asar_file(&target.primary_asar) {
         Ok(p) => p,
         Err(e) => {
             return Ok(BaselineClassification {
@@ -743,11 +743,11 @@ pub fn classify_install_baseline_with_verified_blockmap(
         });
     }
     let mut unpacked_tree_digest = compute_unpacked_tree_digest(&target.primary_asar)?;
-    let mut has_patch_markers = parsed_primary.contains_known_patch_markers();
+    let mut has_patch_markers = parsed_primary.contains_patch_markers(LOCALIZATION_MARKERS)?;
 
     // 2. Optional secondary ASAR (e.g. Claude `ion-dist.asar`).
     if let Some(sec_asar) = &target.secondary_asar {
-        let sec_bytes = match fs::read(sec_asar) {
+        let secondary_sha = match file_sha256_hex(sec_asar) {
             Ok(b) => b,
             Err(e) => {
                 return Ok(BaselineClassification {
@@ -762,8 +762,8 @@ pub fn classify_install_baseline_with_verified_blockmap(
                 });
             }
         };
-        current_file_hashes.insert("secondary_asar".into(), sha256_hex(&sec_bytes));
-        let parsed_sec = match asar_core::parser::parse_asar_bytes(sec_bytes) {
+        current_file_hashes.insert("secondary_asar".into(), secondary_sha);
+        let parsed_sec = match asar_core::parse_asar_file(sec_asar) {
             Ok(p) => p,
             Err(e) => {
                 return Ok(BaselineClassification {
@@ -798,7 +798,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
             );
             unpacked_tree_digest = Some(sha256_hex(pair.as_bytes()));
         }
-        if parsed_sec.contains_known_patch_markers() {
+        if parsed_sec.contains_patch_markers(LOCALIZATION_MARKERS)? {
             has_patch_markers = true;
         }
     }
@@ -819,7 +819,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
     // 3. Optional executable hash consistency check.
     let mut exe_embedded_matches = true;
     if let Some(exe_path) = &target.exe_path {
-        let exe_bytes = match fs::read(exe_path) {
+        let exe_sha = match file_sha256_hex(exe_path) {
             Ok(b) => b,
             Err(e) => {
                 return Ok(BaselineClassification {
@@ -834,14 +834,14 @@ pub fn classify_install_baseline_with_verified_blockmap(
                 });
             }
         };
-        current_file_hashes.insert("exe".into(), sha256_hex(&exe_bytes));
+        current_file_hashes.insert("exe".into(), exe_sha);
 
         let primary_name = target
             .primary_asar
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("app.asar");
-        exe_embedded_matches = read_embedded_asar_hash_bytes(&exe_bytes, primary_name)
+        exe_embedded_matches = read_embedded_asar_hash_file(exe_path, primary_name)
             .is_ok_and(|embedded| embedded.eq_ignore_ascii_case(&primary_header_sha));
         if let Some(sec_asar) = &target.secondary_asar {
             let sec_name = sec_asar
@@ -849,7 +849,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
                 .and_then(|n| n.to_str())
                 .unwrap_or("ion-dist.asar");
             exe_embedded_matches &=
-                read_embedded_asar_hash_bytes(&exe_bytes, sec_name).is_ok_and(|embedded| {
+                read_embedded_asar_hash_file(exe_path, sec_name).is_ok_and(|embedded| {
                     current_header_hashes
                         .get("secondary_asar")
                         .is_some_and(|h| h.eq_ignore_ascii_case(&embedded))
@@ -871,7 +871,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
             if let Some(bak_entry) = bak.files.iter().find(|f| f.role == role_name) {
                 let path = target.install_root.join(&bak_entry.relative_path);
                 reject_linked_members(&target.install_root, &path)?;
-                let bytes = match fs::read(&path) {
+                let member_sha = match file_sha256_hex(&path) {
                     Ok(b) => b,
                     Err(e) => {
                         return Ok(BaselineClassification {
@@ -893,10 +893,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
                         .and_then(|b| asar_core::integrity::plist_integrity_entries(&b).ok())
                         .flatten()
                         .map(|entries| compute_macos_integrity_dictionary_digest(&entries));
-                    let fw_matches = match (
-                        expected_digest,
-                        read_electron_framework_active_digests(&bytes),
-                    ) {
+                    let fw_matches = match (expected_digest, read_framework_digests_file(&path)) {
                         (Some(expected), Ok(Some(active))) => {
                             active.iter().all(|slot| slot == &expected)
                         }
@@ -904,7 +901,7 @@ pub fn classify_install_baseline_with_verified_blockmap(
                     };
                     exe_embedded_matches &= fw_matches;
                 }
-                current_file_hashes.insert(role_name.into(), sha256_hex(&bytes));
+                current_file_hashes.insert(role_name.into(), member_sha);
                 owned_bundle_paths.push((role_name, path));
             }
         }
@@ -1147,8 +1144,7 @@ pub fn create_versioned_backup_set_with_bundle_sync(
                     )
                 })?;
             let expected_digest = compute_macos_integrity_dictionary_digest(&entries);
-            let fw_bytes = fs::read(fw)?;
-            let active = read_electron_framework_active_digests(&fw_bytes)?.ok_or_else(|| {
+            let active = read_framework_digests_file(fw)?.ok_or_else(|| {
                 InstallStateError::ValidationFailed(
                     "Electron Framework missing active IntegrityDictionaryDigestSlot".into(),
                 )
@@ -1200,8 +1196,9 @@ pub fn create_versioned_backup_set_with_bundle_sync(
                          require_classified_hash: bool|
      -> Result<()> {
         reject_linked_members(&target.install_root, path)?;
-        let bytes = fs::read(path)?;
-        let sha = sha256_hex(&bytes);
+        let stored_filename = format!("{role}.bak");
+        let dst = backup_stored_file_path(&backups_dir, backup_id, &stored_filename);
+        let sha = tx_engine::copy_synced_with_hash(path, &dst)?;
         if let Some(expected_sha) = classification.current_file_hashes.get(role) {
             if expected_sha != &sha {
                 return Err(InstallStateError::ValidationFailed(format!(
@@ -1212,17 +1209,6 @@ pub fn create_versioned_backup_set_with_bundle_sync(
             return Err(InstallStateError::ValidationFailed(format!(
                 "{role} missing from baseline classification"
             )));
-        }
-        let stored_filename = format!("{role}.bak");
-        let dst = backup_stored_file_path(&backups_dir, backup_id, &stored_filename);
-        write_synced_bytes(&dst, &bytes)?;
-        let verify_sha = file_sha256_hex(&dst)?;
-        if verify_sha != sha {
-            return Err(InstallStateError::BackupIntegrityMismatch {
-                path: dst.display().to_string(),
-                expected: sha,
-                actual: verify_sha,
-            });
         }
         entries.push(BackupFileEntry {
             role: role.to_string(),

@@ -80,7 +80,6 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
             "nope",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(err_unauth.contains("白名单"));
@@ -108,25 +107,15 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
 
     // 2. Running target process MUST block mutation!
     let err_proc = coord
-        .execute_guarded_patch(
-            &target,
-            &spec,
-            None,
-            &[],
-            "tx-proc",
-            "nope",
-            &sig,
-            &running,
-            CrashPoint::None,
-        )
+        .execute_guarded_patch(&target, &spec, None, &[], "tx-proc", "nope", &sig, &running)
         .unwrap_err();
     assert!(err_proc.contains("Claude.exe"));
     assert!(err_proc.contains("cowork-svc.exe"));
     assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
 
     // 3. Simulate crash mid-COMMITTING while client stopped.
-    let crash_err = coord
-        .execute_guarded_patch(
+    let crash_err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
+        coord.execute_guarded_patch(
             &target,
             &spec,
             None,
@@ -135,9 +124,9 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
             "crash mid commit",
             &sig,
             &stopped,
-            CrashPoint::MidCommittingAfter(1),
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert!(crash_err.contains("MidCommittingAfter(1)"));
 
     // 4. Phase A read-only discovery sees COMMITTING without mutating anything!
@@ -159,28 +148,16 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
 
     // 5. Guarded recovery MUST STILL REFUSE while client is running!
     assert!(coord
-        .recover_pending("codex", &app_root, "tx-crash-1", &stopped, CrashPoint::None)
+        .recover_pending("codex", &app_root, "tx-crash-1", &stopped)
         .is_err());
     let rec_blocked = coord
-        .recover_pending(
-            "claude",
-            &app_root,
-            "tx-crash-1",
-            &running,
-            CrashPoint::None,
-        )
+        .recover_pending("claude", &app_root, "tx-crash-1", &running)
         .unwrap_err();
     assert!(rec_blocked.contains("Claude.exe"));
 
     // 6. Client exits -> guarded recovery rolls back cleanly & persists 1 audit record!
     let rec_ok = coord
-        .recover_pending(
-            "claude",
-            &app_root,
-            "tx-crash-1",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("claude", &app_root, "tx-crash-1", &stopped)
         .unwrap();
     assert_eq!(rec_ok.final_state, TxState::RolledBack);
     assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
@@ -197,17 +174,18 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
     // 7. Cross-flavor visibility & blocked-state manual resolution flow:
     // Simulate Preparing crash from flavor "community", external tampering, then flavor "custom-edition"
     // discovers it, blocks new mutations (including legacy single-file backup!), and resolves manually.
-    let _ = coord.execute_guarded_patch(
-        &target,
-        &spec,
-        None,
-        &[],
-        "tx-cross-blk",
-        "prep crash",
-        &sig,
-        &stopped,
-        CrashPoint::AfterPreparing,
-    );
+    let _ = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
+        coord.execute_guarded_patch(
+            &target,
+            &spec,
+            None,
+            &[],
+            "tx-cross-blk",
+            "prep crash",
+            &sig,
+            &stopped,
+        )
+    });
     fs::write(&target.primary_asar, b"EXTERNAL_TAMPER").unwrap();
 
     let coord_custom = OperationCoordinator::new(
@@ -222,13 +200,7 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
         .unwrap();
 
     let blk_err = coord_custom
-        .recover_pending(
-            "claude",
-            &app_root,
-            "tx-cross-blk",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("claude", &app_root, "tx-cross-blk", &stopped)
         .unwrap_err();
     assert!(blk_err.contains("受阻态"));
 
@@ -407,7 +379,6 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
             "localize v1",
             &sig_unverified,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_ne!(v1_orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
@@ -419,7 +390,6 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
             &target_v1.primary_asar,
             &sig_unverified,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(rst_rec.action, "restore");
@@ -455,7 +425,6 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
             &target_v2.primary_asar,
             &sig_unverified,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(err_unverified.contains("不兼容"));
@@ -470,7 +439,6 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
             &target_v2.primary_asar,
             &sig_official,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(err_official.contains("不兼容"));
@@ -490,7 +458,6 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
                 "fixture",
                 &sig_unverified,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap_err();
         assert!(err.contains("UnverifiedVersionChange"));
@@ -567,7 +534,6 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
             &target_legacy.primary_asar,
             &sig_unverified,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(err_legacy.contains("backup") || err_legacy.contains("missing"));

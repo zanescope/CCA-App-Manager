@@ -11,6 +11,7 @@ pub mod downloader;
 pub mod error;
 pub mod manifest;
 pub mod native_installer;
+mod paths;
 pub mod portable_publish;
 pub mod records;
 pub mod uninstall;

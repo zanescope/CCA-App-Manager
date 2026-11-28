@@ -7,28 +7,32 @@
 
 pub mod audit;
 pub mod error;
+#[doc(hidden)]
+pub mod fault_injection;
 pub mod fs_retry;
 pub mod hash;
 pub mod journal;
 pub mod process_capture;
+mod scratch;
 pub mod shared_state;
+pub use scratch::LockedScratch;
 
 pub use audit::{AuditFileRecord, AuditRecord, AuditSink};
 pub use error::{Result, TxError};
 pub use fs_retry::{
-    atomic_replace_file_with_tx_id, create_synced_directories, is_transient_windows_fs_error,
-    publish_new, retry_transient_fs, retry_transient_fs_with_delays, sync_parent,
-    tx_scoped_sibling_path, write_atomic_json, write_synced_bytes, WINDOWS_FS_RETRY_DELAYS_MS,
+    atomic_replace_file_with_tx_id, copy_synced_with_hash, create_synced_directories,
+    is_transient_windows_fs_error, publish_new, retry_transient_fs, retry_transient_fs_with_delays,
+    sync_parent, tx_scoped_sibling_path, write_atomic_json, write_synced_bytes,
+    WINDOWS_FS_RETRY_DELAYS_MS,
 };
 pub use hash::{file_sha256_hex, sha256_hex};
 pub use journal::{
-    discover_pending_journals_readonly, execute_journaled_file_transaction,
-    execute_journaled_file_transaction_with_sync, execute_with_expected_sources_and_sync,
-    journal_dir, journal_file_path, load_journal_under_lock, preimage_file_path,
-    recover_journal_under_lock, recover_journal_under_lock_with_sync,
-    reread_and_finalize_under_lock, reread_and_finalize_under_lock_with_sync,
-    resolve_blocked_journal_manually_under_lock, CrashPoint, LockInspectionSummary, PostCommitSync,
-    RecoveryOutcome, StagedFileWrite, TxFileEntry, TxJournal, TxState,
+    discover_pending_journals_readonly, existing_journal_dir, journal_dir, journal_file_path,
+    load_journal_under_lock, preimage_file_path, recover_journal_under_lock,
+    recover_journal_under_lock_with_sync, require_new_tx_id, reread_and_finalize_under_lock,
+    reread_and_finalize_under_lock_with_sync, resolve_blocked_journal_manually_under_lock,
+    CrashPoint, LockInspectionSummary, PostCommitSync, RecoveryOutcome, StagedFileWrite,
+    StagedPayload, TxFileEntry, TxJournal, TxRequest, TxState, TX_JOURNAL_VERSION,
 };
 pub use process_capture::{
     decode_process_output, run_command_captured, ProcessCaptureConfig, ProcessCaptureError,

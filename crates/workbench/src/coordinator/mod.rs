@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use adapter_codex::{
-    build_codex_asar_patch_spec, plan_apply_locale_override, plan_revert_locale_override,
+    plan_apply_locale_override, plan_codex_asar_file, plan_revert_locale_override,
     resolve_codex_payload_root, validate_codex_portable_source,
     validate_codex_portable_source_with_trusted_blockmap,
     verify_codex_portable_destination_with_trusted_blockmap, CodexPortableCloneReport,

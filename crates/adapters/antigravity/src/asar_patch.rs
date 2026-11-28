@@ -10,7 +10,7 @@ use asar_core::AsarPatchSpec;
 use i18n_pack::{lint_pack, LocalizationPack, TargetApp};
 use serde::{Deserialize, Serialize};
 
-use crate::preload_resolver::find_primary_preload_entry;
+use crate::preload_resolver::resolve_preload_entry;
 pub use crate::runtime::{
     render_antigravity_i18n_runtime, upsert_sentinel_block, CCA_I18N_BEGIN, CCA_I18N_END,
 };
@@ -40,6 +40,29 @@ pub fn build_antigravity_asar_patch_plan(
     pack: &LocalizationPack,
     brand_title_mode: BrandTitleMode,
 ) -> Result<AntigravityAsarPatchPlan> {
+    plan_antigravity(
+        pack,
+        brand_title_mode,
+        &asar_core::memory_replacement,
+        || Ok(asar_core::parse_asar_bytes(asar_bytes.to_vec())?),
+    )
+}
+
+pub fn plan_antigravity_asar_file(
+    path: &std::path::Path,
+    pack: &LocalizationPack,
+    mode: BrandTitleMode,
+    sink: &asar_core::ReplacementSink<'_>,
+) -> Result<AntigravityAsarPatchPlan> {
+    plan_antigravity(pack, mode, sink, || Ok(asar_core::open_header(path)?))
+}
+
+fn plan_antigravity(
+    pack: &LocalizationPack,
+    brand_title_mode: BrandTitleMode,
+    sink: &asar_core::ReplacementSink<'_>,
+    open: impl FnOnce() -> Result<asar_core::ParsedAsar>,
+) -> Result<AntigravityAsarPatchPlan> {
     if pack.app != TargetApp::Antigravity {
         return Err(AntigravityError::InvalidPack(format!(
             "词库目标应用不匹配：期望 antigravity，实际 {}",
@@ -59,14 +82,19 @@ pub fn build_antigravity_asar_patch_plan(
         )));
     }
 
-    let (preload_entry_path, preload_source) = find_primary_preload_entry(asar_bytes)?;
+    let parsed = open()?;
+    let (preload_entry_path, preload_source) = resolve_preload_entry(&parsed)?;
     let (runtime_block, entry_count, skip_selector_count) =
         render_antigravity_i18n_runtime(pack, brand_title_mode)?;
     let (updated_source, changed) = upsert_sentinel_block(&preload_source, &runtime_block)?;
 
-    let mut spec = AsarPatchSpec::new();
+    let mut spec = AsarPatchSpec::for_archive(&parsed);
     if changed {
-        spec.replace(preload_entry_path.clone(), updated_source.into_bytes());
+        spec.replace_output(
+            preload_entry_path.clone(),
+            updated_source.into_bytes(),
+            sink,
+        )?;
     }
     let pack_sha256 = pack
         .fingerprint_sha256()

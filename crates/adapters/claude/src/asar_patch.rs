@@ -13,10 +13,9 @@ use i18n_pack::js_module_resolver::{
 };
 pub use i18n_pack::js_patch::JsLiteralPatchStats;
 use i18n_pack::js_patch::{
-    extract_module_loader_hints, patch_js_menu_literals_with_options,
-    patch_js_modules_with_archive_context_report, prioritize_nm_candidates,
-    scan_over_budget_readonly_imports, ArchiveAnalysisLimits, ArchiveJsModule, JsPatchOptions,
-    OverBudgetReadonlyScan,
+    extract_module_loader_hints, patch_js_menu_literals_with_options, prioritize_nm_candidates,
+    scan_over_budget_readonly_imports, visit_js_module_patches, ArchiveAnalysisLimits,
+    ArchiveJsModule, JsPatchOptions, OverBudgetReadonlyScan,
 };
 use i18n_pack::{lint_pack, LocalizationPack, TargetApp};
 
@@ -91,8 +90,9 @@ fn node_modules_package_name(relative_path: &str) -> Option<String> {
 }
 
 fn plan_combined_asars(
-    primary_asar_bytes: &[u8],
-    secondary_asar_bytes: Option<&[u8]>,
+    parsed_primary: asar_core::ParsedAsar,
+    parsed_secondary: Option<asar_core::ParsedAsar>,
+    sink: &asar_core::ReplacementSink<'_>,
     dictionary: &BTreeMap<String, String>,
 ) -> Result<(
     AsarPatchSpec,
@@ -102,11 +102,6 @@ fn plan_combined_asars(
     Vec<String>,
     bool,
 )> {
-    let parsed_primary = parse_asar_bytes(primary_asar_bytes.to_vec())?;
-    let parsed_secondary = match secondary_asar_bytes {
-        Some(sec) => Some(parse_asar_bytes(sec.to_vec())?),
-        None => None,
-    };
     let dual = parsed_secondary.is_some();
 
     let mut package_jsons: BTreeMap<String, String> = BTreeMap::new();
@@ -491,43 +486,45 @@ fn plan_combined_asars(
         extra_structural_props: &["aria-keyshortcuts"],
         extra_skip_literal: Some(&skip_fn),
     };
-    let report = patch_js_modules_with_archive_context_report(
+
+    let mut primary_spec = AsarPatchSpec::for_archive(&parsed_primary);
+    let mut primary_stats = JsLiteralPatchStats::default();
+    let mut patched_primary = Vec::new();
+    let mut secondary_spec = parsed_secondary
+        .as_ref()
+        .map(AsarPatchSpec::for_archive)
+        .unwrap_or_default();
+    let mut secondary_stats = JsLiteralPatchStats::default();
+    let mut patched_secondary = Vec::new();
+
+    let conservative_export_protection = visit_js_module_patches(
         &modules,
         &package_jsons,
         dictionary,
         &options,
         &limits,
-    );
-    let results = report.results;
-    let conservative_export_protection = report.conservative_export_protection;
-
-    let mut primary_spec = AsarPatchSpec::new();
-    let mut primary_stats = JsLiteralPatchStats::default();
-    let mut patched_primary = Vec::new();
-    let mut secondary_spec = AsarPatchSpec::new();
-    let mut secondary_stats = JsLiteralPatchStats::default();
-    let mut patched_secondary = Vec::new();
-
-    for ((module, (is_sec, orig_rel)), (file_stats, updated)) in
-        modules.into_iter().zip(module_origins).zip(results)
-    {
-        if module.read_only {
-            continue;
-        }
-        if is_sec {
-            secondary_stats.add_assign(&file_stats);
-            if updated != module.source {
-                patched_secondary.push(orig_rel.clone());
-                secondary_spec.replace(orig_rel, updated.into_bytes());
+        |idx, stats, updated| {
+            if modules[idx].read_only {
+                return Ok::<(), ClaudeError>(());
             }
-        } else {
-            primary_stats.add_assign(&file_stats);
-            if updated != module.source {
-                patched_primary.push(orig_rel.clone());
-                primary_spec.replace(orig_rel, updated.into_bytes());
+            let (is_sec, path) = &module_origins[idx];
+            let (spec, total, entries) = if *is_sec {
+                (
+                    &mut secondary_spec,
+                    &mut secondary_stats,
+                    &mut patched_secondary,
+                )
+            } else {
+                (&mut primary_spec, &mut primary_stats, &mut patched_primary)
+            };
+            total.add_assign(&stats);
+            if let Some(body) = updated {
+                entries.push(path.clone());
+                spec.replace_output(path.clone(), body.into_bytes(), sink)?;
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     let secondary_out = if dual {
         Some((secondary_spec, secondary_stats, patched_secondary))
@@ -556,6 +553,35 @@ pub fn build_claude_asar_patch_plan(
     secondary_asar_bytes: Option<&[u8]>,
     pack: &LocalizationPack,
 ) -> Result<ClaudeDualAsarPatchPlan> {
+    plan_claude(pack, &asar_core::memory_replacement, || {
+        Ok((
+            parse_asar_bytes(primary_asar_bytes.to_vec())?,
+            secondary_asar_bytes
+                .map(|b| parse_asar_bytes(b.to_vec()))
+                .transpose()?,
+        ))
+    })
+}
+
+pub fn plan_claude_asar_files(
+    primary: &std::path::Path,
+    secondary: Option<&std::path::Path>,
+    pack: &LocalizationPack,
+    sink: &asar_core::ReplacementSink<'_>,
+) -> Result<ClaudeDualAsarPatchPlan> {
+    plan_claude(pack, sink, || {
+        Ok((
+            asar_core::open_header(primary)?,
+            secondary.map(asar_core::open_header).transpose()?,
+        ))
+    })
+}
+
+fn plan_claude(
+    pack: &LocalizationPack,
+    sink: &asar_core::ReplacementSink<'_>,
+    open: impl FnOnce() -> Result<(asar_core::ParsedAsar, Option<asar_core::ParsedAsar>)>,
+) -> Result<ClaudeDualAsarPatchPlan> {
     if pack.app != TargetApp::Claude {
         return Err(ClaudeError::InvalidPack(format!(
             "词库目标应用不匹配：期望 claude，实际 {}",
@@ -582,6 +608,7 @@ pub fn build_claude_asar_patch_plan(
         }
     }
 
+    let (primary, secondary) = open()?;
     let (
         primary_spec,
         primary_stats,
@@ -589,7 +616,7 @@ pub fn build_claude_asar_patch_plan(
         secondary_out,
         analysis_degradations,
         conservative_export_protection,
-    ) = plan_combined_asars(primary_asar_bytes, secondary_asar_bytes, &dictionary)?;
+    ) = plan_combined_asars(primary, secondary, sink, &dictionary)?;
 
     let mut total_stats = primary_stats.clone();
     let (secondary_spec, secondary_stats, patched_secondary_entries) =

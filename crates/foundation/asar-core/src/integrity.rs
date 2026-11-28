@@ -33,102 +33,119 @@ fn validate_sha256_hex(hash: &str) -> Result<()> {
     Ok(())
 }
 
-fn markers_for_filename(asar_filename: &str) -> [String; 3] {
-    [
-        format!(r#"{{"file":"resources\\{asar_filename}","alg":"SHA256","value":""#),
-        format!(r#"{{"file":"resources\/{asar_filename}","alg":"SHA256","value":""#),
-        format!(r#"{{"file":"resources/{asar_filename}","alg":"SHA256","value":""#),
-    ]
+mod pe;
+pub use pe::{
+    read_embedded_asar_hash_bytes, read_embedded_asar_hash_file, sync_embedded_asar_hash_bytes,
+    sync_embedded_asar_hash_file,
+};
+
+fn utf8_xml(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes).ok().filter(|xml| {
+        xml.trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with('<')
+    })
 }
 
-/// Read the embedded 64-byte lowercase hex SHA-256 ASAR integrity hash from a Windows PE executable.
-pub fn read_embedded_asar_hash_bytes(exe_bytes: &[u8], asar_filename: &str) -> Result<String> {
-    let markers = markers_for_filename(asar_filename);
-    let mut result: Option<String> = None;
-    for marker in &markers {
-        let needle = marker.as_bytes();
-        for (pos, _) in exe_bytes
-            .windows(needle.len())
-            .enumerate()
-            .filter(|(_, w)| *w == needle)
-        {
-            let start = pos + needle.len();
-            let slot = exe_bytes
-                .get(start..)
-                .and_then(|remaining| remaining.get(..65))
-                .ok_or_else(|| AsarError::InvalidArchive("truncated embedded ASAR hash".into()))?;
-            if slot[64] != b'"' {
-                return Err(AsarError::InvalidArchive(
-                    "invalid embedded hash delimiter".into(),
-                ));
-            }
-            let hash = std::str::from_utf8(&slot[..64])
-                .map_err(|_| AsarError::InvalidArchive("non-UTF8 embedded hash".into()))?;
-            validate_sha256_hex(hash)?;
-            if result
-                .as_ref()
-                .is_some_and(|prior| !prior.eq_ignore_ascii_case(hash))
-            {
-                return Err(AsarError::InvalidArchive(format!(
-                    "inconsistent ASAR hashes for {asar_filename}"
-                )));
-            }
-            result = Some(hash.to_ascii_lowercase());
-        }
-    }
-    result.ok_or_else(|| AsarError::IntegrityMarkerNotFound(asar_filename.to_owned()))
+fn xml_document(xml: &str) -> Result<roxmltree::Document<'_>> {
+    roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: true, // Standard Apple Info.plist files declare the property-list DTD.
+            ..Default::default()
+        },
+    )
+    .map_err(|e| AsarError::InvalidArchive(format!("invalid XML plist: {e}")))
 }
 
-/// Locate Electron's embedded ASAR integrity JSON marker(s) in a Windows executable image
-/// and overwrite the 64-byte lowercase hex SHA-256 hash(es) in place without changing file size.
-pub fn sync_embedded_asar_hash_bytes(
-    exe_bytes: &mut [u8],
-    asar_filename: &str,
-    new_header_sha256: &str,
-) -> Result<bool> {
-    validate_sha256_hex(new_header_sha256)?;
-    let lower_hash = new_header_sha256.to_ascii_lowercase();
-    let new_bytes = lower_hash.as_bytes();
-    // Validate every existing slot before changing the first one.
-    read_embedded_asar_hash_bytes(exe_bytes, asar_filename)?;
-    let markers = markers_for_filename(asar_filename);
-
-    let mut found_any = false;
-    let mut changed_any = false;
-
-    for marker in &markers {
-        let needle = marker.as_bytes();
-        let mut cursor = 0usize;
-        while cursor + needle.len() <= exe_bytes.len() {
-            let Some(rel_pos) = exe_bytes[cursor..]
-                .windows(needle.len())
-                .position(|w| w == needle)
-            else {
-                break;
-            };
-            let pos = cursor + rel_pos;
-            let hash_start = pos + needle.len();
-            let hash_end = hash_start + 64;
-            if hash_end > exe_bytes.len() {
-                return Err(AsarError::InvalidArchive(
-                    "integrity hash slot truncated at EOF".into(),
-                ));
-            }
-            found_any = true;
-            if &exe_bytes[hash_start..hash_end] != new_bytes {
-                exe_bytes[hash_start..hash_end].copy_from_slice(new_bytes);
-                changed_any = true;
-            }
-            cursor = hash_end;
-        }
+fn xml_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Result<String> {
+    if !node.has_tag_name(tag) || node.first_element_child().is_some() {
+        return Err(AsarError::InvalidArchive(format!(
+            "expected plist {tag} text"
+        )));
     }
+    Ok(node
+        .children()
+        .filter(|n| n.is_text())
+        .filter_map(|n| n.text())
+        .collect())
+}
 
-    if !found_any {
-        return Err(AsarError::IntegrityMarkerNotFound(
-            asar_filename.to_string(),
+fn xml_dictionary<'a, 'doc>(
+    dict: roxmltree::Node<'a, 'doc>,
+) -> Result<BTreeMap<String, roxmltree::Node<'a, 'doc>>> {
+    if !dict.has_tag_name("dict") {
+        return Err(AsarError::InvalidArchive(
+            "expected a plist dictionary".into(),
         ));
     }
-    Ok(changed_any)
+    let mut children = dict.children().filter(|n| n.is_element());
+    let mut entries = BTreeMap::new();
+    while let Some(key) = children.next() {
+        let key = xml_text(key, "key")?;
+        let value = children
+            .next()
+            .filter(|n| !n.has_tag_name("key"))
+            .ok_or_else(|| {
+                AsarError::InvalidArchive(format!("missing value for plist key {key}"))
+            })?;
+        if entries.insert(key, value).is_some() {
+            return Err(AsarError::InvalidArchive(
+                "duplicate plist dictionary key".into(),
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+struct XmlHash<'a, 'doc> {
+    value: String,
+    node: roxmltree::Node<'a, 'doc>,
+}
+
+fn xml_root_dictionary<'a, 'doc>(
+    doc: &'a roxmltree::Document<'doc>,
+) -> Result<BTreeMap<String, roxmltree::Node<'a, 'doc>>> {
+    let root = doc.root_element();
+    let root_dict = if root.has_tag_name("plist") {
+        root.first_element_child()
+            .filter(|child| child.next_sibling_element().is_none())
+            .ok_or_else(|| {
+                AsarError::InvalidArchive("expected a single Info.plist root value".into())
+            })?
+    } else {
+        root
+    };
+    xml_dictionary(root_dict)
+}
+
+fn xml_integrity_hashes<'a, 'doc>(
+    doc: &'a roxmltree::Document<'doc>,
+) -> Result<Option<BTreeMap<String, XmlHash<'a, 'doc>>>> {
+    let root = xml_root_dictionary(doc)?;
+    let Some(integrity) = root.get("ElectronAsarIntegrity") else {
+        return Ok(None);
+    };
+    let mut hashes = BTreeMap::new();
+    for (name, entry) in xml_dictionary(*integrity)? {
+        let fields = xml_dictionary(entry)?;
+        let field = |key: &str| {
+            fields
+                .get(key)
+                .copied()
+                .ok_or_else(|| AsarError::InvalidArchive(format!("missing {key} for {name}")))
+        };
+        if xml_text(field("algorithm")?, "string")? != "SHA256" {
+            return Err(AsarError::InvalidArchive(format!(
+                "unknown digest algorithm for {name}"
+            )));
+        }
+        let node = field("hash")?;
+        let value = xml_text(node, "string")?;
+        validate_sha256_hex(&value)?;
+        hashes.insert(name, XmlHash { value, node });
+    }
+    Ok(Some(hashes))
 }
 
 /// Update an Electron `Info.plist` XML string's `ElectronAsarIntegrity` entry for `asar_rel_path`
@@ -141,50 +158,54 @@ pub fn sync_macos_plist_asar_hash(
     validate_sha256_hex(new_header_sha256)?;
     let lower_hash = new_header_sha256.to_ascii_lowercase();
 
-    let mut expected = parse_macos_plist_asar_integrity(plist_xml)?;
-    let (_, old) = expected
-        .get_mut(asar_rel_path)
+    let doc = xml_document(plist_xml)?;
+    let hashes = xml_integrity_hashes(&doc)?
+        .ok_or_else(|| AsarError::IntegrityMarkerNotFound("ElectronAsarIntegrity".into()))?;
+    let record = hashes
+        .get(asar_rel_path)
         .ok_or_else(|| AsarError::IntegrityMarkerNotFound(asar_rel_path.into()))?;
-    if old.eq_ignore_ascii_case(&lower_hash) {
+    if record.value.eq_ignore_ascii_case(&lower_hash) {
         return Ok((plist_xml.into(), false));
     }
-    old.clone_from(&lower_hash);
-    let key_tag = format!("<key>{asar_rel_path}</key>");
-    let key_pos = plist_xml.find(&key_tag).ok_or_else(|| {
-        AsarError::IntegrityMarkerNotFound(format!("Info.plist key {asar_rel_path}"))
-    })?;
-
-    let after_key = &plist_xml[key_pos + key_tag.len()..];
-    let dict_end_rel = after_key.find("</dict>").ok_or_else(|| {
-        AsarError::InvalidArchive("unterminated <dict> in Info.plist ElectronAsarIntegrity".into())
-    })?;
-    let entry_block = &after_key[..dict_end_rel];
-
-    let hash_key = "<key>hash</key>";
-    let hash_key_rel = entry_block
-        .find(hash_key)
-        .ok_or_else(|| AsarError::IntegrityMarkerNotFound("Info.plist <key>hash</key>".into()))?;
-    let after_hash_key = &entry_block[hash_key_rel + hash_key.len()..];
-    let str_open_rel = after_hash_key.find("<string>").ok_or_else(|| {
-        AsarError::InvalidArchive("missing <string> after <key>hash</key>".into())
-    })?;
-    let val_start_in_after = str_open_rel + "<string>".len();
-    let str_close_rel = after_hash_key[val_start_in_after..]
-        .find("</string>")
-        .ok_or_else(|| AsarError::InvalidArchive("unterminated <string> in Info.plist".into()))?;
-
-    let abs_val_start =
-        key_pos + key_tag.len() + hash_key_rel + hash_key.len() + val_start_in_after;
-    let abs_val_end = abs_val_start + str_close_rel;
-    let current = &plist_xml[abs_val_start..abs_val_end];
-
-    validate_sha256_hex(current)?;
-
-    let mut updated = String::with_capacity(plist_xml.len());
-    updated.push_str(&plist_xml[..abs_val_start]);
-    updated.push_str(&lower_hash);
-    updated.push_str(&plist_xml[abs_val_end..]);
-    if parse_macos_plist_asar_integrity(&updated)? != expected {
+    let value = record.node;
+    let element = value.range();
+    let invalid_text = || AsarError::InvalidArchive("invalid plist hash text range".into());
+    let end_tag = plist_xml[element.clone()]
+        .rfind("</")
+        .ok_or_else(invalid_text)?;
+    let mut source_end = element.start + end_tag;
+    let mut hash_end = lower_hash.len();
+    let mut updated = plist_xml.to_owned();
+    // Comments and processing instructions split a string into several text nodes.
+    // Adjacent CDATA and ordinary text can share one node, whose source range
+    // covers only the first token. Its next sibling determines the true end.
+    for child in value.children().rev() {
+        let start = child.range().start;
+        if start < element.start || start > source_end {
+            return Err(invalid_text());
+        }
+        if child.is_text() {
+            let count = child.text().unwrap_or_default().len();
+            let hash_start = hash_end.checked_sub(count).ok_or_else(invalid_text)?;
+            updated.replace_range(start..source_end, &lower_hash[hash_start..hash_end]);
+            hash_end = hash_start;
+        }
+        source_end = start;
+    }
+    if hash_end != 0 {
+        return Err(invalid_text());
+    }
+    let verified = parse_macos_plist_asar_integrity(&updated)?;
+    if verified.len() != hashes.len()
+        || hashes.iter().any(|(name, hash)| {
+            let expected = if name == asar_rel_path {
+                &lower_hash
+            } else {
+                &hash.value
+            };
+            verified.get(name).map(|(_, h)| h) != Some(expected)
+        })
+    {
         return Err(AsarError::ValidationFailed(
             "plist edit did not update the intended integrity dictionary".into(),
         ));
@@ -194,6 +215,20 @@ pub fn sync_macos_plist_asar_hash(
 
 /// Read `CFBundleIdentifier` from either an XML or binary (`bplist00`) macOS `Info.plist`.
 pub fn read_macos_plist_bundle_id(bytes: &[u8]) -> Result<Option<String>> {
+    if let Some(xml) = utf8_xml(bytes) {
+        let doc = xml_document(xml)?;
+        let root = xml_root_dictionary(&doc)?;
+        let id = root
+            .get("CFBundleIdentifier")
+            .filter(|n| n.has_tag_name("string"))
+            .map(|n| xml_text(*n, "string"))
+            .transpose()?;
+        return Ok(id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned));
+    }
     let plist = plist::Value::from_reader(std::io::Cursor::new(bytes))
         .map_err(|e| AsarError::InvalidArchive(format!("invalid Info.plist: {e}")))?;
     let dict = plist
@@ -272,6 +307,15 @@ pub fn sync_macos_plist_bytes_asar_integrity(
 
 /// Decode the integrity dictionary with the same property-list semantics for XML and binary plists.
 pub fn plist_integrity_entries(bytes: &[u8]) -> Result<Option<BTreeMap<String, (String, String)>>> {
+    if let Some(xml) = utf8_xml(bytes) {
+        let doc = xml_document(xml)?;
+        return Ok(xml_integrity_hashes(&doc)?.map(|hashes| {
+            hashes
+                .into_iter()
+                .map(|(name, hash)| (name, ("SHA256".into(), hash.value)))
+                .collect()
+        }));
+    }
     let plist = plist::Value::from_reader(std::io::Cursor::new(bytes))
         .map_err(|e| AsarError::InvalidArchive(format!("invalid Info.plist: {e}")))?;
     let dict = plist
@@ -333,138 +377,11 @@ pub fn compute_macos_integrity_dictionary_digest(
     digest
 }
 
-/// Read all active (`used == 1`) 66-byte `IntegrityDictionaryDigestSlot` 32-byte digests from a
-/// macOS `Electron Framework` binary (across all Mach-O slices). Returns `Ok(None)` when the
-/// sentinel is absent or every slot is unused (`used == 0`, fail-open in Electron).
-pub fn read_electron_framework_active_digests(
-    framework_bytes: &[u8],
-) -> Result<Option<Vec<[u8; 32]>>> {
-    let sentinel = ELECTRON_37_MACOS_SENTINEL.as_bytes();
-    let mut cursor = 0usize;
-    let mut active = Vec::new();
-    while cursor + sentinel.len() <= framework_bytes.len() {
-        let Some(rel_pos) = framework_bytes[cursor..]
-            .windows(sentinel.len())
-            .position(|w| w == sentinel)
-        else {
-            break;
-        };
-        let pos = cursor + rel_pos;
-        if pos + ELECTRON_MACOS_DIGEST_SLOT_LEN > framework_bytes.len() {
-            return Err(AsarError::InvalidArchive(
-                "Electron Framework IntegrityDictionaryDigestSlot truncated at EOF".into(),
-            ));
-        }
-        let used = framework_bytes[pos + SLOT_OFFSET_USED];
-        let version = framework_bytes[pos + SLOT_OFFSET_VERSION];
-        match used {
-            0 => {}
-            1 => {
-                if version != SUPPORTED_DIGEST_SLOT_VERSION {
-                    return Err(AsarError::InvalidArchive(format!(
-                        "unsupported Electron IntegrityDictionaryDigestSlot version {version} (expected {SUPPORTED_DIGEST_SLOT_VERSION})"
-                    )));
-                }
-                let mut digest = [0u8; 32];
-                digest.copy_from_slice(
-                    &framework_bytes[pos + SLOT_OFFSET_DIGEST_START..pos + SLOT_OFFSET_DIGEST_END],
-                );
-                active.push(digest);
-            }
-            other => {
-                return Err(AsarError::InvalidArchive(format!(
-                    "unexpected IntegrityDictionaryDigestSlot.used byte {other:#x}"
-                )));
-            }
-        }
-        cursor = pos + ELECTRON_MACOS_DIGEST_SLOT_LEN;
-    }
-    if active.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(active))
-    }
-}
-
-/// Update Electron's 66-byte `IntegrityDictionaryDigestSlot` inside macOS `Electron Framework`
-/// across ALL Mach-O architecture slices (e.g. `arm64` + `x86_64` Universal binary):
-///
-/// ```c
-/// struct IntegrityDictionaryDigestSlot {
-///   uint8_t sentinel[32]; // "AGbevlPCksUGKNL8TSn7wGmJEuJsXb2A"
-///   uint8_t used;         // 0 = unused (fail open, left untouched), 1 = active
-///   uint8_t version;      // must be 1 (fail closed on unknown versions)
-///   uint8_t digest[32];   // raw 32-byte SHA-256 of Info.plist ElectronAsarIntegrity dict
-/// };
-/// ```
-///
-/// NEVER writes outside bytes `[pos + 34 .. pos + 66]`. Returns the number of active slots updated.
-pub fn sync_electron_framework_digest_slots(
-    framework_bytes: &mut [u8],
-    new_digest: &[u8; 32],
-) -> Result<usize> {
-    let sentinel = ELECTRON_37_MACOS_SENTINEL.as_bytes();
-    assert_eq!(sentinel.len(), 32);
-
-    let mut cursor = 0usize;
-    let mut found_slots = 0usize;
-    let mut changed_offsets = Vec::new();
-
-    while cursor + sentinel.len() <= framework_bytes.len() {
-        let Some(rel_pos) = framework_bytes[cursor..]
-            .windows(sentinel.len())
-            .position(|w| w == sentinel)
-        else {
-            break;
-        };
-        let pos = cursor + rel_pos;
-        if pos + ELECTRON_MACOS_DIGEST_SLOT_LEN > framework_bytes.len() {
-            return Err(AsarError::InvalidArchive(
-                "Electron Framework IntegrityDictionaryDigestSlot truncated at EOF".into(),
-            ));
-        }
-        found_slots += 1;
-
-        let used = framework_bytes[pos + SLOT_OFFSET_USED];
-        let version = framework_bytes[pos + SLOT_OFFSET_VERSION];
-
-        match used {
-            0 => {
-                // Unused slot fails open in Electron (`integrity_digest.mm:46`); leave untouched.
-            }
-            1 => {
-                if version != SUPPORTED_DIGEST_SLOT_VERSION {
-                    return Err(AsarError::InvalidArchive(format!(
-                        "unsupported Electron IntegrityDictionaryDigestSlot version {version} (expected {SUPPORTED_DIGEST_SLOT_VERSION})"
-                    )));
-                }
-                let digest_slice =
-                    &framework_bytes[pos + SLOT_OFFSET_DIGEST_START..pos + SLOT_OFFSET_DIGEST_END];
-                if digest_slice != new_digest {
-                    changed_offsets.push(pos);
-                }
-            }
-            other => {
-                return Err(AsarError::InvalidArchive(format!(
-                    "unexpected IntegrityDictionaryDigestSlot.used byte {other:#x}"
-                )));
-            }
-        }
-
-        cursor = pos + ELECTRON_MACOS_DIGEST_SLOT_LEN;
-    }
-
-    if found_slots == 0 {
-        return Err(AsarError::IntegrityMarkerNotFound(
-            "Electron Framework IntegrityDictionaryDigestSlot sentinel".into(),
-        ));
-    }
-    for &pos in &changed_offsets {
-        framework_bytes[pos + SLOT_OFFSET_DIGEST_START..pos + SLOT_OFFSET_DIGEST_END]
-            .copy_from_slice(new_digest);
-    }
-    Ok(changed_offsets.len())
-}
+mod macho;
+pub use macho::{
+    read_electron_framework_active_digests, read_framework_digests_file,
+    sync_electron_framework_digest_slots, sync_framework_slots_file,
+};
 
 #[cfg(test)]
 mod tests {

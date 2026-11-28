@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub use asar_patch::{
     build_codex_asar_patch_spec, patch_i18n_gate_source, patch_js_menu_literals,
-    CodexAsarPatchPlan, I18nGateResult, I18nGateStatus, JsLiteralPatchStats,
+    plan_codex_asar_file, CodexAsarPatchPlan, I18nGateResult, I18nGateStatus, JsLiteralPatchStats,
 };
 pub use launch::{
     build_codex_portable_command, detect_app_contained_core, detect_app_contained_core_in_parsed,

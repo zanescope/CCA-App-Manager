@@ -29,7 +29,8 @@
   - `RECOVERY_BLOCKED_EXTERNAL_CHANGE`：检测到目标文件被外部程序修改，已保留现场，等待人工确认处理。
 - **终态（必须完整闭环：先写入终态、再按 `tx_id` 幂等补齐审计日志、最后清理临时文件）**：
   - `COMMITTED`（已提交）、`ROLLED_BACK`（已回滚）、`RESOLVED_MANUALLY`（已由人工确认解除受阻状态）。
-  - 事务日志中显式记录收尾标记 `auditCommitted`、`tempCleaned`（以及提交后同步 Electron 备份集状态用的 `backupStateSynced`）。即使程序在“写入终态之后、记录审计或清理临时文件之前”崩溃，下次任意实例持锁重读时也会自动补齐收尾步骤，确保审计日志不丢不重，且绝不触碰已提交的目标文件。
+  - WAL 以 `auditCommitted`、`tempCleaned`、`postCommitSynced` 记录收尾状态。业务引擎通过 `TxRequest::post_commit` 提供可选载荷和同步回调，载荷序列化为 `postCommitPayload`。仅 `COMMITTED` 且携带载荷的事务需要完成该回调。读取旧 WAL 时兼容 `postCommitPatchedHashes` 和 `backupStateSynced`。即使在写入终态后崩溃，下次持锁重读仍会幂等补齐适用的收尾步骤。
+  - 收尾完成后，持锁将事务从 `tx/<tx_id>/` 原子移入同级的 `tx-archive/<tx_id>/`。发现待恢复事务只扫描热目录，按 ID 回读同时支持两处。创建事务前在锁内检查两处是否已占用该 ID。旧事务名 `archive` 仍按普通热目录条目发现和恢复。
 
 ### 单次操作前快照（`preimages`）与长期备份集（`BackupSet`）分离
 
@@ -81,9 +82,9 @@ sequenceDiagram
         COORD->>AUD: 记录拒绝操作审计日志（不改动文件，保留旧备份）
         COORD->>LOCK: 释放锁并返回原因说明
     else 允许继续操作
-        COORD->>BAK: 5. 创建或复用长期 BackupSet，并保存本次操作前快照
+        COORD->>BAK: 5. 创建或复用长期 BackupSet，记录本次操作前哈希
         COORD->>JRN: 6. 写入 PREPARING 日志（含 tx_id 与操作前哈希）
-        COORD->>FS: 7. 生成 .cca.<tx_id>.tmp 候选文件并做解析与 SHA-256 自检
+        COORD->>FS: 7. 流式保存并核对操作前快照，暂存候选文件并校验 SHA-256
         alt 候选校验失败或存在补丁歧义
             COORD->>JRN: 先写入 ROLLED_BACK 终态
             COORD->>AUD: 幂等写入失败审计记录
@@ -94,7 +95,7 @@ sequenceDiagram
             COORD->>FS: 10. 复核全部目标文件最终 SHA-256
             COORD->>JRN: 11. 先写入 COMMITTED 终态
             COORD->>AUD: 12. 同步备份集状态并幂等写入前后 SHA-256 审计记录
-            COORD->>FS: 13. 清理本次临时文件与快照
+            COORD->>FS: 13. 清理本次临时文件与快照，归档终态日志
         end
         COORD->>LOCK: 释放独占锁
     end

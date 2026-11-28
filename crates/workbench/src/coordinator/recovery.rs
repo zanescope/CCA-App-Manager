@@ -49,7 +49,6 @@ impl OperationCoordinator {
         install_root: &Path,
         tx_id: &str,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<RecoveryOutcome, String> {
         let expected_app = self.path_guard.writable_app(install_root)?;
         if app != expected_app {
@@ -79,13 +78,9 @@ impl OperationCoordinator {
         }
 
         phase_guard.transition(OperationPhase::Committing);
-        let outcome = recover_journal_under_lock(
-            lock,
-            tx_id,
-            &self.audit_store,
-            &|p| self.validate_recovery_path(&expected_app, tx_id, p),
-            crash_point,
-        )
+        let outcome = recover_journal_under_lock(lock, tx_id, &self.audit_store, &|p| {
+            self.validate_recovery_path(&expected_app, tx_id, p)
+        })
         .map_err(|e| e.to_string())?;
         phase_guard.transition(OperationPhase::Finishing);
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);

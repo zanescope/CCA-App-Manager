@@ -422,7 +422,6 @@ fn p1_4_and_p1_6_unified_recovery_without_zip_m1_terminal_wal_and_store_plus_zip
             "tx-loc-after-dir-pub-crash",
             &ConservativeDefaultSignatureVerifier,
             &probe,
-            workbench::CrashPoint::None,
         )
         .unwrap();
     assert_eq!(loc.i18n_gate.status, workbench::I18nGateStatus::Patched);
@@ -442,14 +441,15 @@ fn p1_4_and_p1_6_unified_recovery_without_zip_m1_terminal_wal_and_store_plus_zip
     assert!(app_install_audits[0].note.contains("1.5.0"));
 
     // --- Part B: Crash M1 restore at `AfterTerminalBeforeAudit` -> upgrade finalizes pending M1 audit first! ---
-    let crash_m1 = coordinator
-        .execute_guarded_codex_restore(
-            &target,
-            "tx-m1-pending-audit",
-            &ConservativeDefaultSignatureVerifier,
-            &probe,
-            workbench::CrashPoint::AfterTerminalBeforeAudit,
-        )
+    let crash_m1 =
+        tx_engine::fault_injection::with(workbench::CrashPoint::AfterTerminalBeforeAudit, || {
+            coordinator.execute_guarded_codex_restore(
+                &target,
+                "tx-m1-pending-audit",
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+        })
         .unwrap_err();
     assert!(crash_m1.contains("AfterTerminalBeforeAudit"));
     assert_eq!(
@@ -1661,7 +1661,6 @@ fn p1_1_running_codex_process_blocks_localize_without_mutating_shared_config_or_
             "tx-b-running-blocked",
             &ConservativeDefaultSignatureVerifier,
             &running_probe,
-            workbench::CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -1695,7 +1694,6 @@ fn p1_1_running_codex_process_blocks_localize_without_mutating_shared_config_or_
             "tx-b-idle-ok",
             &ConservativeDefaultSignatureVerifier,
             &idle_probe,
-            workbench::CrashPoint::None,
         )
         .unwrap();
     assert_eq!(
@@ -2097,7 +2095,6 @@ fn p1_reverse_order_publish_recovery_rejects_install_id_rebind_and_preserves_a_a
             "loc-b-after-a-bound",
             &ConservativeDefaultSignatureVerifier,
             &probe,
-            electron_state::CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -2734,7 +2731,6 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
             "tx-blocked-by-own-chatgpt",
             &ConservativeDefaultSignatureVerifier,
             &codex_running_probe,
-            electron_state::CrashPoint::None,
         )
         .unwrap_err();
     assert!(blocked_err.contains("ChatGPT.exe"), "got: {blocked_err}");
@@ -2748,7 +2744,6 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
             "tx-store-clone-loc",
             &ConservativeDefaultSignatureVerifier,
             &standalone_probe,
-            electron_state::CrashPoint::None,
         )
         .unwrap();
     assert_eq!(loc.menu_stats.replaced_count, 3);
@@ -3049,7 +3044,6 @@ fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_co
             "tx-b-chatgpt-running",
             &ConservativeDefaultSignatureVerifier,
             &b_running_probe,
-            workbench::CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -3085,7 +3079,6 @@ fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_co
             "tx-a-chatgpt-running",
             &ConservativeDefaultSignatureVerifier,
             &a_running_probe,
-            workbench::CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -3132,7 +3125,6 @@ fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_co
             "tx-b-chatgpt-idle-ok",
             &ConservativeDefaultSignatureVerifier,
             &idle_probe,
-            workbench::CrashPoint::None,
         )
         .unwrap();
     coord
@@ -3505,7 +3497,6 @@ fn m2_2h_p1_store_clone_zip_upgrade_swap_crash_recovery_clears_stale_provenance_
             "tx-recover-and-localize-v2",
             &ConservativeDefaultSignatureVerifier,
             &stopped,
-            electron_state::CrashPoint::None,
         )
         .unwrap();
     assert_eq!(loc.menu_stats.replaced_count, 3);
@@ -3656,7 +3647,6 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_backfills_provenance_from_verified_store_
             "tx-legacy-no-store",
             &ConservativeDefaultSignatureVerifier,
             &stopped,
-            electron_state::CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -3711,7 +3701,6 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_backfills_provenance_from_verified_store_
             "tx-legacy-backfill-ok",
             &ConservativeDefaultSignatureVerifier,
             &stopped,
-            electron_state::CrashPoint::None,
         )
         .unwrap();
     assert_eq!(loc.menu_stats.replaced_count, 3);
@@ -3751,7 +3740,6 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_backfills_provenance_from_verified_store_
             "tx-legacy-restore-backfill",
             &ConservativeDefaultSignatureVerifier,
             &stopped,
-            electron_state::CrashPoint::None,
         )
         .unwrap();
     assert!(
@@ -3826,16 +3814,19 @@ fn m2_2h_p2_install_root_terminal_wal_audit_replay_holds_finishing_quit_block() 
 
     // 1. Crash localize right AFTER commit and BEFORE audit persistence, leaving a terminal
     //    `Committed` WAL with `audit_committed == false` on the install root!
-    let crash = coord
-        .execute_guarded_codex_localize(
-            &target,
-            &workbench::coordinator::CodexLocalizeOptions::default(),
-            "tx-crash-before-audit",
-            &ConservativeDefaultSignatureVerifier,
-            &stopped,
-            electron_state::CrashPoint::AfterTerminalBeforeAudit,
-        )
-        .unwrap_err();
+    let crash = tx_engine::fault_injection::with(
+        electron_state::CrashPoint::AfterTerminalBeforeAudit,
+        || {
+            coord.execute_guarded_codex_localize(
+                &target,
+                &workbench::coordinator::CodexLocalizeOptions::default(),
+                "tx-crash-before-audit",
+                &ConservativeDefaultSignatureVerifier,
+                &stopped,
+            )
+        },
+    )
+    .unwrap_err();
     assert!(crash.contains("AfterTerminalBeforeAudit"));
 
     let (_, install_state_dir) = shared_root.install_dir_for(&portable_dir).unwrap();
@@ -3879,7 +3870,6 @@ fn m2_2h_p2_install_root_terminal_wal_audit_replay_holds_finishing_quit_block() 
             "tx-replay-install-audit",
             &ConservativeDefaultSignatureVerifier,
             &stopped,
-            electron_state::CrashPoint::None,
         )
         .unwrap();
     coord
@@ -4075,7 +4065,6 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_recovers_via_registered_install_location_
             "tx-reg-only-loc",
             &ConservativeDefaultSignatureVerifier,
             &stopped,
-            electron_state::CrashPoint::None,
         )
         .unwrap();
     assert_eq!(loc.menu_stats.replaced_count, 3);
@@ -4099,7 +4088,6 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_recovers_via_registered_install_location_
             "tx-reg-only-rst",
             &ConservativeDefaultSignatureVerifier,
             &stopped,
-            electron_state::CrashPoint::None,
         )
         .unwrap();
     assert!(prov_path.is_file());
@@ -4150,16 +4138,19 @@ fn m2_2h_p2_zip_upgrade_preflight_wal_audit_replay_holds_finishing_quit_block() 
     let target = coord
         .resolve_install_target_from_asar("codex", Path::new(&v1.asar_path))
         .unwrap();
-    let crash = coord
-        .execute_guarded_codex_localize(
-            &target,
-            &workbench::coordinator::CodexLocalizeOptions::default(),
-            "tx-crash-before-upgrade-preflight",
-            &ConservativeDefaultSignatureVerifier,
-            &stopped,
-            electron_state::CrashPoint::AfterTerminalBeforeAudit,
-        )
-        .unwrap_err();
+    let crash = tx_engine::fault_injection::with(
+        electron_state::CrashPoint::AfterTerminalBeforeAudit,
+        || {
+            coord.execute_guarded_codex_localize(
+                &target,
+                &workbench::coordinator::CodexLocalizeOptions::default(),
+                "tx-crash-before-upgrade-preflight",
+                &ConservativeDefaultSignatureVerifier,
+                &stopped,
+            )
+        },
+    )
+    .unwrap_err();
     assert!(crash.contains("AfterTerminalBeforeAudit"));
 
     let (_, install_state_dir) = shared_root.install_dir_for(&portable_dir).unwrap();

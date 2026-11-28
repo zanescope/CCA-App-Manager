@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use asar_core::{parse_asar_bytes, AsarPatchSpec};
+use asar_core::{parse_asar_bytes, AsarPatchSpec, ParsedAsar};
 use i18n_pack::js_module_resolver::{
     extract_imports_bare_packages, is_readonly_js_consumer_candidate, normalize_archive_rel_path,
     ArchiveModuleIndex, ResolveOutcome,
@@ -17,12 +17,13 @@ use i18n_pack::js_module_resolver::{
 pub use i18n_pack::js_patch::JsLiteralPatchStats;
 use i18n_pack::js_patch::{
     extract_module_loader_hints, patch_enable_i18n_gate_ast, patch_enable_i18n_gate_modules_ast,
-    patch_js_menu_literals_with_options, patch_js_modules_with_archive_context_report,
-    prioritize_nm_candidates, scan_over_budget_readonly_imports, ArchiveAnalysisLimits,
+    patch_js_menu_literals_with_options, prioritize_nm_candidates,
+    scan_over_budget_readonly_imports, visit_js_module_patches, ArchiveAnalysisLimits,
     ArchiveJsModule, JsPatchOptions, OverBudgetReadonlyScan,
 };
 use i18n_pack::{lint_pack, LocalizationPack};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 use crate::{CodexError, Result};
 
@@ -132,6 +133,24 @@ pub fn build_codex_asar_patch_spec(
     asar_bytes: &[u8],
     pack: &LocalizationPack,
 ) -> Result<CodexAsarPatchPlan> {
+    plan_codex(pack, &asar_core::memory_replacement, || {
+        Ok(parse_asar_bytes(asar_bytes.to_vec())?)
+    })
+}
+
+pub fn plan_codex_asar_file(
+    path: &Path,
+    pack: &LocalizationPack,
+    sink: &asar_core::ReplacementSink<'_>,
+) -> Result<CodexAsarPatchPlan> {
+    plan_codex(pack, sink, || Ok(asar_core::open_header(path)?))
+}
+
+fn plan_codex(
+    pack: &LocalizationPack,
+    sink: &asar_core::ReplacementSink<'_>,
+    open: impl FnOnce() -> Result<ParsedAsar>,
+) -> Result<CodexAsarPatchPlan> {
     let lint = lint_pack(pack);
     if !lint.ok {
         let detail = lint
@@ -152,17 +171,17 @@ pub fn build_codex_asar_patch_spec(
         }
     }
 
-    let parsed = parse_asar_bytes(asar_bytes.to_vec())?;
+    let parsed = open()?;
     let entries = parsed.list_entries()?;
 
-    let mut spec = AsarPatchSpec::new();
+    let mut spec = AsarPatchSpec::for_archive(&parsed);
     let mut patched_entries = Vec::new();
     let mut gate_changed = 0usize;
     let mut gate_recognized = 0usize;
     let mut menu_stats = JsLiteralPatchStats::default();
 
     let mut package_jsons: BTreeMap<String, String> = BTreeMap::new();
-    let mut raw_entries: Vec<(String, String, bool)> = Vec::new();
+
     let mut after_gate_modules: Vec<ArchiveJsModule> = Vec::new();
     let mut nm_candidates: Vec<(String, usize)> = Vec::new();
     let mut other_entries: HashMap<String, (String, usize, bool, bool)> = HashMap::new();
@@ -271,7 +290,6 @@ pub fn build_codex_asar_patch_spec(
         if is_readonly_js {
             if entry.size <= MAX_READONLY_NM_FILE_BYTES {
                 if let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) {
-                    raw_entries.push((entry.relative_path.clone(), raw.clone(), true));
                     after_gate_modules.push(ArchiveJsModule {
                         relative_path: entry.relative_path,
                         source: raw,
@@ -309,7 +327,6 @@ pub fn build_codex_asar_patch_spec(
             continue;
         };
 
-        raw_entries.push((entry.relative_path.clone(), raw.clone(), false));
         after_gate_modules.push(ArchiveJsModule {
             relative_path: entry.relative_path,
             source: raw,
@@ -323,7 +340,6 @@ pub fn build_codex_asar_patch_spec(
     if nm_candidates.len() <= FULL_LOAD_NM_THRESHOLD {
         for (rel_path, _) in nm_candidates {
             if let Ok(raw) = parsed.read_entry_utf8(&rel_path) {
-                raw_entries.push((rel_path.clone(), raw.clone(), true));
                 after_gate_modules.push(ArchiveJsModule {
                     relative_path: rel_path,
                     source: raw,
@@ -381,7 +397,7 @@ pub fn build_codex_asar_patch_spec(
                             next_pkgs.push(dep);
                         }
                     }
-                    raw_entries.push((rel_path.clone(), raw.clone(), true));
+
                     after_gate_modules.push(ArchiveJsModule {
                         relative_path: rel_path.clone(),
                         source: raw,
@@ -456,7 +472,6 @@ pub fn build_codex_asar_patch_spec(
                             limits.degraded_reasons.push(format!("{rel_path}:{kind}"));
                         } else if size <= MAX_READONLY_NM_FILE_BYTES {
                             if let Ok(raw) = parsed.read_entry_utf8(&rel_path) {
-                                raw_entries.push((rel_path.clone(), raw.clone(), true));
                                 after_gate_modules.push(ArchiveJsModule {
                                     relative_path: rel_path,
                                     source: raw,
@@ -499,6 +514,7 @@ pub fn build_codex_asar_patch_spec(
     // Run archive-wide M2.1 Statsig `enable_i18n` gate analysis AFTER all writable + read-only
     // archive modules are loaded so cross-module receivers (e.g. `require('./read.cjs')`) and
     // escaped string literals (`"enable_\x6918n"`) are resolved accurately.
+    let mut gate_changed_paths = std::collections::BTreeSet::new();
     let gate_results =
         patch_enable_i18n_gate_modules_ast(&after_gate_modules, &package_jsons, &limits);
     for (m, (gate_scan, updated)) in after_gate_modules.iter_mut().zip(gate_results) {
@@ -510,32 +526,38 @@ pub fn build_codex_asar_patch_spec(
         }
         gate_changed += gate_scan.changed_count;
         gate_recognized += gate_scan.recognized_count;
-        m.source = updated;
+        if updated != m.source {
+            gate_changed_paths.insert(m.relative_path.clone());
+            m.source = updated;
+        }
     }
 
-    let menu_report = patch_js_modules_with_archive_context_report(
+    let conservative_export_protection = visit_js_module_patches(
         &after_gate_modules,
         &package_jsons,
         &dictionary,
         &JsPatchOptions::default(),
         &limits,
-    );
-    let menu_results = menu_report.results;
-    let conservative_export_protection = menu_report.conservative_export_protection;
-    for ((rel_path, raw, read_only), (file_menu_stats, working)) in
-        raw_entries.into_iter().zip(menu_results)
-    {
-        if read_only {
-            continue;
-        }
-        menu_stats.replaced_count += file_menu_stats.replaced_count;
-        menu_stats.already_localized_count += file_menu_stats.already_localized_count;
-        menu_stats.skipped_trap_count += file_menu_stats.skipped_trap_count;
-        if working != raw {
-            patched_entries.push(rel_path.clone());
-            spec.replace(rel_path, working.into_bytes());
-        }
-    }
+        |idx, stats, replacement| {
+            let module = &after_gate_modules[idx];
+            if module.read_only {
+                return Ok::<(), CodexError>(());
+            }
+            menu_stats.replaced_count += stats.replaced_count;
+            menu_stats.already_localized_count += stats.already_localized_count;
+            menu_stats.skipped_trap_count += stats.skipped_trap_count;
+            let changed = replacement.or_else(|| {
+                gate_changed_paths
+                    .contains(&module.relative_path)
+                    .then(|| module.source.clone())
+            });
+            if let Some(body) = changed {
+                patched_entries.push(module.relative_path.clone());
+                spec.replace_output(module.relative_path.clone(), body.into_bytes(), sink)?;
+            }
+            Ok(())
+        },
+    )?;
 
     let gate_status = if gate_recognized == 0 {
         I18nGateStatus::Missing

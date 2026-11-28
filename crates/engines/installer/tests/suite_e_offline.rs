@@ -208,6 +208,137 @@ fn zip_extractor_rejects_zip_slip_symlinks_crc_corruption_and_zip_bomb() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// A streaming writer may reserve ZIP64 in the local header before learning a
+// small file's actual length and write its central directory with 32-bit sizes.
+fn streaming_zip64_fixture(
+    payload: &[u8],
+    local64: bool,
+    central64: bool,
+    signed: bool,
+    declared_size: u64,
+) -> Vec<u8> {
+    let name = b"files/item";
+    let source = zip_from_pairs(&[("files/item", payload)]);
+    let compressed = u32::from_le_bytes(source[18..22].try_into().unwrap()) as usize;
+    let crc = crc32fast::hash(payload);
+    let local_end = 30 + name.len();
+    let cd_start = local_end + compressed;
+    let mut zip = source[..local_end].to_vec();
+    zip[4..6].copy_from_slice(&(if local64 { 45u16 } else { 20u16 }).to_le_bytes());
+    zip[6..8].copy_from_slice(&8u16.to_le_bytes());
+    zip[14..26].fill(0);
+    if local64 {
+        zip[18..26].fill(0xff);
+        zip[28..30].copy_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&[1, 0, 16, 0]);
+        zip.extend_from_slice(&[0; 16]);
+    }
+    zip.extend_from_slice(&source[local_end..cd_start]);
+    if signed {
+        zip.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+    }
+    zip.extend_from_slice(&crc.to_le_bytes());
+    if local64 {
+        zip.extend_from_slice(&(compressed as u64).to_le_bytes());
+        zip.extend_from_slice(&declared_size.to_le_bytes());
+    } else {
+        zip.extend_from_slice(&(compressed as u32).to_le_bytes());
+        zip.extend_from_slice(&(declared_size as u32).to_le_bytes());
+    }
+    let directory = zip.len();
+    let mut cd = source[cd_start..cd_start + 46 + name.len()].to_vec();
+    cd[8..10].copy_from_slice(&8u16.to_le_bytes());
+    if central64 {
+        cd[6..8].copy_from_slice(&45u16.to_le_bytes());
+        cd[20..28].fill(0xff);
+        cd[30..32].copy_from_slice(&28u16.to_le_bytes());
+        cd[42..46].fill(0xff);
+        cd.extend_from_slice(&[1, 0, 24, 0]);
+        cd.extend_from_slice(&declared_size.to_le_bytes());
+        cd.extend_from_slice(&(compressed as u64).to_le_bytes());
+        cd.extend_from_slice(&0u64.to_le_bytes());
+    } else {
+        cd[24..28].copy_from_slice(&(declared_size as u32).to_le_bytes());
+    }
+    zip.extend_from_slice(&cd);
+    let mut eocd = source[source.len() - 22..].to_vec();
+    if central64 {
+        let zip64_offset = zip.len() as u64;
+        zip.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&44u64.to_le_bytes());
+        zip.extend_from_slice(&[45, 0, 45, 0]);
+        zip.extend_from_slice(&[0; 8]);
+        for n in [1, 1, cd.len() as u64, directory as u64] {
+            zip.extend_from_slice(&n.to_le_bytes());
+        }
+        zip.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&zip64_offset.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes());
+        eocd[8..20].fill(0xff);
+    } else {
+        eocd[12..16].copy_from_slice(&(cd.len() as u32).to_le_bytes());
+        eocd[16..20].copy_from_slice(&(directory as u32).to_le_bytes());
+    }
+    // A signature in a legal comment must not divert EOCD discovery.
+    eocd[20..22].copy_from_slice(&4u16.to_le_bytes());
+    zip.extend_from_slice(&eocd);
+    zip.extend_from_slice(b"PK\x05\x06");
+    zip
+}
+
+#[test]
+fn streamed_zip32_and_zip64_validate_descriptors_bounds_and_actual_output() {
+    let dir = fresh_temp_dir("zip64");
+    // Cross many decoder windows in every fixture.
+    let payload = "portable application resource\n"
+        .repeat(70_000)
+        .into_bytes();
+    let archive = dir.join("portable.zip");
+    for (tag, local64, central64) in [
+        ("classic", false, false),
+        ("local64", true, false),
+        ("full64", true, true),
+    ] {
+        for signed in [false, true] {
+            let zip =
+                streaming_zip64_fixture(&payload, local64, central64, signed, payload.len() as u64);
+            fs::write(&archive, zip).unwrap();
+            let dest = dir.join(format!("{tag}-{signed}"));
+            let result =
+                installer::extract_zip_file_safely(&archive, &dest, ExtractLimits::default())
+                    .unwrap();
+            assert_eq!(
+                (result.extracted_files, result.total_bytes),
+                (1, payload.len() as u64)
+            );
+            assert_eq!(fs::read(dest.join("files/item")).unwrap(), payload);
+        }
+    }
+    for (case, declared) in [("actual-exceeds", 16), ("large-claim", u64::MAX)] {
+        fs::write(
+            &archive,
+            streaming_zip64_fixture(&payload, true, true, true, declared),
+        )
+        .unwrap();
+        let dest = dir.join(case);
+        let err = installer::extract_zip_file_safely(&archive, &dest, ExtractLimits::default())
+            .unwrap_err();
+        assert!(matches!(err, InstallerError::InvalidArchive(_)), "{err:?}");
+        assert!(!dest.join("files/item").exists());
+        if dest.join("files").exists() {
+            assert_eq!(fs::read_dir(dest.join("files")).unwrap().count(), 0);
+        }
+    }
+    let mut zip = streaming_zip64_fixture(&payload, true, true, true, payload.len() as u64);
+    let descriptor = zip.windows(4).position(|v| v == b"PK\x07\x08").unwrap();
+    zip[descriptor + 4] ^= 1;
+    let err = extract_zip_bytes_safely(&zip, &dir.join("bad-descriptor"), ExtractLimits::default())
+        .unwrap_err();
+    assert!(matches!(err, InstallerError::InvalidArchive(msg) if msg.contains("Data Descriptor")));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn suite_e8_manifest_trust_separation_blocks_compromised_mirror() {
     let legit_manifest = CatalogManifest {
@@ -1397,8 +1528,8 @@ fn p1_4_and_p1_5_unfinalized_terminal_wal_blocked_and_stale_uninstall_plan_rejec
         state: tx_engine::TxState::Committed,
         audit_committed: false,
         temp_cleaned: true,
-        backup_state_synced: true,
-        post_commit_patched_hashes: None,
+        post_commit_synced: true,
+        post_commit_payload: None,
         created_at: "2026-11-24T00:00:00Z".into(),
         updated_at: "2026-11-24T00:00:00Z".into(),
         note: "pending audit".into(),

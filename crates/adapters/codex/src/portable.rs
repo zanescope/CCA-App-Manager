@@ -10,10 +10,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use asar_core::{
-    compute_unpacked_tree_digest, file_sha256_hex, parse_asar_file, read_embedded_asar_hash_bytes,
-    sha256_hex,
-};
+use asar_core::{compute_unpacked_tree_digest, file_sha256_hex, parse_asar_file};
 use serde::{Deserialize, Serialize};
 
 use crate::{CodexError, Result};
@@ -243,15 +240,13 @@ pub fn resolve_codex_main_exe(install_root: &Path, payload_root: &Path) -> Optio
     // 3. When multiple candidates coexist (dual-EXE), prefer the binary carrying a valid embedded
     //    `app.asar` header hash matching `payload_root/resources/app.asar`!
     let asar_path = payload_root.join("resources").join("app.asar");
-    if let Ok(parsed) = parse_asar_file(&asar_path) {
+    if let Ok(parsed) = asar_core::open_header(&asar_path) {
         let expected_hdr = parsed.header_sha256();
         for cand in &candidates {
-            if let Ok(bytes) = fs::read(cand) {
-                if let Ok(embedded) = read_embedded_asar_hash_bytes(&bytes, "app.asar") {
-                    if embedded.eq_ignore_ascii_case(&expected_hdr) {
-                        return Some(cand.clone());
-                    }
-                }
+            if asar_core::integrity::read_embedded_asar_hash_file(cand, "app.asar")
+                .is_ok_and(|hash| hash.eq_ignore_ascii_case(&expected_hdr))
+            {
+                return Some(cand.clone());
             }
         }
     }
@@ -304,13 +299,13 @@ pub fn validate_codex_portable_source_with_trusted_blockmap(
                 .into(),
         )
     })?;
-    let exe_bytes = fs::read(&exe_path)?;
-    let exe_sha256 = sha256_hex(&exe_bytes);
-    let embedded = read_embedded_asar_hash_bytes(&exe_bytes, "app.asar").map_err(|e| {
-        CodexError::InvalidPortableSource(format!(
-            "源安装目录 Codex.exe 内嵌 ASAR 哈希槽位校验失败: {e}"
-        ))
-    })?;
+    let exe_sha256 = file_sha256_hex(&exe_path)?;
+    let embedded = asar_core::integrity::read_embedded_asar_hash_file(&exe_path, "app.asar")
+        .map_err(|e| {
+            CodexError::InvalidPortableSource(format!(
+                "源安装目录 Codex.exe 内嵌 ASAR 哈希槽位校验失败: {e}"
+            ))
+        })?;
     if !embedded.eq_ignore_ascii_case(&asar_header_sha256) {
         return Err(CodexError::InvalidPortableSource(
             "源安装目录中 Codex.exe 内嵌哈希与 app.asar 不一致，安装不完整。".into(),
@@ -373,18 +368,18 @@ pub fn verify_codex_portable_destination_with_trusted_blockmap(
             "便携副本缺少可启动的 Codex.exe / ChatGPT.exe 主程序，已判定校验失败。".into(),
         )
     })?;
-    let exe_bytes = fs::read(&exe_path)?;
-    let exe_sha256 = sha256_hex(&exe_bytes);
+    let exe_sha256 = file_sha256_hex(&exe_path)?;
     if !exe_sha256.eq_ignore_ascii_case(&expected.exe_sha256) {
         return Err(CodexError::InvalidPortableDestination(
             "便携副本 Codex.exe 文件 SHA-256 与源目录不一致。".into(),
         ));
     }
-    let embedded = read_embedded_asar_hash_bytes(&exe_bytes, "app.asar").map_err(|e| {
-        CodexError::InvalidPortableDestination(format!(
-            "便携副本 Codex.exe 内嵌 ASAR 哈希槽位校验失败: {e}"
-        ))
-    })?;
+    let embedded = asar_core::integrity::read_embedded_asar_hash_file(&exe_path, "app.asar")
+        .map_err(|e| {
+            CodexError::InvalidPortableDestination(format!(
+                "便携副本 Codex.exe 内嵌 ASAR 哈希槽位校验失败: {e}"
+            ))
+        })?;
     if !embedded.eq_ignore_ascii_case(&dst_header) {
         return Err(CodexError::InvalidPortableDestination(
             "便携副本中 Codex.exe 内嵌哈希与 app.asar 不一致，无法正常启动。".into(),

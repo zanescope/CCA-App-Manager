@@ -615,11 +615,9 @@ impl OperationCoordinator {
                     .has_other_codex_installation(&record.install_id, &record.install_root)
                     .map_err(InstallerError::PreconditionFailed)?;
                 if selection.include_l2_tool_state && !has_other_codex {
-                    self.try_revert_codex_locale_on_l2_uninstall(
-                        &tx_id,
-                        probe,
-                        locale_revert_crash_point,
-                    )
+                    tx_engine::fault_injection::with(locale_revert_crash_point, || {
+                        self.try_revert_codex_locale_on_l2_uninstall(&tx_id, probe)
+                    })
                     .map_err(InstallerError::PreconditionFailed)?;
                 } else {
                     // Even when another Codex copy now exists (e.g. B was installed after A crashed
@@ -693,7 +691,6 @@ impl OperationCoordinator {
         &self,
         tx_id: &str,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<(), String> {
         let Some(raw_cfg) = self.codex_config_path.as_ref() else {
             return Ok(());
@@ -752,13 +749,13 @@ impl OperationCoordinator {
                 writes.push(StagedFileWrite {
                     role: "codex_config".into(),
                     target_path: cfg_path,
-                    new_bytes: new_config_bytes,
+                    payload: new_config_bytes.map(Into::into),
                 });
                 if remove_patch_state && patch_path.is_file() {
                     writes.push(StagedFileWrite {
                         role: "codex_locale_patch".into(),
                         target_path: patch_path,
-                        new_bytes: None,
+                        payload: None,
                     });
                 }
             }
@@ -767,7 +764,7 @@ impl OperationCoordinator {
                     writes.push(StagedFileWrite {
                         role: "codex_locale_patch".into(),
                         target_path: patch_path,
-                        new_bytes: None,
+                        payload: None,
                     });
                 }
             }
@@ -776,17 +773,15 @@ impl OperationCoordinator {
 
         if !writes.is_empty() {
             let wal_tx_id = Self::unique_tx_id("uninst-loc");
-            let _ = tx_engine::execute_journaled_file_transaction(
-                &cfg_lock,
+            let _ = tx_engine::TxRequest::new(
                 &wal_tx_id,
                 "codex",
                 "uninstall-locale-revert",
                 &self.flavor_id,
-                "卸载最后一个 Codex 副本时原子撤销 config.toml 语言设置并清理首次基线记录",
                 &writes,
-                &self.audit_store,
-                crash_point,
             )
+            .note("卸载最后一个 Codex 副本时原子撤销 config.toml 语言设置并清理首次基线记录")
+            .execute(&cfg_lock, &self.audit_store)
             .map_err(|e| e.to_string())?;
         }
         drop(cfg_lock);
@@ -915,11 +910,11 @@ impl OperationCoordinator {
                                     &payload_root,
                                 ),
                             ) {
-                                let header_ok = fs::read(&exe_path).ok().is_some_and(|exe_bytes| {
-                                    asar_core::read_embedded_asar_hash_bytes(&exe_bytes, "app.asar")
-                                        .is_ok_and(|h| {
-                                            h.eq_ignore_ascii_case(&parsed.header_sha256())
-                                        })
+                                let header_ok = asar_core::integrity::read_embedded_asar_hash_file(
+                                    &exe_path, "app.asar",
+                                )
+                                .is_ok_and(|hash| {
+                                    hash.eq_ignore_ascii_case(&parsed.header_sha256())
                                 });
                                 let detected_ver = parsed
                                     .extract_package_version()
@@ -1133,7 +1128,6 @@ impl OperationCoordinator {
                 &loc_tx_id,
                 sig_verifier,
                 probe,
-                CrashPoint::None,
             ) {
                 Ok(loc) => (
                     RelocalizeHandoffStatus::Applied,

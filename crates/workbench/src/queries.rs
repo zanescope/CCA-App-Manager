@@ -14,7 +14,7 @@ pub fn inspect_asar_summary(
     asar_path: &Path,
 ) -> Result<AsarSummary, String> {
     let path = coordinator.path_guard.validate_allowed(asar_path)?;
-    let parsed = asar_core::parse_asar_file(&path).map_err(|e| e.to_string())?;
+    let parsed = asar_core::open_header(&path).map_err(|e| e.to_string())?;
     parsed.summarize(&path).map_err(|e| e.to_string())
 }
 

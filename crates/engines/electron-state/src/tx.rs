@@ -18,14 +18,15 @@ use crate::baseline::{
 };
 use crate::{InstallStateError, Result};
 use asar_core::integrity::{
-    compute_macos_integrity_dictionary_digest, sync_electron_framework_digest_slots,
-    sync_embedded_asar_hash_bytes, sync_macos_plist_bytes_asar_integrity,
+    compute_macos_integrity_dictionary_digest, sync_embedded_asar_hash_file,
+    sync_framework_slots_file, sync_macos_plist_bytes_asar_integrity,
 };
-use asar_core::parser::{parse_asar_bytes, sha256_hex};
-use asar_core::patcher::{patch_asar_with_spec, AsarPatchSpec};
+use asar_core::parser::sha256_hex;
+use asar_core::{open_header, patch_asar_to_staged_file, AsarPatchSpec};
+use tx_engine::StagedPayload;
 use tx_engine::{
-    execute_with_expected_sources_and_sync, AuditSink, CrashPoint, LockInspectionSummary,
-    PostCommitSync, RecoveryOutcome, StagedFileWrite, TargetLockGuard, TxError, TxJournal,
+    AuditSink, LockInspectionSummary, PostCommitSync, RecoveryOutcome, StagedFileWrite,
+    TargetLockGuard, TxError, TxJournal, TxRequest,
 };
 
 /// Post-commit hook wiring `tx-engine` terminal finalization back into Electron's `BackupSet`.
@@ -34,10 +35,11 @@ pub struct ElectronBackupPostCommitSync;
 impl PostCommitSync for ElectronBackupPostCommitSync {
     fn sync_post_commit(
         &self,
-        backups_dir: &Path,
-        hashes: BTreeMap<String, String>,
+        state_dir: &Path,
+        payload: &serde_json::Value,
     ) -> tx_engine::Result<()> {
-        let _ = record_last_patched_hashes_in_dir(backups_dir, hashes)
+        let hashes = serde_json::from_value(payload.clone())?;
+        let _ = record_last_patched_hashes_in_dir(&state_dir.join("backups"), hashes)
             .map_err(|err| TxError::ValidationFailed(err.to_string()))?;
         Ok(())
     }
@@ -61,7 +63,6 @@ pub fn recover_journal_under_lock(
     tx_id: &str,
     audit_sink: &dyn AuditSink,
     path_validator: &dyn Fn(&Path) -> std::result::Result<(), String>,
-    crash_point: CrashPoint,
 ) -> Result<RecoveryOutcome> {
     Ok(tx_engine::recover_journal_under_lock_with_sync(
         lock,
@@ -69,7 +70,6 @@ pub fn recover_journal_under_lock(
         audit_sink,
         Some(&ElectronBackupPostCommitSync),
         path_validator,
-        crash_point,
     )?)
 }
 
@@ -109,19 +109,15 @@ pub struct VersionedPatchResult {
     pub journal: TxJournal,
 }
 
-fn read_patch_source(
-    path: &Path,
-    classification: &BaselineClassification,
-    role: &str,
-) -> Result<Vec<u8>> {
-    let bytes = fs::read(path)?;
-    if classification.current_file_hashes.get(role) != Some(&sha256_hex(&bytes)) {
+fn checked_copy(source: &Path, destination: &Path, expected: Option<&String>) -> Result<String> {
+    let hash = tx_engine::copy_synced_with_hash(source, destination)?;
+    if expected.is_some_and(|v| *v != hash) {
         return Err(InstallStateError::RecoveryBlockedExternalChange(format!(
             "Target changed after baseline inspection: {}",
-            path.display()
+            source.display()
         )));
     }
-    Ok(bytes)
+    Ok(hash)
 }
 
 fn validate_start(
@@ -173,11 +169,7 @@ fn validate_start(
             detail: journal.block_reason.unwrap_or_default(),
         });
     }
-    if tx_engine::journal_dir(&lock.tx_dir(), tx_id).try_exists()? {
-        return Err(InstallStateError::ValidationFailed(format!(
-            "Transaction already exists: {tx_id}"
-        )));
-    }
+    tx_engine::require_new_tx_id(lock, tx_id)?;
     Ok(())
 }
 
@@ -200,7 +192,6 @@ pub fn execute_versioned_asar_patch(
     note: &str,
     sig_verifier: &dyn SignatureVerifier,
     audit_sink: &dyn AuditSink,
-    crash_point: CrashPoint,
 ) -> Result<VersionedPatchResult> {
     execute_versioned_asar_patch_with_expected_extras(
         lock,
@@ -214,7 +205,6 @@ pub fn execute_versioned_asar_patch(
         note,
         sig_verifier,
         audit_sink,
-        crash_point,
     )
 }
 
@@ -231,7 +221,6 @@ pub fn execute_versioned_asar_patch_with_expected_extras(
     note: &str,
     sig_verifier: &dyn SignatureVerifier,
     audit_sink: &dyn AuditSink,
-    crash_point: CrashPoint,
 ) -> Result<VersionedPatchResult> {
     execute_versioned_asar_patch_with_bundle_sync(
         lock,
@@ -246,7 +235,6 @@ pub fn execute_versioned_asar_patch_with_expected_extras(
         note,
         sig_verifier,
         audit_sink,
-        crash_point,
     )
 }
 
@@ -264,7 +252,6 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
     note: &str,
     sig_verifier: &dyn SignatureVerifier,
     audit_sink: &dyn AuditSink,
-    crash_point: CrashPoint,
 ) -> Result<VersionedPatchResult> {
     validate_start(lock, target, tx_id, extra_writes, audit_sink)?;
     let backups_dir = lock.backups_dir();
@@ -398,63 +385,59 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
         }
     }
 
-    // Patch primary ASAR in memory (self-verifying).
-    let primary_src = read_patch_source(&target.primary_asar, &classification, "primary_asar")?;
-    let primary_outcome = patch_asar_with_spec(primary_src, primary_spec)?;
+    let scratch = crate::PatchScratch::repacking(lock)?;
+    let output = scratch.path().join("primary.asar");
+    let primary_outcome =
+        patch_asar_to_staged_file(&open_header(&target.primary_asar)?, primary_spec, &output)?;
     let mut replaced_count = primary_outcome.replaced_count;
     let mut inserted_count = primary_outcome.inserted_count;
-
+    let mut expected_core_patched =
+        BTreeMap::from([("primary_asar".to_owned(), primary_outcome.archive_sha256)]);
     let mut writes = vec![StagedFileWrite {
         role: "primary_asar".into(),
         target_path: target.primary_asar.clone(),
-        new_bytes: Some(primary_outcome.bytes),
+        payload: Some(StagedPayload::TempFile(output)),
     }];
 
-    // Optionally patch secondary ASAR.
     let mut secondary_header_sha = None;
-    if let (Some(sec_path), Some(sec_spec)) = (&target.secondary_asar, secondary_spec) {
-        let sec_src = read_patch_source(sec_path, &classification, "secondary_asar")?;
-        let sec_outcome = patch_asar_with_spec(sec_src, sec_spec)?;
-        replaced_count += sec_outcome.replaced_count;
-        inserted_count += sec_outcome.inserted_count;
-        secondary_header_sha = Some(sec_outcome.header_sha256);
+    if let (Some(sec_path), Some(spec)) = (&target.secondary_asar, secondary_spec) {
+        let output = scratch.path().join("secondary.asar");
+        let result = patch_asar_to_staged_file(&open_header(sec_path)?, spec, &output)?;
+        replaced_count += result.replaced_count;
+        inserted_count += result.inserted_count;
+        secondary_header_sha = Some(result.header_sha256);
+        expected_core_patched.insert("secondary_asar".into(), result.archive_sha256);
         writes.push(StagedFileWrite {
             role: "secondary_asar".into(),
             target_path: sec_path.clone(),
-            new_bytes: Some(sec_outcome.bytes),
+            payload: Some(StagedPayload::TempFile(output)),
         });
     }
 
-    // Optionally synchronize executable embedded ASAR integrity hash(es) without altering size.
     if let Some(exe_path) = &target.exe_path {
-        let mut exe_bytes = read_patch_source(exe_path, &classification, "exe")?;
-        let orig_len = exe_bytes.len();
+        let staged = scratch.path().join("launcher");
+        checked_copy(
+            exe_path,
+            &staged,
+            classification.current_file_hashes.get("exe"),
+        )?;
         let primary_name = target
             .primary_asar
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("app.asar");
-        let _ = sync_embedded_asar_hash_bytes(
-            &mut exe_bytes,
-            primary_name,
-            &primary_outcome.header_sha256,
-        )?;
-        if let (Some(sec_path), Some(sec_hash)) = (&target.secondary_asar, &secondary_header_sha) {
-            let sec_name = sec_path
+        sync_embedded_asar_hash_file(&staged, primary_name, &primary_outcome.header_sha256)?;
+        if let (Some(sec_path), Some(hash)) = (&target.secondary_asar, &secondary_header_sha) {
+            let name = sec_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("ion-dist.asar");
-            let _ = sync_embedded_asar_hash_bytes(&mut exe_bytes, sec_name, sec_hash)?;
-        }
-        if exe_bytes.len() != orig_len {
-            return Err(InstallStateError::ValidationFailed(
-                "executable size changed during hash sync".into(),
-            ));
+            sync_embedded_asar_hash_file(&staged, name, hash)?;
         }
         writes.push(StagedFileWrite {
             role: "exe".into(),
             target_path: exe_path.clone(),
-            new_bytes: Some(exe_bytes),
+            payload: Some(StagedPayload::TempFile(staged)),
         });
     }
 
@@ -511,38 +494,24 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
         writes.push(StagedFileWrite {
             role: "info_plist".into(),
             target_path: bundle.info_plist.clone(),
-            new_bytes: Some(new_plist_bytes),
+            payload: Some(new_plist_bytes.into()),
         });
 
         if let Some(fw_path) = &bundle.electron_framework {
             lock.validate_target(fw_path)?;
-            let mut fw_bytes = fs::read(fw_path)?;
-            let orig_fw_sha = sha256_hex(&fw_bytes);
-            if let Some(classified_sha) =
-                classification.current_file_hashes.get("electron_framework")
-            {
-                if classified_sha != &orig_fw_sha {
-                    return Err(InstallStateError::RecoveryBlockedExternalChange(format!(
-                        "Target changed after baseline inspection: {}",
-                        fw_path.display()
-                    )));
-                }
-            }
+            let staged = scratch.path().join("framework");
+            let orig_fw_sha = checked_copy(
+                fw_path,
+                &staged,
+                classification.current_file_hashes.get("electron_framework"),
+            )?;
             expected_sources.insert("electron_framework".into(), Some(orig_fw_sha));
-
-            let orig_len = fw_bytes.len();
-            let new_digest = compute_macos_integrity_dictionary_digest(&updated_entries);
-            let _ = sync_electron_framework_digest_slots(&mut fw_bytes, &new_digest)?;
-            if fw_bytes.len() != orig_len {
-                return Err(InstallStateError::ValidationFailed(
-                    "Electron Framework size changed during IntegrityDictionaryDigestSlot sync"
-                        .into(),
-                ));
-            }
+            let digest = compute_macos_integrity_dictionary_digest(&updated_entries);
+            sync_framework_slots_file(&staged, &digest)?;
             writes.push(StagedFileWrite {
                 role: "electron_framework".into(),
                 target_path: fw_path.clone(),
-                new_bytes: Some(fw_bytes),
+                payload: Some(StagedPayload::TempFile(staged)),
             });
         }
     } else {
@@ -551,7 +520,7 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
 
     // Compute expected post-commit core file hashes so `BackupSet.last_patched_files` is synced
     // durably inside terminal finalization even if the process crashes right after `COMMITTED`!
-    let mut expected_core_patched = std::collections::BTreeMap::new();
+
     for role in [
         "primary_asar",
         "secondary_asar",
@@ -559,9 +528,12 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
         "info_plist",
         "electron_framework",
     ] {
+        if expected_core_patched.contains_key(role) {
+            continue;
+        }
         if let Some(w) = writes.iter().find(|w| w.role == role) {
-            if let Some(ref b) = w.new_bytes {
-                expected_core_patched.insert(role.to_string(), sha256_hex(b));
+            if let Some(ref payload) = w.payload {
+                expected_core_patched.insert(role.to_string(), payload.sha256()?);
             }
         } else if let Some(existing) = classification.current_file_hashes.get(role) {
             expected_core_patched.insert(role.to_string(), existing.clone());
@@ -576,20 +548,13 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
         }
     }
 
-    let (journal, _final_hashes) = execute_with_expected_sources_and_sync(
-        lock,
-        tx_id,
-        &target.app,
-        "localize",
-        flavor_id,
-        note,
-        &writes,
-        Some(expected_core_patched),
-        Some(&expected_sources),
-        audit_sink,
-        Some(&ElectronBackupPostCommitSync),
-        crash_point,
-    )?;
+    let payload = serde_json::to_value(&expected_core_patched)?;
+    let (journal, _) = TxRequest::new(tx_id, &target.app, "localize", flavor_id, &writes)
+        .note(note)
+        .expected_sources(&expected_sources)
+        .expected_outputs(&expected_core_patched)
+        .post_commit(payload, &ElectronBackupPostCommitSync)
+        .execute(lock, audit_sink)?;
 
     Ok(VersionedPatchResult {
         tx_id: tx_id.to_string(),
@@ -614,7 +579,6 @@ pub fn execute_versioned_restore(
     flavor_id: &str,
     sig_verifier: &dyn SignatureVerifier,
     audit_sink: &dyn AuditSink,
-    crash_point: CrashPoint,
 ) -> Result<TxJournal> {
     execute_versioned_restore_with_expected_extras(
         lock,
@@ -625,7 +589,6 @@ pub fn execute_versioned_restore(
         flavor_id,
         sig_verifier,
         audit_sink,
-        crash_point,
     )
 }
 
@@ -639,18 +602,18 @@ pub fn execute_versioned_restore_with_expected_extras(
     flavor_id: &str,
     sig_verifier: &dyn SignatureVerifier,
     audit_sink: &dyn AuditSink,
-    crash_point: CrashPoint,
 ) -> Result<TxJournal> {
     validate_start(lock, target, tx_id, extra_writes, audit_sink)?;
     let (manifest, classification) = verified_restore_basis(lock, target, sig_verifier)?;
     let backups_dir = lock.backups_dir();
     let mut writes = Vec::new();
+    let scratch = crate::PatchScratch::repacking(lock)?;
     let mut restored_plist_bytes: Option<Vec<u8>> = None;
     for f in &manifest.files {
         let bak_path =
             backup_stored_file_path(&backups_dir, &manifest.backup_id, &f.stored_filename);
-        let bak_bytes = fs::read(&bak_path)?;
-        let actual = sha256_hex(&bak_bytes);
+        let staged = scratch.path().join(format!("restore-{}", writes.len()));
+        let actual = tx_engine::copy_synced_with_hash(&bak_path, &staged)?;
         if actual != f.original_sha256 {
             return Err(InstallStateError::BackupIntegrityMismatch {
                 path: bak_path.display().to_string(),
@@ -660,7 +623,7 @@ pub fn execute_versioned_restore_with_expected_extras(
         }
         // Self-verify backup ASAR parseability before staging restore.
         if f.role.ends_with("_asar") {
-            let _ = parse_asar_bytes(bak_bytes.clone())?;
+            open_header(&staged)?.verify_integrity()?;
         }
         let target_path = match f.role.as_str() {
             "primary_asar" => target.primary_asar.clone(),
@@ -676,12 +639,12 @@ pub fn execute_versioned_restore_with_expected_extras(
         };
         lock.validate_target(&target_path)?;
         if f.role == "info_plist" {
-            restored_plist_bytes = Some(bak_bytes.clone());
+            restored_plist_bytes = Some(fs::read(&staged)?);
         }
         writes.push(StagedFileWrite {
             role: f.role.clone(),
             target_path,
-            new_bytes: Some(bak_bytes),
+            payload: Some(StagedPayload::TempFile(staged)),
         });
     }
     let restore_headers = manifest
@@ -721,20 +684,11 @@ pub fn execute_versioned_restore_with_expected_extras(
         }
     }
 
-    let (journal, _) = execute_with_expected_sources_and_sync(
-        lock,
-        tx_id,
-        &target.app,
-        "restore",
-        flavor_id,
-        &note,
-        &writes,
-        Some(std::collections::BTreeMap::new()),
-        Some(&expected_sources),
-        audit_sink,
-        Some(&ElectronBackupPostCommitSync),
-        crash_point,
-    )?;
+    let (journal, _) = TxRequest::new(tx_id, &target.app, "restore", flavor_id, &writes)
+        .note(&note)
+        .expected_sources(&expected_sources)
+        .post_commit(serde_json::json!({}), &ElectronBackupPostCommitSync)
+        .execute(lock, audit_sink)?;
 
     Ok(journal)
 }

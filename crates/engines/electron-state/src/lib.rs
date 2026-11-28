@@ -6,7 +6,9 @@
 pub mod baseline;
 pub mod error;
 pub mod platform_signature;
+mod scratch;
 pub mod tx;
+pub use scratch::PatchScratch;
 
 pub use baseline::{
     accept_unverified_version_as_local_baseline,

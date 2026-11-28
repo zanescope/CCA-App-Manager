@@ -1,13 +1,7 @@
 //! Installation-scoped multi-file WAL transaction journal (`tx-journal.json`), per-transaction `preimages/`,
 //! lock-inner re-read, re-entrant crash recovery, and idempotent post-terminal finalization.
 //!
-//! Terminal finalization also updates the Electron installation BackupSet. This module
-//! is an installation lifecycle service, not a standalone generic filesystem transaction API.
-//!
-//! Strictly separates:
-//! - Long-term `BackupSet` (factory/local baseline for user-triggered restore)
-//! - Per-transaction `preimages/` (exact pre-op bytes or `existed: false`, used by crash recovery
-//!   so Patch A -> Patch B crashes roll back cleanly to Patch A even if rollback itself crashes!)
+//! Terminal transactions are finalized idempotently under the target lock and moved to cold storage.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
@@ -19,20 +13,21 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::fs_retry::{
-    atomic_replace_file_with_tx_id, retry_transient_fs, tx_scoped_sibling_path, write_atomic_json,
-    write_synced_bytes,
+    atomic_replace_file_with_tx_id, copy_synced_with_hash, retry_transient_fs,
+    tx_scoped_sibling_path, write_atomic_json, write_synced_bytes,
 };
 use crate::shared_state::{checked_path, validate_id, TargetLockGuard};
 use crate::{
     file_sha256_hex, sha256_hex, AuditFileRecord, AuditRecord, AuditSink, Result, TxError,
 };
 
-/// Optional post-commit metadata hook invoked during terminal finalization when a
-/// transaction carries `post_commit_patched_hashes` (used by `electron-state` to update
-/// active `BackupSet.last_patched_files` idempotently across crashes without coupling
-/// `tx-engine` to Electron baselines).
+/// Version 2 gives the application metadata a generic JSON representation. Version 1
+/// readers must refuse an unfinished v2 journal instead of dropping its callback.
+pub const TX_JOURNAL_VERSION: u32 = 2;
+
+/// Durable consumer of the application's opaque metadata. The hook must be idempotent.
 pub trait PostCommitSync {
-    fn sync_post_commit(&self, backups_dir: &Path, hashes: BTreeMap<String, String>) -> Result<()>;
+    fn sync_post_commit(&self, state_dir: &Path, payload: &serde_json::Value) -> Result<()>;
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,15 +87,73 @@ pub struct TxJournal {
     pub state: TxState,
     pub audit_committed: bool,
     pub temp_cleaned: bool,
-    #[serde(default)]
-    pub backup_state_synced: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_commit_patched_hashes: Option<BTreeMap<String, String>>,
+    #[serde(default, alias = "backupStateSynced")]
+    pub post_commit_synced: bool,
+    #[serde(
+        default,
+        alias = "postCommitPatchedHashes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub post_commit_payload: Option<serde_json::Value>,
     pub created_at: String,
     pub updated_at: String,
     pub note: String,
     pub block_reason: Option<String>,
     pub files: Vec<TxFileEntry>,
+}
+
+impl TxJournal {
+    pub fn matches_identity(&self, root_id: &str, tx_id: &str) -> bool {
+        matches!(self.schema_version, 1 | TX_JOURNAL_VERSION)
+            && self.root_id == root_id
+            && self.tx_id == tx_id
+    }
+
+    /// Unresolved journals and terminal journals with unfinished side effects block new writes.
+    pub fn is_blocking(&self) -> bool {
+        self.state.is_unresolved() || self.needs_finalization()
+    }
+
+    pub fn needs_finalization(&self) -> bool {
+        self.state.is_terminal()
+            && (!self.audit_committed
+                || !self.temp_cleaned
+                || (self.state == TxState::Committed
+                    && self.post_commit_payload.is_some()
+                    && !self.post_commit_synced))
+    }
+}
+
+/// The caller retains ownership of a file-backed input until execution returns.
+#[derive(Debug, Clone)]
+pub enum StagedPayload {
+    Bytes(Vec<u8>),
+    TempFile(PathBuf),
+}
+
+impl From<Vec<u8>> for StagedPayload {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl StagedPayload {
+    pub fn sha256(&self) -> Result<String> {
+        Ok(match self {
+            Self::Bytes(bytes) => sha256_hex(bytes),
+            Self::TempFile(path) => file_sha256_hex(path)?,
+        })
+    }
+
+    fn stage(&self, dst: &Path) -> Result<String> {
+        match self {
+            Self::Bytes(bytes) => {
+                write_synced_bytes(dst, bytes)?;
+                Ok(sha256_hex(bytes))
+            }
+            Self::TempFile(path) => Ok(copy_synced_with_hash(path, dst)?),
+        }
+    }
 }
 
 /// Desired multi-file write operation passed into the WAL executor.
@@ -109,7 +162,7 @@ pub struct StagedFileWrite {
     pub role: String,
     pub target_path: PathBuf,
     /// `Some(bytes)` writes new bytes; `None` deletes the file during commit.
-    pub new_bytes: Option<Vec<u8>>,
+    pub payload: Option<StagedPayload>,
 }
 
 /// Deterministic crash injection hooks for Suite C verification tests.
@@ -127,6 +180,8 @@ pub enum CrashPoint {
     AfterTerminalBeforeAudit,
     /// Abort right after setting `audit_committed = true` BEFORE cleaning temp files.
     AfterAuditBeforeCleanup,
+    /// All terminal effects are durable, but the hot directory has not been moved yet.
+    AfterCleanupBeforeArchive,
     /// Abort during `ROLLING_BACK` after restoring `usize` files (tests re-entrant double-interrupted rollback!).
     MidRollingBackAfter(usize),
 }
@@ -159,7 +214,59 @@ pub fn preimage_file_path(tx_root: &Path, tx_id: &str, filename: &str) -> PathBu
     journal_dir(tx_root, tx_id).join("preimages").join(filename)
 }
 
+/// Locate an identity without enumerating either store. Two copies are inconsistent.
+pub fn existing_journal_dir(install_state_dir: &Path, id: &str) -> Result<Option<PathBuf>> {
+    validate_id(id)?;
+    let base = checked_path(install_state_dir)?;
+    let mut found = None;
+    for store in ["tx", "tx-archive"] {
+        let root = base.join(store);
+        let dir = root.join(id);
+        if checked_path(&root)? != root || checked_path(&dir)? != dir {
+            return Err(TxError::UnsafePath(dir.display().to_string()));
+        }
+        if dir.try_exists()? {
+            if found.is_some() || !dir.is_dir() {
+                return Err(TxError::ValidationFailed(format!(
+                    "Conflicting transaction identity: {id}"
+                )));
+            }
+            found = Some(dir);
+        }
+    }
+    Ok(found)
+}
+
+pub fn require_new_tx_id(lock: &TargetLockGuard, id: &str) -> Result<()> {
+    if existing_journal_dir(lock.install_state_dir(), id)?.is_some() {
+        return Err(TxError::ValidationFailed(format!(
+            "Transaction already exists: {id}"
+        )));
+    }
+    Ok(())
+}
+
+fn archive_terminal_journal(tx_root: &Path, journal: &TxJournal) -> Result<()> {
+    if journal.is_blocking() {
+        return Err(TxError::ValidationFailed(
+            "Cannot archive an unfinished transaction".into(),
+        ));
+    }
+    let base = tx_root.parent().expect("installation tx directory");
+    let hot = tx_root.join(&journal.tx_id);
+    let cold = base.join("tx-archive").join(&journal.tx_id);
+    match existing_journal_dir(base, &journal.tx_id)? {
+        Some(dir) if dir == cold => return Ok(()),
+        Some(dir) if dir == hot => (),
+        _ => return Err(TxError::EntryNotFound(hot.display().to_string())),
+    }
+    crate::fs_retry::create_synced_directories(cold.parent().unwrap())?;
+    crate::fs_retry::archive_directory(&hot, &cold)?;
+    Ok(())
+}
+
 fn save_journal(tx_root: &Path, journal: &mut TxJournal) -> Result<()> {
+    journal.schema_version = TX_JOURNAL_VERSION;
     journal.updated_at = Utc::now().to_rfc3339();
     let path = journal_file_path(tx_root, &journal.tx_id);
     write_atomic_json(&path, journal, &format!("jrn-{}", journal.tx_id))?;
@@ -174,7 +281,7 @@ fn build_orphan_blocked_journal(dir: &Path, root_id: &str, reason: String) -> Tx
         .to_string();
     let now = Utc::now().to_rfc3339();
     TxJournal {
-        schema_version: 1,
+        schema_version: TX_JOURNAL_VERSION,
         tx_id,
         root_id: root_id.to_string(),
         app: "unknown".into(),
@@ -183,8 +290,8 @@ fn build_orphan_blocked_journal(dir: &Path, root_id: &str, reason: String) -> Tx
         state: TxState::RecoveryBlockedExternalChange,
         audit_committed: false,
         temp_cleaned: false,
-        backup_state_synced: true,
-        post_commit_patched_hashes: None,
+        post_commit_synced: true,
+        post_commit_payload: None,
         created_at: now.clone(),
         updated_at: now,
         note: "发现缺少或损坏 tx-journal.json 的孤立事务目录".into(),
@@ -254,7 +361,7 @@ pub fn discover_pending_journals_readonly(install_state_dir: &Path) -> Result<Ve
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         }) {
             Ok(jrn) => {
-                if id != jrn.tx_id || root_id != jrn.root_id || jrn.schema_version != 1 {
+                if !jrn.matches_identity(root_id, id) {
                     pending.push(build_orphan_blocked_journal(
                         &dir,
                         root_id,
@@ -262,14 +369,7 @@ pub fn discover_pending_journals_readonly(install_state_dir: &Path) -> Result<Ve
                     ));
                     continue;
                 }
-                let needs_backup_sync = jrn.state == TxState::Committed
-                    && jrn.post_commit_patched_hashes.is_some()
-                    && !jrn.backup_state_synced;
-                if jrn.state.is_unresolved()
-                    || !jrn.audit_committed
-                    || !jrn.temp_cleaned
-                    || needs_backup_sync
-                {
+                if jrn.is_blocking() {
                     pending.push(jrn);
                 }
             }
@@ -382,7 +482,6 @@ fn cleanup_tx_temp_artifacts(tx_root: &Path, journal: &TxJournal) -> Result<()> 
 /// Safe to call repeatedly across crashes/restarts.
 fn finalize_terminal_journal(
     tx_root: &Path,
-    backups_dir: Option<&Path>,
     journal: &mut TxJournal,
     audit_sink: &dyn AuditSink,
     post_commit_sync: Option<&dyn PostCommitSync>,
@@ -396,21 +495,19 @@ fn finalize_terminal_journal(
         ));
     }
 
-    if journal.state == TxState::Committed && !journal.backup_state_synced {
-        if let Some(hashes) = journal.post_commit_patched_hashes.clone() {
+    if journal.state == TxState::Committed && !journal.post_commit_synced {
+        if let Some(payload) = &journal.post_commit_payload {
             let sync = post_commit_sync.ok_or_else(|| {
                 TxError::ValidationFailed(
                     "Transaction requires post-commit state sync hook before finalization".into(),
                 )
             })?;
-            let bdir = backups_dir.ok_or_else(|| {
-                TxError::ValidationFailed(
-                    "Missing backups directory for post-commit state sync".into(),
-                )
-            })?;
-            sync.sync_post_commit(bdir, hashes)?;
+            sync.sync_post_commit(
+                tx_root.parent().expect("installation tx directory"),
+                payload,
+            )?;
         }
-        journal.backup_state_synced = true;
+        journal.post_commit_synced = true;
         save_journal(tx_root, journal)?;
     }
 
@@ -434,7 +531,12 @@ fn finalize_terminal_journal(
         save_journal(tx_root, journal)?;
     }
 
-    Ok(())
+    if crash_point == CrashPoint::AfterCleanupBeforeArchive {
+        return Err(TxError::ValidationFailed(
+            "injected crash: AfterCleanupBeforeArchive".into(),
+        ));
+    }
+    archive_terminal_journal(tx_root, journal)
 }
 
 fn validate_state_path(lock: &TargetLockGuard, path: &Path) -> Result<()> {
@@ -447,20 +549,14 @@ fn validate_state_path(lock: &TargetLockGuard, path: &Path) -> Result<()> {
 
 fn validate_journal(lock: &TargetLockGuard, id: &str, journal: &TxJournal) -> Result<()> {
     validate_id(id)?;
-    if journal.schema_version != 1 || journal.tx_id != id || journal.root_id != lock.root_id() {
+    if !journal.matches_identity(lock.root_id(), id) {
         return Err(TxError::UnsafePath(
             "Transaction identity does not match locked directory".into(),
         ));
     }
     // Historical journals no longer authorize any mutation. A client upgrade is
     // free to remove or redirect its old resource paths after cleanup completed.
-    if journal.state.is_terminal()
-        && journal.audit_committed
-        && journal.temp_cleaned
-        && (journal.state != TxState::Committed
-            || journal.backup_state_synced
-            || journal.post_commit_patched_hashes.is_none())
-    {
+    if !journal.is_blocking() {
         return Ok(());
     }
     let dir = journal_dir(&lock.tx_dir(), id);
@@ -514,16 +610,14 @@ fn validate_journal(lock: &TargetLockGuard, id: &str, journal: &TxJournal) -> Re
 /// to files named by the journal; missing or malformed WAL data blocks further writes.
 pub fn load_journal_under_lock(lock: &TargetLockGuard, id: &str) -> Result<TxJournal> {
     validate_id(id)?;
-    let dir = journal_dir(&lock.tx_dir(), id);
-    validate_state_path(lock, &dir)?;
-    if !dir.is_dir() {
-        return Err(TxError::EntryNotFound(dir.display().to_string()));
-    }
+    let dir = existing_journal_dir(lock.install_state_dir(), id)?
+        .ok_or_else(|| TxError::EntryNotFound(id.into()))?;
+    let archived = dir.parent() != Some(lock.tx_dir().as_path());
     let path = dir.join("tx-journal.json");
     validate_state_path(lock, &path)?;
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if !archived && e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(build_orphan_blocked_journal(
                 &dir,
                 lock.root_id(),
@@ -534,6 +628,7 @@ pub fn load_journal_under_lock(lock: &TargetLockGuard, id: &str) -> Result<TxJou
     };
     let journal: TxJournal = match serde_json::from_slice(&bytes) {
         Ok(journal) => journal,
+        Err(e) if archived => return Err(e.into()),
         Err(e) => {
             return Ok(build_orphan_blocked_journal(
                 &dir,
@@ -542,6 +637,11 @@ pub fn load_journal_under_lock(lock: &TargetLockGuard, id: &str) -> Result<TxJou
             ))
         }
     };
+    if archived && journal.is_blocking() {
+        return Err(TxError::ValidationFailed(format!(
+            "Archived transaction {id} is not finalized"
+        )));
+    }
     validate_journal(lock, id, &journal)?;
     Ok(journal)
 }
@@ -567,7 +667,6 @@ pub fn reread_and_finalize_under_lock_with_sync(
     let mut unresolved_journals = Vec::new();
 
     validate_state_path(lock, &tx_root)?;
-    let backups_dir = lock.backups_dir();
     for dir in transaction_directories(&tx_root)? {
         let id = dir
             .file_name()
@@ -575,19 +674,17 @@ pub fn reread_and_finalize_under_lock_with_sync(
             .ok_or_else(|| TxError::UnsafePath(dir.display().to_string()))?;
         let mut journal = load_journal_under_lock(lock, id)?;
         if journal.state.is_terminal() {
-            let needs_backup_sync = journal.state == TxState::Committed
-                && journal.post_commit_patched_hashes.is_some()
-                && !journal.backup_state_synced;
-            if !journal.audit_committed || !journal.temp_cleaned || needs_backup_sync {
+            if journal.needs_finalization() {
                 finalize_terminal_journal(
                     &tx_root,
-                    Some(&backups_dir),
                     &mut journal,
                     audit_sink,
                     post_commit_sync,
                     CrashPoint::None,
                 )?;
                 finalized_terminal_tx_ids.push(journal.tx_id);
+            } else {
+                archive_terminal_journal(&tx_root, &journal)?;
             }
         } else {
             unresolved_journals.push(journal);
@@ -607,14 +704,26 @@ fn block_external_change<T>(tx_root: &Path, journal: &mut TxJournal, reason: Str
     Err(TxError::RecoveryBlockedExternalChange(reason))
 }
 
-fn verify_before_commit(
+fn prepare_preimages(
     lock: &TargetLockGuard,
     tx_root: &Path,
     journal: &mut TxJournal,
 ) -> Result<()> {
     for f in &journal.files {
         lock.validate_target(Path::new(&f.target_path))?;
-        if current_disk_sha256(Path::new(&f.target_path))? != f.expected_before_sha256 {
+        let target = Path::new(&f.target_path);
+        let actual = match &f.preimage_filename {
+            Some(name) => {
+                let preimage = preimage_file_path(tx_root, &journal.tx_id, name);
+                match copy_synced_with_hash(target, &preimage) {
+                    Ok(hash) => Some(hash),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            None => current_disk_sha256(target)?,
+        };
+        if actual != f.expected_before_sha256 {
             let reason = format!("Target changed before commit: {}", f.target_path);
             return block_external_change(tx_root, journal, reason);
         }
@@ -638,9 +747,8 @@ pub fn recover_journal_under_lock(
     tx_id: &str,
     audit_sink: &dyn AuditSink,
     path_validator: &dyn Fn(&Path) -> std::result::Result<(), String>,
-    crash_point: CrashPoint,
 ) -> Result<RecoveryOutcome> {
-    recover_journal_under_lock_with_sync(lock, tx_id, audit_sink, None, path_validator, crash_point)
+    recover_journal_under_lock_with_sync(lock, tx_id, audit_sink, None, path_validator)
 }
 
 pub fn recover_journal_under_lock_with_sync(
@@ -649,26 +757,23 @@ pub fn recover_journal_under_lock_with_sync(
     audit_sink: &dyn AuditSink,
     post_commit_sync: Option<&dyn PostCommitSync>,
     path_validator: &dyn Fn(&Path) -> std::result::Result<(), String>,
-    crash_point: CrashPoint,
 ) -> Result<RecoveryOutcome> {
+    let crash_point = crate::fault_injection::current();
     let tx_root = lock.tx_dir();
     let mut journal = load_journal_under_lock(lock, tx_id)?;
     // If another instance already finished this transaction before we acquired the lock,
     // NEVER roll it back — only finalize any pending backup-state/audit/temp cleanup!
-    let backups_dir = lock.backups_dir();
     if journal.state.is_terminal() {
-        let needs_backup_sync = journal.state == TxState::Committed
-            && journal.post_commit_patched_hashes.is_some()
-            && !journal.backup_state_synced;
-        if !journal.audit_committed || !journal.temp_cleaned || needs_backup_sync {
+        if journal.needs_finalization() {
             finalize_terminal_journal(
                 &tx_root,
-                Some(&backups_dir),
                 &mut journal,
                 audit_sink,
                 post_commit_sync,
                 CrashPoint::None,
             )?;
+        } else {
+            archive_terminal_journal(&tx_root, &journal)?;
         }
         return Ok(RecoveryOutcome {
             tx_id: journal.tx_id,
@@ -719,7 +824,6 @@ pub fn recover_journal_under_lock_with_sync(
         save_journal(&tx_root, &mut journal)?;
         finalize_terminal_journal(
             &tx_root,
-            Some(&backups_dir),
             &mut journal,
             audit_sink,
             post_commit_sync,
@@ -807,16 +911,14 @@ pub fn recover_journal_under_lock_with_sync(
         if f.existed_before {
             let pre_name = f.preimage_filename.as_deref().unwrap();
             let pre_path = preimage_file_path(&tx_root, &journal.tx_id, pre_name);
-            let pre_bytes = fs::read(&pre_path)?;
             let rb_tmp = tx_scoped_sibling_path(target, &journal.tx_id, "rb.tmp");
             remove_file_if_exists(&rb_tmp)?;
-            write_synced_bytes(&rb_tmp, &pre_bytes)?;
+            let rb_sha = copy_synced_with_hash(&pre_path, &rb_tmp)?;
             #[cfg(unix)]
             if let Some(mode) = f.unix_mode {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&rb_tmp, fs::Permissions::from_mode(mode & 0o7777))?;
             }
-            let rb_sha = file_sha256_hex(&rb_tmp)?;
             if Some(rb_sha) != f.expected_before_sha256 {
                 let _ = fs::remove_file(&rb_tmp);
                 return Err(TxError::ValidationFailed(format!(
@@ -832,6 +934,13 @@ pub fn recover_journal_under_lock_with_sync(
             }
             if current != f.expected_after_sha256 {
                 let reason = format!("Target changed while staging rollback: {}", f.target_path);
+                return block_external_change(&tx_root, &mut journal, reason);
+            }
+            if current_disk_sha256(&rb_tmp)? != before_opt {
+                let reason = format!(
+                    "Rollback staging changed before replacement: {}",
+                    f.target_path
+                );
                 return block_external_change(&tx_root, &mut journal, reason);
             }
             if let Err(err) = atomic_replace_file_with_tx_id(&rb_tmp, target, &journal.tx_id) {
@@ -876,7 +985,6 @@ pub fn recover_journal_under_lock_with_sync(
     save_journal(&tx_root, &mut journal)?;
     finalize_terminal_journal(
         &tx_root,
-        Some(&backups_dir),
         &mut journal,
         audit_sink,
         post_commit_sync,
@@ -916,95 +1024,105 @@ pub fn resolve_blocked_journal_manually_under_lock(
     journal.audit_committed = false;
     journal.temp_cleaned = false;
     save_journal(&tx_root, &mut journal)?;
-    finalize_terminal_journal(
-        &tx_root,
-        Some(&lock.backups_dir()),
-        &mut journal,
-        audit_sink,
-        None,
-        CrashPoint::None,
-    )?;
+    finalize_terminal_journal(&tx_root, &mut journal, audit_sink, None, CrashPoint::None)?;
     Ok(journal)
 }
 
-/// Execute a durable, multi-file WAL transaction under `TargetLockGuard`:
-/// 1. Lock-inner re-read & finalize pending terminals; reject if ANY unresolved journal exists
-/// 2. Save per-transaction `preimages/` (exact before bytes or `existed: false`)
-/// 3. Persist `PREPARING`, stage & verify ALL `.cca.<tx_id>.tmp` candidates before swapping a single live file
-/// 4. Persist `COMMITTING`, swap all files atomically with `tx_id`-scoped `.prev` & Win32 retries
-/// 5. Verify final disk SHA-256 of every file
-/// 6. Persist `COMMITTED (audit_committed=false, temp_cleaned=false)` -> idempotent audit -> temp/preimage cleanup
-pub fn execute_journaled_file_transaction(
-    lock: &TargetLockGuard,
-    tx_id: &str,
-    app: &str,
-    action: &str,
-    flavor_id: &str,
-    note: &str,
-    writes: &[StagedFileWrite],
-    audit_sink: &dyn AuditSink,
-    crash_point: CrashPoint,
-) -> Result<(TxJournal, BTreeMap<String, String>)> {
-    execute_journaled_file_transaction_with_sync(
-        lock,
-        tx_id,
-        app,
-        action,
-        flavor_id,
-        note,
-        writes,
-        None,
-        audit_sink,
-        None,
-        crash_point,
-    )
+/// A complete mutation under one installation lock. Extra guards and durable
+/// application metadata are optional; recovery replays the serialized payload.
+pub struct TxRequest<'a> {
+    tx_id: &'a str,
+    app: &'a str,
+    action: &'a str,
+    flavor_id: &'a str,
+    writes: &'a [StagedFileWrite],
+    note: &'a str,
+    expected_sources: Option<&'a BTreeMap<String, Option<String>>>,
+    expected_outputs: Option<&'a BTreeMap<String, String>>,
+    post_commit_payload: Option<serde_json::Value>,
+    post_commit_sync: Option<&'a dyn PostCommitSync>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn execute_journaled_file_transaction_with_sync(
+impl<'a> TxRequest<'a> {
+    pub fn new(
+        tx_id: &'a str,
+        app: &'a str,
+        action: &'a str,
+        flavor_id: &'a str,
+        writes: &'a [StagedFileWrite],
+    ) -> Self {
+        Self {
+            tx_id,
+            app,
+            action,
+            flavor_id,
+            writes,
+            note: "",
+            expected_sources: None,
+            expected_outputs: None,
+            post_commit_payload: None,
+            post_commit_sync: None,
+        }
+    }
+
+    pub fn note(mut self, note: &'a str) -> Self {
+        self.note = note;
+        self
+    }
+
+    pub fn expected_sources(mut self, hashes: &'a BTreeMap<String, Option<String>>) -> Self {
+        self.expected_sources = Some(hashes);
+        self
+    }
+
+    /// Pin outputs already hashed by a producer. Staging checks the bytes copied
+    /// against that digest, including files changed after planning.
+    pub fn expected_outputs(mut self, hashes: &'a BTreeMap<String, String>) -> Self {
+        self.expected_outputs = Some(hashes);
+        self
+    }
+
+    pub fn post_commit(mut self, payload: serde_json::Value, sync: &'a dyn PostCommitSync) -> Self {
+        self.post_commit_payload = Some(payload);
+        self.post_commit_sync = Some(sync);
+        self
+    }
+
+    pub fn execute(
+        self,
+        lock: &TargetLockGuard,
+        audit_sink: &dyn AuditSink,
+    ) -> Result<(TxJournal, BTreeMap<String, String>)> {
+        execute_request(self, lock, audit_sink, crate::fault_injection::current())
+    }
+}
+
+fn execute_request(
+    request: TxRequest<'_>,
     lock: &TargetLockGuard,
-    tx_id: &str,
-    app: &str,
-    action: &str,
-    flavor_id: &str,
-    note: &str,
-    writes: &[StagedFileWrite],
-    post_commit_patched_hashes: Option<BTreeMap<String, String>>,
     audit_sink: &dyn AuditSink,
-    post_commit_sync: Option<&dyn PostCommitSync>,
     crash_point: CrashPoint,
 ) -> Result<(TxJournal, BTreeMap<String, String>)> {
-    execute_with_expected_sources_and_sync(
-        lock,
+    let TxRequest {
         tx_id,
         app,
         action,
         flavor_id,
-        note,
         writes,
-        post_commit_patched_hashes,
-        None,
-        audit_sink,
+        note,
+        expected_sources,
+        expected_outputs,
+        post_commit_payload,
         post_commit_sync,
-        crash_point,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn execute_with_expected_sources_and_sync(
-    lock: &TargetLockGuard,
-    tx_id: &str,
-    app: &str,
-    action: &str,
-    flavor_id: &str,
-    note: &str,
-    writes: &[StagedFileWrite],
-    post_commit_patched_hashes: Option<BTreeMap<String, String>>,
-    expected_sources: Option<&BTreeMap<String, Option<String>>>,
-    audit_sink: &dyn AuditSink,
-    post_commit_sync: Option<&dyn PostCommitSync>,
-    crash_point: CrashPoint,
-) -> Result<(TxJournal, BTreeMap<String, String>)> {
+    } = request;
+    if post_commit_payload
+        .as_ref()
+        .is_some_and(serde_json::Value::is_null)
+    {
+        return Err(TxError::ValidationFailed(
+            "Post-commit payload must be non-null".into(),
+        ));
+    }
     // 1. Lock-inner re-read & finalize any unfinalized terminals; block if any unresolved journal exists!
     let inspection = reread_and_finalize_under_lock_with_sync(lock, audit_sink, post_commit_sync)?;
     if let Some(blocking) = inspection.unresolved_journals.first() {
@@ -1020,24 +1138,15 @@ pub fn execute_with_expected_sources_and_sync(
 
     let tx_root = lock.tx_dir();
 
-    validate_id(tx_id)?;
-    let dir = journal_dir(&tx_root, tx_id);
-    validate_state_path(lock, &dir)?;
-    if dir.try_exists()? {
-        return Err(TxError::ValidationFailed(format!(
-            "Transaction already exists: {tx_id}"
-        )));
-    }
+    require_new_tx_id(lock, tx_id)?;
     let mut roles = HashSet::new();
     if writes.iter().any(|w| !roles.insert(&w.role)) {
         return Err(TxError::ValidationFailed(
             "Duplicate file role in transaction".into(),
         ));
     }
-    // 2. Read original bytes in memory FIRST (zero writes under `tx/<tx_id>/` until
-    //    the initial `PREPARING` `tx-journal.json` is durably persisted!).
+    // Publish the identity and before-hashes before creating any large artifacts.
     let mut entries = Vec::with_capacity(writes.len());
-    let mut pending_preimages: Vec<(String, Vec<u8>, String)> = Vec::new();
     for (idx, w) in writes.iter().enumerate() {
         validate_id(&w.role)?;
         lock.validate_target(&w.target_path)?;
@@ -1052,11 +1161,10 @@ pub fn execute_with_expected_sources_and_sync(
         #[cfg(not(unix))]
         let unix_mode = None;
         let (expected_before_sha256, preimage_filename) = if existed_before {
-            let orig_bytes = retry_transient_fs(|| fs::read(&w.target_path))?;
-            let orig_sha = sha256_hex(&orig_bytes);
-            let pre_name = format!("{idx:02}_{}.pre", w.role);
-            pending_preimages.push((pre_name.clone(), orig_bytes, orig_sha.clone()));
-            (Some(orig_sha), Some(pre_name))
+            (
+                Some(file_sha256_hex(&w.target_path)?),
+                Some(format!("{idx:02}_{}.pre", w.role)),
+            )
         } else {
             (None, None)
         };
@@ -1069,7 +1177,12 @@ pub fn execute_with_expected_sources_and_sync(
                 )));
             }
         }
-        let expected_after_sha256 = w.new_bytes.as_ref().map(|b| sha256_hex(b));
+        let expected_after_sha256 =
+            match (&w.payload, expected_outputs.and_then(|h| h.get(&w.role))) {
+                (Some(_), Some(hash)) => Some(hash.clone()),
+                (Some(payload), None) => Some(payload.sha256()?),
+                (None, _) => None,
+            };
         let staged_path = tx_scoped_sibling_path(&w.target_path, tx_id, "tmp");
 
         entries.push(TxFileEntry {
@@ -1086,7 +1199,7 @@ pub fn execute_with_expected_sources_and_sync(
 
     let now = Utc::now().to_rfc3339();
     let mut journal = TxJournal {
-        schema_version: 1,
+        schema_version: TX_JOURNAL_VERSION,
         tx_id: tx_id.to_string(),
         root_id: lock.root_id().to_string(),
         app: app.to_string(),
@@ -1095,8 +1208,8 @@ pub fn execute_with_expected_sources_and_sync(
         state: TxState::Preparing,
         audit_committed: false,
         temp_cleaned: false,
-        backup_state_synced: post_commit_patched_hashes.is_none(),
-        post_commit_patched_hashes,
+        post_commit_synced: post_commit_payload.is_none(),
+        post_commit_payload,
         created_at: now.clone(),
         updated_at: now,
         note: note.to_string(),
@@ -1115,29 +1228,13 @@ pub fn execute_with_expected_sources_and_sync(
         ));
     }
 
-    // 3b. Persist & SHA-256 verify per-transaction `preimages/` ONLY AFTER `PREPARING` is on disk.
-    if !pending_preimages.is_empty() {
-        let preimages_dir = journal_dir(&tx_root, tx_id).join("preimages");
-        crate::fs_retry::create_synced_directories(&preimages_dir)?;
-        for (pre_name, orig_bytes, expected_sha) in pending_preimages {
-            let pre_path = preimages_dir.join(&pre_name);
-            write_synced_bytes(&pre_path, &orig_bytes)?;
-            let actual_pre_sha = file_sha256_hex(&pre_path)?;
-            if actual_pre_sha != expected_sha {
-                return Err(TxError::ValidationFailed(format!(
-                    "preimage SHA-256 mismatch for {pre_name}"
-                )));
-            }
-        }
-    }
-
-    // 3c. Stage & verify ALL candidate `.cca.<tx_id>.tmp` files on disk.
+    // First stage every output. Then seal the whole set of preimages directly
+    // before COMMITTING, combining the full-set before check with copying.
     let mut staged_mismatch_target: Option<String> = None;
     for (w, entry) in writes.iter().zip(journal.files.iter()) {
-        if let Some(new_bytes) = &w.new_bytes {
+        if let Some(payload) = &w.payload {
             let staged = Path::new(&entry.staged_path);
-            write_synced_bytes(staged, new_bytes)?;
-            let actual_staged_sha = file_sha256_hex(staged)?;
+            let actual_staged_sha = payload.stage(staged)?;
             if Some(actual_staged_sha) != entry.expected_after_sha256 {
                 staged_mismatch_target = Some(entry.target_path.clone());
                 break;
@@ -1150,7 +1247,6 @@ pub fn execute_with_expected_sources_and_sync(
         save_journal(&tx_root, &mut journal)?;
         finalize_terminal_journal(
             &tx_root,
-            Some(&lock.backups_dir()),
             &mut journal,
             audit_sink,
             post_commit_sync,
@@ -1161,15 +1257,13 @@ pub fn execute_with_expected_sources_and_sync(
         )));
     }
 
+    prepare_preimages(lock, &tx_root, &mut journal)?;
     if crash_point == CrashPoint::AfterPreparing {
         return Err(TxError::ValidationFailed(
             "injected crash: AfterPreparing".into(),
         ));
     }
 
-    // Third-party updaters and editors do not share our lock. Check the entire set
-    // before the first swap and each file again immediately before replacing it.
-    verify_before_commit(lock, &tx_root, &mut journal)?;
     // 4. Transition to durable COMMITTING and atomically swap all files.
     journal.state = TxState::Committing;
     save_journal(&tx_root, &mut journal)?;
@@ -1178,7 +1272,7 @@ pub fn execute_with_expected_sources_and_sync(
     for (w, entry) in writes.iter().zip(journal.files.iter()) {
         let target = Path::new(&entry.target_path);
         let staged = Path::new(&entry.staged_path);
-        if w.new_bytes.is_some() && current_disk_sha256(staged)? != entry.expected_after_sha256 {
+        if w.payload.is_some() && current_disk_sha256(staged)? != entry.expected_after_sha256 {
             let reason = format!("Staged bytes changed before commit: {}", entry.target_path);
             return block_external_change(&tx_root, &mut journal, reason);
         }
@@ -1187,7 +1281,7 @@ pub fn execute_with_expected_sources_and_sync(
             let reason = format!("Target changed during commit: {}", entry.target_path);
             return block_external_change(&tx_root, &mut journal, reason);
         }
-        if w.new_bytes.is_some() {
+        if w.payload.is_some() {
             atomic_replace_file_with_tx_id(staged, target, tx_id)?;
         } else if target.try_exists()? {
             retry_transient_fs(|| fs::remove_file(target))?;
@@ -1225,7 +1319,6 @@ pub fn execute_with_expected_sources_and_sync(
     save_journal(&tx_root, &mut journal)?;
     finalize_terminal_journal(
         &tx_root,
-        Some(&lock.backups_dir()),
         &mut journal,
         audit_sink,
         post_commit_sync,
@@ -1278,19 +1371,12 @@ mod boundary_tests {
             let writes = [StagedFileWrite {
                 role: "config".into(),
                 target_path: live.clone(),
-                new_bytes: Some(b"after".to_vec()),
+                payload: Some(b"after".to_vec().into()),
             }];
-            let result = execute_journaled_file_transaction(
-                lock,
-                "tx-sample",
-                "demo",
-                "localize",
-                "m1",
-                "",
-                &writes,
-                &Sink,
-                point,
-            );
+            let result = crate::fault_injection::with(point, || {
+                crate::TxRequest::new("tx-sample", "demo", "localize", "m1", &writes)
+                    .execute(lock, &Sink)
+            });
             if point == CrashPoint::None {
                 result.unwrap();
             } else {
@@ -1313,8 +1399,14 @@ mod boundary_tests {
         let target = fixture.stage(&lock, CrashPoint::AfterPreparing);
         let mut journal = load_journal_under_lock(&lock, "tx-sample").unwrap();
         fs::write(&target, b"saved by editor").unwrap();
+        fs::remove_file(preimage_file_path(
+            &lock.tx_dir(),
+            "tx-sample",
+            "00_config.pre",
+        ))
+        .unwrap();
         assert!(matches!(
-            verify_before_commit(&lock, &lock.tx_dir(), &mut journal),
+            prepare_preimages(&lock, &lock.tx_dir(), &mut journal),
             Err(TxError::RecoveryBlockedExternalChange(_))
         ));
         assert_eq!(fs::read(target).unwrap(), b"saved by editor");
@@ -1352,20 +1444,11 @@ mod boundary_tests {
         let writes = [StagedFileWrite {
             role: "config".into(),
             target_path: extra.clone(),
-            new_bytes: Some(b"config".to_vec()),
+            payload: Some(b"config".to_vec().into()),
         }];
-        execute_journaled_file_transaction(
-            &lock,
-            "tx-old",
-            "demo",
-            "localize",
-            "m1",
-            "",
-            &writes,
-            &Sink,
-            CrashPoint::None,
-        )
-        .unwrap();
+        crate::TxRequest::new("tx-old", "demo", "localize", "m1", &writes)
+            .execute(&lock, &Sink)
+            .unwrap();
         drop(lock);
         let current = fixture.lock();
         assert!(current.validate_target(&extra).is_err());
@@ -1373,16 +1456,200 @@ mod boundary_tests {
             .unwrap()
             .unresolved_journals
             .is_empty());
-        let result = recover_journal_under_lock(
-            &current,
-            "tx-old",
-            &Sink,
-            &|_| Err("former path retired".into()),
-            CrashPoint::None,
-        )
+        let result = recover_journal_under_lock(&current, "tx-old", &Sink, &|_| {
+            Err("former path retired".into())
+        })
         .unwrap();
         assert_eq!(result.final_state, TxState::Committed);
         assert_eq!(fs::read(extra).unwrap(), b"config");
+    }
+
+    #[test]
+    fn archived_id_is_readable_but_cannot_create_another_wal_or_change_a_target() {
+        let fixture = Fixture::new("cold-reservation");
+        let lock = fixture.lock();
+        let target = fixture.stage(&lock, CrashPoint::None);
+        let archived = lock
+            .install_state_dir()
+            .join("tx-archive/tx-sample/tx-journal.json");
+        let saved = fs::read(&archived).unwrap();
+        assert!(!lock.tx_dir().join("tx-sample").exists());
+        drop(lock);
+        let lock = fixture.lock();
+        assert!(discover_pending_journals_readonly(lock.install_state_dir())
+            .unwrap()
+            .is_empty());
+        assert!(reread_and_finalize_under_lock(&lock, &Sink)
+            .unwrap()
+            .unresolved_journals
+            .is_empty());
+        assert_eq!(
+            load_journal_under_lock(&lock, "tx-sample").unwrap().state,
+            TxState::Committed
+        );
+        let writes = [StagedFileWrite {
+            role: "config".into(),
+            target_path: target.clone(),
+            payload: None,
+        }];
+        let error = TxRequest::new("tx-sample", "demo", "remove", "m1", &writes)
+            .execute(&lock, &Sink)
+            .unwrap_err();
+        assert!(matches!(error, TxError::ValidationFailed(_)));
+        assert_eq!(fs::read(target).unwrap(), b"after");
+        assert_eq!(fs::read(archived).unwrap(), saved);
+        assert!(!lock.tx_dir().join("tx-sample").exists());
+    }
+
+    #[test]
+    fn restart_archives_finalized_hot_wal_without_replaying_any_effects() {
+        let fixture = Fixture::new("archive-crash");
+        let lock = fixture.lock();
+        let target = fixture.stage(&lock, CrashPoint::AfterCleanupBeforeArchive);
+        let hot = journal_file_path(&lock.tx_dir(), "tx-sample");
+        assert!(hot.is_file());
+        let persisted = fs::read(&hot).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"after");
+        assert!(discover_pending_journals_readonly(lock.install_state_dir())
+            .unwrap()
+            .is_empty());
+        drop(lock);
+        let lock = fixture.lock();
+        struct NoAudit;
+        impl AuditSink for NoAudit {
+            fn append_idempotent(&self, _: AuditRecord) -> std::result::Result<(), String> {
+                panic!("finalized audit must not be replayed to archive the directory")
+            }
+        }
+        reread_and_finalize_under_lock(&lock, &NoAudit).unwrap();
+        assert!(!hot.exists());
+        let cold = lock
+            .install_state_dir()
+            .join("tx-archive/tx-sample/tx-journal.json");
+        assert_eq!(fs::read(cold).unwrap(), persisted);
+        assert_eq!(fs::read(target).unwrap(), b"after");
+    }
+
+    struct Metadata;
+    impl PostCommitSync for Metadata {
+        fn sync_post_commit(&self, state: &Path, payload: &serde_json::Value) -> Result<()> {
+            fs::write(state.join("metadata-applied"), serde_json::to_vec(payload)?)?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn legacy_archive_named_wal_rolls_back_and_archives_without_consuming_post_commit_payload() {
+        let fixture = Fixture::new("legacy-archive-id");
+        let lock = fixture.lock();
+        let target = fixture.install.join("resource");
+        fs::write(&target, b"original").unwrap();
+        let src = fixture.base.join("candidate");
+        fs::write(&src, b"changed").unwrap();
+        let writes = [StagedFileWrite {
+            role: "resource".into(),
+            target_path: target.clone(),
+            payload: Some(StagedPayload::TempFile(src.clone())),
+        }];
+        let payload = serde_json::json!({"resource": "legacy patched hash"});
+        assert!(
+            crate::fault_injection::with(CrashPoint::MidCommittingAfter(1), || TxRequest::new(
+                "archive", "demo", "localize", "m1", &writes
+            )
+            .post_commit(payload.clone(), &Metadata)
+            .execute(&lock, &Sink))
+            .is_err()
+        );
+        fs::remove_file(src).unwrap(); // Recovery has no dependency on the producer.
+        let path = journal_file_path(&lock.tx_dir(), "archive");
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        fields.insert("schemaVersion".into(), 1.into());
+        fields.remove("postCommitPayload");
+        fields.remove("postCommitSynced");
+        fields.insert("postCommitPatchedHashes".into(), payload.clone());
+        fields.insert("backupStateSynced".into(), false.into());
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        drop(lock);
+
+        let lock = fixture.lock();
+        let pending = discover_pending_journals_readonly(lock.install_state_dir()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].tx_id, "archive");
+        assert_eq!(pending[0].schema_version, 1);
+        assert_eq!(pending[0].post_commit_payload.as_ref(), Some(&payload));
+        let outcome = recover_journal_under_lock(&lock, "archive", &Sink, &|_| Ok(())).unwrap();
+        assert_eq!(outcome.final_state, TxState::RolledBack);
+        assert_eq!(fs::read(target).unwrap(), b"original");
+        let cold = load_journal_under_lock(&lock, "archive").unwrap();
+        assert_eq!(cold.schema_version, TX_JOURNAL_VERSION);
+        assert!(!cold.post_commit_synced);
+        assert!(!cold.needs_finalization());
+        assert!(!cold.is_blocking());
+        assert!(cold.temp_cleaned && cold.audit_committed);
+        assert!(!path.exists());
+        assert!(lock
+            .install_state_dir()
+            .join("tx-archive/archive/tx-journal.json")
+            .is_file());
+        assert!(!lock.install_state_dir().join("metadata-applied").exists());
+    }
+
+    #[test]
+    fn pending_legacy_committed_payload_must_sync_before_archival() {
+        let fixture = Fixture::new("cold-metadata");
+        let lock = fixture.lock();
+        let payload = serde_json::json!({}); // Restore in v1 records an empty map, not an absent hook.
+        let result = crate::fault_injection::with(CrashPoint::AfterTerminalBeforeAudit, || {
+            TxRequest::new("complete", "demo", "set", "m1", &[])
+                .post_commit(payload.clone(), &Metadata)
+                .execute(&lock, &Sink)
+        });
+        assert!(result.is_err());
+        let path = journal_file_path(&lock.tx_dir(), "complete");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["schemaVersion"] = 1.into();
+        value.as_object_mut().unwrap().remove("postCommitPayload");
+        value["postCommitPatchedHashes"] = payload.clone();
+        value.as_object_mut().unwrap().remove("postCommitSynced");
+        value["backupStateSynced"] = false.into();
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(reread_and_finalize_under_lock(&lock, &Sink).is_err());
+        assert!(path.is_file());
+        reread_and_finalize_under_lock_with_sync(&lock, &Sink, Some(&Metadata)).unwrap();
+        let cold = load_journal_under_lock(&lock, "complete").unwrap();
+        assert!(cold.post_commit_synced && !cold.is_blocking());
+        assert_eq!(
+            fs::read(lock.install_state_dir().join("metadata-applied")).unwrap(),
+            serde_json::to_vec(&payload).unwrap()
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn changed_file_backed_candidate_is_rejected_before_publishing() {
+        let fixture = Fixture::new("staged-file-digest");
+        let lock = fixture.lock();
+        let target = fixture.install.join("resource");
+        fs::write(&target, b"original").unwrap();
+        let path = fixture.base.join("candidate");
+        fs::write(&path, b"changed after planning").unwrap();
+        let writes = [StagedFileWrite {
+            role: "resource".into(),
+            target_path: target.clone(),
+            payload: Some(StagedPayload::TempFile(path)),
+        }];
+        let pins = BTreeMap::from([("resource".into(), sha256_hex(b"planned bytes"))]);
+        assert!(TxRequest::new("file-backed", "demo", "set", "m1", &writes)
+            .expected_outputs(&pins)
+            .execute(&lock, &Sink)
+            .is_err());
+        assert_eq!(fs::read(target).unwrap(), b"original");
+        assert_eq!(
+            load_journal_under_lock(&lock, "file-backed").unwrap().state,
+            TxState::RolledBack
+        );
     }
 
     #[cfg(unix)]
@@ -1397,22 +1664,16 @@ mod boundary_tests {
         let writes = [StagedFileWrite {
             role: "launcher".into(),
             target_path: live.clone(),
-            new_bytes: None,
+            payload: None,
         }];
-        assert!(execute_journaled_file_transaction(
-            &lock,
-            "tx-delete",
-            "demo",
-            "remove",
-            "m1",
-            "",
-            &writes,
-            &Sink,
-            CrashPoint::MidCommittingAfter(1)
-        )
-        .is_err());
-        recover_journal_under_lock(&lock, "tx-delete", &Sink, &|_| Ok(()), CrashPoint::None)
-            .unwrap();
+        assert!(
+            crate::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
+                crate::TxRequest::new("tx-delete", "demo", "remove", "m1", &writes)
+                    .execute(&lock, &Sink)
+            })
+            .is_err()
+        );
+        recover_journal_under_lock(&lock, "tx-delete", &Sink, &|_| Ok(())).unwrap();
         assert_eq!(
             fs::metadata(&live).unwrap().permissions().mode() & 0o777,
             0o751

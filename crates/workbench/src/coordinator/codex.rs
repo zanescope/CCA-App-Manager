@@ -75,15 +75,6 @@ fn shared_claim_path(state_dir: &Path) -> PathBuf {
     state_dir.join("active-shared-tx.json")
 }
 
-fn is_journal_fully_finalized(journal: &TxJournal) -> bool {
-    journal.state.is_terminal()
-        && journal.audit_committed
-        && journal.temp_cleaned
-        && (journal.state != TxState::Committed
-            || journal.backup_state_synced
-            || journal.post_commit_patched_hashes.is_none())
-}
-
 impl OperationCoordinator {
     /// Deterministic cross-flavor persistent path for a Codex `config.toml`'s immutable
     /// first-write `LocaleFieldPatch` record (`<shared_state>/codex-locale/<sha256>.json`).
@@ -302,13 +293,11 @@ impl OperationCoordinator {
                     jrn.tx_id.clone(),
                     OperationPhase::Committing,
                 );
-                let _ = recover_journal_under_lock(
-                    cfg_lock,
-                    &jrn.tx_id,
-                    &self.audit_store,
-                    &|p| self.validate_recovery_path("codex", &jrn.tx_id, p),
-                    CrashPoint::None,
-                )
+                let _ = tx_engine::fault_injection::with(CrashPoint::None, || {
+                    recover_journal_under_lock(cfg_lock, &jrn.tx_id, &self.audit_store, &|p| {
+                        self.validate_recovery_path("codex", &jrn.tx_id, p)
+                    })
+                })
                 .map_err(|e| e.to_string())?;
                 recovered_any = true;
             } else if block_other_unresolved {
@@ -342,23 +331,18 @@ impl OperationCoordinator {
 
                 let same_owner = claim.owner_root_id == locks.install.root_id();
                 if !(same_owner && allow_self_tx_id == Some(claim.tx_id.as_str())) {
-                    let owner_tx_dir = self
-                        .shared_state
-                        .base_dir()
-                        .join(&claim.owner_root_id)
-                        .join("tx")
-                        .join(&claim.tx_id);
-                    let owner_jrn_path = owner_tx_dir.join("tx-journal.json");
-
-                    if !owner_tx_dir.try_exists().map_err(|e| e.to_string())? {
-                        // Crashed after writing claim, BEFORE creating the tx directory (zero disk writes).
-                        let _ = tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path));
-                    } else if !owner_jrn_path.try_exists().map_err(|e| e.to_string())? {
-                        return Err(format!(
+                    let owner_state = self.shared_state.base_dir().join(&claim.owner_root_id);
+                    if let Some(owner_tx_dir) =
+                        tx_engine::existing_journal_dir(&owner_state, &claim.tx_id)
+                            .map_err(|e| e.to_string())?
+                    {
+                        let owner_jrn_path = owner_tx_dir.join("tx-journal.json");
+                        if !owner_jrn_path.try_exists().map_err(|e| e.to_string())? {
+                            return Err(format!(
                             "另一 Codex 安装目录（{}）存在异常未完成的共享配置事务 {}（缺少事务日志），已阻止修改共享配置；请先对该安装目录执行恢复或人工处理。",
                             claim.owner_install_root, claim.tx_id
                         ));
-                    } else {
+                        }
                         let jrn_raw = fs::read(&owner_jrn_path).map_err(|e| {
                             format!(
                                 "无法读取关联安装目录的共享配置事务日志 {}，已阻止写入：{e}",
@@ -372,7 +356,9 @@ impl OperationCoordinator {
                             )
                         })?;
 
-                        if is_journal_fully_finalized(&journal) {
+                        if journal.matches_identity(&claim.owner_root_id, &claim.tx_id)
+                            && !journal.is_blocking()
+                        {
                             let _ = tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path));
                         } else if same_owner {
                             return Err(format!(
@@ -385,6 +371,10 @@ impl OperationCoordinator {
                                 claim.owner_install_root, claim.tx_id, journal.state
                             ));
                         }
+                    } else {
+                        // The writer persisted its claim but never created the WAL.
+                        tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path))
+                            .map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -450,14 +440,14 @@ impl OperationCoordinator {
         if claim.owner_root_id != locks.install.root_id() || claim.tx_id != tx_id {
             return;
         }
-        let tx_dir = locks.install.tx_dir().join(tx_id);
-        let can_clear = match tx_dir.try_exists() {
-            Ok(false) => true,
-            Ok(true) => load_journal_under_lock(&locks.install, tx_id)
-                .map(|j| is_journal_fully_finalized(&j))
-                .unwrap_or(false),
-            Err(_) => false,
-        };
+        let can_clear =
+            match tx_engine::existing_journal_dir(locks.install.install_state_dir(), tx_id) {
+                Ok(None) => true,
+                Ok(Some(_)) => load_journal_under_lock(&locks.install, tx_id)
+                    .map(|j| !j.is_blocking())
+                    .unwrap_or(false),
+                Err(_) => false,
+            };
         if can_clear {
             let _ = tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path));
         }
@@ -496,7 +486,6 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<CodexLocalizeResult, String> {
         if target.app != "codex" {
             return Err("execute_guarded_codex_localize 仅适用于 Codex 安装目标。".into());
@@ -517,6 +506,7 @@ impl OperationCoordinator {
             "localize",
         )?;
         let lock = &locks.install;
+        tx_engine::require_new_tx_id(lock, tx_id).map_err(|e| e.to_string())?;
         let external_codex_files = locks.codex_external_files.clone();
 
         // Lock-inner re-read & post-terminal finalization (under Finishing quit guard!),
@@ -567,9 +557,13 @@ impl OperationCoordinator {
         )
         .map_err(|e| e.to_string())?;
 
-        // Build Codex ASAR patch plan BEFORE touching disk (aborts on enable_i18n ambiguity!).
-        let primary_bytes = fs::read(&target.primary_asar).map_err(|e| e.to_string())?;
-        let plan = build_codex_asar_patch_spec(&primary_bytes, &pack).map_err(|e| e.to_string())?;
+        let scratch = electron_state::PatchScratch::planning(lock).map_err(|e| e.to_string())?;
+        let plan = plan_codex_asar_file(
+            &target.primary_asar,
+            &pack,
+            &asar_core::spooled_replacements(scratch.path()),
+        )
+        .map_err(|e| e.to_string())?;
 
         // Plan semantic `toml_edit` `config.toml` update + immutable `LocaleFieldPatch` baseline,
         // binding exact pre-plan SHA-256 hashes to defeat any TOCTOU concurrent config edit!
@@ -613,7 +607,7 @@ impl OperationCoordinator {
                         extra_writes.push(StagedFileWrite {
                             role: "codex_config".into(),
                             target_path: cfg_path,
-                            new_bytes: Some(new_config_bytes),
+                            payload: Some(new_config_bytes.into()),
                         });
                         if let Some(patch_record) = patch_to_persist {
                             let bytes = serde_json::to_vec_pretty(&patch_record)
@@ -623,7 +617,7 @@ impl OperationCoordinator {
                             extra_writes.push(StagedFileWrite {
                                 role: "codex_locale_patch".into(),
                                 target_path: patch_path,
-                                new_bytes: Some(bytes),
+                                payload: Some(bytes.into()),
                             });
                         }
                         (
@@ -672,7 +666,10 @@ impl OperationCoordinator {
         // True idempotent zero-rewrite fast path: when ASAR already matches target patch AND
         // config.toml needs zero writes AND baseline is already verified `PatchedByCca` with intact
         // `BackupSet`, avoid rewriting large binaries while still persisting an audited no-op record.
-        if plan.spec.is_empty() && extra_writes.is_empty() && crash_point == CrashPoint::None {
+        if plan.spec.is_empty()
+            && extra_writes.is_empty()
+            && tx_engine::fault_injection::current() == CrashPoint::None
+        {
             let backups_dir = lock.backups_dir();
             let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
                 .map_err(|e| self.baseline_error(lock, target, e))?;
@@ -707,7 +704,7 @@ impl OperationCoordinator {
                     note: format!("幂等复核通过（零字节重写）；{note}"),
                 })?;
                 let noop_journal = TxJournal {
-                    schema_version: 1,
+                    schema_version: tx_engine::TX_JOURNAL_VERSION,
                     tx_id: tx_id.to_string(),
                     root_id: lock.root_id().to_string(),
                     app: "codex".into(),
@@ -716,8 +713,8 @@ impl OperationCoordinator {
                     state: TxState::Committed,
                     audit_committed: true,
                     temp_cleaned: true,
-                    backup_state_synced: true,
-                    post_commit_patched_hashes: None,
+                    post_commit_synced: true,
+                    post_commit_payload: None,
                     created_at: now.clone(),
                     updated_at: now,
                     note,
@@ -763,7 +760,6 @@ impl OperationCoordinator {
             &note,
             sig_verifier,
             &self.audit_store,
-            crash_point,
         )
         .map_err(|e| self.baseline_error(lock, target, e));
 
@@ -794,7 +790,6 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<CodexRestoreResult, String> {
         if target.app != "codex" {
             return Err("execute_guarded_codex_restore 仅适用于 Codex 安装目标。".into());
@@ -873,7 +868,7 @@ impl OperationCoordinator {
                         extra_writes.push(StagedFileWrite {
                             role: "codex_config".into(),
                             target_path: cfg_path,
-                            new_bytes: new_config_bytes,
+                            payload: new_config_bytes.map(Into::into),
                         });
                         if remove_patch_state {
                             extra_expected_before
@@ -881,7 +876,7 @@ impl OperationCoordinator {
                             extra_writes.push(StagedFileWrite {
                                 role: "codex_locale_patch".into(),
                                 target_path: patch_path,
-                                new_bytes: None,
+                                payload: None,
                             });
                         }
                         let detail = match restored_value {
@@ -900,7 +895,7 @@ impl OperationCoordinator {
                             extra_writes.push(StagedFileWrite {
                                 role: "codex_locale_patch".into(),
                                 target_path: patch_path,
-                                new_bytes: None,
+                                payload: None,
                             });
                         }
                         (
@@ -940,7 +935,6 @@ impl OperationCoordinator {
             &self.flavor_id,
             sig_verifier,
             &self.audit_store,
-            crash_point,
         )
         .map_err(|e| self.baseline_error(lock, target, e));
 
@@ -1077,7 +1071,7 @@ impl OperationCoordinator {
         let writes = [StagedFileWrite {
             role: "codex_locale_patch".into(),
             target_path: patch_path.clone(),
-            new_bytes: None,
+            payload: None,
         }];
         let phase_guard = self.operation_tracker.enter(
             "codex-locale-conflict-resolve",
@@ -1085,17 +1079,17 @@ impl OperationCoordinator {
             OperationPhase::Committing,
         );
         self.record_shared_codex_claim(&locks, tx_id, "resolve-codex-locale-conflict")?;
-        let tx_res = tx_engine::execute_journaled_file_transaction(
-            lock,
-            tx_id,
-            "codex",
-            "codex-locale-conflict-resolved",
-            &self.flavor_id,
-            &note,
-            &writes,
-            &self.audit_store,
-            crash_point,
-        )
+        let tx_res = tx_engine::fault_injection::with(crash_point, || {
+            tx_engine::TxRequest::new(
+                tx_id,
+                "codex",
+                "codex-locale-conflict-resolved",
+                &self.flavor_id,
+                &writes,
+            )
+            .note(&note)
+            .execute(lock, &self.audit_store)
+        })
         .map_err(|e| e.to_string());
         phase_guard.transition(OperationPhase::Finishing);
         self.clear_shared_codex_claim_if_safe(&locks, tx_id);

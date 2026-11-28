@@ -14,6 +14,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::paths::{is_symlink_or_reparse, reject_symlink_chain_within};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -24,7 +25,7 @@ use tx_engine::{
     atomic_replace_file_with_tx_id, checked_path, create_synced_directories,
     discover_pending_journals_readonly, file_sha256_hex, retry_transient_fs, sha256_hex,
     sync_parent, tx_scoped_sibling_path, validate_id, write_atomic_json, write_synced_bytes,
-    AuditRecord, AuditSink, SharedStateRoot, TargetLockGuard, TxJournal, TxState,
+    AuditRecord, AuditSink, SharedStateRoot, TargetLockGuard,
 };
 
 use crate::archive::{extract_zip_file_safely, ExtractLimits};
@@ -103,30 +104,8 @@ pub struct DirPublishOutcome {
     pub preserved_user_files_dir: Option<PathBuf>,
 }
 
-pub(crate) fn is_wal_journal_blocking(j: &TxJournal) -> bool {
-    j.state.is_unresolved()
-        || !j.audit_committed
-        || !j.temp_cleaned
-        || (j.state == TxState::Committed
-            && !j.backup_state_synced
-            && j.post_commit_patched_hashes.is_some())
-}
-
 fn dir_publish_marker(lock: &TargetLockGuard) -> PathBuf {
     lock.install_state_dir().join("dir-publish.json")
-}
-
-fn is_symlink_or_reparse(path: &Path) -> std::io::Result<bool> {
-    let meta = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        Ok(meta.file_attributes() & 0x400 != 0)
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(meta.file_type().is_symlink())
-    }
 }
 
 fn collect_tree_hashes(root: &Path, cur: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
@@ -275,18 +254,6 @@ fn load_owned_files_manifest(dir: &Path) -> Result<Option<BTreeSet<String>>> {
         set.insert(normalize_manifest_key(&normalized));
     }
     Ok(Some(set))
-}
-
-fn reject_symlink_chain_within(base: &Path, target: &Path) -> Result<()> {
-    for ancestor in target.ancestors().take_while(|p| p.starts_with(base)) {
-        if fs::symlink_metadata(ancestor).is_ok() && is_symlink_or_reparse(ancestor)? {
-            return Err(InstallerError::UnsafePath(format!(
-                "保全目录路径包含符号链接或重解析点，已拒绝写入: {}",
-                ancestor.display()
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Before removing `old_backup_dir` after a successful upgrade, inspect `cca-owned-files.txt`
@@ -885,7 +852,7 @@ pub fn publish_portable_zip_install_with_cleanup(
     // Block on ANY unresolved OR unfinalized terminal WAL transaction (audit/temp/backup sync pending),
     // and on any genuinely unfinished uninstall transaction (cleaning up a fully finished marker)!
     let pending = discover_pending_journals_readonly(lock.install_state_dir())?;
-    if let Some(jrn) = pending.iter().find(|j| is_wal_journal_blocking(j)) {
+    if let Some(jrn) = pending.iter().find(|j| j.is_blocking()) {
         return Err(InstallerError::PreconditionFailed(format!(
             "目标目录存在尚未完成恢复或收尾的事务 {}（{:?}），请先完成恢复/收尾后再执行安装或更新。",
             jrn.tx_id, jrn.state

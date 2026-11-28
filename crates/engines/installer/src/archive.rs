@@ -1,23 +1,19 @@
-//! Pure-Rust, zero-unsafe hardened ZIP extractor and test archive builder.
-//!
-//! Security properties:
-//! - Rejects Zip Slip traversal (`..`, absolute paths, Windows drive prefixes, NUL bytes)
-//! - Rejects Unix symlinks (`S_IFLNK = 0o120000`) stored inside ZIP Central Directory
-//! - Enforces entry count and total decompressed byte ceilings (anti-zip-bomb)
-//! - Verifies CRC-32 of every extracted regular file (supports STORED=0 and DEFLATE=8)
-//! - Persists extracted files via `tx_engine::write_synced_bytes`
+//! Streaming, single-disk ZIP/ZIP64 extraction for portable installations.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
-use flate2::Compression;
-use tx_engine::{create_synced_directories, write_synced_bytes};
+use flate2::{Compression, Decompress, FlushDecompress, Status};
+use rawzip::{CompressionMethod, FileReader, ReaderAt, ZipArchive, ZipFileHeaderRecord};
+use tx_engine::{create_synced_directories, publish_new, retry_transient_fs, sync_parent};
 
+use crate::paths::reject_symlink_chain_within;
 use crate::{InstallerError, Result};
 
 const EOCD_SIG: u32 = 0x0605_4b50;
@@ -48,38 +44,88 @@ pub struct ExtractedArchiveSummary {
     pub total_bytes: u64,
 }
 
-fn read_u16_le(data: &[u8], off: usize) -> Result<u16> {
-    let slice = data
-        .get(off..off + 2)
-        .ok_or_else(|| InstallerError::InvalidArchive("ZIP 头部意外截断".into()))?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+fn invalid(message: impl std::fmt::Display) -> InstallerError {
+    InstallerError::InvalidArchive(message.to_string())
 }
 
-fn read_u32_le(data: &[u8], off: usize) -> Result<u32> {
-    let slice = data
-        .get(off..off + 4)
-        .ok_or_else(|| InstallerError::InvalidArchive("ZIP 头部意外截断".into()))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn find_eocd(data: &[u8]) -> Result<usize> {
-    if data.len() < 22 {
-        return Err(InstallerError::InvalidArchive(
-            "文件长度不足，不是有效 ZIP".into(),
-        ));
+// EOCD is followed only by its comment. Selecting a candidate by its declared
+// end preserves comments which themselves contain a ZIP signature.
+fn open_archive<R: ReaderAt>(
+    reader: R,
+    len: u64,
+    scratch: &mut [u8],
+) -> Result<(ZipArchive<R>, u64)> {
+    const FIXED: usize = 22;
+    let tail_len = len.min((FIXED + u16::MAX as usize) as u64) as usize;
+    let tail_start = len - tail_len as u64;
+    let tail = &mut scratch[..tail_len];
+    reader.read_exact_at(tail, tail_start)?;
+    let end = tail
+        .windows(FIXED)
+        .enumerate()
+        .rev()
+        .find_map(|(i, record)| {
+            let comment_len = u16::from_le_bytes([record[20], record[21]]) as usize;
+            (record.starts_with(&EOCD_SIG.to_le_bytes()) && i + FIXED + comment_len == tail_len)
+                .then_some(i)
+        })
+        .ok_or_else(|| invalid("未找到有效 ZIP 结束目录记录"))?;
+    let footer = &tail[end..end + FIXED];
+    let offset = tail_start + end as u64;
+    let mut locator = [0; 20];
+    if offset >= 20 {
+        reader.read_exact_at(&mut locator, offset - 20)?;
     }
-    let min_pos = data.len().saturating_sub(22 + 65_535);
-    for pos in (min_pos..=data.len() - 22).rev() {
-        if read_u32_le(data, pos)? == EOCD_SIG {
-            let comment_len = read_u16_le(data, pos + 20)? as usize;
-            if pos + 22 + comment_len == data.len() {
-                return Ok(pos);
-            }
+    let u64_at = |bytes: &[u8], index: usize| {
+        u64::from_le_bytes(bytes[index..index + 8].try_into().unwrap())
+    };
+    let (cd_size, bound) = if locator.starts_with(&0x0706_4b50u32.to_le_bytes()) {
+        if locator[4..8] != [0; 4]
+            || locator[16..20] != 1u32.to_le_bytes()
+            || !footer[4..8]
+                .chunks_exact(2)
+                .all(|field| field == [0, 0] || field == [255, 255])
+        {
+            return Err(invalid("不支持多卷 ZIP64"));
         }
+        let pos = u64_at(&locator, 8);
+        if pos.checked_add(56).is_none_or(|end| end > offset - 20) {
+            return Err(invalid("ZIP64 结束目录越界"));
+        }
+        let mut record = [0; 56];
+        reader.read_exact_at(&mut record, pos)?;
+        if !record.starts_with(&0x0606_4b50u32.to_le_bytes())
+            || record[16..24] != [0; 8]
+            || record[24..32] != record[32..40]
+            || pos
+                .checked_add(12)
+                .and_then(|n| n.checked_add(u64_at(&record, 4)))
+                != Some(offset - 20)
+        {
+            return Err(invalid("ZIP64 结束目录无效或包含多个分卷"));
+        }
+        (u64_at(&record, 40), pos)
+    } else {
+        if footer[4..8] != [0; 4] || footer[8..10] != footer[10..12] {
+            return Err(invalid("不支持多卷 ZIP"));
+        }
+        (
+            u64::from(u32::from_le_bytes(footer[12..16].try_into().unwrap())),
+            offset,
+        )
+    };
+    let archive = rawzip::ZipLocator::new()
+        .locate_in_reader(reader, scratch, offset + 4)
+        .map_err(|(_, e)| invalid(e))?;
+    if archive.end_offset() != len {
+        return Err(invalid("ZIP 结束目录记录边界无效"));
     }
-    Err(InstallerError::InvalidArchive(
-        "未找到 ZIP 结束目录记录（EOCD）".into(),
-    ))
+    let directory_end = archive
+        .directory_offset()
+        .checked_add(cd_size)
+        .filter(|end| *end <= bound)
+        .ok_or_else(|| invalid("ZIP 中央目录超出文件边界"))?;
+    Ok((archive, directory_end))
 }
 
 fn sanitize_zip_relative_path(raw_name: &str) -> Result<PathBuf> {
@@ -107,6 +153,37 @@ fn sanitize_zip_relative_path(raw_name: &str) -> Result<PathBuf> {
                 "检测到 Zip Slip 上级目录越界条目: {raw_name}"
             )));
         }
+        #[cfg(windows)]
+        {
+            let stem = seg
+                .split('.')
+                .next()
+                .unwrap_or(seg)
+                .trim_end_matches(' ')
+                .to_ascii_uppercase();
+            let numbered_device = stem
+                .strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|suffix| {
+                    matches!(
+                        suffix,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                });
+            if seg.ends_with(['.', ' '])
+                || seg.contains([':', '<', '>', '"', '|', '?', '*'])
+                || seg.chars().any(char::is_control)
+                || numbered_device
+                || matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                )
+            {
+                return Err(InstallerError::UnsafePath(format!(
+                    "ZIP 条目含有非法 Windows 文件名: {seg}"
+                )));
+            }
+        }
         let p = Path::new(seg);
         if p.components().any(|c| !matches!(c, Component::Normal(_))) {
             return Err(InstallerError::UnsafePath(format!(
@@ -118,175 +195,13 @@ fn sanitize_zip_relative_path(raw_name: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
-/// Safely extract a ZIP archive into `dest_dir`, validating Zip Slip, symlinks,
-/// size ceilings, and CRC-32 checksums.
+/// The byte entry point shares all checks with the seekable file entry point.
 pub fn extract_zip_bytes_safely(
     data: &[u8],
     dest_dir: &Path,
     limits: ExtractLimits,
 ) -> Result<ExtractedArchiveSummary> {
-    let eocd_pos = find_eocd(data)?;
-    let entry_count = read_u16_le(data, eocd_pos + 10)? as usize;
-    let cd_size = read_u32_le(data, eocd_pos + 12)? as usize;
-    let cd_offset = read_u32_le(data, eocd_pos + 16)? as usize;
-
-    if entry_count > limits.max_files {
-        return Err(InstallerError::InvalidArchive(format!(
-            "ZIP 条目数 ({entry_count}) 超过安全上限 ({})",
-            limits.max_files
-        )));
-    }
-    let cd_end = cd_offset
-        .checked_add(cd_size)
-        .ok_or_else(|| InstallerError::InvalidArchive("中央目录偏移溢出".into()))?;
-    if cd_end > eocd_pos {
-        return Err(InstallerError::InvalidArchive(
-            "中央目录超出文件边界".into(),
-        ));
-    }
-
-    create_synced_directories(dest_dir)?;
-
-    let mut cursor = cd_offset;
-    let mut extracted_files = 0usize;
-    let mut total_bytes = 0u64;
-
-    for _ in 0..entry_count {
-        if cursor + 46 > cd_end {
-            return Err(InstallerError::InvalidArchive("中央目录条目截断".into()));
-        }
-        if read_u32_le(data, cursor)? != CD_SIG {
-            return Err(InstallerError::InvalidArchive(
-                "中央目录条目标记无效".into(),
-            ));
-        }
-        let version_made_by = read_u16_le(data, cursor + 4)?;
-        let method = read_u16_le(data, cursor + 10)?;
-        let expected_crc = read_u32_le(data, cursor + 16)?;
-        let comp_size = read_u32_le(data, cursor + 20)? as usize;
-        let uncomp_size = read_u32_le(data, cursor + 24)? as u64;
-        let name_len = read_u16_le(data, cursor + 28)? as usize;
-        let extra_len = read_u16_le(data, cursor + 30)? as usize;
-        let comment_len = read_u16_le(data, cursor + 32)? as usize;
-        let ext_attr = read_u32_le(data, cursor + 38)?;
-        let lfh_offset = read_u32_le(data, cursor + 42)? as usize;
-
-        let name_start = cursor + 46;
-        let name_end = name_start + name_len;
-        if name_end + extra_len + comment_len > cd_end {
-            return Err(InstallerError::InvalidArchive("中央目录条目越界".into()));
-        }
-        let raw_name = std::str::from_utf8(&data[name_start..name_end])
-            .map_err(|_| InstallerError::InvalidArchive("ZIP 文件名不是有效 UTF-8".into()))?;
-
-        // Reject Unix symlinks (mode bits in upper 16 bits of external attributes when made on Unix).
-        let unix_mode = ext_attr >> 16;
-        let made_by_os = version_made_by >> 8;
-        if made_by_os == 3 && (unix_mode & 0o170000) == 0o120000 {
-            return Err(InstallerError::UnsafePath(format!(
-                "拒绝解压包含符号链接的 ZIP 条目: {raw_name}"
-            )));
-        }
-
-        let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
-        let rel_path = sanitize_zip_relative_path(raw_name)?;
-        cursor = name_end + extra_len + comment_len;
-
-        if rel_path.as_os_str().is_empty() {
-            continue;
-        }
-        let out_path = dest_dir.join(&rel_path);
-
-        if is_dir {
-            create_synced_directories(&out_path)?;
-            continue;
-        }
-
-        // Read from Local File Header.
-        if lfh_offset + 30 > data.len() || read_u32_le(data, lfh_offset)? != LFH_SIG {
-            return Err(InstallerError::InvalidArchive(format!(
-                "本地文件头无效: {raw_name}"
-            )));
-        }
-        let lfh_name_len = read_u16_le(data, lfh_offset + 26)? as usize;
-        let lfh_extra_len = read_u16_le(data, lfh_offset + 28)? as usize;
-        let data_start = lfh_offset + 30 + lfh_name_len + lfh_extra_len;
-        let data_end = data_start
-            .checked_add(comp_size)
-            .ok_or_else(|| InstallerError::InvalidArchive("条目数据范围溢出".into()))?;
-        if data_end > data.len() {
-            return Err(InstallerError::InvalidArchive(format!(
-                "条目数据截断: {raw_name}"
-            )));
-        }
-        let compressed = &data[data_start..data_end];
-
-        let remaining_budget = limits.max_total_bytes.saturating_sub(total_bytes);
-        if uncomp_size > remaining_budget {
-            return Err(InstallerError::InvalidArchive(
-                "解压后总字节数超过安全上限（防解压炸弹拦截）".into(),
-            ));
-        }
-
-        let content: Vec<u8> = match method {
-            0 => {
-                if compressed.len() as u64 != uncomp_size {
-                    return Err(InstallerError::InvalidArchive(format!(
-                        "STORED 条目长度不一致: {raw_name}"
-                    )));
-                }
-                compressed.to_vec()
-            }
-            8 => {
-                let mut decoder = DeflateDecoder::new(compressed).take(remaining_budget + 1);
-                let mut buf = Vec::with_capacity(uncomp_size.min(4 * 1024 * 1024) as usize);
-                decoder.read_to_end(&mut buf).map_err(|e| {
-                    InstallerError::InvalidArchive(format!("DEFLATE 解压失败（{raw_name}）: {e}"))
-                })?;
-                if buf.len() as u64 > remaining_budget {
-                    return Err(InstallerError::InvalidArchive(
-                        "解压后实际字节数超过安全上限（防解压炸弹拦截）".into(),
-                    ));
-                }
-                if buf.len() as u64 != uncomp_size {
-                    return Err(InstallerError::InvalidArchive(format!(
-                        "DEFLATE 解压长度与声明不符: {raw_name}"
-                    )));
-                }
-                buf
-            }
-            other => {
-                return Err(InstallerError::InvalidArchive(format!(
-                    "不支持的 ZIP 压缩方式 {other}: {raw_name}"
-                )));
-            }
-        };
-
-        let actual_crc = crc32fast::hash(&content);
-        if actual_crc != expected_crc {
-            return Err(InstallerError::InvalidArchive(format!(
-                "ZIP 条目 CRC-32 校验失败: {raw_name}"
-            )));
-        }
-
-        write_synced_bytes(&out_path, &content)?;
-        #[cfg(unix)]
-        if made_by_os == 3 && (unix_mode & 0o777) != 0 {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                &out_path,
-                std::fs::Permissions::from_mode(unix_mode & 0o777),
-            )?;
-        }
-
-        extracted_files += 1;
-        total_bytes += content.len() as u64;
-    }
-
-    Ok(ExtractedArchiveSummary {
-        extracted_files,
-        total_bytes,
-    })
+    extract_zip(data, data.len() as u64, dest_dir, limits)
 }
 
 pub fn extract_zip_file_safely(
@@ -294,16 +209,271 @@ pub fn extract_zip_file_safely(
     dest_dir: &Path,
     limits: ExtractLimits,
 ) -> Result<ExtractedArchiveSummary> {
-    let meta = std::fs::metadata(zip_path)?;
-    if meta.len() > limits.max_total_bytes {
-        return Err(InstallerError::InvalidArchive(format!(
-            "压缩包体积（{} 字节）超过允许上限（{} 字节），已拒绝读取。",
-            meta.len(),
+    let file = File::open(zip_path)?;
+    let length = file.metadata()?.len();
+    if length > limits.max_total_bytes {
+        return Err(invalid(format!(
+            "压缩包体积（{length} 字节）超过允许上限（{} 字节）",
             limits.max_total_bytes
         )));
     }
-    let bytes = std::fs::read(zip_path)?;
-    extract_zip_bytes_safely(&bytes, dest_dir, limits)
+    extract_zip(FileReader::from(file), length, dest_dir, limits)
+}
+
+fn extract_zip<R: ReaderAt>(
+    reader: R,
+    length: u64,
+    dest: &Path,
+    limits: ExtractLimits,
+) -> Result<ExtractedArchiveSummary> {
+    let mut directory_buffer = vec![0; rawzip::MAX_CENTRAL_DIRECTORY_RECORD_SIZE];
+    let (archive, directory_end) = open_archive(reader, length, &mut directory_buffer)?;
+    if archive.entries_hint() > limits.max_files as u64 {
+        return Err(invalid("ZIP 条目数超过安全上限"));
+    }
+    reject_symlink_chain_within(dest, dest)?;
+    create_synced_directories(dest)?;
+    let mut entries = archive.entries(&mut directory_buffer);
+    let mut local_buffer = vec![0; 2 * u16::MAX as usize];
+    let mut count = 0u64;
+    let mut summary = ExtractedArchiveSummary {
+        extracted_files: 0,
+        total_bytes: 0,
+    };
+    while entries.next_offset() < directory_end {
+        let Some(header) = entries.next_entry().map_err(invalid)? else {
+            break;
+        };
+        let record_size = 46
+            + header.file_path().as_bytes().len()
+            + header.extra_fields().remaining_bytes().len()
+            + header.comment().as_bytes().len();
+        if record_size as u64 > directory_end - header.central_directory_offset() {
+            return Err(invalid("ZIP 中央目录条目超出声明的边界"));
+        }
+        count += 1;
+        if count > limits.max_files as u64 || count > archive.entries_hint() {
+            return Err(invalid("ZIP 条目计数无效或超过安全上限"));
+        }
+        let name = std::str::from_utf8(header.file_path().as_bytes())
+            .map_err(|_| invalid("ZIP 文件名不是有效 UTF-8"))?;
+        let rel = sanitize_zip_relative_path(name)?;
+        if header.mode().is_symlink() {
+            return Err(InstallerError::UnsafePath(format!(
+                "拒绝解压符号链接: {name}"
+            )));
+        }
+        let dir = name.ends_with(['/', '\\']);
+        if header.uncompressed_size_hint() > limits.max_total_bytes - summary.total_bytes
+            || (dir && header.uncompressed_size_hint() != 0)
+        {
+            return Err(invalid("ZIP 条目长度超过允许上限"));
+        }
+        let entry = archive.get_entry(header.wayfinder()).map_err(invalid)?;
+        if entry.compressed_data_range().1 > archive.directory_offset() {
+            return Err(invalid("ZIP 条目数据超出边界"));
+        }
+        let local = entry.local_header(&mut local_buffer).map_err(invalid)?;
+        if header.flags().is_encrypted()
+            || header.flags().is_masked()
+            || header.flags().has_strong_encryption()
+            || local.flags() != header.flags()
+            || local.compression_method() != header.compression_method()
+            || local.file_path().as_bytes() != header.file_path().as_bytes()
+        {
+            return Err(invalid("ZIP 条目头不一致或条目已加密"));
+        }
+
+        if header.flags().has_data_descriptor() {
+            verify_descriptor(&archive, entry.compressed_data_range().1, &header)?;
+        }
+        let input = entry.reader();
+        let path = dest.join(&rel);
+        reject_symlink_chain_within(dest, &path)?;
+        if dir || rel.as_os_str().is_empty() {
+            if header.uncompressed_size_hint() != 0 {
+                return Err(invalid("ZIP 目录不可含文件正文"));
+            }
+            stream_entry(input, &header, io::sink())?;
+            create_synced_directories(&path)?;
+        } else {
+            let parent = path.parent().ok_or_else(|| invalid("ZIP 文件缺少父目录"))?;
+            create_synced_directories(parent)?;
+            let (mut file, temp) = PendingEntry::create(parent, &path)?;
+            stream_entry(input, &header, &mut file)?;
+            #[cfg(unix)]
+            if header.version_made_by().creator_system() == rawzip::CreatorSystem::UNIX
+                && header.mode().permissions() != 0
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(header.mode().permissions()))?;
+            }
+            file.sync_all()?;
+            drop(file);
+            publish_new(&temp.0, &path)?;
+            summary.extracted_files += 1;
+            summary.total_bytes += header.uncompressed_size_hint();
+        }
+    }
+    if count != archive.entries_hint() || entries.next_offset() > directory_end {
+        return Err(invalid("ZIP 条目数与结束目录不一致"));
+    }
+    Ok(summary)
+}
+
+// Some streaming writers reserve ZIP64 sizes locally and later use ordinary
+// sizes in the central directory. Compare against both descriptor widths rather
+// than inferring the on-disk width solely from the central header.
+fn verify_descriptor<R: ReaderAt>(
+    archive: &ZipArchive<R>,
+    offset: u64,
+    header: &ZipFileHeaderRecord<'_>,
+) -> Result<()> {
+    let mut record = [0; 24];
+    let len = (archive.directory_offset() - offset).min(record.len() as u64) as usize;
+    archive
+        .get_ref()
+        .read_exact_at(&mut record[..len], offset)?;
+    let data = &record[..len];
+    let crc = header.crc32().to_le_bytes();
+    let compressed = header.compressed_size_hint();
+    let uncompressed = header.uncompressed_size_hint();
+    let matches = |record: &[u8]| {
+        let Some(sizes) = record.strip_prefix(crc.as_slice()) else {
+            return false;
+        };
+        let wide = sizes.starts_with(&compressed.to_le_bytes())
+            && sizes.get(8..16) == Some(&uncompressed.to_le_bytes());
+        let narrow = match (u32::try_from(compressed), u32::try_from(uncompressed)) {
+            (Ok(c), Ok(u)) => {
+                sizes.starts_with(&c.to_le_bytes()) && sizes.get(4..8) == Some(&u.to_le_bytes())
+            }
+            _ => false,
+        };
+        wide || narrow
+    };
+    if matches(data)
+        || data
+            .strip_prefix(&[0x50, 0x4b, 0x07, 0x08])
+            .is_some_and(matches)
+    {
+        return Ok(());
+    }
+    Err(invalid(
+        "ZIP Data Descriptor 与中央目录的 CRC-32 或长度不一致",
+    ))
+}
+
+// Keep unverified output private. publish_new never overwrites an existing file,
+// and the guard removes only this operation's newly-created sibling.
+struct PendingEntry(PathBuf);
+
+impl PendingEntry {
+    fn create(parent: &Path, target: &Path) -> Result<(File, Self)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".cca-zip-{}-{id}.tmp", std::process::id()));
+            if path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(target.file_name().unwrap_or_default()))
+            {
+                continue;
+            }
+            match retry_transient_fs(|| options.open(&path)) {
+                Ok(file) => return Ok((file, Self(path))),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl Drop for PendingEntry {
+    fn drop(&mut self) {
+        if retry_transient_fs(|| fs::remove_file(&self.0)).is_ok() {
+            let _ = sync_parent(&self.0);
+        }
+    }
+}
+
+// Account for actual inflation before every write. A bounded declared size
+// alone cannot constrain a decoder producing more data than the header claims.
+fn stream_entry(
+    input: impl Read,
+    header: &ZipFileHeaderRecord<'_>,
+    mut output: impl Write,
+) -> Result<()> {
+    const CHUNK: usize = 32 * 1024;
+    let mut input = BufReader::with_capacity(CHUNK, input);
+    let mut crc = crc32fast::Hasher::new();
+    let mut total = 0u64;
+    let mut write = |chunk: &[u8]| -> Result<()> {
+        if chunk.len() as u64 > header.uncompressed_size_hint() - total {
+            return Err(invalid("ZIP 条目实际解压长度超过声明或安全上限"));
+        }
+        total += chunk.len() as u64;
+        crc.update(chunk);
+        output.write_all(chunk)?;
+        Ok(())
+    };
+    match header.compression_method() {
+        CompressionMethod::STORE => {
+            if header.compressed_size_hint() != header.uncompressed_size_hint() {
+                return Err(invalid("STORED 条目长度不一致"));
+            }
+            loop {
+                let chunk = input.fill_buf()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                write(chunk)?;
+                let len = chunk.len();
+                input.consume(len);
+            }
+        }
+        CompressionMethod::DEFLATE => {
+            let mut decoder = Decompress::new(false);
+            let mut buffer = [0u8; CHUNK];
+            loop {
+                let compressed = input.fill_buf()?;
+                let (was_in, was_out) = (decoder.total_in(), decoder.total_out());
+                let status = decoder
+                    .decompress(compressed, &mut buffer, FlushDecompress::None)
+                    .map_err(invalid)?;
+                let consumed = (decoder.total_in() - was_in) as usize;
+                let produced = (decoder.total_out() - was_out) as usize;
+                input.consume(consumed);
+                write(&buffer[..produced])?;
+                if status == Status::StreamEnd {
+                    break;
+                }
+                if consumed == 0 && produced == 0 {
+                    return Err(invalid("DEFLATE 条目数据截断"));
+                }
+            }
+            if decoder.total_in() != header.compressed_size_hint() {
+                return Err(invalid("DEFLATE 条目压缩长度不一致"));
+            }
+        }
+        method => {
+            return Err(invalid(format!(
+                "不支持的 ZIP 压缩方式 {}",
+                method.as_u16()
+            )))
+        }
+    }
+    if total != header.uncompressed_size_hint() || crc.finalize() != header.crc32() {
+        return Err(invalid("ZIP 条目 CRC-32 或解压长度校验失败"));
+    }
+    Ok(())
 }
 
 /// Deterministic pure-Rust ZIP builder (DEFLATE compressed) used by tests and local packaging.
@@ -370,4 +540,58 @@ pub fn build_zip_from_files(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>
     out.extend_from_slice(&0u16.to_le_bytes());
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    // A logical 4 GiB prefix exercises full-width central and local offsets
+    // without allocating disk space or relying on platform sparse-file policy.
+    struct SparseZip {
+        prefix: u64,
+        tail: Vec<u8>,
+        read: Cell<usize>,
+    }
+
+    impl ReaderAt for SparseZip {
+        fn read_at(&self, dst: &mut [u8], pos: u64) -> io::Result<usize> {
+            let end = self.prefix + self.tail.len() as u64;
+            let n = end.saturating_sub(pos).min(dst.len() as u64) as usize;
+            let zeros = self.prefix.saturating_sub(pos).min(n as u64) as usize;
+            dst[..zeros].fill(0);
+            if n != zeros {
+                let start = pos.saturating_sub(self.prefix) as usize;
+                dst[zeros..n].copy_from_slice(&self.tail[start..start + n - zeros]);
+            }
+            self.read.set(self.read.get() + n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn zip64_offsets_above_four_gib_are_read_with_bounded_io() {
+        let prefix = u64::from(u32::MAX) + 8192;
+        let mut archive = rawzip::ZipArchiveWriter::builder()
+            .with_offset(prefix)
+            .build(Vec::new());
+        let (mut data, config) = archive.new_file("readme").start().unwrap();
+        let mut entry = config.wrap(&mut data);
+        entry.write_all(b"streamed").unwrap();
+        let (_, desc) = entry.finish().unwrap();
+        data.finish(desc).unwrap();
+        let zip = SparseZip {
+            prefix,
+            tail: archive.finish().unwrap(),
+            read: Cell::new(0),
+        };
+        let length = prefix + zip.tail.len() as u64;
+        let dest = std::env::temp_dir().join(format!("cca-sparse-zip-{}", std::process::id()));
+        let result = extract_zip(&zip, length, &dest, ExtractLimits::default()).unwrap();
+        assert_eq!((result.extracted_files, result.total_bytes), (1, 8));
+        assert!(zip.read.get() < 256 * 1024, "{} bytes read", zip.read.get());
+        assert_eq!(fs::read(dest.join("readme")).unwrap(), b"streamed");
+        fs::remove_dir_all(dest).unwrap();
+    }
 }

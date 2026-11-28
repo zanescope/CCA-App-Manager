@@ -11,7 +11,7 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use adapter_antigravity::{
-    build_antigravity_asar_patch_plan, default_antigravity_userdata_roots, discover_cache_dirs,
+    default_antigravity_userdata_roots, discover_cache_dirs, plan_antigravity_asar_file,
     BrandTitleMode, ALLOWED_CACHE_DIR_NAMES,
 };
 
@@ -235,7 +235,6 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<AntigravityLocalizeResult, String> {
         if target.app != "antigravity" {
             return Err(
@@ -267,6 +266,7 @@ impl OperationCoordinator {
             "localize",
         )?;
         let lock = &locks.install;
+        tx_engine::require_new_tx_id(lock, tx_id).map_err(|e| e.to_string())?;
 
         let inspection =
             self.finalize_terminal_journals_under_lock(lock, "antigravity-install-wal-finalize")?;
@@ -289,10 +289,14 @@ impl OperationCoordinator {
         )
         .map_err(|e| e.to_string())?;
 
-        let primary_bytes = fs::read(&pure_target.primary_asar).map_err(|e| e.to_string())?;
-        let plan =
-            build_antigravity_asar_patch_plan(&primary_bytes, &pack, options.brand_title_mode)
-                .map_err(|e| e.to_string())?;
+        let scratch = electron_state::PatchScratch::planning(lock).map_err(|e| e.to_string())?;
+        let plan = plan_antigravity_asar_file(
+            &pure_target.primary_asar,
+            &pack,
+            options.brand_title_mode,
+            &asar_core::spooled_replacements(scratch.path()),
+        )
+        .map_err(|e| e.to_string())?;
 
         let cache_roots = options
             .cache_data_roots
@@ -313,7 +317,7 @@ impl OperationCoordinator {
         let sig_verifier: &dyn SignatureVerifier = &sig_verifier_owned;
 
         // True zero-rewrite idempotent fast path when preload sentinel block already matches!
-        if plan.already_up_to_date && crash_point == CrashPoint::None {
+        if plan.already_up_to_date && tx_engine::fault_injection::current() == CrashPoint::None {
             let backups_dir = lock.backups_dir();
             let classification =
                 classify_install_baseline(&pure_target, &backups_dir, sig_verifier)
@@ -367,7 +371,7 @@ impl OperationCoordinator {
                     ),
                 })?;
                 let noop_journal = TxJournal {
-                    schema_version: 1,
+                    schema_version: tx_engine::TX_JOURNAL_VERSION,
                     tx_id: tx_id.to_string(),
                     root_id: lock.root_id().to_string(),
                     app: "antigravity".into(),
@@ -376,8 +380,8 @@ impl OperationCoordinator {
                     state: TxState::Committed,
                     audit_committed: true,
                     temp_cleaned: true,
-                    backup_state_synced: true,
-                    post_commit_patched_hashes: None,
+                    post_commit_synced: true,
+                    post_commit_payload: None,
                     created_at: now.clone(),
                     updated_at: now,
                     note,
@@ -421,7 +425,6 @@ impl OperationCoordinator {
             &note,
             sig_verifier,
             &self.audit_store,
-            crash_point,
         )
         .map_err(|e| self.baseline_error(lock, &pure_target, e))?;
 
@@ -456,7 +459,6 @@ impl OperationCoordinator {
         cache_data_roots: Option<Vec<PathBuf>>,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<AntigravityRestoreResult, String> {
         if target.app != "antigravity" {
             return Err(
@@ -472,14 +474,8 @@ impl OperationCoordinator {
             explicit_app_version: target.explicit_app_version.clone(),
         };
         let sig_verifier_owned = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
-        let journal = self.execute_guarded_restore(
-            &pure_target,
-            &[],
-            tx_id,
-            &sig_verifier_owned,
-            probe,
-            crash_point,
-        )?;
+        let journal =
+            self.execute_guarded_restore(&pure_target, &[], tx_id, &sig_verifier_owned, probe)?;
         let (cleared_cache_dirs, skipped_cache_dirs) = if clear_caches {
             let roots = cache_data_roots.unwrap_or_else(default_antigravity_userdata_roots);
             self.clean_antigravity_caches_guarded(&roots)

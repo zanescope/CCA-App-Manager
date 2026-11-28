@@ -8,9 +8,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use adapter_claude::{
-    build_claude_asar_patch_plan, JsLiteralPatchStats as ClaudeJsLiteralPatchStats,
-};
+use adapter_claude::{plan_claude_asar_files, JsLiteralPatchStats as ClaudeJsLiteralPatchStats};
 
 use super::*;
 
@@ -53,7 +51,6 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<ClaudeLocalizeResult, String> {
         if target.app != "claude" {
             return Err("execute_guarded_claude_localize 仅适用于 Claude 安装目标。".into());
@@ -74,6 +71,7 @@ impl OperationCoordinator {
             "localize",
         )?;
         let lock = &locks.install;
+        tx_engine::require_new_tx_id(lock, tx_id).map_err(|e| e.to_string())?;
 
         // Lock-inner re-read & post-terminal finalization (under Finishing quit guard); block if unresolved.
         let inspection =
@@ -99,14 +97,14 @@ impl OperationCoordinator {
         )
         .map_err(|e| e.to_string())?;
 
-        // Build dual-ASAR patch plan BEFORE touching disk.
-        let primary_bytes = fs::read(&target.primary_asar).map_err(|e| e.to_string())?;
-        let secondary_bytes = match &target.secondary_asar {
-            Some(sec) => Some(fs::read(sec).map_err(|e| e.to_string())?),
-            None => None,
-        };
-        let plan = build_claude_asar_patch_plan(&primary_bytes, secondary_bytes.as_deref(), &pack)
-            .map_err(|e| e.to_string())?;
+        let scratch = electron_state::PatchScratch::planning(lock).map_err(|e| e.to_string())?;
+        let plan = plan_claude_asar_files(
+            &target.primary_asar,
+            target.secondary_asar.as_deref(),
+            &pack,
+            &asar_core::spooled_replacements(scratch.path()),
+        )
+        .map_err(|e| e.to_string())?;
 
         let note = format!(
             "Claude Desktop 汉化（词库 {} / {}，替换 {} 处，跳过结构陷阱 {} 处，主包 {} 文件 / 前端包 {} 文件）",
@@ -124,7 +122,7 @@ impl OperationCoordinator {
         // and baseline is verified `PatchedByCca` with intact `BackupSet`.
         if plan.primary_spec.is_empty()
             && secondary_spec_for_tx.is_none()
-            && crash_point == CrashPoint::None
+            && tx_engine::fault_injection::current() == CrashPoint::None
         {
             let backups_dir = lock.backups_dir();
             let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
@@ -166,7 +164,7 @@ impl OperationCoordinator {
                     note: format!("幂等复核通过（零字节重写）；{note}"),
                 })?;
                 let noop_journal = TxJournal {
-                    schema_version: 1,
+                    schema_version: tx_engine::TX_JOURNAL_VERSION,
                     tx_id: tx_id.to_string(),
                     root_id: lock.root_id().to_string(),
                     app: "claude".into(),
@@ -175,8 +173,8 @@ impl OperationCoordinator {
                     state: TxState::Committed,
                     audit_committed: true,
                     temp_cleaned: true,
-                    backup_state_synced: true,
-                    post_commit_patched_hashes: None,
+                    post_commit_synced: true,
+                    post_commit_payload: None,
                     created_at: now.clone(),
                     updated_at: now,
                     note,
@@ -219,7 +217,6 @@ impl OperationCoordinator {
             &note,
             sig_verifier,
             &self.audit_store,
-            crash_point,
         )
         .map_err(|e| self.baseline_error(lock, target, e))?;
         phase_guard.transition(OperationPhase::Finishing);
@@ -244,11 +241,10 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<TxJournal, String> {
         if target.app != "claude" {
             return Err("execute_guarded_claude_restore 仅适用于 Claude 安装目标。".into());
         }
-        self.execute_guarded_restore(target, &[], tx_id, sig_verifier, probe, crash_point)
+        self.execute_guarded_restore(target, &[], tx_id, sig_verifier, probe)
     }
 }

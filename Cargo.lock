@@ -102,11 +102,15 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 name = "asar-core"
 version = "0.1.0"
 dependencies = [
+ "memchr",
+ "object",
  "plist",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "tx-engine",
 ]
 
 [[package]]
@@ -1804,6 +1808,7 @@ dependencies = [
  "crc32fast",
  "directories",
  "flate2",
+ "rawzip",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2521,6 +2526,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.36.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3136,6 +3150,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
+name = "rawzip"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3288,6 +3308,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "roxmltree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rustc-hash"
@@ -5283,11 +5309,13 @@ dependencies = [
  "electron-state",
  "i18n-pack",
  "installer",
+ "libc",
  "serde",
  "serde_json",
  "tx-engine",
  "url",
  "verifier",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -14852,14 +14852,43 @@ pub fn patch_js_modules_with_archive_context_report(
     options: &JsPatchOptions<'_>,
     limits: &ArchiveAnalysisLimits,
 ) -> ArchivePatchReport {
+    let mut results = Vec::with_capacity(modules.len());
+    let conservative_export_protection = visit_js_module_patches(
+        modules,
+        package_jsons_raw,
+        dictionary,
+        options,
+        limits,
+        |idx, stats, replacement| {
+            results.push((
+                stats,
+                replacement.unwrap_or_else(|| modules[idx].source.clone()),
+            ));
+            Ok::<(), std::convert::Infallible>(())
+        },
+    )
+    .unwrap_or_else(|never| match never {});
+    ArchivePatchReport {
+        results,
+        conservative_export_protection,
+    }
+}
+
+/// Analyze cross-file keys together, then emit each edited body once. Callers
+/// can spool it immediately. None denotes an unchanged or read-only module.
+pub fn visit_js_module_patches<E>(
+    modules: &[ArchiveJsModule],
+    package_jsons_raw: &BTreeMap<String, String>,
+    dictionary: &BTreeMap<String, String>,
+    options: &JsPatchOptions<'_>,
+    limits: &ArchiveAnalysisLimits,
+    mut emit: impl FnMut(usize, JsLiteralPatchStats, Option<String>) -> Result<(), E>,
+) -> Result<bool, E> {
     if dictionary.is_empty() || modules.is_empty() {
-        return ArchivePatchReport {
-            results: modules
-                .iter()
-                .map(|m| (JsLiteralPatchStats::default(), m.source.clone()))
-                .collect(),
-            conservative_export_protection: false,
-        };
+        for idx in 0..modules.len() {
+            emit(idx, JsLiteralPatchStats::default(), None)?;
+        }
+        return Ok(false);
     }
 
     let mut package_jsons: BTreeMap<String, OrderedJson> = BTreeMap::new();
@@ -14938,38 +14967,37 @@ pub fn patch_js_modules_with_archive_context_report(
         }
     }
 
-    let results = patchers
+    let decisions: Vec<_> = patchers
         .into_iter()
-        .enumerate()
-        .map(|(idx, patcher_opt)| {
-            let source = &modules[idx].source;
-            let Some(patcher) = patcher_opt else {
-                return (JsLiteralPatchStats::default(), source.clone());
-            };
-            let (stats, mut edits) = patcher.finalize();
-            if edits.is_empty() {
-                return (stats, source.clone());
-            }
-            edits.sort_by_key(|(start, end, _)| (*start, *end));
-            let mut out = String::with_capacity(source.len() + 64);
-            let mut cursor = 0usize;
-            for (start, end, replacement) in edits {
-                if start < cursor {
-                    continue;
-                }
-                out.push_str(&source[cursor..start]);
-                out.push_str(&replacement);
-                cursor = end;
-            }
-            out.push_str(&source[cursor..]);
-            (stats, out)
-        })
+        .map(|p| p.map(AstPatcher::finalize))
         .collect();
-
-    ArchivePatchReport {
-        results,
-        conservative_export_protection,
+    drop(parsed);
+    drop(allocator);
+    for (idx, decision) in decisions.into_iter().enumerate() {
+        let Some((stats, mut edits)) = decision else {
+            emit(idx, JsLiteralPatchStats::default(), None)?;
+            continue;
+        };
+        if edits.is_empty() {
+            emit(idx, stats, None)?;
+            continue;
+        }
+        edits.sort_by_key(|(start, end, _)| (*start, *end));
+        let source = &modules[idx].source;
+        let mut out = String::with_capacity(source.len() + 64);
+        let mut cursor = 0;
+        for (start, end, replacement) in edits {
+            if start < cursor {
+                continue;
+            }
+            out.push_str(&source[cursor..start]);
+            out.push_str(&replacement);
+            cursor = end;
+        }
+        out.push_str(&source[cursor..]);
+        emit(idx, stats, Some(out))?;
     }
+    Ok(conservative_export_protection)
 }
 
 /// Parse a whole-archive set of JS modules with `package.json` metadata, optional read-only

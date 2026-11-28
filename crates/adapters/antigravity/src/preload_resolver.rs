@@ -11799,7 +11799,10 @@ fn resolve_main_js_entry(parsed: &asar_core::ParsedAsar) -> (bool, Option<(Strin
 /// Fails closed (`MissingPreloadEntrypoint` / `AmbiguousPreloadEntrypoints`) unless a single
 /// unambiguous archive entrypoint can be proven for all reachable `BrowserWindow` constructions.
 pub fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)> {
-    let parsed = parse_asar_bytes(asar_bytes.to_vec())?;
+    resolve_preload_entry(&parse_asar_bytes(asar_bytes.to_vec())?)
+}
+
+pub(crate) fn resolve_preload_entry(parsed: &asar_core::ParsedAsar) -> Result<(String, String)> {
     let mut js_entries: Vec<String> = parsed
         .list_entries()?
         .into_iter()

@@ -13,7 +13,9 @@ pub mod asar_patch;
 pub mod preload_resolver;
 pub mod runtime;
 
-pub use asar_patch::{build_antigravity_asar_patch_plan, AntigravityAsarPatchPlan};
+pub use asar_patch::{
+    build_antigravity_asar_patch_plan, plan_antigravity_asar_file, AntigravityAsarPatchPlan,
+};
 pub use preload_resolver::find_primary_preload_entry;
 pub use runtime::{
     render_antigravity_i18n_runtime, upsert_sentinel_block, CCA_I18N_BEGIN, CCA_I18N_END,
@@ -78,8 +80,8 @@ pub struct AntigravityAsarProbe {
 /// Inspect an Antigravity `app.asar` to confirm standard Electron entrypoints exist
 /// before attempting any localization injection.
 pub fn probe_antigravity_asar(asar_path: &Path) -> asar_core::Result<AntigravityAsarProbe> {
-    let parsed = asar_core::parse_asar_file(asar_path)?;
-    let entries = parsed.list_entries()?;
+    let parsed = asar_core::open_header(asar_path)?;
+    let entries = parsed.entries();
     let mut has_preload = false;
     let mut has_menu = false;
     let mut has_tray = false;
@@ -87,7 +89,7 @@ pub fn probe_antigravity_asar(asar_path: &Path) -> asar_core::Result<Antigravity
     let mut file_count = 0usize;
     let mut unpacked_count = 0usize;
 
-    for e in &entries {
+    for e in entries {
         if e.unpacked {
             unpacked_count += 1;
         } else if !e.is_symlink {

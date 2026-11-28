@@ -54,13 +54,14 @@ fn main() {
 
     let plan = build_antigravity_asar_patch_plan(&bytes, &pack, brand_mode)
         .expect("build antigravity patch plan");
-    let preload = std::str::from_utf8(
-        plan.spec
-            .replacements
-            .get(&plan.preload_entry_path)
-            .expect("preload replacement bytes"),
-    )
-    .expect("utf-8 preload");
+    let bytes = plan
+        .spec
+        .replacements
+        .get(&plan.preload_entry_path)
+        .expect("preload replacement bytes")
+        .read_bytes()
+        .expect("read planned preload");
+    let preload = std::str::from_utf8(&bytes).expect("utf-8 preload");
     let start = preload.find(CCA_I18N_BEGIN).expect("CCA_I18N_BEGIN marker");
     let end = preload.find(CCA_I18N_END).expect("CCA_I18N_END marker") + CCA_I18N_END.len();
     print!("{}", &preload[start..end]);

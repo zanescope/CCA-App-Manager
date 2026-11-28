@@ -11,6 +11,7 @@ chrono.workspace = true
 crc32fast = "1.5"
 directories.workspace = true
 flate2 = "1.1"
+rawzip = "0.5.3"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

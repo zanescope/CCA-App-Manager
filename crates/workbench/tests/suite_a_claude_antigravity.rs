@@ -133,35 +133,28 @@ fn m22_claude_dual_asar_golden_roundtrip_blocks_cowork_svc_and_recovers_crash() 
             "tx-claude-blocked",
             &sig,
             &cowork_only,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(err.contains("cowork-svc.exe"), "got: {err}");
     assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
 
     // 2. Crash mid-commit after primary_asar swap, BEFORE secondary_asar & Claude.exe swap!
-    let crash = coord
-        .execute_guarded_claude_localize(
+    let crash = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
+        coord.execute_guarded_claude_localize(
             &target,
             &ClaudeLocalizeOptions::default(),
             "tx-claude-crash",
             &sig,
             &stopped,
-            CrashPoint::MidCommittingAfter(1),
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert!(crash.contains("MidCommittingAfter(1)"));
 
     let pending = coord.discover_pending(&app_root).unwrap();
     assert_eq!(pending.len(), 1);
     let rec = coord
-        .recover_pending(
-            "claude",
-            &app_root,
-            "tx-claude-crash",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("claude", &app_root, "tx-claude-crash", &stopped)
         .unwrap();
     assert_eq!(rec.final_state, TxState::RolledBack);
     assert_eq!(
@@ -179,7 +172,6 @@ fn m22_claude_dual_asar_golden_roundtrip_blocks_cowork_svc_and_recovers_crash() 
             "tx-claude-loc-1",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(res.primary_stats.replaced_count, 3);
@@ -230,7 +222,6 @@ fn m22_claude_dual_asar_golden_roundtrip_blocks_cowork_svc_and_recovers_crash() 
             "tx-claude-loc-2",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(second.patch.replaced_count, 0);
@@ -240,13 +231,7 @@ fn m22_claude_dual_asar_golden_roundtrip_blocks_cowork_svc_and_recovers_crash() 
 
     // 5. Restore returns BOTH ASARs + Claude.exe + unpacked directory 100% byte-identical to initial snapshot!
     let restored = coord
-        .execute_guarded_claude_restore(
-            &target,
-            "tx-claude-rst-1",
-            &sig,
-            &stopped,
-            CrashPoint::None,
-        )
+        .execute_guarded_claude_restore(&target, "tx-claude-rst-1", &sig, &stopped)
         .unwrap();
     assert_eq!(restored.app, "claude");
     assert_eq!(
@@ -340,15 +325,14 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
             "tx-ag-proc",
             &sig,
             &running,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(proc_err.contains("Antigravity.exe"));
     assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
 
     // 2. Crash mid-commit rolls back cleanly to exact initial bytes (caches untouched on crash!).
-    let crash_err = coord
-        .execute_guarded_antigravity_localize(
+    let crash_err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
+        coord.execute_guarded_antigravity_localize(
             &target,
             &AntigravityLocalizeOptions {
                 cache_data_roots: Some(vec![user_data.clone()]),
@@ -357,18 +341,12 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
             "tx-ag-crash",
             &sig,
             &stopped,
-            CrashPoint::MidCommittingAfter(1),
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert!(crash_err.contains("MidCommittingAfter(1)"));
     let rec = coord
-        .recover_pending(
-            "antigravity",
-            &app_root,
-            "tx-ag-crash",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("antigravity", &app_root, "tx-ag-crash", &stopped)
         .unwrap();
     assert_eq!(rec.final_state, TxState::RolledBack);
     assert_eq!(orig_snap, snapshot_dir_sha256(&app_root, false).unwrap());
@@ -390,7 +368,6 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
             "tx-ag-loc-1",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(res1.preload_entry_path, "dist/preload.js");
@@ -437,7 +414,6 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
             "tx-ag-loc-2",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(res2.patch.replaced_count, 0);
@@ -455,7 +431,6 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
             "tx-ag-loc-3",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(res3.brand_title_mode, BrandTitleMode::Translated);
@@ -481,7 +456,6 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
             Some(vec![user_data.clone()]),
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(rst.journal.app, "antigravity");
@@ -630,7 +604,6 @@ fn m22_m23_macos_app_bundles_sync_bplist_and_framework_digest_and_restore_byte_i
             "tx-mac-claude-1",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(c_loc1.total_stats.replaced_count, 2);
@@ -665,7 +638,6 @@ fn m22_m23_macos_app_bundles_sync_bplist_and_framework_digest_and_restore_byte_i
             "tx-mac-claude-2",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(c_loc2.patch.replaced_count, 0);
@@ -676,13 +648,7 @@ fn m22_m23_macos_app_bundles_sync_bplist_and_framework_digest_and_restore_byte_i
 
     // Restore returns EVERY file in Claude.app 100% byte-identical!
     coord
-        .execute_guarded_claude_restore(
-            &claude_target,
-            "tx-mac-claude-rst",
-            &sig,
-            &stopped,
-            CrashPoint::None,
-        )
+        .execute_guarded_claude_restore(&claude_target, "tx-mac-claude-rst", &sig, &stopped)
         .unwrap();
     assert_eq!(
         claude_orig_snap,
@@ -701,7 +667,6 @@ fn m22_m23_macos_app_bundles_sync_bplist_and_framework_digest_and_restore_byte_i
             "tx-mac-ag-1",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(
@@ -724,7 +689,6 @@ fn m22_m23_macos_app_bundles_sync_bplist_and_framework_digest_and_restore_byte_i
             None,
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(
@@ -802,7 +766,6 @@ fn m23_antigravity_passes_read_only_exe_to_signature_verifier_without_mutating_b
             "tx-ag-verified-sig",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(
@@ -905,7 +868,6 @@ fn m23_macos_antigravity_rejects_active_electron_framework_digest_slot_before_an
             "tx-mac-ag-active-fw-reject",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -1100,7 +1062,6 @@ fn m23_macos_claude_legacy_e49ecb9_backup_upgrades_on_manual_backup_and_localize
                 "tx-upgrade-e49ecb9-loc",
                 &sig,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap();
         assert_eq!(loc.total_stats.replaced_count, 2);
@@ -1146,13 +1107,7 @@ fn m23_macos_claude_legacy_e49ecb9_backup_upgrades_on_manual_backup_and_localize
 
         // Restore returns EVERY file in Claude.app 100% byte-identical!
         coord_b
-            .execute_guarded_claude_restore(
-                &target_b,
-                "tx-upgrade-e49ecb9-rst",
-                &sig,
-                &stopped,
-                CrashPoint::None,
-            )
+            .execute_guarded_claude_restore(&target_b, "tx-upgrade-e49ecb9-rst", &sig, &stopped)
             .unwrap();
         assert_eq!(orig_snap, snapshot_dir_sha256(&app_b, false).unwrap());
     }
@@ -1229,7 +1184,6 @@ fn m23_macos_antigravity_idempotent_relocalize_rejects_restored_active_framework
             "tx-mac-ag-init-ok",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
 
@@ -1261,7 +1215,6 @@ fn m23_macos_antigravity_idempotent_relocalize_rejects_restored_active_framework
             "tx-mac-ag-idemp-reject",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -1368,7 +1321,6 @@ fn m23_macos_antigravity_without_plist_integrity_still_rejects_active_framework_
                 "tx-no-plist-init-reject",
                 &sig,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap_err();
         assert!(
@@ -1432,7 +1384,6 @@ fn m23_macos_antigravity_without_plist_integrity_still_rejects_active_framework_
                 "tx-no-plist-init-ok",
                 &sig,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap();
 
@@ -1452,7 +1403,6 @@ fn m23_macos_antigravity_without_plist_integrity_still_rejects_active_framework_
                 "tx-no-plist-idemp-reject",
                 &sig,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap_err();
         assert!(

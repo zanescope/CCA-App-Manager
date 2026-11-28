@@ -45,13 +45,13 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
 | [src/features](../src/features) | `localization`、`lifecycle`、`connections`、`verification`、`audit` 五个功能模块 | 通过 [src/shared/ipc](../src/shared/ipc) 调用后端；所有路径权限、锁和写入决策均由 Rust 后端最终把关。 |
 | [src-tauri](../src-tauri) | Tauri v2 桌面入口、命令注册与桌面端 IPC 集成测试 | **仅依赖 `workbench` 与 `tauri`**，不直接调用底层引擎或适配器，保证命令名与字段向后兼容。 |
 | [crates/workbench](../crates/workbench) | 本机安装扫描、路径白名单检查、进程检查、流程编排与审计账本 | 应用层唯一入口，不依赖桌面窗口环境即可运行全部核心测试。 |
-| [crates/foundation/tx-engine](../crates/foundation/tx-engine) | 跨进程路径锁、Windows 文件锁重试、原子文件/目录发布、通用写前日志与审计记录结构 | 完全不感知 Electron、ASAR 或具体客户端，供所有写入引擎复用。 |
-| [crates/foundation/asar-core](../crates/foundation/asar-core) | Electron ASAR 解析与重包、4 MiB 分块校验、PE/Mach-O/plist 摘要同步与测试构建工具 | 专注文件格式本身，不涉及磁盘事务状态。 |
+| [crates/foundation/tx-engine](../crates/foundation/tx-engine) | 跨进程路径锁、原子发布、流式预像与回滚、终态 WAL 归档 | 写入引擎通过 `TxRequest` 声明内存或文件载荷。锁内检查事务 ID，并在终态收尾时调用业务方提供的同步回调。 |
+| [crates/foundation/asar-core](../crates/foundation/asar-core) | ASAR 头部索引、按需读取、流式重包、整项与 4 MiB 分块校验，PE、Mach-O 与 plist 摘要同步 | 负责格式解析和输出完整性。重包时也会校验未改动条目。 |
 | [crates/foundation/i18n-pack](../crates/foundation/i18n-pack) | 词库格式定义、内置离线词库、外部词库 SHA-256 校验、质量检查、受保护 JS 词条清单及共享 JS 词法/结构保护引擎 | 独立数据包与词法底座模块，无磁盘写入，供各客户端适配器复用。 |
 | [crates/engines/electron-state](../crates/engines/electron-state) | Electron 应用七种状态基线分类、版本绑定备份集、版本化补丁与还原事务 | 组合 `tx-engine` 与 `asar-core`，通过提交后回调同步备份集状态。 |
 | [crates/engines/installer](../crates/engines/installer) | 开放清单校验、多源断点续传下载、防越界 ZIP 解压、两代目录切换、命令行工具与 `PATH` 引用计数、系统安装意图核对与 L1–L4 分级卸载 | **仅依赖 `tx-engine`**，不引入 `asar-core` 或各客户端规则；客户端特有的安装校验由 `workbench` 注入。 |
 | [crates/engines/verifier](../crates/engines/verifier) | 接口连通性与模型核验引擎（L0–L3） | 严格只读，仅使用本次输入的凭据；**不得依赖任何具备本地配置写入能力的模块**。 |
-| [codex](../crates/adapters/codex) · [claude](../crates/adapters/claude) · [antigravity](../crates/adapters/antigravity) | 各客户端的安装路径探测、目录校验、补丁变换规则与配置修改计划 | **纯规则层**：不直接持有锁或写入磁盘，不依赖 `tx-engine`、`electron-state` 或其他客户端。 |
+| [codex](../crates/adapters/codex) · [claude](../crates/adapters/claude) · [antigravity](../crates/adapters/antigravity) | 各客户端的安装路径探测、目录校验、补丁变换规则与配置修改计划 | **纯规则层**。适配器向调用方注入的回调提交替换内容。工作台持锁并指定暂存位置，适配器没有输出路径或安装目录写入权限。 |
 
 后续引擎将在 M3A 阶段开工时加入 `crates/engines/`：
 - **`engines/connections`**：负责多服务商配置变更预览、系统钥匙串集成、发行版端点白名单与深链解析；仅依赖 `tx-engine`，与 `verifier` 保持物理隔离。

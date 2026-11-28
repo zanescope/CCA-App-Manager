@@ -128,7 +128,6 @@ impl OperationCoordinator {
         note: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<VersionedPatchResult, String> {
         self.validate_target_paths(target)?;
         self.ensure_writable_installation(target)?;
@@ -183,7 +182,6 @@ impl OperationCoordinator {
             note,
             sig_verifier,
             &self.audit_store,
-            crash_point,
         )
         .map_err(|e| self.baseline_error(lock, target, e))
     }
@@ -196,7 +194,6 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<TxJournal, String> {
         self.validate_target_paths(target)?;
         self.ensure_writable_installation(target)?;
@@ -260,7 +257,6 @@ impl OperationCoordinator {
             &self.flavor_id,
             &verifier,
             &self.audit_store,
-            crash_point,
         )
         .map_err(|e| self.baseline_error(lock, target, e));
         phase_guard.transition(OperationPhase::Finishing);
@@ -299,9 +295,9 @@ impl OperationCoordinator {
             return reason;
         }
         let owner = lock.owner();
-        match lock.tx_dir().join(&owner.tx_id).try_exists() {
-            Ok(false) => {}
-            Ok(true) => return reason,
+        match tx_engine::existing_journal_dir(lock.install_state_dir(), &owner.tx_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => return reason,
             Err(err) => return format!("{reason}；无法核对事务状态：{err}"),
         }
         let refusal = AuditRecord {
@@ -609,18 +605,11 @@ impl OperationCoordinator {
         asar_path: &Path,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-        crash_point: CrashPoint,
     ) -> Result<AuditRecord, String> {
         let target = self.resolve_install_target_from_asar(app, asar_path)?;
         let tx_id = Self::unique_tx_id("rst");
         let (journal, extra_note) = if target.app == "codex" {
-            let res = self.execute_guarded_codex_restore(
-                &target,
-                &tx_id,
-                sig_verifier,
-                probe,
-                crash_point,
-            )?;
+            let res = self.execute_guarded_codex_restore(&target, &tx_id, sig_verifier, probe)?;
             let suffix = if res.locale_detail.is_empty() {
                 None
             } else {
@@ -635,7 +624,6 @@ impl OperationCoordinator {
                 None,
                 sig_verifier,
                 probe,
-                crash_point,
             )?;
             let suffix = if res.cleared_cache_dirs.is_empty() {
                 None
@@ -647,14 +635,7 @@ impl OperationCoordinator {
             };
             (res.journal, suffix)
         } else {
-            let j = self.execute_guarded_restore(
-                &target,
-                &[],
-                &tx_id,
-                sig_verifier,
-                probe,
-                crash_point,
-            )?;
+            let j = self.execute_guarded_restore(&target, &[], &tx_id, sig_verifier, probe)?;
             (j, None)
         };
 

@@ -161,14 +161,7 @@ fn suite_a_codex_golden_roundtrip_idempotent_patch_and_byte_exact_restore() {
 
         // 1. First localization
         let res1 = coord
-            .execute_guarded_codex_localize(
-                &target,
-                &opts,
-                "tx-a-loc-1",
-                &sig,
-                &stopped,
-                CrashPoint::None,
-            )
+            .execute_guarded_codex_localize(&target, &opts, "tx-a-loc-1", &sig, &stopped)
             .unwrap();
         assert_eq!(res1.i18n_gate.status, I18nGateStatus::Patched);
         assert_eq!(res1.i18n_gate.changed_count, 2);
@@ -232,14 +225,7 @@ fn suite_a_codex_golden_roundtrip_idempotent_patch_and_byte_exact_restore() {
 
         // 2. Repeat localization (idempotency check): BackupSet & first-write LocaleFieldPatch MUST NOT change!
         let res2 = coord
-            .execute_guarded_codex_localize(
-                &target,
-                &opts,
-                "tx-a-loc-2",
-                &sig,
-                &stopped,
-                CrashPoint::None,
-            )
+            .execute_guarded_codex_localize(&target, &opts, "tx-a-loc-2", &sig, &stopped)
             .unwrap();
         assert_eq!(res2.i18n_gate.status, I18nGateStatus::AlreadyEnabled);
         assert_eq!(res2.locale_status, CodexLocaleUpdateStatus::AlreadyApplied);
@@ -248,7 +234,7 @@ fn suite_a_codex_golden_roundtrip_idempotent_patch_and_byte_exact_restore() {
 
         // 3. One-click restore -> BOTH install_root AND codex_home MUST match initial snapshots 100% byte-for-byte!
         let rst = coord
-            .execute_guarded_codex_restore(&target, "tx-a-rst-1", &sig, &stopped, CrashPoint::None)
+            .execute_guarded_codex_restore(&target, "tx-a-rst-1", &sig, &stopped)
             .unwrap();
         assert_eq!(rst.locale_status, CodexLocaleRevertStatus::Reverted);
         assert!(!patch_state_path.exists());
@@ -310,7 +296,6 @@ fn suite_b_codex_bidirectional_conflict_protection_and_incremental_undo() {
                 "tx-b1-loc-1",
                 &sig,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap();
 
@@ -334,7 +319,6 @@ fn suite_b_codex_bidirectional_conflict_protection_and_incremental_undo() {
                 "tx-b1-loc-2",
                 &sig,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap();
         assert_eq!(
@@ -344,7 +328,7 @@ fn suite_b_codex_bidirectional_conflict_protection_and_incremental_undo() {
 
         // Restore reverts ASAR+EXE byte-exact and reverts ONLY localeOverride -> "en-US"!
         let rst = coord
-            .execute_guarded_codex_restore(&target, "tx-b1-rst", &sig, &stopped, CrashPoint::None)
+            .execute_guarded_codex_restore(&target, "tx-b1-rst", &sig, &stopped)
             .unwrap();
         assert_eq!(rst.locale_status, CodexLocaleRevertStatus::Reverted);
         assert_eq!(
@@ -385,7 +369,6 @@ fn suite_b_codex_bidirectional_conflict_protection_and_incremental_undo() {
                 "tx-b2-loc-1",
                 &sig,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap();
 
@@ -411,7 +394,6 @@ fn suite_b_codex_bidirectional_conflict_protection_and_incremental_undo() {
                 "tx-b2-loc-2",
                 &sig,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap();
         assert_eq!(
@@ -430,7 +412,7 @@ fn suite_b_codex_bidirectional_conflict_protection_and_incremental_undo() {
         // Restore MUST restore ASAR + EXE 100% byte-exact, preserve "ja-JP" & all user additions,
         // retain LocaleFieldPatch, and audit the conflict!
         let rst = coord
-            .execute_guarded_codex_restore(&target, "tx-b2-rst", &sig, &stopped, CrashPoint::None)
+            .execute_guarded_codex_restore(&target, "tx-b2-rst", &sig, &stopped)
             .unwrap();
         assert_eq!(
             rst.locale_status,
@@ -481,16 +463,16 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
     let orig_home_snap = snapshot_dir_sha256(&codex_home, false).unwrap();
 
     let coord1 = make_codex_coordinator(&base, &target, &codex_home, "community");
-    let crash_err = coord1
-        .execute_guarded_codex_localize(
+    let crash_err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(3), || {
+        coord1.execute_guarded_codex_localize(
             &target,
             &CodexLocalizeOptions::default(),
             "tx-codex-crash-1",
             &sig,
-            &stopped,
-            CrashPoint::MidCommittingAfter(3), // app.asar + Codex.exe + config.toml swapped; locale-patch not yet!
+            &stopped, // app.asar + Codex.exe + config.toml swapped; locale-patch not yet!
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert!(crash_err.contains("MidCommittingAfter(3)"));
     assert!(
         config_path.is_file(),
@@ -505,37 +487,20 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
 
     // Must refuse recovery while Codex.exe is running!
     assert!(coord2
-        .recover_pending(
-            "codex",
-            &install_root,
-            "tx-codex-crash-1",
-            &running,
-            CrashPoint::None
-        )
+        .recover_pending("codex", &install_root, "tx-codex-crash-1", &running)
         .unwrap_err()
         .contains("Codex.exe"));
 
     // Recovery #1 crashes mid-ROLLING_BACK!
-    let rb_crash = coord2
-        .recover_pending(
-            "codex",
-            &install_root,
-            "tx-codex-crash-1",
-            &stopped,
-            CrashPoint::MidRollingBackAfter(2),
-        )
-        .unwrap_err();
+    let rb_crash = tx_engine::fault_injection::with(CrashPoint::MidRollingBackAfter(2), || {
+        coord2.recover_pending("codex", &install_root, "tx-codex-crash-1", &stopped)
+    })
+    .unwrap_err();
     assert!(rb_crash.contains("MidRollingBackAfter(2)"));
 
     // Recovery #2 resumes re-entrantly and restores all 4 targets cleanly (deleting newly created config.toml)!
     let rb_done = coord2
-        .recover_pending(
-            "codex",
-            &install_root,
-            "tx-codex-crash-1",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("codex", &install_root, "tx-codex-crash-1", &stopped)
         .unwrap();
     assert_eq!(rb_done.final_state, TxState::RolledBack);
     assert!(coord2.discover_pending(&install_root).unwrap().is_empty());
@@ -561,7 +526,6 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
             "tx-codex-loc-ok",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     let localized_install_snap = snapshot_dir_sha256(&install_root, false).unwrap();
@@ -569,27 +533,16 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
     let patch_state_path = coord2.codex_locale_patch_path(&config_path).unwrap();
     let localized_patch_bytes = fs::read(&patch_state_path).unwrap();
 
-    let rst_crash = coord2
-        .execute_guarded_codex_restore(
-            &target,
-            "tx-codex-rst-crash",
-            &sig,
-            &stopped,
-            CrashPoint::MidCommittingAfter(3),
-        )
-        .unwrap_err();
+    let rst_crash = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(3), || {
+        coord2.execute_guarded_codex_restore(&target, "tx-codex-rst-crash", &sig, &stopped)
+    })
+    .unwrap_err();
     assert!(rst_crash.contains("MidCommittingAfter(3)"));
 
     // Recover interrupted restore -> returns cleanly to localized state (including config.toml + locale-patch.json)!
     let coord3 = make_codex_coordinator(&base, &target, &codex_home, "community");
     let rec_rst = coord3
-        .recover_pending(
-            "codex",
-            &install_root,
-            "tx-codex-rst-crash",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("codex", &install_root, "tx-codex-rst-crash", &stopped)
         .unwrap();
     assert_eq!(rec_rst.final_state, TxState::RolledBack);
     assert_eq!(
@@ -604,13 +557,7 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
 
     // Clean restore afterwards succeeds and matches factory original 100%!
     coord3
-        .execute_guarded_codex_restore(
-            &target,
-            "tx-codex-rst-final",
-            &sig,
-            &stopped,
-            CrashPoint::None,
-        )
+        .execute_guarded_codex_restore(&target, "tx-codex-rst-final", &sig, &stopped)
         .unwrap();
     assert_eq!(
         orig_install_snap,
@@ -638,7 +585,6 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
             "tx-ambig",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(err.contains("ambiguous enable_i18n"));
@@ -700,7 +646,6 @@ fn codex_msix_portable_clone_and_read_only_store_protection() {
             "tx-msix-ro",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(ro_err.contains("仅供读取"));
@@ -751,7 +696,6 @@ fn codex_msix_portable_clone_and_read_only_store_protection() {
             "tx-port-loc",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_ne!(
@@ -760,13 +704,7 @@ fn codex_msix_portable_clone_and_read_only_store_protection() {
     );
 
     coord
-        .execute_guarded_codex_restore(
-            &portable_target,
-            "tx-port-rst",
-            &sig,
-            &stopped,
-            CrashPoint::None,
-        )
+        .execute_guarded_codex_restore(&portable_target, "tx-port-rst", &sig, &stopped)
         .unwrap();
     assert_eq!(
         portable_orig_snap,
@@ -813,35 +751,28 @@ fn codex_hardening_shared_config_lock_preparing_tamper_and_corrupt_msix_source()
             "tx-blocked-by-cfg-lock",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(lock_err.contains("other-flavor") || lock_err.contains("locked"));
     drop(cfg_lock);
 
     // 2. External modification to config.toml during PREPARING -> preserve user edit & block!
-    let prep_err = coord
-        .execute_guarded_codex_localize(
+    let prep_err = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
+        coord.execute_guarded_codex_localize(
             &target,
             &CodexLocalizeOptions::default(),
             "tx-prep-cfg-tamper",
             &sig,
             &stopped,
-            CrashPoint::AfterPreparing,
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert!(prep_err.contains("AfterPreparing"));
     let user_concurrent_save = "model = \"saved-concurrently\"\n";
     fs::write(&config_path, user_concurrent_save).unwrap();
 
     let rec_err = coord
-        .recover_pending(
-            "codex",
-            &install_root,
-            "tx-prep-cfg-tamper",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("codex", &install_root, "tx-prep-cfg-tamper", &stopped)
         .unwrap_err();
     assert!(rec_err.contains("受阻态"));
     assert_eq!(
@@ -1076,7 +1007,6 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
             "tx-a-init-blocked",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -1091,16 +1021,16 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
 
     // 2. Crash Install A mid-COMMITTING -> while Install B holds shared config lock,
     //    Install A's `recover_pending` MUST be rejected without mutating config or locale-patch!
-    let crash_err = coordinator
-        .execute_guarded_codex_localize(
+    let crash_err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(2), || {
+        coordinator.execute_guarded_codex_localize(
             &target_a,
             &CodexLocalizeOptions::default(),
             "tx-a-crash-shared",
             &sig,
             &stopped,
-            CrashPoint::MidCommittingAfter(2),
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert!(crash_err.contains("MidCommittingAfter"));
 
     let patch_path = coordinator.codex_locale_patch_path(&config_path).unwrap();
@@ -1111,13 +1041,7 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
         .try_acquire_lock(&codex_home, "install-b", "tx-b-busy", "localize")
         .unwrap();
     let rec_locked_err = coordinator
-        .recover_pending(
-            "codex",
-            &install_a_root,
-            "tx-a-crash-shared",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("codex", &install_a_root, "tx-a-crash-shared", &stopped)
         .unwrap_err();
     assert!(
         rec_locked_err.contains("locked") || rec_locked_err.contains("install-b"),
@@ -1129,13 +1053,7 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
 
     // Once shared config lock is released, recovery succeeds cleanly.
     let outcome = coordinator
-        .recover_pending(
-            "codex",
-            &install_a_root,
-            "tx-a-crash-shared",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("codex", &install_a_root, "tx-a-crash-shared", &stopped)
         .unwrap();
     assert_eq!(outcome.final_state, TxState::RolledBack);
 
@@ -1148,7 +1066,6 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
             "tx-a-ok",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     let user_modified = fs::read_to_string(&config_path)
@@ -1219,16 +1136,16 @@ fn cross_install_crash_blocks_second_install_until_first_recovers() {
     let stopped = StaticProbe(vec![]);
 
     // 1. Install A crashes mid-COMMITTING (locks drop immediately as on OS process exit!).
-    let crash_err = coordinator
-        .execute_guarded_codex_localize(
+    let crash_err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(2), || {
+        coordinator.execute_guarded_codex_localize(
             &target_a,
             &CodexLocalizeOptions::default(),
             "tx-a-shared-crash",
             &sig,
             &stopped,
-            CrashPoint::MidCommittingAfter(2),
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert!(crash_err.contains("MidCommittingAfter"));
 
     let cfg_snapshot_after_crash = fs::read(&config_path).unwrap();
@@ -1243,7 +1160,6 @@ fn cross_install_crash_blocks_second_install_until_first_recovers() {
             "tx-b-must-block",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -1264,13 +1180,7 @@ fn cross_install_crash_blocks_second_install_until_first_recovers() {
 
     // 3. Install A recovers cleanly -> clears shared claim!
     let outcome = coordinator
-        .recover_pending(
-            "codex",
-            &install_a_root,
-            "tx-a-shared-crash",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("codex", &install_a_root, "tx-a-shared-crash", &stopped)
         .unwrap();
     assert_eq!(outcome.final_state, TxState::RolledBack);
     assert_eq!(
@@ -1286,7 +1196,6 @@ fn cross_install_crash_blocks_second_install_until_first_recovers() {
             "tx-b-after-a-recovery",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(b_res.locale_status, CodexLocaleUpdateStatus::Applied);
@@ -1524,7 +1433,6 @@ fn resolve_codex_locale_conflict_via_wal_recovers_missing_audit_on_retry() {
             "tx-loc-1",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     let user_cfg = fs::read_to_string(&config_path)
@@ -1579,7 +1487,6 @@ fn resolve_codex_locale_conflict_via_wal_recovers_missing_audit_on_retry() {
             "tx-loc-2",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(loc_again.locale_status, CodexLocaleUpdateStatus::Applied);
@@ -1633,16 +1540,16 @@ fn same_root_codex_home_crash_after_all_four_files_blocks_second_install_until_r
 
     // Crash Install A AFTER all 4 files (primary_asar, exe, codex_config, codex_locale_patch)
     // have been replaced on disk, BEFORE flipping journal to COMMITTED!
-    let crash_err = coordinator
-        .execute_guarded_codex_localize(
+    let crash_err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(4), || {
+        coordinator.execute_guarded_codex_localize(
             &target_a,
             &CodexLocalizeOptions::default(),
             "tx-a-4files-crash",
             &sig,
             &stopped,
-            CrashPoint::MidCommittingAfter(4),
         )
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert!(crash_err.contains("MidCommittingAfter"));
 
     // Verify all 4 files really were replaced on disk, including shared config.toml & locale-patch!
@@ -1667,7 +1574,6 @@ fn same_root_codex_home_crash_after_all_four_files_blocks_second_install_until_r
             "tx-b-blocked",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap_err();
     assert!(
@@ -1685,13 +1591,7 @@ fn same_root_codex_home_crash_after_all_four_files_blocks_second_install_until_r
 
     // Recover Install A -> rolls back all 4 files cleanly and clears shared claim!
     let outcome = coordinator
-        .recover_pending(
-            "codex",
-            &install_a,
-            "tx-a-4files-crash",
-            &stopped,
-            CrashPoint::None,
-        )
+        .recover_pending("codex", &install_a, "tx-a-4files-crash", &stopped)
         .unwrap();
     assert_eq!(outcome.final_state, TxState::RolledBack);
     assert_eq!(
@@ -1712,7 +1612,6 @@ fn same_root_codex_home_crash_after_all_four_files_blocks_second_install_until_r
             "tx-b-after-a-recovered",
             &sig,
             &stopped,
-            CrashPoint::None,
         )
         .unwrap();
     assert_eq!(b_ok.i18n_gate.status, I18nGateStatus::Patched);
@@ -1826,7 +1725,6 @@ fn portable_publish_target_mutated_after_rename_preserves_target_and_marker() {
                 "tx-loc-conflict",
                 &sig,
                 &stopped,
-                CrashPoint::None,
             )
             .unwrap_err();
         assert!(
