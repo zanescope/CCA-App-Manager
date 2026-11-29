@@ -2,6 +2,9 @@
 //! a remote connector that the publisher deploys and the user explicitly adds.
 use super::*;
 
+// Codex stores installed plugins by manifest version. Bump when its bundled reader or UI changes.
+pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.1";
+
 pub(crate) fn export(
     flavor: &BuildFlavor,
     client: PortalClient,
@@ -58,8 +61,13 @@ pub(crate) fn export(
         }
         PortalClient::Antigravity => return Err("此客户端没有侧栏入口"),
     };
+    let version = if client == PortalClient::Codex {
+        CODEX_PLUGIN_VERSION
+    } else {
+        env!("CARGO_PKG_VERSION")
+    };
     let mut catalog = json!({
-        "name": name, "title": portal.display_name, "client": host, "version": env!("CARGO_PKG_VERSION")
+        "name": name, "title": portal.display_name, "client": host, "version": version
     });
     if account.is_some() {
         catalog["bridgeId"] = json!(package_name(flavor, &portal.portal_id));

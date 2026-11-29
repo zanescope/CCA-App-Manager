@@ -5,7 +5,6 @@ use serde::Serialize;
 use std::{
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -85,7 +84,6 @@ pub struct PortalAccount {
     probe: Box<Probe>,
     codex: Mutex<Session>,
     claude: Mutex<Session>,
-    sidebar_hidden: AtomicBool,
 }
 
 impl PortalAccount {
@@ -101,7 +99,6 @@ impl PortalAccount {
             probe: Box::new(probe),
             codex: Mutex::default(),
             claude: Mutex::default(),
-            sidebar_hidden: AtomicBool::new(true),
         }
     }
 
@@ -109,15 +106,6 @@ impl PortalAccount {
         Self::new(policy, |url, key, kind| {
             Box::pin(workbench::probe_portal_account(url, key, kind))
         })
-    }
-
-    pub(crate) fn set_sidebar_privacy(&self, hidden: bool) {
-        self.sidebar_hidden.store(hidden, Ordering::SeqCst);
-    }
-
-    #[cfg(any(cca_client_portal, test))]
-    pub(crate) fn sidebar_hidden(&self) -> bool {
-        self.sidebar_hidden.load(Ordering::SeqCst)
     }
 
     fn status(&self, mode: PortalAccountMode) -> PortalAccountStatus {

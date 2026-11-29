@@ -14,6 +14,7 @@ mod download;
 pub mod error;
 pub mod operation_guard;
 pub mod path_guard;
+mod privacy_mode;
 pub mod process_guard;
 pub mod queries;
 pub mod redaction;
@@ -54,6 +55,7 @@ pub use operation_guard::{
     ActiveOperationSnapshot, CancelOutcome, OperationPhase, OperationProgress,
     OperationStateTracker, QuitPolicy,
 };
+pub use privacy_mode::PrivacyMode;
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
 pub use tx_engine::{
     next_tx_id, sha256_hex, AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal,

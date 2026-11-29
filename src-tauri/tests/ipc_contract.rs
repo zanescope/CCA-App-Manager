@@ -23,6 +23,8 @@ const LEGACY: &[(&str, &str)] = &[
     ("activate_client_portal_action", "client actionId"),
     ("get_client_portal_status", "client refresh"),
     ("set_portal_sidebar_privacy", "privacyMode"),
+    ("get_privacy_mode", ""),
+    ("set_privacy_mode", "privacyMode"),
     ("export_client_portal_package", "client presentation?"),
     ("get_pending_connection_import", ""),
     ("preview_connection_import", "importId apiKey?"),

@@ -19,6 +19,22 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const roots = [];
 const writeClipboard = vi.fn();
 
+test("browser preview remembers its own explicit privacy choice and masks absent or invalid values", async () => {
+  const actual = await vi.importActual("../../src/shared/ipc");
+  const key = "cca.browser-preview.privacy";
+  window.localStorage.removeItem(key);
+  try {
+    expect(actual.isTauriRuntime()).toBe(false);
+    expect(await actual.getPrivacyMode()).toBe(true);
+    await actual.setPrivacyMode(false);
+    expect(await actual.getPrivacyMode()).toBe(false);
+    window.localStorage.setItem(key, "invalid");
+    expect(await actual.getPrivacyMode()).toBe(true);
+    await actual.setPrivacyMode(true);
+    expect(await actual.getPrivacyMode()).toBe(true);
+  } finally { window.localStorage.removeItem(key); }
+});
+
 // Only IPC and the OS clipboard are substituted. React commits the component,
 // runs its effects, and applies updates on the same root for every rerender.
 async function mount(useController, initialProps, view = () => null) {

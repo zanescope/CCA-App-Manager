@@ -1,0 +1,120 @@
+//! Per-user privacy preference and the running manager's permission to show a sidebar balance.
+use crate::{ErrorCode, WorkbenchError};
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+};
+
+#[derive(PartialEq, Eq)]
+enum SidebarGate {
+    Hidden,
+    Visible,
+    // A reload must not recover an older opt-out after a save failed.
+    SaveFailed,
+}
+
+pub struct PrivacyMode {
+    path: PathBuf,
+    gate: Mutex<SidebarGate>,
+}
+
+impl PrivacyMode {
+    pub fn new(state_root: &Path) -> Self {
+        Self {
+            path: state_root.join("privacy-mode.json"),
+            gate: Mutex::new(SidebarGate::Hidden),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, SidebarGate>, WorkbenchError> {
+        self.gate
+            .lock()
+            .map_err(|_| WorkbenchError::unknown("隐私状态不可用，余额已隐藏。"))
+    }
+
+    fn saved(&self) -> io::Result<bool> {
+        // Older releases kept this choice only in memory. An absent preference can't
+        // distinguish a first install from a user who had enabled the mask.
+        match fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Ok(meta) if !meta.is_file() || fs_guard::metadata_is_link(&meta) => {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            result => result?,
+        };
+        let mut bytes = Vec::new();
+        fs::File::open(&self.path)?
+            .take(65)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    pub fn read(&self) -> Result<bool, WorkbenchError> {
+        let mut gate = self.lock()?;
+        if *gate == SidebarGate::SaveFailed {
+            return Err(WorkbenchError::precondition(
+                "请重新保存隐私设置，余额已隐藏。",
+            ));
+        }
+        *gate = SidebarGate::Hidden;
+        let hidden = self.saved().map_err(|err| {
+            let code = if err.kind() == io::ErrorKind::InvalidData {
+                ErrorCode::IntegrityMismatch
+            } else {
+                WorkbenchError::from(err).code
+            };
+            WorkbenchError::new(code, "无法读取隐私设置，余额已隐藏。")
+        })?;
+        if !hidden {
+            *gate = SidebarGate::Visible;
+        }
+        Ok(hidden)
+    }
+
+    pub fn set(&self, hidden: bool) -> Result<(), WorkbenchError> {
+        let mut gate = self.lock()?;
+        *gate = SidebarGate::SaveFailed;
+        tx_engine::write_atomic_json(&self.path, &hidden, &tx_engine::next_tx_id("privacy"))
+            .map_err(|err| {
+                WorkbenchError::new(
+                    WorkbenchError::from(err).code,
+                    "无法保存隐私设置，余额已隐藏。",
+                )
+            })?;
+        *gate = if hidden {
+            SidebarGate::Hidden
+        } else {
+            SidebarGate::Visible
+        };
+        Ok(())
+    }
+
+    pub fn reset_sidebar(&self) {
+        if let Ok(mut gate) = self.gate.lock() {
+            if *gate == SidebarGate::Visible {
+                *gate = SidebarGate::Hidden;
+            }
+        }
+    }
+
+    pub fn sidebar_hidden(&self) -> bool {
+        // Reads in flight and writes/reloads never grant a transient unmask. Check the
+        // shared user's opt-out again before projecting an amount from another instance.
+        let Ok(mut gate) = self.gate.try_lock() else {
+            return true;
+        };
+        if *gate != SidebarGate::Visible {
+            return true;
+        }
+        if matches!(self.saved(), Ok(false)) {
+            return false;
+        }
+        *gate = SidebarGate::Hidden;
+        true
+    }
+}

@@ -11,19 +11,22 @@
   let supported = false;
   let timer = null;
   let privacyId, privacyDeadline = 0, permittedUntil = 0;
-  let privacyHidden;
+  let privacyHidden, session, pendingBalance;
   let statusId, statusDeadline = 0, validUntil = 0, nextRead = 0;
 
   const now = () => performance.now();
   const visible = () => document.visibilityState === 'visible' && document.hasFocus();
   function clear(message = fallback) {
+    pendingBalance = undefined;
     output.textContent = message;
     homepage.hidden = true;
     validUntil = 0;
   }
   function conceal(message) {
+    privacyId = undefined;
     permittedUntil = 0;
     privacyHidden = undefined;
+    session = undefined;
     statusId = undefined;
     refresh.hidden = true;
     clear(message);
@@ -39,10 +42,14 @@
     nextRead = now() + statusLeaseMs;
     clear('正在读取账户状态…');
   }
+  function checkPrivacy() {
+    privacyId = request('privacy');
+    privacyDeadline = now() + privacyLeaseMs;
+    if (pendingBalance) pendingBalance.confirmation = privacyId;
+  }
   function stop() {
     if (timer !== null) window.clearInterval(timer);
     timer = null;
-    privacyId = undefined;
     nextRead = 0;
     conceal();
     focusButton.hidden = !supported;
@@ -54,8 +61,7 @@
     if (validUntil && time >= validUntil) clear();
     if (statusId !== undefined && time >= statusDeadline) { statusId = undefined; clear(); }
     if (privacyId === undefined || time >= privacyDeadline) {
-      privacyId = request('privacy');
-      privacyDeadline = time + 15000;
+      checkPrivacy();
     }
   }
   function start() {
@@ -89,28 +95,45 @@
     receive(message) {
       if (message.id === undefined || (message.id !== privacyId && message.id !== statusId)) return false;
       if (!visible()) { stop(); return true; }
-      const result = !message.error && !message.result?.isError && message.result?._meta?.['cca/portalAccount'];
+      const meta = !message.error && !message.result?.isError && message.result?._meta;
+      const result = meta?.['cca/portalAccount'];
+      const peer = meta?.['cca/portalSession'];
+      const time = now();
+      if (typeof peer !== 'string' || !peer || typeof result?.hidden !== 'boolean') {
+        conceal();
+        return true;
+      }
       if (message.id === privacyId) {
         privacyId = undefined;
-        if (typeof result?.hidden !== 'boolean') {
+        if (time >= privacyDeadline) {
           conceal();
           return true;
         }
-        const regained = now() >= permittedUntil || result.hidden !== privacyHidden;
+        const regained = time >= permittedUntil || peer !== session || result.hidden !== privacyHidden;
         if (regained) { clear(); statusId = undefined; }
+        session = peer;
         privacyHidden = result.hidden;
-        permittedUntil = now() + privacyLeaseMs;
+        permittedUntil = privacyDeadline;
         refresh.hidden = false;
-        if (statusId === undefined && (regained || now() >= nextRead)) query('read');
+        if (pendingBalance && message.id === pendingBalance.confirmation) {
+          if (!privacyHidden && time < validUntil) {
+            output.textContent = '余额 ' + currency.format(pendingBalance.amount) + (pendingBalance.low ? '（余额偏低）' : '');
+          }
+          pendingBalance = undefined;
+        } else if (pendingBalance) {
+          // This heartbeat was already in flight when the account result arrived.
+          checkPrivacy();
+        }
+        if (statusId === undefined && (regained || time >= nextRead)) query('read');
         return true;
       }
       statusId = undefined;
-      if (now() >= permittedUntil || typeof result?.hidden !== 'boolean') {
+      if (peer !== session || time >= permittedUntil || time >= statusDeadline) {
         conceal();
         return true;
       }
       clear();
-      validUntil = now() + statusLeaseMs;
+      validUntil = time + statusLeaseMs;
       nextRead = validUntil;
       if (result.mode === 'official') output.textContent = '当前使用官方订阅。';
       if (result.mode === 'invalidKey') {
@@ -120,7 +143,9 @@
       if (result.mode === 'live') {
         if (privacyHidden || result.hidden) output.textContent = '已隐藏余额。';
         else if (Number.isFinite(result.balanceCny)) {
-          output.textContent = '余额 ' + currency.format(result.balanceCny) + (result.lowBalance ? '（余额偏低）' : '');
+          // Only a heartbeat sent after this result arrived may publish its amount.
+          pendingBalance = { amount: result.balanceCny, low: result.lowBalance };
+          if (privacyId === undefined) checkPrivacy();
         }
       }
       return true;

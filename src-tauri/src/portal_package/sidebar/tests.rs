@@ -47,6 +47,11 @@ fn sidebar_packages_have_distinct_identities_transports_and_explicit_global_entr
         let manifest = json_file(&root.join(".codex-plugin/plugin.json"));
         assert!(manifest["name"].as_str().unwrap().ends_with("-sidebar"));
         assert_eq!(manifest["name"], market["name"]);
+        assert_eq!(manifest["version"], CODEX_PLUGIN_VERSION);
+        assert_eq!(
+            json_file(&root.join("server/catalog.json"))["version"],
+            manifest["version"]
+        );
         assert_eq!(manifest["requires_local_executor"], true);
         assert!(root.join("skills/cca-portal/SKILL.md").is_file());
         let servers = json_file(&root.join(manifest["mcpServers"].as_str().unwrap()));

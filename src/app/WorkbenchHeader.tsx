@@ -2,13 +2,12 @@ import { useFlavor } from "./FlavorContext";
 import { BusyButton } from "../shared/BusyButton";
 
 interface WorkbenchHeaderProps {
-  privacyMode: boolean;
+  privacy: { hidden: boolean; label: string; disabled: boolean; onClick: () => void };
   scanning: boolean;
-  onTogglePrivacy: () => void;
   onRescan: () => Promise<void>;
 }
 
-export function WorkbenchHeader({ privacyMode, scanning, onTogglePrivacy, onRescan }: WorkbenchHeaderProps) {
+export function WorkbenchHeader({ privacy, scanning, onRescan }: WorkbenchHeaderProps) {
   const branding = useFlavor().flavor?.branding;
   return (
     <header className="topbar">
@@ -24,10 +23,11 @@ export function WorkbenchHeader({ privacyMode, scanning, onTogglePrivacy, onResc
       </div>
       <div className="topbar-actions">
         <button
-          className={`btn ${privacyMode ? "btn-privacy-on" : ""}`}
-          onClick={onTogglePrivacy}
+          className={`btn ${privacy.hidden ? "btn-privacy-on" : ""}`}
+          disabled={privacy.disabled}
+          onClick={privacy.onClick}
         >
-          {privacyMode ? "隐私模式：已开启" : "隐私模式：已关闭"}
+          {privacy.label}
         </button>
         <BusyButton className="btn btn-primary" busyKey="manual-scan" onAction={onRescan} disabled={scanning}>
           {scanning ? "正在扫描…" : "重新扫描本机"}

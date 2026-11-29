@@ -14,7 +14,7 @@ import { maskSensitive } from "../shared/privacy";
 import type { PendingConnectionImport, PortalClient } from "../shared/ipc";
 import { useWorkbench } from "./useWorkbench";
 import { useConnectionImport } from "./useConnectionImport";
-import { useSidebarPrivacy } from "./useSidebarPrivacy";
+import { usePrivacyMode } from "./usePrivacyMode";
 import { WorkbenchHeader } from "./WorkbenchHeader";
 import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
 
@@ -64,26 +64,20 @@ function Workbench() {
     if (next !== "portal") setPortalEntry(null);
     setTab(next);
   }
-  const [privacyMode, setPrivacyMode] = useState(false);
-  const sidebarPrivacyFailed = useSidebarPrivacy(
-    Boolean(portal?.statusEnabled && portal.clients.codex && portal.presentations?.codex === "sidebar"),
-    privacyMode,
-  );
+  const privacy = usePrivacyMode();
+  const privacyMode = privacy.hidden;
   const { notifications, dismissNotice, audit, lifecycle, localization, verification } = useWorkbench(privacyMode);
   const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
 
   return (
     <div className="app-shell" style={accentStyle(branding?.themeAccent)}>
       <WorkbenchHeader
-        privacyMode={privacyMode}
+        privacy={privacy}
         scanning={lifecycle.scanning}
-        onTogglePrivacy={() => setPrivacyMode((value) => !value)}
         onRescan={() => lifecycle.refreshAll(true)}
       />
       <WorkbenchNavigation tab={tab} setTab={navigate} auditCount={audit.auditLogs.length} portalLabel={portalClients.length ? portal?.displayName : undefined} />
-      {sidebarPrivacyFailed && <p className="banner" data-level="warning" role="alert">
-        Codex 侧栏尚未同步隐私设置，正在重试。
-      </p>}
+      {privacy.notice && <p className="banner" data-level="warning" role="alert">{privacy.notice}</p>}
 
       <OperationProgressBar />
       <ConfigHealthBanner

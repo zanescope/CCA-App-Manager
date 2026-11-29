@@ -11,8 +11,9 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line =
     const request = JSON.parse(line);
     response = dispatch(request);
     if (response?.result && request.method === 'tools/call' && account && request.params.name === account.tool.name) {
-      account.read(catalog.bridgeId, account.intent(request.params.arguments)).then(projection => {
-        response.result._meta = { ...response.result._meta, 'cca/portalAccount': projection };
+      account.read(catalog.bridgeId, account.intent(request.params.arguments)).then(reply => {
+        response.result._meta = { ...response.result._meta, 'cca/portalAccount': reply?.value ?? null,
+          'cca/portalSession': reply?.session ?? null };
         write(response);
       });
       return;

@@ -216,8 +216,7 @@ pub(crate) fn start<R: Runtime>(app: &AppHandle<R>) -> Option<Bridge> {
         },
         move || {
             privacy_app
-                .state::<ConnectionIpcState>()
-                .account
+                .state::<workbench::PrivacyMode>()
                 .sidebar_hidden()
         },
     ));

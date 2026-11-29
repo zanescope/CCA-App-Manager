@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import React, { act, StrictMode } from "react";
+import React, { act, Profiler, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "../../src/app/App";
 import { useWorkbench } from "../../src/app/useWorkbench";
@@ -23,8 +23,8 @@ const button = name => [...element.querySelectorAll("button")].find(b => b.textC
 const password = () => element.querySelector('input[type="password"]');
 const external = () => element.querySelector('[aria-label="外部连接请求"]');
 const diff = () => element.querySelector('[aria-label="变更预览"]');
-async function render() {
-  await act(async () => root.render(<StrictMode><BusyProvider><App /></BusyProvider></StrictMode>));
+async function render(onCommit = () => {}) {
+  await act(async () => root.render(<StrictMode><Profiler id="workbench" onRender={onCommit}><BusyProvider><App /></BusyProvider></Profiler></StrictMode>));
 }
 async function click(name) {
   const target = button(name);
@@ -51,6 +51,8 @@ beforeEach(() => {
     audit: { auditLogs: [], refreshAuditLogs: refreshAudit },
   });
   ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getPrivacyMode.mockResolvedValue(false);
+  ipc.setPrivacyMode.mockResolvedValue();
   ipc.listenOperationProgress.mockResolvedValue(() => {});
   ipc.getOperationSnapshot.mockResolvedValue({ busy: false });
   ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: false, allowedEndpointHosts: [host], presets: [] });
@@ -449,45 +451,116 @@ test("a requested native menu can be exported independently of a sidebar", async
 
 const monitoredPortal = { ...portal, statusEnabled: true };
 
-test("only the enabled local Codex sidebar receives the manager privacy setting in order", async () => {
-  const pending = Promise.withResolvers();
-  ipc.setPortalSidebarPrivacy.mockReturnValueOnce(pending.promise).mockResolvedValue();
-  ipc.getBuildFlavor.mockResolvedValue({
-    ...locked, clientPortal: { ...monitoredPortal, presentations: { codex: "sidebar" } },
-  });
+test("a saved hide survives remount without committing an amount or low-balance text before or after restore", async () => {
+  let saved = false;
+  ipc.getPrivacyMode.mockImplementation(async () => saved);
+  ipc.setPrivacyMode.mockImplementation(async hidden => { saved = hidden; });
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
+  ipc.getClientPortalStatus.mockResolvedValue({ mode: "live", balanceCny: 4.25, lowBalance: true, homepageLabel: null });
   await render();
-  expect(ipc.setPortalSidebarPrivacy.mock.calls).toEqual([[false]]);
   await click("隐私模式：已关闭");
+  expect(saved).toBe(true);
+  await act(async () => root.render(null));
+
+  const restore = Promise.withResolvers();
+  ipc.getPrivacyMode.mockReturnValueOnce(restore.promise);
+  latest = statusLink("codex", "restarted-status");
+  const frames = [];
+  await render(() => frames.push(element.textContent));
+  expect(button("正在读取隐私设置…").disabled).toBe(true);
+  expect(portalStatus().textContent).toContain("余额已隐藏");
+  await act(async () => restore.resolve(saved));
   expect(button("隐私模式：已开启")).toBeTruthy();
-  expect(ipc.setPortalSidebarPrivacy.mock.calls).toEqual([[false]]);
-  await act(async () => pending.resolve());
-  expect(ipc.setPortalSidebarPrivacy.mock.calls).toEqual([[false], [true]]);
+  expect(frames.join("\n")).not.toMatch(/4\.25|余额较低/);
+  expect(ipc.setPrivacyMode.mock.calls).toEqual([[true]]);
+
+  await click("隐私模式：已开启");
+  expect(portalStatus().textContent).toContain("4.25");
+  expect(saved).toBe(false);
+  await act(async () => root.render(null));
+  await render();
+  expect(button("隐私模式：已关闭")).toBeTruthy();
+  expect(ipc.setPrivacyMode.mock.calls).toEqual([[true], [false]]);
 });
 
-test("a failed sidebar privacy sync retries without rendering the native error", async () => {
+test("an unavailable preference stays masked and may be repaired with an explicit hide", async () => {
   vi.useFakeTimers();
   try {
-    ipc.getBuildFlavor.mockResolvedValue({
-      ...locked, clientPortal: { ...monitoredPortal, presentations: { codex: "sidebar" } },
-    });
-    ipc.setPortalSidebarPrivacy.mockResolvedValueOnce().mockRejectedValueOnce(new Error(apiKey)).mockResolvedValue();
+    ipc.getPrivacyMode.mockRejectedValueOnce(new Error(apiKey)).mockResolvedValueOnce(undefined);
     await render();
-    await click("隐私模式：已关闭");
-    expect(element.textContent).toContain("Codex 侧栏尚未同步隐私设置");
+    expect(element.textContent).toContain("无法读取隐私设置");
     expect(element.textContent).not.toContain(apiKey);
     await act(async () => vi.advanceTimersByTimeAsync(2000));
-    expect(ipc.setPortalSidebarPrivacy.mock.calls).toEqual([[false], [true], [true]]);
-    expect(element.textContent).not.toContain("尚未同步");
+    expect(ipc.getPrivacyMode).toHaveBeenCalledTimes(2);
+    expect(ipc.setPrivacyMode).not.toHaveBeenCalled();
+    expect(useWorkbench.mock.calls.every(([hidden]) => hidden)).toBe(true);
+    await click("保存为开启");
+    expect(ipc.setPrivacyMode.mock.calls).toEqual([[true]]);
+    expect(button("隐私模式：已开启")).toBeTruthy();
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(ipc.getPrivacyMode).toHaveBeenCalledTimes(2);
   } finally { vi.useRealTimers(); }
 });
 
-test("a remote Claude sidebar alone never publishes manager privacy state", async () => {
-  ipc.getBuildFlavor.mockResolvedValue({
-    ...locked, clientPortal: { ...monitoredPortal, presentations: { claude: "sidebar" } },
-  });
-  await render();
+test("a pending reveal stays masked on every commit and cannot enqueue another choice before acknowledgement", async () => {
+  const reveal = Promise.withResolvers();
+  ipc.getPrivacyMode.mockResolvedValue(true);
+  ipc.setPrivacyMode.mockReturnValueOnce(reveal.promise).mockResolvedValue();
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
+  ipc.getClientPortalStatus.mockResolvedValue({ mode: "live", balanceCny: 4.25, lowBalance: true, homepageLabel: null });
+  latest = statusLink("codex", "pending-reveal");
+  const frames = [];
+  await render(() => frames.push(element.textContent));
+  await click("隐私模式：已开启");
+  expect(button("正在保存隐私设置…").disabled).toBe(true);
+  await click("正在保存隐私设置…");
+  expect(ipc.setPrivacyMode.mock.calls).toEqual([[false]]);
+  expect(frames.join("\n")).not.toMatch(/4\.25|余额较低/);
+  await act(async () => reveal.resolve());
+  expect(portalStatus().textContent).toContain("4.25");
   await click("隐私模式：已关闭");
-  expect(ipc.setPortalSidebarPrivacy).not.toHaveBeenCalled();
+  expect(ipc.setPrivacyMode.mock.calls).toEqual([[false], [true]]);
+  expect(button("隐私模式：已开启")).toBeTruthy();
+  expect(portalStatus().textContent).toContain("余额已隐藏");
+});
+
+test("a failed write keeps sensitive content hidden; only hiding is retried automatically", async () => {
+  vi.useFakeTimers();
+  try {
+    ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
+    ipc.getClientPortalStatus.mockResolvedValue({ mode: "live", balanceCny: 4.25, lowBalance: true, homepageLabel: null });
+    latest = statusLink("codex", "save-failure");
+    await render();
+    expect(portalStatus().textContent).toContain("4.25");
+    ipc.setPrivacyMode.mockRejectedValueOnce(new Error(apiKey));
+    await click("隐私模式：已关闭");
+    expect(element.textContent).toContain("隐私设置尚未保存");
+    expect(element.textContent).not.toMatch(/4\.25|余额较低/);
+    expect(element.textContent).not.toContain(apiKey);
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(ipc.setPrivacyMode.mock.calls).toEqual([[true], [true]]);
+    ipc.setPrivacyMode.mockRejectedValueOnce(new Error(apiKey));
+    await click("隐私模式：已开启");
+    await act(async () => vi.advanceTimersByTimeAsync(4000));
+    expect(ipc.setPrivacyMode.mock.calls).toEqual([[true], [true], [false]]);
+    expect(portalStatus().textContent).toContain("余额已隐藏");
+    await click("重试关闭隐私模式");
+    expect(portalStatus().textContent).toContain("4.25");
+  } finally { vi.useRealTimers(); }
+});
+
+test.each([
+  ["community", { ...locked, flavorId: "community", clientPortal: null }],
+  ["remote Claude only", { ...locked, clientPortal: { ...monitoredPortal, presentations: { claude: "sidebar" } } }],
+])("%s restores and saves the local privacy preference independently of the Codex sidebar", async (_, flavor) => {
+  ipc.getBuildFlavor.mockResolvedValue(flavor);
+  ipc.getPrivacyMode.mockResolvedValue(true);
+  await render();
+  expect(button("隐私模式：已开启")).toBeTruthy();
+  expect(ipc.setPrivacyMode).not.toHaveBeenCalled();
+  await click("隐私模式：已开启");
+  expect(ipc.setPrivacyMode.mock.calls).toEqual([[false]]);
+  expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
 });
 const directStatus = { mode: "direct", balanceCny: null, lowBalance: false, homepageLabel: null };
 const invalidStatus = { ...directStatus, mode: "invalidKey", homepageLabel: "访问官网首页" };

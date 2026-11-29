@@ -645,12 +645,31 @@ pub(crate) async fn read_portal_account<R: tauri::Runtime>(
         .await)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+pub fn get_privacy_mode(privacy: State<'_, workbench::PrivacyMode>) -> IpcResult<bool> {
+    privacy.read().map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn set_privacy_mode(
+    privacy_mode: bool,
+    privacy: State<'_, workbench::PrivacyMode>,
+) -> IpcResult<()> {
+    privacy.set(privacy_mode).map_err(Into::into)
+}
+
+// Older renderers push a session flag at startup. They do not have permission
+// to replace a newer user's persisted preference with their default false.
+#[tauri::command(async)]
 pub fn set_portal_sidebar_privacy(
     privacy_mode: bool,
-    connections: State<'_, ConnectionIpcState>,
+    privacy: State<'_, workbench::PrivacyMode>,
 ) -> IpcResult<()> {
-    connections.account.set_sidebar_privacy(privacy_mode);
+    if privacy_mode {
+        privacy.reset_sidebar();
+    } else {
+        privacy.read()?;
+    }
     Ok(())
 }
 

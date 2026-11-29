@@ -62,8 +62,19 @@ export function getClientPortalStatus(client: PortalClient, refresh: boolean) {
   return invokeCommand("get_client_portal_status", { client, refresh });
 }
 
-export async function setPortalSidebarPrivacy(privacyMode: boolean): Promise<void> {
-  await invokeCommand("set_portal_sidebar_privacy", { privacyMode });
+const previewPrivacyKey = "cca.browser-preview.privacy";
+
+export async function getPrivacyMode(): Promise<boolean> {
+  if (!isTauriRuntime()) return window.localStorage.getItem(previewPrivacyKey) !== "false";
+  return invokeCommand("get_privacy_mode");
+}
+
+export async function setPrivacyMode(privacyMode: boolean): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.localStorage.setItem(previewPrivacyKey, String(privacyMode));
+    return;
+  }
+  await invokeCommand("set_privacy_mode", { privacyMode });
 }
 
 export function exportClientPortalPackage(client: PortalClient, presentation?: PortalPresentation): Promise<string> {

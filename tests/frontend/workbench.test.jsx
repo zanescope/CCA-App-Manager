@@ -42,7 +42,8 @@ test("buttons share an in-flight key across unmount, allow unrelated actions, an
 });
 
 test("header reads the neutral default and the supplied distribution identity", async () => {
-  const header = <WorkbenchHeader privacyMode={false} scanning={false} onRescan={async () => {}} onTogglePrivacy={() => {}} />;
+  const header = <WorkbenchHeader privacy={{ hidden: false, label: "隐私模式：已关闭", disabled: false, onClick: () => {} }}
+    scanning={false} onRescan={async () => {}} />;
   await act(async () => root.render(header));
   expect(container.querySelector("h1").textContent).toContain("CCA-App-Manager");
   ipc.isTauriRuntime.mockReturnValue(true);

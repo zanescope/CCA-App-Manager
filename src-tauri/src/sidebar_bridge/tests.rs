@@ -35,12 +35,74 @@ fn signed(prefix: &str) -> String {
     format!("{prefix} {}\n", hex::encode(mac.as_ref()))
 }
 
+async fn assert_signed_privacy_and_balance(preference: &workbench::PrivacyMode, hidden: bool) {
+    let service = Service::new(
+        SECRET,
+        |_| async { Some(live()) },
+        || preference.sidebar_hidden(),
+    );
+    for operation in ["PRIVACY", "READ"] {
+        let (mut client, peer) = tokio::io::duplex(512);
+        client
+            .write_all(signed(&format!("CCA-ACCOUNT/1 {operation} {NONCE}")).as_bytes())
+            .await
+            .unwrap();
+        service.handle(peer).await.unwrap();
+        let line = BufReader::new(client)
+            .lines()
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap();
+        let payload = response(&line, NONCE);
+        assert_eq!(payload["hidden"], hidden);
+        if operation == "READ" {
+            assert_eq!(payload["mode"], "live");
+            assert_eq!(payload["balanceCny"].as_f64(), (!hidden).then_some(3.25));
+            assert_eq!(payload["lowBalance"], !hidden);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fresh_process_masks_live_replies_until_it_restores_the_saved_preference() {
+    const STATE: &str = "CCA_TEST_SIDEBAR_PRIVACY_RESTART_ROOT";
+    const EXPECTED: &str = "CCA_TEST_SIDEBAR_PRIVACY_RESTART_HIDDEN";
+    if let Some(root) = std::env::var_os(STATE) {
+        let persisted: bool = std::env::var(EXPECTED).unwrap().parse().unwrap();
+        let preference = workbench::PrivacyMode::new(std::path::Path::new(&root));
+        // The bridge can answer before the main window has mounted, including on a reload.
+        assert_signed_privacy_and_balance(&preference, true).await;
+        assert_eq!(preference.read().unwrap(), persisted);
+        assert_signed_privacy_and_balance(&preference, persisted).await;
+        preference.reset_sidebar();
+        assert_signed_privacy_and_balance(&preference, true).await;
+        assert_eq!(preference.read().unwrap(), persisted);
+        assert_signed_privacy_and_balance(&preference, persisted).await;
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let preference = workbench::PrivacyMode::new(root.path());
+    for hidden in [true, false] {
+        preference.set(hidden).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sidebar_bridge::tests::fresh_process_masks_live_replies_until_it_restores_the_saved_preference"])
+            .env(STATE, root.path())
+            .env(EXPECTED, hidden.to_string())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
 #[tokio::test]
 async fn amounts_and_homepage_are_a_typed_projection_without_labels_or_urls() {
-    let account = crate::portal_account::PortalAccount::system(Default::default());
-    assert!(account.sidebar_hidden());
-    account.set_sidebar_privacy(false);
-    assert!(!account.sidebar_hidden());
     let public = serde_json::to_value(Projection::new(&live(), false)).unwrap();
     assert_eq!(
         public,
@@ -315,10 +377,15 @@ async fn production_node_reader_authenticates_local_socket_and_rejects_wrong_fla
         })
     }).await.unwrap();
     server.abort();
+    assert_eq!(values[0][0]["value"], serde_json::json!({"hidden":false}));
     assert_eq!(
-        values[0],
-        serde_json::json!([{"hidden":false},{"mode":"live","balanceCny":3.25,"lowBalance":true,"hidden":false,"homepageAvailable":false}])
+        values[0][1]["value"],
+        serde_json::json!({"mode":"live","balanceCny":3.25,"lowBalance":true,"hidden":false,"homepageAvailable":false})
     );
+    let session = values[0][0]["session"].as_str().unwrap();
+    assert_eq!(session.len(), 64);
+    assert_ne!(session, instance);
+    assert_eq!(values[0][1]["session"], session);
     assert_eq!(values[1], serde_json::json!([null, null]));
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }

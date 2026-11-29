@@ -159,7 +159,12 @@ async function read(id, operation) {
   active[slot] = true;
   try {
     const peer = await rendezvous(id);
-    return peer ? await query(peer, operation) : null;
+    if (!peer) return null;
+    const value = await query(peer, operation);
+    if (!value) return null;
+    // The view compares replies from the same manager without receiving its pairing secret.
+    const session = createHmac('sha256', peer.instance).update('cca/sidebar-view/1').digest('hex');
+    return { value, session };
   } catch { return null; }
   finally { active[slot] = false; }
 }

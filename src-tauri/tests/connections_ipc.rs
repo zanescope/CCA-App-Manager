@@ -30,6 +30,8 @@ mod localization_portal_cases;
 mod portal_account_cases;
 #[path = "support/portal_cases.rs"]
 mod portal_cases;
+#[path = "support/privacy_mode_cases.rs"]
+mod privacy_mode_cases;
 
 const KEY: &str = "fixture-Tab3-private-api-key";
 const OAUTH: &str = "fixture-Tab3-private-oauth";

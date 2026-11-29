@@ -230,6 +230,7 @@ export interface IpcCommands {
   get_connection_status: { args: { client: ConnectionClient }; result: ConnectionStatus };
   get_operation_snapshot: { args: Record<string, never>; result: ActiveOperationSnapshot };
   get_pending_connection_import: { args: Record<string, never>; result: PendingConnectionImport | null };
+  get_privacy_mode: { args: Record<string, never>; result: boolean };
   import_local_codex_archive: { args: { archivePath: string; destRoot?: string | null; expectedSha256?: string | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; locale?: string | null }; result: CodexArchiveInstallResult };
   inspect_asar_summary: { args: { asarPath: string }; result: AsarSummary };
   launch_codex_portable: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
@@ -253,5 +254,6 @@ export interface IpcCommands {
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };
+  set_privacy_mode: { args: { privacyMode: boolean }; result: null };
   verify_endpoint_models: { args: { baseUrl: string; apiKey: string; protocol: string; allowSameOriginRedirects?: boolean | null }; result: ModelsCheckReport };
 }

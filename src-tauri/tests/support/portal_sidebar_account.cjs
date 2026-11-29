@@ -21,6 +21,7 @@ function view() {
   assert.match(manager, /^cca:\/\/portal\?.*&app=codex&action=account_status$/);
   const calls = [], elements = new Map(), events = {}, intervals = new Map();
   let time = 100, focus = false;
+  let forbidAmount = 'startup';
   const parent = { postMessage: message => calls.push(message) };
   const window = { parent, focus() { focus = true; events.focus(); }, addEventListener: (type, cb) => events[type] = cb,
     setInterval: cb => { intervals.set(1, cb); return 1; }, clearInterval: id => intervals.delete(id) };
@@ -28,20 +29,44 @@ function view() {
     addEventListener: (type, cb) => events[type] = cb,
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, { hidden: true, dataset: { manager }, addEventListener(type, cb) { this[type] = cb; } });
+      if (id === 'account-status' && !Object.hasOwn(elements.get(id), 'textContent')) {
+        let text = '';
+        Object.defineProperty(elements.get(id), 'textContent', {
+          get() { return text; },
+          set(value) {
+            // Observe each write, including an amount erased within the same message handler.
+            if (forbidAmount) assert.doesNotMatch(value, /[¥￥]\s*[\d,]|余额偏低/, forbidAmount);
+            text = value;
+          },
+        });
+      }
       return elements.get(id);
     } };
   runInNewContext(page.match(/<script>([\s\S]*?)<\/script>/)[1], { window, document, performance: { now: () => time } });
   const output = elements.get('account-status'), button = elements.get('account-home'), refresh = elements.get('account-refresh');
   const deliver = (id, result, source = parent) => events.message({ source, data: { jsonrpc: '2.0', id, result } });
   const last = intent => { const call = calls.at(-1); assert.equal(call.params.arguments?.intent, intent); return call.id; };
-  const reply = (id, value) => deliver(id, { content: [], _meta: { [key]: value } });
+  const reply = (id, value, session = 'manager A') => deliver(id, {
+    content: [], _meta: { [key]: value, 'cca/portalSession': value && session },
+  });
   const pulse = delay => { time += delay; intervals.get(1)(); return last('privacy'); };
   const initialize = { protocolVersion: '2026-01-26', hostCapabilities: { serverTools: {} } };
   deliver(1, initialize, {}); assert.equal(calls.length, 1);
   deliver(1, initialize); assert.equal(intervals.size, 0);
   const focusButton = elements.get('account-focus');
   assert.equal(focusButton.hidden, false); focusButton.click(); assert.equal(focusButton.hidden, true);
-  reply(last('privacy'), { hidden: false }); reply(last('read'), live);
+  reply(last('privacy'), { hidden: true }); reply(last('read'), live);
+  assert.match(output.textContent, /已隐藏/);
+  reply(pulse(1000), { hidden: false });
+  const firstRead = last('read'), earlyHeartbeat = pulse(1000);
+  reply(firstRead, live);
+  reply(earlyHeartbeat, { hidden: false });
+  // Neither the account response nor a heartbeat sent before it arrived can release money.
+  reply(last('privacy'), { hidden: true }); reply(last('read'), { ...live, hidden: true });
+  assert.match(output.textContent, /已隐藏/);
+  reply(pulse(1000), { hidden: false }); reply(last('read'), live);
+  forbidAmount = '';
+  reply(last('privacy'), { hidden: false });
   assert.match(output.textContent, /73.25.*余额偏低/); assert.equal(button.hidden, true);
   refresh.click(); reply(last('refresh'), invalid); assert.equal(button.hidden, false);
   button.click(); assert.equal(calls.at(-1).params.url, manager);
@@ -56,6 +81,7 @@ function view() {
   focus = false; events.blur(); assert.equal(intervals.size, 0);
   reply(delayed, invalid); assert.equal(button.hidden, true); assert.doesNotMatch(output.textContent, /失效/);
   focus = true; events.focus(); reply(last('privacy'), { hidden: false }); reply(last('read'), live);
+  reply(last('privacy'), { hidden: false });
   const stale = pulse(4000); assert.doesNotMatch(output.textContent, /73/);
   reply(stale, { hidden: false }); reply(last('read'), invalid);
   reply(pulse(1000), null); assert.equal(button.hidden, true); assert.match(output.textContent, /管理器/);
@@ -69,6 +95,39 @@ function view() {
   // the privacy and status leases, even while the same panel stays focused.
   for (let i = 0; i < 20; i++) reply(pulse(1000), { hidden: true });
   assert.equal(button.hidden, true); reply(last('read'), direct);
+  forbidAmount = 'disconnect and reconnect';
+  reply(pulse(1000), { hidden: false }); reply(last('read'), live);
+  const disconnected = last('privacy');
+  reply(disconnected, null);
+  reply(pulse(1000), { hidden: false });
+  const staleRead = last('read');
+  reply(disconnected, { hidden: false }); // Already disconnected when this old reply arrived.
+  reply(pulse(1000), { hidden: true }, 'manager B');
+  const maskedRead = last('read');
+  reply(staleRead, live); reply(maskedRead, { ...live, hidden: true }, 'manager B');
+  assert.match(output.textContent, /已隐藏/);
+
+  // A fast manager restart need not yield a null heartbeat. Two unmasked peers still
+  // cannot authorize each other's pending balance, even if the old value is valid.
+  reply(pulse(1000), { hidden: false }, 'manager B');
+  reply(last('read'), live, 'manager B');
+  reply(last('privacy'), { hidden: false }, 'manager C');
+  const cRead = last('read');
+  reply(cRead, live, 'manager B'); // An account reply from a superseded pairing.
+  assert.match(output.textContent, /管理器/);
+  const expired = pulse(1000); time += 4000; // timer throttled while the reply is in flight
+  const beforeExpired = calls.length;
+  reply(expired, { hidden: false }, 'manager C');
+  assert.equal(calls.length, beforeExpired);
+  reply(pulse(1000), { hidden: false }, 'manager C');
+  const confirmed = { ...live, balanceCny: 98.50, lowBalance: false };
+  reply(last('read'), confirmed, 'manager C');
+  const confirmation = last('privacy');
+  time += 4000; reply(confirmation, { hidden: false }, 'manager C');
+  assert.match(output.textContent, /管理器/);
+  reply(pulse(1000), { hidden: false }, 'manager C'); reply(last('read'), confirmed, 'manager C');
+  forbidAmount = ''; reply(last('privacy'), { hidden: false }, 'manager C');
+  assert.match(output.textContent, /98.50/);
   document.visibilityState = 'hidden'; events.visibilitychange(); assert.equal(intervals.size, 0);
   const claudeView = fs.readFileSync(join(claude, 'view.html'), 'utf8');
   assert.match(claudeView, /app=claude&amp;action=account_status/);
@@ -148,11 +207,21 @@ async function stdio() {
     return response;
   }
   const account = args => ({ name: 'read_account_status', arguments: args });
+  let verifiedSession;
   async function read(intent, modern = true) {
     const { result } = await rpc('tools/call', account({ intent }), modern);
     assert.deepEqual(result.content, []);
     for (const field of ['structuredContent', 'ttlMs', 'cacheScope']) assert.ok(!(field in result));
-    return result._meta[key];
+    const value = result._meta[key];
+    const session = result._meta['cca/portalSession'];
+    if (value === null) {
+      assert.equal(session, null);
+    } else {
+      assert.match(session, /^[0-9a-f]{64}$/);
+      if (verifiedSession) assert.equal(session, verifiedSession);
+      verifiedSession = session;
+    }
+    return value;
   }
   try {
     const listing = (await rpc('tools/list')).result.tools;

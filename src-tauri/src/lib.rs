@@ -72,7 +72,9 @@ pub fn configure_with_connections<R: tauri::Runtime>(
     state: AppState,
     connections: connections::ConnectionIpcState,
 ) -> tauri::Builder<R> {
+    let privacy = workbench::PrivacyMode::new(state.coordinator.shared_state.base_dir());
     builder
+        .manage(privacy)
         .manage(state)
         .manage(connections)
         .setup(|app| {
@@ -133,6 +135,8 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::activate_client_portal_action,
             commands::get_client_portal_status,
             commands::set_portal_sidebar_privacy,
+            commands::get_privacy_mode,
+            commands::set_privacy_mode,
             commands::export_client_portal_package,
             commands::get_connection_status,
             commands::preview_connection_switch,
@@ -155,9 +159,7 @@ pub fn run() {
     #[cfg(cca_client_portal)]
     let builder = builder.on_page_load(|view, payload| {
         if view.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
-            view.state::<connections::ConnectionIpcState>()
-                .account
-                .set_sidebar_privacy(true);
+            view.state::<workbench::PrivacyMode>().reset_sidebar();
         }
     });
     let app = configure_with_connections(builder, state, connections)
@@ -173,10 +175,7 @@ pub fn run() {
                 event: tauri::WindowEvent::Destroyed,
                 ..
             } if label == "main" => {
-                app_handle
-                    .state::<connections::ConnectionIpcState>()
-                    .account
-                    .set_sidebar_privacy(true);
+                app_handle.state::<workbench::PrivacyMode>().reset_sidebar();
             }
             tauri::RunEvent::Exit => {
                 sidebar.take();

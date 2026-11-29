@@ -130,8 +130,13 @@ fn static_files(
             put_json(&mut files, ".agents/plugins/marketplace.json", &marketplace);
             files.insert("README.md".into(),
                 format!("将此目录保存在本机。打开此目录的终端，运行 `codex plugin marketplace add .`。在 Codex 的插件目录选择本地市场并安装，进入插件后选择服务链接提示。\n\n可在已安装插件中卸载，再运行 `codex plugin marketplace remove {name}` 移除这个本地市场。\n").into_bytes());
+            let version = if codex_sidebar {
+                sidebar::CODEX_PLUGIN_VERSION
+            } else {
+                env!("CARGO_PKG_VERSION")
+            };
             let mut manifest = json!({
-                "name":name, "version": env!("CARGO_PKG_VERSION"), "description": DESCRIPTION,
+                "name":name, "version": version, "description": DESCRIPTION,
                 "author": { "name": flavor.branding.app_name }, "skills": "./skills/",
                 "interface": { "displayName": title, "shortDescription": DESCRIPTION,
                                "defaultPrompt": [PROMPT] }
