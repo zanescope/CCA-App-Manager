@@ -16,6 +16,11 @@ const hostEntries = {
   antigravity: { name: "Antigravity IDE 右侧状态栏", install: "在 Antigravity IDE 的扩展视图选择「从 VSIX 安装」。启用后在右侧状态栏打开入口，可在扩展视图禁用或卸载。" },
 };
 
+const macServices = {
+  name: "macOS「服务」菜单",
+  install: "解压 ZIP，将包内 .workflow 放入 Mac 的 ~/Library/Services。回到目标客户端，在应用菜单的「服务」中选择切回官方订阅，再在管理器预览并确认。移除此工作流即可卸载。需要匹配发行版已注册 cca://。",
+};
+
 function availableAction(action: PortalAction, client: PortalClient) {
   return action.kind === "open_url" || (action.kind === "manager_deep_link" && client !== "antigravity");
 }
@@ -46,6 +51,15 @@ export function ClientPortalPage({ portal, available, privacyMode, onSwitchQueue
     const filename = presentation ? await exportClientPortalPackage(client, presentation) : await exportClientPortalPackage(client);
     setSaved(filename);
   }
+  const requested = portal.requestedHostPlacements ?? [];
+  const menuAvailable = client === "codex" ? requested.includes("codexNativeMenu")
+    : client === "claude" && requested.includes("claudeNativeMenu");
+  const hostPresentation = portal.presentations?.[client];
+  const selected = presentation === "macServicesMenu" ? macServices : presentation ? hostEntries[client] : clients[client];
+  const notices: string[] = [];
+  if (menuAvailable) notices.push("可导出 macOS 服务。Windows 原生应用菜单尚未接入。");
+  if (client === "claude" && requested.includes("claudeTray")) notices.push("Claude 现有系统托盘尚未接入。");
+  if (client === "antigravity" && requested.includes("antigravityDesktopStatusBar")) notices.push("独立 Antigravity Desktop 的状态栏尚未接入。");
   const actions = portal.actions.filter(action => availableAction(action, client));
   return <section className="card client-portal" aria-labelledby="portal-title">
     <header className="card-header">
@@ -57,7 +71,7 @@ export function ClientPortalPage({ portal, available, privacyMode, onSwitchQueue
         <label htmlFor="portal-client">目标客户端</label>
         <select id="portal-client" value={client} disabled={working}
           onChange={event => { setClient(event.target.value as PortalClient); setPresentation(""); setSaved(""); setFailed(false); }}>
-          {available.map(id => <option value={id} key={id}>{clients[id].name}</option>)}
+          {available.map(id => <option value={id} key={id}>{id === "antigravity" && portal.presentations?.antigravity === "ideStatusBar" ? "Antigravity（Desktop / IDE）" : clients[id].name}</option>)}
         </select>
       </div>
     </header>
@@ -74,16 +88,18 @@ export function ClientPortalPage({ portal, available, privacyMode, onSwitchQueue
       </div>)}
     </div>}
     <div className="portal-install">
-      <h3>{presentation ? hostEntries[client].name : `在 ${clients[client].name} 中添加入口`}</h3>
-      {portal.presentations?.[client] && <div className="field">
+      <h3>{presentation ? selected.name : `在 ${clients[client].name} 中添加入口`}</h3>
+      {(hostPresentation || menuAvailable) && <div className="field">
         <label htmlFor="portal-presentation">安装包类型</label>
         <select id="portal-presentation" value={presentation} disabled={working}
           onChange={event => { setPresentation(event.target.value as PortalPresentation | ""); setSaved(""); setFailed(false); }}>
           <option value="">静态快捷入口</option>
-          <option value={portal.presentations[client]!}>{hostEntries[client].name}</option>
+          {hostPresentation && <option value={hostPresentation}>{hostEntries[client].name}</option>}
+          {menuAvailable && <option value="macServicesMenu">{macServices.name}</option>}
         </select>
       </div>}
-      <p>{presentation ? hostEntries[client].install : clients[client].install}</p>
+      <p>{selected.install}</p>
+      {notices.length > 0 && <p>{notices.join("")}</p>}
       <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(save)}>
         保存入口安装包
       </BusyButton>

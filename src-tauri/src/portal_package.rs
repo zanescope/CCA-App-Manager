@@ -1,4 +1,5 @@
 //! Offline host packages generated solely from the validated, embedded portal.
+pub(crate) mod mac_services;
 pub(crate) mod statusbar;
 
 use std::collections::BTreeMap;

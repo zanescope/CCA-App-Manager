@@ -229,7 +229,7 @@ fn embedded_portal_exports_only_enabled_clients_to_the_native_download_folder() 
         }
     }
     for client in ["codex", "claude", "antigravity"] {
-        for mode in ["sidebar", "ideStatusBar"] {
+        for mode in ["sidebar", "ideStatusBar", "macServicesMenu"] {
             let result = invoke(
                 &view,
                 "export_client_portal_package",
@@ -237,17 +237,26 @@ fn embedded_portal_exports_only_enabled_clients_to_the_native_download_folder() 
                     "client": client, "presentation": mode, "enabled": true, "confirm": true
                 }),
             );
-            let expected = public["clientPortal"]["presentations"][client] == mode
-                && (client != "antigravity"
-                    || public["clientPortal"]["actions"]
-                        .as_array()
-                        .is_some_and(|actions| {
-                            actions.iter().any(|action| action["kind"] == "open_url")
-                        }));
+            let native_menu = mode == "macServicesMenu"
+                && client != "antigravity"
+                && public["clientPortal"]["requestedHostPlacements"]
+                    .as_array()
+                    .is_some_and(|items| items.contains(&json!(format!("{client}NativeMenu"))));
+            let expected =
+                native_menu
+                    || public["clientPortal"]["presentations"][client] == mode
+                        && (client != "antigravity"
+                            || public["clientPortal"]["actions"].as_array().is_some_and(
+                                |actions| actions.iter().any(|action| action["kind"] == "open_url"),
+                            ));
             assert_eq!(result.is_ok(), expected, "{client} {mode}");
             if let Ok(file) = result {
                 let name = file.as_str().unwrap();
-                assert!(name.ends_with(if mode == "sidebar" { ".zip" } else { ".vsix" }));
+                assert!(name.ends_with(if mode == "ideStatusBar" {
+                    ".vsix"
+                } else {
+                    ".zip"
+                }));
                 assert!(fs::read(downloads.join(name)).unwrap().starts_with(b"PK"));
             }
         }
@@ -307,4 +316,112 @@ fn exported_sidebar_link(
     let (_, link) = html.split_once("data-url=\"cca://").unwrap();
     let (query, _) = link.split_once('"').unwrap();
     format!("cca://{}", query.replace("&amp;", "&"))
+}
+
+#[cfg(cca_client_portal)]
+#[test]
+fn mac_services_export_requires_build_opt_in_and_queues_only_an_official_draft() {
+    use cca_app_manager_lib::flavor::{PortalHostPlacement, PortalPresentations};
+    use installer::{extract_zip_bytes_safely, ExtractLimits};
+    let f = Fixture::new();
+    let mut flavor = locked_fixture();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    portal.presentations = PortalPresentations::default();
+    portal.clients.claude = true;
+    let (_unrequested, before) = f.with_flavor(flavor.clone());
+    let export = |view: &tauri::WebviewWindow<MockRuntime>, client: &str| {
+        invoke(
+            view,
+            "export_client_portal_package",
+            json!({"client": client, "presentation": "macServicesMenu", "injectNativeMenu":true}),
+        )
+    };
+    assert!(export(&before, "codex").is_err());
+    assert!(!f.root.join("downloads").exists());
+    flavor
+        .client_portal
+        .as_mut()
+        .unwrap()
+        .requested_host_placements = vec![
+        PortalHostPlacement::CodexNativeMenu,
+        PortalHostPlacement::ClaudeNativeMenu,
+    ];
+    let (app, view) = f.with_flavor(flavor);
+    let provider = preview(&view, selection("gateway.fixture.test"));
+    assert_eq!(confirm(&view, &provider).unwrap(), "Provider");
+    let files = || {
+        (
+            fs::read(f.home.join("auth.json")).unwrap(),
+            fs::read(f.home.join("config.toml")).unwrap(),
+        )
+    };
+    let active = files();
+    let receiver = app.state::<ConnectionIpcState>();
+    let pending = || invoke(&view, "get_pending_connection_import", json!({})).unwrap();
+    for (client, wire) in [("claude", "claude-desktop"), ("codex", "codex")] {
+        let name = export(&view, client).unwrap();
+        assert!(pending().is_null());
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = fs::read(f.root.join("downloads").join(name.as_str().unwrap())).unwrap();
+        extract_zip_bytes_safely(&bytes, dir.path(), ExtractLimits::default()).unwrap();
+        let workflow = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "workflow"))
+            .unwrap();
+        let document = fs::read_to_string(workflow.join("Contents/document.wflow")).unwrap();
+        let plist = roxmltree::Document::parse(&document).unwrap();
+        let params = plist
+            .descendants()
+            .find(|node| node.has_tag_name("key") && node.text() == Some("ActionParameters"))
+            .unwrap()
+            .next_sibling_element()
+            .unwrap();
+        let script = params
+            .children()
+            .find(|node| node.has_tag_name("key") && node.text() == Some("source"))
+            .unwrap()
+            .next_sibling_element()
+            .unwrap()
+            .text()
+            .unwrap();
+        let link = script
+            .split_once("open location \"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        assert!(receiver.receive_connection_link(link));
+        let draft = pending();
+        assert_eq!(draft["kind"], "official");
+        assert_eq!(draft["client"], wire);
+        assert!(invoke(
+            &view,
+            "confirm_connection_switch",
+            json!({"client":wire,"confirmation":draft["id"]})
+        )
+        .is_err());
+        assert_eq!(files(), active);
+        if client == "claude" {
+            invoke(
+                &view,
+                "discard_connection_import",
+                json!({"importId":draft["id"]}),
+            )
+            .unwrap();
+        } else {
+            let receipt = invoke(
+                &view,
+                "preview_connection_import",
+                json!({"importId":draft["id"]}),
+            )
+            .unwrap();
+            assert_eq!(files(), active);
+            assert_eq!(confirm(&view, &receipt).unwrap(), "Official");
+            assert!(confirm(&view, &receipt).is_err());
+        }
+    }
+    assert_eq!(files(), (f.auth.clone(), CONFIG.as_bytes().to_vec()));
+    assert!(f.opened.lock().unwrap().is_empty());
 }

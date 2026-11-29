@@ -14,8 +14,11 @@ fn write_connection_flavor() -> Result<(), &'static str> {
         println!("cargo:rerun-if-changed={}", path.display());
     })?;
     println!("cargo:rustc-check-cfg=cfg(cca_client_portal)");
-    if flavor.client_portal.is_some() {
+    if let Some(portal) = &flavor.client_portal {
         println!("cargo:rustc-cfg=cca_client_portal");
+        for placement in &portal.requested_host_placements {
+            println!("cargo:warning=clientPortal: {placement}");
+        }
     }
     let public =
         serde_json::to_vec(&flavor).map_err(|_| "cannot encode public connection policy")?;

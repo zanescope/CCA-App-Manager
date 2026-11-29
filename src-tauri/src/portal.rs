@@ -1,6 +1,8 @@
 //! Desktop shortcuts resolve against the receiving distribution. No URL, file path,
 //! connection request or confirmation ticket is accepted from the renderer.
-use crate::flavor::{BuildFlavor, ClientPortal, PortalAction, PortalPresentation};
+use crate::flavor::{
+    BuildFlavor, ClientPortal, PortalAction, PortalHostPlacement, PortalPresentation,
+};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use url::Url;
@@ -44,6 +46,15 @@ pub(crate) fn enabled_portal(flavor: &BuildFlavor, client: PortalClient) -> Opti
         PortalClient::Antigravity => portal.clients.antigravity,
     };
     (flavor.flavor_id != "community" && enabled).then_some(portal)
+}
+
+pub(crate) fn native_menu_requested(portal: &ClientPortal, client: PortalClient) -> bool {
+    let placement = match client {
+        PortalClient::Codex => PortalHostPlacement::CodexNativeMenu,
+        PortalClient::Claude => PortalHostPlacement::ClaudeNativeMenu,
+        PortalClient::Antigravity => return false,
+    };
+    portal.requested_host_placements.contains(&placement)
 }
 
 pub(crate) fn official_link(flavor: &BuildFlavor, client: PortalClient) -> Option<String> {
@@ -260,14 +271,19 @@ pub(crate) fn export(
     presentation: Option<PortalPresentation>,
 ) -> Result<String, IpcError> {
     let portal = enabled_portal(flavor, client).ok_or_else(unavailable)?;
-    if presentation.is_some()
-        && presentation
-            != match client {
-                PortalClient::Codex => portal.presentations.codex,
-                PortalClient::Claude => portal.presentations.claude,
-                PortalClient::Antigravity => portal.presentations.antigravity,
-            }
-    {
+    let allowed = match presentation {
+        None => true,
+        Some(PortalPresentation::MacServicesMenu) => native_menu_requested(portal, client),
+        Some(_) => {
+            presentation
+                == match client {
+                    PortalClient::Codex => portal.presentations.codex,
+                    PortalClient::Claude => portal.presentations.claude,
+                    PortalClient::Antigravity => portal.presentations.antigravity,
+                }
+        }
+    };
+    if !allowed {
         return Err(unavailable());
     }
     #[cfg(any(cca_client_portal, test))]
@@ -275,6 +291,9 @@ pub(crate) fn export(
         use crate::portal_package;
         let package = match (client, presentation) {
             (_, None) => portal_package::export(flavor, client),
+            (_, Some(PortalPresentation::MacServicesMenu)) => {
+                portal_package::mac_services::export(flavor, client)
+            }
             (PortalClient::Codex | PortalClient::Claude, Some(PortalPresentation::Sidebar)) => {
                 portal_package::sidebar::export(flavor, client)
             }

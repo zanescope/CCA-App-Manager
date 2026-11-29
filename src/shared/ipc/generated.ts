@@ -36,7 +36,7 @@ export type ClaudeInstallation = { detected: boolean, installKind: string, insta
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
 
-export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, actions: Array<PortalAction>, };
+export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, actions: Array<PortalAction>, };
 
 export type CodexArchiveInstallResult = { publish: DirPublishOutcome, installRoot: string, asarPath: string, exePath: string, detectedVersion: string, baselineStateAfterPublish: InstallBaselineState, relocalizeStatus: RelocalizeHandoffStatus, relocalizeDetail: string, localizeResult: CodexLocalizeResult | null, };
 
@@ -129,7 +129,9 @@ export type PortalClient = "codex" | "claude" | "antigravity";
 
 export type PortalClients = { codex: boolean, claude: boolean, antigravity: boolean, };
 
-export type PortalPresentation = "sidebar" | "ideStatusBar";
+export type PortalHostPlacement = "codexNativeMenu" | "claudeNativeMenu" | "claudeTray" | "antigravityDesktopStatusBar";
+
+export type PortalPresentation = "sidebar" | "ideStatusBar" | "macServicesMenu";
 
 export type PortalPresentations = { codex: PortalPresentation | null, claude: PortalPresentation | null, antigravity: PortalPresentation | null, };
 

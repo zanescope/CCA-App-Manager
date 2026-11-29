@@ -288,6 +288,15 @@ fn host_presentations_are_explicit_and_valid_only_for_the_named_client() {
         assert!(project(&source).is_err());
         source = configured();
     }
+    for client in ["codex", "claude", "antigravity"] {
+        source["clientPortal"]["clients"][client] =
+            json!({"enabled":true,"presentation":"macServicesMenu"});
+        assert!(
+            project(&source).is_err(),
+            "the Services menu requires injectNativeMenu"
+        );
+        source = configured();
+    }
     source["clientPortal"]["clients"]["claude"] = json!({"enabled":false,"presentation":"sidebar"});
     assert_eq!(
         project(&source)
@@ -298,4 +307,83 @@ fn host_presentations_are_explicit_and_valid_only_for_the_named_client() {
             .claude,
         None
     );
+}
+
+#[test]
+fn host_placement_diagnostics_follow_only_the_requested_enabled_client() {
+    let mut source = configured();
+    for (client, field, value, code) in [
+        ("codex", "injectNativeMenu", json!(true), "codexNativeMenu"),
+        (
+            "claude",
+            "injectNativeMenu",
+            json!(true),
+            "claudeNativeMenu",
+        ),
+        ("claude", "injectTrayMenu", json!(true), "claudeTray"),
+        (
+            "antigravity",
+            "primaryPlacement",
+            json!("status_bar_right"),
+            "antigravityDesktopStatusBar",
+        ),
+    ] {
+        // Keep another valid client so the per-client disabled branch can be projected.
+        let other = if client == "codex" { "claude" } else { "codex" };
+        for enabled in [false, true] {
+            source["clientPortal"]["clients"] = json!({
+                (other): {"enabled": true}, (client): {"enabled": enabled, (field): value}
+            });
+            let portal = project(&source).unwrap().client_portal.unwrap();
+            let expected = if enabled { json!([code]) } else { json!([]) };
+            assert_eq!(
+                serde_json::to_value(portal.requested_host_placements).unwrap(),
+                expected
+            );
+        }
+    }
+    source["clientPortal"]["clients"] = json!({
+        "codex": {"enabled":true,"injectNativeMenu":false},
+        "claude": {"enabled":true,"injectNativeMenu":false,"injectTrayMenu":false},
+        "antigravity": {"enabled":true,"presentation":"ideStatusBar"}
+    });
+    let portal = project(&source).unwrap().client_portal.unwrap();
+    assert!(portal.requested_host_placements.is_empty());
+    assert_eq!(
+        portal.presentations.antigravity,
+        Some(super::flavor_schema::PortalPresentation::IdeStatusBar)
+    );
+    let mut old_wire = serde_json::to_value(portal).unwrap();
+    old_wire
+        .as_object_mut()
+        .unwrap()
+        .remove("requestedHostPlacements");
+    let old: super::flavor_schema::ClientPortal = serde_json::from_value(old_wire).unwrap();
+    assert!(old.requested_host_placements.is_empty());
+}
+
+#[test]
+fn acceptance_fixture_reports_menu_tray_and_desktop_requests_separately_from_sidebar_and_ide() {
+    let mut source: Value =
+        serde_json::from_str(include_str!("../fixtures/portal-locked.json")).unwrap();
+    let public = serde_json::to_value(project(&source).unwrap().client_portal.unwrap()).unwrap();
+    assert_eq!(
+        public["requestedHostPlacements"],
+        json!([
+            "codexNativeMenu",
+            "claudeNativeMenu",
+            "claudeTray",
+            "antigravityDesktopStatusBar"
+        ])
+    );
+    assert_eq!(
+        public["presentations"],
+        json!({
+            "codex":"sidebar", "claude":"sidebar", "antigravity":"ideStatusBar"
+        })
+    );
+    source["clientPortal"]["enabled"] = json!(false);
+    assert!(project(&source).unwrap().client_portal.is_none());
+    source["flavorId"] = json!("community");
+    assert!(project(&source).unwrap().client_portal.is_none());
 }

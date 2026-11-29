@@ -1,6 +1,6 @@
 use super::super::flavor_schema::{
-    Branding, ClientPortal, PortalAction, PortalClients, PortalPresentation, PortalPresentations,
-    SupportLink,
+    Branding, ClientPortal, PortalAction, PortalClients, PortalHostPlacement, PortalPresentation,
+    PortalPresentations, SupportLink,
 };
 use super::{canonical_host, images, preset_host, valid_id};
 use serde::Deserialize;
@@ -139,13 +139,40 @@ struct Placement {
     presentation: Option<PortalPresentation>,
     primary_placement: Option<String>,
     collapsed_placement: Option<String>,
-    // Reserved placement hints for the host-specific surfaces.
     #[serde(rename = "fallbackFloating")]
     _fallback_floating: Option<bool>,
-    #[serde(rename = "injectNativeMenu")]
-    _inject_native_menu: Option<bool>,
-    #[serde(rename = "injectTrayMenu")]
-    _inject_tray_menu: Option<bool>,
+    inject_native_menu: Option<bool>,
+    inject_tray_menu: Option<bool>,
+}
+
+impl ClientsSource {
+    fn requested_host_placements(&self) -> Vec<PortalHostPlacement> {
+        let codex = self.codex.as_ref().filter(|p| p.enabled);
+        let claude = self.claude.as_ref().filter(|p| p.enabled);
+        let antigravity = self.antigravity.as_ref().filter(|p| p.enabled);
+        [
+            (
+                codex.and_then(|p| p.inject_native_menu) == Some(true),
+                PortalHostPlacement::CodexNativeMenu,
+            ),
+            (
+                claude.and_then(|p| p.inject_native_menu) == Some(true),
+                PortalHostPlacement::ClaudeNativeMenu,
+            ),
+            (
+                claude.and_then(|p| p.inject_tray_menu) == Some(true),
+                PortalHostPlacement::ClaudeTray,
+            ),
+            (
+                antigravity.and_then(|p| p.primary_placement.as_deref())
+                    == Some("status_bar_right"),
+                PortalHostPlacement::AntigravityDesktopStatusBar,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(requested, placement)| requested.then_some(placement))
+        .collect()
+    }
 }
 
 fn enabled(
@@ -373,6 +400,7 @@ pub(super) fn portal(
         default_opt_in: p.default_opt_in,
         clients,
         presentations,
+        requested_host_placements: p.clients.requested_host_placements(),
         actions,
     }))
 }

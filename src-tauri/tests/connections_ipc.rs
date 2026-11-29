@@ -24,6 +24,8 @@ use workbench::{ConnectionError, CredentialVault, SecretBytes};
 
 #[path = "support/connection_import_cases.rs"]
 mod connection_import_cases;
+#[path = "support/localization_portal_cases.rs"]
+mod localization_portal_cases;
 #[path = "support/portal_cases.rs"]
 mod portal_cases;
 

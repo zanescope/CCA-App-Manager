@@ -2,7 +2,7 @@
 
 [架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md) · [接口配置与发行版定制](connections.md) · [客户端适配与词库](localization.md)
 
-本文档定义 M3A 阶段的构建期可选扩展契约：**在保持开源社区版 100% 零植入与中立的前提下**，允许下游定制发行版通过外部 `CCA_FLAVOR_CONFIG`（`schemaVersion: 2`）配置，随汉化事务向 **Codex Desktop**、**Claude Desktop** 与 **Antigravity Desktop** 植入轻量服务商快捷入口（查余额、去充值、对账、管理密钥，以及客户密钥无效时按条件展示的服务商官网首页入口）以及**官方订阅 ⇄ 第三方 API 一键无损切换入口**。
+M3A 的目标是在社区版保持零植入的前提下，让下游发行版通过 `CCA_FLAVOR_CONFIG`（`schemaVersion: 2`）为 Codex Desktop、Claude Desktop 和 Antigravity 配置快捷入口。已交付的入口由用户单独安装，官方订阅与第三方 API 切换复用管理器的预览与确认流程。余额、密钥状态和宿主内精确位置的规划见下文。
 
 ---
 
@@ -36,16 +36,32 @@
 
 Codex 与 Claude 侧栏里的官方切换链接由当前构建生成。用户点击后，管理器重新验证发行版、入口和目标客户端，展示 Tab 3 预览，用户确认后才提交。限制自定义协议的宿主可从管理器走同一预览。Antigravity IDE 入口提供公开网页动作。[Codex 侧栏元数据](https://developers.openai.com/plugins/build/extensions) · [Claude 侧栏的远程连接器与账户要求](https://claude.com/docs/connectors/building/mcp-apps/entry-points) · [VS Code 状态栏 API](https://code.visualstudio.com/api/references/vscode-api#window.createStatusBarItem)
 
-蓝图中的账号区左下角和折叠态定位、Codex 与 Claude 现有原生菜单、Claude 现有系统托盘，以及独立 Antigravity Desktop 状态栏仍待接入。IDE 扩展和独立 Desktop 插件分别安装。存量汉化事务、宿主原包还原、余额和密钥状态分别保留原验收条件。旧版 Claude 静态 `.mcpb` 的 MCP 2026-07-28 缓存元数据兼容性另行核对，本轮的新侧栏连接器有独立的新旧协议回归。
+侧栏和 IDE 状态栏的基线为 `674146a`。蓝图中的账号区左下角和折叠态精确定位仍待适配与真机验收。IDE 扩展和独立 Desktop 插件分别安装。存量汉化事务、宿主原包还原、余额和密钥状态分别保留原验收条件。旧版 Claude 静态 `.mcpb` 的 MCP 2026-07-28 缓存元数据兼容性另行核对，本轮的新侧栏连接器有独立的新旧协议回归。
 
+
+### 原生菜单、托盘与 Desktop 状态栏
+
+| 目标 | 当前实现与验收范围 |
+| --- | --- |
+| Codex、Claude 的 macOS 应用菜单 → 服务 | 在相应客户端设置 `injectNativeMenu: true` 可单独导出 `macServicesMenu`。ZIP 含一个限定到该客户端 bundle ID 的无输入快速操作。用户将其安装到 `~/Library/Services/` 后从应用的「服务」菜单打开切回官方预览。卸载时移走对应的 `.workflow`。Mac 上的实际显示、协议派发和移除待实测。[Apple Services 配置](https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CocoaKeys.html) |
+| Codex、Claude 的 Windows 应用菜单和 Claude 现有托盘 | 核对了本机 Codex 26.1120.6357.0、Claude 6.28899.6.0 的 MSIX 清单。未找到向现有菜单或托盘登记插件项的扩展点。Electron 的菜单与托盘归宿主主进程管理。发行配置可记录这些位置请求，界面显示待接入状态。[Electron Menu](https://www.electronjs.org/docs/latest/api/menu) · [Electron Tray](https://www.electronjs.org/docs/latest/api/tray) |
+| 独立 Antigravity Desktop 的底部状态栏 | 2.36.0.0 对应公开插件入口列出面板等位置。此次核对未找到底部状态栏注册接口，保留为待接入。Antigravity IDE 的 `ideStatusBar` 包独立验收。[官方入口位置](https://antigravity.google/docs/mcp-apps#where-mcp-apps-appear) · [插件 schema](https://antigravity.google/schemas/v1/plugin.json) |
+
+汉化编排可以复用安装根加锁、原始字节备份、事务提交和恢复。注册菜单还需要宿主提供能够定位或创建菜单项的接口。当前 macOS 服务由系统发现，安装位置在宿主程序包之外；入口包导出与汉化事务保持独立。切换连接始终由管理器核对发行版、入口与客户端，并在预览后消费一次性确认票据。
 
 ### Windows 人工验收版
 
-关闭其他 CCA 管理器实例后，从仓库根目录运行 `CCA-App-Manager-M3A-Acceptance.exe`。窗口内显示 **Fixture Studio**。进入 **Fixture Portal**，选择目标客户端和安装包类型，点击「保存入口安装包」后在系统下载目录取包。示例发行版使用公开测试域名。Claude 的 HTTPS 连接器需要另行部署。直接运行此 EXE 时，可在管理器内点击「切回官方订阅」，查看 Tab 3 预览后取消。若要从宿主点击同一链接，请先确认系统的 `cca://` 协议处理程序指向匹配的发行版。点击「确认切换」会写入所选客户端的实际配置。
+关闭其他 CCA 管理器实例后，从仓库根目录运行 `CCA-App-Manager-M3A-Acceptance.exe`。窗口内显示 **Fixture Studio**。进入 **Fixture Portal**，选择目标客户端和安装包类型，点击「保存入口安装包」后在系统下载目录取包。验证本轮功能时，分别选择 Codex Desktop 和 Claude Desktop 的「macOS『服务』菜单」。在 Windows 可检查 ZIP 和安装说明；在 Mac 安装后，从对应应用的「服务」菜单打开预览并取消，再移走工作流确认菜单消失。示例发行版使用公开测试域名。Claude 的 HTTPS 连接器需要另行部署。直接运行此 EXE 时，可在管理器内点击「切回官方订阅」，查看 Tab 3 预览后取消。若要从宿主点击同一链接，请先确认系统的 `cca://` 协议处理程序指向匹配的发行版。点击「确认切换」会写入所选客户端的实际配置。
 
 ### 本地验收记录
 
-2026-11-29，冻结版本在 Windows x64 的 Rust 工作区回归通过 355 项，失败 0 项。9 个默认忽略入口中，5 个由父测试拉起，另外 4 个分别通过了真实 Codex CLI 的两次安装卸载、编辑器 VSIX 安装卸载和系统凭据库验收。社区版、锁定版各通过 27 项构建策略和 IPC 验证，以及工作区全目标严格 Clippy。前端生产构建、8 项 Node、65 项 React 和 7 组真实 Edge DOM 回归通过。真实 WebView2 从根目录的锁定版 EXE 加载内嵌前端，显示三个包类型。社区版实编 EXE 排除了宿主模板和示例品牌。验收 EXE 为本地无 Authenticode 签名构建，大小为 18,303,488 字节，SHA-256 为 `dc386621fd91392870a781718676e447cb58e9a193b06efbdab2b3b977674cc3`。
+本轮用实际 Tauri 命令在临时安装目录中分别运行 Codex、Claude 和 Antigravity 的汉化与还原。同一输入分别使用社区与锁定发行配置，对比汉化后所有安装文件的 SHA-256，并在还原后与原始目录逐文件比较。测试在第三方槽位已启用时执行，同时检查 Codex 配置、认证文件与测试凭据库。Codex 只编辑 `desktop.localeOverride` 的原文字节，覆盖 CRLF、混合换行、原始引号、末尾无换行和旧版字段撤销记录。
+
+2026-11-29 在 Windows x64 用最终源码运行 Rust 工作区回归，365 项通过，0 项失败。9 个默认忽略入口中，5 个由父测试启动，其余 4 项在本机隔离环境另行通过（Codex CLI 两项、VS Code VSIX 安装卸载、Windows 凭据库）。锁定版额外验证 51 项，包含菜单包导出后通过真实 IPC 预览、拒绝伪造确认和重复确认。社区版与锁定版均通过工作区全目标严格 Clippy。前端生产构建、8 项 Node、67 项 React 和 7 组真实 Edge DOM 回归通过。历史差分回放中，JS 操作键与菜单、Codex 门控以及 Antigravity 的内存和磁盘入口选择均与签收基线一致。
+
+2026-11-29 的根目录人工验收 EXE 为 Windows x64 本地未签名构建，18,338,816 字节，SHA-256 为 `71312581d6a9eca3a7702197be68f500310b9673d27f309bff763345fb6b2099`。真实 WebView2 从该 EXE 加载的前端资源与生产构建逐字节相同。在隔离下载目录实际导出八份包，校验两份服务工作流的宿主作用域、固定预览链接及其余六份包的格式与内部条目。另行编译的社区 EXE 校验了内嵌的 `clientPortal: null`、宿主包模板和示例品牌的排除。真实 macOS 服务菜单的安装、点击、协议派发与移除保留待实测。
+
+2026-11-29，侧栏与 IDE 状态栏基线 `674146a` 在 Windows x64 的 Rust 工作区回归通过 355 项，失败 0 项。9 个默认忽略入口中，5 个由父测试拉起，另外 4 个分别通过了真实 Codex CLI 的两次安装卸载、编辑器 VSIX 安装卸载和系统凭据库验收。社区版、锁定版各通过 27 项构建策略和 IPC 验证，以及工作区全目标严格 Clippy。前端生产构建、8 项 Node、65 项 React 和 7 组真实 Edge DOM 回归通过。真实 WebView2 从根目录的锁定版 EXE 加载内嵌前端，显示三个包类型。社区版实编 EXE 排除了宿主模板和示例品牌。该基线的历史 EXE 为本地无 Authenticode 签名构建，大小为 18,303,488 字节，SHA-256 为 `dc386621fd91392870a781718676e447cb58e9a193b06efbdab2b3b977674cc3`。
 
 - Codex 26.1120.6357.0 在隔离配置完成安装、从实际插件缓存启动 MCP、卸载和移除市场。宿主主程序、`app.asar`、内置 CLI 和解压后的插件源文件逐字节一致。宿主管理的档案缓存及运行痕迹不在此哈希范围。
 - Claude 的实际导出包通过本地 HTTP 回环完成新旧协议的目录发现、工具调用、资源读取和版本协商。通过真实 Tauri 指令核对从两份侧栏包取出的官方切换链接，Codex 的配置和 OAuth 在显式确认后恢复。Claude 的链接进入 Desktop 槽位，伪造票据被拒绝。
@@ -57,6 +73,8 @@ Rust 工作区 347 项通过，0 项失败。默认忽略的 7 个入口中，5 
 
 Codex CLI 已在隔离配置中完成本地市场注册、插件安装、卸载及市场移除。Claude 包已通过实际 Node stdio 提示词交互，Antigravity 包已验证清单与技能入口。Claude 和 Antigravity 桌面 GUI 的安装、点击和卸载待实测。Windows 与 macOS CI 已加入定制发行版回归，使用[公开测试配置](../../src-tauri/tests/fixtures/portal-locked.json)。
 
+以下为完整里程碑的目标设计。涉及宿主哨兵、主进程钩子、状态探针和精确位置的条目，须取得对应宿主及版本的验收证据后才能签收。
+
 ## 一、核心设计原则与三维正交解耦
 
 1. **汉化界面 × 登录模式 × 快捷入口三者正交**：
@@ -64,21 +82,21 @@ Codex CLI 已在隔离配置中完成本地市场注册、插件安装、卸载�
    - 即使定制发行版启用 `allowCustomEndpoints: false`（仅限制写入第三方中转地址必须在白名单内），引擎层面**强制锁定 `alwaysAllowOfficialSubscription: true`（不可关闭）**，永远放行切回官方订阅登录。
 2. **公开社区版 100% 零植入**：
    - 默认构建（`flavorId: "community"`）中 `clientPortal` 恒为 `null`，三大客户端汉化不注入任何额外菜单、按钮或运行时脚本。
-3. **三端共用一套 `portal-runtime`**：
-   - 统一由 Rust 生成带独立哨兵 `/* CCA_PORTAL_BEGIN */ ... /* CCA_PORTAL_END */` 的运行时脚本（与汉化哨兵 `/* CCA_I18N_BEGIN */` 独立解耦），每个客户端仅提供一份声明式 `PlacementProfile`（锚点优先级、折叠态位置、主题变量映射）与原生菜单/托盘钩子。
+3. **三端共享发行版动作与确认契约**：
+   - Rust 按发行版和客户端生成动作。宿主扩展、系统服务和管理器入口复用同一条官方预览路由。未来支持的宿主内渲染位置可复用独立的 `portal-runtime` 和声明式 `PlacementProfile`；原生菜单、托盘的注册能力按目标宿主和版本逐项验证。
 4. **透明可控与 100% 字节级无损还原**：
-   - 定制发行版在点击「一键汉化」前须透明展示将植入的快捷入口名称与白名单域名，支持默认勾选且允许用户手动取消（`defaultOptIn: true`、`allowUserToggle: true`）。
-   - 全部改动纳入 `tx-engine` WAL 事务与版本化 `BackupSet`，审计日志明确记录 `portalInjected` 与白名单主机；用户点击「一键还原」后与官方原版 100% 字节一致，零残留。
+   - 未来向宿主文件写入入口时，定制发行版在点击「一键汉化」前须展示将植入的快捷入口名称与白名单域名，支持默认勾选且允许用户手动取消（`defaultOptIn: true`、`allowUserToggle: true`）。
+   - 需要写入宿主安装目录的改动纳入 `tx-engine` WAL 事务与版本化 `BackupSet`，审计日志明确记录 `portalInjected` 与白名单主机；用户点击「一键还原」后与官方原版 100% 字节一致，零残留。
 
 ---
 
 ## 二、三大客户端植入位置方案
 
-| 客户端 | 默认主位置 | 保底位与折叠态适配 | 注入载体 | 视觉与隔离策略 |
-|---|---|---|---|---|
-| **Antigravity Desktop** | **底部状态栏右侧**（`.part.statusbar .right-items`） | L4 右下角可折叠微胶囊（备选：`title_bar_right`） | 复用 `app.asar` `preload.js` 独立哨兵（主程序二进制字节零变更） | 读取 `--vscode-statusBar-*` CSS 变量，22px 原生高度，含当前模式徽标 |
-| **Codex Desktop** | **左侧边栏左下角**（紧贴设置/账号区上方） | **主进程原生应用菜单** + 侧边栏折叠时顶栏右侧 26×26 微图标（`-webkit-app-region: no-drag`） + L4 浮标 | `app.asar` 渲染层 `preload` 哨兵 + 主进程菜单模板钩子 | 跟随宿主题色自适应胶囊，不碰输入区与对话流 |
-| **Claude Desktop（3P API）** | **左侧边栏左下角账号区**（紧贴套餐/设置卡片上方） | **系统托盘右键菜单 + 顶部原生菜单** + 侧边栏折叠态微图标 + L4 浮标 | `app.asar` `preload` 哨兵 + 主进程菜单/托盘钩子（零侵入 `ion-dist.asar` 业务组件） | 适配宿主暖米/深炭色系，全纯 DOM API + Shadow DOM 彻底免疫页面 CSP |
+| 客户端 | 蓝图目标位置 | 当前接入与剩余条件 |
+| --- | --- | --- |
+| **Antigravity Desktop** | 底部状态栏右侧，以及折叠态入口 | 独立 Desktop 需要可验证的宿主状态栏接口。Antigravity IDE 已使用扩展 API 创建右侧状态栏项，按 IDE 单独验收。 |
+| **Codex Desktop** | 左侧边栏账号区上方、折叠态顶栏入口和原生应用菜单 | 全局侧栏走本地插件。macOS「服务」菜单由系统登记。精确账号区、折叠态与 Windows 应用菜单需要对应的宿主接口和版本验证。 |
+| **Claude Desktop（3P API）** | 左侧边栏账号区、折叠态入口、顶部原生菜单及现有系统托盘 | 侧栏走远程连接器，macOS 可导出「服务」菜单。Windows 应用菜单与现有托盘需要宿主注册接口和版本验证。 |
 
 ### 统一 Popover 面板结构（独立 Shadow DOM，宽约 260px）
 

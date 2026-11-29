@@ -15,11 +15,12 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use toml_edit::{DocumentMut, Item, Table, Value};
+use toml_edit::{Document, Item, Value};
 
 use crate::{CodexError, Result};
 
@@ -32,6 +33,14 @@ pub struct LocaleFieldPatch {
     pub config_existed_before: bool,
     pub desktop_table_existed_before: bool,
     pub previous_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_literal: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    added_header_newline: bool,
+    // Older v1 writers created an explicit [desktop] if the table was initially missing.
+    // Current writers create a dotted key and therefore never own a later explicit header.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    created_desktop_as_dotted_key: bool,
     pub written_value: String,
     pub created_at: String,
 }
@@ -87,14 +96,12 @@ pub fn default_codex_config_path() -> Option<PathBuf> {
     directories::UserDirs::new().map(|u| u.home_dir().join(".codex").join("config.toml"))
 }
 
-fn parse_doc(content: &str) -> Result<DocumentMut> {
-    content
-        .parse::<DocumentMut>()
-        .map_err(|e| CodexError::TomlParse(e.to_string()))
+fn parse_doc(content: &str) -> Result<Document<&str>> {
+    Document::parse(content).map_err(|e| CodexError::TomlParse(e.to_string()))
 }
 
 /// Read `(desktop_table_exists, desktop.localeOverride)` semantically via `toml_edit`.
-fn inspect_desktop_locale(doc: &DocumentMut) -> Result<(bool, Option<String>)> {
+fn inspect_desktop_locale(doc: &Document<&str>) -> Result<(bool, Option<String>)> {
     let Some(desktop_item) = doc.get("desktop") else {
         return Ok((false, None));
     };
@@ -121,49 +128,85 @@ pub fn read_current_locale_override(content: &str) -> Result<Option<String>> {
     Ok(value)
 }
 
-fn set_desktop_locale_in_doc(
-    doc: &mut DocumentMut,
-    orig_content: &str,
-    target_locale: &str,
-) -> Result<()> {
-    let nl = if orig_content.contains("\r\n") {
+fn span(item: &Item) -> Result<Range<usize>> {
+    item.span()
+        .ok_or_else(|| CodexError::InvalidTomlStructure("缺少 TOML 源位置".into()))
+}
+
+fn locale_item<'a>(doc: &'a Document<&str>) -> Option<&'a Item> {
+    doc.get("desktop")?.as_table_like()?.get("localeOverride")
+}
+
+fn valid_literal(literal: &str, value: &str) -> bool {
+    let source = format!("v={literal}");
+    Document::parse(&source).is_ok_and(|doc| {
+        let item = &doc["v"];
+        item.as_str() == Some(value) && item.span() == Some(2..source.len())
+    })
+}
+
+fn quoted_locale(value: &str, original: &str) -> String {
+    for quotes in ["\"\"\"", "'''", "'", "\""] {
+        if original.starts_with(quotes) {
+            let literal = format!("{quotes}{value}{quotes}");
+            if valid_literal(&literal, value) {
+                return literal;
+            }
+            break;
+        }
+    }
+    Value::from(value).to_string()
+}
+
+// All offsets come from the immutable parser. Rendering DocumentMut would normalize unrelated
+// comments, line terminators and the final newline, including inside multiline string literals.
+fn write_locale(content: &str, doc: &Document<&str>, value: &str) -> Result<(String, bool)> {
+    let mut output = content.to_owned();
+    if let Some(item) = locale_item(doc) {
+        let range = span(item)?;
+        let literal = quoted_locale(value, &content[range.clone()]);
+        output.replace_range(range, &literal);
+        return Ok((output, false));
+    }
+
+    let literal = Value::from(value).to_string();
+    let row = format!("localeOverride = {literal}");
+    let nl = if content
+        .split_once('\n')
+        .is_some_and(|(head, _)| head.ends_with('\r'))
+    {
         "\r\n"
     } else {
         "\n"
     };
-
-    if doc.get("desktop").is_some() {
-        let table = doc
-            .get_mut("desktop")
-            .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| {
-                CodexError::InvalidTomlStructure(
-                    "config.toml 中的 `desktop` 不是有效的 TOML 表，已拒绝修改。".into(),
-                )
-            })?;
-        if let Some(existing_item) = table.get_mut("localeOverride") {
-            let existing_val = existing_item.as_value_mut().ok_or_else(|| {
-                CodexError::InvalidTomlStructure(
-                    "config.toml 中的 `desktop.localeOverride` 不是值条目，已拒绝修改。".into(),
-                )
-            })?;
-            let decor = existing_val.decor().clone();
-            let mut replacement = Value::from(target_locale);
-            *replacement.decor_mut() = decor;
-            *existing_val = replacement;
-        } else {
-            table.insert("localeOverride", toml_edit::value(target_locale));
+    if let Some(desktop) = doc.get("desktop") {
+        if let Some(inline) = desktop.as_inline_table() {
+            let comma = if inline.is_empty() { "" } else { "," };
+            output.insert_str(span(desktop)?.start + 1, &format!("{row}{comma}"));
+            return Ok((output, false));
         }
-        return Ok(());
+        if desktop
+            .as_table()
+            .is_some_and(|t| !t.is_implicit() && !t.is_dotted())
+        {
+            let header_end = span(desktop)?.end;
+            if let Some(line_end) = content[header_end..].find('\n') {
+                output.insert_str(header_end + line_end + 1, &format!("{row}{nl}"));
+                return Ok((output, false));
+            }
+            output.push_str(&format!("{nl}{row}"));
+            return Ok((output, true));
+        }
     }
-
-    let mut table = Table::new();
-    table.insert("localeOverride", toml_edit::value(target_locale));
-    if !orig_content.is_empty() {
-        table.decor_mut().set_prefix(nl);
-    }
-    doc.insert("desktop", Item::Table(table));
-    Ok(())
+    // A dotted root key can precede arbitrary root keys, dotted siblings and [desktop.child].
+    // Putting it at the start even preserves an unrelated unterminated last line.
+    let start = if content.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    output.insert_str(start, &format!("desktop.{row}{nl}"));
+    Ok((output, false))
 }
 
 /// Plan a semantic `desktop.localeOverride` write with bidirectional conflict protection.
@@ -191,7 +234,7 @@ pub fn plan_apply_locale_override(
 
     let config_existed = current_content.is_some();
     let orig = current_content.unwrap_or("");
-    let mut doc = parse_doc(orig)?;
+    let doc = parse_doc(orig)?;
     let (desktop_existed, current_value) = inspect_desktop_locale(&doc)?;
 
     if let Some(patch) = existing_patch {
@@ -212,16 +255,22 @@ pub fn plan_apply_locale_override(
                 });
             }
             // Explicit user-approved force override: preserve initial undo baseline fields!
-            set_desktop_locale_in_doc(&mut doc, orig, target_locale)?;
-            let updated_patch = if patch.written_value != target_locale {
+            let (written, added_header_newline) = write_locale(orig, &doc, target_locale)?;
+            let reinserted = current_value.is_none();
+            let updated_patch = if patch.written_value != target_locale
+                || (reinserted && patch.added_header_newline != added_header_newline)
+            {
                 let mut next = patch.clone();
                 next.written_value = target_locale.to_string();
+                if reinserted {
+                    next.added_header_newline = added_header_newline;
+                }
                 Some(next)
             } else {
                 None
             };
             return Ok(LocaleApplyPlan::Apply {
-                new_config_bytes: doc.to_string().into_bytes(),
+                new_config_bytes: written.into_bytes(),
                 patch_to_persist: updated_patch,
                 previous_value: current_value,
                 written_value: target_locale.to_string(),
@@ -237,11 +286,11 @@ pub fn plan_apply_locale_override(
 
         // Upgrading target locale (e.g. zh-CN -> zh-TW) with zero user conflict:
         // keep first-write undo baseline immutable and update only `written_value`.
-        set_desktop_locale_in_doc(&mut doc, orig, target_locale)?;
+        let (written, _) = write_locale(orig, &doc, target_locale)?;
         let mut next = patch.clone();
         next.written_value = target_locale.to_string();
         return Ok(LocaleApplyPlan::Apply {
-            new_config_bytes: doc.to_string().into_bytes(),
+            new_config_bytes: written.into_bytes(),
             patch_to_persist: Some(next),
             previous_value: current_value,
             written_value: target_locale.to_string(),
@@ -249,54 +298,131 @@ pub fn plan_apply_locale_override(
     }
 
     // First-time write: capture immutable original baseline in `LocaleFieldPatch`.
-    set_desktop_locale_in_doc(&mut doc, orig, target_locale)?;
+    let (written, added_header_newline) = write_locale(orig, &doc, target_locale)?;
     let patch = LocaleFieldPatch {
         schema_version: 1,
         config_path: config_path.display().to_string(),
         config_existed_before: config_existed,
         desktop_table_existed_before: desktop_existed,
         previous_value: current_value.clone(),
+        previous_literal: locale_item(&doc)
+            .map(span)
+            .transpose()?
+            .map(|range| orig[range].to_owned()),
+        added_header_newline,
+        created_desktop_as_dotted_key: !desktop_existed,
         written_value: target_locale.to_string(),
         created_at: Utc::now().to_rfc3339(),
     };
     Ok(LocaleApplyPlan::Apply {
-        new_config_bytes: doc.to_string().into_bytes(),
+        new_config_bytes: written.into_bytes(),
         patch_to_persist: Some(patch),
         previous_value: current_value,
         written_value: target_locale.to_string(),
     })
 }
 
-fn table_has_comments(item: &Item) -> bool {
-    match item {
-        Item::Table(t) => {
-            let prefix_has = t
-                .decor()
-                .prefix()
-                .and_then(|s| s.as_str())
-                .is_some_and(|s| s.contains('#'));
-            let suffix_has = t
-                .decor()
-                .suffix()
-                .and_then(|s| s.as_str())
-                .is_some_and(|s| s.contains('#'));
-            prefix_has || suffix_has
-        }
-        Item::Value(Value::InlineTable(t)) => {
-            let prefix_has = t
-                .decor()
-                .prefix()
-                .and_then(|s| s.as_str())
-                .is_some_and(|s| s.contains('#'));
-            let suffix_has = t
-                .decor()
-                .suffix()
-                .and_then(|s| s.as_str())
-                .is_some_and(|s| s.contains('#'));
-            prefix_has || suffix_has
-        }
-        _ => false,
+fn line_start(content: &str, offset: usize) -> usize {
+    let start = content[..offset].rfind('\n').map_or(0, |index| index + 1);
+    if start == 0 && content.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        start
     }
+}
+
+fn assignment_line(content: &str, key_start: usize, value_end: usize) -> Range<usize> {
+    let suffix = &content[value_end..];
+    let end = suffix
+        .find('\n')
+        .map_or(content.len(), |i| value_end + i + 1);
+    // The inline comment, if any, is user text. Leave it as a standalone comment.
+    let end = if content[value_end..end].contains('#') {
+        value_end
+    } else {
+        end
+    };
+    line_start(content, key_start)..end
+}
+
+fn remove_locale(content: &str, doc: &Document<&str>, patch: &LocaleFieldPatch) -> Result<String> {
+    let desktop = &doc["desktop"];
+    let table = desktop.as_table_like().expect("validated desktop table");
+    let key = table.key("localeOverride").expect("validated locale key");
+    let key_start = key.span().expect("parsed locale key").start;
+    let value = table.get("localeOverride").expect("validated locale value");
+    let value_end = span(value)?.end;
+    let mut output = content.to_owned();
+    if desktop.is_inline_table() {
+        // The parser attaches whitespace and comments between tokens to their decor.
+        // Locate the separator itself so that adjacent user comments are retained.
+        let after = value
+            .as_value()
+            .and_then(|v| v.decor().suffix())
+            .and_then(|r| r.span())
+            .map_or(value_end, |r| r.end);
+        let before = key
+            .leaf_decor()
+            .prefix()
+            .and_then(|r| r.span())
+            .map_or(key_start, |r| r.start);
+        if content[after..].starts_with(',') {
+            output.remove(after);
+            output.replace_range(key_start..value_end, "");
+        } else {
+            output.replace_range(key_start..value_end, "");
+            if content[..before].ends_with(',') {
+                output.remove(before - 1);
+            }
+        }
+        return Ok(output);
+    }
+    let line = assignment_line(content, key_start, value_end);
+    if patch.added_header_newline
+        && line.end == content.len()
+        && !content.ends_with('\n')
+        && desktop
+            .as_table()
+            .is_some_and(|t| !t.is_dotted() && !t.is_implicit())
+    {
+        // We added the newline following an otherwise unterminated [desktop] header. A user
+        // may since have moved the key, added neighboring lines or supplied a final newline.
+        let header = span(desktop)?;
+        if content
+            .get(header.end..line.start)
+            .is_some_and(|gap| gap.lines().count() == 1)
+        {
+            let start = content[..line.start]
+                .trim_end_matches('\n')
+                .trim_end_matches('\r')
+                .len();
+            output.replace_range(start..line.end, "");
+            return Ok(output);
+        }
+    }
+    output.replace_range(line, "");
+    // Older managers created an explicit section. Remove it only while it is still empty
+    // and its header does not carry a user comment. Dotted entries have no header to drop.
+    let Some(section) = desktop
+        .as_table()
+        .filter(|t| !t.is_implicit() && !t.is_dotted())
+    else {
+        return Ok(output);
+    };
+    let has_header_comment = [section.decor().prefix(), section.decor().suffix()]
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| raw.span())
+        .any(|range| content[range].contains('#'));
+    if !patch.desktop_table_existed_before
+        && !patch.created_desktop_as_dotted_key
+        && table.len() == 1
+        && !has_header_comment
+    {
+        let header = span(desktop)?;
+        output.replace_range(assignment_line(content, header.start, header.end), "");
+    }
+    Ok(output)
 }
 
 /// Plan a field-level conflict-checked undo of `desktop.localeOverride`.
@@ -331,7 +457,7 @@ pub fn plan_revert_locale_override(
         });
     };
 
-    let mut doc = parse_doc(content)?;
+    let doc = parse_doc(content)?;
     let (_, current_value) = inspect_desktop_locale(&doc)?;
 
     if current_value.as_deref() != Some(existing_patch.written_value.as_str()) {
@@ -345,71 +471,232 @@ pub fn plan_revert_locale_override(
         });
     }
 
-    if let Some(prev) = &existing_patch.previous_value {
-        let table = doc
-            .get_mut("desktop")
-            .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| {
-                CodexError::InvalidTomlStructure("desktop 表结构异常，无法撤销语言字段".into())
-            })?;
-        let existing_item = table.get_mut("localeOverride").ok_or_else(|| {
-            CodexError::InvalidTomlStructure("缺少待撤销的 localeOverride 字段".into())
-        })?;
-        let existing_val = existing_item
-            .as_value_mut()
-            .ok_or_else(|| CodexError::InvalidTomlStructure("localeOverride 不是值条目".into()))?;
-        let decor = existing_val.decor().clone();
-        let mut restored = Value::from(prev.as_str());
-        *restored.decor_mut() = decor;
-        *existing_val = restored;
-
-        return Ok(LocaleRevertPlan::RevertConfig {
-            new_config_bytes: Some(doc.to_string().into_bytes()),
-            remove_patch_state: true,
-            restored_value: Some(prev.clone()),
-        });
-    }
-
-    // `previous_value` was `None` -> remove ONLY `localeOverride`.
-    let should_remove_desktop_table = {
-        let table = doc
-            .get_mut("desktop")
-            .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| {
-                CodexError::InvalidTomlStructure("desktop 表结构异常，无法移除语言字段".into())
-            })?;
-        table.remove("localeOverride");
-        let is_empty = table.is_empty();
-        !existing_patch.desktop_table_existed_before && is_empty
+    let output = if let Some(previous) = &existing_patch.previous_value {
+        let range = span(locale_item(&doc).expect("validated locale value"))?;
+        let live = &content[range.clone()];
+        let literal = existing_patch
+            .previous_literal
+            .as_ref()
+            .filter(|original| {
+                valid_literal(original, previous)
+                    && quoted_locale(&existing_patch.written_value, original) == live
+            })
+            .cloned()
+            .unwrap_or_else(|| quoted_locale(previous, live));
+        let mut output = content.to_owned();
+        output.replace_range(range, &literal);
+        output
+    } else {
+        remove_locale(content, &doc, existing_patch)?
     };
-
-    if should_remove_desktop_table
-        && doc
-            .get("desktop")
-            .is_some_and(|item| !table_has_comments(item))
-    {
-        doc.remove("desktop");
-    }
-
-    let rendered = doc.to_string();
-    if !existing_patch.config_existed_before && doc.is_empty() && rendered.trim().is_empty() {
-        return Ok(LocaleRevertPlan::RevertConfig {
-            new_config_bytes: None,
-            remove_patch_state: true,
-            restored_value: None,
-        });
-    }
-
+    let remove_file = !existing_patch.config_existed_before && output.trim().is_empty();
     Ok(LocaleRevertPlan::RevertConfig {
-        new_config_bytes: Some(rendered.into_bytes()),
+        new_config_bytes: (!remove_file).then(|| output.into_bytes()),
         remove_patch_state: true,
-        restored_value: None,
+        restored_value: existing_patch.previous_value.clone(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply(content: &str) -> (String, LocaleFieldPatch) {
+        let LocaleApplyPlan::Apply {
+            new_config_bytes,
+            patch_to_persist: Some(patch),
+            ..
+        } = plan_apply_locale_override(
+            Path::new("config.toml"),
+            Some(content),
+            None,
+            "zh-CN",
+            false,
+        )
+        .unwrap()
+        else {
+            panic!("expected a locale edit")
+        };
+        (String::from_utf8(new_config_bytes).unwrap(), patch)
+    }
+
+    fn undo(content: &str, patch: &LocaleFieldPatch) -> String {
+        let LocaleRevertPlan::RevertConfig {
+            new_config_bytes: Some(bytes),
+            ..
+        } = plan_revert_locale_override(Some(content), patch).unwrap()
+        else {
+            panic!("expected a field-level restore")
+        };
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn replaces_only_the_locale_literal_and_restores_its_original_spelling() {
+        for (old, translated) in [
+            ("'en-US'", "'zh-CN'"),
+            (r#""en\u002dUS""#, r#""zh-CN""#),
+            ("'''en-US'''", "'''zh-CN'''"),
+        ] {
+            let original = format!("# head\r\nmodel = '''a\r\nb'''\n[ desktop ] # h\r\n'localeOverride' = {old} # literal\nlast = 'en-US'");
+            let (written, patch) = apply(&original);
+            assert_eq!(
+                written,
+                original.replacen(
+                    &format!("= {old} # literal"),
+                    &format!("= {translated} # literal"),
+                    1
+                )
+            );
+            assert_eq!(undo(&written, &patch), original);
+            let concurrent = written.replace("last = 'en-US'", "last = \"ja\" # changed");
+            assert_eq!(
+                undo(&concurrent, &patch),
+                original.replace("last = 'en-US'", "last = \"ja\" # changed")
+            );
+        }
+    }
+
+    #[test]
+    fn inserting_a_missing_locale_round_trips_all_source_bytes() {
+        for original in [
+            "",
+            "# untouched\r\nmodel = 'custom'",
+            "\u{feff}model = 'custom'",
+            "\u{feff}[desktop]",
+            "[desktop] # end",
+            "[desktop]\r\n",
+            "[desktop]\r\ntheme = 'dark'\n[network]\r\nretry = 3",
+            "desktop.theme = 'dark'\r\n# last",
+            "[desktop.window]\r\nsize = 5",
+            "desktop = { theme='dark', color='blue' } # last",
+            "desktop = {}",
+        ] {
+            let (written, patch) = apply(original);
+            assert_eq!(
+                read_current_locale_override(&written).unwrap().as_deref(),
+                Some("zh-CN")
+            );
+            assert_eq!(undo(&written, &patch), original);
+        }
+    }
+
+    #[test]
+    fn removal_keeps_user_comments_neighbors_and_legacy_v1_records() {
+        let original = "[desktop] # header\r\ntheme = 'dark'\n[next]\r\nx = 1";
+        let (new, patch) = apply(original);
+        let expected =
+            "[desktop] # header\r\nlocaleOverride = \"zh-CN\"\r\ntheme = 'dark'\n[next]\r\nx = 1";
+        assert_eq!(new, expected);
+        let extra = new.replace("\"zh-CN\"", "\"zh-CN\" # user note");
+        assert_eq!(
+            undo(&extra, &patch),
+            original.replace("theme", " # user note\r\ntheme")
+        );
+
+        let (_, patch) = apply("desktop = { theme = 'dark' }");
+        let rearranged =
+            "desktop = { theme = 'light', # preserve, punctuation\r\nlocaleOverride = \"zh-CN\" }";
+        let result = undo(rearranged, &patch);
+        assert_eq!(
+            result,
+            "desktop = { theme = 'light' # preserve, punctuation\r\n }"
+        );
+        assert_eq!(read_current_locale_override(&result).unwrap(), None);
+
+        let mut legacy = serde_json::to_value(apply("# start").1).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("previousLiteral");
+        fields.remove("addedHeaderNewline");
+        fields.remove("createdDesktopAsDottedKey");
+        let legacy = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            undo(
+                "model='m'\r\n[desktop]\r\nlocaleOverride = \"zh-CN\"\r\n",
+                &legacy
+            ),
+            "model='m'\r\n"
+        );
+        let commented =
+            "# desktop settings\r\n[desktop]\r\nlocaleOverride = \"zh-CN\"\r\n[other]\nx = 1";
+        assert_eq!(
+            undo(commented, &legacy),
+            "# desktop settings\r\n[desktop]\r\n[other]\nx = 1"
+        );
+        let (_, bare_header) = apply("[desktop]");
+        let moved = "model = 'm'\r\ndesktop.localeOverride = 'zh-CN'";
+        assert_eq!(undo(moved, &bare_header), "model = 'm'\r\n");
+        let concurrent =
+            "# start\r\n[desktop] # keep section\r\nlocaleOverride = \"zh-CN\"\r\ntheme = 'dark'";
+        assert_eq!(
+            undo(concurrent, &legacy),
+            "# start\r\n[desktop] # keep section\r\ntheme = 'dark'"
+        );
+    }
+
+    #[test]
+    fn forced_reinsertion_owns_only_the_newly_required_header_newline() {
+        for (original, edited) in [("[desktop]\n", "[desktop]"), ("[desktop]", "[desktop]\n")] {
+            let (_, first) = apply(original);
+            let LocaleApplyPlan::Apply {
+                new_config_bytes,
+                patch_to_persist: Some(updated),
+                ..
+            } = plan_apply_locale_override(
+                Path::new("config.toml"),
+                Some(edited),
+                Some(&first),
+                "zh-CN",
+                true,
+            )
+            .unwrap()
+            else {
+                panic!("a forced reinsertion must store its newline ownership")
+            };
+            assert_eq!(updated.created_at, first.created_at);
+            assert_eq!(updated.previous_value, first.previous_value);
+            let live = String::from_utf8(new_config_bytes).unwrap();
+            assert!(matches!(
+                plan_apply_locale_override(
+                    Path::new("config.toml"),
+                    Some(&live),
+                    Some(&updated),
+                    "zh-CN",
+                    false
+                )
+                .unwrap(),
+                LocaleApplyPlan::NoOpAlreadyApplied { .. }
+            ));
+            assert_eq!(undo(&live, &updated), edited);
+        }
+    }
+
+    #[test]
+    fn a_new_dotted_key_never_owns_a_later_explicit_desktop_section() {
+        let (_, patch) = apply("model = 'm'");
+        let reordered = "model = 'm'\n[desktop]\r\nlocaleOverride = 'zh-CN'";
+        assert_eq!(undo(reordered, &patch), "model = 'm'\n[desktop]\r\n");
+        let own_section = "model = 'm'\n[desktop]";
+        let LocaleApplyPlan::Apply {
+            new_config_bytes,
+            patch_to_persist: Some(next),
+            ..
+        } = plan_apply_locale_override(
+            Path::new("config.toml"),
+            Some(own_section),
+            Some(&patch),
+            "zh-CN",
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("expected reinserted field")
+        };
+        assert_eq!(
+            undo(&String::from_utf8(new_config_bytes).unwrap(), &next),
+            own_section
+        );
+    }
 
     #[test]
     fn handles_spaced_desktop_header_and_quoted_keys_without_duplication() {

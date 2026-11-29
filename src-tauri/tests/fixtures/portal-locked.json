@@ -42,14 +42,18 @@
     "clients": {
       "codex": {
         "enabled": true,
+        "injectNativeMenu": true,
         "presentation": "sidebar"
       },
       "claude": {
         "enabled": true,
+        "injectNativeMenu": true,
+        "injectTrayMenu": true,
         "presentation": "sidebar"
       },
       "antigravity": {
         "enabled": true,
+        "primaryPlacement": "status_bar_right",
         "presentation": "ideStatusBar"
       }
     },

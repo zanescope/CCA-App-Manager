@@ -411,3 +411,36 @@ test("host packages require build opt-in and a fresh explicit export for the sel
   expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
+
+test("macOS Services coexists with a sidebar and stays scoped to its requested client", async () => {
+  const requestedHostPlacements = ["codexNativeMenu", "claudeTray", "antigravityDesktopStatusBar"];
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal, requestedHostPlacements,
+    presentations: { codex: "sidebar", claude: null, antigravity: "ideStatusBar" } } });
+  ipc.exportClientPortalPackage.mockResolvedValue("service.zip");
+  await render();
+  await click(portal.displayName);
+  const select = element.querySelector("#portal-presentation");
+  expect([...select.options].map(o => o.value)).toEqual(["", "sidebar", "macServicesMenu"]);
+  await act(async () => { select.value = "macServicesMenu"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(element.textContent).toContain("~/Library/Services");
+  expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
+  await click("保存入口安装包");
+  expect(ipc.exportClientPortalPackage.mock.calls).toEqual([["codex", "macServicesMenu"]]);
+  await choosePortalClient("claude");
+  expect(element.querySelector("#portal-presentation")).toBeNull();
+  expect(element.textContent).toContain("Claude 现有系统托盘尚未接入");
+  await choosePortalClient("antigravity");
+  expect([...element.querySelector("#portal-presentation").options].map(o => o.value)).toEqual(["", "ideStatusBar"]);
+  expect(element.textContent).toContain("独立 Antigravity Desktop 的状态栏尚未接入");
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("a requested native menu can be exported independently of a sidebar", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal, requestedHostPlacements: ["claudeNativeMenu"] } });
+  await render();
+  await click(portal.displayName);
+  await choosePortalClient("claude");
+  expect([...element.querySelector("#portal-presentation").options].map(o => o.value)).toEqual(["", "macServicesMenu"]);
+  expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
+});

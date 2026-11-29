@@ -76,6 +76,8 @@ pub struct ClientPortal {
     pub clients: PortalClients,
     #[serde(default)]
     pub presentations: PortalPresentations,
+    #[serde(default)]
+    pub requested_host_placements: Vec<PortalHostPlacement>,
     pub actions: Vec<PortalAction>,
 }
 
@@ -99,6 +101,27 @@ pub struct PortalPresentations {
 pub enum PortalPresentation {
     Sidebar,
     IdeStatusBar,
+    MacServicesMenu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum PortalHostPlacement {
+    CodexNativeMenu,
+    ClaudeNativeMenu,
+    ClaudeTray,
+    AntigravityDesktopStatusBar,
+}
+
+impl std::fmt::Display for PortalHostPlacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CodexNativeMenu => "Codex native menu: macOS Services package available; direct application menu pending",
+            Self::ClaudeNativeMenu => "Claude native menu: macOS Services package available; direct application menu pending",
+            Self::ClaudeTray => "Claude Desktop tray menu: no supported registration found",
+            Self::AntigravityDesktopStatusBar => "Antigravity Desktop status bar: no supported registration found; IDE VSIX is separate",
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
