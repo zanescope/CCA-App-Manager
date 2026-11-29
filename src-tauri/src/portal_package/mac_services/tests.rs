@@ -1,6 +1,6 @@
 use super::*;
+use crate::connections::{connection_import::ConnectionImportKind, ConnectionIpcState};
 use crate::flavor::{PortalAction, PortalHostPlacement};
-use crate::portal::official_target;
 use crate::portal_package::tests::{assert_public_files, flavor};
 use installer::{extract_zip_bytes_safely, ExtractLimits};
 use roxmltree::{Document, Node};
@@ -30,6 +30,7 @@ fn field<'a, 'input>(dict: Node<'a, 'input>, name: &str) -> Node<'a, 'input> {
 #[test]
 fn workflows_confine_the_native_menu_to_one_bundle_and_dispatch_only_the_preview() {
     let flavor = allowed();
+    let inbox = ConnectionIpcState::new(flavor.clone(), Box::new(workbench::SystemVault));
     let mut bundle_names = Vec::new();
     for (client, host, bundle_id, app) in [
         (
@@ -151,7 +152,10 @@ fn workflows_confine_the_native_menu_to_one_bundle_and_dispatch_only_the_preview
             .strip_suffix("\"\n    return {}\nend run")
             .unwrap();
         assert_eq!(link, official_link(&flavor, client).unwrap());
-        assert_eq!(official_target(link, &flavor), Some(app));
+        assert!(inbox.receive_connection_link(link));
+        let draft = inbox.pending_import().unwrap();
+        assert_eq!(draft.client, Some(app));
+        assert!(draft.kind == ConnectionImportKind::Official);
     }
     assert_ne!(bundle_names[0], bundle_names[1]);
 }

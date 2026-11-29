@@ -98,14 +98,17 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
     {
         return None;
     }
-    if raw.starts_with("cca://portal?") {
-        if let Some(client) = crate::portal::account_target(raw, flavor) {
+    let (route, query) = raw.strip_prefix("cca://")?.split_once('?')?;
+    // Windows ShellExecute serializes an empty authority path as "/". Strip exactly
+    // one trailing slash before matching the route, without normalizing segments or query bytes.
+    let route = route.strip_suffix('/').unwrap_or(route);
+    if route == "portal" {
+        if let Some(client) = crate::portal::account_query_target(query, flavor) {
             return Some((client, ConnectionImportKind::PortalStatus, None, None));
         }
-        return crate::portal::official_target(raw, flavor)
+        return crate::portal::official_query_target(query, flavor)
             .map(|client| (client, ConnectionImportKind::Official, None, None));
     }
-    let (route, query) = raw.strip_prefix("cca://")?.split_once('?')?;
     let mut fields = std::collections::BTreeMap::new();
     for field in query.split('&') {
         let (key, value) = field.split_once('=')?;

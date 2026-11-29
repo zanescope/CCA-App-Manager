@@ -6,7 +6,7 @@ mod windows {
         commands::get_pending_connection_import, connections::ConnectionIpcState,
         flavor::BuildFlavor, with_desktop_protocol,
     };
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::{
         env,
         ffi::OsStr,
@@ -21,13 +21,33 @@ mod windows {
         test::{mock_builder, mock_context, noop_assets, MockRuntime},
         App, Listener, Manager, WebviewWindowBuilder,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE};
+    use windows_sys::Win32::UI::{
+        Shell::UrlCanonicalizeW,
+        WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE},
+    };
 
     const ROLE: &str = "CCA_TEST_PROTOCOL_DELIVERY_ROLE";
     const INSTANCE: &str = "CCA_TEST_PROTOCOL_DELIVERY_INSTANCE";
     const EVENT: &str = "cca://connection-import";
     const OFFICIAL: &str = "cca://switch-mode?app=codex&mode=official";
     const SAVED: &str = "cca://switch-mode?app=codex&mode=provider";
+    const CLAUDE_STATUS: &str =
+        "cca://portal?flavor=ProtocolTest&portal=test-portal&app=claude&action=account_status";
+    const CODEX_STATUS: &str =
+        "cca://portal?flavor=ProtocolTest&portal=test-portal&app=codex&action=account_status";
+
+    fn shell_uri(raw: &str) -> String {
+        let input: Vec<_> = raw.encode_utf16().chain([0]).collect();
+        let mut output = [0u16; 1024];
+        let mut length = output.len() as u32;
+        // SAFETY: input is NUL-terminated and length is the capacity of the output buffer.
+        let result =
+            unsafe { UrlCanonicalizeW(input.as_ptr(), output.as_mut_ptr(), &mut length, 0) };
+        assert_eq!(result, 0);
+        let url = String::from_utf16(&output[..length as usize]).unwrap();
+        assert_eq!(url, raw.replacen('?', "/?", 1));
+        url
+    }
 
     fn launch(role: &str, id: &OsStr, args: &[&str]) -> Child {
         Command::new(env::current_exe().unwrap())
@@ -74,8 +94,18 @@ mod windows {
     pub fn run() {
         let Some(role) = env::var_os(ROLE) else {
             let id = format!("org.cca.test.protocol.p{}", std::process::id());
+            // Keep the original cold activation, then start a separate instance with the
+            // exact URI form Windows hands the registered handler for a portal link.
             wait(
-                launch("primary", id.as_ref(), &[OFFICIAL]),
+                launch(
+                    "cold-official",
+                    format!("{id}.official").as_ref(),
+                    &[OFFICIAL],
+                ),
+                Duration::from_secs(45),
+            );
+            wait(
+                launch("primary", id.as_ref(), &[&shell_uri(CLAUDE_STATUS)]),
                 Duration::from_secs(45),
             );
             println!("Windows cold and forwarded protocol activations passed");
@@ -84,17 +114,28 @@ mod windows {
         let id = env::var_os(INSTANCE).unwrap();
         let mut context = mock_context(noop_assets());
         context.config_mut().identifier = id.to_str().unwrap().into();
-        let inbox = ConnectionIpcState::new(
-            BuildFlavor::embedded().clone(),
-            Box::new(workbench::SystemVault),
-        );
+        let mut flavor = BuildFlavor::embedded().clone();
+        flavor.flavor_id = "ProtocolTest".into();
+        flavor.client_portal = Some(serde_json::from_value(json!({
+            "portalId": "test-portal", "displayName": "Protocol Test", "statusEnabled": true,
+            "allowedPortalHosts": [], "defaultOptIn": false,
+            "clients": {"codex": true, "claude": true, "antigravity": false},
+            "actions": [{"kind":"manager_deep_link", "id":"switch_official", "label":"Official"}]
+        })).unwrap());
+        let inbox = ConnectionIpcState::new(flavor, Box::new(workbench::SystemVault));
         let app = with_desktop_protocol(mock_builder(), &inbox)
             .manage(inbox)
             .build(context)
             .unwrap();
         // A secondary process exits from the single-instance plugin, before any UI is built.
+        if role == "cold-official" {
+            assert_eq!(pending(&app)["kind"], "official");
+            return;
+        }
         assert_eq!(role, "primary");
-        assert_eq!(pending(&app)["kind"], "official");
+        let cold = pending(&app);
+        assert_eq!(cold["kind"], "portalStatus");
+        assert_eq!(cold["client"], "claude-desktop");
         let main = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
@@ -109,6 +150,18 @@ mod windows {
         main.listen(EVENT, move |e| {
             let _ = tx.send(e.payload().to_owned());
         });
+        for (url, client) in [(CODEX_STATUS, "codex"), (CLAUDE_STATUS, "claude-desktop")] {
+            wait(
+                launch("secondary", &id, &[&shell_uri(url)]),
+                Duration::from_secs(12),
+            );
+            assert_eq!(rx.try_recv().unwrap(), "null");
+            assert!(rx.try_recv().is_err());
+            let navigation = pending(&app);
+            assert_eq!(navigation["kind"], "portalStatus");
+            assert_eq!(navigation["client"], client);
+            assert!(navigation.get("confirmation").is_none());
+        }
         wait(launch("secondary", &id, &[SAVED]), Duration::from_secs(12));
         assert_eq!(rx.try_recv().unwrap(), "null");
         assert!(rx.try_recv().is_err());

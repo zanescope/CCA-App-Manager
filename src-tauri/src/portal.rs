@@ -65,6 +65,8 @@ pub(crate) fn official_link(flavor: &BuildFlavor, client: PortalClient) -> Optio
     has_switch.then(|| portal_link(flavor, portal, client, "switch_official"))
 }
 
+const PORTAL_PREFIX: &str = "cca://portal?";
+
 fn portal_link(
     flavor: &BuildFlavor,
     portal: &ClientPortal,
@@ -72,7 +74,7 @@ fn portal_link(
     action: &str,
 ) -> String {
     format!(
-        "cca://portal?flavor={}&portal={}&app={}&action={action}",
+        "{PORTAL_PREFIX}flavor={}&portal={}&app={}&action={action}",
         flavor.flavor_id,
         portal.portal_id,
         client.name()
@@ -87,19 +89,23 @@ pub(crate) fn account_link(flavor: &BuildFlavor, client: PortalClient) -> Option
         .then(|| portal_link(flavor, portal, client, "account_status"))
 }
 
-pub(crate) fn account_target(raw: &str, flavor: &BuildFlavor) -> Option<ConnectionClient> {
+/// The receiver has already matched the portal authority and an empty or root path.
+/// Compare the untouched query against the active build's complete, ordered authorization.
+fn matches_issued_query(link: Option<String>, query: &str) -> bool {
+    link.as_deref().and_then(|s| s.strip_prefix(PORTAL_PREFIX)) == Some(query)
+}
+
+pub(crate) fn account_query_target(query: &str, flavor: &BuildFlavor) -> Option<ConnectionClient> {
     [PortalClient::Codex, PortalClient::Claude]
         .into_iter()
-        .find(|&client| account_link(flavor, client).as_deref() == Some(raw))
+        .find(|&client| matches_issued_query(account_link(flavor, client), query))
         .and_then(PortalClient::connection)
 }
 
-/// Match only canonical links the active build can actually emit. This binds an exported
-/// shortcut to its client, portal and distribution even when several builds share a scheme.
-pub(crate) fn official_target(raw: &str, flavor: &BuildFlavor) -> Option<ConnectionClient> {
+pub(crate) fn official_query_target(query: &str, flavor: &BuildFlavor) -> Option<ConnectionClient> {
     [PortalClient::Codex, PortalClient::Claude]
         .into_iter()
-        .find(|&client| official_link(flavor, client).as_deref() == Some(raw))
+        .find(|&client| matches_issued_query(official_link(flavor, client), query))
         .and_then(PortalClient::connection)
 }
 

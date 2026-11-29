@@ -7,6 +7,119 @@ const DIRECT: &str = "cca://import?app=codex&baseUrl=https%3A%2F%2Fgateway.fixtu
 fn pending(view: &tauri::WebviewWindow<MockRuntime>) -> Value {
     invoke(view, "get_pending_connection_import", json!({})).unwrap()
 }
+
+#[test]
+fn shell_root_path_preserves_the_existing_route_and_exact_portal_authorization() {
+    let fixture = Fixture::new();
+    let mut flavor = super::portal_cases::locked_fixture();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    portal.status_enabled = true;
+    portal.clients.claude = true;
+    flavor.presets = vec![serde_json::from_value(json!({
+        "id":"public-demo","name":"Demo","baseUrl":"https://gateway.fixture.test/v1","model":"preset-model"
+    })).unwrap()];
+    let (app, view) = fixture.with_flavor(flavor);
+
+    let query = "flavor=test-distribution&portal=account&app=claude&action=account_status";
+    let status = format!("cca://portal?{query}");
+    let official = status.replace("account_status", "switch_official");
+    for (link, kind, client) in [
+        (status.as_str(), "portalStatus", "claude-desktop"),
+        (official.as_str(), "official", "claude-desktop"),
+        (
+            "cca://switch-mode?app=codex&mode=official",
+            "official",
+            "codex",
+        ),
+        (
+            "cca://switch-mode?app=codex&mode=provider",
+            "savedProvider",
+            "codex",
+        ),
+        (
+            "cca://import?app=codex&preset=public-demo",
+            "provider",
+            "codex",
+        ),
+        (DIRECT, "provider", "codex"),
+    ] {
+        for raw in [link.to_owned(), link.replacen('?', "/?", 1)] {
+            let draft = receive(&app, &view, &raw);
+            assert_eq!(
+                (draft["kind"].as_str(), draft["client"].as_str()),
+                (Some(kind), Some(client))
+            );
+            assert!(invoke(
+                &view,
+                "confirm_connection_switch",
+                json!({"client":client,"confirmation":draft["id"]})
+            )
+            .is_err());
+        }
+    }
+
+    for path in [
+        "//", "/.", "/./", "/..", "/sub/../", "/%2e/", "/%2F", "%2F", "\\",
+    ] {
+        for (route, fields) in [
+            ("portal", query),
+            ("switch-mode", "app=codex&mode=official"),
+            ("import", "app=codex&preset=public-demo"),
+        ] {
+            assert_eq!(
+                receive(&app, &view, &format!("cca://{route}{path}?{fields}"))["kind"],
+                "rejected"
+            );
+        }
+    }
+    for raw in [
+        format!("cca://user@portal/?{query}"),
+        format!("cca://portal:80/?{query}"),
+        format!("cca://portal/?{query}&app=claude"),
+        format!("cca://portal/?{query}#fragment"),
+        format!(
+            "cca://portal/?{}",
+            query.replace("test-distribution", "another-distribution")
+        ),
+        format!(
+            "cca://portal/?{}",
+            query.replace("portal=account", "portal=another")
+        ),
+        format!(
+            "cca://portal/?{}",
+            query.replace("app=claude", "app=antigravity")
+        ),
+        format!(
+            "cca://portal/?{}",
+            query.replace("action=account_status", "action=homepage")
+        ),
+        format!(
+            "cca://portal/?{}",
+            query.replace("app=claude", "app=%63laude")
+        ),
+        format!(
+            "cca://portal/?{}",
+            query.replace(
+                "&app=claude&action=account_status",
+                "&action=account_status&app=claude"
+            )
+        ),
+        "cca://switch-mode/?app=codex&mode=official&app=codex".to_owned(),
+        "cca://import/?app=codex&preset=public-demo&preset=public-demo".to_owned(),
+    ] {
+        assert_eq!(receive(&app, &view, &raw)["kind"], "rejected");
+    }
+    assert_eq!(
+        fs::read(fixture.home.join("auth.json")).unwrap(),
+        fixture.auth
+    );
+    assert_eq!(
+        fs::read(fixture.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert!(fixture.memory.values.lock().unwrap().is_empty());
+    assert!(fixture.opened.lock().unwrap().is_empty());
+}
 fn receive(
     app: &tauri::App<MockRuntime>,
     view: &tauri::WebviewWindow<MockRuntime>,
