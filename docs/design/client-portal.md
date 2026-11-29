@@ -100,7 +100,11 @@ Codex 的账户读取工具只对插件界面可见，金额与状态仅通过�
 
 **人工复验。** 在 Codex 中打开 Fixture Portal 后，若界面提示聚焦，请点面板内的按钮。官方订阅时，隐私开关前后均可显示「当前使用官方订阅」。有 L2 金额时，打开隐私模式后应显示「已隐藏余额」，低额提示也应消失。
 
-Claude 本机状态页可直接从管理器的 Fixture Portal 选择「Claude Desktop」打开。要从 Claude 侧栏进入，发行方须先按导出包中的部署说明提供公开 HTTPS `/mcp` 地址，再由用户在支持全局入口的 Claude 账号中添加连接器。Windows 还需将 `cca://` 关联到对应发行版。直接运行便携 EXE 不会建立该关联。同版 NSIS 安装包已构建，核对了安装脚本写入的带引号的程序路径及单一 URL 参数，以及卸载时对处理程序归属的检查。[Claude 侧栏接入条件](https://claude.com/docs/connectors/building/mcp-apps/entry-points)
+Claude 本机状态页可直接从管理器的 Fixture Portal 选择「Claude Desktop」打开。要从 Claude 侧栏进入，发行方须先按导出包中的部署说明提供公开 HTTPS `/mcp` 地址，再由用户在支持全局入口的 Claude 账号中添加连接器。Windows 用户可安装同版 NSIS 包，将 `cca://` 持久关联到管理器。直接运行便携 EXE 不会建立该关联。[Claude 侧栏接入条件](https://claude.com/docs/connectors/building/mcp-apps/entry-points)
+
+**持久协议关联。** 在没有旧安装或 `cca://` 处理程序的 Windows 账户上，使用 `3893e36` 对应的 NSIS 安装包完成当前用户安装。核对了安装目录中的程序与根目录 EXE 的 SHA-256，以及 Windows 实际采用的带引号的程序路径和单个 URL 参数。分别从导出的 Claude、Codex ZIP 取出只读状态链接，经系统登记的安装版转发到同一便携版窗口，先显示 Claude Desktop「实时余额暂不可用」，随后显示 Codex Desktop「当前使用官方订阅」。开着隐私模式完成两次转发，真实插件读到的签名隐私响应仅含 `hidden: true`。锁定配置的 20 项连接 IPC 回归及 Windows 冷启动、单实例转发专项再次通过。
+
+当前版本的隐私开关只在本次运行中生效，重启后默认关闭。本次持久关联现场验收保留了已经开启隐私模式的窗口。此前使用临时关联验证了同一二进制冷启动后的目标页面，安装目录中的程序经持久关联冷启动仍待现场复验。
 
 Windows x64 根目录人工验收 EXE 已更新为通过系统派发复验的版本，18,635,776 字节，SHA-256 为 `171bc3cad6724744635577486e8f7dd63dafe41ac59b9da265b7cc9b8f8b413b`，本地构建未签名。已核对根目录和 Release 文件的完整哈希，前端资源、账户策略与宿主模板也已和已签收的侧栏版本逐项比对。从最终窗口重新导出的 Codex ZIP（13,579 字节）及 Claude ZIP（6,585 字节）均与上述实测下载包逐字节相同。macOS 和 Linux 系统激活与宿主显示继续待实测。
 
