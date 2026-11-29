@@ -21,6 +21,7 @@ import type {
   ModelsCheckReport,
   OperationProgress,
   PortalClient,
+  PortalPresentation,
   QuitPolicy,
   RecoveryOutcome,
   TxJournal,
@@ -57,8 +58,8 @@ export async function activateClientPortalAction(client: PortalClient, actionId:
   await invokeCommand("activate_client_portal_action", { client, actionId });
 }
 
-export function exportClientPortalPackage(client: PortalClient): Promise<string> {
-  return invokeCommand("export_client_portal_package", { client });
+export function exportClientPortalPackage(client: PortalClient, presentation?: PortalPresentation): Promise<string> {
+  return invokeCommand("export_client_portal_package", { client, presentation });
 }
 
 export function getPendingConnectionImport() {

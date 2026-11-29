@@ -41,13 +41,16 @@
     "showOfficialSwitchAction": true,
     "clients": {
       "codex": {
-        "enabled": true
+        "enabled": true,
+        "presentation": "sidebar"
       },
       "claude": {
-        "enabled": true
+        "enabled": true,
+        "presentation": "sidebar"
       },
       "antigravity": {
-        "enabled": true
+        "enabled": true,
+        "presentation": "ideStatusBar"
       }
     },
     "actions": [

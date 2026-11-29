@@ -1,4 +1,6 @@
 //! Offline host packages generated solely from the validated, embedded portal.
+pub(crate) mod statusbar;
+
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
@@ -16,10 +18,28 @@ const SKILL: &str =
 
 type Files = BTreeMap<String, Vec<u8>>;
 
+pub(crate) mod sidebar;
+
 pub(crate) fn export(
     flavor: &BuildFlavor,
     client: PortalClient,
 ) -> Result<ClientPortalPackage, &'static str> {
+    let (files, name, suffix) = static_files(flavor, client, false)?;
+    archive(files, &name, suffix)
+}
+
+fn archive(files: Files, name: &str, suffix: &str) -> Result<ClientPortalPackage, &'static str> {
+    let bytes = workbench::build_zip_from_files(&files).map_err(|_| "无法生成客户端扩展包")?;
+    Ok(ClientPortalPackage {
+        filename: format!("{name}-{suffix}"),
+        bytes,
+    })
+}
+
+fn public_links(
+    flavor: &BuildFlavor,
+    client: PortalClient,
+) -> Result<Vec<(&str, String)>, &'static str> {
     let portal = enabled_portal(flavor, client).ok_or("此客户端未启用快捷入口")?;
     let mut links = Vec::new();
     for action in &portal.actions {
@@ -38,6 +58,27 @@ pub(crate) fn export(
             }
             PortalAction::ManagerDeepLink { .. } => return Err("扩展包包含未知的管理器入口"),
         };
+        links.push((label.as_str(), url));
+    }
+    if links.is_empty() {
+        return Err("此客户端没有可导出的快捷入口");
+    }
+    Ok(links)
+}
+
+fn package_name(flavor: &BuildFlavor, portal_id: &str) -> String {
+    let identity = workbench::sha256_hex(format!("{}\0{}", flavor.flavor_id, portal_id).as_bytes());
+    format!("cca-portal-{}", &identity[..24])
+}
+
+fn static_files(
+    flavor: &BuildFlavor,
+    client: PortalClient,
+    codex_sidebar: bool,
+) -> Result<(Files, String, &'static str), &'static str> {
+    let portal = enabled_portal(flavor, client).ok_or("此客户端未启用快捷入口")?;
+    let mut links = Vec::new();
+    for (label, url) in public_links(flavor, client)? {
         // CommonMark's angle destination supports parentheses. Entities in a URL
         // must survive Markdown entity decoding (notably '&copy;' in paths).
         let label = markdown_label(label);
@@ -53,17 +94,15 @@ pub(crate) fn export(
             links.push(format!("- [{label}](<{destination}>)"));
         }
     }
-    if links.is_empty() {
-        return Err("此客户端没有可导出的快捷入口");
-    }
     let catalog = links.join("\n");
     let title = &portal.display_name;
     let readme = format!("# {}\n\n{catalog}\n", markdown_label(title));
     // Host identifiers must be lowercase kebab-case. Including both identifiers
     // before hashing keeps variants with different case or separators distinct.
-    let identity =
-        workbench::sha256_hex(format!("{}\0{}", flavor.flavor_id, portal.portal_id).as_bytes());
-    let name = format!("cca-portal-{}", &identity[..24]);
+    let mut name = package_name(flavor, &portal.portal_id);
+    if codex_sidebar {
+        name.push_str("-sidebar");
+    }
     let mut files = Files::new();
     let suffix = match client {
         PortalClient::Codex => {
@@ -80,12 +119,16 @@ pub(crate) fn export(
             put_json(&mut files, ".agents/plugins/marketplace.json", &marketplace);
             files.insert("README.md".into(),
                 format!("将此目录保存在本机。打开此目录的终端，运行 `codex plugin marketplace add .`。在 Codex 的插件目录选择本地市场并安装，进入插件后选择服务链接提示。\n\n可在已安装插件中卸载，再运行 `codex plugin marketplace remove {name}` 移除这个本地市场。\n").into_bytes());
-            let manifest = json!({
+            let mut manifest = json!({
                 "name":name, "version": env!("CARGO_PKG_VERSION"), "description": DESCRIPTION,
                 "author": { "name": flavor.branding.app_name }, "skills": "./skills/",
                 "interface": { "displayName": title, "shortDescription": DESCRIPTION,
                                "defaultPrompt": [PROMPT] }
             });
+            if codex_sidebar {
+                manifest["mcpServers"] = json!("./.mcp.json");
+                manifest["requires_local_executor"] = json!(true);
+            }
             // This is the documented compatibility format for Codex Desktop.
             put_json(
                 &mut files,
@@ -127,11 +170,7 @@ pub(crate) fn export(
             "claude.mcpb"
         }
     };
-    let bytes = workbench::build_zip_from_files(&files).map_err(|_| "无法生成客户端扩展包")?;
-    Ok(ClientPortalPackage {
-        filename: format!("{name}-{suffix}"),
-        bytes,
-    })
+    Ok((files, name, suffix))
 }
 
 fn markdown_label(value: &str) -> String {

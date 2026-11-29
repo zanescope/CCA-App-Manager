@@ -9,7 +9,7 @@ use std::{
 };
 use tempfile::{tempdir, TempDir};
 
-fn flavor() -> BuildFlavor {
+pub(super) fn flavor() -> BuildFlavor {
     serde_json::from_value(json!({
         "schemaVersion": 2, "flavorId": "North_1", "allowCustomEndpoints": false,
         "alwaysAllowOfficialSubscription": true, "branding": Branding::default(),
@@ -34,7 +34,7 @@ fn unpack(flavor: &BuildFlavor, client: PortalClient, suffix: &str) -> TempDir {
     directory
 }
 
-fn assert_public_files(directory: &Path) {
+pub(super) fn assert_public_files(directory: &Path) {
     for entry in fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
@@ -226,3 +226,6 @@ fn codex_cli_installs_and_removes_the_export_in_an_isolated_profile() {
         );
     }
 }
+
+mod http;
+mod statusbar;

@@ -241,3 +241,61 @@ fn antigravity_alone_requires_a_visible_public_url_until_it_has_connection_slots
     s["clientPortal"]["actions"][0]["visibleWhen"] = json!("always");
     assert!(project(&s).is_ok());
 }
+
+#[test]
+fn host_presentations_are_explicit_and_valid_only_for_the_named_client() {
+    use super::flavor_schema::{PortalPresentation, PortalPresentations};
+    let mut source = configured();
+    assert_eq!(
+        project(&source)
+            .unwrap()
+            .client_portal
+            .unwrap()
+            .presentations,
+        PortalPresentations::default()
+    );
+    for (client, valid, wrong, expected) in [
+        (
+            "codex",
+            "sidebar",
+            "ideStatusBar",
+            PortalPresentation::Sidebar,
+        ),
+        (
+            "claude",
+            "sidebar",
+            "ideStatusBar",
+            PortalPresentation::Sidebar,
+        ),
+        (
+            "antigravity",
+            "ideStatusBar",
+            "sidebar",
+            PortalPresentation::IdeStatusBar,
+        ),
+    ] {
+        source["clientPortal"]["clients"][client] = json!({"enabled": true, "presentation": valid});
+        let settings = project(&source)
+            .unwrap()
+            .client_portal
+            .unwrap()
+            .presentations;
+        assert_eq!(
+            serde_json::to_value(settings).unwrap()[client],
+            serde_json::to_value(expected).unwrap()
+        );
+        source["clientPortal"]["clients"][client]["presentation"] = json!(wrong);
+        assert!(project(&source).is_err());
+        source = configured();
+    }
+    source["clientPortal"]["clients"]["claude"] = json!({"enabled":false,"presentation":"sidebar"});
+    assert_eq!(
+        project(&source)
+            .unwrap()
+            .client_portal
+            .unwrap()
+            .presentations
+            .claude,
+        None
+    );
+}

@@ -1,6 +1,6 @@
 //! Desktop shortcuts resolve against the receiving distribution. No URL, file path,
 //! connection request or confirmation ticket is accepted from the renderer.
-use crate::flavor::{BuildFlavor, ClientPortal, PortalAction};
+use crate::flavor::{BuildFlavor, ClientPortal, PortalAction, PortalPresentation};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use url::Url;
@@ -257,11 +257,33 @@ pub(crate) fn export(
     desktop: &PortalDesktop,
     flavor: &BuildFlavor,
     client: PortalClient,
+    presentation: Option<PortalPresentation>,
 ) -> Result<String, IpcError> {
-    enabled_portal(flavor, client).ok_or_else(unavailable)?;
+    let portal = enabled_portal(flavor, client).ok_or_else(unavailable)?;
+    if presentation.is_some()
+        && presentation
+            != match client {
+                PortalClient::Codex => portal.presentations.codex,
+                PortalClient::Claude => portal.presentations.claude,
+                PortalClient::Antigravity => portal.presentations.antigravity,
+            }
+    {
+        return Err(unavailable());
+    }
     #[cfg(any(cca_client_portal, test))]
     {
-        let package = crate::portal_package::export(flavor, client).map_err(|_| unavailable())?;
+        use crate::portal_package;
+        let package = match (client, presentation) {
+            (_, None) => portal_package::export(flavor, client),
+            (PortalClient::Codex | PortalClient::Claude, Some(PortalPresentation::Sidebar)) => {
+                portal_package::sidebar::export(flavor, client)
+            }
+            (PortalClient::Antigravity, Some(PortalPresentation::IdeStatusBar)) => {
+                portal_package::statusbar::export_statusbar(flavor)
+            }
+            _ => return Err(unavailable()),
+        }
+        .map_err(|_| unavailable())?;
         let save_error = || WorkbenchError::precondition("无法将扩展包保存到系统下载目录。");
         let dir = desktop.downloads.as_deref().ok_or_else(save_error)?;
         save_package(dir, package).map_err(|_| save_error().into())

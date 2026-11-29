@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>服务目录</title>
+<style>
+  :root { color-scheme: light dark; font: 100% system-ui, sans-serif; }
+  body { margin: 1.5rem; max-width: 46rem; }
+  h1 { font-size: 1.35rem; }
+  ul { list-style: none; padding: 0; }
+  li { margin-block: 1.3rem; }
+  button { font: inherit; padding: .45rem .8rem; cursor: pointer; }
+  small { display: block; margin-top: .35rem; overflow-wrap: anywhere; }
+</style>
+<h1><!--title--></h1>
+<ul><!--links--></ul>
+<p id="status" role="status"></p>
+<script>
+  const status = document.getElementById('status');
+  const buttons = Array.from(document.querySelectorAll('button[data-url]'));
+  const pending = new Set();
+  let ready = false;
+  let nextId = 2;
+  function post(message) {
+    window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
+  }
+  function explain() {
+    status.textContent = '若宿主未打开链接，可复制显示的公开地址。切回官方请在管理器的「接口配置」页预览并确认。';
+  }
+  window.addEventListener('message', event => {
+    const message = event.data;
+    if (event.source !== window.parent || !message || message.jsonrpc !== '2.0') return;
+    if (message.id === 1 && !ready && message.result?.protocolVersion === '2026-01-26') {
+      ready = true;
+      post({ method: 'ui/notifications/initialized', params: {} });
+      return;
+    }
+    if (pending.delete(message.id) && (message.error || message.result?.isError)) explain();
+  });
+  for (const button of buttons) {
+    button.addEventListener('click', () => {
+      if (!ready) { explain(); return; }
+      const id = nextId++;
+      pending.add(id);
+      post({ id, method: 'ui/open-link', params: { url: button.dataset.url } });
+    });
+  }
+  post({ id: 1, method: 'ui/initialize', params: {
+    appInfo: { name: 'cca-portal', version: '1.0.0' }, appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
+    protocolVersion: '2026-01-26'
+  } });
+</script>
+</html>

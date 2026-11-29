@@ -1,5 +1,6 @@
 use super::super::flavor_schema::{
-    Branding, ClientPortal, PortalAction, PortalClients, SupportLink,
+    Branding, ClientPortal, PortalAction, PortalClients, PortalPresentation, PortalPresentations,
+    SupportLink,
 };
 use super::{canonical_host, images, preset_host, valid_id};
 use serde::Deserialize;
@@ -135,6 +136,7 @@ struct ClientsSource {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Placement {
     enabled: bool,
+    presentation: Option<PortalPresentation>,
     primary_placement: Option<String>,
     collapsed_placement: Option<String>,
     // Reserved placement hints for the host-specific surfaces.
@@ -147,7 +149,7 @@ struct Placement {
 }
 
 fn enabled(
-    placement: Option<Placement>,
+    placement: Option<&Placement>,
     primary: &str,
     collapsed: &str,
 ) -> Result<bool, &'static str> {
@@ -270,14 +272,35 @@ pub(super) fn portal(
         }
         probe.endpoint_url.as_deref().map(approved).transpose()?;
     }
+    let presentation =
+        |entry: Option<&Placement>, supported| match entry.and_then(|p| p.presentation) {
+            Some(value) if value != supported => Err("unsupported client presentation"),
+            value => Ok(value.filter(|_| entry.is_some_and(|p| p.enabled))),
+        };
+    let presentations = PortalPresentations {
+        codex: presentation(p.clients.codex.as_ref(), PortalPresentation::Sidebar)?,
+        claude: presentation(p.clients.claude.as_ref(), PortalPresentation::Sidebar)?,
+        antigravity: presentation(
+            p.clients.antigravity.as_ref(),
+            PortalPresentation::IdeStatusBar,
+        )?,
+    };
     let clients = PortalClients {
-        codex: enabled(p.clients.codex, "sidebar_bottom", "title_bar_right")?,
+        codex: enabled(
+            p.clients.codex.as_ref(),
+            "sidebar_bottom",
+            "title_bar_right",
+        )?,
         claude: enabled(
-            p.clients.claude,
+            p.clients.claude.as_ref(),
             "sidebar_bottom",
             "sidebar_collapsed_bottom",
         )?,
-        antigravity: enabled(p.clients.antigravity, "status_bar_right", "title_bar_right")?,
+        antigravity: enabled(
+            p.clients.antigravity.as_ref(),
+            "status_bar_right",
+            "title_bar_right",
+        )?,
     };
     if !(clients.codex || clients.claude || clients.antigravity) {
         return Err("portal requires an enabled client");
@@ -349,6 +372,7 @@ pub(super) fn portal(
         allowed_portal_hosts: hosts.into_iter().collect(),
         default_opt_in: p.default_opt_in,
         clients,
+        presentations,
         actions,
     }))
 }

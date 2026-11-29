@@ -4,6 +4,7 @@ dist/
 target/
 src-tauri/target/
 src-tauri/gen/schemas/
+/CCA-App-Manager-M3A-Acceptance.exe
 
 # OS & editor artifacts
 .DS_Store

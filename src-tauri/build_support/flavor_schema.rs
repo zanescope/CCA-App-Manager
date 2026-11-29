@@ -74,6 +74,8 @@ pub struct ClientPortal {
     pub allowed_portal_hosts: Vec<String>,
     pub default_opt_in: bool,
     pub clients: PortalClients,
+    #[serde(default)]
+    pub presentations: PortalPresentations,
     pub actions: Vec<PortalAction>,
 }
 
@@ -82,6 +84,21 @@ pub struct PortalClients {
     pub codex: bool,
     pub claude: bool,
     pub antigravity: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS, Default)]
+#[serde(default)]
+pub struct PortalPresentations {
+    pub codex: Option<PortalPresentation>,
+    pub claude: Option<PortalPresentation>,
+    pub antigravity: Option<PortalPresentation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum PortalPresentation {
+    Sidebar,
+    IdeStatusBar,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]

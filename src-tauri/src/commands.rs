@@ -26,7 +26,7 @@ use crate::coordinator::{
     CodexArchiveInstallOptions, CodexArchiveInstallResult, CodexLocalizeOptions,
     CodexLocalizeResult, CodexRestoreResult,
 };
-use crate::flavor::BuildFlavor;
+use crate::flavor::{BuildFlavor, PortalPresentation};
 use crate::portal::{self, Destination, PortalClient, PortalDesktop};
 use crate::process_guard::{check_app_processes as run_process_check, ProcessCheckReport};
 use crate::AppState;
@@ -622,10 +622,11 @@ pub fn activate_client_portal_action<R: tauri::Runtime>(
 #[tauri::command(async)]
 pub fn export_client_portal_package(
     client: PortalClient,
+    presentation: Option<PortalPresentation>,
     desktop: State<'_, PortalDesktop>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<String> {
-    portal::export(&desktop, &connections.flavor, client)
+    portal::export(&desktop, &connections.flavor, client, presentation)
 }
 
 #[tauri::command]

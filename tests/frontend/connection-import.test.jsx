@@ -355,6 +355,7 @@ test("package export uses the explicitly selected enabled client, shows installa
   await click(portal.displayName);
   const choices = element.querySelector("#portal-client");
   expect([...choices.options].map(o => o.value)).toEqual(["claude", "antigravity"]);
+  expect(element.querySelector("#portal-presentation")).toBeNull();
   expect(element.textContent).toContain("桌面应用 → 扩展旁的管理 → 高级设置 → 安装扩展");
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
   await click("保存入口安装包");
@@ -387,4 +388,26 @@ test.each([
     expect(button("保存入口安装包")).toBeTruthy();
   }
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
+});
+
+test("host packages require build opt-in and a fresh explicit export for the selected client", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal,
+    presentations: { codex: "sidebar", claude: "sidebar", antigravity: "ideStatusBar" } } });
+  ipc.exportClientPortalPackage.mockResolvedValue("entry-package");
+  await render();
+  await click(portal.displayName);
+  for (const [client, mode, instruction] of [["codex", "sidebar", "本地插件市场"], ["claude", "sidebar", "HTTPS"], ["antigravity", "ideStatusBar", "VSIX"]]) {
+    await choosePortalClient(client);
+    const select = element.querySelector("#portal-presentation");
+    expect(select.value).toBe("");
+    expect(element.textContent).not.toContain("entry-package");
+    await act(async () => { select.value = mode; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(element.textContent).toContain(instruction);
+    await click("保存入口安装包");
+    expect(ipc.exportClientPortalPackage).toHaveBeenLastCalledWith(client, mode);
+    expect(element.textContent).toContain("entry-package");
+  }
+  expect(ipc.exportClientPortalPackage).toHaveBeenCalledTimes(3);
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });

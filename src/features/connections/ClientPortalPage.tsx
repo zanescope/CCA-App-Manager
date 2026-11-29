@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import {
-  activateClientPortalAction, exportClientPortalPackage, type ClientPortal, type PortalAction, type PortalClient,
+  activateClientPortalAction, exportClientPortalPackage, type ClientPortal, type PortalAction, type PortalClient, type PortalPresentation,
 } from "../../shared/ipc";
 
 const clients = {
@@ -9,6 +9,12 @@ const clients = {
   claude: { name: "Claude Desktop", install: "在 Claude 的「设置 → 桌面应用 → 扩展旁的管理 → 高级设置 → 安装扩展」中选择下载的 .mcpb 文件。旧版从「设置 → 扩展」进入高级设置。安装后，可从聊天的提示词列表打开入口。" },
   antigravity: { name: "Antigravity Desktop", install: <>解压到保留目录，在 Antigravity 输入 <code>{"/plugin install <解压目录>"}</code>。安装后，可从插件的起始提示或 <code>/cca-portal</code> 打开入口。</> },
 } satisfies Record<PortalClient, { name: string; install: ReactNode }>;
+
+const hostEntries = {
+  codex: { name: "Codex 全局侧栏", install: "准备好 Node.js，解压并添加本地插件市场。安装侧栏插件后，在支持全局入口的 Codex 中打开。移除时卸载该插件并移除其本地市场。" },
+  claude: { name: "Claude 侧栏连接器", install: "解压并按包内说明将连接器部署到自己的 HTTPS 服务。在已开通统一体验与侧栏入口的 Claude 账户中添加远程连接器，从 Artifacts 固定到侧栏。移除时取消固定并断开连接器。" },
+  antigravity: { name: "Antigravity IDE 右侧状态栏", install: "在 Antigravity IDE 的扩展视图选择「从 VSIX 安装」。启用后在右侧状态栏打开入口，可在扩展视图禁用或卸载。" },
+};
 
 function availableAction(action: PortalAction, client: PortalClient) {
   return action.kind === "open_url" || (action.kind === "manager_deep_link" && client !== "antigravity");
@@ -22,6 +28,7 @@ export function availablePortalClients(portal?: ClientPortal | null) {
 type Props = { portal: ClientPortal; available: PortalClient[]; privacyMode: boolean; onSwitchQueued: () => void };
 export function ClientPortalPage({ portal, available, privacyMode, onSwitchQueued }: Props) {
   const [client, setClient] = useState(available[0]);
+  const [presentation, setPresentation] = useState<PortalPresentation | "">("");
   const [saved, setSaved] = useState("");
   const [failed, setFailed] = useState(false);
   const [working, setWorking] = useState(false);
@@ -36,7 +43,7 @@ export function ClientPortalPage({ portal, available, privacyMode, onSwitchQueue
   }
   async function save() {
     setSaved("");
-    const filename = await exportClientPortalPackage(client);
+    const filename = presentation ? await exportClientPortalPackage(client, presentation) : await exportClientPortalPackage(client);
     setSaved(filename);
   }
   const actions = portal.actions.filter(action => availableAction(action, client));
@@ -49,7 +56,7 @@ export function ClientPortalPage({ portal, available, privacyMode, onSwitchQueue
       <div className="field">
         <label htmlFor="portal-client">目标客户端</label>
         <select id="portal-client" value={client} disabled={working}
-          onChange={event => { setClient(event.target.value as PortalClient); setSaved(""); setFailed(false); }}>
+          onChange={event => { setClient(event.target.value as PortalClient); setPresentation(""); setSaved(""); setFailed(false); }}>
           {available.map(id => <option value={id} key={id}>{clients[id].name}</option>)}
         </select>
       </div>
@@ -67,8 +74,16 @@ export function ClientPortalPage({ portal, available, privacyMode, onSwitchQueue
       </div>)}
     </div>}
     <div className="portal-install">
-      <h3>在 {clients[client].name} 中添加入口</h3>
-      <p>{clients[client].install}</p>
+      <h3>{presentation ? hostEntries[client].name : `在 ${clients[client].name} 中添加入口`}</h3>
+      {portal.presentations?.[client] && <div className="field">
+        <label htmlFor="portal-presentation">安装包类型</label>
+        <select id="portal-presentation" value={presentation} disabled={working}
+          onChange={event => { setPresentation(event.target.value as PortalPresentation | ""); setSaved(""); setFailed(false); }}>
+          <option value="">静态快捷入口</option>
+          <option value={portal.presentations[client]!}>{hostEntries[client].name}</option>
+        </select>
+      </div>}
+      <p>{presentation ? hostEntries[client].install : clients[client].install}</p>
       <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(save)}>
         保存入口安装包
       </BusyButton>

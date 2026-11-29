@@ -10,6 +10,7 @@ fn locked_fixture() -> BuildFlavor {
     flavor.client_portal = Some(serde_json::from_value::<ClientPortal>(json!({
         "portalId":"account", "displayName":"Account", "defaultOptIn":true,
         "allowedPortalHosts":["account.example.org"], "clients":{"codex":true,"claude":false,"antigravity":true},
+        "presentations":{"codex":"sidebar","claude":"sidebar"},
         "actions":[{"kind":"open_url","id":"balance","label":"Account","url":"https://account.example.org/account"},
                    {"kind":"manager_deep_link","id":"switch_official","label":"Official"}]
     })).unwrap());
@@ -72,6 +73,13 @@ fn portal_click_and_exported_link_require_new_explicit_consent_before_restoring_
     assert!(confirm(&view, &receipt).is_err());
     let link =
         "cca://portal?flavor=test-distribution&portal=account&app=codex&action=switch_official";
+    #[cfg(cca_client_portal)]
+    let exported = exported_sidebar_link(&f, &view, "codex");
+    #[cfg(cca_client_portal)]
+    let link = {
+        assert_eq!(exported, link);
+        exported.as_str()
+    };
     let receiver = app.state::<ConnectionIpcState>();
     for bad in [
         link.replace("test-distribution", "other"),
@@ -105,9 +113,16 @@ fn claude_shortcut_selects_desktop_and_leaves_other_slots_untouched() {
     let (app, view) = f.with_flavor(flavor);
     let pending = || invoke(&view, "get_pending_connection_import", json!({})).unwrap();
     let receiver = app.state::<ConnectionIpcState>();
-    assert!(receiver.receive_connection_link(
-        "cca://portal?flavor=test-distribution&portal=account&app=claude&action=switch_official"
-    ));
+    let link =
+        "cca://portal?flavor=test-distribution&portal=account&app=claude&action=switch_official";
+    #[cfg(cca_client_portal)]
+    let exported = exported_sidebar_link(&f, &view, "claude");
+    #[cfg(cca_client_portal)]
+    let link = {
+        assert_eq!(exported, link);
+        exported.as_str()
+    };
+    assert!(receiver.receive_connection_link(link));
     let from_link = pending();
     assert_eq!(from_link["client"], "claude-desktop");
     assert_eq!(from_link["kind"], "official");
@@ -213,6 +228,33 @@ fn embedded_portal_exports_only_enabled_clients_to_the_native_download_folder() 
             assert!(result.is_err());
         }
     }
+    for client in ["codex", "claude", "antigravity"] {
+        for mode in ["sidebar", "ideStatusBar"] {
+            let result = invoke(
+                &view,
+                "export_client_portal_package",
+                json!({
+                    "client": client, "presentation": mode, "enabled": true, "confirm": true
+                }),
+            );
+            let expected = public["clientPortal"]["presentations"][client] == mode
+                && (client != "antigravity"
+                    || public["clientPortal"]["actions"]
+                        .as_array()
+                        .is_some_and(|actions| {
+                            actions.iter().any(|action| action["kind"] == "open_url")
+                        }));
+            assert_eq!(result.is_ok(), expected, "{client} {mode}");
+            if let Ok(file) = result {
+                let name = file.as_str().unwrap();
+                assert!(name.ends_with(if mode == "sidebar" { ".zip" } else { ".vsix" }));
+                assert!(fs::read(downloads.join(name)).unwrap().starts_with(b"PK"));
+            }
+        }
+    }
+    assert!(invoke(&view, "get_pending_connection_import", json!({}))
+        .unwrap()
+        .is_null());
     if flavor.client_portal.is_none() {
         assert!(!downloads.exists());
         assert!(invoke(
@@ -231,4 +273,38 @@ fn embedded_portal_exports_only_enabled_clients_to_the_native_download_folder() 
         CONFIG.as_bytes()
     );
     assert!(f.memory.values.lock().unwrap().is_empty());
+}
+
+#[cfg(cca_client_portal)]
+fn exported_sidebar_link(
+    f: &Fixture,
+    view: &tauri::WebviewWindow<MockRuntime>,
+    client: &str,
+) -> String {
+    use installer::{extract_zip_bytes_safely, ExtractLimits};
+    let name = invoke(
+        view,
+        "export_client_portal_package",
+        json!({"client": client, "presentation": "sidebar"}),
+    )
+    .unwrap();
+    let bytes = fs::read(f.root.join("downloads").join(name.as_str().unwrap())).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    extract_zip_bytes_safely(&bytes, dir.path(), ExtractLimits::default()).unwrap();
+    let view_path = if client == "codex" {
+        let market: Value = serde_json::from_slice(
+            &fs::read(dir.path().join(".agents/plugins/marketplace.json")).unwrap(),
+        )
+        .unwrap();
+        dir.path()
+            .join("plugins")
+            .join(market["name"].as_str().unwrap())
+            .join("server/view.html")
+    } else {
+        dir.path().join("view.html")
+    };
+    let html = fs::read_to_string(view_path).unwrap();
+    let (_, link) = html.split_once("data-url=\"cca://").unwrap();
+    let (query, _) = link.split_once('"').unwrap();
+    format!("cca://{}", query.replace("&amp;", "&"))
 }
