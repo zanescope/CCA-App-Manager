@@ -10,6 +10,10 @@ import "./connections.css";
 
 type Status = Awaited<ReturnType<typeof getConnectionStatus>>;
 type Preview = Awaited<ReturnType<typeof previewConnectionSwitch>>;
+type SwitchImport = PendingConnectionImport & { kind: Exclude<PendingConnectionImport["kind"], "portalStatus"> };
+function isSwitchImport(request: PageProps["pendingImport"]): request is SwitchImport {
+  return !!request && request.kind !== "portalStatus";
+}
 type PageProps = {
   privacyMode: boolean;
   onApplied?: () => void;
@@ -67,7 +71,8 @@ export function ConnectionsPage(props: PageProps) {
   </section>;
 }
 
-function DesktopConnectionsPage({ privacyMode, onApplied, pendingImport, onDismissImport, onBeginImportConfirm }: PageProps) {
+function DesktopConnectionsPage({ privacyMode, onApplied, pendingImport: request, onDismissImport, onBeginImportConfirm }: PageProps) {
+  const pendingImport = isSwitchImport(request) ? request : null;
   const [client, setClient] = useState<Client>("codex");
   const [importResult, setImportResult] = useState<Notice | null>(null);
   const { flavor, failed: loadError, retry } = useFlavor();
@@ -101,7 +106,8 @@ function DesktopConnectionsPage({ privacyMode, onApplied, pendingImport, onDismi
   </>;
 }
 
-type PanelProps = Pick<PageProps, "privacyMode" | "onApplied" | "pendingImport" | "onBeginImportConfirm"> & {
+type PanelProps = Pick<PageProps, "privacyMode" | "onApplied" | "onBeginImportConfirm"> & {
+  pendingImport: SwitchImport | null;
   client: Client; flavor: Flavor | null; initialNotice: Notice | null; finishImport: (result?: Notice | null) => void;
 };
 function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport, finishImport, onBeginImportConfirm, initialNotice }: PanelProps) {

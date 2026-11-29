@@ -1,12 +1,10 @@
 //! Suite D uses a local TLS origin and an ephemeral trust anchor. Production always
 //! constructs its transport with the platform-independent default trusted roots.
 use super::*;
+use crate::tls_fixture::{redirect, tls_origin};
 use std::io::Read;
 use std::net::TcpListener;
 use std::thread;
-#[path = "../../../../tests/fixtures/tls_origin.rs"]
-mod tls_fixture;
-use tls_fixture::{redirect, tls_origin};
 
 #[tokio::test]
 async fn exact_https_origin_is_opt_in_and_preserves_protocol_header_on_the_accepted_hop() {

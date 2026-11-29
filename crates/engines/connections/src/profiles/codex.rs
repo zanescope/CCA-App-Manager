@@ -80,9 +80,7 @@ pub(crate) fn is_official_auth(data: &[u8]) -> bool {
     auth_object(data).is_ok_and(|auth| official_auth(&auth))
 }
 
-/// Only a known built-in subscription identity can be used for selecting history rows.
-pub fn official_history_provider(saved: &ProfileFiles) -> Result<String, ProfileError> {
-    let doc = document(file(saved, CONFIG)?)?;
+fn require_unshadowed_route(doc: &DocumentMut) -> Result<(), ProfileError> {
     if let Some(selected) = doc.get("profile") {
         let name = selected.as_str().ok_or(ProfileError::Invalid(CONFIG))?;
         let selected = table(doc.get("profiles"))?.and_then(|profiles| profiles.get(name));
@@ -100,6 +98,50 @@ pub fn official_history_provider(saved: &ProfileFiles) -> Result<String, Profile
             return Err(ProfileError::Conflict(CONFIG));
         }
     }
+    Ok(())
+}
+
+pub(crate) fn codex_probe_route(
+    config: Option<&[u8]>,
+) -> Result<Option<super::ProbeRoute>, ProfileError> {
+    let doc = document(config)?;
+    require_unshadowed_route(&doc)?;
+    let gateway = table(doc.get(PROVIDERS))?.and_then(|t| t.get(CODEX_PROVIDER_ID));
+    let Some(gateway) = table(gateway)? else {
+        return Ok(None);
+    };
+    let Some(base) = gateway.get("base_url").and_then(Item::as_str) else {
+        return Ok(None);
+    };
+    if doc.get("model_provider").and_then(Item::as_str) != Some(CODEX_PROVIDER_ID)
+        || gateway.get("wire_api").and_then(Item::as_str) != Some("responses")
+        || gateway.get("requires_openai_auth").and_then(Item::as_bool) != Some(false)
+        || gateway.iter().any(|(k, _)| {
+            !matches!(
+                k,
+                "name"
+                    | "base_url"
+                    | "wire_api"
+                    | "requires_openai_auth"
+                    | "experimental_bearer_token"
+            )
+        })
+    {
+        return Ok(None);
+    }
+    match gateway.get("experimental_bearer_token") {
+        Some(item) if item.as_str().is_none() => Ok(None),
+        token => Ok(Some(super::ProbeRoute::new(
+            base,
+            token.and_then(Item::as_str),
+        ))),
+    }
+}
+
+/// Only a known built-in subscription identity can be used for selecting history rows.
+pub fn official_history_provider(saved: &ProfileFiles) -> Result<String, ProfileError> {
+    let doc = document(file(saved, CONFIG)?)?;
+    require_unshadowed_route(&doc)?;
     if doc
         .get("model_provider")
         .is_some_and(|v| v.as_str() != Some("openai"))

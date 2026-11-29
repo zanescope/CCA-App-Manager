@@ -151,9 +151,14 @@ fn compile_reads_assets_relative_to_the_flavor_watches_them_and_discards_source_
     )
     .unwrap();
     assert_eq!(watched, [config.clone(), logo.clone(), badge.clone()]);
-    let image = result.branding.logo_data_url.unwrap();
+    let image = result.public.branding.logo_data_url.unwrap();
     assert_eq!(
-        result.client_portal.unwrap().badge_icon_data_url.as_deref(),
+        result
+            .public
+            .client_portal
+            .unwrap()
+            .badge_icon_data_url
+            .as_deref(),
         Some(image.as_str())
     );
     let data = STANDARD
@@ -192,7 +197,8 @@ fn only_decoded_static_bounded_png_pixels_are_published() {
     let f = flavor_config::compile(None, logo, |_| Ok(bytes.clone())).unwrap();
     let data = STANDARD
         .decode(
-            f.branding
+            f.public
+                .branding
                 .logo_data_url
                 .unwrap()
                 .strip_prefix("data:image/png;base64,")
@@ -217,7 +223,7 @@ fn blueprint_flavor_example_compiles_to_all_three_clients_and_static_entry_actio
         Ok(SHAPE.as_bytes().to_vec())
     })
     .unwrap();
-    let portal = flavor.client_portal.unwrap();
+    let portal = flavor.public.client_portal.unwrap();
     assert!(portal.clients.codex && portal.clients.claude && portal.clients.antigravity);
     assert!(portal.badge_icon_data_url.is_some() && portal.default_opt_in);
     assert!(
@@ -386,4 +392,47 @@ fn acceptance_fixture_reports_menu_tray_and_desktop_requests_separately_from_sid
     assert!(project(&source).unwrap().client_portal.is_none());
     source["flavorId"] = json!("community");
     assert!(project(&source).unwrap().client_portal.is_none());
+}
+
+#[test]
+fn account_probe_configuration_is_native_only_and_homepage_always_requires_key_evidence() {
+    let mut source = configured();
+    source["clientPortal"]["actions"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("visibleWhen");
+    source["clientPortal"]["liveBalance"]["refreshCooldownSec"] = json!(73);
+    source["clientPortal"]["liveBalance"]["lowBalanceWarnCny"] = json!(4.25);
+    let compile = |s: &Value| {
+        flavor_config::compile(
+            Some(&serde_json::to_vec(s).unwrap()),
+            None,
+            |_| unreachable!(),
+        )
+        .unwrap()
+    };
+    let compiled = compile(&source);
+    assert!(
+        compiled
+            .public
+            .client_portal
+            .as_ref()
+            .unwrap()
+            .status_enabled
+    );
+    let public = serde_json::to_string(&compiled.public).unwrap();
+    for private in ["Homepage", "/models", "/balance", "lowBalanceWarnCny"] {
+        assert!(!public.contains(private));
+    }
+    let balance = compiled.account.balance.unwrap();
+    assert_eq!(balance.endpoint.url, "https://portal.example/balance");
+    assert_eq!(balance.endpoint.cooldown_secs, 73);
+    assert_eq!(balance.low_cny, 4.25);
+    assert_eq!(compiled.account.validation.unwrap().cooldown_secs, 60);
+    assert_eq!(compiled.account.homepage.unwrap().label, "Homepage");
+    source["clientPortal"]["liveBalance"]["enabled"] = json!(false);
+    source["clientPortal"]["keyValidation"]["enabled"] = json!(false);
+    let disabled = compile(&source);
+    assert!(!disabled.public.client_portal.unwrap().status_enabled);
+    assert!(disabled.account.balance.is_none() && disabled.account.validation.is_none());
 }

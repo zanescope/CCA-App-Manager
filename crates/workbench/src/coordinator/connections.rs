@@ -218,6 +218,28 @@ impl OperationCoordinator {
             .status(&home, client)?)
     }
 
+    /// The native caller supplies only probe URLs from the compiled distribution.
+    pub fn portal_probe_context(
+        &self,
+        client: Client,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        endpoint_urls: &[&str],
+    ) -> Result<::connections::PortalProbeContext, WorkbenchError> {
+        if endpoint_urls.is_empty() || client == Client::ClaudeCode {
+            return Ok(::connections::PortalProbeContext::Unavailable);
+        }
+        if client == Client::ClaudeDesktop {
+            ::connections::require_local_desktop_configuration()?;
+        }
+        let home = self.connection_home(client)?;
+        Ok(self.connection_engine(policy, vault).portal_probe_context(
+            &home,
+            client,
+            endpoint_urls,
+        )?)
+    }
+
     pub fn preview_connection_switch(
         &self,
         client: Client,

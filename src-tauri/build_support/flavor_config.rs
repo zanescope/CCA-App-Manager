@@ -1,4 +1,10 @@
-use super::flavor_schema::{BuildFlavor, ConnectionPreset};
+use super::flavor_schema::{BuildFlavor, ConnectionPreset, PortalAccountPolicy};
+
+#[derive(Debug)]
+pub struct CompiledFlavor {
+    pub public: BuildFlavor,
+    pub account: PortalAccountPolicy,
+}
 use serde::{de::IgnoredAny, Deserialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,7 +43,7 @@ pub fn compile_from_paths(
     config: Option<&Path>,
     logo: Option<&Path>,
     mut watch: impl FnMut(&Path),
-) -> Result<BuildFlavor, &'static str> {
+) -> Result<CompiledFlavor, &'static str> {
     let mut read = |path: &Path, max: u64| {
         if path
             .to_str()
@@ -69,7 +75,7 @@ pub fn compile(
     input: Option<&[u8]>,
     logo: Option<&Path>,
     mut asset: impl FnMut(&Path) -> Result<Vec<u8>, &'static str>,
-) -> Result<BuildFlavor, &'static str> {
+) -> Result<CompiledFlavor, &'static str> {
     let source = match input {
         Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid flavor fields")?,
         None => Source {
@@ -155,9 +161,13 @@ pub fn compile(
     flavor.allowed_endpoint_hosts = hosts.into_iter().collect();
     flavor.branding =
         presentation::branding(source.branding.unwrap_or_default(), logo, &mut asset)?;
-    flavor.client_portal =
+    let (portal, account) =
         presentation::portal(source.client_portal, &flavor.flavor_id, &mut asset)?;
-    Ok(flavor)
+    flavor.client_portal = portal;
+    Ok(CompiledFlavor {
+        public: flavor,
+        account,
+    })
 }
 
 fn valid_id(value: &str) -> bool {

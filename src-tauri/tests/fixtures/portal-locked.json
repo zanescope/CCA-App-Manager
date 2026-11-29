@@ -34,7 +34,8 @@
     "portalId": "fixture-portal",
     "displayName": "Fixture Portal",
     "allowedPortalHosts": [
-      "accounts.example.org"
+      "accounts.example.org",
+      "api.example.com"
     ],
     "defaultOptIn": true,
     "allowUserToggle": true,
@@ -57,6 +58,8 @@
         "presentation": "ideStatusBar"
       }
     },
+    "liveBalance": { "enabled": true, "endpointUrl": "https://api.example.com/portal/balance", "lowBalanceWarnCny": 10.0 },
+    "keyValidation": { "enabled": true, "endpointUrl": "https://api.example.com/v1/models" },
     "actions": [
       {
         "id": "balance",

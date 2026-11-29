@@ -58,6 +58,10 @@ export async function activateClientPortalAction(client: PortalClient, actionId:
   await invokeCommand("activate_client_portal_action", { client, actionId });
 }
 
+export function getClientPortalStatus(client: PortalClient, refresh: boolean) {
+  return invokeCommand("get_client_portal_status", { client, refresh });
+}
+
 export function exportClientPortalPackage(client: PortalClient, presentation?: PortalPresentation): Promise<string> {
   return invokeCommand("export_client_portal_package", { client, presentation });
 }

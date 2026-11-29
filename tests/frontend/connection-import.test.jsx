@@ -277,6 +277,7 @@ test("community, missing policy and a failed read expose no portal entry or pack
   expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
   expect(ipc.openBrandSupportLink).not.toHaveBeenCalled();
+  expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
 });
 
 test("a compiled brand and optional portal share one build read; support and site clicks dispatch only IDs", async () => {
@@ -312,6 +313,7 @@ test("a compiled brand and optional portal share one build read; support and sit
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   await click("③ 接口配置");
   expect(ipc.getBuildFlavor).toHaveBeenCalledTimes(1);
+  expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
 });
 
 test("a locked portal official action queues a Tab 3 draft; cancel never writes and only a second explicit click can confirm", async () => {
@@ -443,4 +445,182 @@ test("a requested native menu can be exported independently of a sidebar", async
   await choosePortalClient("claude");
   expect([...element.querySelector("#portal-presentation").options].map(o => o.value)).toEqual(["", "macServicesMenu"]);
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
+});
+
+const monitoredPortal = { ...portal, statusEnabled: true };
+const directStatus = { mode: "direct", balanceCny: null, lowBalance: false, homepageLabel: null };
+const invalidStatus = { ...directStatus, mode: "invalidKey", homepageLabel: "访问官网首页" };
+const portalStatus = () => element.querySelector('[aria-label="服务商状态"]');
+const focusWindow = () => act(async () => { window.dispatchEvent(new Event("focus")); });
+const statusLink = (client, id) => ({ id, kind: "portalStatus", client, providerHost: null });
+
+test("cold host activation waits for its build policy and opens the requested account without a switch preview", async () => {
+  const boot = Promise.withResolvers();
+  ipc.getBuildFlavor.mockReturnValueOnce(boot.promise);
+  ipc.getClientPortalStatus.mockResolvedValue(directStatus);
+  latest = statusLink("claude-desktop", "read-claude");
+  await render();
+  expect(element.querySelector("#connection-client")).toBeNull();
+  expect(ipc.discardConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
+  await act(async () => boot.resolve({ ...locked, clientPortal: monitoredPortal }));
+  expect(element.querySelector("#portal-client").value).toBe("claude");
+  expect(ipc.discardConnectionImport.mock.calls).toEqual([["read-claude"]]);
+  expect(ipc.getClientPortalStatus.mock.calls).toEqual([["claude", false]]);
+  await arrive(statusLink("codex", "read-codex"));
+  expect(element.querySelector("#portal-client").value).toBe("codex");
+  await choosePortalClient("claude");
+  await arrive(statusLink("codex", "read-codex-again"));
+  expect(element.querySelector("#portal-client").value).toBe("codex");
+  await arrive(statusLink("claude-desktop", "read-claude-again"));
+  await click("③ 接口配置");
+  await click(portal.displayName);
+  expect(element.querySelector("#portal-client").value).toBe("codex");
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["community", { ...locked, flavorId: "community", clientPortal: monitoredPortal }, "codex"],
+  ["static", locked, "codex"],
+  ["disabled client", { ...locked, clientPortal: { ...monitoredPortal, clients: { ...portal.clients, claude: false } } }, "claude-desktop"],
+  ["unsupported client", { ...locked, clientPortal: monitoredPortal }, "claude-code"],
+])("ignores a %s account status activation without reading any credential or connection preview", async (_name, flavor, client) => {
+  ipc.getBuildFlavor.mockResolvedValue(flavor);
+  latest = statusLink(client, "unavailable-status");
+  await render();
+  expect(ipc.discardConnectionImport.mock.calls).toEqual([["unavailable-status"]]);
+  expect(portalStatus()).toBeNull();
+  expect(element.querySelector("#portal-client")).toBeNull();
+  expect(element.querySelector("#connection-client")).toBeNull();
+  expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("a host status link retires an old confirmation and a superseded status link cannot override a newer connection", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
+  ipc.getClientPortalStatus.mockResolvedValue(directStatus);
+  latest = official;
+  await render();
+  await click("预览变更");
+  expect(diff()).toBeTruthy();
+  await arrive(statusLink("codex", "read-status"));
+  expect(element.querySelector("#portal-client").value).toBe("codex");
+  expect(diff()).toBeNull();
+  expect(button("确认切换")).toBeUndefined();
+  expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
+  const stale = Promise.withResolvers();
+  ipc.discardConnectionImport.mockReturnValueOnce(stale.promise);
+  await arrive(statusLink("claude-desktop", "replaced"));
+  const successor = { ...official, id: "new-official" };
+  await arrive(successor);
+  await act(async () => stale.resolve(false));
+  expect(external().textContent).toContain("官方订阅");
+  expect(element.querySelector("#portal-client")).toBeNull();
+  expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false]]);
+  expect(ipc.previewConnectionImport.mock.calls).toEqual([[official.id]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("live balance and its warning respect privacy; transient L2 failure leaves L1 shortcuts usable", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
+  ipc.getClientPortalStatus.mockResolvedValueOnce({
+    ...directStatus, mode: "live", balanceCny: 12.5, lowBalance: true, homepageLabel: "访问官网首页",
+  });
+  await render();
+  expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
+  await click(portal.displayName);
+  expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false]]);
+  expect(portalStatus().textContent).toContain("12.50");
+  expect(portalStatus().textContent).toContain("余额较低");
+  expect(button("访问官网首页")).toBeUndefined();
+  await click("隐私模式：已关闭");
+  expect(portalStatus().textContent).toContain("余额已隐藏");
+  expect(element.innerHTML).not.toContain("12.50");
+  expect(element.innerHTML).not.toContain("余额较低");
+  const refresh = Promise.withResolvers();
+  ipc.getClientPortalStatus.mockReturnValueOnce(refresh.promise);
+  await click("刷新状态");
+  expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false], ["codex", true]]);
+  await act(async () => refresh.reject(new Error("unauthorized response body " + apiKey)));
+  expect(portalStatus().textContent).toContain("实时余额暂不可用");
+  expect(element.querySelector(".client-portal [role=alert]")).toBeNull();
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(button("访问官网首页")).toBeUndefined();
+  await click("查看套餐");
+  expect(ipc.activateClientPortalAction.mock.calls).toEqual([["codex", "balance"]]);
+});
+
+test("only confirmed invalid status exposes the homepage; rechecking and returning to official hide it", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
+  ipc.getClientPortalStatus.mockResolvedValue(invalidStatus);
+  await render();
+  await click(portal.displayName);
+  expect(portalStatus().textContent).toContain("服务商密钥未生效");
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+  await click("访问官网首页");
+  expect(ipc.activateClientPortalAction.mock.calls).toEqual([["codex", "homepage"]]);
+  const next = Promise.withResolvers();
+  ipc.getClientPortalStatus.mockReturnValueOnce(next.promise);
+  await click("重新检测");
+  expect(button("访问官网首页")).toBeUndefined();
+  await act(async () => next.resolve({ ...directStatus, homepageLabel: "访问官网首页" }));
+  expect(button("访问官网首页")).toBeUndefined();
+  ipc.getClientPortalStatus.mockResolvedValueOnce(invalidStatus);
+  await focusWindow();
+  expect(button("访问官网首页")).toBeTruthy();
+  ipc.getClientPortalStatus.mockResolvedValueOnce({ ...invalidStatus, mode: "official" });
+  await focusWindow();
+  expect(portalStatus().textContent).toContain("当前使用官方订阅");
+  expect(button("访问官网首页")).toBeUndefined();
+  expect(ipc.getClientPortalStatus.mock.calls).toEqual([
+    ["codex", false], ["codex", false], ["codex", true], ["codex", false], ["codex", false],
+  ]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("a late status result cannot reveal a previous client's homepage or trigger an Antigravity probe", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
+  const first = Promise.withResolvers(), latest = Promise.withResolvers();
+  ipc.getClientPortalStatus.mockReturnValueOnce(first.promise).mockReturnValueOnce(latest.promise);
+  await render();
+  await click(portal.displayName);
+  await choosePortalClient("claude");
+  await act(async () => latest.resolve(directStatus));
+  await act(async () => first.resolve(invalidStatus));
+  expect(portalStatus().textContent).toContain("实时余额暂不可用");
+  expect(button("访问官网首页")).toBeUndefined();
+  await choosePortalClient("antigravity");
+  await focusWindow();
+  expect(portalStatus()).toBeNull();
+  expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false], ["claude", false]]);
+  await choosePortalClient("codex");
+  expect(ipc.getClientPortalStatus.mock.calls.at(-1)).toEqual(["codex", false]);
+  await click("③ 接口配置");
+  await focusWindow();
+  expect(ipc.getClientPortalStatus).toHaveBeenCalledTimes(3);
+});
+
+test("returning to the same client during a probe discards its late invalid result and rechecks the current key once", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
+  const previous = Promise.withResolvers(), current = Promise.withResolvers();
+  ipc.getClientPortalStatus.mockResolvedValueOnce(directStatus)
+    .mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise);
+  await render();
+  await click(portal.displayName);
+  await click("刷新状态");
+  await focusWindow();
+  await focusWindow();
+  expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false], ["codex", true]]);
+  await act(async () => previous.resolve(invalidStatus));
+  expect(button("访问官网首页")).toBeUndefined();
+  expect(portalStatus().textContent).not.toContain("密钥未生效");
+  expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false], ["codex", true], ["codex", false]]);
+  await click("隐私模式：已关闭");
+  await act(async () => current.resolve({ ...directStatus, mode: "live", balanceCny: 19.87, lowBalance: true }));
+  expect(portalStatus().textContent).toContain("余额已隐藏");
+  expect(element.innerHTML).not.toContain("19.87");
+  expect(element.innerHTML).not.toContain("余额较低");
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
 });

@@ -17,9 +17,11 @@ use ConnectionError as Error;
 
 mod official_return;
 mod preview;
+mod probe;
 mod profile_text;
 mod storage;
 pub use preview::FieldChange;
+pub use probe::{PortalProbeContext, PortalProbeCredential};
 pub use storage::require_no_pending_switch;
 use storage::*;
 type Result<T> = std::result::Result<T, Error>;

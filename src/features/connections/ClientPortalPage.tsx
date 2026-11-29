@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { BusyButton } from "../../shared/BusyButton";
+import { ClientPortalStatus } from "./ClientPortalStatus";
 import {
   activateClientPortalAction, exportClientPortalPackage, type ClientPortal, type PortalAction, type PortalClient, type PortalPresentation,
 } from "../../shared/ipc";
@@ -22,7 +23,8 @@ const macServices = {
 };
 
 function availableAction(action: PortalAction, client: PortalClient) {
-  return action.kind === "open_url" || (action.kind === "manager_deep_link" && client !== "antigravity");
+  return action.id !== "homepage" &&
+    (action.kind === "open_url" || (action.kind === "manager_deep_link" && client !== "antigravity"));
 }
 
 export function availablePortalClients(portal?: ClientPortal | null) {
@@ -30,9 +32,9 @@ export function availablePortalClients(portal?: ClientPortal | null) {
     portal?.clients[client] && portal.actions.some(action => availableAction(action, client)));
 }
 
-type Props = { portal: ClientPortal; available: PortalClient[]; privacyMode: boolean; onSwitchQueued: () => void };
-export function ClientPortalPage({ portal, available, privacyMode, onSwitchQueued }: Props) {
-  const [client, setClient] = useState(available[0]);
+type Props = { portal: ClientPortal; available: PortalClient[]; initialClient?: PortalClient; privacyMode: boolean; onSwitchQueued: () => void };
+export function ClientPortalPage({ portal, available, initialClient, privacyMode, onSwitchQueued }: Props) {
+  const [client, setClient] = useState(initialClient ?? available[0]);
   const [presentation, setPresentation] = useState<PortalPresentation | "">("");
   const [saved, setSaved] = useState("");
   const [failed, setFailed] = useState(false);
@@ -75,6 +77,9 @@ export function ClientPortalPage({ portal, available, privacyMode, onSwitchQueue
         </select>
       </div>
     </header>
+    {portal.statusEnabled && client !== "antigravity" && <ClientPortalStatus key={client}
+      client={client} privacyMode={privacyMode} disabled={working}
+      onHomepage={() => run(() => activateClientPortalAction(client, "homepage"))} />}
     {actions.length > 0 && <div className="portal-actions" aria-label="服务商操作">
       {actions.map(action => <div key={action.id}>
         <BusyButton className="btn" busyKey="client-portal-action" disabled={working}

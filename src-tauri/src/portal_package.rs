@@ -61,6 +61,9 @@ fn public_links(
         };
         links.push((label.as_str(), url));
     }
+    if let Some(link) = crate::portal::account_link(flavor, client) {
+        links.push(("在管理器查看余额与密钥状态", link));
+    }
     if links.is_empty() {
         return Err("此客户端没有可导出的快捷入口");
     }
@@ -86,7 +89,14 @@ fn static_files(
         if url.starts_with("cca://") {
             // Some host chat renderers suppress custom schemes. Their users can
             // reach the same preview through the manager's normal interface.
-            links.push(format!("- [{label}](<{url}>)\n  如果宿主未打开链接，请在管理器的「接口配置」中选择对应客户端，点击「预览切回官方」。"));
+            let fallback = if url.ends_with("&action=account_status") {
+                "请在管理器的服务商入口选择对应客户端，查看账户状态。"
+            } else {
+                "请在管理器的「接口配置」中选择对应客户端，点击「预览切回官方」。"
+            };
+            links.push(format!(
+                "- [{label}](<{url}>)\n  如果宿主未打开链接，{fallback}"
+            ));
         } else {
             let destination = url
                 .replace('&', "&amp;")

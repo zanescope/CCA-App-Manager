@@ -36,7 +36,7 @@ export type ClaudeInstallation = { detected: boolean, installKind: string, insta
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
 
-export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, actions: Array<PortalAction>, };
+export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, actions: Array<PortalAction>, };
 
 export type CodexArchiveInstallResult = { publish: DirPublishOutcome, installRoot: string, asarPath: string, exePath: string, detectedVersion: string, baselineStateAfterPublish: InstallBaselineState, relocalizeStatus: RelocalizeHandoffStatus, relocalizeDetail: string, localizeResult: CodexLocalizeResult | null, };
 
@@ -66,7 +66,7 @@ export type ConfigHealthStatus = "healthy" | "warning" | "degraded";
 
 export type ConnectionClient = "codex" | "claude-code" | "claude-desktop";
 
-export type ConnectionImportKind = "official" | "savedProvider" | "provider" | "rejected";
+export type ConnectionImportKind = "official" | "savedProvider" | "provider" | "portalStatus" | "rejected";
 
 export type ConnectionPreset = { id: string, name: string, group: string | null, baseUrl: string, model: string, sonnetModel: string | null, opusModel: string | null, haikuModel: string | null, subagentModel: string | null, };
 
@@ -122,6 +122,10 @@ export type PackSummary = { app: TargetApp, locale: PackLocale, packVersion: str
 export type PendingConnectionImport = { id: string, client: ConnectionClient | null, kind: ConnectionImportKind, providerHost: string | null, };
 
 export type PendingTransactionSummary = { app: string, installRoot: string, txId: string, action: string, state: string, blockedExternalChange: boolean, updatedAt: string, detail: string, };
+
+export type PortalAccountMode = "official" | "direct" | "live" | "invalidKey";
+
+export type PortalAccountStatus = { mode: PortalAccountMode, balanceCny: number | null, lowBalance: boolean, homepageLabel: string | null, };
 
 export type PortalAction = { "kind": "open_url", id: string, label: string, url: string, } | { "kind": "manager_deep_link", id: string, label: string, };
 
@@ -221,6 +225,7 @@ export interface IpcCommands {
   get_audit_logs: { args: { privacyMode?: boolean | null }; result: Array<AuditRecord> };
   get_build_flavor: { args: Record<string, never>; result: BuildFlavor };
   get_builtin_pack_summaries: { args: Record<string, never>; result: Array<PackSummary> };
+  get_client_portal_status: { args: { client: PortalClient; refresh: boolean }; result: PortalAccountStatus };
   get_config_health: { args: Record<string, never>; result: ConfigHealthReport };
   get_connection_status: { args: { client: ConnectionClient }; result: ConnectionStatus };
   get_operation_snapshot: { args: Record<string, never>; result: ActiveOperationSnapshot };

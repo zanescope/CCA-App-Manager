@@ -28,6 +28,7 @@ use crate::coordinator::{
 };
 use crate::flavor::{BuildFlavor, PortalPresentation};
 use crate::portal::{self, Destination, PortalClient, PortalDesktop};
+use crate::portal_account::{PortalAccountMode, PortalAccountStatus, Read};
 use crate::process_guard::{check_app_processes as run_process_check, ProcessCheckReport};
 use crate::AppState;
 use workbench::{ConnectionClient, ConnectionSlot, ConnectionStatus, SwitchPreview};
@@ -600,8 +601,68 @@ pub fn open_brand_support_link(
     desktop.open_website(&portal::support_url(&connections.flavor, &id)?)
 }
 
-#[tauri::command(async)]
-pub fn activate_client_portal_action<R: tauri::Runtime>(
+async fn read_portal_account<R: tauri::Runtime>(
+    client: PortalClient,
+    intent: Read,
+    webview: &tauri::Webview<R>,
+    connections: &ConnectionIpcState,
+) -> IpcResult<PortalAccountStatus> {
+    use tauri::Manager;
+    portal::enabled_portal(&connections.flavor, client)
+        .filter(|p| p.status_enabled)
+        .ok_or_else(portal::unavailable)?;
+    let app = webview.app_handle();
+    Ok(connections
+        .account
+        .read(client, intent, || {
+            let app = app.clone();
+            async move {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let Some(target) = client.connection() else {
+                        return workbench::PortalProbeContext::Unavailable;
+                    };
+                    let services = app.state::<ConnectionIpcState>();
+                    let policy = &services.account.policy;
+                    let urls: Vec<_> = policy
+                        .balance
+                        .iter()
+                        .map(|balance| balance.endpoint.url.as_str())
+                        .chain(policy.validation.iter().map(|probe| probe.url.as_str()))
+                        .collect();
+                    app.state::<AppState>()
+                        .coordinator
+                        .portal_probe_context(
+                            target,
+                            &services.flavor.endpoint_policy(),
+                            services.vault.as_ref(),
+                            &urls,
+                        )
+                        .unwrap_or(workbench::PortalProbeContext::Unavailable)
+                })
+                .await
+                .unwrap_or(workbench::PortalProbeContext::Unavailable)
+            }
+        })
+        .await)
+}
+
+#[tauri::command]
+pub async fn get_client_portal_status<R: tauri::Runtime>(
+    client: PortalClient,
+    refresh: bool,
+    webview: tauri::Webview<R>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<PortalAccountStatus> {
+    let intent = if refresh {
+        Read::Manual
+    } else {
+        Read::Automatic
+    };
+    read_portal_account(client, intent, &webview, &connections).await
+}
+
+#[tauri::command]
+pub async fn activate_client_portal_action<R: tauri::Runtime>(
     client: PortalClient,
     action_id: String,
     webview: tauri::Webview<R>,
@@ -609,6 +670,23 @@ pub fn activate_client_portal_action<R: tauri::Runtime>(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<()> {
     use tauri::Manager;
+    if action_id == "homepage" {
+        let home = connections
+            .account
+            .policy
+            .homepage
+            .as_ref()
+            .ok_or_else(portal::unavailable)?;
+        let status = read_portal_account(client, Read::Cached, &webview, &connections).await?;
+        if status.mode != PortalAccountMode::InvalidKey {
+            return Err(portal::unavailable());
+        }
+        return desktop.open_website(&portal::account_website(
+            &connections.flavor,
+            client,
+            &home.url,
+        )?);
+    }
     match portal::destination(&connections.flavor, client, &action_id)? {
         Destination::Website(url) => desktop.open_website(&url),
         Destination::OfficialPreview(link) => {

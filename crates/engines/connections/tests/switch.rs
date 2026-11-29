@@ -15,6 +15,9 @@ use std::{
 };
 use tx_engine::{AuditRecord, AuditSink, SharedStateRoot};
 
+#[path = "switch/portal_probe.rs"]
+mod portal_probe;
+
 const KEY: &str = "synthetic-api-key-not-for-network-use";
 const AUTH: &[u8] =
     b"{ \"tokens\" : {\"access_token\":\"initial-synthetic-oauth\"}, \"unknown\": 17 }\r\n";

@@ -150,6 +150,7 @@ struct Tickets(Arc<Mutex<Queue>>);
 pub struct ConnectionIpcState {
     pub(crate) flavor: BuildFlavor,
     pub(crate) vault: Box<dyn CredentialVault>,
+    pub(crate) account: crate::portal_account::PortalAccount,
     tickets: Tickets,
 }
 
@@ -159,14 +160,26 @@ fn expired() -> IpcError {
 
 impl ConnectionIpcState {
     pub(crate) fn production() -> Self {
+        let policy = serde_json::from_slice(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/portal-account-policy.json"
+        )))
+        .expect("invalid build-generated account policy");
         Self::new(BuildFlavor::embedded().clone(), Box::new(SystemVault))
+            .with_portal_account(crate::portal_account::PortalAccount::system(policy))
     }
     pub fn new(flavor: BuildFlavor, vault: Box<dyn CredentialVault>) -> Self {
         Self {
             flavor,
             vault,
             tickets: Tickets::default(),
+            account: crate::portal_account::PortalAccount::system(Default::default()),
         }
+    }
+
+    pub fn with_portal_account(mut self, account: crate::portal_account::PortalAccount) -> Self {
+        self.account = account;
+        self
     }
 
     /// Reserve before planning so a slow, obsolete preview cannot evict a newer receipt.

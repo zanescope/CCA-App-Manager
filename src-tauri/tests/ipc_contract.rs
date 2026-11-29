@@ -21,6 +21,7 @@ use tauri::WebviewWindow;
 const LEGACY: &[(&str, &str)] = &[
     ("open_brand_support_link", "id"),
     ("activate_client_portal_action", "client actionId"),
+    ("get_client_portal_status", "client refresh"),
     ("export_client_portal_package", "client presentation?"),
     ("get_pending_connection_import", ""),
     ("preview_connection_import", "importId apiKey?"),
@@ -165,7 +166,7 @@ fn legacy_value(name: &str, path: &Path) -> Value {
     let selection = json!({"includeL2ToolState":false, "includeL3Caches":false,
         "includeL4UserData":false, "confirmL4DataLoss":false});
     match name {
-        "privacyMode" => json!(false),
+        "privacyMode" | "refresh" => json!(false),
         "app" | "client" => json!("codex"),
         "installRoot" | "asarPath" | "sourceRoot" | "archivePath" => json!(path),
         // Errors from invalid catalog/protocol/IDs stop in the application, after argument decoding.
@@ -244,6 +245,9 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         let mut safe = required.clone();
         // A missing archive may still cause a lock or a recovery check at the default
         // managed destination. Reject an unsupported locale before that destination is resolved.
+        if name == "get_client_portal_status" {
+            safe.insert("client".into(), json!("antigravity"));
+        }
         if name == "import_local_codex_archive" {
             safe.insert("locale".into(), json!("unsupported-fixture-locale"));
         }

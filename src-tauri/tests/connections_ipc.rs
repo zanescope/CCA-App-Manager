@@ -26,6 +26,8 @@ use workbench::{ConnectionError, CredentialVault, SecretBytes};
 mod connection_import_cases;
 #[path = "support/localization_portal_cases.rs"]
 mod localization_portal_cases;
+#[path = "support/portal_account_cases.rs"]
+mod portal_account_cases;
 #[path = "support/portal_cases.rs"]
 mod portal_cases;
 
@@ -43,12 +45,15 @@ impl ProcessProbe for Stopped {
 struct Memory {
     values: Mutex<BTreeMap<String, Vec<u8>>>,
     fail_intent: AtomicBool,
+    fail_slot: AtomicBool,
 }
 struct Vault(Arc<Memory>);
 impl CredentialVault for Vault {
     fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
-        if id.ends_with("-intent") && self.0.fail_intent.swap(false, Ordering::SeqCst) {
-            // Inject at post-commit materialization. The full driver error must stay native.
+        if (id.ends_with("-intent") && self.0.fail_intent.swap(false, Ordering::SeqCst))
+            || (id.ends_with("-slot") && self.0.fail_slot.swap(false, Ordering::SeqCst))
+        {
+            // The full driver error must stay native during both recovery and account reads.
             return Err(ConnectionError::Vault(format!(
                 "fixture driver error {KEY} {OAUTH}"
             )));
@@ -131,6 +136,13 @@ impl Fixture {
         &self,
         flavor: BuildFlavor,
     ) -> (tauri::App<MockRuntime>, tauri::WebviewWindow<MockRuntime>) {
+        self.with_portal_account(flavor, None)
+    }
+    fn with_portal_account(
+        &self,
+        flavor: BuildFlavor,
+        account: Option<cca_app_manager_lib::portal_account::PortalAccount>,
+    ) -> (tauri::App<MockRuntime>, tauri::WebviewWindow<MockRuntime>) {
         let guard = PathGuard::empty();
         guard.allow_root(&self.home).unwrap();
         let state = AppState {
@@ -152,6 +164,10 @@ impl Fixture {
             },
         );
         let services = ConnectionIpcState::new(flavor, Box::new(Vault(Arc::clone(&self.memory))));
+        let services = match account {
+            Some(account) => services.with_portal_account(account),
+            None => services,
+        };
         let app = configure_with_connections(mock_builder().manage(desktop), state, services)
             .build(mock_context(noop_assets()))
             .unwrap();

@@ -244,6 +244,59 @@ fn managed(v: &Value) -> bool {
     v.get("id").and_then(Value::as_str) == Some(ID)
 }
 
+pub(crate) fn desktop_probe_route(
+    current: &ProfileFiles,
+) -> Result<Option<super::ProbeRoute>, ProfileError> {
+    let settings = object(file(current, DESKTOP)?, DESKTOP)?;
+    let meta = object(file(current, META)?, META)?;
+    let gateway = object(file(current, GATEWAY)?, GATEWAY)?;
+    let Some(base) = gateway
+        .get("inferenceGatewayBaseUrl")
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    if settings.get("deploymentMode").and_then(Value::as_str) != Some("3p")
+        || meta.get("appliedId").and_then(Value::as_str) != Some(ID)
+        || entries(&meta)?
+            .iter()
+            .filter(|entry| managed(entry))
+            .count()
+            != 1
+        || gateway.get("inferenceProvider").and_then(Value::as_str) != Some("gateway")
+        || gateway.get("deploymentMode").and_then(Value::as_str) != Some("3p")
+        || gateway
+            .get("inferenceCredentialKind")
+            .and_then(Value::as_str)
+            != Some("static")
+        || gateway
+            .get("inferenceGatewayAuthScheme")
+            .and_then(Value::as_str)
+            != Some("bearer")
+        || gateway.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "inferenceProvider"
+                    | "deploymentMode"
+                    | "inferenceCredentialKind"
+                    | "inferenceGatewayAuthScheme"
+                    | "inferenceGatewayBaseUrl"
+                    | "inferenceGatewayApiKey"
+                    | "inferenceModels"
+            )
+        })
+    {
+        return Ok(None);
+    }
+    match gateway.get("inferenceGatewayApiKey") {
+        Some(value) if !value.is_string() && !value.is_null() => Ok(None),
+        token => Ok(Some(super::ProbeRoute::new(
+            base,
+            token.and_then(Value::as_str),
+        ))),
+    }
+}
+
 /// A native restart may replace only the gateway credential with its OS-encrypted encoding.
 fn same_gateway(now: &Object, expected: &Object) -> bool {
     let key = "inferenceGatewayApiKey";

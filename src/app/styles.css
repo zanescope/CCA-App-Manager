@@ -303,6 +303,14 @@ body {
   margin-block: 14px 18px;
 }
 
+.portal-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-block: 14px;
+}
+
 .portal-actions small, .portal-install p {
   display: block;
   margin-block: 5px 10px;

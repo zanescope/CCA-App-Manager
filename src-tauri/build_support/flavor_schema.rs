@@ -78,6 +78,8 @@ pub struct ClientPortal {
     pub presentations: PortalPresentations,
     #[serde(default)]
     pub requested_host_placements: Vec<PortalHostPlacement>,
+    #[serde(default)]
+    pub status_enabled: bool,
     pub actions: Vec<PortalAction>,
 }
 
@@ -136,4 +138,23 @@ pub enum PortalAction {
         id: String,
         label: String,
     },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PortalAccountPolicy {
+    pub balance: Option<BalanceEndpoint>,
+    pub validation: Option<ProbeEndpoint>,
+    pub homepage: Option<SupportLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct BalanceEndpoint {
+    pub endpoint: ProbeEndpoint,
+    pub low_cny: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct ProbeEndpoint {
+    pub url: String,
+    pub cooldown_secs: u32,
 }

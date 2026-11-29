@@ -67,7 +67,9 @@ fn three_host_localizations_are_portal_independent_and_preserve_provider_credent
     let locked = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portal-locked.json");
     let mut baseline = Vec::new();
     for source in [None, Some(locked.as_path())] {
-        let flavor = flavor_config::compile_from_paths(source, None, |_| {}).unwrap();
+        let compiled = flavor_config::compile_from_paths(source, None, |_| {}).unwrap();
+        assert_eq!(compiled.account.balance.is_some(), source.is_some());
+        let flavor = compiled.public;
         let f = Fixture::new();
         let config = f.home.join("config.toml");
         let auth = f.home.join("auth.json");

@@ -1,6 +1,6 @@
 use super::super::flavor_schema::{
-    Branding, ClientPortal, PortalAction, PortalClients, PortalHostPlacement, PortalPresentation,
-    PortalPresentations, SupportLink,
+    BalanceEndpoint, Branding, ClientPortal, PortalAccountPolicy, PortalAction, PortalClients,
+    PortalHostPlacement, PortalPresentation, PortalPresentations, ProbeEndpoint, SupportLink,
 };
 use super::{canonical_host, images, preset_host, valid_id};
 use serde::Deserialize;
@@ -244,9 +244,10 @@ pub(super) fn portal(
     source: Option<PortalSource>,
     flavor_id: &str,
     asset: &mut impl FnMut(&Path) -> Result<Vec<u8>, &'static str>,
-) -> Result<Option<ClientPortal>, &'static str> {
+) -> Result<(Option<ClientPortal>, PortalAccountPolicy), &'static str> {
+    let mut account = PortalAccountPolicy::default();
     let Some(p) = source.filter(|p| p.enabled) else {
-        return Ok(None);
+        return Ok((None, account));
     };
     if flavor_id.eq_ignore_ascii_case("community") {
         return Err("community builds cannot enable clientPortal");
@@ -278,7 +279,6 @@ pub(super) fn portal(
             .then_some(url)
             .ok_or("unlisted portal host")
     };
-    // These reserved probes must pass the same URL policy. They never enter this L1 runtime.
     if let Some(key) = p.key_validation {
         if (key.enabled && key.endpoint_url.is_none())
             || key.auth_header.as_deref().is_some_and(|v| v != "bearer")
@@ -286,7 +286,13 @@ pub(super) fn portal(
         {
             return Err("invalid keyValidation configuration");
         }
-        key.endpoint_url.as_deref().map(approved).transpose()?;
+        let url = key.endpoint_url.as_deref().map(approved).transpose()?;
+        if key.enabled {
+            account.validation = Some(ProbeEndpoint {
+                url: url.ok_or("missing keyValidation endpoint")?,
+                cooldown_secs: key.cooldown_sec.unwrap_or(60),
+            });
+        }
     }
     if let Some(probe) = p.live_balance {
         if (probe.enabled && probe.endpoint_url.is_none())
@@ -297,7 +303,16 @@ pub(super) fn portal(
         {
             return Err("invalid liveBalance configuration");
         }
-        probe.endpoint_url.as_deref().map(approved).transpose()?;
+        let url = probe.endpoint_url.as_deref().map(approved).transpose()?;
+        if probe.enabled {
+            account.balance = Some(BalanceEndpoint {
+                endpoint: ProbeEndpoint {
+                    url: url.ok_or("missing liveBalance endpoint")?,
+                    cooldown_secs: probe.refresh_cooldown_sec.unwrap_or(60),
+                },
+                low_cny: probe.low_balance_warn_cny.unwrap_or(0.0),
+            });
+        }
     }
     let presentation =
         |entry: Option<&Placement>, supported| match entry.and_then(|p| p.presentation) {
@@ -356,7 +371,10 @@ pub(super) fn portal(
                     return Err("invalid portal URL action");
                 }
                 let url = approved(&url)?;
-                if visibility == Visibility::Always {
+                if id == "homepage" {
+                    // The native status machine alone may authorize this action.
+                    account.homepage = Some(SupportLink { id, label, url });
+                } else if visibility == Visibility::Always {
                     actions.push(PortalAction::OpenUrl { id, label, url });
                 }
             }
@@ -392,15 +410,19 @@ pub(super) fn portal(
         .as_deref()
         .map(|path| images::data_url(&asset(path)?))
         .transpose()?;
-    Ok(Some(ClientPortal {
-        portal_id: id,
-        display_name,
-        badge_icon_data_url,
-        allowed_portal_hosts: hosts.into_iter().collect(),
-        default_opt_in: p.default_opt_in,
-        clients,
-        presentations,
-        requested_host_placements: p.clients.requested_host_placements(),
-        actions,
-    }))
+    Ok((
+        Some(ClientPortal {
+            portal_id: id,
+            display_name,
+            badge_icon_data_url,
+            allowed_portal_hosts: hosts.into_iter().collect(),
+            default_opt_in: p.default_opt_in,
+            clients,
+            presentations,
+            requested_host_placements: p.clients.requested_host_placements(),
+            status_enabled: account.balance.is_some() || account.validation.is_some(),
+            actions,
+        }),
+        account,
+    ))
 }

@@ -47,6 +47,33 @@ pub struct ProviderProfile {
 /// Paths relative to the selected client root. A missing file is represented by None.
 pub type ProfileFiles = BTreeMap<String, Option<Vec<u8>>>;
 
+/// Live selectors and the one credential field written by a managed provider switch.
+pub(crate) struct ProbeRoute {
+    pub base_url: String,
+    pub token: Option<zeroize::Zeroizing<String>>,
+}
+
+impl ProbeRoute {
+    fn new(base_url: &str, token: Option<&str>) -> Self {
+        Self {
+            base_url: base_url.to_owned(),
+            token: token.map(|s| zeroize::Zeroizing::new(s.to_owned())),
+        }
+    }
+
+    pub fn matches_profile(&self, client: Client, profile: &ProviderProfile) -> bool {
+        let base = base_url_without_v1(&profile.base_url);
+        match client {
+            Client::ClaudeDesktop => self.base_url == base,
+            Client::Codex => self.base_url.strip_suffix("/v1") == Some(base),
+            Client::ClaudeCode => false,
+        }
+    }
+}
+
+pub(crate) use claude::desktop_probe_route;
+pub(crate) use codex::codex_probe_route;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
     #[error("无法识别客户端配置格式：{0}")]

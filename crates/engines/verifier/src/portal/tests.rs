@@ -1,0 +1,243 @@
+use super::*;
+use crate::tls_fixture::{redirect, tls_origin};
+use std::io::ErrorKind;
+use std::net::TcpListener;
+
+const FAKE_KEY: &str = "local-synthetic-private-value";
+
+fn json_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+async fn request_fixture(response: String, kind: PortalProbeKind) -> PortalProbeResult {
+    let (origin, pool, server) = tls_origin(vec![response]);
+    let result = probe(
+        &format!("{origin}/configured/read-only"),
+        FAKE_KEY,
+        kind,
+        AddressPolicy::PublicHttpsOrLocalService,
+        &pool,
+        Duration::from_secs(5),
+    )
+    .await;
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    let lines: Vec<_> = requests[0].lines().collect();
+    assert_eq!(lines[0], "GET /configured/read-only HTTP/1.1");
+    assert_eq!(requests[0].matches(FAKE_KEY).count(), 1);
+    assert!(lines
+        .iter()
+        .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {FAKE_KEY}"))));
+    assert!(!format!("{result:?}").contains(FAKE_KEY));
+    result
+}
+
+#[tokio::test]
+async fn exact_read_only_endpoint_and_protocol_evidence_expose_no_remote_text() {
+    let response = json_response(&format!(
+        r#"{{"data":{{"currency":"CNY","balance":64.50,"receipt":"{FAKE_KEY}"}}}}"#
+    ));
+    let balance = request_fixture(response, PortalProbeKind::Balance).await;
+    assert_eq!(balance, PortalProbeResult::Balance { amount_cny: 64.5 });
+    let key = request_fixture(
+        json_response(&format!(r#"{{"data":[{{"id":"{FAKE_KEY}"}}]}}"#)),
+        PortalProbeKind::KeyValidation,
+    )
+    .await;
+    assert_eq!(key, PortalProbeResult::KeyAccepted);
+}
+
+#[tokio::test]
+async fn redirects_never_receive_credentials_and_non_success_does_not_read_error_body() {
+    let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+    sink.set_nonblocking(true).unwrap();
+    for target in [
+        format!(
+            "https://{}/next?secret={FAKE_KEY}",
+            sink.local_addr().unwrap()
+        ),
+        "/same-origin-second-hop".into(),
+    ] {
+        let result = request_fixture(redirect(&target), PortalProbeKind::KeyValidation).await;
+        assert_eq!(result, PortalProbeResult::Unavailable);
+    }
+    assert_eq!(sink.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    for (code, expected) in [
+        (401, PortalProbeResult::AuthRejected),
+        (403, PortalProbeResult::AuthRejected),
+        (404, PortalProbeResult::Unsupported),
+        (405, PortalProbeResult::Unsupported),
+        (501, PortalProbeResult::Unsupported),
+        (429, PortalProbeResult::Unavailable),
+        (503, PortalProbeResult::Unavailable),
+        (206, PortalProbeResult::Unavailable),
+    ] {
+        // These bodies would all fail to read, including the credential echoed by the origin.
+        let wire = format!(
+            "HTTP/1.1 {code} Fixture\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n{FAKE_KEY}"
+        );
+        assert_eq!(
+            request_fixture(wire, PortalProbeKind::Balance).await,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn even_a_redirect_to_a_valid_same_origin_balance_is_never_followed() {
+    let (origin, pool, server) = tls_origin(vec![
+        redirect("/unapproved-destination"),
+        json_response(r#"{"balance":2,"currency":"CNY"}"#),
+    ]);
+    let paths = ["/configured-balance", "/independent-refresh"];
+    let mut results = Vec::new();
+    for path in paths {
+        results.push(
+            probe(
+                &format!("{origin}{path}"),
+                FAKE_KEY,
+                PortalProbeKind::Balance,
+                AddressPolicy::PublicHttpsOrLocalService,
+                &pool,
+                Duration::from_secs(3),
+            )
+            .await,
+        );
+    }
+    assert_eq!(
+        results,
+        [
+            PortalProbeResult::Unavailable,
+            PortalProbeResult::Balance { amount_cny: 2.0 }
+        ]
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), paths.len());
+    for (request, path) in requests.iter().zip(paths) {
+        assert!(request.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
+    }
+}
+
+#[test]
+fn unsupported_units_billing_limits_error_documents_and_empty_models_are_inconclusive() {
+    let amount = |body: &str| parse_payload(body.as_bytes(), FAKE_KEY, PortalProbeKind::Balance);
+    for body in [
+        r#"{"currency":"CNY","balance":0}"#,
+        r#"{"data":{"currency":"CNY","balance":0}}"#,
+    ] {
+        assert_eq!(amount(body), PortalProbeResult::Balance { amount_cny: 0.0 });
+    }
+    for body in [
+        r#"{"balance":10}"#,
+        r#"{"balance":10,"currency":"USD"}"#,
+        r#"{"currency":"CNY","hard_limit_usd":10}"#,
+        r#"{"currency":"CNY","balance":"123.45"}"#,
+        r#"{"currency":"CNY","balance":1e400}"#,
+        r#"{"balance":10,"currency":"CNY","success":false}"#,
+        r#"{"status":"error","data":{"balance":10,"currency":"CNY"}}"#,
+        r#"{"code":-1,"data":{"balance":10,"currency":"CNY"}}"#,
+        r#"{"data":{"balance":10,"currency":"CNY","error":{"message":"secret"}}}"#,
+        "<html>sign in</html>",
+    ] {
+        assert_eq!(amount(body), PortalProbeResult::Unavailable);
+    }
+    assert_eq!(
+        parse_payload(
+            br#"{"currency":"CNY","balance":34567}"#,
+            "34567",
+            PortalProbeKind::Balance
+        ),
+        PortalProbeResult::Unavailable
+    );
+    for body in [
+        r#"{}"#,
+        r#"{"data":[1]}"#,
+        r#"{"data":[]}"#,
+        r#"{"data":[{"id":" "}]}"#,
+        r#"{"data":[{"id":"fake"}],"error":"private"}"#,
+        r#"{"data":[{"id":"fake"}],"ok":false}"#,
+        r#"{"data":[{"id":"fake"}],"code":403}"#,
+    ] {
+        assert_eq!(
+            parse_payload(body.as_bytes(), FAKE_KEY, PortalProbeKind::KeyValidation),
+            PortalProbeResult::Unavailable
+        );
+    }
+}
+
+#[tokio::test]
+async fn truncated_html_and_oversized_responses_fall_back() {
+    let body = r#"{"balance":12,"currency":"CNY"}"#;
+    for wire in [
+        json_response(body).replace("application/json", "text/html"),
+        format!("HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n{body}"),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            MAX_BODY_BYTES + 1
+        ),
+    ] {
+        assert_eq!(
+            request_fixture(wire, PortalProbeKind::Balance).await,
+            PortalProbeResult::Unavailable
+        );
+    }
+    // Both sizes contain a valid JSON document followed by JSON whitespace. Chunked
+    // encoding omits Content-Length, so the streaming cap has to enforce the limit.
+    for (size, expected) in [
+        (
+            MAX_BODY_BYTES,
+            PortalProbeResult::Balance { amount_cny: 12.0 },
+        ),
+        (MAX_BODY_BYTES + 1, PortalProbeResult::Unavailable),
+    ] {
+        let pad = " ".repeat(size - body.len());
+        let wire = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{size:x}\r\n{body}{pad}\r\n0\r\n\r\n");
+        assert_eq!(
+            request_fixture(wire, PortalProbeKind::Balance).await,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn production_rejects_loopback_and_malformed_keys_before_sending_any_data() {
+    let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let address = sink.local_addr().unwrap();
+    for (url, key) in [
+        (format!("https://{address}/balance"), FAKE_KEY),
+        (format!("http://{address}/balance"), FAKE_KEY),
+        (format!("https://{address}/balance?token=bad"), FAKE_KEY),
+        (format!("https://{address}/balance#secret"), FAKE_KEY),
+        (format!("https://{address}/balance"), "bad\r\nkey"),
+    ] {
+        assert_eq!(
+            probe_portal_account(&url, key, PortalProbeKind::Balance).await,
+            PortalProbeResult::Unavailable
+        );
+    }
+    assert_eq!(sink.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[tokio::test]
+async fn overall_timeout_covers_a_server_that_never_completes_tls() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        probe(
+            &format!("https://{address}/key"),
+            FAKE_KEY,
+            PortalProbeKind::KeyValidation,
+            AddressPolicy::PublicHttpsOrLocalService,
+            &PinnedClients::default(),
+            Duration::from_millis(75),
+        ),
+    )
+    .await
+    .expect("the bounded request must finish");
+    assert_eq!(result, PortalProbeResult::Unavailable);
+}

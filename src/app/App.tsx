@@ -11,6 +11,7 @@ import { LocalizationPage } from "../features/localization/LocalizationPage";
 import { VerificationPanel } from "../features/verification/VerificationPanel";
 import { parseStatusBanner } from "../shared/errorCopy";
 import { maskSensitive } from "../shared/privacy";
+import type { PendingConnectionImport, PortalClient } from "../shared/ipc";
 import { useWorkbench } from "./useWorkbench";
 import { useConnectionImport } from "./useConnectionImport";
 import { WorkbenchHeader } from "./WorkbenchHeader";
@@ -33,7 +34,7 @@ function accentStyle(accent?: string | null): CSSProperties | undefined {
 }
 
 function Workbench() {
-  const { flavor } = useFlavor();
+  const { flavor, failed: flavorFailed } = useFlavor();
   const branding = flavor?.branding;
   const portal = flavor?.flavorId === "community" ? null : flavor?.clientPortal;
   const portalClients = availablePortalClients(portal);
@@ -45,10 +46,21 @@ function Workbench() {
     return () => { document.title = previous; };
   }, [brandedTitle]);
   const [tab, setTab] = useState<TabKey>("localize");
-  const openConnections = useCallback(() => setTab("connect"), []);
-  const connectionImport = useConnectionImport(openConnections);
+  const [portalEntry, setPortalEntry] = useState<{ id: string; client: PortalClient } | null>(null);
+  const openConnections = useCallback(() => { setPortalEntry(null); setTab("connect"); }, []);
+  const openPortal = useCallback((request: PendingConnectionImport) => {
+    const client = request.client === "codex" ? "codex" : request.client === "claude-desktop" ? "claude" : null;
+    if (client && portal?.statusEnabled && availablePortalClients(portal).includes(client)) {
+      setPortalEntry({ id: request.id, client });
+      setTab("portal");
+    }
+  }, [portal]);
+  const connectionImport = useConnectionImport(openConnections, flavor || flavorFailed ? openPortal : null);
   function navigate(next: TabKey) {
-    if (next !== "connect" && connectionImport.pending) connectionImport.dismiss(connectionImport.pending.id);
+    if (connectionImport.pending && (next !== "connect" || connectionImport.pending.kind === "portalStatus")) {
+      connectionImport.dismiss(connectionImport.pending.id);
+    }
+    if (next !== "portal") setPortalEntry(null);
     setTab(next);
   }
   const [privacyMode, setPrivacyMode] = useState(false);
@@ -85,7 +97,8 @@ function Workbench() {
       {tab === "connect" && <ConnectionsPage privacyMode={privacyMode} pendingImport={connectionImport.pending}
         onBeginImportConfirm={connectionImport.beginConfirm} onDismissImport={connectionImport.dismiss}
         onApplied={() => { void audit.refreshAuditLogs(); }} />}
-      {tab === "portal" && portal && portalClients.length > 0 && <ClientPortalPage portal={portal} available={portalClients} privacyMode={privacyMode}
+      {tab === "portal" && portal && portalClients.length > 0 && <ClientPortalPage key={portalEntry?.id}
+        initialClient={portalEntry?.client} portal={portal} available={portalClients} privacyMode={privacyMode}
         onSwitchQueued={connectionImport.refreshPending} />}
       {tab === "audit" && (
         <div style={{ display: "grid", gap: 14 }}>

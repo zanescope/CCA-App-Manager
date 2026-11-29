@@ -5,6 +5,7 @@ use cca_app_manager_lib::{
     connections::{connection_import::PendingConnectionImport, ConnectionRequestWire},
     flavor::BuildFlavor,
     portal::PortalClient,
+    portal_account::PortalAccountStatus,
 };
 use heck::ToLowerCamelCase;
 use syn::{FnArg, GenericArgument, Item, Pat, PathArguments, ReturnType, Type};
@@ -219,6 +220,7 @@ pub fn generated() -> String {
         ConnectionRequestWire,
         PendingConnectionImport,
         PortalClient,
+        PortalAccountStatus,
         ConnectionClient,
         ConnectionSlot,
         SwitchPreview,

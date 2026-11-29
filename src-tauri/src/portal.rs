@@ -25,7 +25,7 @@ impl PortalClient {
         }
     }
 
-    fn connection(self) -> Option<ConnectionClient> {
+    pub(crate) fn connection(self) -> Option<ConnectionClient> {
         match self {
             Self::Codex => Some(ConnectionClient::Codex),
             Self::Claude => Some(ConnectionClient::ClaudeDesktop),
@@ -62,14 +62,36 @@ pub(crate) fn official_link(flavor: &BuildFlavor, client: PortalClient) -> Optio
     let portal = enabled_portal(flavor, client)?;
     let has_switch = portal.actions.iter().any(|action|
         matches!(action, PortalAction::ManagerDeepLink { id, .. } if id == "switch_official"));
-    has_switch.then(|| {
-        format!(
-            "cca://portal?flavor={}&portal={}&app={}&action=switch_official",
-            flavor.flavor_id,
-            portal.portal_id,
-            client.name()
-        )
-    })
+    has_switch.then(|| portal_link(flavor, portal, client, "switch_official"))
+}
+
+fn portal_link(
+    flavor: &BuildFlavor,
+    portal: &ClientPortal,
+    client: PortalClient,
+    action: &str,
+) -> String {
+    format!(
+        "cca://portal?flavor={}&portal={}&app={}&action={action}",
+        flavor.flavor_id,
+        portal.portal_id,
+        client.name()
+    )
+}
+
+pub(crate) fn account_link(flavor: &BuildFlavor, client: PortalClient) -> Option<String> {
+    client.connection()?;
+    let portal = enabled_portal(flavor, client)?;
+    portal
+        .status_enabled
+        .then(|| portal_link(flavor, portal, client, "account_status"))
+}
+
+pub(crate) fn account_target(raw: &str, flavor: &BuildFlavor) -> Option<ConnectionClient> {
+    [PortalClient::Codex, PortalClient::Claude]
+        .into_iter()
+        .find(|&client| account_link(flavor, client).as_deref() == Some(raw))
+        .and_then(PortalClient::connection)
 }
 
 /// Match only canonical links the active build can actually emit. This binds an exported
@@ -92,19 +114,13 @@ pub(crate) fn destination(
     action_id: &str,
 ) -> Result<Destination, IpcError> {
     let portal = enabled_portal(flavor, client).ok_or_else(unavailable)?;
+    if action_id == "homepage" {
+        return Err(unavailable());
+    }
     for action in &portal.actions {
         match action {
             PortalAction::OpenUrl { id, url, .. } if id == action_id => {
-                let url = https_url(url)?;
-                if !url.host_str().is_some_and(|host| {
-                    portal
-                        .allowed_portal_hosts
-                        .iter()
-                        .any(|entry| entry == host)
-                }) {
-                    return Err(unavailable());
-                }
-                return Ok(Destination::Website(url));
+                return account_website(flavor, client, url).map(Destination::Website);
             }
             PortalAction::ManagerDeepLink { id, .. }
                 if id == action_id && id == "switch_official" =>
@@ -117,6 +133,25 @@ pub(crate) fn destination(
         }
     }
     Err(unavailable())
+}
+
+pub(crate) fn account_website(
+    flavor: &BuildFlavor,
+    client: PortalClient,
+    raw: &str,
+) -> Result<Url, IpcError> {
+    let portal = enabled_portal(flavor, client).ok_or_else(unavailable)?;
+    let url = https_url(raw)?;
+    if url.host_str().is_some_and(|host| {
+        portal
+            .allowed_portal_hosts
+            .iter()
+            .any(|entry| entry == host)
+    }) {
+        Ok(url)
+    } else {
+        Err(unavailable())
+    }
 }
 
 pub(crate) fn support_url(flavor: &BuildFlavor, id: &str) -> Result<Url, IpcError> {

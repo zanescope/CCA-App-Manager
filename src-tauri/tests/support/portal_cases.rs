@@ -2,7 +2,7 @@ use super::*;
 use cca_app_manager_lib::flavor::{ClientPortal, SupportLink};
 use tauri::{Listener, Manager};
 
-fn locked_fixture() -> BuildFlavor {
+pub(super) fn locked_fixture() -> BuildFlavor {
     let mut flavor = BuildFlavor::embedded().clone();
     flavor.flavor_id = "test-distribution".into();
     flavor.allow_custom_endpoints = false;
@@ -74,7 +74,7 @@ fn portal_click_and_exported_link_require_new_explicit_consent_before_restoring_
     let link =
         "cca://portal?flavor=test-distribution&portal=account&app=codex&action=switch_official";
     #[cfg(cca_client_portal)]
-    let exported = exported_sidebar_link(&f, &view, "codex");
+    let exported = exported_sidebar_link(&f, &view, "codex", "switch_official");
     #[cfg(cca_client_portal)]
     let link = {
         assert_eq!(exported, link);
@@ -116,7 +116,7 @@ fn claude_shortcut_selects_desktop_and_leaves_other_slots_untouched() {
     let link =
         "cca://portal?flavor=test-distribution&portal=account&app=claude&action=switch_official";
     #[cfg(cca_client_portal)]
-    let exported = exported_sidebar_link(&f, &view, "claude");
+    let exported = exported_sidebar_link(&f, &view, "claude", "switch_official");
     #[cfg(cca_client_portal)]
     let link = {
         assert_eq!(exported, link);
@@ -289,6 +289,7 @@ fn exported_sidebar_link(
     f: &Fixture,
     view: &tauri::WebviewWindow<MockRuntime>,
     client: &str,
+    action: &str,
 ) -> String {
     use installer::{extract_zip_bytes_safely, ExtractLimits};
     let name = invoke(
@@ -313,9 +314,16 @@ fn exported_sidebar_link(
         dir.path().join("view.html")
     };
     let html = fs::read_to_string(view_path).unwrap();
-    let (_, link) = html.split_once("data-url=\"cca://").unwrap();
-    let (query, _) = link.split_once('"').unwrap();
-    format!("cca://{}", query.replace("&amp;", "&"))
+    html.split("data-url=\"")
+        .skip(1)
+        .filter_map(|rest| {
+            rest.split_once('"')
+                .map(|(link, _)| link.replace("&amp;", "&"))
+        })
+        .find(|link| {
+            link.starts_with("cca://portal?") && link.ends_with(&format!("&action={action}"))
+        })
+        .expect("exported sidebar action")
 }
 
 #[cfg(cca_client_portal)]
@@ -424,4 +432,61 @@ fn mac_services_export_requires_build_opt_in_and_queues_only_an_official_draft()
     }
     assert_eq!(files(), (f.auth.clone(), CONFIG.as_bytes().to_vec()));
     assert!(f.opened.lock().unwrap().is_empty());
+}
+
+#[cfg(cca_client_portal)]
+#[test]
+fn exported_account_links_open_only_the_enabled_clients_read_only_view() {
+    let fixture = Fixture::new();
+    let mut flavor = locked_fixture();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    portal.clients.claude = true;
+    portal.status_enabled = true;
+    let (app, view) = fixture.with_flavor(flavor.clone());
+    let receiver = app.state::<ConnectionIpcState>();
+    let pending = || invoke(&view, "get_pending_connection_import", json!({})).unwrap();
+    for (client, wire) in [("codex", "codex"), ("claude", "claude-desktop")] {
+        let link = exported_sidebar_link(&fixture, &view, client, "account_status");
+        assert!(receiver.receive_connection_link(&link));
+        let request = pending();
+        assert_eq!(request["kind"], "portalStatus");
+        assert_eq!(request["client"], wire);
+        assert!(invoke(
+            &view,
+            "preview_connection_import",
+            json!({"importId":request["id"]})
+        )
+        .is_err());
+        assert!(invoke(
+            &view,
+            "confirm_connection_switch",
+            json!({"client":wire,"confirmation":request["id"]})
+        )
+        .is_err());
+        for forged in [
+            format!("{link}&confirm=true"),
+            link.replace("test-distribution", "old"),
+            link.replace("app=", "target="),
+        ] {
+            assert!(receiver.receive_connection_link(&forged));
+            assert_eq!(pending()["kind"], "rejected");
+        }
+        flavor.client_portal.as_mut().unwrap().status_enabled = false;
+        let (disabled, _) = fixture.with_flavor(flavor.clone());
+        assert!(disabled
+            .state::<ConnectionIpcState>()
+            .receive_connection_link(&link));
+        flavor.client_portal.as_mut().unwrap().status_enabled = true;
+        let disabled_view = disabled.get_webview_window("main").unwrap();
+        assert_eq!(
+            invoke(&disabled_view, "get_pending_connection_import", json!({})).unwrap()["kind"],
+            "rejected"
+        );
+    }
+    assert!(fixture.memory.values.lock().unwrap().is_empty());
+    assert_eq!(
+        fs::read(fixture.home.join("auth.json")).unwrap(),
+        fixture.auth
+    );
+    assert!(fixture.opened.lock().unwrap().is_empty());
 }

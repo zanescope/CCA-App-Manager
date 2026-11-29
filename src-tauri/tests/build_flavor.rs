@@ -9,6 +9,7 @@ use std::path::Path;
 
 fn compile(source: Option<&[u8]>) -> Result<flavor_schema::BuildFlavor, &'static str> {
     flavor_config::compile(source, None, |_| Err("fixture has no image"))
+        .map(|compiled| compiled.public)
 }
 use serde_json::{json, Value};
 
@@ -146,7 +147,7 @@ fn desktop_policy_matches_the_public_projection_of_its_build_input() {
         |_| {},
     )
     .unwrap();
-    assert_eq!(flavor_schema::BuildFlavor::embedded(), &expected);
+    assert_eq!(flavor_schema::BuildFlavor::embedded(), &expected.public);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 [架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md) · [接口配置与发行版定制](connections.md) · [客户端适配与词库](localization.md)
 
-M3A 的目标是在社区版保持零植入的前提下，让下游发行版通过 `CCA_FLAVOR_CONFIG`（`schemaVersion: 2`）为 Codex Desktop、Claude Desktop 和 Antigravity 配置快捷入口。已交付的入口由用户单独安装，官方订阅与第三方 API 切换复用管理器的预览与确认流程。余额、密钥状态和宿主内精确位置的规划见下文。
+M3A 的目标是在社区版保持零植入的前提下，让下游发行版通过 `CCA_FLAVOR_CONFIG`（`schemaVersion: 2`）为 Codex Desktop、Claude Desktop 和 Antigravity 配置快捷入口。已交付的入口由用户单独安装，官方订阅与第三方 API 切换复用管理器的预览与确认流程。管理器可按发行配置显示受管线路的余额与密钥状态，宿主内精确位置继续单独验收。
 
 ---
 
@@ -49,17 +49,44 @@ Codex 与 Claude 侧栏里的官方切换链接由当前构建生成。用户点
 
 汉化编排可以复用安装根加锁、原始字节备份、事务提交和恢复。注册菜单还需要宿主提供能够定位或创建菜单项的接口。当前 macOS 服务由系统发现，安装位置在宿主程序包之外；入口包导出与汉化事务保持独立。切换连接始终由管理器核对发行版、入口与客户端，并在预览后消费一次性确认票据。
 
+### 余额与密钥状态
+
+在定制版的服务商入口选择 Codex Desktop 或 Claude Desktop。启用 `liveBalance` 或 `keyValidation` 后，页面首次打开、窗口重新获焦或用户手动刷新时，原生端查询当前线路。Codex 与 Claude 导出的静态插件和侧栏包提供「在管理器查看余额与密钥状态」链接。该链接绑定发行版、入口和客户端，只打开状态页。macOS「服务」菜单继续只提供切回官方的预览。Antigravity 当前提供静态网页入口。
+
+| 原生端取得的证据 | 管理器的显示与后续行为 |
+| --- | --- |
+| 当前处于官方槽位 | 显示官方订阅，跳过服务商网络请求。 |
+| 余额端点返回有效人民币金额 | 显示 L2 余额，金额低于发行配置的阈值时显示提醒。隐私模式隐藏金额及低额提示。 |
+| 超时、限流、5xx、重定向、登录页、错误 JSON、未知货币或不可读的凭据库 | 回退到 L1 的查余额、充值等已配置网页入口。官网条件动作保持隐藏。瞬时失败按 60、120、240、300 秒退避，自动查询同时尊重发行配置的冷却期。 |
+| 余额端点返回 404、405、501 | 本次管理器会话暂停该客户端的余额探测。有同源的独立验密钥端点时继续核验。 |
+| 余额端点返回 401、403 | 有可用的独立探针时复核。独立核验成功则保留 L1 并暂停当前凭据的余额探测；仅有账务拒绝或复核结果不确定时保留 L1。 |
+| 已确认受管线路的本地密钥缺失，或独立探针返回 401、403 | 显示配置的官网入口，停止自动网络重试。用户可手动重新检测。密钥或槽位变化后重新判定；打开官网时原生端再次核对当前身份。 |
+
+凭据只用于当前管理器登记的提供商线路。工作台比较实际使用的配置与凭据槽，分别按 HTTPS 源（含端口）授权每个编译期探针。未启用探针时跳过读取。失去绑定、切换中、外部替换为未经登记的密钥或钥匙串不可读时保留 L1。网络请求在连接锁外执行；第二次 GET 前和发布结果前都重新读取身份，过期响应被丢弃。
+
+余额端点接受 `{"balance":12.34,"currency":"CNY"}` 或相同字段位于 `data` 对象内的响应。验密钥端点使用非空的模型列表，如 `{"data":[{"id":"example-model"}]}`。两者都使用带 Bearer 头的只读 GET，限公网 HTTPS、禁止重定向、总超时 15 秒、响应体上限 1 MiB。探针返回有限状态和数值，界面、即时日志与审计导出均不接收上游响应体、认证头或密钥指纹。服务商首页的 URL 只留在原生策略中，离线包与公开配置均排除该动作。
+
 ### Windows 人工验收版
 
-关闭其他 CCA 管理器实例后，从仓库根目录运行 `CCA-App-Manager-M3A-Acceptance.exe`。窗口内显示 **Fixture Studio**。进入 **Fixture Portal**，选择目标客户端和安装包类型，点击「保存入口安装包」后在系统下载目录取包。验证本轮功能时，分别选择 Codex Desktop 和 Claude Desktop 的「macOS『服务』菜单」。在 Windows 可检查 ZIP 和安装说明；在 Mac 安装后，从对应应用的「服务」菜单打开预览并取消，再移走工作流确认菜单消失。示例发行版使用公开测试域名。Claude 的 HTTPS 连接器需要另行部署。直接运行此 EXE 时，可在管理器内点击「切回官方订阅」，查看 Tab 3 预览后取消。若要从宿主点击同一链接，请先确认系统的 `cca://` 协议处理程序指向匹配的发行版。点击「确认切换」会写入所选客户端的实际配置。
+关闭其他 CCA 管理器实例后，从仓库根目录运行 `CCA-App-Manager-M3A-Acceptance.exe`。窗口内显示 **Fixture Studio**。进入 **Fixture Portal**，选择目标客户端和安装包类型，点击「保存入口安装包」后在系统下载目录取包。复核菜单包时，分别选择 Codex Desktop 和 Claude Desktop 的「macOS『服务』菜单」。在 Windows 可检查 ZIP 和安装说明；在 Mac 安装后，从对应应用的「服务」菜单打开预览并取消，再移走工作流确认菜单消失。示例发行版使用公开测试域名。Claude 的 HTTPS 连接器需要另行部署。直接运行此 EXE 时，可在管理器内点击「切回官方订阅」，查看 Tab 3 预览后取消。若要从宿主点击同一链接，请先确认系统的 `cca://` 协议处理程序指向匹配的发行版。点击「确认切换」会写入所选客户端的实际配置。
+
+验收本轮状态页时，在 **Fixture Portal** 选择 Codex Desktop 或 Claude Desktop，观察当前状态，再点「刷新状态」。测试版使用示例域名；它可验证官方槽位、L1 网页回退、隐私开关与宿主入口导航。为自己的服务商配置 `allowedPortalHosts`、`liveBalance.endpointUrl` 和 `keyValidation.endpointUrl` 重新构建后，可在受管的同源 API 线路上验收真实余额和独立鉴权结果。自动化回归使用隔离凭据与本地受控响应覆盖这两种结果。
 
 ### 本地验收记录
 
-本轮用实际 Tauri 命令在临时安装目录中分别运行 Codex、Claude 和 Antigravity 的汉化与还原。同一输入分别使用社区与锁定发行配置，对比汉化后所有安装文件的 SHA-256，并在还原后与原始目录逐文件比较。测试在第三方槽位已启用时执行，同时检查 Codex 配置、认证文件与测试凭据库。Codex 只编辑 `desktop.localeOverride` 的原文字节，覆盖 CRLF、混合换行、原始引号、末尾无换行和旧版字段撤销记录。
+余额与密钥状态切片的 Windows x64 人工验收 EXE 为 18,468,864 字节，SHA-256 为 `71136fdb2fbf37afd1a5dc5e3f25a78681d03eee3c318b2923b165086ab666ae`。根目录文件与锁定发行配置的 Release 构建逐字节一致，本地构建未签名。示例配置使用公开测试域名，实际服务商的账务和认证响应仍需在对应发行版联调。
 
-2026-11-29 在 Windows x64 用最终源码运行 Rust 工作区回归，365 项通过，0 项失败。9 个默认忽略入口中，5 个由父测试启动，其余 4 项在本机隔离环境另行通过（Codex CLI 两项、VS Code VSIX 安装卸载、Windows 凭据库）。锁定版额外验证 51 项，包含菜单包导出后通过真实 IPC 预览、拒绝伪造确认和重复确认。社区版与锁定版均通过工作区全目标严格 Clippy。前端生产构建、8 项 Node、67 项 React 和 7 组真实 Edge DOM 回归通过。历史差分回放中，JS 操作键与菜单、Codex 门控以及 Antigravity 的内存和磁盘入口选择均与签收基线一致。
+2026-11-29，Windows x64 工作区回归通过 381 项，锁定版另通过 59 项。9 个默认忽略入口中，5 个由父测试启动，其余 4 项分别通过真实 Codex CLI、VS Code 和 Windows 凭据库验收。社区与锁定发行版均通过 `cargo clippy --workspace --all-targets --locked -- -D warnings`。前端生产构建、8 项 Node、77 项 React 和 7 组真实 Edge DOM 回归通过。历史回放中，JS 菜单与操作键、41 个 Codex 门控用例，以及 326 个 Antigravity 用例的内存与磁盘结果均与基线一致。
 
-2026-11-29 的根目录人工验收 EXE 为 Windows x64 本地未签名构建，18,338,816 字节，SHA-256 为 `71312581d6a9eca3a7702197be68f500310b9673d27f309bff763345fb6b2099`。真实 WebView2 从该 EXE 加载的前端资源与生产构建逐字节相同。在隔离下载目录实际导出八份包，校验两份服务工作流的宿主作用域、固定预览链接及其余六份包的格式与内部条目。另行编译的社区 EXE 校验了内嵌的 `clientPortal: null`、宿主包模板和示例品牌的排除。真实 macOS 服务菜单的安装、点击、协议派发与移除保留待实测。
+TLS 回环回归覆盖了余额解析、鉴权、超时、重定向和响应体上限。5 项 Tauri 账户状态命令回归使用隔离凭据与受控探针结果，验证 L2 回退 L1、仅独立核验拒绝或确认本地密钥缺失才显示官网、换线路后丢弃旧结果，以及界面返回值与审计记录的脱敏。另从实际导出的两种侧栏包提取状态链接，验证只读导航和伪造确认拒绝。社区版实编 EXE 的原生策略为空，公开配置、宿主模板和示例品牌均已核对。
+
+本次运行根目录 EXE 时，同一 Windows 会话已打开旧版管理器。单实例机制将请求转交给已有窗口，新版原生窗口的现场显示留待关闭旧版后复核。从根 EXE 提取的 HTML、JS、CSS 已在独立 Edge 中通过 7 项显示检查，使用模拟 IPC 响应覆盖两端官方状态、L1、低余额、隐私隐藏、确认密钥无效及恢复后的官网显隐，外部资源请求为 0。包导出与只读状态链接另经真实 Tauri 命令验证。
+
+`c4d19a0` 的 macOS「服务」与配置还原切片用实际 Tauri 命令在临时安装目录中分别运行 Codex、Claude 和 Antigravity 的汉化与还原。同一输入分别使用社区与锁定发行配置，对比汉化后所有安装文件的 SHA-256，并在还原后与原始目录逐文件比较。测试在第三方槽位已启用时执行，同时检查 Codex 配置、认证文件与测试凭据库。Codex 只编辑 `desktop.localeOverride` 的原文字节，覆盖 CRLF、混合换行、原始引号、末尾无换行和旧版字段撤销记录。
+
+该基线于 2026-11-29 在 Windows x64 运行 Rust 工作区回归，365 项通过，0 项失败。9 个默认忽略入口中，5 个由父测试启动，其余 4 项在本机隔离环境另行通过（Codex CLI 两项、VS Code VSIX 安装卸载、Windows 凭据库）。锁定版额外验证 51 项，包含菜单包导出后通过真实 IPC 预览、拒绝伪造确认和重复确认。社区版与锁定版均通过工作区全目标严格 Clippy。前端生产构建、8 项 Node、67 项 React 和 7 组真实 Edge DOM 回归通过。历史差分回放中，JS 操作键与菜单、Codex 门控以及 Antigravity 的内存和磁盘入口选择均与签收基线一致。
+
+`c4d19a0` 基线的历史人工验收 EXE 为 Windows x64 本地未签名构建，18,338,816 字节，SHA-256 为 `71312581d6a9eca3a7702197be68f500310b9673d27f309bff763345fb6b2099`。真实 WebView2 从该 EXE 加载的前端资源与生产构建逐字节相同。在隔离下载目录实际导出八份包，校验两份服务工作流的宿主作用域、固定预览链接及其余六份包的格式与内部条目。另行编译的社区 EXE 校验了内嵌的 `clientPortal: null`、宿主包模板和示例品牌的排除。真实 macOS 服务菜单的安装、点击、协议派发与移除保留待实测。
 
 2026-11-29，侧栏与 IDE 状态栏基线 `674146a` 在 Windows x64 的 Rust 工作区回归通过 355 项，失败 0 项。9 个默认忽略入口中，5 个由父测试拉起，另外 4 个分别通过了真实 Codex CLI 的两次安装卸载、编辑器 VSIX 安装卸载和系统凭据库验收。社区版、锁定版各通过 27 项构建策略和 IPC 验证，以及工作区全目标严格 Clippy。前端生产构建、8 项 Node、65 项 React 和 7 组真实 Edge DOM 回归通过。真实 WebView2 从根目录的锁定版 EXE 加载内嵌前端，显示三个包类型。社区版实编 EXE 排除了宿主模板和示例品牌。该基线的历史 EXE 为本地无 Authenticode 签名构建，大小为 18,303,488 字节，SHA-256 为 `dc386621fd91392870a781718676e447cb58e9a193b06efbdab2b3b977674cc3`。
 
@@ -73,7 +100,7 @@ Rust 工作区 347 项通过，0 项失败。默认忽略的 7 个入口中，5 
 
 Codex CLI 已在隔离配置中完成本地市场注册、插件安装、卸载及市场移除。Claude 包已通过实际 Node stdio 提示词交互，Antigravity 包已验证清单与技能入口。Claude 和 Antigravity 桌面 GUI 的安装、点击和卸载待实测。Windows 与 macOS CI 已加入定制发行版回归，使用[公开测试配置](../../src-tauri/tests/fixtures/portal-locked.json)。
 
-以下为完整里程碑的目标设计。涉及宿主哨兵、主进程钩子、状态探针和精确位置的条目，须取得对应宿主及版本的验收证据后才能签收。
+以下为完整里程碑的目标设计。宿主内状态展示、哨兵、主进程钩子和入口精确位置须分别取得对应宿主及版本的验收证据。管理器状态页的验收范围见上文。
 
 ## 一、核心设计原则与三维正交解耦
 
@@ -142,22 +169,22 @@ Codex CLI 已在隔离配置中完成本地市场注册、插件安装、卸载�
 ```mermaid
 stateDiagram-v2
   [*] --> OfficialModeActive: 当前处于官方订阅模式
-  [*] --> InvalidKey: API 模式且本地未配置或为空密钥
+  [*] --> InvalidKey: 已启用同源探针，受管 API 线路的本地密钥缺失
   [*] --> ProbingBalance: API 模式且有本地密钥并启用 liveBalance
   [*] --> ProbingKey: API 模式且仅启用 keyValidation
   [*] --> DirectPortalL1: API 模式且未启用任何探针
 
-  OfficialModeActive --> InvalidKey: 切至服务商 API 模式且无本地密钥
+  OfficialModeActive --> InvalidKey: 切至受管 API 线路，启用同源探针且本地密钥缺失
   OfficialModeActive --> ProbingBalance: 切至服务商 API 模式并启用 liveBalance
   OfficialModeActive --> ProbingKey: 切至服务商 API 模式且仅启用 keyValidation
   OfficialModeActive --> DirectPortalL1: 切至服务商 API 模式且未启用探针
 
-  ProbingBalance --> LiveBalanceL2: 200 OK 且 JSON 数值合法
+  ProbingBalance --> LiveBalanceL2: 200 OK 且为有效的 CNY 余额
   ProbingBalance --> ProbingKey: 404/405/501 (余额接口会话熔断) 或 401/403 (交由 keyValidation 复核)
-  ProbingBalance --> InvalidKey: 401/403 (未配置 keyValidation)
+  ProbingBalance --> DirectPortalL1: 401/403 (没有可用的独立核验结果)
   ProbingBalance --> DirectPortalL1: 404/405/501 (未配置 keyValidation) 或 超时/429/5xx/3xx拦截
 
-  ProbingKey --> DirectPortalL1: 200 OK 且有效 JSON (密钥有效，余额接口不可用)
+  ProbingKey --> DirectPortalL1: 200 OK 且返回有效的非空模型列表
   ProbingKey --> InvalidKey: 401/403 AuthRejected (明确鉴权失败)
   ProbingKey --> DirectPortalL1: 超时/429/5xx/3xx拦截/非鉴权异常 (不误判无效)
 
@@ -180,14 +207,14 @@ stateDiagram-v2
 
 | 运行态 | 客户端紧凑胶囊展示 | 条件入口（`visibleWhen: "key_invalid"`） | 关键约束 |
 |---|---|---|---|
-| **`LiveBalanceL2`** | `⚡ ¥128.50 · 充值`（低于 `lowBalanceWarnCny` 时圆点微亮预警） | **隐藏** | 仅由主进程 `net.fetch`（绕过渲染层 CSP）或管理器 `127.0.0.1` 一次性 Token 桥接发起只读 GET；**绝不向渲染层回传明文 API Key** |
+| **`LiveBalanceL2`** | `⚡ ¥128.50 · 充值`（低于 `lowBalanceWarnCny` 时圆点微亮预警） | **隐藏** | 管理器原生 Rust 探针发起只读 GET，渲染层仅接收金额与状态 |
 | **`DirectPortalL1`** | `⚡ <品牌名> · 查余额 / 充值`（**零红字、零 `NaN`、零报错噪点**） | **隐藏** | 若余额端点返回 `404/405/501`，本会话内自动熔断余额探测；瞬时超时/`429`/`5xx` 按 60s→300s 冷却退避，**绝不将网络或限流故障误判为 `InvalidKey`** |
-| **`InvalidKey`** | `⚡ <品牌名> · 官网首页`（中性/琥珀提示点，无刺眼红字、无弹窗阻断） | **显示**（Popover 置顶展示 + 原生菜单/托盘菜单同步显示） | 仅在 API 模式本地缺失/空密钥，或只读验 Key 探针返回 `401`/`403`（`AuthRejected`）时进入；进入后**停止自动网络重试**，仅在内存密钥 SHA-256 指纹变化或用户手动点「重新检测」时复探，密钥恢复有效后自动隐藏首页入口 |
+| **`InvalidKey`** | `⚡ <品牌名> · 官网首页`（中性/琥珀提示点，无刺眼红字、无弹窗阻断） | **显示**（Popover 置顶展示 + 原生菜单/托盘菜单同步显示） | 仅在已确认受管且启用同源探针的线路上，本地密钥缺失或只读验 Key 探针返回 `401`/`403`（`AuthRejected`）时进入；进入后**停止自动网络重试**，仅在内存密钥 SHA-256 指纹变化或用户手动点「重新检测」时复探，密钥恢复有效后自动隐藏首页入口 |
 | **`OfficialModeActive`** | `⚡ 官方订阅 · 切换` | **隐藏** | 处于官方订阅模式时不发起任何服务商余额或验 Key 请求，Popover 内一键切回 API 线路 |
 
 ### 密钥无效判定的防误报与安全约束
 
-1. **余额接口与验 Key 探针解耦**：部分中转网关未对 API Key 开放 `/v1/dashboard/billing/subscription`（可能返回 `404` 或 `403`）。当 `liveBalance` 返回 `404/405/501` 或 `401/403` 且已配置 `keyValidation`（如零成本只读 `GET /v1/models`）时，必须由 `keyValidation` 二次复核：若 `keyValidation` 返回 `200 OK` 且响应体为合法 JSON，说明密钥有效，仅熔断余额接口并保持 `DirectPortalL1`（隐藏首页入口）；仅当 `keyValidation` 返回 `401`/`403` 时才判定为 `InvalidKey`。
+1. **余额接口与验 Key 探针解耦**：部分服务商未向 API 密钥开放账务接口（可能返回 `404` 或 `403`）。当 `liveBalance` 返回 `404/405/501` 或 `401/403` 且已配置 `keyValidation`（如零成本只读 `GET /v1/models`）时，必须由 `keyValidation` 二次复核：若 `keyValidation` 返回 `200 OK` 和有效的非空模型列表，则保留 `DirectPortalL1` 并隐藏首页入口。余额端点返回 `404/405/501` 时暂停该客户端本会话的余额查询，余额端点拒绝当前密钥而独立核验成功时仅暂停该凭据的余额查询；仅当 `keyValidation` 返回 `401`/`403` 时才判定为 `InvalidKey`。
 2. **严格对齐 `engines/verifier` L0 判定口径**：`liveBalance` 与 `keyValidation` 均禁用自动跟随 `3xx` 重定向（防止鉴权头跨源泄露），且拒绝将返回 HTTP 200 的 HTML 登录页或错误 JSON 误判为有效。
 3. **内存密钥指纹去重与防风暴**：主进程仅在内存中计算当前配置密钥的不可逆 SHA-256 摘要用于检测配置变更（不落盘、不写审计日志、不传给渲染层），防止在 `InvalidKey` 态持续对服务端发送无效 `401` 请求。
 
@@ -289,7 +316,7 @@ stateDiagram-v2
     "liveBalance": {
       "enabled": true,
       "mode": "adaptive",
-      "endpointUrl": "https://example-provider.com/v1/dashboard/billing/subscription",
+      "endpointUrl": "https://example-provider.com/v1/account/balance",
       "refreshCooldownSec": 60,
       "lowBalanceWarnCny": 10.0,
       "fallbackToDirectPortal": true

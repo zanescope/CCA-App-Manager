@@ -6,6 +6,7 @@ pub mod commands;
 pub mod connections;
 pub mod flavor;
 pub mod portal;
+pub mod portal_account;
 #[cfg(any(cca_client_portal, test))]
 mod portal_package;
 mod protocol_activation;
@@ -128,6 +129,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::get_build_flavor,
             commands::open_brand_support_link,
             commands::activate_client_portal_action,
+            commands::get_client_portal_status,
             commands::export_client_portal_package,
             commands::get_connection_status,
             commands::preview_connection_switch,

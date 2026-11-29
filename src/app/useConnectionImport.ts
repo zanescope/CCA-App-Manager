@@ -6,13 +6,19 @@ import {
 type PendingImport = NonNullable<Awaited<ReturnType<typeof getPendingConnectionImport>>>;
 
 /** An OS activation only wakes the renderer. Read the latest safe descriptor from native state. */
-export function useConnectionImport(openConnections: () => void) {
+export function useConnectionImport(openConnections: () => void, openPortal: ((request: PendingImport) => void) | null) {
   const [pending, setPending] = useState<PendingImport | null>(null);
   const current = useRef<PendingImport | null>(null);
   const dismissed = useRef<string | null>(null);
   const confirming = useRef<string | null>(null);
   const reader = useRef<(() => Promise<void>) | null>(null);
   const refreshPending = useCallback(() => { void reader.current?.(); }, []);
+  const portalHandler = useRef(openPortal);
+
+  useEffect(() => {
+    portalHandler.current = openPortal;
+    if (openPortal && current.current?.kind === "portalStatus") refreshPending();
+  }, [openPortal, refreshPending]);
 
   const beginConfirm = useCallback((id: string) => {
     if (current.current?.id === id) confirming.current = id;
@@ -42,13 +48,28 @@ export function useConnectionImport(openConnections: () => void) {
         changed = false;
         try {
           const next = await getPendingConnectionImport();
-          if (!active || changed || next?.id === current.current?.id || (next && next.id === dismissed.current)) continue;
+          if (!active || changed || (next && next.id === dismissed.current)) continue;
           // Confirm consumes the native request before the write completes. Keep its result visible.
           if (!next && confirming.current && confirming.current === current.current?.id) continue;
-          confirming.current = null;
-          current.current = next;
-          setPending(next);
-          if (next) openConnections();
+          if (next?.id !== current.current?.id) {
+            confirming.current = null;
+            current.current = next;
+            setPending(next);
+            if (next && next.kind !== "portalStatus") openConnections();
+          }
+          if (next?.kind === "portalStatus" && portalHandler.current) {
+            // A newer activation can replace this request while the build flavor is loading.
+            const consumed = await discardConnectionImport(next.id);
+            if (!active || current.current?.id !== next.id) continue;
+            current.current = null;
+            dismissed.current = next.id;
+            setPending(null);
+            if (consumed) {
+              portalHandler.current?.(next);
+            } else {
+              changed = true;
+            }
+          }
         } catch {
           // A transport failure supplies no trustworthy metadata. Retry on the next wake or focus.
         }

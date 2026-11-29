@@ -15,6 +15,7 @@ pub enum ConnectionImportKind {
     Official,
     SavedProvider,
     Provider,
+    PortalStatus,
     Rejected,
 }
 
@@ -98,6 +99,9 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
         return None;
     }
     if raw.starts_with("cca://portal?") {
+        if let Some(client) = crate::portal::account_target(raw, flavor) {
+            return Some((client, ConnectionImportKind::PortalStatus, None, None));
+        }
         return crate::portal::official_target(raw, flavor)
             .map(|client| (client, ConnectionImportKind::Official, None, None));
     }

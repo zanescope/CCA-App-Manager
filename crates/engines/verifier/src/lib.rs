@@ -25,6 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+mod portal;
+pub use portal::{probe_portal_account, PortalProbeKind, PortalProbeResult};
+
 #[derive(Debug, thiserror::Error)]
 pub enum VerifierError {
     #[error("操作已取消")]
@@ -239,10 +242,18 @@ fn parse_protocol_models(
         std::str::from_utf8(bytes).map_err(|_| "响应内容不是有效的 UTF-8 文本".to_string())?;
     let json: Value = serde_json::from_str(text)
         .map_err(|e| format!("响应体不是合法的 JSON（可能返回了网页或内容被截断）：{e}"))?;
+    models_from_json(protocol, &json, secret)
+}
+
+fn models_from_json(
+    protocol: ApiProtocol,
+    json: &Value,
+    secret: &str,
+) -> std::result::Result<(usize, Vec<String>), String> {
     let Some(obj) = json.as_object() else {
         return Err("响应 JSON 顶层必须是对象".into());
     };
-    if let Some(err_detail) = extract_error_detail(&json) {
+    if let Some(err_detail) = extract_error_detail(json) {
         let safe_detail = scrub_error_detail(&err_detail, secret);
         return Err(format!("响应体包含错误字段：{safe_detail}"));
     }
@@ -529,6 +540,9 @@ async fn verify(
     }
 }
 
+#[cfg(test)]
+#[path = "../../../../tests/fixtures/tls_origin.rs"]
+mod tls_fixture;
 #[cfg(test)]
 mod transport_tests;
 

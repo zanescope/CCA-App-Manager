@@ -10,9 +10,10 @@ fn write_connection_flavor() -> Result<(), &'static str> {
     println!("cargo:rerun-if-env-changed=CCA_FLAVOR_LOGO_PATH");
     let config = env::var_os("CCA_FLAVOR_CONFIG").map(PathBuf::from);
     let logo = env::var_os("CCA_FLAVOR_LOGO_PATH").map(PathBuf::from);
-    let flavor = flavor_config::compile_from_paths(config.as_deref(), logo.as_deref(), |path| {
+    let compiled = flavor_config::compile_from_paths(config.as_deref(), logo.as_deref(), |path| {
         println!("cargo:rerun-if-changed={}", path.display());
     })?;
+    let flavor = compiled.public;
     println!("cargo:rustc-check-cfg=cfg(cca_client_portal)");
     if let Some(portal) = &flavor.client_portal {
         println!("cargo:rustc-cfg=cca_client_portal");
@@ -23,6 +24,10 @@ fn write_connection_flavor() -> Result<(), &'static str> {
     let public =
         serde_json::to_vec(&flavor).map_err(|_| "cannot encode public connection policy")?;
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo output directory")?);
+    let account =
+        serde_json::to_vec(&compiled.account).map_err(|_| "cannot encode portal probe policy")?;
+    fs::write(out.join("portal-account-policy.json"), account)
+        .map_err(|_| "cannot write portal probe policy")?;
     fs::write(out.join("connection-flavor.json"), public)
         .map_err(|_| "cannot write public connection policy")
 }
