@@ -99,6 +99,11 @@ fn tx_code(error: &tx_engine::TxError) -> ErrorCode {
         CommitGate(error) => error
             .downcast_ref::<WorkbenchError>()
             .map(|e| e.code)
+            .or_else(|| {
+                error
+                    .downcast_ref::<connections::ConnectionError>()
+                    .map(connection_code)
+            })
             .unwrap_or(ErrorCode::Unknown),
         UnsafePath(_) => ErrorCode::UnsafePath,
         TargetLocked { .. } => ErrorCode::OperationBusy,
@@ -108,6 +113,35 @@ fn tx_code(error: &tx_engine::TxError) -> ErrorCode {
         EntryNotFound(_) | ValidationFailed(_) => ErrorCode::PreconditionFailed,
         Io(e) => io_code(e),
         Json(_) => ErrorCode::Unknown,
+    }
+}
+
+fn connection_code(error: &connections::ConnectionError) -> ErrorCode {
+    use connections::ConnectionError::*;
+    match error {
+        Invalid | Conflict | Endpoint | ManagedDesktop => ErrorCode::PreconditionFailed,
+        Pending => ErrorCode::ManualReviewRequired,
+        Busy => ErrorCode::ProcessRunning,
+        Vault(_) => ErrorCode::Unknown,
+        Io(err) => io_code(err),
+        Transaction(err) => tx_code(err),
+    }
+}
+
+impl From<connections::ConnectionError> for WorkbenchError {
+    fn from(error: connections::ConnectionError) -> Self {
+        if let connections::ConnectionError::Transaction(tx_engine::TxError::CommitGate(source)) =
+            error
+        {
+            return match source.downcast::<WorkbenchError>() {
+                Ok(guard) => *guard,
+                Err(source) => match source.downcast::<connections::ConnectionError>() {
+                    Ok(guard) => Self::from(*guard),
+                    Err(_) => Self::precondition("连接配置最终核验失败，请重新预览。"),
+                },
+            };
+        }
+        Self::new(connection_code(&error), error.to_string())
     }
 }
 

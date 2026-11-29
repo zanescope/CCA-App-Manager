@@ -258,6 +258,10 @@ impl OperationCoordinator {
     ) -> Result<bool, WorkbenchError> {
         // Protect terminal-but-unfinalized WAL audit/cleanup under `Finishing` quit gating
         // whenever terminal pending journals exist under the shared Codex config lock.
+        ::connections::require_no_pending_switch(
+            cfg_lock.install_state_dir(),
+            ::connections::Client::Codex,
+        )?;
         let inspection =
             self.finalize_terminal_journals_under_lock(cfg_lock, "codex-shared-wal-finalize")?;
         let mut recovered_any = false;

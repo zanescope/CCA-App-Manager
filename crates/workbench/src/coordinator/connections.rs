@@ -1,0 +1,284 @@
+//! Native callers select a client, never a filesystem path or credential-store record.
+use std::path::{Path, PathBuf};
+
+use connections::{
+    vault::{CredentialVault, SystemVault},
+    Client, ConnectionEngine, ConnectionError, EndpointPolicy, Selection, Slot, SwitchPreview,
+};
+
+use super::OperationCoordinator;
+use crate::{
+    operation_guard::OperationPhase,
+    process_guard::{
+        evaluate_running_processes, ActiveProcessInfo, ProcessProbe, SystemProcessProbe,
+    },
+    ErrorCode, WorkbenchError,
+};
+
+pub(crate) fn claude_code_home() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().join(".claude")))
+}
+
+#[cfg(any(windows, test))]
+fn windows_desktop_homes(local: &Path, roaming: &Path) -> Vec<PathBuf> {
+    let package = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache");
+    vec![
+        local.join("Claude-3p"),
+        package.join("Local/Claude-3p"),
+        roaming.join("Claude-3p"),
+        package.join("Roaming/Claude-3p"),
+    ]
+}
+
+pub(crate) fn claude_desktop_homes() -> Vec<PathBuf> {
+    let Some(dirs) = directories::BaseDirs::new() else {
+        return Vec::new();
+    };
+    #[cfg(windows)]
+    {
+        windows_desktop_homes(dirs.data_local_dir(), dirs.data_dir())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![dirs.data_dir().join("Claude-3p")]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        vec![dirs.config_dir().join("Claude-3p")]
+    }
+}
+
+fn select_desktop_home(candidates: &[PathBuf]) -> Result<Option<PathBuf>, WorkbenchError> {
+    let mut existing = None;
+    for path in candidates {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && !fs_guard::metadata_is_link(&meta) => {
+                if existing.replace(path.clone()).is_some() {
+                    return Err(WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        "检测到多个 Claude Desktop 第三方配置目录，请先核对应用正在使用的位置。",
+                    ));
+                }
+            }
+            Ok(_) => {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "第三方配置目录无效或指向链接。",
+                ))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(existing.or_else(|| candidates.first().cloned()))
+}
+
+struct Snapshot(Vec<ActiveProcessInfo>);
+impl ProcessProbe for Snapshot {
+    fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+        Ok(self.0.iter().map(|p| p.name.clone()).collect())
+    }
+    fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+fn check_native_cli(process: &ActiveProcessInfo) -> bool {
+    if matches!(
+        process.name.to_ascii_lowercase().as_str(),
+        "claude-code" | "claude-code.exe"
+    ) {
+        return true;
+    }
+    // A native installation may execute its versioned binary through ~/.local/bin/claude.
+    process.executable_path.as_deref().is_some_and(|exe| {
+        exe.parent()
+            .is_some_and(|p| p.ends_with(Path::new("claude").join("versions")))
+    })
+}
+
+fn possible_store_codex(process: &ActiveProcessInfo) -> bool {
+    process.name.eq_ignore_ascii_case("ChatGPT.exe")
+        && process.executable_path.as_ref().is_none_or(|path| {
+            path.ancestors().any(|ancestor| {
+                ancestor.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with("openai.codex_")
+                }) && ancestor
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps"))
+            })
+        })
+}
+
+fn gate_error(error: WorkbenchError) -> ConnectionError {
+    ConnectionError::Transaction(tx_engine::TxError::CommitGate(Box::new(error)))
+}
+
+impl OperationCoordinator {
+    fn connection_home(&self, client: Client) -> Result<PathBuf, WorkbenchError> {
+        let home = match client {
+            Client::Codex => self
+                .codex_config_path
+                .clone()
+                .or_else(adapter_codex::default_codex_config_path)
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("config.toml"))
+                })
+                .and_then(|path| path.parent().map(Path::to_owned)),
+            Client::ClaudeCode => claude_code_home(),
+            Client::ClaudeDesktop => select_desktop_home(&claude_desktop_homes())?,
+        }
+        .ok_or_else(|| WorkbenchError::precondition("无法定位客户端配置目录。"))?;
+        if !home.is_absolute() || home.parent().is_none() {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "客户端配置目录必须为绝对路径。",
+            ));
+        }
+        // Retain the original spelling so the engine can reject linked ancestors before canonicalizing.
+        match client {
+            Client::Codex => self.path_guard.validate_writable_destination(&home)?,
+            // Only the fixed roots above are reachable. Granting these directories to the
+            // general allowlist would also authorize unrelated downloads and portable installs.
+            Client::ClaudeCode | Client::ClaudeDesktop => {
+                self.path_guard.reject_read_only_overlap(&home)?
+            }
+        };
+        Ok(home)
+    }
+
+    fn connection_client_closed(
+        &self,
+        client: Client,
+        probe: &dyn ProcessProbe,
+    ) -> Result<(), WorkbenchError> {
+        if client == Client::ClaudeDesktop {
+            ::connections::require_local_desktop_configuration()?;
+        }
+        let snapshot = Snapshot(probe.list_connection_processes().map_err(|_| {
+            WorkbenchError::unknown("无法确认客户端进程状态，已暂停连接配置写入。")
+        })?);
+        if client == Client::Codex && snapshot.0.iter().any(possible_store_codex) {
+            return Err(WorkbenchError::new(
+                ErrorCode::ProcessRunning,
+                "请先退出使用共享配置的 Codex 客户端。",
+            ));
+        }
+        let report = match client {
+            Client::Codex => self.check_shared_codex_processes_with_probe(
+                adapter_codex::default_codex_portable_dir().as_deref(),
+                &snapshot,
+            ),
+            Client::ClaudeCode | Client::ClaudeDesktop => {
+                let mut names = snapshot
+                    .list_active_process_names()
+                    .map_err(WorkbenchError::unknown)?;
+                if client == Client::ClaudeCode && snapshot.0.iter().any(check_native_cli) {
+                    names.push("Claude".into());
+                }
+                evaluate_running_processes("claude", &names)
+            }
+        };
+        match report.into_blocking_error() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn connection_engine<'a>(
+        &'a self,
+        policy: &'a EndpointPolicy,
+        vault: &'a dyn CredentialVault,
+    ) -> ConnectionEngine<'a> {
+        ConnectionEngine {
+            shared: &self.shared_state,
+            vault,
+            audit: &self.audit_store,
+            flavor: &self.flavor_id,
+            endpoints: policy,
+        }
+    }
+
+    pub fn preview_connection_switch(
+        &self,
+        client: Client,
+        selection: Selection<'_>,
+        policy: &EndpointPolicy,
+    ) -> Result<SwitchPreview, WorkbenchError> {
+        if client == Client::ClaudeDesktop {
+            ::connections::require_local_desktop_configuration()?;
+        }
+        let home = self.connection_home(client)?;
+        Ok(self
+            .connection_engine(policy, &SystemVault)
+            .preview(&home, client, selection)?)
+    }
+
+    pub fn confirm_connection_switch(
+        &self,
+        client: Client,
+        selection: Selection<'_>,
+        policy: &EndpointPolicy,
+        confirmation: &str,
+    ) -> Result<Slot, WorkbenchError> {
+        let home = self.connection_home(client)?;
+        let tx = tx_engine::next_tx_id("connection-confirm");
+        let phase =
+            self.operation_tracker
+                .enter("connection-switch", tx, OperationPhase::Preparing);
+        let closed = || {
+            phase
+                .checkpoint()
+                .and_then(|_| self.connection_client_closed(client, &SystemProcessProbe))
+                .map_err(gate_error)
+        };
+        let commit = || {
+            phase
+                .transition(OperationPhase::Committing)
+                .map_err(gate_error)
+        };
+        let slot = self
+            .connection_engine(policy, &SystemVault)
+            .confirm_with_gate(&home, client, selection, confirmation, &closed, &commit)?;
+        Ok(slot)
+    }
+
+    pub fn recover_connection_switch(
+        &self,
+        client: Client,
+        policy: &EndpointPolicy,
+    ) -> Result<Slot, WorkbenchError> {
+        self.recover_connection_with_services(client, policy, &SystemVault, &SystemProcessProbe)
+    }
+
+    fn recover_connection_with_services(
+        &self,
+        client: Client,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Slot, WorkbenchError> {
+        let home = self.connection_home(client)?;
+        let tx = tx_engine::next_tx_id("connection-recover");
+        let _phase =
+            self.operation_tracker
+                .enter("connection-recovery", tx, OperationPhase::Committing);
+        let closed = || {
+            self.connection_client_closed(client, probe)
+                .map_err(gate_error)
+        };
+        Ok(self
+            .connection_engine(policy, vault)
+            .recover(&home, client, &closed)?)
+    }
+}
+
+#[cfg(test)]
+mod tests;

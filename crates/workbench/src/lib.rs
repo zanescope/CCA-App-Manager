@@ -30,6 +30,10 @@ pub use config_health::{
     inspect_config_health, ConfigHealthIssue, ConfigHealthReport, ConfigHealthStatus,
     PendingTransactionSummary,
 };
+pub use connections::{
+    Client as ConnectionClient, EndpointPolicy, OfficialProfile, ProviderProfile,
+    Selection as ConnectionSelection, Slot as ConnectionSlot, SwitchPreview,
+};
 pub use diagnostics::{
     collect_diagnostics, export_diagnostics_json, scrub_diagnostics_text, DiagnosticReport,
 };

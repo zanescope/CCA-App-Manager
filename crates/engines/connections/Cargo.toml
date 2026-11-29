@@ -1,0 +1,28 @@
+[package]
+name = "connections"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Recoverable official subscription and API provider profile switching."
+
+[dependencies]
+fs-guard.workspace = true
+rusqlite = { version = "0.39", features = ["backup", "bundled"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+thiserror.workspace = true
+toml_edit.workspace = true
+tx-engine = { path = "../../foundation/tx-engine" }
+url.workspace = true
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_Registry"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+plist = "1"
+
+[dev-dependencies]
+tempfile = "3"

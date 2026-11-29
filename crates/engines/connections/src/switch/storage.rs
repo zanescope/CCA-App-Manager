@@ -1,0 +1,331 @@
+use super::*;
+use serde::de::DeserializeOwned;
+use std::io::ErrorKind;
+use tx_engine::{PostCommitSync, TargetLockGuard, TxError};
+use zeroize::Zeroizing;
+
+mod tail;
+
+pub(super) const ROLE: &str = "slot";
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|_| Error::Invalid)
+}
+pub(super) fn decode<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
+    serde_json::from_slice(data).map_err(|_| Error::Invalid)
+}
+pub(super) fn digest<T: Serialize>(value: &T) -> Result<String> {
+    Ok(tx_engine::sha256_hex(&Zeroizing::new(encode(value)?)))
+}
+pub(super) fn valid_revision(id: &str) -> Result<()> {
+    tx_engine::validate_id(id)?;
+    if !id.starts_with("connection-") {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+fn safe(path: &Path) -> Result<PathBuf> {
+    for dir in path.ancestors() {
+        match fs::symlink_metadata(dir) {
+            Ok(m) if fs_guard::metadata_is_link(&m) => return Err(Error::Invalid),
+            Ok(_) => (),
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(tx_engine::checked_path(path)?)
+}
+pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    let path = safe(path)?;
+    match fs::read(path) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+fn unlink(path: &Path) -> Result<()> {
+    let path = safe(path)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(tx_engine::sync_parent(&path)?),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn client_dir(client: Client) -> &'static str {
+    match client {
+        Client::Codex => "connection-codex",
+        Client::ClaudeCode => "connection-claude-code",
+        Client::ClaudeDesktop => "connection-claude-desktop",
+    }
+}
+/// Called under the same profile lock by writers of shared client configuration.
+pub fn require_no_pending_switch(home_state_dir: &Path, client: Client) -> Result<()> {
+    if safe(&home_state_dir.join(client_dir(client)).join("pending.json"))?.try_exists()? {
+        return Err(Error::Pending);
+    }
+    Ok(())
+}
+
+pub(super) struct Scope {
+    pub home: PathBuf,
+    pub id: String,
+    pub dir: PathBuf,
+    pub client: Client,
+    outer: PathBuf,
+}
+impl Scope {
+    pub fn new(shared: &SharedStateRoot, home: &Path, client: Client) -> Result<Self> {
+        let home = safe(home)?;
+        let base = safe(shared.base_dir())?;
+        if home.starts_with(&base) || base.starts_with(&home) {
+            return Err(Error::Invalid);
+        }
+        let (root_id, outer) = shared.install_dir_for(&home)?;
+        let label = client_dir(client);
+        let dir = safe(&outer.join(label))?;
+        Ok(Self {
+            home,
+            id: format!("{root_id}-{label}"),
+            dir,
+            client,
+            outer,
+        })
+    }
+    pub fn active(&self) -> Result<Active> {
+        let Some(bytes) = read(&self.dir.join("current.json"))? else {
+            return Ok(Active::default());
+        };
+        let active: Active = decode(&bytes)?;
+        if let Some(id) = &active.provider {
+            valid_revision(id)?
+        } else if active.slot == Slot::Provider {
+            return Err(Error::Invalid);
+        }
+        Ok(active)
+    }
+    pub fn read_profiles(&self) -> Result<ProfileFiles> {
+        profiles::paths(self.client)
+            .iter()
+            .map(|p| Ok((p.to_string(), read(&self.home.join(p))?)))
+            .collect()
+    }
+    pub fn require_other_idle(&self) -> Result<()> {
+        if safe(&self.outer.join("active-shared-tx.json"))?.try_exists()?
+            || !tx_engine::discover_pending_journals_readonly(&self.outer)?.is_empty()
+        {
+            return Err(Error::Pending);
+        }
+        Ok(())
+    }
+    pub fn require_idle(&self) -> Result<()> {
+        self.require_other_idle()?;
+        if safe(&self.dir.join("pending.json"))?.try_exists()? {
+            return Err(Error::Pending);
+        }
+        Ok(())
+    }
+    pub fn wal_lock(&self, flavor: &str, tx: &str) -> Result<TargetLockGuard> {
+        let base = safe(&self.outer.join("connection-journals"))?;
+        Ok(SharedStateRoot::with_base_dir(base).try_acquire_lock(
+            &self.dir,
+            flavor,
+            tx,
+            "connection-wal",
+        )?)
+    }
+    pub fn work(&self, tx: &str) -> Result<PathBuf> {
+        valid_revision(tx)?;
+        safe(&self.dir.join("work").join(tx))
+    }
+    pub fn origin_path(&self, tx: &str) -> Result<PathBuf> {
+        valid_revision(tx)?;
+        safe(&self.dir.join("origins").join(format!("{tx}.json")))
+    }
+    fn key(&self, tx: &str, role: &str) -> Result<String> {
+        valid_revision(tx)?;
+        Ok(format!("{}-{tx}-{role}", self.id))
+    }
+    pub fn secret<T: DeserializeOwned>(
+        &self,
+        vault: &dyn CredentialVault,
+        tx: &str,
+        role: &str,
+    ) -> Result<T> {
+        let bytes = vault.get(&self.key(tx, role)?)?.ok_or(Error::Invalid)?;
+        decode(bytes.as_slice())
+    }
+    pub fn put<T: Serialize>(
+        &self,
+        vault: &dyn CredentialVault,
+        tx: &str,
+        role: &str,
+        value: &T,
+    ) -> Result<String> {
+        let data = Zeroizing::new(encode(value)?);
+        vault.put(&self.key(tx, role)?, &data)?;
+        Ok(tx_engine::sha256_hex(&data))
+    }
+    pub fn read_origin(
+        &self,
+        vault: &dyn CredentialVault,
+        id: &str,
+        base_hash: &str,
+    ) -> Result<HistoryOrigin> {
+        let extra = vault.get(&self.key(id, "extended-origin")?)?;
+        let (expected, path) = match &extra {
+            Some(bytes) => {
+                let hash = std::str::from_utf8(bytes.as_slice()).map_err(|_| Error::Invalid)?;
+                (hash, self.extension(id, hash)?)
+            }
+            None => (base_hash, self.origin_path(id)?),
+        };
+        let data = read(&path)?.ok_or(Error::Invalid)?;
+        if tx_engine::sha256_hex(&data) != expected {
+            return Err(Error::Invalid);
+        }
+        decode(&data)
+    }
+    fn extension(&self, id: &str, hash: &str) -> Result<PathBuf> {
+        valid_revision(id)?;
+        if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::Invalid);
+        }
+        safe(&self.dir.join("extensions").join(id).join(hash))
+    }
+    pub fn origin_for(&self, vault: &dyn CredentialVault, p: &Pending) -> Result<HistoryOrigin> {
+        let id = p.previous.as_deref().ok_or(Error::Invalid)?;
+        let saved: Saved = self.secret(vault, id, "slot")?;
+        self.read_origin(vault, id, &saved.origin_hash)
+    }
+    pub fn clean(&self, vault: &dyn CredentialVault, p: &Pending) -> Result<()> {
+        let active = self.active()?;
+        let current = active.provider.as_deref();
+        for id in [Some(p.tx.as_str()), p.previous.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if current != Some(id) {
+                vault.remove(&self.key(id, "slot")?)?;
+                vault.remove(&self.key(id, "extended-origin")?)?;
+                tx_engine::remove_tree_no_links(&safe(&self.dir.join("extensions").join(id))?)?;
+                unlink(&self.origin_path(id)?)?;
+            }
+        }
+        vault.remove(&self.key(&p.tx, "intent")?)?;
+        vault.remove(&self.key(&p.tx, "tail")?)?;
+        let work = self.work(&p.tx)?;
+        tx_engine::remove_tree_no_links(&work)?;
+        unlink(&self.dir.join("pending.json"))
+    }
+}
+
+pub(super) struct Materialize<'a> {
+    pub recovering: bool,
+    pub scope: &'a Scope,
+    pub tx: &'a str,
+    pub vault: &'a dyn CredentialVault,
+    pub endpoints: &'a EndpointPolicy,
+    pub closed: &'a dyn Fn() -> Result<()>,
+}
+pub(super) fn guarded(f: impl FnOnce() -> Result<()>) -> tx_engine::Result<()> {
+    f().map_err(|err| TxError::CommitGate(Box::new(err)))
+}
+impl PostCommitSync for Materialize<'_> {
+    fn sync_post_commit(&self, _: &Path, payload: &serde_json::Value) -> tx_engine::Result<()> {
+        guarded(|| self.apply(payload))
+    }
+}
+impl Materialize<'_> {
+    fn apply(&self, payload: &serde_json::Value) -> Result<()> {
+        (self.closed)()?;
+        let (tx, expected): (String, String) =
+            serde_json::from_value(payload.clone()).map_err(|_| Error::Invalid)?;
+        if tx != self.tx {
+            return Err(Error::Invalid);
+        }
+        let scope = self.scope;
+        let data = self
+            .vault
+            .get(&scope.key(&tx, "intent")?)?
+            .ok_or(Error::Invalid)?;
+        if tx_engine::sha256_hex(data.as_slice()) != expected {
+            return Err(Error::Invalid);
+        }
+        let mut intent: Intent = decode(data.as_slice())?;
+        if scope.active()? != intent.target {
+            return Err(Error::Conflict);
+        }
+        if intent.target.slot == Slot::Provider {
+            if intent.target.provider.as_deref() != Some(&tx) {
+                return Err(Error::Invalid);
+            }
+            let slot: Saved = scope.secret(self.vault, &tx, "slot")?;
+            self.endpoints.check(&slot.profile)?;
+        }
+        let work = scope.work(&tx)?;
+        let bytes = read(&work.join("plan.json"))?.ok_or(Error::Invalid)?;
+        if tx_engine::sha256_hex(&bytes) != intent.history_hash {
+            return Err(Error::Invalid);
+        }
+        let plan: HistoryPlan = decode(&bytes)?;
+        let live = scope.read_profiles()?;
+        if !live.keys().eq(intent.before.keys()) || !live.keys().eq(intent.after.keys()) {
+            return Err(Error::Invalid);
+        }
+        if self.recovering && scope.client == Client::Codex {
+            let name = "auth.json";
+            let now = &live[name];
+            if now != &intent.before[name] && now != &intent.after[name] {
+                match now {
+                    Some(bytes) if profiles::is_official_auth(bytes) => {
+                        intent.after.insert(name.into(), now.clone());
+                    }
+                    None if intent.after[name]
+                        .as_deref()
+                        .is_some_and(profiles::is_official_auth) =>
+                    {
+                        intent.before.insert(name.into(), None);
+                    }
+                    _ => return Err(Error::Conflict),
+                }
+            }
+        }
+        for (name, actual) in &live {
+            if actual != &intent.before[name] && actual != &intent.after[name] {
+                return Err(Error::Conflict);
+            }
+        }
+        history::apply(&scope.home, &work, &plan)?;
+        if self.recovering && intent.migrate_history {
+            self.reconcile_late_history(&work, &intent.target)?;
+        }
+        for name in profiles::paths(scope.client) {
+            let path = safe(&scope.home.join(name))?;
+            let before = &intent.before[*name];
+            let after = &intent.after[*name];
+            let now = read(&path)?;
+            if &now == after {
+                continue;
+            }
+            if &now != before {
+                return Err(Error::Conflict);
+            }
+            if let Some(bytes) = after {
+                let tmp = tx_engine::tx_scoped_sibling_path(&path, &tx, "tmp");
+                unlink(&tmp)?;
+                tx_engine::write_synced_bytes(&tmp, bytes)?;
+                // Config may now carry a bearer token. Keep the private staging mode on Unix.
+                #[cfg(unix)]
+                {
+                    fs::rename(&tmp, &path)?;
+                    tx_engine::sync_parent(&path)?;
+                }
+                #[cfg(not(unix))]
+                tx_engine::atomic_replace_file_with_tx_id(&tmp, &path, &tx)?;
+            } else {
+                unlink(&path)?;
+            }
+        }
+        Ok(())
+    }
+}

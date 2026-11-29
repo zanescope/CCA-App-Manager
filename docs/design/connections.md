@@ -2,7 +2,25 @@
 
 [架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md) · [客户端快捷入口](client-portal.md)
 
-本文档定义 M3A 阶段的目标设计契约。接口配置引擎（`crates/engines/connections`）将在 M3A 新建，由 `workbench` 将配置变更预览、用户确认、系统钥匙串凭据管理、**官方订阅 ⇄ 第三方 API 双槽位无损互切**与审计日志整合为统一操作；构建期读取发行版配置由桌面壳层负责，端点白名单策略在 Rust 后端写入入口强制执行。
+M3A 首个切片实现了 [connections 引擎](../../crates/engines/connections) 和 Rust 工作台入口，覆盖 Codex Desktop / CLI、Claude Code 和 Claude Desktop。工作台解析本机配置根、检查进程并调用预览、确认或恢复。后续由桌面壳层接入 Tab 3、深链和构建期发行版配置。
+
+## 首个切片的事务与恢复
+
+预览返回槽位方向、目标主机、受影响的文件与字段、是否同步历史，以及绑定本次配置和历史的确认摘要。提交前在跨进程配置锁内重读。目标为第三方时，预览、确认和已提交事务的恢复均按调用方提供的端点策略核验 HTTPS 主机。返回官方时直接使用官方槽位。
+
+每个客户端、配置根分别保存槽位身份。Windows Credential Manager 或 macOS Keychain 保存第三方密钥与配置快照。公开 WAL 只登记槽位指针、摘要与恢复标识。提交决定前中断可以回滚，提交决定持久化后，恢复入口按锁内的同一份意图补齐客户端写入，再完成审计和暂存清理。现场文件出现第三种内容时暂停恢复，保留外部改动。
+
+Codex 切出时保存官方凭据。API 使用独立提供商的 Bearer 凭据。切回时保留客户端已刷新的官方 OAuth，官方文件缺失时从受保护快照恢复。历史处理同时识别配置根与 `sqlite/` 下的 `state_5.sqlite`，使用 SQLite Backup API 保存本次所需备份，按会话身份修改 `threads.model_provider` 和活动、归档 JSONL 首行的提供商字段。已存在的其他提供商历史保留原归属，API 期间新建的本槽位会话随回切转入官方。完成后删除事务临时数据库副本。若客户端在管理器中断后重新运行，恢复时也会核对晚到的会话、移到归档目录的原会话及刷新的官方凭据。
+
+API 激活期间，客户端从自身配置格式规定的字段读取第三方凭据。回官方时移除本工具写入的活跃明文密钥。Claude Desktop 使用独立的 `Claude-3p` 配置库，已由客户端原生加密的自有条目可保留为停用状态。工作台检查本机管理策略，以及 Windows 当前与历史数据目录；出现多个可能的配置根时提示核对。参见 [Claude Desktop 配置来源](https://claude.com/docs/third-party/claude-desktop/configuration-format) 和 [数据与凭据存储](https://claude.com/docs/third-party/claude-desktop/data-storage)。
+
+## 引擎验收
+
+2026-11-29 在 Windows 上以 `7649c6d` 为基线完成首个切片验收。工作区 Rust 回归通过 301 项，另行运行的原生凭据库测试通过。全部目标的严格 Clippy（`-D warnings`）、编译检查、格式检查、前端生产构建、8 项 Node 测试、38 项 React 测试和 7 组真实 Edge 回归均通过。历史差分中，Claude/Codex 的 216 个场景、Antigravity 两条入口各 326 个场景及 M2.1 的 41 个场景均与 Slice 3 基线一致。
+
+正式回归通过引擎公开入口执行「官方 → API → 官方 → 已保存 API」。Codex 用真实 SQLite 和 JSONL 夹具核对凭据原始字节、历史归属、正文与归档，包括子进程在提交决定前后硬退出的恢复。Claude Code 与 Claude Desktop 分别核对用户配置、凭据或 Cookies、会话与历史文件。测试只使用合成账户资料。[切换回归](../../crates/engines/connections/tests/switch.rs) · [SQLite 与 JSONL 专项](../../crates/engines/connections/tests/history.rs)
+
+Windows Credential Manager 的独立测试使用一次性应用条目，验证 8,193 字节的分块存取、覆盖、空值与删除。macOS Keychain 真机测试和桌面客户端真实账户登录保留为平台联调项目。[原生凭据库测试](../../crates/engines/connections/src/vault/tests.rs)
 
 ## 中立的多服务商接口配置与官方订阅无损互切规范
 

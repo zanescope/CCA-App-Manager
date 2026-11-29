@@ -1,0 +1,271 @@
+use super::{base_url_without_v1, file, ProfileError, ProfileFiles, ProviderProfile};
+use serde_json::Value as Json;
+use toml_edit::{value, DocumentMut, Item, Table, TableLike};
+
+pub const CODEX_PROVIDER_ID: &str = "cca_managed";
+const CONFIG: &str = "config.toml";
+const AUTH: &str = "auth.json";
+const PROVIDERS: &str = "model_providers";
+const SELECTORS: [&str; 2] = ["model_provider", "model"];
+
+fn document(bytes: Option<&[u8]>) -> Result<DocumentMut, ProfileError> {
+    std::str::from_utf8(bytes.unwrap_or_default())
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(ProfileError::Invalid(CONFIG))
+}
+
+fn encode(doc: &DocumentMut, template: Option<&[u8]>) -> Vec<u8> {
+    let s = doc.to_string();
+    let original = template.unwrap_or_default();
+    if original.windows(2).any(|w| w == b"\r\n")
+        && original
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b != b'\n' || i > 0 && original[i - 1] == b'\r')
+    {
+        s.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes()
+    } else {
+        s.into_bytes()
+    }
+}
+
+fn table(item: Option<&Item>) -> Result<Option<&dyn TableLike>, ProfileError> {
+    item.map(|i| i.as_table_like().ok_or(ProfileError::Invalid(CONFIG)))
+        .transpose()
+}
+
+fn auth_object(data: &[u8]) -> Result<Json, ProfileError> {
+    let result: Json = serde_json::from_slice(data).map_err(|_| ProfileError::Invalid(AUTH))?;
+    if !result.is_object() {
+        return Err(ProfileError::Invalid(AUTH));
+    }
+    Ok(result)
+}
+
+fn official_auth(auth: &Json) -> bool {
+    // Modern Codex can hold provider-specific or externally refreshed ChatGPT identities.
+    // Do not infer a subscription from a leftover tokens object beside a different login.
+    ![
+        "personal_access_token",
+        "bedrock_api_key",
+        "bedrock_access_keys",
+        "agent_identity",
+        "headers",
+    ]
+    .iter()
+    .any(|key| auth.get(*key).is_some_and(|v| !v.is_null()))
+        && auth.get("auth_mode").is_none_or(|v| {
+            v.is_null() || matches!(v.as_str(), Some("chatgpt" | "chatgptAuthTokens"))
+        })
+        && auth
+            .get("OPENAI_API_KEY")
+            .is_none_or(|v| v.is_null() || v.as_str() == Some(""))
+        && auth
+            .get("tokens")
+            .and_then(Json::as_object)
+            .is_some_and(|tokens| {
+                ["access_token", "refresh_token", "id_token"]
+                    .iter()
+                    .any(|key| {
+                        tokens
+                            .get(*key)
+                            .and_then(Json::as_str)
+                            .is_some_and(|value| !value.is_empty())
+                    })
+            })
+}
+
+pub(crate) fn is_official_auth(data: &[u8]) -> bool {
+    auth_object(data).is_ok_and(|auth| official_auth(&auth))
+}
+
+/// Only a known built-in subscription identity can be used for selecting history rows.
+pub fn official_history_provider(saved: &ProfileFiles) -> Result<String, ProfileError> {
+    let doc = document(file(saved, CONFIG)?)?;
+    if let Some(selected) = doc.get("profile") {
+        let name = selected.as_str().ok_or(ProfileError::Invalid(CONFIG))?;
+        let selected = table(doc.get("profiles"))?.and_then(|profiles| profiles.get(name));
+        let profile = table(selected)?.ok_or(ProfileError::Conflict(CONFIG))?;
+        if [
+            "model_provider",
+            "model",
+            "openai_base_url",
+            "forced_login_method",
+            PROVIDERS,
+        ]
+        .iter()
+        .any(|k| profile.contains_key(k))
+        {
+            return Err(ProfileError::Conflict(CONFIG));
+        }
+    }
+    if doc
+        .get("model_provider")
+        .is_some_and(|v| v.as_str() != Some("openai"))
+        || doc.get("openai_base_url").is_some_and(|v| {
+            v.as_str().map(|s| s.trim_end_matches('/')) != Some("https://api.openai.com/v1")
+        })
+        || doc
+            .get("forced_login_method")
+            .is_some_and(|v| v.as_str() != Some("chatgpt"))
+        || table(doc.get(PROVIDERS))?
+            .is_some_and(|t| t.contains_key("openai") || t.contains_key(CODEX_PROVIDER_ID))
+    {
+        return Err(ProfileError::Conflict(CONFIG));
+    }
+    if let Some(data) = file(saved, AUTH)? {
+        let auth = auth_object(data)?;
+        if !official_auth(&auth) {
+            return Err(ProfileError::Conflict(AUTH));
+        }
+    }
+    Ok("openai".to_owned())
+}
+
+fn set_string(doc: &mut DocumentMut, key: &str, new_value: &str) {
+    let mut item = value(new_value);
+    if let (Some(old), Some(new)) = (doc.get(key).and_then(Item::as_value), item.as_value_mut()) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    if let Some(previous) = doc.get_mut(key) {
+        *previous = item;
+    } else {
+        doc.insert(key, item);
+    }
+}
+
+pub(super) fn provider(
+    current: &ProfileFiles,
+    profile: &ProviderProfile,
+    api_key: &str,
+) -> Result<ProfileFiles, ProfileError> {
+    official_history_provider(current)?;
+    let bytes = file(current, CONFIG)?;
+    let mut doc = document(bytes)?;
+    set_string(&mut doc, "model_provider", CODEX_PROVIDER_ID);
+    set_string(&mut doc, "model", &profile.model);
+    let mut gateway = Table::new();
+    gateway.insert("name", value("CCA"));
+    gateway.insert(
+        "base_url",
+        value(format!("{}/v1", base_url_without_v1(&profile.base_url))),
+    );
+    gateway.insert("wire_api", value("responses"));
+    gateway.insert("requires_openai_auth", value(false));
+    gateway.insert("experimental_bearer_token", value(api_key));
+    if !doc.contains_key(PROVIDERS) {
+        let mut container = Table::new();
+        container.set_implicit(true);
+        doc.insert(PROVIDERS, Item::Table(container));
+    }
+    let parent = doc
+        .get_mut(PROVIDERS)
+        .ok_or(ProfileError::Invalid(CONFIG))?;
+    let inline = parent.is_inline_table();
+    let child = if inline {
+        Item::Value(gateway.into_inline_table().into())
+    } else {
+        Item::Table(gateway)
+    };
+    parent
+        .as_table_like_mut()
+        .ok_or(ProfileError::Invalid(CONFIG))?
+        .insert(CODEX_PROVIDER_ID, child);
+    let mut result = current.clone();
+    result.insert(CONFIG.into(), Some(encode(&doc, bytes)));
+    Ok(result)
+}
+
+fn restore_config(
+    current: Option<&[u8]>,
+    saved: Option<&[u8]>,
+    applied: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, ProfileError> {
+    if current == applied || current == saved {
+        return Ok(saved.map(<[u8]>::to_vec));
+    }
+    let mut doc = document(current)?;
+    let old = document(saved)?;
+    let after = document(applied)?;
+    for name in SELECTORS {
+        let now = doc.get(name);
+        let equals = |x: Option<&Item>, y: Option<&Item>| match (x, y) {
+            (Some(a), Some(b)) => a.as_str().is_some() && a.as_str() == b.as_str(),
+            (None, None) => true,
+            _ => false,
+        };
+        if equals(now, old.get(name)) {
+            continue;
+        }
+        if !equals(now, after.get(name)) {
+            return Err(ProfileError::Conflict(CONFIG));
+        }
+        if let Some(prior) = old.get(name) {
+            let mut prior = prior.clone();
+            if let (Some(p), Some(c), Some(a)) = (
+                prior.as_value_mut(),
+                now.and_then(Item::as_value),
+                after.get(name).and_then(Item::as_value),
+            ) {
+                if c.decor() != a.decor() {
+                    *p.decor_mut() = c.decor().clone();
+                }
+            }
+            if let Some(existing) = doc.get_mut(name) {
+                *existing = prior;
+            } else {
+                doc.insert(name, prior);
+            }
+        } else {
+            doc.remove(name);
+        }
+    }
+    let now = table(doc.get(PROVIDERS))?.and_then(|t| t.get(CODEX_PROVIDER_ID));
+    let expected = table(after.get(PROVIDERS))?.and_then(|t| t.get(CODEX_PROVIDER_ID));
+    if let Some(entry) = now {
+        if Some(entry.to_string()) != expected.map(ToString::to_string) {
+            return Err(ProfileError::Conflict(CONFIG));
+        }
+        let providers = doc
+            .get_mut(PROVIDERS)
+            .and_then(Item::as_table_like_mut)
+            .ok_or(ProfileError::Invalid(CONFIG))?;
+        providers.remove(CODEX_PROVIDER_ID);
+        if providers.is_empty() && !old.contains_key(PROVIDERS) {
+            doc.remove(PROVIDERS);
+        }
+    }
+    let result = encode(&doc, current);
+    Ok((saved.is_some() || !result.iter().all(u8::is_ascii_whitespace)).then_some(result))
+}
+
+pub(super) fn official(
+    current: &ProfileFiles,
+    saved: &ProfileFiles,
+    applied: &ProfileFiles,
+) -> Result<ProfileFiles, ProfileError> {
+    let mut result = current.clone();
+    let cfg = restore_config(
+        file(current, CONFIG)?,
+        file(saved, CONFIG)?,
+        file(applied, CONFIG)?,
+    )?;
+    result.insert(CONFIG.into(), cfg);
+    let now = file(current, AUTH)?;
+    let prior = file(saved, AUTH)?;
+    let expected = file(applied, AUTH)?;
+    let restored = if now == expected || now.is_none() {
+        prior
+    } else {
+        if let Some(data) = now {
+            if !official_auth(&auth_object(data)?) {
+                return Err(ProfileError::Conflict(AUTH));
+            }
+        }
+        now
+    };
+    result.insert(AUTH.into(), restored.map(<[u8]>::to_vec));
+    official_history_provider(&result)?;
+    Ok(result)
+}

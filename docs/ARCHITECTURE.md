@@ -10,7 +10,7 @@
 |---|---|---|
 | 安装检测、备份、崩溃恢复与汉化 | 已实现跨进程文件锁、多文件事务与恢复、版本化备份，以及 Codex Desktop 汉化与还原闭环。Claude 与 Antigravity 已通过汉化、备份及还原回归。 | [客户端适配与词库](design/localization.md) · [文件事务与恢复协议](design/transactions.md) · 套件 A/B/C |
 | 桌面端与命令行工具的安装、更新与卸载 | 已实现 `crates/engines/installer`、`workbench` 升级衔接汉化编排、桌面端 IPC 与 Tab 2 界面，覆盖多源断点续传下载、本地离线压缩包导入、两代目录切换恢复、命令行工具与共享 `PATH` 引用计数、系统安装意图核对及 L1–L4 分级安全卸载，通过套件 E 全部回归验证。 | [安装生命周期设计](design/lifecycle.md) · 套件 E |
-| 接口配置与发行版定制 | 已具备部分客户端配置规划辅助函数。完整的配置变更预览、官方订阅 ⇄ 第三方 API 双槽位无损互切、系统钥匙串凭据管理、深链导入、构建期发行版配置与可选三端快捷入口将在 M3A 交付（前置 M2.5 架构整固见[M2.5 架构整固蓝图](design/architecture-review-m2.5.md)）。 | [接口配置与发行版定制](design/connections.md) · [客户端快捷入口](design/client-portal.md) · M2.5 / M3A |
+| 接口配置与发行版定制 | connections 引擎与工作台提供配置预览、双槽位确认切换和中断恢复。系统凭据存储保管槽位快照，Codex 配置与历史在同一配置目录锁内同步。Tab 3、深链导入、构建期发行版配置与可选三端快捷入口属于 M3A 后续交付（前置 M2.5 架构整固见[M2.5 架构整固蓝图](design/architecture-review-m2.5.md)）。 | [接口配置与发行版定制](design/connections.md) · [客户端快捷入口](design/client-portal.md) · M2.5 / M3A |
 | 模型核验与操作审计 | 已具备本地 JSONL 审计日志与防重定向、严格校验响应结构的 L0 核验能力；L1–L3 深度协议与统计核验将在 M3B 交付。 | [模型核验设计](design/verification.md) · 套件 D |
 
 各阶段里程碑与具体验收条件见[路线图与验收标准](roadmap.md)。
@@ -32,7 +32,7 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
                    │     ├── electron-state/ (依赖 tx-engine + asar-core)
                    │     ├── installer/      (依赖 tx-engine + http-transport)
                    │     ├── verifier/       (依赖 http-transport + privacy-redact，只读核验)
-                   │     └── connections/    [后续里程碑新建，仅依赖 tx-engine]
+                   │     └── connections/    [双槽位、系统钥匙串、历史同步]
                    └── crates/foundation/    (第 1 层：无业务语义的通用底座)
                          ├── fs-guard/       (符号链接与 Windows 重解析点识别，只读)
                          ├── tx-engine/      (跨进程锁、重试、原子替换、通用 WAL、审计结构)
@@ -55,11 +55,9 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
 | [crates/foundation/i18n-pack](../crates/foundation/i18n-pack) | 词库格式定义、内置离线词库、外部词库 SHA-256 校验、质量检查、受保护 JS 词条清单及共享 JS 词法/结构保护引擎 | 独立数据包与词法底座模块，无磁盘写入，供各客户端适配器复用。 |
 | [crates/engines/electron-state](../crates/engines/electron-state) | Electron 应用七种状态基线分类、版本绑定备份集、版本化补丁与还原事务 | 组合 `tx-engine` 与 `asar-core`，通过提交后回调同步备份集状态。 |
 | [crates/engines/installer](../crates/engines/installer) | 开放清单校验、多源断点续传下载、防越界 ZIP 解压、两代目录切换、命令行工具与 `PATH` 引用计数、系统安装意图核对与 L1–L4 分级卸载 | 依赖 `tx-engine` 和 `http-transport`。客户端特有的安装校验由 `workbench` 注入。 |
+| [crates/engines/connections](../crates/engines/connections) | 官方订阅与 API 槽位的配置预览、确认、历史同步与恢复 | 复用 `tx-engine` 与 `fs-guard`，通过原生系统钥匙串隔离配置快照与凭据。 |
 | [crates/engines/verifier](../crates/engines/verifier) | 接口连通性与模型核验引擎（L0–L3） | 严格只读，仅使用本次输入的凭据；**不得依赖任何具备本地配置写入能力的模块**。 |
 | [codex](../crates/adapters/codex) · [claude](../crates/adapters/claude) · [antigravity](../crates/adapters/antigravity) | 各客户端的安装路径探测、目录校验、补丁变换规则与配置修改计划 | **纯规则层**。适配器向调用方注入的回调提交替换内容。工作台持锁并指定暂存位置，适配器没有输出路径或安装目录写入权限。 |
-
-后续引擎将在 M3A 阶段开工时加入 `crates/engines/`：
-- **`engines/connections`**：负责多服务商配置变更预览、系统钥匙串集成、发行版端点白名单与深链解析；仅依赖 `tx-engine`，与 `verifier` 保持物理隔离。
 
 ## 桌面 IPC 契约与事务身份
 
@@ -88,7 +86,7 @@ IPC 的数据类型、命令参数和返回值生成到 [generated.ts](../src/sh
 | [electron-state/src/platform_signature.rs](../crates/engines/electron-state/src/platform_signature.rs) | 桌面生产入口默认启用 `SignatureVerifierRegistry::production()`：Codex 已接入 Windows Authenticode（兼容商店 MSIX 包发布者与官方 `OpenAI OpCo, LLC` PE 签名及产品身份防混判）与 macOS `codesign`/`spctl`；Claude 与 Antigravity 在 M4 真机取证前保持保守未验证。 | 在 M4 真机采集并核验 Claude / Antigravity 官方证书与 macOS 公证链后补齐默认生产锚点。 |
 | [engines/verifier](../crates/engines/verifier) | 已覆盖 L0 传输安全（禁止跨源重定向）与响应结构严格校验。 | 在 M3B 阶段补齐 L1–L3 协议一致性、缓存计量与统计对照验证（套件 D 完整版）。 |
 | [engines/installer](../crates/engines/installer) | 核心安装、下载、两代目录切换、命令行工具与 L1–L4 卸载引擎及套件 E 已落地；系统级安装程序驱动与用户 `PATH` 存储采用可替换接口，当前测试使用隔离实现。 | 在后续阶段对接 Windows / macOS 真实系统安装程序、注册表/壳层 `PATH` 及快捷方式创建。 |
-| `engines/connections` | 尚未开始编码实现，当前已完成架构契约定义。 | 按[路线图与验收标准](roadmap.md)通过 M3A 门禁后合入。 |
+| `engines/connections` | 已实现双槽位引擎与 Rust 工作台入口。 | 桌面交互、发行版构建与客户端快捷入口按 [M3A 路线图](roadmap.md)继续实施。 |
 
 ## 开源与发行边界
 

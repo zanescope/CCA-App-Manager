@@ -343,10 +343,11 @@ impl PathGuard {
         }
     }
 
-    /// Validate a user-writable destination path (e.g. portable clone destination):
-    /// MUST reside strictly inside an authorized writable `allowed_roots` entry and NEVER
-    /// inside any read-only detected installation root (such as `WindowsApps` MSIX).
-    pub fn validate_writable_destination(&self, target: &Path) -> Result<PathBuf, WorkbenchError> {
+    /// For native-selected profile roots as well as explicitly authorized portable destinations.
+    pub(crate) fn reject_read_only_overlap(
+        &self,
+        target: &Path,
+    ) -> Result<PathBuf, WorkbenchError> {
         if let Ok(meta) = std::fs::symlink_metadata(target) {
             let is_link = fs_guard::metadata_is_link(&meta);
             if is_link {
@@ -369,8 +370,12 @@ impl PathGuard {
                 "目标目录与只读商店安装目录重叠，已拒绝写入。",
             ));
         }
-        drop(installations);
+        Ok(normalized)
+    }
 
+    /// Portable destinations also have to lie in the general writable allowlist.
+    pub fn validate_writable_destination(&self, target: &Path) -> Result<PathBuf, WorkbenchError> {
+        let normalized = self.reject_read_only_overlap(target)?;
         let roots = self
             .allowed_roots
             .lock()

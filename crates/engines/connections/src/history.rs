@@ -1,0 +1,318 @@
+//! Reversible, field-level migration of Codex's local history. The caller owns the
+//! client-exit check and the cross-process CODEX_HOME lock through commit/recovery.
+mod database;
+mod rollout;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum HistoryError {
+    #[error("会话历史读写失败")]
+    Io(#[from] io::Error),
+    #[error("会话历史数据库操作失败")]
+    Database(#[from] rusqlite::Error),
+    #[error("无法识别会话历史格式，已保留现场")]
+    Format,
+    #[error("会话历史在预览后发生变化，请关闭客户端并重新预览")]
+    Conflict,
+    #[error("历史路径不属于允许的本机目录")]
+    UnsafePath,
+}
+
+type Result<T> = std::result::Result<T, HistoryError>;
+
+/// First-line provider token in its original JSON spelling (including null or absence).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct JsonProvider(Option<String>);
+
+impl JsonProvider {
+    fn value(&self) -> Result<Option<String>> {
+        self.0
+            .as_deref()
+            .map(serde_json::from_str::<Option<String>>)
+            .transpose()
+            .map(Option::flatten)
+            .map_err(|_| HistoryError::Format)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Origin<T> {
+    // Existing destination-side entries belong to their own history and stay there.
+    protected: BTreeSet<String>,
+    originals: BTreeMap<String, T>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryOrigin {
+    databases: BTreeMap<String, Origin<Option<String>>>,
+    rollouts: Origin<JsonProvider>,
+}
+
+// A plan contains only IDs, relative names and provider tokens. No conversation body or
+// other first-line metadata is persisted in either the plan or the long-lived slot state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Change<T> {
+    id: String,
+    before: T,
+    after: T,
+}
+
+impl<T> Change<T> {
+    fn endpoints(&self, forward: bool) -> (&T, &T) {
+        if forward {
+            (&self.before, &self.after)
+        } else {
+            (&self.after, &self.before)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HistoryPlan {
+    databases: BTreeMap<String, Vec<Change<Option<String>>>>,
+    rollouts: BTreeMap<PathBuf, Change<JsonProvider>>,
+    fingerprint: String,
+    transaction_tag: String,
+    backup_hashes: BTreeMap<String, String>,
+}
+
+impl HistoryPlan {
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+/// Inspect both supported database layouts and both rollout trees without creating a file.
+pub fn preview(
+    home: &Path,
+    from: &str,
+    to: &str,
+    previous: Option<&HistoryOrigin>,
+) -> Result<String> {
+    Ok(
+        collect(home, None, from, to, previous, HistoryOrigin::default())?
+            .0
+            .fingerprint,
+    )
+}
+
+/// Prepare checked metadata deltas and, only for changed databases, a SQLite Backup API
+/// snapshot in the caller's private transaction directory before any live write.
+pub fn prepare(
+    home: &Path,
+    work: &Path,
+    from: &str,
+    to: &str,
+    previous: Option<&HistoryOrigin>,
+) -> Result<(HistoryPlan, HistoryOrigin)> {
+    collect(
+        home,
+        Some(work),
+        from,
+        to,
+        previous,
+        HistoryOrigin::default(),
+    )
+}
+
+/// Prepare a separately sealed, replayable delta for sessions created while a committed
+/// switch awaited materialization. Keep existing ownership and record newly discovered
+/// destination-side entries even when there is no database or rollout to edit.
+pub fn prepare_tail(
+    home: &Path,
+    work: &Path,
+    to_provider: bool,
+    origin: &HistoryOrigin,
+) -> Result<Option<(HistoryPlan, HistoryOrigin)>> {
+    let managed = crate::profiles::CODEX_PROVIDER_ID;
+    let (from, to, previous) = if to_provider {
+        ("openai", managed, None)
+    } else {
+        (managed, "openai", Some(origin))
+    };
+    let (plan, next) = collect(home, Some(work), from, to, previous, origin.clone())?;
+    Ok(
+        (!plan.databases.is_empty() || !plan.rollouts.is_empty() || to_provider && &next != origin)
+            .then_some((plan, next)),
+    )
+}
+
+fn collect(
+    home: &Path,
+    work: Option<&Path>,
+    from: &str,
+    to: &str,
+    previous: Option<&HistoryOrigin>,
+    mut origin: HistoryOrigin,
+) -> Result<(HistoryPlan, HistoryOrigin)> {
+    if from.is_empty() || to.is_empty() || from == to {
+        return Err(HistoryError::Format);
+    }
+    let mut plan = HistoryPlan::default();
+    let mut ids = BTreeSet::new();
+    for name in database::NAMES {
+        let path = scoped_path(home, Path::new(name))?;
+        if !path.try_exists()? {
+            continue;
+        }
+        let rows = origin.databases.entry(name.to_string()).or_default();
+        let (changes, backup) = database::plan(
+            &path,
+            work,
+            name,
+            &mut database::Migration {
+                from,
+                to,
+                previous: previous.map(|p| p.databases.get(name)),
+                origin: rows,
+            },
+        )?;
+        if !changes.is_empty() {
+            plan.databases.insert(name.to_string(), changes);
+        }
+        if let Some(hash) = backup {
+            plan.backup_hashes.insert(name.to_string(), hash);
+        }
+    }
+    for relative in rollout::files(home)? {
+        let path = scoped_path(home, &relative)?;
+        let Some(header) = rollout::read_header(&path)? else {
+            continue;
+        };
+        let provider = header.provider.value()?;
+        let id = header.id;
+        if !ids.insert(id.clone()) {
+            return Err(HistoryError::Format);
+        }
+        if let Some(prior) = previous {
+            if prior.rollouts.protected.contains(&id) || provider.as_deref() != Some(from) {
+                continue;
+            }
+        } else if provider.as_deref() == Some(to) {
+            if !origin.rollouts.originals.contains_key(&id) {
+                origin.rollouts.protected.insert(id);
+            }
+            continue;
+        } else if origin.rollouts.protected.contains(&id)
+            || provider.as_deref().unwrap_or("openai") != from
+        {
+            continue;
+        } else {
+            origin
+                .rollouts
+                .originals
+                .entry(id.clone())
+                .or_insert_with(|| header.provider.clone());
+        }
+        let after = previous
+            .and_then(|p| p.rollouts.originals.get(&id))
+            .cloned()
+            .unwrap_or(JsonProvider(Some(
+                serde_json::to_string(to).map_err(|_| HistoryError::Format)?,
+            )));
+        plan.rollouts.insert(
+            relative,
+            Change {
+                id,
+                before: header.provider,
+                after,
+            },
+        );
+    }
+    plan.fingerprint = tx_engine::sha256_hex(
+        &serde_json::to_vec(&(from, to, &plan.databases, &plan.rollouts, &origin))
+            .map_err(|_| HistoryError::Format)?,
+    );
+    if work.is_some() {
+        plan.transaction_tag = tx_engine::next_tx_id("history");
+    }
+    Ok((plan, origin))
+}
+
+/// Replay after interruption. Each row / first line accepts only its before or after
+/// state; newly created sessions and appended conversation events are left intact.
+pub fn apply(home: &Path, work: &Path, plan: &HistoryPlan) -> Result<()> {
+    execute(home, work, plan, true)
+}
+
+pub fn rollback(home: &Path, work: &Path, plan: &HistoryPlan) -> Result<()> {
+    execute(home, work, plan, false)
+}
+
+fn execute(home: &Path, work: &Path, plan: &HistoryPlan, forward: bool) -> Result<()> {
+    if !plan.rollouts.is_empty() && tx_engine::validate_id(&plan.transaction_tag).is_err() {
+        return Err(HistoryError::Format);
+    }
+    for db in plan.databases.keys() {
+        if !database::NAMES.contains(&db.as_str()) {
+            return Err(HistoryError::UnsafePath);
+        }
+        let backup = database::backup_path(work, db)?;
+        if tx_engine::file_sha256_hex(&backup)?
+            != *plan.backup_hashes.get(db).ok_or(HistoryError::Format)?
+        {
+            return Err(HistoryError::Conflict);
+        }
+    }
+    for (name, changes) in &plan.databases {
+        database::apply(&scoped_path(home, Path::new(name))?, changes, forward)?;
+    }
+    let mut relocated = None;
+    for (relative, change) in &plan.rollouts {
+        if !rollout::is_rollout_path(relative) {
+            return Err(HistoryError::UnsafePath);
+        }
+        let mut path = scoped_path(home, relative)?;
+        if !path.try_exists()? {
+            if relocated.is_none() {
+                relocated = Some(rollout::locations(home)?);
+            }
+            let found = relocated
+                .as_ref()
+                .and_then(|index| index.get(&change.id))
+                .ok_or(HistoryError::Conflict)?;
+            rollout::clear_stage(&tx_engine::tx_scoped_sibling_path(
+                &path,
+                &plan.transaction_tag,
+                "tmp",
+            ))?;
+            path = scoped_path(home, found)?;
+        }
+        rollout::apply(&path, change, forward, &plan.transaction_tag)?;
+    }
+    Ok(())
+}
+
+// Check every component below the trusted root, including existing parents and broken links.
+fn scoped_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+    if !root.is_absolute() {
+        return Err(HistoryError::UnsafePath);
+    }
+    let mut path = root.to_owned();
+    deny_link(&path)?;
+    for c in relative.components() {
+        let Component::Normal(part) = c else {
+            return Err(HistoryError::UnsafePath);
+        };
+        path.push(part);
+        deny_link(&path)?;
+    }
+    Ok(path)
+}
+
+fn deny_link(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if fs_guard::metadata_is_link(&m) => Err(HistoryError::UnsafePath),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}

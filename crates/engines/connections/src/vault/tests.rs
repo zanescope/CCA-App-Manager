@@ -1,0 +1,212 @@
+use super::{
+    bank::{NativeEntries, Slot, BLOCK_SIZE},
+    ConnectionError, SecretBytes,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+};
+
+#[derive(Default)]
+struct Entries {
+    items: RefCell<BTreeMap<String, Vec<u8>>>,
+    operations: Cell<usize>,
+    fail_at: Cell<Option<usize>>,
+}
+
+impl Entries {
+    fn mutating(&self) -> Result<(), ConnectionError> {
+        let index = self.operations.get();
+        self.operations.set(index + 1);
+        if self.fail_at.get() == Some(index) {
+            Err(ConnectionError::Vault(
+                "injected credential store interruption".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl NativeEntries for Entries {
+    fn read(&self, key: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+        Ok(self.items.borrow().get(key).cloned().map(SecretBytes::new))
+    }
+
+    fn write(&self, key: &str, value: &[u8]) -> Result<(), ConnectionError> {
+        self.mutating()?;
+        self.items.borrow_mut().insert(key.into(), value.to_vec());
+        Ok(())
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ConnectionError> {
+        self.mutating()?;
+        self.items.borrow_mut().remove(key);
+        Ok(())
+    }
+}
+
+fn bytes(size: usize, salt: usize) -> Vec<u8> {
+    (0..size).map(|i| ((i + salt) % 256) as u8).collect()
+}
+
+fn mutation_count(replace: bool, before: &[u8], after: &[u8]) -> usize {
+    let store = Entries::default();
+    let slot = Slot::new(&store, "first/official/oauth");
+    slot.put(before).unwrap();
+    store.operations.set(0);
+    if replace {
+        slot.put(after).unwrap();
+    } else {
+        slot.remove().unwrap();
+    }
+    store.operations.get()
+}
+
+#[test]
+fn interrupted_native_writes_expose_only_whole_generations_and_clean_both_banks_on_retry() {
+    let old = bytes(BLOCK_SIZE * 3 + 1, 17);
+    let new = bytes(BLOCK_SIZE * 2 + 307, 43);
+    for replace in [true, false] {
+        let count = mutation_count(replace, &old, &new);
+        for index in 0..count {
+            let store = Entries::default();
+            let other = Slot::new(&store, "second/official/oauth");
+            other.put(&[4, 0, 255]).unwrap();
+            let other_keys = store.items.borrow().keys().cloned().collect::<Vec<_>>();
+            let slot = Slot::new(&store, "first/official/oauth");
+            slot.put(&old).unwrap();
+            store.operations.set(0);
+            store.fail_at.set(Some(index));
+            let failed = if replace {
+                slot.put(&new)
+            } else {
+                slot.remove()
+            };
+            assert!(failed.is_err());
+            store.fail_at.set(None);
+            let reopened = Slot::new(&store, "first/official/oauth");
+            match reopened.get().unwrap() {
+                Some(visible) => assert!(
+                    visible.as_slice() == old || (replace && visible.as_slice() == new),
+                    "mixed credential generation at operation {index}"
+                ),
+                None => assert!(!replace),
+            }
+            if replace {
+                reopened.put(&new).unwrap();
+                assert!(reopened.get().unwrap().unwrap().as_slice() == new);
+            }
+            reopened.remove().unwrap();
+            assert!(reopened.get().unwrap().is_none());
+            assert_eq!(
+                store.items.borrow().keys().cloned().collect::<Vec<_>>(),
+                other_keys
+            );
+            assert!(other.get().unwrap().unwrap().as_slice() == [4, 0, 255]);
+        }
+    }
+}
+
+#[test]
+fn interrupted_first_snapshot_keeps_absence_distinct_from_empty_and_removes_staging_entries() {
+    for value in [Vec::new(), bytes(BLOCK_SIZE * 2 + 1, 9)] {
+        let completed = Entries::default();
+        Slot::new(&completed, "new/official/oauth")
+            .put(&value)
+            .unwrap();
+        for step in 0..completed.operations.get() {
+            let store = Entries::default();
+            let slot = Slot::new(&store, "new/official/oauth");
+            store.fail_at.set(Some(step));
+            assert!(slot.put(&value).is_err());
+            store.fail_at.set(None);
+            let reopened = Slot::new(&store, "new/official/oauth");
+            assert!(reopened.get().unwrap().is_none());
+            reopened.remove().unwrap();
+            assert!(store.items.borrow().is_empty());
+            reopened.put(&value).unwrap();
+            assert!(reopened.get().unwrap().unwrap().as_slice() == value);
+            reopened.remove().unwrap();
+            assert!(store.items.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+fn missing_empty_and_raw_bytes_stay_distinct_and_damaged_or_rebound_snapshots_fail_closed() {
+    let store = Entries::default();
+    let a = Slot::new(&store, "A");
+    let b = Slot::new(&store, "B");
+    assert!(a.get().unwrap().is_none());
+    a.put(&[]).unwrap();
+    assert!(a.get().unwrap().unwrap().as_slice().is_empty());
+    b.put(&[0, 128, 255]).unwrap();
+    // Simulate a corrupt directory that has been copied from the other profile.
+    let a_key = store
+        .items
+        .borrow()
+        .keys()
+        .find(|key| key.ends_with(&tx_engine::sha256_hex(b"A")))
+        .unwrap()
+        .clone();
+    let b_key = store
+        .items
+        .borrow()
+        .keys()
+        .find(|key| key.ends_with(&tx_engine::sha256_hex(b"B")))
+        .unwrap()
+        .clone();
+    let original = store.items.borrow()[&a_key].clone();
+    let foreign = store.items.borrow()[&b_key].clone();
+    store.items.borrow_mut().insert(a_key.clone(), foreign);
+    assert!(a.get().is_err());
+    assert!(a.remove().is_err());
+    assert!(b.get().unwrap().unwrap().as_slice() == [0, 128, 255]);
+    store.items.borrow_mut().insert(a_key, original);
+    let member = store
+        .items
+        .borrow()
+        .keys()
+        .find(|key| key.starts_with(&format!("{b_key}/bank-")))
+        .unwrap()
+        .clone();
+    store.items.borrow_mut().get_mut(&member).unwrap()[0] ^= 1;
+    assert!(b.get().is_err());
+    store.items.borrow_mut().remove(&member);
+    assert!(b.get().is_err());
+    b.remove().unwrap();
+    a.remove().unwrap();
+    assert!(store.items.borrow().is_empty());
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+#[ignore = "requires an unlocked native user credential store; uses a unique, disposable application entry"]
+fn native_credential_store_roundtrips_binary_overwrites_and_deletes_disposable_entry() {
+    use super::{CredentialVault, SystemVault};
+
+    struct FixtureId(String);
+    impl Drop for FixtureId {
+        fn drop(&mut self) {
+            let _ = SystemVault.remove(&self.0);
+        }
+    }
+
+    let id = FixtureId(tx_engine::next_tx_id("test-native-connections-vault"));
+    assert!(SystemVault.get(&id.0).unwrap().is_none());
+    let credential = bytes(8 * 1024 + 1, 19);
+    SystemVault.put(&id.0, &credential).unwrap();
+    assert!(SystemVault.get(&id.0).unwrap().unwrap().as_slice() == credential);
+    SystemVault.put(&id.0, &[0, 255]).unwrap();
+    assert!(SystemVault.get(&id.0).unwrap().unwrap().as_slice() == [0, 255]);
+    SystemVault.put(&id.0, &[]).unwrap();
+    assert!(SystemVault
+        .get(&id.0)
+        .unwrap()
+        .unwrap()
+        .as_slice()
+        .is_empty());
+    SystemVault.remove(&id.0).unwrap();
+    assert!(SystemVault.get(&id.0).unwrap().is_none());
+}

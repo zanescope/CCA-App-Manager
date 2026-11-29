@@ -52,6 +52,7 @@ use crate::{ErrorCode, WorkbenchError};
 mod antigravity;
 mod claude;
 mod codex;
+pub(crate) mod connections;
 mod installations;
 mod lifecycle;
 mod mutation;

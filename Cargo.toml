@@ -10,6 +10,7 @@ members = [
     "crates/foundation/i18n-pack",
     "crates/engines/electron-state",
     "crates/engines/installer",
+    "crates/engines/connections",
     "crates/engines/verifier",
     "crates/adapters/codex",
     "crates/adapters/claude",

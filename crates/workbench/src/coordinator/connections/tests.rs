@@ -1,0 +1,281 @@
+use super::*;
+use crate::{audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot};
+use std::fs;
+
+struct Fixture {
+    dir: PathBuf,
+    home: PathBuf,
+    coordinator: OperationCoordinator,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = std::env::temp_dir();
+        #[cfg(target_os = "macos")]
+        let temp = temp.canonicalize().unwrap();
+        let dir = temp.join(tx_engine::next_tx_id("cca-connection-workbench"));
+        let home = dir.join("codex-home");
+        fs::create_dir_all(&home).unwrap();
+        let guard = PathGuard::empty();
+        guard.allow_root(&home).unwrap();
+        let coordinator = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(dir.join("state")),
+            guard,
+            AuditStore::open(dir.join("audit.jsonl")),
+            "test",
+        )
+        .with_codex_config_path(home.join("config.toml"));
+        Self {
+            dir,
+            home,
+            coordinator,
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn codex_localization_and_connection_recovery_exclude_each_others_unfinished_work() {
+    let fixture = Fixture::new();
+    let c = &fixture.coordinator;
+    let home_lock = c
+        .shared_state
+        .try_acquire_lock(&fixture.home, "other", "test-home-lock", "localize")
+        .unwrap();
+    let state = home_lock.install_state_dir();
+    let official = Selection::Official(connections::OfficialProfile);
+    let policy = EndpointPolicy::default();
+    fs::write(state.join("active-shared-tx.json"), b"{}").unwrap();
+    assert_eq!(
+        c.preview_connection_switch(Client::Codex, official, &policy)
+            .unwrap_err()
+            .code,
+        ErrorCode::ManualReviewRequired
+    );
+    fs::remove_file(state.join("active-shared-tx.json")).unwrap();
+
+    // Fail the reverse direction before any localization/uninstall reconciliation or file writes.
+    let dir = state.join("connection-codex");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("pending.json"), b"{}").unwrap();
+    let err = c
+        .reconcile_shared_codex_config_wal_under_lock(&home_lock, None, true, None)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ManualReviewRequired);
+    assert!(!fixture.home.join("config.toml").exists());
+    assert!(dir.join("pending.json").is_file());
+    fs::remove_file(dir.join("pending.json")).unwrap();
+    let preview = c
+        .preview_connection_switch(Client::Codex, official, &policy)
+        .unwrap();
+    assert!(preview.files.is_empty());
+    assert_eq!(preview.to, Slot::Official);
+}
+
+#[test]
+fn connection_guard_blocks_native_claude_and_named_clis_and_scanned_codex_helpers() {
+    let fixture = Fixture::new();
+    let c = &fixture.coordinator;
+    let codex = fixture.dir.join("portable");
+    let gui = codex.join("app").join("ChatGPT.exe");
+    fs::create_dir_all(gui.parent().unwrap()).unwrap();
+    fs::write(&gui, []).unwrap();
+    c.path_guard
+        .set_scan(
+            vec![crate::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path: codex,
+                read_only: false,
+            }],
+            vec![],
+        )
+        .unwrap();
+
+    let named = |name: &str, path| {
+        Snapshot(vec![ActiveProcessInfo {
+            name: name.to_owned(),
+            executable_path: path,
+        }])
+    };
+    for probe in [
+        named("claude-code.exe", None),
+        named("claude", None),
+        named(
+            "2.1.47",
+            Some(fixture.dir.join("share/claude/versions/2.1.47")),
+        ),
+    ] {
+        assert_eq!(
+            c.connection_client_closed(Client::ClaudeCode, &probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::ProcessRunning
+        );
+    }
+    for probe in [
+        named("codex", None),
+        named("ChatGPT.exe", Some(gui)),
+        named("ChatGPT.exe", None),
+        named(
+            "ChatGPT.exe",
+            Some(
+                fixture
+                    .dir
+                    .join("WindowsApps/OpenAI.Codex_1.2_x64/app/ChatGPT.exe"),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            c.connection_client_closed(Client::Codex, &probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::ProcessRunning
+        );
+    }
+    c.connection_client_closed(Client::ClaudeCode, &named("node.exe", None))
+        .unwrap();
+    c.connection_client_closed(
+        Client::Codex,
+        &named(
+            "ChatGPT.exe",
+            Some(fixture.dir.join("standalone/ChatGPT.exe")),
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn connection_commit_gate_preserves_the_ipc_cancel_and_process_error_codes() {
+    for error in [
+        WorkbenchError::cancelled(),
+        WorkbenchError::new(ErrorCode::ProcessRunning, "client running"),
+    ] {
+        let expected = error.code;
+        let wrapped = ConnectionError::Transaction(tx_engine::TxError::CommitGate(Box::new(
+            gate_error(error),
+        )));
+        assert_eq!(WorkbenchError::from(wrapped).code, expected);
+    }
+}
+
+#[test]
+fn windows_gateway_roots_reuse_the_only_live_location_without_shadowing_old_profiles() {
+    let fixture = Fixture::new();
+    let local = fixture.dir.join("Local");
+    let roaming = fixture.dir.join("Roaming");
+    let candidates = windows_desktop_homes(&local, &roaming);
+    assert_eq!(
+        select_desktop_home(&candidates).unwrap(),
+        Some(local.join("Claude-3p"))
+    );
+    assert!(!local.exists());
+    for historical in &candidates[1..] {
+        fs::create_dir_all(historical).unwrap();
+        assert_eq!(
+            select_desktop_home(&candidates).unwrap().as_ref(),
+            Some(historical)
+        );
+        assert!(!candidates[0].exists());
+        fs::create_dir_all(&candidates[0]).unwrap();
+        assert_eq!(
+            select_desktop_home(&candidates).unwrap_err().code,
+            ErrorCode::ManualReviewRequired
+        );
+        fs::remove_dir(&candidates[0]).unwrap();
+        fs::remove_dir(historical).unwrap();
+    }
+    fs::create_dir_all(local.join("Claude")).unwrap();
+    assert_eq!(
+        select_desktop_home(&candidates).unwrap(),
+        Some(local.join("Claude-3p"))
+    );
+}
+
+#[test]
+fn pending_provider_commit_recovers_only_under_an_authorizing_current_flavor_policy() {
+    use connections::SecretBytes;
+    use std::{cell::Cell, collections::BTreeMap, sync::Mutex};
+    #[derive(Default)]
+    struct MemoryVault(Mutex<BTreeMap<String, Vec<u8>>>);
+    impl CredentialVault for MemoryVault {
+        fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .map(SecretBytes::new))
+        }
+        fn put(&self, id: &str, value: &[u8]) -> Result<(), ConnectionError> {
+            self.0.lock().unwrap().insert(id.into(), value.to_vec());
+            Ok(())
+        }
+        fn remove(&self, id: &str) -> Result<(), ConnectionError> {
+            self.0.lock().unwrap().remove(id);
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let c = &fixture.coordinator;
+    let vault = MemoryVault::default();
+    let stopped = Snapshot(Vec::new());
+    let deny = EndpointPolicy::default();
+    let allow = EndpointPolicy {
+        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
+        ..Default::default()
+    };
+    let profile = connections::ProviderProfile {
+        base_url: "https://gateway.example".into(),
+        model: "fixture".into(),
+        opus_model: None,
+        sonnet_model: None,
+        haiku_model: None,
+        subagent_model: None,
+    };
+    let provider = Selection::Provider(&profile, "test-provider-fixture");
+    let engine = c.connection_engine(&allow, &vault);
+    let preview = engine
+        .preview(&fixture.home, Client::Codex, provider)
+        .unwrap();
+    let committed = Cell::new(false);
+    let closed = || {
+        if committed.get() {
+            Err(ConnectionError::Busy)
+        } else {
+            Ok(())
+        }
+    };
+    assert!(engine
+        .confirm_with_gate(
+            &fixture.home,
+            Client::Codex,
+            provider,
+            &preview.confirmation,
+            &closed,
+            &|| {
+                committed.set(true);
+                Ok(())
+            }
+        )
+        .is_err());
+    assert!(committed.get());
+    assert!(c
+        .recover_connection_with_services(Client::Codex, &deny, &vault, &stopped)
+        .is_err());
+    assert!(!fixture.home.join("config.toml").exists());
+    assert_eq!(
+        c.recover_connection_with_services(Client::Codex, &allow, &vault, &stopped)
+            .unwrap(),
+        Slot::Provider
+    );
+    assert!(fs::read_to_string(fixture.home.join("config.toml"))
+        .unwrap()
+        .contains("gateway.example"));
+}

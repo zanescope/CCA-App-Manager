@@ -588,6 +588,13 @@ impl OperationCoordinator {
         // Re-check coexisting installations strictly INSIDE the held `install_root` + L4 locks
         // right before persisting `uninstall-tx.json` or deleting a single file!
         let pre_delete_guard = || -> installer::Result<()> {
+            if record.app_id == "codex" && selection.include_l4_user_data {
+                for path in &user_data {
+                    let (_, state) = self.shared_state.install_dir_for(path)?;
+                    ::connections::require_no_pending_switch(&state, ::connections::Client::Codex)
+                        .map_err(|e| InstallerError::Hook(Box::new(WorkbenchError::from(e))))?;
+                }
+            }
             self.assert_no_other_installs_under_deletion(&record, selection, &caches, &user_data)
                 .map_err(|e| InstallerError::Hook(Box::new(e)))
         };

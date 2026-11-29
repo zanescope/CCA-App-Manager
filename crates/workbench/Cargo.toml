@@ -6,6 +6,7 @@ license.workspace = true
 description = "Runtime-independent application orchestration, safety guards, installation scanning, and durable audit storage."
 
 [dependencies]
+connections = { path = "../engines/connections" }
 fs-guard.workspace = true
 privacy-redact = { path = "../foundation/privacy-redact" }
 ts-rs.workspace = true

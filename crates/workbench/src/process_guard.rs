@@ -59,6 +59,11 @@ pub trait ProcessProbe {
             })
             .collect())
     }
+
+    /// Connection profiles are shared with CLI hosts, including npm-installed clients.
+    fn list_connection_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+        self.list_active_processes()
+    }
 }
 
 pub struct SystemProcessProbe;
@@ -71,7 +76,15 @@ impl ProcessProbe for SystemProcessProbe {
     fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
         list_system_processes_with_paths()
     }
+
+    fn list_connection_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+        let mut active = self.list_active_processes()?;
+        connection_cli::include_hosted_clients(&mut active)?;
+        Ok(active)
+    }
 }
+
+mod connection_cli;
 
 pub fn expected_process_names(app: &str) -> &'static [&'static str] {
     crate::client_adapter::ClientAdapter::find(app).map_or(&[], |adapter| adapter.process_names)
