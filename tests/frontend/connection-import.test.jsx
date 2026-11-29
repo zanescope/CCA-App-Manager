@@ -341,6 +341,121 @@ test("the Codex portal opens a read-only diff on arrival and only confirms the c
   expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([["codex", "fresh-receipt"]]);
 });
 
+const returnable = { slot: null, hasSavedProvider: false, recoveryPending: true, canReturnOfficial: true };
+const blockedReturn = { ...returnable, canReturnOfficial: false };
+const officialReturnDiff = {
+  from: "Provider", to: "Official", confirmation: "pending-official-return", providerHost: null,
+  synchronizeHistory: true, files: [["config.toml", "Update"]], fields: [{ file: "config.toml", field: "model_provider" }],
+};
+
+test("revoking official return during recovery closes the displayed import and only a new request can confirm", async () => {
+  ipc.getConnectionStatus.mockResolvedValue(returnable);
+  ipc.previewConnectionImport.mockResolvedValue(officialReturnDiff);
+  latest = { ...official, previewOnOpen: true };
+  await render();
+  expect(diff().textContent).toContain("第三方 API → 官方订阅");
+
+  await click("刷新状态");
+  expect(diff()).toBeTruthy();
+  expect(ipc.discardConnectionPreview).not.toHaveBeenCalled();
+  expect(ipc.previewConnectionImport).toHaveBeenCalledTimes(1);
+
+  ipc.getConnectionStatus.mockResolvedValue(blockedReturn);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(diff()).toBeNull();
+  expect(button("确认切换")).toBeUndefined();
+  expect(button("预览变更")).toBeUndefined();
+  expect(external()).toBeNull();
+  expect(element.textContent).toMatch(/重新打开|重新发起/);
+  expect(ipc.discardConnectionImport).toHaveBeenCalledWith(official.id);
+  expect(ipc.discardConnectionPreview.mock.calls).toEqual([[officialReturnDiff.confirmation]]);
+
+  ipc.getConnectionStatus.mockResolvedValue(returnable);
+  await click("刷新状态");
+  expect(ipc.previewConnectionImport).toHaveBeenCalledTimes(1);
+  expect(button("确认切换")).toBeUndefined();
+  ipc.previewConnectionImport.mockResolvedValue({ ...officialReturnDiff, confirmation: "restored" });
+  const fresh = { ...official, id: "new-return-after-recovery", previewOnOpen: true };
+  await arrive(fresh);
+  expect(ipc.previewConnectionImport.mock.calls).toEqual([[official.id], [fresh.id]]);
+  expect(diff()).toBeTruthy();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  ipc.confirmConnectionSwitch.mockResolvedValue("Official");
+  await click("确认切换");
+  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([["codex", "restored"]]);
+});
+
+test("revoking official return during recovery discards a late preview without displacing its successor", async () => {
+  const late = Promise.withResolvers();
+  ipc.getConnectionStatus.mockResolvedValue(returnable);
+  ipc.previewConnectionImport.mockReturnValueOnce(late.promise);
+  latest = { ...official, previewOnOpen: true };
+  await render();
+  expect(ipc.previewConnectionImport).toHaveBeenCalledTimes(1);
+  expect(button("正在预览…").disabled).toBe(true);
+
+  ipc.getConnectionStatus.mockResolvedValue(blockedReturn);
+  await click("刷新状态");
+  expect(external()).toBeNull();
+  expect(element.textContent).toMatch(/重新打开|重新发起/);
+  expect(ipc.discardConnectionImport).toHaveBeenCalledWith(official.id);
+  ipc.getConnectionStatus.mockResolvedValue(returnable);
+  ipc.previewConnectionImport.mockResolvedValue({ ...officialReturnDiff, confirmation: "successor-ticket" });
+  const successor = { ...official, id: "new-return-in-flight", previewOnOpen: true };
+  await arrive(successor);
+  expect(diff()).toBeTruthy();
+  await act(async () => late.resolve(officialReturnDiff));
+  expect(diff().textContent).toContain("第三方 API → 官方订阅");
+  expect(ipc.discardConnectionPreview.mock.calls).toEqual([[officialReturnDiff.confirmation]]);
+  expect(ipc.discardConnectionImport).not.toHaveBeenCalledWith(successor.id);
+  expect(ipc.previewConnectionImport.mock.calls).toEqual([[official.id], [successor.id]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  ipc.confirmConnectionSwitch.mockResolvedValue("Official");
+  await click("确认切换");
+  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([["codex", "successor-ticket"]]);
+});
+
+test("revoking official return during recovery also clears a preview opened in the manager", async () => {
+  ipc.getConnectionStatus.mockResolvedValue(returnable);
+  ipc.previewConnectionSwitch.mockResolvedValue(officialReturnDiff);
+  await render();
+  await click("③ 接口配置");
+  await click("预览切回官方");
+  expect(diff()).toBeTruthy();
+
+  ipc.getConnectionStatus.mockResolvedValue(blockedReturn);
+  await click("刷新状态");
+  expect(diff()).toBeNull();
+  expect(button("确认切换")).toBeUndefined();
+  expect(button("预览切回官方")).toBeUndefined();
+  expect(button("恢复未完成的切换")).toBeTruthy();
+  expect(ipc.discardConnectionPreview.mock.calls).toEqual([[officialReturnDiff.confirmation]]);
+  ipc.getConnectionStatus.mockResolvedValue(returnable);
+  await click("刷新状态");
+  expect(diff()).toBeNull();
+  ipc.previewConnectionSwitch.mockResolvedValue({ ...officialReturnDiff, confirmation: "manual-retry" });
+  await click("预览切回官方");
+  expect(diff()).toBeTruthy();
+  expect(ipc.previewConnectionSwitch.mock.calls).toEqual([["codex", { kind: "official" }], ["codex", { kind: "official" }]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.recoverConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("an initially blocked official return during recovery may wait for permission before requesting its first preview", async () => {
+  ipc.getConnectionStatus.mockResolvedValue(blockedReturn);
+  ipc.previewConnectionImport.mockResolvedValue(officialReturnDiff);
+  latest = { ...official, previewOnOpen: true };
+  await render();
+  expect(external().textContent).toContain("先处理上次未完成的切换");
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.discardConnectionImport).not.toHaveBeenCalled();
+  ipc.getConnectionStatus.mockResolvedValue(returnable);
+  await click("刷新状态");
+  expect(diff().textContent).toContain("第三方 API → 官方订阅");
+  expect(ipc.previewConnectionImport.mock.calls).toEqual([[official.id]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
 test("late or failed automatic official previews cannot confirm, replace a successor, or retry on focus", async () => {
   const late = Promise.withResolvers();
   latest = { ...official, previewOnOpen: true };

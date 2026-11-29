@@ -98,6 +98,17 @@ fn portal_click_and_exported_link_require_new_explicit_consent_before_restoring_
     assert_eq!(from_sidebar["previewOnOpen"], true);
     let current = show(&from_sidebar);
     assert_ne!(current["confirmation"], receipt["confirmation"]);
+    // Late cleanup from the dismissed preview must leave its successor usable.
+    assert_eq!(
+        invoke(
+            &view,
+            "discard_connection_preview",
+            json!({"confirmation":receipt["confirmation"]}),
+        )
+        .unwrap(),
+        false
+    );
+    assert_eq!(pending(), from_sidebar);
     assert_eq!(fs::read(&config).unwrap(), provider_config);
     assert_eq!(confirm(&view, &current).unwrap(), "Official");
     assert!(confirm(&view, &current).is_err());

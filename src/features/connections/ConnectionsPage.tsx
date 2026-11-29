@@ -76,12 +76,12 @@ function DesktopConnectionsPage({ privacyMode, onApplied, pendingImport: request
   const [client, setClient] = useState<Client>("codex");
   const [importResult, setImportResult] = useState<Notice | null>(null);
   const { flavor, failed: loadError, retry } = useFlavor();
-  function finishImport(result: Notice | null = null) {
+  const finishImport = useCallback((result: Notice | null = null) => {
     if (!pendingImport) return;
     if (pendingImport.client) setClient(pendingImport.client);
     setImportResult(result);
     onDismissImport?.(pendingImport.id);
-  }
+  }, [pendingImport, onDismissImport]);
   const selectedClient = pendingImport?.client ?? client;
   if (pendingImport && (pendingImport.kind === "rejected" || !pendingImport.client)) {
     return <div className="banner" role="alert">
@@ -123,7 +123,7 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
   const generation = useRef(0);
   const readId = useRef(0);
   const writeInFlight = useRef(false);
-  const importPreviewRequested = useRef(false);
+  const importStage = useRef<"new" | "previewRequested" | "confirming">("new");
   const lastStatus = useRef<Status | null>(null);
   const [phase, setPhase] = useState<"preview" | "confirm" | "recover" | null>(null);
   const [notice, setNotice] = useState<Notice | null>(initialNotice);
@@ -154,9 +154,16 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
       const result = await getConnectionStatus(client);
       if (id !== readId.current) return;
       const prior = lastStatus.current;
-      if ((result.recoveryPending && !prior?.recoveryPending) || (prior && (result.slot !== prior.slot || result.hasSavedProvider !== prior.hasSavedProvider))) {
+      const recoveryChanged = result.recoveryPending !== (prior?.recoveryPending ?? false)
+        || (result.recoveryPending && prior?.canReturnOfficial === true && !result.canReturnOfficial);
+      if (recoveryChanged || (prior && (result.slot !== prior.slot || result.hasSavedProvider !== prior.hasSavedProvider))) {
         invalidate();
         clearKey();
+        if (pendingImport && importStage.current === "previewRequested") {
+          // Native discard also consumes the import associated with the preview.
+          finishImport({ text: "客户端状态已变化，原预览已失效。请重新打开链接查看最新变更。" });
+          return;
+        }
       }
       lastStatus.current = result;
       setStatus(result);
@@ -166,7 +173,7 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
       if (id !== readId.current) return;
       setStatusError(true);
     }
-  }, [client, clearKey, invalidate]);
+  }, [client, clearKey, invalidate, pendingImport, finishImport]);
 
   useEffect(() => {
     void readStatus();
@@ -259,7 +266,7 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
   }, [invalidate, readStatus]);
 
   function requestPreview(target = mode) {
-    if (pendingImport) importPreviewRequested.current = true;
+    if (pendingImport) importStage.current = "previewRequested";
     return showPreview(() => sendPreview(target));
   }
 
@@ -267,8 +274,8 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
   const autoPreviewId = pendingImport?.previewOnOpen && pendingImport.kind === "official" && client === "codex"
     && status && !statusError && allowPreview ? pendingImport.id : null;
   useEffect(() => {
-    if (!autoPreviewId || importPreviewRequested.current) return;
-    importPreviewRequested.current = true;
+    if (!autoPreviewId || importStage.current !== "new") return;
+    importStage.current = "previewRequested";
     void showPreview(() => previewConnectionImport(autoPreviewId));
   }, [autoPreviewId, showPreview]);
 
@@ -285,7 +292,10 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
     setPhase(kind);
     setNotice(null);
     try {
-      if (pendingImport && kind === "confirm") onBeginImportConfirm?.(pendingImport.id);
+      if (pendingImport && kind === "confirm") {
+        importStage.current = "confirming";
+        onBeginImportConfirm?.(pendingImport.id);
+      }
       const slot = kind === "recover" ? await recoverConnectionSwitch(client) : await confirmConnectionSwitch(client, confirmation!);
       if (id === generation.current) {
         const current = { slot, hasSavedProvider: slot === "Provider" || Boolean(lastStatus.current?.hasSavedProvider), recoveryPending: false, canReturnOfficial: false };
