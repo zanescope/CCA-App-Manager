@@ -16,7 +16,7 @@ const direct = { ...invalid, mode: 'direct', homepageAvailable: false };
 const key = 'cca/portalAccount';
 function view() {
   const page = fs.readFileSync(join(codex, 'view.html'), 'utf8');
-  assert.doesNotMatch(page, /<small>/);
+  assert.doesNotMatch(page, /<small>\s*(?:https?:|cca:)/);
   const manager = page.match(/data-manager="([^"]+)"/)[1].replaceAll('&amp;', '&');
   assert.match(manager, /^cca:\/\/portal\?.*&app=codex&action=account_status$/);
   assert.match(page, /<button type="button" id="account-open">在管理器查看余额与密钥状态<\/button>/);
@@ -56,6 +56,7 @@ function view() {
   const pulse = delay => { time += delay; intervals.get(1)(); return last('privacy'); };
   const initialize = { protocolVersion: '2026-01-26', hostCapabilities: { serverTools: {} } };
   const open = elements.get('account-open'), notice = elements.get('status');
+  const preview = elements.get('official-preview');
   open.click(); assert.equal(calls.length, 1);
   deliver(1, initialize, {}); assert.equal(calls.length, 1);
   deliver(1, initialize); assert.equal(intervals.size, 0);
@@ -68,6 +69,7 @@ function view() {
   // Account navigation works even when the host ignores custom-scheme ui/open-link.
   open.click();
   const firstOpen = checkNavigation();
+  preview.click({ isTrusted: true, detail: 1 }); assert.equal(checkNavigation(), firstOpen);
   open.click(); assert.equal(checkNavigation(), firstOpen);
   const sent = calls.length;
   deliver(firstOpen, { isError: true });
@@ -225,8 +227,7 @@ async function stdio() {
   await new Promise((resolve, reject) => server.once('error', reject).listen(address, resolve));
   if (unix) fs.chmodSync(address, 0o600);
   const receipt = join(home, 'status-page-dispatch.txt');
-  const entryArgs = unix ? [join(codex, 'stdio.cjs')] :
-    [join(__dirname, 'portal_status_page_tool.cjs'), codex, 'signed-pipe-stdio', receipt];
+  const entryArgs = [join(__dirname, 'portal_status_page_tool.cjs'), codex, 'signed-pipe-stdio', receipt];
   const child = spawn(process.execPath, entryArgs, {
     env: { ...process.env, HOME: home, USERPROFILE: home }, stdio: ['pipe', 'pipe', 'pipe'] });
   const waitExit = once(child, 'exit'), pending = new Map();
@@ -260,25 +261,31 @@ async function stdio() {
   }
   try {
     const listing = (await rpc('tools/list')).result.tools;
-    if (!unix) {
-      const open = () => rpc('tools/call', {name: 'open_codex_status_page', arguments: {}});
+    const routes = [['open_codex_official_preview', 'cca/officialPreview', 'preview\n']];
+    if (!unix) routes.unshift(['open_codex_status_page', 'cca/statusPage', 'dispatched\n']);
+    let dispatches = '';
+    for (const [name, receiptKey, marker] of routes) {
+      const open = () => rpc('tools/call', { name, arguments: {} });
       const start = operations.length;
       peerReply = { hidden: true };
       tamper = true;
       const rejected = await open();
       assert.equal(rejected.result.isError, true);
-      assert.equal(rejected.result._meta['cca/statusPage'], 'unavailable');
-      assert.equal(fs.existsSync(receipt), false);
+      assert.equal(rejected.result._meta[receiptKey], 'unavailable');
+      assert.equal(fs.existsSync(receipt) ? fs.readFileSync(receipt, 'utf8') : '', dispatches);
       tamper = false;
       const [opened, duplicate] = await Promise.all([open(), open()]);
-      assert.equal(opened.result._meta['cca/statusPage'], 'dispatched');
+      assert.equal(opened.result._meta[receiptKey], 'dispatched');
       assert.equal(opened.result.isError, undefined);
-      assert.equal(duplicate.result._meta['cca/statusPage'], 'busy');
+      assert.equal(duplicate.result._meta[receiptKey], 'busy');
       assert.deepEqual(operations.slice(start), ['PRIVACY', 'PRIVACY']);
-      assert.equal(fs.readFileSync(receipt, 'utf8'), 'dispatched\n');
+      dispatches += marker;
+      assert.equal(fs.readFileSync(receipt, 'utf8'), dispatches);
       peerReply = live;
     }
-    assert.equal(listing.length, unix ? 2 : 3); assert.deepEqual(listing[1]._meta.ui, { visibility: ['app'] });
+    assert.equal(listing.length, unix ? 3 : 4);
+    assert.deepEqual(listing.find(t => t.name === 'open_codex_official_preview')._meta.ui.visibility, ['app']);
+    assert.deepEqual(listing[1]._meta.ui, { visibility: ['app'] });
     assert.equal(listing[1].name, 'read_account_status');
     assert.deepEqual(await read('read'), live);
     assert.equal(operations.at(-1), 'READ');

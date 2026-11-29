@@ -35,6 +35,8 @@ mod windows {
         "cca://portal?flavor=ProtocolTest&portal=test-portal&app=claude&action=account_status";
     const CODEX_STATUS: &str =
         "cca://portal?flavor=ProtocolTest&portal=test-portal&app=codex&action=account_status";
+    const CODEX_OFFICIAL_PREVIEW: &str =
+        "cca://portal?flavor=ProtocolTest&portal=test-portal&app=codex&action=switch_official";
 
     fn shell_uri(raw: &str) -> String {
         let input: Vec<_> = raw.encode_utf16().chain([0]).collect();
@@ -130,6 +132,7 @@ mod windows {
         // A secondary process exits from the single-instance plugin, before any UI is built.
         if role == "cold-official" {
             assert_eq!(pending(&app)["kind"], "official");
+            assert!(pending(&app).get("previewOnOpen").is_none());
             return;
         }
         assert_eq!(role, "primary");
@@ -162,6 +165,17 @@ mod windows {
             assert_eq!(navigation["client"], client);
             assert!(navigation.get("confirmation").is_none());
         }
+        wait(
+            launch("secondary", &id, &[&shell_uri(CODEX_OFFICIAL_PREVIEW)]),
+            Duration::from_secs(12),
+        );
+        assert_eq!(rx.try_recv().unwrap(), "null");
+        assert!(rx.try_recv().is_err());
+        let official = pending(&app);
+        assert_eq!(official["client"], "codex");
+        assert_eq!(official["kind"], "official");
+        assert_eq!(official["previewOnOpen"], true);
+        assert!(official.get("confirmation").is_none());
         wait(launch("secondary", &id, &[SAVED]), Duration::from_secs(12));
         assert_eq!(rx.try_recv().unwrap(), "null");
         assert!(rx.try_recv().is_err());

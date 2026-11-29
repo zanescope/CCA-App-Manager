@@ -53,6 +53,11 @@ fn sidebar_packages_have_distinct_identities_transports_and_explicit_global_entr
             manifest["version"]
         );
         assert_eq!(manifest["requires_local_executor"], true);
+        let catalog = json_file(&root.join("server/catalog.json"));
+        assert!(catalog["bridgeId"].is_string());
+        assert!(catalog["officialPreviewUrl"].is_string());
+        assert!(catalog.get("accountStatusUrl").is_none());
+        assert!(!root.join("server/account.cjs").exists());
         assert!(root.join("skills/cca-portal/SKILL.md").is_file());
         let servers = json_file(&root.join(manifest["mcpServers"].as_str().unwrap()));
         let server = &servers["mcpServers"]["cca_portal"];
@@ -127,10 +132,46 @@ fn sidebar_packages_have_distinct_identities_transports_and_explicit_global_entr
         assert_eq!(resource["mimeType"], "text/html;profile=mcp-app");
         assert_eq!(resource["_meta"]["ui"]["csp"]["connectDomains"], json!([]));
         let view = resource["text"].as_str().unwrap();
-        assert!(view.contains("app=codex&amp;action=switch_official"));
+        assert!(view.contains("id=\"official-preview\""));
+        assert!(view.contains(&format!("确认后切换 · Codex 侧栏 {CODEX_PLUGIN_VERSION}")));
+        assert!(!view.contains("action=switch_official"));
         assert!(view.contains("https://service.example/reports/(current)"));
         assert_eq!(replies[9]["result"]["supportedVersions"][0], "2026-07-28");
         assert_eq!(&replies[10]["result"]["tools"][0], tool);
+        let tools = replies[10]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[1]["name"], "open_codex_official_preview");
+        assert_eq!(tools[1]["_meta"]["ui"]["visibility"], json!(["app"]));
+    }
+}
+
+#[test]
+fn disabling_the_official_action_removes_its_button_and_route_independently_of_status() {
+    for status_enabled in [true, false] {
+        let mut flavor = flavor();
+        let portal = flavor.client_portal.as_mut().unwrap();
+        portal.status_enabled = status_enabled;
+        portal
+            .actions
+            .retain(|action| matches!(action, PortalAction::OpenUrl { .. }));
+        let pkg = export(&flavor, PortalClient::Codex).unwrap();
+        let tmp = tempdir().unwrap();
+        extract_zip_bytes_safely(&pkg.bytes, tmp.path(), ExtractLimits::default()).unwrap();
+        let market = json_file(&tmp.path().join(".agents/plugins/marketplace.json"));
+        let server = tmp
+            .path()
+            .join(market["plugins"][0]["source"]["path"].as_str().unwrap())
+            .join("server");
+        let catalog = json_file(&server.join("catalog.json"));
+        assert!(catalog.get("officialPreviewUrl").is_none());
+        assert_eq!(catalog.get("bridgeId").is_some(), status_enabled);
+        assert_eq!(catalog.get("accountStatusUrl").is_some(), status_enabled);
+        assert_eq!(server.join("navigation.cjs").exists(), status_enabled);
+        assert_eq!(server.join("manager-peer.cjs").exists(), status_enabled);
+        assert_eq!(server.join("account.cjs").exists(), status_enabled);
+        let view = fs::read_to_string(server.join("view.html")).unwrap();
+        assert!(!view.contains("id=\"official-preview\""));
+        assert_eq!(view.contains("id=\"account-open\""), status_enabled);
     }
 }
 
@@ -142,6 +183,7 @@ fn labels_remain_html_text_and_cannot_create_controls_or_replace_template_slots(
             "</button><script>'\"&",
             "https://service.example/?a=1&b=2".into(),
         )],
+        None,
         None,
     );
     assert!(rendered.contains("&lt;i&gt; &lt;!--links--&gt;"));

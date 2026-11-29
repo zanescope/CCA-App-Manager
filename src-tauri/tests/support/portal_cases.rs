@@ -52,6 +52,7 @@ fn portal_click_and_exported_link_require_new_explicit_consent_before_restoring_
     assert_eq!(rx.try_recv().unwrap(), "null");
     let draft = pending();
     assert_eq!(draft["kind"], "official");
+    assert_eq!(draft["previewOnOpen"], true);
     assert!(invoke(
         &view,
         "confirm_connection_switch",
@@ -93,7 +94,9 @@ fn portal_click_and_exported_link_require_new_explicit_consent_before_restoring_
         assert_eq!(pending()["kind"], "rejected");
     }
     assert!(receiver.receive_connection_link(link));
-    let current = show(&pending());
+    let from_sidebar = pending();
+    assert_eq!(from_sidebar["previewOnOpen"], true);
+    let current = show(&from_sidebar);
     assert_ne!(current["confirmation"], receipt["confirmation"]);
     assert_eq!(fs::read(&config).unwrap(), provider_config);
     assert_eq!(confirm(&view, &current).unwrap(), "Official");
@@ -126,6 +129,7 @@ fn claude_shortcut_selects_desktop_and_leaves_other_slots_untouched() {
     let from_link = pending();
     assert_eq!(from_link["client"], "claude-desktop");
     assert_eq!(from_link["kind"], "official");
+    assert!(from_link.get("previewOnOpen").is_none());
     invoke(
         &view,
         "activate_client_portal_action",
@@ -324,14 +328,21 @@ fn exported_sidebar_link(
             })
             .find(|link| link.starts_with("cca://portal?") && link.ends_with(&action_suffix))
     };
-    if client == "codex" && action == "account_status" {
-        assert!(html.contains("<button type=\"button\" id=\"account-open\">"));
+    if client == "codex" {
+        let (button, route_field) = match action {
+            "account_status" => ("account-open", "accountStatusUrl"),
+            "switch_official" => ("official-preview", "officialPreviewUrl"),
+            _ => panic!("Unexpected local sidebar action {action}"),
+        };
+        assert!(html.contains(&format!("id=\"{button}\"")));
         assert!(find_link("data-url=\"").is_none());
         let catalog: Value =
             serde_json::from_slice(&fs::read(view_path.with_file_name("catalog.json")).unwrap())
                 .unwrap();
-        let fixed_route = catalog["accountStatusUrl"].as_str().unwrap();
-        assert_eq!(find_link("data-manager=\"").as_deref(), Some(fixed_route));
+        let fixed_route = catalog[route_field].as_str().unwrap();
+        if action == "account_status" {
+            assert_eq!(find_link("data-manager=\"").as_deref(), Some(fixed_route));
+        }
         return fixed_route.to_owned();
     }
     find_link("data-url=\"").expect("exported sidebar action")

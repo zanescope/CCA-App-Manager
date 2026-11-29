@@ -17,6 +17,17 @@ function mountHost(view, width) {
     hasRead: (intent) => reads.has(intent),
     focusPanel: () => frame.contentWindow.focus(),
     blurPanel: () => outside.focus(),
+    fitBeforeChange() {
+      frame.style.height = "1000px";
+      const doc = frame.contentDocument;
+      const margin = parseFloat(frame.contentWindow.getComputedStyle(doc.body).marginBottom);
+      const contentHeight = Math.ceil(doc.body.getBoundingClientRect().bottom + margin);
+      frame.style.height = (contentHeight + 1) + "px";
+    },
+    overflowing() {
+      const root = frame.contentDocument.documentElement;
+      return root.scrollHeight > root.clientHeight;
+    },
     statusLines() {
       const range = frame.contentDocument.createRange();
       range.selectNodeContents(qa.button("account-status"));
@@ -34,6 +45,11 @@ function mountHost(view, width) {
       const box = qa.button(id).getBoundingClientRect();
       const outer = frame.getBoundingClientRect();
       return { x: outer.x + box.x, y: outer.y + box.y, width: box.width, height: box.height };
+    },
+    hit(x, y) {
+      const outer = frame.getBoundingClientRect();
+      const element = frame.contentDocument.elementFromPoint(x - outer.x, y - outer.y);
+      return element?.id || element?.tagName;
     },
   };
   function respond(id, result) {
@@ -55,7 +71,8 @@ function mountHost(view, width) {
       reads.set(params.arguments.intent, id);
     } else if (method === "tools/call" || method === "ui/open-link") {
       qa.launched.push([method, params]);
-      respond(id, { _meta: { "cca/statusPage": "dispatched" } });
+      const receipt = params.name === "open_codex_official_preview" ? "cca/officialPreview" : "cca/statusPage";
+      respond(id, { _meta: { [receipt]: "dispatched" } });
     }
   };
   frame.srcdoc = view;
@@ -69,28 +86,41 @@ export async function testSidebarStatusPointer({ view, ev, send, waitForConditio
     { width: 560, refocus: false, mode: "pending" },
     { width: 180, refocus: true, mode: "live" },
     { width: 210, refocus: true, mode: "invalidKey" },
+    { width: 180, refocus: true, mode: "live", target: "official-preview" },
+    { width: 210, refocus: true, mode: "invalidKey", target: "official-preview" },
   ];
 
-  async function clickAcrossReplies(id, transition) {
+  async function clickAcrossReplies(id, transition, pressNearEdge = false) {
     const rect = "qa.rect(" + JSON.stringify(id) + ")";
     const before = await ev(rect);
-    const position = { x: before.x + before.width / 2, y: before.y + before.height / 2 };
+    const middle = before.x + before.width / 2, rightEdge = before.x + before.width - 2;
+    const position = { x: pressNearEdge ? rightEdge : middle, y: before.y + before.height / 2 };
+    const hitTargets = `[qa.hit(${middle},${position.y}), qa.hit(${rightEdge},${position.y})]`;
+    assert.deepEqual(await ev(hitTargets), [id, id]);
     const count = await ev("qa.launched.length");
     await ev("qa.trace.length = 0");
     const mouse = (type) => send("Input.dispatchMouseEvent", { type, ...position, button: "left", clickCount: 1 });
     await mouse("mousePressed");
-    const assertStable = async (phase) => assert.deepEqual(await ev(rect), before, id + " moved during " + phase);
+    const changes = [];
+    async function assertStable(phase) {
+      const after = await ev(rect);
+      const hits = await ev(hitTargets);
+      if (Object.keys(before).some(key => before[key] !== after[key]) || hits.some(hit => hit !== id)) {
+        changes.push({ phase, before, after, centerAndEdge: hits });
+      }
+    }
     await transition(assertStable);
     await assertStable("press and release");
     await mouse("mouseReleased");
+    const trace = await ev("qa.trace");
+    assert.deepEqual(changes, [], id + " changed under the pointer; events: " + JSON.stringify(trace));
     await wait("qa.launched.length > " + count);
-    assert.deepEqual(await ev("qa.trace"), ["pointerdown", "pointerup", "click"].map((type) => [type, id, true]));
-    assert.deepEqual(await ev("qa.launched.slice(" + count + ")"), [
-      ["tools/call", { name: "open_codex_status_page", arguments: {} }],
-    ]);
+    assert.deepEqual(trace, ["pointerdown", "pointerup", "click"].map((type) => [type, id, true]));
+    const tool = id === "official-preview" ? "open_codex_official_preview" : "open_codex_status_page";
+    assert.deepEqual(await ev("qa.launched.slice(" + count + ")"), [["tools/call", { name: tool, arguments: {} }]]);
   }
 
-  for (const { width, refocus, mode } of cases) {
+  for (const { width, refocus, mode, target = "account-open" } of cases) {
     await ev("(" + mountHost.toString() + ")(" + JSON.stringify(view) + "," + width + ")");
     await wait("qa.ready && !qa.button('account-focus').hidden");
     if (refocus) {
@@ -103,7 +133,13 @@ export async function testSidebarStatusPointer({ view, ev, send, waitForConditio
       await ev("qa.blurPanel()");
       await wait("!qa.button('account-focus').hidden");
     }
-    await clickAcrossReplies("account-open", async (assertStable) => {
+    assert.deepEqual(await ev("qa.launched"), []);
+    if (mode === "invalidKey") {
+      // Exercise an actual scrollbar transition even if the publisher's labels grow.
+      await ev("qa.fitBeforeChange()");
+      assert.equal(await ev("qa.overflowing()"), false);
+    }
+    await clickAcrossReplies(target, async (assertStable) => {
       await wait("qa.hasRead('privacy') && qa.button('account-focus').hidden");
       await assertStable("focus before the privacy reply");
       if (mode === "pending") return;
@@ -119,8 +155,14 @@ export async function testSidebarStatusPointer({ view, ev, send, waitForConditio
       } else {
         await reply("read", { mode, hidden: false, homepageAvailable: true });
         await wait("!qa.button('account-home').hidden");
+        assert.equal(await ev("qa.overflowing()"), true);
       }
-    });
+    }, mode === "invalidKey");
+    if (target === "official-preview") {
+      await wait("qa.button('status').textContent.includes('管理器中查看变更并确认')");
+      await ev("qa.button('official-preview').click()");
+      assert.equal(await ev("qa.launched.length"), 1, "a synthetic activation must not request another preview");
+    }
     if (mode === "invalidKey") {
       await wait("qa.button('status').textContent.includes('已请求打开')");
       await clickAcrossReplies("account-home", async (assertStable) => {
@@ -129,6 +171,6 @@ export async function testSidebarStatusPointer({ view, ev, send, waitForConditio
         await assertStable("heartbeat while the conditional homepage is visible");
       });
     }
-    console.log("PASS Codex sidebar pointer:", width + "px", refocus ? "refocus" : "first focus", mode);
+    console.log("PASS Codex sidebar pointer:", target, width + "px", refocus ? "refocus" : "first focus", mode);
   }
 }

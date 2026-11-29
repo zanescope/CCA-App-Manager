@@ -2,9 +2,10 @@
 const { createInterface } = require('node:readline');
 const { createSession } = require('./catalog.cjs');
 const catalog = require('./catalog.json');
-const account = catalog.client === 'codex' && catalog.bridgeId ? require('./account.cjs') : null;
-const statusPage = account ? require('./status-page.cjs').createStatusPage(catalog, account.hasLiveManager) : null;
-const dispatch = createSession(undefined, account, statusPage);
+const local = catalog.client === 'codex' && catalog.bridgeId;
+const account = local && catalog.accountStatusUrl ? require('./account.cjs') : null;
+const routes = local ? require('./navigation.cjs').createNavigation(catalog, require('./manager-peer.cjs').hasLiveManager) : [];
+const dispatch = createSession(undefined, account, routes);
 const write = response => process.stdout.write(JSON.stringify(response) + '\n');
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
   let response;
@@ -19,9 +20,10 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line =
       });
       return;
     }
-    if (response?.result && request.method === 'tools/call' && statusPage && request.params.name === statusPage.tool.name) {
-      statusPage.open().then(outcome => {
-        response.result._meta = { ...response.result._meta, 'cca/statusPage': outcome };
+    const route = response?.result && request.method === 'tools/call' && routes.find(r => r.tool.name === request.params.name);
+    if (route) {
+      route.open().then(outcome => {
+        response.result._meta = { ...response.result._meta, [route.receipt]: outcome };
         if (outcome !== 'dispatched') response.result.isError = true;
         write(response);
       });

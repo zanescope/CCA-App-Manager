@@ -318,6 +318,52 @@ test("a compiled brand and optional portal share one build read; support and sit
   expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
 });
 
+test("the Codex portal opens a read-only diff on arrival and only confirms the current receipt after a click", async () => {
+  ipc.getConnectionStatus.mockResolvedValue({ slot: "Provider", hasSavedProvider: true, recoveryPending: false });
+  const response = { ...preview, from: "Provider", to: "Official", providerHost: null };
+  ipc.previewConnectionImport.mockResolvedValue(response);
+  ipc.confirmConnectionSwitch.mockResolvedValue("Official");
+  await render();
+  await arrive({ ...official, previewOnOpen: true });
+  expect(diff().textContent).toContain("第三方 API → 官方订阅");
+  await act(async () => { wake(); window.dispatchEvent(new Event("focus")); });
+  expect(ipc.previewConnectionImport.mock.calls).toEqual([[official.id]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  await click("取消预览");
+  expect(ipc.discardConnectionImport).toHaveBeenCalledWith(official.id);
+  expect(diff()).toBeNull();
+  const next = { ...official, id: "next-portal-preview", previewOnOpen: true };
+  ipc.previewConnectionImport.mockResolvedValue({ ...response, confirmation: "fresh-receipt" });
+  await arrive(next);
+  expect(diff().textContent).toContain("第三方 API → 官方订阅");
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  await click("确认切换");
+  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([["codex", "fresh-receipt"]]);
+});
+
+test("late or failed automatic official previews cannot confirm, replace a successor, or retry on focus", async () => {
+  const late = Promise.withResolvers();
+  latest = { ...official, previewOnOpen: true };
+  ipc.previewConnectionImport.mockReturnValueOnce(late.promise);
+  await render();
+  expect(ipc.previewConnectionImport.mock.calls).toEqual([[official.id]]);
+  expect(button("正在预览…").disabled).toBe(true);
+  await arrive(provider);
+  await act(async () => late.resolve(preview));
+  expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
+  expect(diff()).toBeNull();
+  expect(password()).toBeTruthy();
+  ipc.previewConnectionImport.mockRejectedValueOnce(new Error(apiKey));
+  await arrive({ ...official, id: "retry-portal", previewOnOpen: true });
+  await act(async () => { wake(); window.dispatchEvent(new Event("focus")); });
+  expect(ipc.previewConnectionImport.mock.calls).toEqual([[official.id], ["retry-portal"]]);
+  expect(button("确认切换")).toBeUndefined();
+  expect(element.innerHTML).not.toContain(apiKey);
+  await click("预览变更");
+  expect(diff()).toBeTruthy();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
 test("a locked portal official action queues a Tab 3 draft; cancel never writes and only a second explicit click can confirm", async () => {
   ipc.getBuildFlavor.mockResolvedValue(locked);
   ipc.getConnectionStatus.mockResolvedValue({ slot: "Provider", recoveryPending: false, hasSavedProvider: true });

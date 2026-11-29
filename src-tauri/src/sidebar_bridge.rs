@@ -8,8 +8,8 @@ mod windows;
 use crate::{
     commands::read_portal_account,
     connections::ConnectionIpcState,
-    flavor::PortalPresentation,
-    portal::{enabled_portal, PortalClient},
+    flavor::{BuildFlavor, ClientPortal, PortalPresentation},
+    portal::{enabled_portal, official_link, PortalClient},
     portal_account::{PortalAccountMode, PortalAccountStatus, Read},
     portal_package::package_name,
 };
@@ -182,12 +182,17 @@ impl Drop for Bridge {
     }
 }
 
+fn bridge_portal(flavor: &BuildFlavor) -> Option<&ClientPortal> {
+    let portal = enabled_portal(flavor, PortalClient::Codex)?;
+    (portal.presentations.codex == Some(PortalPresentation::Sidebar)
+        && (portal.status_enabled || official_link(flavor, PortalClient::Codex).is_some()))
+    .then_some(portal)
+}
+
 pub(crate) fn start<R: Runtime>(app: &AppHandle<R>) -> Option<Bridge> {
     let state = app.state::<ConnectionIpcState>();
-    let portal = enabled_portal(&state.flavor, PortalClient::Codex)?;
-    if !portal.status_enabled || portal.presentations.codex != Some(PortalPresentation::Sidebar) {
-        return None;
-    }
+    let portal = bridge_portal(&state.flavor)?;
+    let status_enabled = portal.status_enabled;
     let id = package_name(&state.flavor, &portal.portal_id);
     let home = std::env::home_dir()?;
     let mut random = [0; 16];
@@ -215,9 +220,10 @@ pub(crate) fn start<R: Runtime>(app: &AppHandle<R>) -> Option<Bridge> {
             }
         },
         move || {
-            privacy_app
-                .state::<workbench::PrivacyMode>()
-                .sidebar_hidden()
+            !status_enabled
+                || privacy_app
+                    .state::<workbench::PrivacyMode>()
+                    .sidebar_hidden()
         },
     ));
     let task = tauri::async_runtime::spawn(async move {

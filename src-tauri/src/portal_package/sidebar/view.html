@@ -5,6 +5,7 @@
 <title>服务目录</title>
 <style>
   :root { color-scheme: light dark; font: 100% system-ui, sans-serif; }
+  :root:has(#account-open, #official-preview) { scrollbar-gutter: stable; }
   body { margin: 1.5rem; max-width: 46rem; }
   h1 { font-size: 1.35rem; }
   ul { list-style: none; padding: 0; }
@@ -28,6 +29,7 @@
   function explain() {
     status.textContent = '请在管理器中查看服务入口。切回官方请在「接口配置」页预览并确认。';
   }
+  const portalNavigation = /*portal-navigation*/null;
   const accountView = /*account-view*/null;
   window.addEventListener('message', event => {
     const message = event.data;
@@ -35,10 +37,11 @@
     if (message.id === 1 && !ready && message.result?.protocolVersion === '2026-01-26') {
       ready = true;
       post({ method: 'ui/notifications/initialized', params: {} });
+      portalNavigation?.initialize(message.result.hostCapabilities);
       accountView?.initialize(message.result.hostCapabilities);
       return;
     }
-    if (accountView?.receive(message)) return;
+    if (portalNavigation?.receive(message) || accountView?.receive(message)) return;
     if (pending.delete(message.id) && (message.error || message.result?.isError)) explain();
   });
   for (const button of buttons) {

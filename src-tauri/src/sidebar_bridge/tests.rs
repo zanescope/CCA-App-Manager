@@ -139,6 +139,42 @@ async fn locked_distribution_gate_returns_before_touching_home_or_starting_a_lis
 }
 
 #[tokio::test]
+async fn preview_only_pairing_does_not_enable_account_reads() {
+    let mut flavor = BuildFlavor::embedded().clone();
+    flavor.flavor_id = "preview-only".into();
+    flavor.client_portal = Some(serde_json::from_value(serde_json::json!({
+        "portalId":"navigation", "displayName":"Portal", "allowedPortalHosts":[], "defaultOptIn":true,
+        "clients":{"codex":true,"claude":false,"antigravity":false}, "presentations":{"codex":"sidebar"},
+        "actions":[{"kind":"manager_deep_link","id":"switch_official","label":"切回官方"}]
+    })).unwrap());
+    assert!(!bridge_portal(&flavor).unwrap().status_enabled);
+    let app = tauri::test::mock_builder()
+        .manage(ConnectionIpcState::new(
+            flavor.clone(),
+            Box::new(workbench::SystemVault),
+        ))
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    for intent in [Read::Manual, Read::Automatic] {
+        assert!(read_portal_account(
+            PortalClient::Codex,
+            intent,
+            app.handle(),
+            &app.state::<ConnectionIpcState>()
+        )
+        .await
+        .is_err());
+    }
+    let portal = flavor.client_portal.as_mut().unwrap();
+    portal.presentations.codex = None;
+    assert!(bridge_portal(&flavor).is_none());
+    let portal = flavor.client_portal.as_mut().unwrap();
+    portal.presentations.codex = Some(PortalPresentation::Sidebar);
+    portal.actions.clear();
+    assert!(bridge_portal(&flavor).is_none());
+}
+
+#[tokio::test]
 async fn bounded_protocol_rejects_bad_version_nonce_commands_and_trailing_data() {
     let key = hmac::Key::new(hmac::HMAC_SHA256, SECRET.as_bytes());
     let good = signed(&format!("CCA-ACCOUNT/1 READ {NONCE}"));

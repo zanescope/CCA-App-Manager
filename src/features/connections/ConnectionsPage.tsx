@@ -123,6 +123,7 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
   const generation = useRef(0);
   const readId = useRef(0);
   const writeInFlight = useRef(false);
+  const importPreviewRequested = useRef(false);
   const lastStatus = useRef<Status | null>(null);
   const [phase, setPhase] = useState<"preview" | "confirm" | "recover" | null>(null);
   const [notice, setNotice] = useState<Notice | null>(initialNotice);
@@ -237,13 +238,13 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
     return previewConnectionSwitch(client, { kind: target });
   }
 
-  async function requestPreview(target = mode) {
+  const showPreview = useCallback(async (prepare: () => Promise<Preview> | undefined) => {
     invalidate();
     setNotice(null);
     const id = generation.current;
     setPhase("preview");
     try {
-      const result = await sendPreview(target);
+      const result = await prepare();
       if (!result) return;
       if (id !== generation.current) { release(result.confirmation); return; }
       ticket.current = result.confirmation;
@@ -255,7 +256,21 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
     } finally {
       if (id === generation.current) setPhase(null);
     }
+  }, [invalidate, readStatus]);
+
+  function requestPreview(target = mode) {
+    if (pendingImport) importPreviewRequested.current = true;
+    return showPreview(() => sendPreview(target));
   }
+
+  const allowPreview = !pending || Boolean(status?.canReturnOfficial && pendingImport?.kind === "official");
+  const autoPreviewId = pendingImport?.previewOnOpen && pendingImport.kind === "official" && client === "codex"
+    && status && !statusError && allowPreview ? pendingImport.id : null;
+  useEffect(() => {
+    if (!autoPreviewId || importPreviewRequested.current) return;
+    importPreviewRequested.current = true;
+    void showPreview(() => previewConnectionImport(autoPreviewId));
+  }, [autoPreviewId, showPreview]);
 
   async function apply(kind: "confirm" | "recover") {
     const confirmation = ticket.current;
@@ -300,7 +315,6 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
   const canPreview = pendingImport ? pendingImport.kind !== "provider" || hasKey
     : mode === "provider" ? canUseNew && hasKey && Boolean(preset || (route.baseUrl.trim() && route.model.trim()))
     : mode === "savedProvider" ? Boolean(status?.hasSavedProvider) : true;
-  const allowPreview = !pending || Boolean(status?.canReturnOfficial && pendingImport?.kind === "official");
   return <>
     <div className="card-header">
       <span role="status">{pending ? "上次切换需要恢复" : statusError ? "无法读取槽位状态" : status?.slot ? `当前槽位 · ${slotNames[status.slot]}` :
@@ -359,7 +373,7 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
           <button type="button" className="btn" onClick={() => pendingImport ? finishImport() : edit(true)}>取消预览</button>
         </div>
       </div> : allowPreview && <div className="card-actions"><BusyButton busyKey={busyKey} className="btn btn-primary"
-        disabled={!canPreview || mutating} onAction={() => requestPreview()}>{phase === "preview" ? "正在预览…" : phase === "confirm" ? "正在切换…" : "预览变更"}</BusyButton>
+        disabled={!canPreview || phase !== null} onAction={() => requestPreview()}>{phase === "preview" ? "正在预览…" : phase === "confirm" ? "正在切换…" : "预览变更"}</BusyButton>
         {phase === "preview" && !pendingImport && <button type="button" className="btn" onClick={() => edit(true)}>取消预览</button>}
       </div>}
     {notice && <div role={notice.error ? "alert" : "status"} className="banner" data-level={notice.error ? "error" : "info"}>{notice.text}</div>}

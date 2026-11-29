@@ -3,7 +3,7 @@
 use super::*;
 
 // Codex stores installed plugins by manifest version. Bump when its bundled reader or UI changes.
-pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.3";
+pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.5";
 
 pub(crate) fn export(
     flavor: &BuildFlavor,
@@ -13,6 +13,9 @@ pub(crate) fn export(
     let links = public_links(flavor, client)?;
     let account = (client == PortalClient::Codex)
         .then(|| crate::portal::account_link(flavor, client))
+        .flatten();
+    let official = (client == PortalClient::Codex)
+        .then(|| crate::portal::official_link(flavor, client))
         .flatten();
     let (mut files, name, server_dir, suffix, host) = match client {
         PortalClient::Codex => {
@@ -37,16 +40,22 @@ pub(crate) fn export(
                     format!("{root}/server/account.cjs"),
                     include_bytes!("sidebar/account.cjs").to_vec(),
                 );
+            }
+            if account.is_some() || official.is_some() {
                 files.insert(
-                    format!("{root}/server/status-page.cjs"),
-                    include_bytes!("sidebar/status-page.cjs").to_vec(),
+                    format!("{root}/server/manager-peer.cjs"),
+                    include_bytes!("sidebar/manager-peer.cjs").to_vec(),
+                );
+                files.insert(
+                    format!("{root}/server/navigation.cjs"),
+                    include_bytes!("sidebar/navigation.cjs").to_vec(),
                 );
                 files.insert(
                     format!("{root}/server/locator-acl.ps1"),
                     include_bytes!("sidebar/locator-acl.ps1").to_vec(),
                 );
             }
-            let readme = format!("解压后在此目录运行 `codex plugin marketplace add .`。在 Codex 桌面版的插件目录中选择并安装 {name}。本地 MCP 服务需要 Node.js。打开侧栏的服务入口，在目录中选择链接。如需切回官方订阅，可在管理器的「接口配置」页预览变更并确认。\n\n在已安装插件中卸载，然后运行 `codex plugin marketplace remove {name}`。原有静态入口可单独保留。\n");
+            let readme = format!("解压后在此目录运行 `codex plugin marketplace add .`。在 Codex 桌面版的插件目录中选择并安装 {name}。本地 MCP 服务需要 Node.js。打开侧栏的服务入口，在目录中选择链接。若发行版提供「切回官方订阅」，点击后由已运行的管理器展示请求；请核对预览，确认后才会切换。\n\n在已安装插件中卸载，然后运行 `codex plugin marketplace remove {name}`。原有静态入口可单独保留。\n");
             files.insert("README.md".into(), readme.into_bytes());
             (files, name, format!("{root}/server/"), "codex.zip", "codex")
         }
@@ -73,8 +82,13 @@ pub(crate) fn export(
     let mut catalog = json!({
         "name": name, "title": portal.display_name, "client": host, "version": version
     });
-    if let Some(url) = &account {
+    if account.is_some() || official.is_some() {
         catalog["bridgeId"] = json!(package_name(flavor, &portal.portal_id));
+    }
+    if let Some(url) = &official {
+        catalog["officialPreviewUrl"] = json!(url);
+    }
+    if let Some(url) = &account {
         catalog["accountStatusUrl"] = json!(url);
     }
     put_json(&mut files, &format!("{server_dir}catalog.json"), &catalog);
@@ -84,7 +98,13 @@ pub(crate) fn export(
     );
     files.insert(
         format!("{server_dir}view.html"),
-        page(&portal.display_name, &links, account.as_deref()).into_bytes(),
+        page(
+            &portal.display_name,
+            &links,
+            account.as_deref(),
+            official.as_deref(),
+        )
+        .into_bytes(),
     );
     archive(files, &name, suffix)
 }
@@ -97,10 +117,21 @@ fn html(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn page(title: &str, links: &[(&str, String)], account_link: Option<&str>) -> String {
+fn page(
+    title: &str,
+    links: &[(&str, String)],
+    account_link: Option<&str>,
+    official_link: Option<&str>,
+) -> String {
     let buttons = links
         .iter()
         .map(|(label, url)| {
+            if official_link == Some(url.as_str()) {
+                return format!(
+                    "<li><button type=\"button\" id=\"official-preview\">{}</button><small>在管理器中预览，确认后切换 · Codex 侧栏 {CODEX_PLUGIN_VERSION}</small></li>",
+                    html(label)
+                );
+            }
             if account_link == Some(url.as_str()) {
                 return format!(
                     "<li><button type=\"button\" id=\"account-open\">{}</button></li>",
@@ -127,7 +158,13 @@ fn page(title: &str, links: &[(&str, String)], account_link: Option<&str>) -> St
         include_str!("sidebar/account-panel.html").replace("<!--manager-->", &html(link))
     });
     let script = account_link.map_or("null", |_| include_str!("sidebar/account-view.js"));
+    let navigation = if account_link.is_some() || official_link.is_some() {
+        include_str!("sidebar/portal-navigation.js")
+    } else {
+        "null"
+    };
     let tail = tail
+        .replace("/*portal-navigation*/null", navigation)
         .replace("<!--account-->", &panel)
         .replace("/*account-view*/null", script);
     format!("{head}{}{body}{buttons}{tail}", html(title))

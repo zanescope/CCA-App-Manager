@@ -17,7 +17,6 @@
   // The local server advertises its route on account replies. Before the first
   // heartbeat, keep the existing external-link behavior for other platforms.
   let statusViaTool = !/mac|linux/i.test(globalThis.navigator?.platform ?? '');
-  let openRequest;
 
   const now = () => performance.now();
   const visible = () => document.visibilityState === 'visible' && document.hasFocus();
@@ -76,24 +75,7 @@
     tick();
   }
   function openStatusPage() {
-    if (!ready) { explain(); return; }
-    if (openRequest) return;
-    if (statusViaTool && !supported) {
-      status.textContent = '当前宿主未提供本机状态页工具。请在管理器中查看账户状态。';
-      return;
-    }
-    const id = nextId++;
-    status.textContent = '正在请求打开 Codex Desktop 状态页…';
-    const timer = window.setTimeout(() => {
-      openRequest = undefined;
-      status.textContent = '尚未收到打开回执，请查看管理器窗口。';
-    }, 15000);
-    openRequest = { id, usesTool: statusViaTool, timer };
-    if (statusViaTool) {
-      post({ id, method: 'tools/call', params: { name: 'open_codex_status_page', arguments: {} } });
-    } else {
-      post({ id, method: 'ui/open-link', params: { url: homepage.dataset.manager } });
-    }
+    portalNavigation.openStatusPage(statusViaTool ? undefined : homepage.dataset.manager);
   }
   window.addEventListener('focus', start);
   window.addEventListener('blur', stop);
@@ -117,15 +99,6 @@
       start();
     },
     receive(message) {
-      if (openRequest && message.id === openRequest.id) {
-        window.clearTimeout(openRequest.timer);
-        const dispatched = !message.error && message.result && !message.result.isError &&
-          (!openRequest.usesTool || message.result._meta?.['cca/statusPage'] === 'dispatched');
-        openRequest = undefined;
-        status.textContent = dispatched ? '已请求打开 Codex Desktop 状态页。' :
-          '未能打开 Codex Desktop 状态页，请确认管理器已运行后重试。';
-        return true;
-      }
       if (message.id === undefined || (message.id !== privacyId && message.id !== statusId)) return false;
       if (!visible()) { stop(); return true; }
       const meta = !message.error && !message.result?.isError && message.result?._meta;

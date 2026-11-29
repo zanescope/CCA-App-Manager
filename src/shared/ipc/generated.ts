@@ -119,7 +119,7 @@ export type PackLocale = "zh-CN" | "zh-TW";
 
 export type PackSummary = { app: TargetApp, locale: PackLocale, packVersion: string, sourceKind: string, entryCount: number, sha256: string, };
 
-export type PendingConnectionImport = { id: string, client: ConnectionClient | null, kind: ConnectionImportKind, providerHost: string | null, };
+export type PendingConnectionImport = { id: string, client: ConnectionClient | null, kind: ConnectionImportKind, providerHost: string | null, previewOnOpen?: boolean, };
 
 export type PendingTransactionSummary = { app: string, installRoot: string, txId: string, action: string, state: string, blockedExternalChange: boolean, updatedAt: string, detail: string, };
 

@@ -26,6 +26,9 @@ pub struct PendingConnectionImport {
     pub client: Option<ConnectionClient>,
     pub kind: ConnectionImportKind,
     pub provider_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preview_on_open: Option<bool>,
 }
 
 /// Input only. A malformed IPC value must never be echoed by Tauri's deserializer.
@@ -58,6 +61,15 @@ impl ImportDraft {
                 client,
                 kind,
                 provider_host,
+                // Only an approved Codex portal action requests the read-only diff on arrival.
+                // Ordinary switch-mode links retain their explicit preview step.
+                preview_on_open: (kind == ConnectionImportKind::Official
+                    && client == Some(ConnectionClient::Codex)
+                    && matches!(
+                        raw.split_once('?'),
+                        Some(("cca://portal" | "cca://portal/", _))
+                    ))
+                .then_some(true),
             },
             profile,
         }
