@@ -65,18 +65,7 @@ pub struct AntigravityRestoreResult {
     pub skipped_cache_dirs: Vec<String>,
 }
 
-fn is_symlink_or_reparse(path: &Path) -> std::io::Result<bool> {
-    let meta = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        Ok(meta.file_attributes() & 0x400 != 0)
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(meta.file_type().is_symlink())
-    }
-}
+use fs_guard::is_symlink_or_reparse;
 
 /// Read-only `SignatureVerifier` decorator for Antigravity Desktop:
 /// preserves the pure-ASAR zero-binary-mutation invariant (`InstallTargetFiles.exe_path = None`
@@ -153,37 +142,6 @@ fn discover_antigravity_read_only_exe(target: &InstallTargetFiles) -> Option<Pat
     None
 }
 
-/// Recursively remove a cache directory tree while strictly refusing to traverse or delete
-/// through any symlink or Windows reparse point inside it.
-fn remove_dir_tree_no_links(dir: &Path) -> Result<(), WorkbenchError> {
-    if is_symlink_or_reparse(dir)? {
-        return Err(WorkbenchError::new(
-            ErrorCode::UnsafePath,
-            format!("拒绝清理符号链接或重解析点目录: {}", dir.display()),
-        ));
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if is_symlink_or_reparse(&path)? {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                format!(
-                    "缓存目录内发现符号链接/重解析点，已拒绝清理: {}",
-                    path.display()
-                ),
-            ));
-        }
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            remove_dir_tree_no_links(&path)?;
-        } else {
-            tx_engine::retry_transient_fs(|| fs::remove_file(&path))?;
-        }
-    }
-    tx_engine::retry_transient_fs(|| fs::remove_dir(dir)).map_err(WorkbenchError::from)
-}
-
 impl OperationCoordinator {
     fn clean_antigravity_caches_guarded(&self, roots: &[PathBuf]) -> (Vec<String>, Vec<String>) {
         let mut cleared = Vec::new();
@@ -222,7 +180,7 @@ impl OperationCoordinator {
                     skipped.push(format!("{}（未通过 PathGuard 授权校验）", dir.display()));
                     continue;
                 }
-                match remove_dir_tree_no_links(&dir) {
+                match tx_engine::remove_tree_no_links(&dir) {
                     Ok(()) => cleared.push(dir.display().to_string()),
                     Err(reason) => skipped.push(format!("{}（{reason}）", dir.display())),
                 }
@@ -243,12 +201,6 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityLocalizeResult, WorkbenchError> {
-        if target.app != "antigravity" {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "execute_guarded_antigravity_localize 仅适用于 Antigravity 安装目标。",
-            ));
-        }
         // Enforce pure-ASAR invariant: never mutate Antigravity's main binary.
         let pure_target = InstallTargetFiles {
             app: target.app.clone(),
@@ -258,52 +210,24 @@ impl OperationCoordinator {
             exe_path: None,
             explicit_app_version: target.explicit_app_version.clone(),
         };
-        self.validate_target_paths(&pure_target)?;
-        self.ensure_writable_installation(&pure_target)?;
-        if let Some(dir) = &options.override_pack_dir {
-            let _ = self.path_guard.validate_allowed(dir)?;
-        }
-
-        let phase_guard =
-            self.operation_tracker
-                .enter("antigravity-localize", tx_id, OperationPhase::Preparing);
-        phase_guard.checkpoint()?;
-        let locks = self.acquire_install_and_shared_locks(
-            "antigravity",
-            &pure_target.install_root,
+        let session = self.begin_mutation(
+            &pure_target,
+            InstallMutation::Localize(TargetApp::Antigravity),
             tx_id,
-            "localize",
+            options.override_pack_dir.as_deref(),
+            sig_verifier,
+            probe,
         )?;
-        let lock = &locks.install;
-        tx_engine::require_new_tx_id(lock, tx_id)?;
-
-        let inspection =
-            self.finalize_terminal_journals_under_lock(lock, "antigravity-install-wal-finalize")?;
-        if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(WorkbenchError::new(
-                ErrorCode::ManualReviewRequired,
-                format!(
-                    "存在未解决事务 {}（{:?}），已阻止 Antigravity 汉化；请先执行受控恢复。",
-                    blocking.tx_id, blocking.state
-                ),
-            ));
-        }
-
-        let proc_report = check_app_processes_with_probe("antigravity", probe);
-        if proc_report.blocking {
-            return Err(WorkbenchError::new(
-                ErrorCode::ProcessRunning,
-                proc_report.guidance,
-            ));
-        }
+        let lock = &session.locks.install;
+        let pure_target = &session.target;
 
         let (pack, pack_source_kind) = resolve_pack(
             options.override_pack_dir.as_deref(),
-            TargetApp::Antigravity,
+            session.adapter.kind,
             options.locale,
         )?;
 
-        phase_guard.checkpoint()?;
+        session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
         // A second localization sees a different digest. Bind it to the exact output of
         // this installation's previous committed operation before reusing its original anchor.
@@ -355,9 +279,8 @@ impl OperationCoordinator {
         // True zero-rewrite idempotent fast path when preload sentinel block already matches!
         if plan.already_up_to_date && tx_engine::fault_injection::current() == CrashPoint::None {
             let backups_dir = lock.backups_dir();
-            let classification =
-                classify_install_baseline(&pure_target, &backups_dir, sig_verifier)
-                    .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
+            let classification = classify_install_baseline(pure_target, &backups_dir, sig_verifier)
+                .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
             if classification.state == InstallBaselineState::PatchedByCca {
                 let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
                     WorkbenchError::new(
@@ -366,17 +289,17 @@ impl OperationCoordinator {
                     )
                 })?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
+                    .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
                 // Re-verify macOS `.app` Info.plist and pure-ASAR Electron Framework constraints
                 // even on the idempotent path (e.g. if an app repair swapped back an Electron
                 // Framework binary with an active 66-byte digest slot) BEFORE reporting success
                 // or deleting caches!
                 electron_state::verify_macos_bundle_sync_compatible(
-                    &pure_target,
+                    pure_target,
                     &classification.current_header_hashes,
-                    macos_bundle_sync_mode_for("antigravity"),
+                    session.adapter.bundle_sync,
                 )
-                .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
+                .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
                 let (cleared_cache_dirs, skipped_cache_dirs) = if options.clear_caches {
                     self.clean_antigravity_caches_guarded(&cache_roots)
                 } else {
@@ -392,7 +315,7 @@ impl OperationCoordinator {
                     .cloned()
                     .unwrap_or_default();
                 let now = chrono::Utc::now().to_rfc3339();
-                phase_guard.transition(OperationPhase::Finishing)?;
+                session.enter_finishing()?;
                 self.audit_store.try_push(AuditRecord {
                     timestamp: now.clone(),
                     app: "antigravity".into(),
@@ -450,24 +373,25 @@ impl OperationCoordinator {
             }
         }
 
-        phase_guard.transition(OperationPhase::Committing)?;
-        let patch = execute_versioned_asar_patch_with_bundle_sync(
+        let patch = execute_versioned_asar_patch_with_precommit(
             lock,
-            &pure_target,
+            pure_target,
             &plan.spec,
             None,
             &[],
             None,
-            macos_bundle_sync_mode_for("antigravity"),
+            session.adapter.bundle_sync,
             tx_id,
             &self.flavor_id,
             &note,
             sig_verifier,
             &self.audit_store,
+            self.bundle_signer.as_ref(),
+            &mut || session.enter_wal_commit(),
         )
-        .map_err(|e| self.baseline_error(&phase_guard, lock, &pure_target, e))?;
+        .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
 
-        phase_guard.transition(OperationPhase::Finishing)?;
+        session.enter_finishing()?;
         let (cleared_cache_dirs, skipped_cache_dirs) = if options.clear_caches {
             self.clean_antigravity_caches_guarded(&cache_roots)
         } else {
@@ -514,8 +438,15 @@ impl OperationCoordinator {
             explicit_app_version: target.explicit_app_version.clone(),
         };
         let sig_verifier_owned = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
-        let journal =
-            self.execute_guarded_restore(&pure_target, &[], tx_id, &sig_verifier_owned, probe)?;
+        let session = self.begin_mutation(
+            &pure_target,
+            InstallMutation::Restore,
+            tx_id,
+            [],
+            &sig_verifier_owned,
+            probe,
+        )?;
+        let journal = self.restore_in_session(&session, &[], &sig_verifier_owned)?;
         let (cleared_cache_dirs, skipped_cache_dirs) = if clear_caches {
             let roots = cache_data_roots.unwrap_or_else(default_antigravity_userdata_roots);
             self.clean_antigravity_caches_guarded(&roots)

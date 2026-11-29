@@ -51,6 +51,8 @@ pub enum DirPublishFault {
     AfterOldMovedBeforeNewPublished,
     /// Simulates crash right after `fs::rename(new, dest)` and BEFORE writing `NewPublished`!
     AfterNewRenamedBeforeNewPublishedJournal,
+    /// The destination rename succeeded but its parent directory could not be flushed.
+    NewGenerationParentSyncFailure,
     AfterNewPublishedBeforeAudit,
 }
 
@@ -62,10 +64,60 @@ pub enum DirPublishPhase {
     NewPublished,
 }
 
+/// Only a signature-verified source may supply a block map credential.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedStoreCredential {
+    pub blockmap_sha256: String,
+    pub publisher: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreClonePayload {
+    pub recorded_at: chrono::DateTime<Utc>,
+    pub source_root: String,
+    pub payload_root: String,
+    pub header_sha256: String,
+    pub exe_sha256: String,
+    pub unpacked_tree_digest: Option<String>,
+    pub copied_file_count: usize,
+    pub verified_credential: Option<VerifiedStoreCredential>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum PublishKind {
+    StoreClone {
+        provenance_payload: StoreClonePayload,
+    },
+    PortableZipInstall,
+    PortableZipUpgrade,
+}
+
+pub type LegacyStagingFinalizer<'a> = dyn Fn(&TargetLockGuard) -> Result<()> + 'a;
+pub type ZipCleanup<'a> = dyn Fn(&TargetLockGuard) -> std::result::Result<(), String> + 'a;
+pub type StoreFinalizer<'a> =
+    dyn Fn(&TargetLockGuard, &DirPublishJournal, &StoreClonePayload) -> Result<()> + 'a;
+pub type StagingValidator<'a> = dyn Fn(&Path) -> Result<Option<String>> + 'a;
+
+#[derive(Default, Clone, Copy)]
+pub struct PublishHooks<'a> {
+    pub zip_cleanup: Option<&'a ZipCleanup<'a>>,
+    pub legacy_staging: Option<&'a LegacyStagingFinalizer<'a>>,
+    pub store_finalize: Option<&'a StoreFinalizer<'a>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirPublishJournal {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_kind: Option<PublishKind>,
     pub tx_id: String,
     pub install_id: String,
     pub app_id: String,
@@ -89,6 +141,76 @@ pub struct DirPublishJournal {
     pub preserved_user_files_dir: Option<String>,
 }
 
+impl DirPublishJournal {
+    /// Upgrade only the original ZIP format; a missing kind in v2 is corruption.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut jrn: Self = serde_json::from_slice(bytes)?;
+        validate_id(&jrn.tx_id)?;
+        validate_id(&jrn.install_id)?;
+        if [
+            &jrn.app_id,
+            &jrn.version,
+            &jrn.artifact_sha256,
+            &jrn.dest_root,
+            &jrn.staging_dir,
+            &jrn.old_backup_dir,
+        ]
+        .iter()
+        .any(|s| s.trim().is_empty())
+            || (jrn.phase != DirPublishPhase::Staging
+                && jrn
+                    .expected_new_fingerprint
+                    .as_deref()
+                    .is_none_or(str::is_empty))
+        {
+            return Err(InstallerError::ManualReviewRequired(
+                "目录发布日志缺少必需的目标、版本或摘要，已保留恢复记录。".into(),
+            ));
+        }
+        match (
+            jrn.schema_version,
+            &jrn.publish_kind,
+            jrn.had_previous_install,
+        ) {
+            (1, None, had_previous) => {
+                jrn.schema_version = 2;
+                jrn.publish_kind = Some(if had_previous {
+                    PublishKind::PortableZipUpgrade
+                } else {
+                    PublishKind::PortableZipInstall
+                });
+            }
+            (2, Some(PublishKind::PortableZipInstall), false)
+            | (2, Some(PublishKind::PortableZipUpgrade), true) => {}
+            (2, Some(PublishKind::StoreClone { provenance_payload }), false)
+                if jrn.app_id == "codex"
+                    && jrn.phase != DirPublishPhase::OldMovedAside
+                    && !provenance_payload.source_root.is_empty()
+                    && !provenance_payload.payload_root.is_empty()
+                    && !provenance_payload.header_sha256.is_empty()
+                    && !provenance_payload.exe_sha256.is_empty()
+                    && provenance_payload
+                        .verified_credential
+                        .as_ref()
+                        .is_none_or(|verified| {
+                            !verified.publisher.trim().is_empty()
+                                && verified.blockmap_sha256.len() == 64
+                                && verified
+                                    .blockmap_sha256
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_hexdigit())
+                        }) => {}
+            _ => {
+                return Err(InstallerError::ManualReviewRequired(
+                    "目录发布日志的 schemaVersion、publishKind 或安装代际不一致，已保留恢复记录。"
+                        .into(),
+                ))
+            }
+        }
+        Ok(jrn)
+    }
+}
+
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DirPublishOutcome {
@@ -103,6 +225,34 @@ pub struct DirPublishOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub preserved_user_files_dir: Option<PathBuf>,
+}
+
+fn remove_marker(path: &Path) -> Result<()> {
+    retry_transient_fs(|| fs::remove_file(path))?;
+    sync_parent(path)?;
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match retry_transient_fs(|| fs::remove_file(path)) {
+        Ok(()) => {
+            sync_parent(path)?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Discard our unpublished stage before retiring the only recovery marker.
+fn discard_stage(staging_dir: &Path, marker: &Path) -> Result<()> {
+    match retry_transient_fs(|| fs::remove_dir_all(staging_dir)) {
+        Ok(()) => (),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err.into()),
+    }
+    sync_parent(staging_dir)?;
+    remove_marker(marker)
 }
 
 fn dir_publish_marker(lock: &TargetLockGuard) -> PathBuf {
@@ -189,15 +339,15 @@ fn normalize_manifest_key(rel: &str) -> String {
     }
 }
 
-fn write_owned_files_manifest(staging_dir: &Path) -> Result<()> {
+pub fn write_owned_files_manifest(staging_dir: &Path) -> Result<()> {
     let manifest_path = staging_dir.join(OWNED_FILES_MANIFEST_NAME);
-    if fs::symlink_metadata(&manifest_path).is_ok() {
-        if is_symlink_or_reparse(&manifest_path)? || manifest_path.is_dir() {
-            return Err(InstallerError::UnsafePath(format!(
-                "暂存目录中的 {OWNED_FILES_MANIFEST_NAME} 不是安全普通文件: {}",
-                manifest_path.display()
-            )));
-        }
+    if fs::symlink_metadata(&manifest_path).is_ok()
+        && (is_symlink_or_reparse(&manifest_path)? || manifest_path.is_dir())
+    {
+        return Err(InstallerError::UnsafePath(format!(
+            "暂存目录中的 {OWNED_FILES_MANIFEST_NAME} 不是安全普通文件: {}",
+            manifest_path.display()
+        )));
     }
     let mut files = Vec::new();
     collect_relative_regular_files(staging_dir, staging_dir, &mut files)?;
@@ -337,6 +487,11 @@ fn validate_journal_paths(
     jrn: &DirPublishJournal,
 ) -> Result<(PathBuf, PathBuf)> {
     validate_id(&jrn.tx_id)?;
+    if checked_path(Path::new(&jrn.dest_root))? != checked_path(lock.install_root())? {
+        return Err(InstallerError::UnsafePath(
+            "目录发布日志的目标与持有的锁不一致".into(),
+        ));
+    }
     let expected_new = checked_path(&tx_scoped_sibling_path(
         lock.install_root(),
         &jrn.tx_id,
@@ -365,7 +520,7 @@ fn finalize_published_generation(
     mut jrn: DirPublishJournal,
     old_backup_dir: &Path,
     audit_sink: &dyn AuditSink,
-    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
+    hooks: PublishHooks<'_>,
     recovered: bool,
 ) -> Result<DirPublishOutcome> {
     let dest = checked_path(lock.install_root())?;
@@ -376,11 +531,31 @@ fn finalize_published_generation(
     let actual_fp = compute_dir_tree_fingerprint(&dest)?;
     if actual_fp != expected_fp {
         return Err(InstallerError::ManualReviewRequired(format!(
-            "已发布目录 {} 的指纹与发布日志不符，已保留现场与恢复记录待人工核查",
+            "已发布目录 {} 的指纹与发布日志不符，已保留目标目录与恢复记录待人工核查",
             dest.display()
         )));
     }
 
+    if let Some(PublishKind::StoreClone { provenance_payload }) = &jrn.publish_kind {
+        let finalize = hooks.store_finalize.ok_or_else(|| {
+            InstallerError::ManualReviewRequired(
+                "Store 克隆需要工作台校验并写入来源凭据；已保留恢复日志。".into(),
+            )
+        })?;
+        finalize(lock, &jrn, provenance_payload)?;
+        remove_marker(marker)?;
+        return Ok(DirPublishOutcome {
+            tx_id: jrn.tx_id,
+            install_id: jrn.install_id,
+            dest_root: dest,
+            version: jrn.version,
+            artifact_sha256: jrn.artifact_sha256,
+            new_fingerprint: expected_fp,
+            recovered_from_interrupted_publish: recovered,
+            rolled_back_to_previous: false,
+            preserved_user_files_dir: None,
+        });
+    }
     let now = Utc::now().to_rfc3339();
     if !jrn.record_persisted {
         let record = ManagedInstallRecord {
@@ -426,6 +601,7 @@ fn finalize_published_generation(
             write_atomic_json(marker, &jrn, &format!("pub-{}", jrn.tx_id))?;
         }
         retry_transient_fs(|| fs::remove_dir_all(old_backup_dir))?;
+        sync_parent(old_backup_dir)?;
     }
 
     if !jrn.audit_committed {
@@ -471,12 +647,14 @@ fn finalize_published_generation(
     // Run caller-provided post-publish cleanup (e.g. clearing stale Store provenance after a
     // Store clone upgrades to a portable ZIP) BEFORE removing `dir-publish.json`. If cleanup
     // fails, `dir-publish.json` stays on disk so subsequent recovery deterministically retries it!
-    if let Some(cleanup) = post_publish_cleanup {
+    if let Some(cleanup) = hooks.zip_cleanup {
         cleanup(lock).map_err(InstallerError::PreconditionFailed)?;
     }
 
+    // This invariant also applies to callers using the standalone installer API.
+    remove_if_present(&lock.install_state_dir().join("store-provenance.json"))?;
     let preserved_user_files_dir = jrn.preserved_user_files_dir.map(PathBuf::from);
-    let _ = retry_transient_fs(|| fs::remove_file(marker));
+    remove_marker(marker)?;
     Ok(DirPublishOutcome {
         tx_id: jrn.tx_id,
         install_id: jrn.install_id,
@@ -500,7 +678,7 @@ fn recover_old_moved_aside(
     old_backup_dir: &Path,
     dest: &Path,
     audit_sink: &dyn AuditSink,
-    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
+    hooks: PublishHooks<'_>,
 ) -> Result<DirPublishOutcome> {
     // P2-1: When `dest` already exists on disk while phase is still `OldMovedAside`, distinguish
     // roll-forward vs roll-back using BOTH `dest` fingerprint AND `old_backup_dir` presence!
@@ -519,9 +697,10 @@ fn recover_old_moved_aside(
             && dest_fp.as_deref() == jrn.previous_old_fingerprint.as_deref()
         {
             if staging_dir.exists() {
-                let _ = retry_transient_fs(|| fs::remove_dir_all(staging_dir));
+                retry_transient_fs(|| fs::remove_dir_all(staging_dir))?;
+                sync_parent(staging_dir)?;
             }
-            let _ = retry_transient_fs(|| fs::remove_file(marker));
+            remove_marker(marker)?;
             return Ok(DirPublishOutcome {
                 tx_id: jrn.tx_id,
                 install_id: jrn.install_id,
@@ -548,12 +727,12 @@ fn recover_old_moved_aside(
                 jrn,
                 old_backup_dir,
                 audit_sink,
-                post_publish_cleanup,
+                hooks,
                 true,
             );
         }
         return Err(InstallerError::ManualReviewRequired(
-            "检测到上次目录切换中断且目标目录指纹与新旧两代记录均不符，已保留现场与恢复记录等待人工处理。".into(),
+            "检测到上次目录切换中断且目标目录指纹与新旧两代记录均不符，已保留目标目录与恢复记录等待人工处理。".into(),
         ));
     }
     // Prefer rolling forward when `staging_dir` matches recorded `expected_new_fingerprint`.
@@ -571,7 +750,7 @@ fn recover_old_moved_aside(
                     None,
                 )?;
                 retry_transient_fs(|| fs::rename(staging_dir, dest))?;
-                let _ = sync_parent(dest);
+                sync_parent(dest)?;
                 jrn.phase = DirPublishPhase::NewPublished;
                 write_atomic_json(marker, &jrn, &format!("pub-{}", jrn.tx_id))?;
                 return finalize_published_generation(
@@ -581,7 +760,7 @@ fn recover_old_moved_aside(
                     jrn,
                     old_backup_dir,
                     audit_sink,
-                    post_publish_cleanup,
+                    hooks,
                     true,
                 );
             }
@@ -594,11 +773,12 @@ fn recover_old_moved_aside(
                 == Some(exp_old.as_str())
             {
                 retry_transient_fs(|| fs::rename(old_backup_dir, dest))?;
-                let _ = sync_parent(dest);
+                sync_parent(dest)?;
                 if staging_dir.exists() {
-                    let _ = retry_transient_fs(|| fs::remove_dir_all(staging_dir));
+                    retry_transient_fs(|| fs::remove_dir_all(staging_dir))?;
+                    sync_parent(staging_dir)?;
                 }
-                let _ = retry_transient_fs(|| fs::remove_file(marker));
+                remove_marker(marker)?;
                 return Ok(DirPublishOutcome {
                     tx_id: jrn.tx_id,
                     install_id: jrn.install_id,
@@ -614,7 +794,8 @@ fn recover_old_moved_aside(
         }
     }
     Err(InstallerError::ManualReviewRequired(
-        "检测到上次目录切换中断且两代目录指纹均不完整，已保留现场与恢复记录等待人工处理。".into(),
+        "检测到上次目录切换中断且两代目录指纹均不完整，已保留目标目录与恢复记录等待人工处理。"
+            .into(),
     ))
 }
 
@@ -635,16 +816,44 @@ pub fn recover_interrupted_dir_publish_under_lock_with_cleanup(
     shared: &SharedStateRoot,
     lock: &TargetLockGuard,
     audit_sink: &dyn AuditSink,
-    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
+    post_publish_cleanup: Option<&ZipCleanup<'_>>,
+) -> Result<Option<DirPublishOutcome>> {
+    recover_dir_publish_with_hooks(
+        shared,
+        lock,
+        audit_sink,
+        PublishHooks {
+            zip_cleanup: post_publish_cleanup,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn recover_dir_publish_with_hooks(
+    shared: &SharedStateRoot,
+    lock: &TargetLockGuard,
+    audit_sink: &dyn AuditSink,
+    hooks: PublishHooks<'_>,
 ) -> Result<Option<DirPublishOutcome>> {
     let marker = dir_publish_marker(lock);
     if !marker.try_exists()? {
         return Ok(None);
     }
-    let mut jrn: DirPublishJournal = serde_json::from_slice(&fs::read(&marker)?)?;
+    let mut jrn: DirPublishJournal = DirPublishJournal::decode(&fs::read(&marker)?)?;
     let (staging_dir, old_backup_dir) = validate_journal_paths(lock, &jrn)?;
     let dest = checked_path(lock.install_root())?;
 
+    // A previous rename can be visible after a failed directory flush. Make its
+    // directory entry durable before using that observation to advance the journal.
+    match sync_parent(&dest) {
+        Ok(()) => (),
+        // A first installation can lose its whole uncommitted staging parent.
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && jrn.phase == DirPublishPhase::Staging
+                && !jrn.had_previous_install => {}
+        Err(err) => return Err(err.into()),
+    }
     match jrn.phase {
         DirPublishPhase::NewPublished => {
             let outcome = finalize_published_generation(
@@ -654,7 +863,7 @@ pub fn recover_interrupted_dir_publish_under_lock_with_cleanup(
                 jrn,
                 &old_backup_dir,
                 audit_sink,
-                post_publish_cleanup,
+                hooks,
                 true,
             )?;
             Ok(Some(outcome))
@@ -669,7 +878,7 @@ pub fn recover_interrupted_dir_publish_under_lock_with_cleanup(
                 &old_backup_dir,
                 &dest,
                 audit_sink,
-                post_publish_cleanup,
+                hooks,
             )?;
             Ok(Some(outcome))
         }
@@ -692,7 +901,7 @@ pub fn recover_interrupted_dir_publish_under_lock_with_cleanup(
                     &old_backup_dir,
                     &dest,
                     audit_sink,
-                    post_publish_cleanup,
+                    hooks,
                 )?;
                 return Ok(Some(outcome));
             }
@@ -721,14 +930,14 @@ pub fn recover_interrupted_dir_publish_under_lock_with_cleanup(
                         jrn,
                         &old_backup_dir,
                         audit_sink,
-                        post_publish_cleanup,
+                        hooks,
                         true,
                     )?;
                     return Ok(Some(outcome));
                 }
                 if old_exists || !jrn.had_previous_install {
                     return Err(InstallerError::ManualReviewRequired(format!(
-                        "检测到便携目录重命名后目标目录 {} 内容与发布记录不符，已保留现场与恢复记录等待人工核查。",
+                        "检测到便携目录重命名后目标目录 {} 内容与发布记录不符，已保留目标目录与恢复记录等待人工核查。",
                         dest.display()
                     )));
                 }
@@ -737,8 +946,9 @@ pub fn recover_interrupted_dir_publish_under_lock_with_cleanup(
             // Neither rename occurred yet: safe to clean up only our staging directory and marker!
             if staging_exists {
                 retry_transient_fs(|| fs::remove_dir_all(&staging_dir))?;
+                sync_parent(&staging_dir)?;
             }
-            let _ = retry_transient_fs(|| fs::remove_file(&marker));
+            remove_marker(&marker)?;
             Ok(None)
         }
     }
@@ -765,7 +975,7 @@ pub fn publish_portable_zip_install(
     tx_id: &str,
     flavor_id: &str,
     audit_sink: &dyn AuditSink,
-    staging_validator: Option<&dyn Fn(&Path) -> Result<Option<String>>>,
+    staging_validator: Option<&StagingValidator<'_>>,
     fault: DirPublishFault,
 ) -> Result<DirPublishOutcome> {
     publish_portable_zip_install_with_cleanup(
@@ -803,8 +1013,8 @@ pub fn publish_portable_zip_install_with_cleanup(
     tx_id: &str,
     flavor_id: &str,
     audit_sink: &dyn AuditSink,
-    staging_validator: Option<&dyn Fn(&Path) -> Result<Option<String>>>,
-    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
+    staging_validator: Option<&StagingValidator<'_>>,
+    post_publish_cleanup: Option<&ZipCleanup<'_>>,
     fault: DirPublishFault,
 ) -> Result<DirPublishOutcome> {
     publish_portable_zip_controlled(
@@ -827,6 +1037,69 @@ pub fn publish_portable_zip_install_with_cleanup(
     )
 }
 
+/// Acquire protected container locks in the same child-then-parent order for every directory source.
+pub fn lock_publish_parents<'a>(
+    shared: &SharedStateRoot,
+    lock: &TargetLockGuard,
+    protected_user_data: impl IntoIterator<Item = &'a Path>,
+) -> Result<Vec<TargetLockGuard>> {
+    let dest = lock.install_root();
+    // P1-A: Refuse installation or upgrade whenever ANY protected user-data directory (e.g. CODEX_HOME)
+    // equals or lies inside `dest`, so upgrading can NEVER wipe user config or chat history!
+    // Conversely, if `dest` lives STRICTLY INSIDE a protected parent directory (e.g. `<codex_home>/zh-cn-patched`),
+    // also lock that parent container AFTER `dest` (fixed child -> parent lock order) so a concurrent L4
+    // uninstall of `codex_home` can NEVER race with publishing into it!
+    let mut enclosing_parents: Vec<(String, PathBuf)> = Vec::new();
+    for protected in protected_user_data {
+        if path_contains_or_equals(dest, protected) {
+            return Err(InstallerError::PreconditionFailed(format!(
+                "检测到受保护的用户数据目录（{}）与目标安装目录（{}）重合或位于其下，为避免安装或升级清除配置与聊天记录，已拒绝执行。",
+                protected.display(),
+                dest.display()
+            )));
+        }
+        if path_contains_or_equals(protected, dest) {
+            enclosing_parents.push((normalize_path_key(protected), protected.to_path_buf()));
+        }
+    }
+    enclosing_parents.sort_by(|a, b| a.0.cmp(&b.0));
+    enclosing_parents.dedup_by(|a, b| a.0 == b.0);
+    let mut enclosing_parent_locks = Vec::with_capacity(enclosing_parents.len());
+    for (_, parent_dir) in enclosing_parents {
+        enclosing_parent_locks.push(shared.try_acquire_lock(
+            &parent_dir,
+            &lock.owner().flavor_id,
+            &lock.owner().tx_id,
+            "portable-publish-parent",
+        )?);
+    }
+
+    Ok(enclosing_parent_locks)
+}
+
+/// Both clone and archive publication must respect an interrupted uninstall or WAL.
+pub fn ensure_directory_publish_ready(
+    lock: &TargetLockGuard,
+    begin_publication: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    // Block on ANY unresolved OR unfinalized terminal WAL transaction (audit/temp/backup sync pending),
+    // and on any genuinely unfinished uninstall transaction (cleaning up a fully finished marker)!
+    let pending = discover_pending_journals_readonly(lock.install_state_dir())?;
+    if let Some(jrn) = pending.iter().find(|j| j.is_blocking()) {
+        return Err(InstallerError::ManualReviewRequired(format!(
+            "目标目录存在尚未完成恢复或收尾的事务 {}（{:?}），请先完成恢复/收尾后再执行安装或更新。",
+            jrn.tx_id, jrn.state
+        )));
+    }
+    if crate::uninstall::has_unfinished_uninstall_tx(lock.install_state_dir(), begin_publication)? {
+        return Err(InstallerError::ManualReviewRequired(
+            "目标目录存在尚未完成的卸载事务，请先完成上次卸载后再执行安装或更新。".into(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// The caller closes cancellation under the destination lock before the first durable
 /// publication record, or before replaying an existing interrupted publication.
 #[allow(clippy::too_many_arguments)]
@@ -843,8 +1116,50 @@ pub fn publish_portable_zip_controlled(
     tx_id: &str,
     flavor_id: &str,
     audit_sink: &dyn AuditSink,
-    staging_validator: Option<&dyn Fn(&Path) -> Result<Option<String>>>,
-    post_publish_cleanup: Option<&dyn Fn(&TargetLockGuard) -> std::result::Result<(), String>>,
+    staging_validator: Option<&StagingValidator<'_>>,
+    post_publish_cleanup: Option<&ZipCleanup<'_>>,
+    begin_publication: &dyn Fn() -> Result<()>,
+    fault: DirPublishFault,
+) -> Result<DirPublishOutcome> {
+    publish_portable_zip_controlled_with_hooks(
+        shared,
+        install_id,
+        app_id,
+        version,
+        zip_path,
+        expected_zip_sha256,
+        provenance,
+        dest_root,
+        protected_user_data,
+        tx_id,
+        flavor_id,
+        audit_sink,
+        staging_validator,
+        PublishHooks {
+            zip_cleanup: post_publish_cleanup,
+            ..Default::default()
+        },
+        begin_publication,
+        fault,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn publish_portable_zip_controlled_with_hooks(
+    shared: &SharedStateRoot,
+    install_id: &str,
+    app_id: &str,
+    version: &str,
+    zip_path: &Path,
+    expected_zip_sha256: &str,
+    provenance: ManifestProvenance,
+    dest_root: &Path,
+    protected_user_data: &[PathBuf],
+    tx_id: &str,
+    flavor_id: &str,
+    audit_sink: &dyn AuditSink,
+    staging_validator: Option<&StagingValidator<'_>>,
+    hooks: PublishHooks<'_>,
     begin_publication: &dyn Fn() -> Result<()>,
     fault: DirPublishFault,
 ) -> Result<DirPublishOutcome> {
@@ -861,62 +1176,30 @@ pub fn publish_portable_zip_controlled(
     let lock = shared.try_acquire_lock(dest_root, flavor_id, tx_id, "portable-zip-publish")?;
     let dest = checked_path(lock.install_root())?;
 
-    // P1-A: Refuse installation or upgrade whenever ANY protected user-data directory (e.g. CODEX_HOME)
-    // equals or lies inside `dest`, so upgrading can NEVER wipe user config or chat history!
-    // Conversely, if `dest` lives STRICTLY INSIDE a protected parent directory (e.g. `<codex_home>/zh-cn-patched`),
-    // also lock that parent container AFTER `dest` (fixed child -> parent lock order) so a concurrent L4
-    // uninstall of `codex_home` can NEVER race with publishing into it!
-    let mut enclosing_parents: Vec<(String, PathBuf)> = Vec::new();
-    for protected in protected_user_data {
-        if path_contains_or_equals(&dest, protected) {
-            return Err(InstallerError::PreconditionFailed(format!(
-                "检测到受保护的用户数据目录（{}）与目标安装目录（{}）重合或位于其下，为避免安装或升级清除配置与聊天记录，已拒绝执行。",
-                protected.display(),
-                dest.display()
-            )));
-        }
-        if path_contains_or_equals(protected, &dest) {
-            enclosing_parents.push((normalize_path_key(protected), protected.clone()));
-        }
+    let _parent_locks = lock_publish_parents(
+        shared,
+        &lock,
+        protected_user_data.iter().map(PathBuf::as_path),
+    )?;
+    ensure_directory_publish_ready(&lock, begin_publication)?;
+    if lock
+        .install_state_dir()
+        .join("portable-staging.json")
+        .try_exists()?
+    {
+        begin_publication()?;
+        hooks.legacy_staging.ok_or_else(|| {
+            InstallerError::ManualReviewRequired(
+                "请使用工作台收尾历史便携克隆记录，再继续发布。".into(),
+            )
+        })?(&lock)?;
     }
-    enclosing_parents.sort_by(|a, b| a.0.cmp(&b.0));
-    enclosing_parents.dedup_by(|a, b| a.0 == b.0);
-    let mut _enclosing_parent_locks = Vec::with_capacity(enclosing_parents.len());
-    for (_, parent_dir) in enclosing_parents {
-        _enclosing_parent_locks.push(shared.try_acquire_lock(
-            &parent_dir,
-            flavor_id,
-            tx_id,
-            "portable-zip-publish-parent",
-        )?);
-    }
-
-    // Block on ANY unresolved OR unfinalized terminal WAL transaction (audit/temp/backup sync pending),
-    // and on any genuinely unfinished uninstall transaction (cleaning up a fully finished marker)!
-    let pending = discover_pending_journals_readonly(lock.install_state_dir())?;
-    if let Some(jrn) = pending.iter().find(|j| j.is_blocking()) {
-        return Err(InstallerError::ManualReviewRequired(format!(
-            "目标目录存在尚未完成恢复或收尾的事务 {}（{:?}），请先完成恢复/收尾后再执行安装或更新。",
-            jrn.tx_id, jrn.state
-        )));
-    }
-    if crate::uninstall::has_unfinished_uninstall_tx(lock.install_state_dir(), begin_publication)? {
-        return Err(InstallerError::ManualReviewRequired(
-            "目标目录存在尚未完成的卸载事务，请先完成上次卸载后再执行安装或更新。".into(),
-        ));
-    }
-
     // Prior published files may already require registration and audit.
     if dir_publish_marker(&lock).try_exists()? {
         begin_publication()?;
     }
     // Recover any interrupted prior publish FIRST!
-    if let Some(recovered) = recover_interrupted_dir_publish_under_lock_with_cleanup(
-        shared,
-        &lock,
-        audit_sink,
-        post_publish_cleanup,
-    )? {
+    if let Some(recovered) = recover_dir_publish_with_hooks(shared, &lock, audit_sink, hooks)? {
         if !recovered.rolled_back_to_previous
             && recovered.install_id == install_id
             && recovered
@@ -992,7 +1275,12 @@ pub fn publish_portable_zip_controlled(
 
     begin_publication()?;
     let mut jrn = DirPublishJournal {
-        schema_version: 1,
+        schema_version: 2,
+        publish_kind: Some(if had_previous_install {
+            PublishKind::PortableZipUpgrade
+        } else {
+            PublishKind::PortableZipInstall
+        }),
         tx_id: tx_id.to_string(),
         install_id: install_id.to_string(),
         app_id: app_id.to_string(),
@@ -1015,8 +1303,7 @@ pub fn publish_portable_zip_controlled(
     // Extract safely into `staging_dir` and run optional client-specific validation (which may also
     // return the real detected app version so the audit record never logs a placeholder version).
     if let Err(err) = extract_zip_file_safely(zip_path, &staging_dir, ExtractLimits::default()) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        let _ = fs::remove_file(&marker);
+        discard_stage(&staging_dir, &marker)?;
         return Err(err);
     }
     if let Some(validator) = staging_validator {
@@ -1026,8 +1313,7 @@ pub fn publish_portable_zip_controlled(
             }
             Ok(_) => {}
             Err(err) => {
-                let _ = fs::remove_dir_all(&staging_dir);
-                let _ = fs::remove_file(&marker);
+                discard_stage(&staging_dir, &marker)?;
                 return Err(err);
             }
         }
@@ -1041,6 +1327,33 @@ pub fn publish_portable_zip_controlled(
     jrn.expected_new_fingerprint = Some(new_fp);
     write_atomic_json(&marker, &jrn, &format!("pub-{tx_id}"))?;
 
+    publish_prepared_generation(
+        shared,
+        &lock,
+        jrn,
+        dest_existed_empty,
+        audit_sink,
+        hooks,
+        fault,
+    )
+}
+
+/// Commit a fully validated same-volume staging tree using the same journal and rename protocol
+/// for client clones, ZIP installs and in-place upgrades. The caller retains all guards.
+pub fn publish_prepared_generation(
+    shared: &SharedStateRoot,
+    lock: &TargetLockGuard,
+    mut jrn: DirPublishJournal,
+    dest_existed_empty: bool,
+    audit_sink: &dyn AuditSink,
+    hooks: PublishHooks<'_>,
+    fault: DirPublishFault,
+) -> Result<DirPublishOutcome> {
+    let dest = checked_path(lock.install_root())?;
+    let (staging_dir, old_backup_dir) = validate_journal_paths(lock, &jrn)?;
+    let marker = dir_publish_marker(lock);
+    let tx_id = jrn.tx_id.clone();
+    let had_previous_install = jrn.had_previous_install;
     if fault == DirPublishFault::AfterStagingBeforeSwap {
         return Err(InstallerError::PreconditionFailed(
             "injected fault: AfterStagingBeforeSwap".into(),
@@ -1050,7 +1363,7 @@ pub fn publish_portable_zip_controlled(
     // Two-generation switch: move old aside (if upgrading) -> persist OldMovedAside -> move new in -> persist NewPublished!
     if had_previous_install {
         retry_transient_fs(|| fs::rename(&dest, &old_backup_dir))?;
-        let _ = sync_parent(&dest);
+        sync_parent(&dest)?;
         if fault == DirPublishFault::AfterOldMovedBeforeOldMovedJournal {
             return Err(InstallerError::PreconditionFailed(
                 "injected fault: AfterOldMovedBeforeOldMovedJournal".into(),
@@ -1060,8 +1373,7 @@ pub fn publish_portable_zip_controlled(
         write_atomic_json(&marker, &jrn, &format!("pub-{tx_id}"))?;
     } else if dest_existed_empty {
         if let Err(err) = retry_transient_fs(|| fs::remove_dir(&dest)) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            let _ = fs::remove_file(&marker);
+            discard_stage(&staging_dir, &marker)?;
             return Err(InstallerError::PreconditionFailed(format!(
                 "目标目录在发布前不再为空，已中止覆盖: {err}"
             )));
@@ -1077,21 +1389,25 @@ pub fn publish_portable_zip_controlled(
     if let Err(err) = retry_transient_fs(|| fs::rename(&staging_dir, &dest)) {
         if had_previous_install && old_backup_dir.is_dir() && !dest.exists() {
             if retry_transient_fs(|| fs::rename(&old_backup_dir, &dest)).is_ok() {
-                let _ = sync_parent(&dest);
-                let _ = retry_transient_fs(|| fs::remove_dir_all(&staging_dir));
-                let _ = retry_transient_fs(|| fs::remove_file(&marker));
+                sync_parent(&dest)?;
+                discard_stage(&staging_dir, &marker)?;
             }
         } else if dest_existed_empty && !dest.exists() {
-            let _ = fs::create_dir(&dest);
-            let _ = retry_transient_fs(|| fs::remove_dir_all(&staging_dir));
-            let _ = retry_transient_fs(|| fs::remove_file(&marker));
+            fs::create_dir(&dest)?;
+            discard_stage(&staging_dir, &marker)?;
         } else if !had_previous_install && !dest.exists() {
-            let _ = retry_transient_fs(|| fs::remove_dir_all(&staging_dir));
-            let _ = retry_transient_fs(|| fs::remove_file(&marker));
+            discard_stage(&staging_dir, &marker)?;
         }
         return Err(err.into());
     }
-    let _ = sync_parent(&dest);
+    let parent_sync = if fault == DirPublishFault::NewGenerationParentSyncFailure {
+        Err(std::io::Error::other(
+            "injected publish parent sync failure",
+        ))
+    } else {
+        sync_parent(&dest)
+    };
+    parent_sync?;
 
     if fault == DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal {
         return Err(InstallerError::PreconditionFailed(
@@ -1110,12 +1426,12 @@ pub fn publish_portable_zip_controlled(
 
     finalize_published_generation(
         shared,
-        &lock,
+        lock,
         &marker,
         jrn,
         &old_backup_dir,
         audit_sink,
-        post_publish_cleanup,
+        hooks,
         false,
     )
 }

@@ -10,10 +10,19 @@
 use std::fs::OpenOptions;
 
 use super::*;
+use installer::portable_publish::{
+    publish_prepared_generation, recover_dir_publish_with_hooks, DirPublishFault,
+    DirPublishJournal, DirPublishPhase, PublishHooks, PublishKind, StoreClonePayload,
+    VerifiedStoreCredential,
+};
 use tx_engine::{
     checked_path, create_synced_directories, file_sha256_hex, retry_transient_fs, sync_parent,
     validate_id, write_atomic_json,
 };
+
+/// Original XML, its verified SHA-256, exact bytes and verified publisher, in wire-compatible order.
+pub type VerifiedSourceBlockMap = (String, String, Vec<u8>, String);
+pub type MidCopyHook<'a> = dyn Fn(&Path) -> Result<(), String> + 'a;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortableCopyFault {
@@ -183,18 +192,7 @@ fn registry_lock_path(shared_state: &SharedStateRoot) -> PathBuf {
         .join("registered-installations.lock")
 }
 
-fn is_symlink_or_reparse(path: &Path) -> std::io::Result<bool> {
-    let meta = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        Ok(meta.file_attributes() & 0x400 != 0)
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(meta.file_type().is_symlink())
-    }
-}
+use fs_guard::is_symlink_or_reparse;
 
 fn collect_relative_files(
     base: &Path,
@@ -354,6 +352,14 @@ impl OperationCoordinator {
         &self,
         target: &InstallTargetFiles,
     ) -> Result<(), WorkbenchError> {
+        self.persist_registered_portable_installation_at(target, &chrono::Utc::now().to_rfc3339())
+    }
+
+    fn persist_registered_portable_installation_at(
+        &self,
+        target: &InstallTargetFiles,
+        registered_at: &str,
+    ) -> Result<(), WorkbenchError> {
         create_synced_directories(self.shared_state.base_dir())?;
         let lock_path = registry_lock_path(&self.shared_state);
         let lock_file = OpenOptions::new()
@@ -398,7 +404,7 @@ impl OperationCoordinator {
             install_root: canonical_root,
             primary_asar: canonical_asar,
             exe_path: canonical_exe,
-            registered_at: chrono::Utc::now().to_rfc3339(),
+            registered_at: registered_at.to_owned(),
         });
 
         write_atomic_json(&reg_path, &reg, "reg-portable")?;
@@ -457,7 +463,8 @@ impl OperationCoordinator {
     fn finalize_published_portable(
         &self,
         lock: &TargetLockGuard,
-        marker_path: &Path,
+        legacy_marker: Option<&Path>,
+        recorded_at: &str,
         mut record: PortableStagingRecord,
     ) -> Result<CodexPortableCloneReport, WorkbenchError> {
         let canonical_dest = checked_path(lock.install_root())?;
@@ -519,28 +526,19 @@ impl OperationCoordinator {
             explicit_app_version: None,
         };
 
+        let root_id = lock.root_id();
+        let install_id = format!("codex-portable-{}", &root_id[..12.min(root_id.len())]);
+        installer::verify_managed_install_binding(
+            &self.shared_state,
+            &install_id,
+            "codex",
+            installer::CatalogAppKind::Desktop,
+            installer::InstallerKind::PortableZip,
+            &canonical_dest,
+            None,
+            None,
+        )?;
         if !record.registered {
-            if let Some(ref bm_sha) = record.expected_blockmap_sha256 {
-                electron_state::write_store_provenance(
-                    lock,
-                    &electron_state::StoreProvenanceRecord {
-                        schema_version: 1,
-                        root_id: lock.root_id().to_string(),
-                        app: "codex".into(),
-                        source_root: record.source_root.clone(),
-                        blockmap_sha256: bm_sha.clone(),
-                        verified_publisher: record
-                            .verified_store_publisher
-                            .clone()
-                            .unwrap_or_else(|| "Verified Microsoft Store Publisher".into()),
-                        recorded_at: chrono::Utc::now().to_rfc3339(),
-                    },
-                )?;
-            }
-            self.persist_registered_portable_installation(&portable_target)?;
-            let now = chrono::Utc::now().to_rfc3339();
-            let root_id = lock.root_id();
-            let install_id = format!("codex-portable-{}", &root_id[..12.min(root_id.len())]);
             installer::upsert_managed_install(
                 &self.shared_state,
                 installer::ManagedInstallRecord {
@@ -560,14 +558,36 @@ impl OperationCoordinator {
                         source_path: PathBuf::from(&record.source_root),
                         manifest_sha256: published.asar_sha256.clone(),
                     },
-                    installed_at: now.clone(),
-                    updated_at: now,
+                    installed_at: recorded_at.to_owned(),
+                    updated_at: recorded_at.to_owned(),
                 },
             )?;
+            if let Some(ref bm_sha) = record.expected_blockmap_sha256 {
+                electron_state::write_store_provenance(
+                    lock,
+                    &electron_state::StoreProvenanceRecord {
+                        schema_version: 1,
+                        root_id: lock.root_id().to_string(),
+                        app: "codex".into(),
+                        source_root: record.source_root.clone(),
+                        blockmap_sha256: bm_sha.clone(),
+                        verified_publisher: record
+                            .verified_store_publisher
+                            .clone()
+                            .unwrap_or_else(|| "Verified Microsoft Store Publisher".into()),
+                        recorded_at: recorded_at.to_owned(),
+                    },
+                )?;
+            } else {
+                electron_state::clear_store_provenance_in_state_dir(lock.install_state_dir())?;
+            }
+            self.persist_registered_portable_installation_at(&portable_target, recorded_at)?;
             self.path_guard
                 .register_writable_installation(portable_target)?;
             record.registered = true;
-            write_atomic_json(marker_path, &record, &format!("stage-{}", record.tx_id))?;
+            if let Some(marker) = legacy_marker {
+                write_atomic_json(marker, &record, &record.tx_id)?;
+            }
         } else {
             self.path_guard
                 .register_writable_installation(portable_target)?;
@@ -587,7 +607,7 @@ impl OperationCoordinator {
                 },
             ];
             let audit_rec = AuditRecord {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: recorded_at.to_owned(),
                 app: "codex".into(),
                 action: "codex-portable-clone".into(),
                 root_id: Some(lock.root_id().to_string()),
@@ -604,11 +624,96 @@ impl OperationCoordinator {
             };
             self.audit_store.try_push(audit_rec)?;
             record.audit_committed = true;
-            write_atomic_json(marker_path, &record, &format!("stage-{}", record.tx_id))?;
+            if let Some(marker) = legacy_marker {
+                write_atomic_json(marker, &record, &record.tx_id)?;
+            }
         }
 
-        let _ = retry_transient_fs(|| fs::remove_file(marker_path));
+        if let Some(marker) = legacy_marker {
+            retry_transient_fs(|| fs::remove_file(marker))?;
+            sync_parent(marker)?;
+        }
         Ok(report)
+    }
+
+    pub(super) fn finalize_store_publish(
+        &self,
+        lock: &TargetLockGuard,
+        journal: &DirPublishJournal,
+        payload: &StoreClonePayload,
+    ) -> Result<CodexPortableCloneReport, WorkbenchError> {
+        let expected_id = format!("codex-portable-{}", &lock.root_id()[..12]);
+        if journal.install_id != expected_id || payload.copied_file_count == 0 {
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                "Store 克隆的安装标识或文件计数与已验证的发布记录不一致。",
+            ));
+        }
+        // Reuse exactly the verification and registration rules required by older clones.
+        // Only the directory publisher owns the v2 marker and removes it after this succeeds.
+        self.finalize_published_portable(
+            lock,
+            None,
+            &payload.recorded_at.to_rfc3339(),
+            PortableStagingRecord {
+                schema_version: 1,
+                tx_id: journal.tx_id.clone(),
+                phase: PortableStagingPhase::Published,
+                staging_dir: journal.staging_dir.clone(),
+                dest_root: journal.dest_root.clone(),
+                source_root: payload.source_root.clone(),
+                payload_root: payload.payload_root.clone(),
+                app_version: journal.version.clone(),
+                copied_file_count: payload.copied_file_count,
+                expected_asar_sha256: Some(journal.artifact_sha256.clone()),
+                expected_header_sha256: Some(payload.header_sha256.clone()),
+                expected_exe_sha256: Some(payload.exe_sha256.clone()),
+                expected_unpacked_digest: payload.unpacked_tree_digest.clone(),
+                // The common publisher checks the full fingerprint immediately before this callback.
+                expected_full_tree_digest: None,
+                expected_blockmap_sha256: payload
+                    .verified_credential
+                    .as_ref()
+                    .map(|p| p.blockmap_sha256.clone()),
+                verified_store_publisher: payload
+                    .verified_credential
+                    .as_ref()
+                    .map(|p| p.publisher.clone()),
+                registered: false,
+                audit_committed: false,
+            },
+        )
+    }
+
+    pub(super) fn recover_directory_generation(
+        &self,
+        lock: &TargetLockGuard,
+    ) -> Result<
+        (
+            Option<installer::DirPublishOutcome>,
+            Option<CodexPortableCloneReport>,
+        ),
+        WorkbenchError,
+    > {
+        let report = std::cell::RefCell::new(None);
+        let finish =
+            |lock: &TargetLockGuard, journal: &DirPublishJournal, payload: &StoreClonePayload| {
+                let value = self
+                    .finalize_store_publish(lock, journal, payload)
+                    .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
+                *report.borrow_mut() = Some(value);
+                Ok(())
+            };
+        let outcome = recover_dir_publish_with_hooks(
+            &self.shared_state,
+            lock,
+            &self.audit_store,
+            PublishHooks {
+                store_finalize: Some(&finish),
+                ..Default::default()
+            },
+        )?;
+        Ok((outcome, report.into_inner()))
     }
 
     /// Reconcile any leftover `portable-staging.json` under the held `TargetLockGuard`:
@@ -633,6 +738,12 @@ impl OperationCoordinator {
         })?;
         record.validate_for_recovery()?;
 
+        if checked_path(Path::new(&record.dest_root))? != checked_path(lock.install_root())? {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "历史便携克隆日志指向不同的安装目录。",
+            ));
+        }
         let expected_staging = tx_scoped_sibling_path(lock.install_root(), &record.tx_id, "stage");
         let recorded_staging = checked_path(Path::new(&record.staging_dir))?;
         let expected_checked = checked_path(&expected_staging)?;
@@ -647,7 +758,12 @@ impl OperationCoordinator {
         }
 
         if record.phase == PortableStagingPhase::Published {
-            let report = self.finalize_published_portable(lock, &marker, record)?;
+            let report = self.finalize_published_portable(
+                lock,
+                Some(&marker),
+                &chrono::Utc::now().to_rfc3339(),
+                record,
+            )?;
             return Ok(Some(report));
         }
 
@@ -689,7 +805,12 @@ impl OperationCoordinator {
             }
             record.phase = PortableStagingPhase::Published;
             write_atomic_json(&marker, &record, &format!("stage-{}", record.tx_id))?;
-            let report = self.finalize_published_portable(lock, &marker, record)?;
+            let report = self.finalize_published_portable(
+                lock,
+                Some(&marker),
+                &chrono::Utc::now().to_rfc3339(),
+                record,
+            )?;
             return Ok(Some(report));
         }
 
@@ -713,7 +834,7 @@ impl OperationCoordinator {
     ) -> Result<
         (
             adapter_codex::ValidatedCodexSource,
-            Option<(String, String, Vec<u8>, String)>,
+            Option<VerifiedSourceBlockMap>,
         ),
         WorkbenchError,
     > {
@@ -893,7 +1014,14 @@ impl OperationCoordinator {
             verified_publisher: publisher,
             recorded_at: chrono::Utc::now().to_rfc3339(),
         };
-        phase_guard.transition(OperationPhase::Committing)?;
+        phase_guard.checkpoint()?;
+        // This atomic metadata repair has its own quit guard. The subsequent patch still
+        // needs a cancellable Preparing phase through bundle signing and verification.
+        let _backfill = self.operation_tracker.enter(
+            "codex-provenance-backfill",
+            &lock.owner().tx_id,
+            OperationPhase::Committing,
+        );
         electron_state::write_store_provenance(lock, &record)?;
         Ok(true)
     }
@@ -936,7 +1064,7 @@ impl OperationCoordinator {
         dest_root: &Path,
         probe: &dyn ProcessProbe,
         fault: PortableCopyFault,
-        mid_copy_hook: Option<&dyn Fn(&Path) -> Result<(), String>>,
+        mid_copy_hook: Option<&MidCopyHook<'_>>,
     ) -> Result<CodexPortableCloneReport, WorkbenchError> {
         let detected = self.path_guard.install_root(source_root)?;
         if detected.app != "codex" {
@@ -960,39 +1088,17 @@ impl OperationCoordinator {
             "codex-portable-clone",
         )?;
 
-        // If copying into a subdirectory of `codex_home` (such as `<codex_home>/zh-cn-patched`),
-        // also acquire the parent `codex_home` lock AFTER `dest` (matching fixed child -> parent
-        // lock order) so a concurrent L4 uninstall of `codex_home` can never race with this clone!
-        let _codex_home_parent_lock =
-            if let Some(codex_home) = self.codex_config_path.as_deref().and_then(Path::parent) {
-                if installer::path_contains_or_equals(codex_home, lock.install_root())
-                    && !installer::path_contains_or_equals(lock.install_root(), codex_home)
-                {
-                    Some(self.shared_state.try_acquire_lock(
-                        codex_home,
-                        &self.flavor_id,
-                        &tx_id,
-                        "codex-portable-clone-parent",
-                    )?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-        // 2. Lock-inner checks: pending WAL journals (under Finishing quit guard), running processes, and leftover staging/publish markers.
-        let inspection =
-            self.finalize_terminal_journals_under_lock(&lock, "portable-install-wal-finalize")?;
-        if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                format!(
-                    "目标便携目录存在未完成的历史事务 {}（{:?}），请先恢复或处理后再复制。",
-                    blocking.tx_id, blocking.state
-                ),
-            ));
-        }
+        let _parent_locks = installer::portable_publish::lock_publish_parents(
+            &self.shared_state,
+            &lock,
+            self.codex_config_path.as_deref().and_then(Path::parent),
+        )?;
+        self.finalize_terminal_journals_under_lock(&lock, "portable-install-wal-finalize")?;
+        installer::portable_publish::ensure_directory_publish_ready(&lock, &|| {
+            phase_guard
+                .transition(OperationPhase::Committing)
+                .map_err(|_| installer::InstallerError::Cancelled)
+        })?;
 
         let proc_report_src =
             check_app_processes_for_target_with_probe("codex", Some(&detected.path), None, probe);
@@ -1011,6 +1117,16 @@ impl OperationCoordinator {
 
         // If a prior attempt already published `dest_root` and crashed before registration/audit,
         // finish that exact publish idempotently instead of failing with "non-empty directory"!
+        if lock
+            .install_state_dir()
+            .join("dir-publish.json")
+            .try_exists()?
+        {
+            phase_guard.transition(OperationPhase::Committing)?;
+            if let (_, Some(report)) = self.recover_directory_generation(&lock)? {
+                return Ok(report);
+            }
+        }
         if staging_marker_path(&lock).try_exists()? {
             phase_guard.transition(OperationPhase::Committing)?;
             if let Some(finalized) = self.reconcile_existing_portable_staging(&lock)? {
@@ -1069,34 +1185,53 @@ impl OperationCoordinator {
             create_synced_directories(dest_parent)?;
         }
         let canonical_dest = checked_path(&canonical_dest)?;
-        let staging_dir = tx_scoped_sibling_path(&canonical_dest, &tx_id, "stage");
-        let marker_path = staging_marker_path(&lock);
-        let mut staging_record = PortableStagingRecord {
-            schema_version: 1,
-            tx_id: tx_id.clone(),
-            phase: PortableStagingPhase::Staging,
-            staging_dir: staging_dir.display().to_string(),
-            dest_root: canonical_dest.display().to_string(),
+        let staging_dir = tx_scoped_sibling_path(&canonical_dest, &tx_id, "new");
+        let marker_path = lock.install_state_dir().join("dir-publish.json");
+        let expected_digest = validated_source.expected_digest();
+        let payload = StoreClonePayload {
+            recorded_at: chrono::Utc::now(),
             source_root: detected.path.display().to_string(),
             payload_root: canonical_payload.display().to_string(),
-            app_version: validated_source.app_version.clone(),
+            header_sha256: expected_digest.asar_header_sha256.clone(),
+            exe_sha256: expected_digest.exe_sha256.clone(),
+            unpacked_tree_digest: expected_digest.unpacked_tree_digest.clone(),
             copied_file_count: 0,
-            expected_asar_sha256: None,
-            expected_header_sha256: None,
-            expected_exe_sha256: None,
-            expected_unpacked_digest: None,
-            expected_full_tree_digest: None,
-            expected_blockmap_sha256: verified_store_blockmap
+            verified_credential: verified_store_blockmap
                 .as_ref()
-                .map(|(_, sha, _, _)| sha.clone()),
-            verified_store_publisher: verified_store_blockmap
-                .as_ref()
-                .map(|(_, _, _, pub_name)| pub_name.clone()),
-            registered: false,
+                .map(|(_, sha, _, publisher)| VerifiedStoreCredential {
+                    blockmap_sha256: sha.clone(),
+                    publisher: publisher.clone(),
+                }),
+        };
+        let mut journal = DirPublishJournal {
+            schema_version: 2,
+            publish_kind: Some(PublishKind::StoreClone {
+                provenance_payload: payload,
+            }),
+            tx_id: tx_id.clone(),
+            install_id: format!("codex-portable-{}", &lock.root_id()[..12]),
+            app_id: "codex".into(),
+            version: validated_source.app_version.clone(),
+            artifact_sha256: expected_digest.asar_sha256.clone(),
+            provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                source_path: detected.path.clone(),
+                manifest_sha256: expected_digest.asar_sha256.clone(),
+            },
+            phase: DirPublishPhase::Staging,
+            dest_root: canonical_dest.display().to_string(),
+            staging_dir: staging_dir.display().to_string(),
+            old_backup_dir: tx_scoped_sibling_path(&canonical_dest, &tx_id, "old")
+                .display()
+                .to_string(),
+            had_previous_install: false,
+            previous_old_fingerprint: None,
+            expected_new_fingerprint: None,
+            record_persisted: false,
             audit_committed: false,
+            preserved_user_files_dir: None,
         };
         phase_guard.transition(OperationPhase::Committing)?;
-        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))?;
+        write_atomic_json(&marker_path, &journal, &tx_id)?;
 
         if let Err(err) = fs::create_dir(&staging_dir) {
             cleanup_owned_staging(&staging_dir, &marker_path);
@@ -1118,7 +1253,6 @@ impl OperationCoordinator {
                 }
             };
 
-        let expected_digest = validated_source.expected_digest();
         let copy_and_verify: Result<
             (usize, adapter_codex::VerifiedCodexDestination, String),
             WorkbenchError,
@@ -1200,14 +1334,11 @@ impl OperationCoordinator {
             // ONLY when the source passed official Windows Store verification, preserve the exact
             // verified `AppxBlockMap.xml` bytes (bound by `expected_blockmap_sha256` -> `store-provenance.json`)
             // so Store-resigned unpacked PE binaries remain cryptographically verifiable after cloning.
-            let mut copied_blockmap = false;
-            if let Some((ref bm_xml, _, ref bm_bytes, _)) = verified_store_blockmap {
+            if let Some((_, _, ref bm_bytes, _)) = verified_store_blockmap {
                 let dst_blockmap = staging_dir.join("AppxBlockMap.xml");
                 if !dst_blockmap.exists() {
                     tx_engine::write_synced_bytes(&dst_blockmap, bm_bytes)?;
-                    copied_blockmap = true;
                 }
-                let _ = bm_xml;
             }
 
             let trusted_stage_bm = verified_store_blockmap
@@ -1225,41 +1356,8 @@ impl OperationCoordinator {
                 },
             )?;
 
-            // Persist authoritative `cca-owned-files.txt` manifest so subsequent upgrades of
-            // this cloned portable copy preserve any user-added files automatically.
-            let mut owned_rels: Vec<String> = pre_copy_hashes
-                .keys()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .filter(|rel| !rel.eq_ignore_ascii_case(installer::OWNED_FILES_MANIFEST_NAME))
-                .collect();
-            if copied_blockmap {
-                owned_rels.push("AppxBlockMap.xml".to_string());
-            }
-            owned_rels.push(installer::OWNED_FILES_MANIFEST_NAME.to_string());
-            owned_rels.sort();
-            owned_rels.dedup();
-            let mut manifest_body = owned_rels.join("\n");
-            manifest_body.push('\n');
-            let manifest_path = staging_dir.join(installer::OWNED_FILES_MANIFEST_NAME);
-            if fs::symlink_metadata(&manifest_path).is_ok()
-                && (is_symlink_or_reparse(&manifest_path)? || manifest_path.is_dir())
-            {
-                return Err(WorkbenchError::new(
-                    ErrorCode::PreconditionFailed,
-                    format!(
-                        "暂存目录中已存在不安全的 {}: {}",
-                        installer::OWNED_FILES_MANIFEST_NAME,
-                        manifest_path.display()
-                    ),
-                ));
-            }
-            let manifest_tmp = tx_scoped_sibling_path(&manifest_path, &tx_id, "owned.tmp");
-            if fs::symlink_metadata(&manifest_tmp).is_ok() {
-                let _ = retry_transient_fs(|| fs::remove_file(&manifest_tmp));
-            }
-            tx_engine::write_synced_bytes(&manifest_tmp, manifest_body.as_bytes())?;
-            tx_engine::atomic_replace_file_with_tx_id(&manifest_tmp, &manifest_path, &tx_id)?;
-            let (_, published_tree_digest) = compute_full_tree_snapshot(&staging_dir)?;
+            installer::portable_publish::write_owned_files_manifest(&staging_dir)?;
+            let published_tree_digest = installer::compute_dir_tree_fingerprint(&staging_dir)?;
             Ok((pre_copy_hashes.len(), verified, published_tree_digest))
         })();
 
@@ -1271,65 +1369,48 @@ impl OperationCoordinator {
             }
         };
 
-        // Persist expected hashes BEFORE rename so even a crash immediately after rename
-        // (before flipping phase to Published) can be deterministically recognized and finalized.
-        staging_record.copied_file_count = copied_file_count;
-        staging_record.expected_asar_sha256 = Some(expected_digest.asar_sha256.clone());
-        staging_record.expected_header_sha256 = Some(expected_digest.asar_header_sha256.clone());
-        staging_record.expected_exe_sha256 = Some(expected_digest.exe_sha256.clone());
-        staging_record.expected_unpacked_digest = expected_digest.unpacked_tree_digest.clone();
-        staging_record.expected_full_tree_digest = Some(published_tree_digest);
-        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))?;
-
-        if fault == PortableCopyFault::AfterStagingBeforePublish {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "injected fault: AfterStagingBeforePublish",
-            ));
+        if let Some(PublishKind::StoreClone { provenance_payload }) = &mut journal.publish_kind {
+            provenance_payload.copied_file_count = copied_file_count;
         }
+        journal.expected_new_fingerprint = Some(published_tree_digest);
+        write_atomic_json(&marker_path, &journal, &tx_id)?;
 
-        // 5. Atomically publish verified staging directory into `canonical_dest` while still holding lock.
-        if dest_existed_empty {
-            if let Err(err) = retry_transient_fs(|| fs::remove_dir(&canonical_dest)) {
-                cleanup_owned_staging(&staging_dir, &marker_path);
-                return Err(WorkbenchError::new(
-                    ErrorCode::PreconditionFailed,
-                    format!("目标便携目录在发布前不再为空，已中止覆盖: {err}"),
-                ));
+        let directory_fault = match fault {
+            PortableCopyFault::None => DirPublishFault::None,
+            PortableCopyFault::AfterStagingBeforePublish => DirPublishFault::AfterStagingBeforeSwap,
+            PortableCopyFault::AfterRenameBeforePublishedMarker => {
+                DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal
             }
-        }
-        if let Err(err) = retry_transient_fs(|| fs::rename(&staging_dir, &canonical_dest)) {
-            if dest_existed_empty {
-                let _ = fs::create_dir(&canonical_dest);
+            PortableCopyFault::AfterPublishBeforeAudit => {
+                DirPublishFault::AfterNewPublishedBeforeAudit
             }
-            cleanup_owned_staging(&staging_dir, &marker_path);
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                format!("发布便携副本目录失败: {err}"),
-            ));
-        }
-        let _ = sync_parent(&canonical_dest);
-
-        if fault == PortableCopyFault::AfterRenameBeforePublishedMarker {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "injected fault: AfterRenameBeforePublishedMarker",
-            ));
-        }
-
-        // Mark durable `Published` phase BEFORE registration and audit; marker is only deleted
-        // AFTER both persistent registration and idempotent audit succeed.
-        staging_record.phase = PortableStagingPhase::Published;
-        write_atomic_json(&marker_path, &staging_record, &format!("stage-{tx_id}"))?;
-
-        if fault == PortableCopyFault::AfterPublishBeforeAudit {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "injected fault: AfterPublishBeforeAudit",
-            ));
-        }
-
-        phase_guard.transition(OperationPhase::Finishing)?;
-        self.finalize_published_portable(&lock, &marker_path, staging_record)
+        };
+        let report = std::cell::RefCell::new(None);
+        let finish =
+            |lk: &TargetLockGuard, jrn: &DirPublishJournal, payload: &StoreClonePayload| {
+                phase_guard
+                    .transition(OperationPhase::Finishing)
+                    .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
+                let value = self
+                    .finalize_store_publish(lk, jrn, payload)
+                    .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
+                *report.borrow_mut() = Some(value);
+                Ok(())
+            };
+        publish_prepared_generation(
+            &self.shared_state,
+            &lock,
+            journal,
+            dest_existed_empty,
+            &self.audit_store,
+            PublishHooks {
+                store_finalize: Some(&finish),
+                ..Default::default()
+            },
+            directory_fault,
+        )?;
+        report
+            .into_inner()
+            .ok_or_else(|| WorkbenchError::precondition("发布完成后缺少便携副本校验报告"))
     }
 }

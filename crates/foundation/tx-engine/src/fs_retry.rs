@@ -148,10 +148,26 @@ mod win32_atomic {
         ) -> i32;
     }
 
-    fn to_wide_null(path: &Path) -> Vec<u16> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // Win32 APIs otherwise impose MAX_PATH even when Rust's filesystem APIs accept the
+    // same path. Canonicalize the existing parent, without probing the destination file.
+    fn to_wide_null(path: &Path) -> io::Result<Vec<u16>> {
+        let absolute = std::path::absolute(path)?;
+        let parent = absolute
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no parent"))?;
+        let name = absolute
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?;
+        let full = parent.canonicalize()?.join(name);
+        let mut wide: Vec<_> = full.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NUL in file path",
+            ));
+        }
         wide.push(0);
-        wide
+        Ok(wide)
     }
 
     /// Single-call atomic replacement on Windows NTFS without ever creating a gap where
@@ -159,32 +175,34 @@ mod win32_atomic {
     /// - When `dst` exists: calls `ReplaceFileW` (single kernel replacement preserving ACLs & metadata).
     /// - When the target is missing: publish without replacing a concurrent creator.
     pub fn atomic_replace(src_tmp: &Path, dst: &Path) -> io::Result<()> {
-        let src_w = to_wide_null(src_tmp);
-        let dst_w = to_wide_null(dst);
+        let src_w = to_wide_null(src_tmp)?;
+        let dst_w = to_wide_null(dst)?;
 
-        if dst.exists() {
-            // SAFETY: Both pointers are valid null-terminated UTF-16 buffers living across the call.
-            let ok = unsafe {
-                ReplaceFileW(
-                    dst_w.as_ptr(),
-                    src_w.as_ptr(),
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok != 0 {
-                return Ok(());
-            }
-            return Err(io::Error::last_os_error());
+        // SAFETY: Both pointers are valid NUL-terminated UTF-16 buffers.
+        let ok = unsafe {
+            ReplaceFileW(
+                dst_w.as_ptr(),
+                src_w.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        if error.raw_os_error() != Some(ERROR_FILE_NOT_FOUND) {
+            return Err(error);
         }
         move_new(src_tmp, dst)
     }
 
     pub fn move_new(src_tmp: &Path, dst: &Path) -> io::Result<()> {
-        let src_w = to_wide_null(src_tmp);
-        let dst_w = to_wide_null(dst);
+        let src_w = to_wide_null(src_tmp)?;
+        let dst_w = to_wide_null(dst)?;
         // SAFETY: Both pointers are valid null-terminated UTF-16 buffers living across the call.
         let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
         if ok != 0 {
@@ -291,6 +309,28 @@ mod tests {
             0o751
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_windows_targets_use_the_same_create_and_replace_protocol() {
+        let base = std::env::temp_dir().join(crate::next_tx_id("cca-replace"));
+        let mut dir = base.clone();
+        while dir.as_os_str().len() < 280 {
+            dir.push("application-directory")
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("file");
+        for bytes in [b"first".as_slice(), b"second".as_slice()] {
+            let stage = dir.join("candidate");
+            write_synced_bytes(&stage, bytes).unwrap();
+            atomic_replace_file_with_tx_id(&stage, &target, "test").unwrap();
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+        }
+        let missing = dir.join("missing");
+        assert!(atomic_replace_file_with_tx_id(&missing, &target, "test").is_err());
+        assert_eq!(fs::read(target).unwrap(), b"second");
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use tx_engine::AuditRecord;
 
 use crate::config_health::{
-    inspect_config_health_with_preloaded_tail, read_bounded_audit_tail_bytes, BoundedAuditTail,
-    ConfigHealthReport, ConfigHealthStatus,
+    inspect_config_health_with_preloaded_tail, BoundedAuditTail, ConfigHealthReport,
+    ConfigHealthStatus,
 };
 use crate::coordinator::OperationCoordinator;
 use crate::operation_guard::ActiveOperationSnapshot;
@@ -31,6 +31,8 @@ const MAX_DIAGNOSTIC_ROOTS: usize = 32;
 const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "scan",
     "backup",
+    "backup_gc_planned",
+    "backup_gc",
     "localize",
     "restore",
     "portable-clone",
@@ -270,8 +272,7 @@ fn summarize_health_for_diagnostics(report: &ConfigHealthReport) -> Vec<Diagnost
 /// Assemble a strictly privacy-safe, read-only diagnostic snapshot containing zero raw paths,
 /// zero usernames, zero API keys, and zero user chat content.
 pub fn collect_diagnostics(coordinator: &OperationCoordinator) -> DiagnosticReport {
-    let preloaded_tail =
-        read_bounded_audit_tail_bytes(coordinator.audit_store.log_path(), MAX_AUDIT_TAIL_BYTES);
+    let preloaded_tail = coordinator.audit_store.tail_bytes(MAX_AUDIT_TAIL_BYTES);
     let health = inspect_config_health_with_preloaded_tail(coordinator, Some(&preloaded_tail));
 
     let mut scanned_roots = Vec::new();

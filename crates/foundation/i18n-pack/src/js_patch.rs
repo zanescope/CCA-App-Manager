@@ -50,18 +50,12 @@ impl JsLiteralPatchStats {
     }
 }
 
+pub type SkipLiteral<'a> = dyn Fn(&str, &str) -> bool + 'a;
+
+#[derive(Default)]
 pub struct JsPatchOptions<'a> {
     pub extra_structural_props: &'a [&'a str],
-    pub extra_skip_literal: Option<&'a dyn Fn(&str, &str) -> bool>,
-}
-
-impl<'a> Default for JsPatchOptions<'a> {
-    fn default() -> Self {
-        Self {
-            extra_structural_props: &[],
-            extra_skip_literal: None,
-        }
-    }
+    pub extra_skip_literal: Option<&'a SkipLiteral<'a>>,
 }
 
 fn is_pure_lowercase_identifier(s: &str) -> bool {
@@ -2091,6 +2085,13 @@ enum PendingBuiltinOp {
     },
 }
 
+type BoundBuiltinFn = (
+    StaticBuiltinFn,
+    Option<usize>,
+    Vec<(usize, bool)>,
+    Vec<Option<String>>,
+);
+
 /// Whole-module forward points-to + backward key-taint analyzer.
 ///
 /// Tracks string values flowing through object properties (e.g. `const cfg = { label: "Quit Codex" };
@@ -2151,15 +2152,7 @@ struct KeyTaintAnalyzer {
     static_global_allocs: HashMap<StaticGlobalObj, usize>,
     builtin_fn_allocs: HashMap<StaticBuiltinFn, usize>,
     static_builtin_fns: HashMap<usize, StaticBuiltinFn>,
-    bound_builtin_fns: HashMap<
-        usize,
-        (
-            StaticBuiltinFn,
-            Option<usize>,
-            Vec<(usize, bool)>,
-            Vec<Option<String>>,
-        ),
-    >,
+    bound_builtin_fns: HashMap<usize, BoundBuiltinFn>,
     fn_proto_call_alloc: usize,
     fn_proto_apply_alloc: usize,
     fn_proto_bind_alloc: usize,
@@ -2512,9 +2505,9 @@ impl KeyTaintAnalyzer {
                     if let Some(&node) = self.envs[cur].vars.get(name) {
                         return self.const_strings.get(&node).and_then(|opt| opt.clone());
                     }
-                    match self.envs[cur].parent {
-                        Some(p) => cur = p,
-                        None => return None,
+                    {
+                        let p = self.envs[cur].parent?;
+                        cur = p
                     }
                 }
             }
@@ -9028,10 +9021,8 @@ impl<'s, 'a> EnableI18nGateVisitor<'s, 'a> {
                 let name = id.name.as_str();
                 if name == "require" {
                     ctx.current_dir.clone()
-                } else if let Some(dir) = self.lookup_custom_require_dir(name) {
-                    dir
                 } else {
-                    return None;
+                    self.lookup_custom_require_dir(name)?
                 }
             }
             Expression::StaticMemberExpression(m)
@@ -11614,36 +11605,32 @@ impl<'s, 'a> EnableI18nGateVisitor<'s, 'a> {
                     }
                 }
             }
-            Statement::ExportAllDeclaration(exp) => {
-                if self.collect_pass {
-                    if let (Some(ctx), Some(spec)) = (self.archive_ctx, exp.source.value.as_str()) {
-                        if let ResolveOutcome::Found(target) =
-                            ctx.index.resolve_specifier(&ctx.current_dir, spec, true)
-                        {
-                            self.note_imported_target(&target);
-                            if let Some(src_exp) = ctx.module_exports.get(&target) {
-                                if let Some(alias) = &exp.exported {
-                                    let name = alias.name().as_str();
-                                    if src_exp.cjs_or_default_receiver != GateReceiverKind::Unknown
-                                    {
-                                        self.exported.named_receivers.insert(
-                                            name.to_owned(),
-                                            src_exp.cjs_or_default_receiver,
-                                        );
-                                    }
-                                } else {
-                                    for (k, &v) in &src_exp.named_receivers {
-                                        self.exported.named_receivers.insert(k.clone(), v);
-                                    }
-                                    for (k, &v) in &src_exp.named_callables {
-                                        self.exported.named_callables.insert(k.clone(), v);
-                                    }
-                                    for (k, &v) in &src_exp.named_classes {
-                                        self.exported.named_classes.insert(k.clone(), v);
-                                    }
-                                    for (k, &v) in &src_exp.named_factories {
-                                        self.exported.named_factories.insert(k.clone(), v);
-                                    }
+            Statement::ExportAllDeclaration(exp) if self.collect_pass => {
+                if let (Some(ctx), Some(spec)) = (self.archive_ctx, exp.source.value.as_str()) {
+                    if let ResolveOutcome::Found(target) =
+                        ctx.index.resolve_specifier(&ctx.current_dir, spec, true)
+                    {
+                        self.note_imported_target(&target);
+                        if let Some(src_exp) = ctx.module_exports.get(&target) {
+                            if let Some(alias) = &exp.exported {
+                                let name = alias.name().as_str();
+                                if src_exp.cjs_or_default_receiver != GateReceiverKind::Unknown {
+                                    self.exported
+                                        .named_receivers
+                                        .insert(name.to_owned(), src_exp.cjs_or_default_receiver);
+                                }
+                            } else {
+                                for (k, &v) in &src_exp.named_receivers {
+                                    self.exported.named_receivers.insert(k.clone(), v);
+                                }
+                                for (k, &v) in &src_exp.named_callables {
+                                    self.exported.named_callables.insert(k.clone(), v);
+                                }
+                                for (k, &v) in &src_exp.named_classes {
+                                    self.exported.named_classes.insert(k.clone(), v);
+                                }
+                                for (k, &v) in &src_exp.named_factories {
+                                    self.exported.named_factories.insert(k.clone(), v);
                                 }
                             }
                         }

@@ -137,6 +137,8 @@ pub struct BackupSetManifest {
 #[serde(rename_all = "camelCase")]
 struct ActiveBackupPointer {
     pub active_backup_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_backup_id: Option<String>,
     pub updated_at: String,
 }
 
@@ -304,7 +306,7 @@ fn relative_posix(root: &Path, path: &Path) -> Result<String> {
         .replace('\\', "/"))
 }
 
-fn reject_linked_members(base: &Path, path: &Path) -> Result<()> {
+pub(crate) fn reject_linked_members(base: &Path, path: &Path) -> Result<()> {
     if !path.starts_with(base) {
         return Err(InstallStateError::UnsafePath(path.display().to_string()));
     }
@@ -324,8 +326,46 @@ fn active_pointer_path(backups_dir: &Path) -> PathBuf {
     backups_dir.join("active.json")
 }
 
-fn backup_manifest_path(backups_dir: &Path, backup_id: &str) -> PathBuf {
+pub(crate) fn backup_manifest_path(backups_dir: &Path, backup_id: &str) -> PathBuf {
     backups_dir.join(backup_id).join("backup-manifest.json")
+}
+
+// New pointers remember the actual predecessor independently of wall-clock changes.
+// Finish the old archive flag if a crash occurred immediately after the pointer swap.
+pub(crate) fn complete_archive_pointer(
+    backups_dir: &Path,
+    active: &BackupSetManifest,
+) -> Result<Option<String>> {
+    let ptr_path = active_pointer_path(backups_dir);
+    reject_linked_members(backups_dir, &ptr_path)?;
+    let ptr: ActiveBackupPointer = serde_json::from_slice(&fs::read(ptr_path)?)?;
+    if ptr.active_backup_id != active.backup_id {
+        return Err(InstallStateError::IncompatibleBackup(
+            "active pointer changed".into(),
+        ));
+    }
+    let Some(previous) = ptr.previous_backup_id else {
+        return Ok(None);
+    };
+    tx_engine::validate_id(&previous)?;
+    let path = backup_manifest_path(backups_dir, &previous);
+    reject_linked_members(backups_dir, &path)?;
+    let mut manifest: BackupSetManifest = serde_json::from_slice(&fs::read(&path)?)?;
+    if manifest.schema_version != 1
+        || manifest.root_id != active.root_id
+        || manifest.app != active.app
+        || manifest.backup_id != previous
+        || previous == active.backup_id
+    {
+        return Err(InstallStateError::IncompatibleBackup(
+            "previous archive identity mismatch".into(),
+        ));
+    }
+    if !manifest.archived {
+        manifest.archived = true;
+        write_atomic_json(&path, &manifest, "archive-predecessor")?;
+    }
+    Ok(Some(previous))
 }
 
 pub fn backup_stored_file_path(
@@ -365,7 +405,8 @@ pub fn load_active_backup(backups_dir: &Path) -> Result<Option<BackupSetManifest
         if !matches!(
             file.role.as_str(),
             "primary_asar" | "secondary_asar" | "exe" | "info_plist" | "electron_framework"
-        ) || !roles.insert(&file.role)
+        ) && !crate::bundle_signing::matches_signing_role(&file.role, &file.relative_path)
+            || !roles.insert(&file.role)
             || file.stored_filename != format!("{}.bak", file.role)
         {
             return Err(InstallStateError::IncompatibleBackup(
@@ -456,10 +497,7 @@ pub(crate) fn discover_macos_bundle_sync_targets(
     let active_framework = if fw.try_exists()? {
         reject_linked_members(&bundle_root, &fw)?;
         if fw.is_file() {
-            match read_framework_digests_file(&fw)? {
-                Some(active_digests) => Some((fw, active_digests.len())),
-                None => None,
-            }
+            read_framework_digests_file(&fw)?.map(|active_digests| (fw, active_digests.len()))
         } else {
             None
         }
@@ -958,9 +996,12 @@ fn classify_baseline(
                 "backup belongs to a different installation".into(),
             ));
         }
-        let mut owned_bundle_paths: Vec<(&'static str, PathBuf)> = Vec::new();
-        for role_name in ["info_plist", "electron_framework"] {
-            if let Some(bak_entry) = bak.files.iter().find(|f| f.role == role_name) {
+        let mut owned_bundle_paths = Vec::new();
+        for bak_entry in &bak.files {
+            let role_name = bak_entry.role.as_str();
+            if matches!(role_name, "info_plist" | "electron_framework")
+                || crate::bundle_signing::matches_signing_role(role_name, &bak_entry.relative_path)
+            {
                 let path = target.install_root.join(&bak_entry.relative_path);
                 reject_linked_members(&target.install_root, &path)?;
                 let member_sha = match inspection.digest(&path) {
@@ -973,7 +1014,7 @@ fn classify_baseline(
                             unpacked_tree_digest,
                             current_file_hashes,
                             current_header_hashes,
-                            active_backup,
+                            active_backup: active_backup.clone(),
                             detail: format!("无法读取 macOS 应用包元数据文件 {role_name}: {e}"),
                         });
                     }
@@ -1222,6 +1263,7 @@ pub fn create_versioned_backup_set_with_bundle_sync(
 ) -> Result<BackupSetManifest> {
     let backups_dir = lock.backups_dir();
     tx_engine::validate_id(backup_id)?;
+    crate::bundle_signing::recover_backup_expansion(lock)?;
     verify_macos_bundle_headers(target, &classification.current_header_hashes)?;
     let bundle_targets = discover_macos_bundle_sync_targets(target, bundle_sync)?;
     if let Some(bundle) = &bundle_targets {
@@ -1262,7 +1304,7 @@ pub fn create_versioned_backup_set_with_bundle_sync(
     };
     if allowed_provenance != Some(provenance) {
         return Err(InstallStateError::BaselineBlocked {
-            state: classification.state.clone(),
+            state: classification.state,
             signature_failed: matches!(
                 classification.signature_status,
                 crate::CodeSignatureStatus::VerificationFailed { .. }
@@ -1276,6 +1318,9 @@ pub fn create_versioned_backup_set_with_bundle_sync(
         ));
     }
     let previous = load_active_backup(&backups_dir)?;
+    if let Some(active) = &previous {
+        complete_archive_pointer(&backups_dir, active)?;
+    }
     if previous.is_some() != archive_previous {
         return Err(InstallStateError::IncompatibleBackup(
             "unexpected active backup during creation".into(),
@@ -1366,6 +1411,7 @@ pub fn create_versioned_backup_set_with_bundle_sync(
 
     let ptr = ActiveBackupPointer {
         active_backup_id: backup_id.to_string(),
+        previous_backup_id: previous.as_ref().map(|manifest| manifest.backup_id.clone()),
         updated_at: Utc::now().to_rfc3339(),
     };
     write_atomic_json(
@@ -1410,7 +1456,7 @@ pub fn accept_unverified_version_as_local_baseline_with_bundle_sync(
     let classification = classify_install_baseline(target, &lock.backups_dir(), sig_verifier)?;
     if classification.state != InstallBaselineState::UnverifiedVersionChange {
         return Err(InstallStateError::BaselineBlocked {
-            state: classification.state.clone(),
+            state: classification.state,
             signature_failed: matches!(
                 classification.signature_status,
                 crate::CodeSignatureStatus::VerificationFailed { .. }

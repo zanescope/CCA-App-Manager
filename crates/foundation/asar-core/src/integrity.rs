@@ -242,13 +242,15 @@ pub fn read_macos_plist_bundle_id(bytes: &[u8]) -> Result<Option<String>> {
         .map(str::to_string))
 }
 
+pub type MacIntegrityEntries = BTreeMap<String, (String, String)>;
+
 /// Update one or more `ElectronAsarIntegrity` SHA-256 entries inside either a binary (`bplist00`)
 /// or XML macOS `Info.plist`, preserving the original file encoding and returning both the new
 /// plist bytes and the updated integrity dictionary (ready for `Electron Framework` digest sync).
 pub fn sync_macos_plist_bytes_asar_integrity(
     bytes: &[u8],
     updates: &BTreeMap<String, String>,
-) -> Result<(Vec<u8>, BTreeMap<String, (String, String)>)> {
+) -> Result<(Vec<u8>, MacIntegrityEntries)> {
     if updates.is_empty() {
         let entries = plist_integrity_entries(bytes)?.unwrap_or_default();
         return Ok((bytes.to_vec(), entries));

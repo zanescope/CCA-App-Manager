@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure Codex Desktop & CLI detector, safe enable_i18n/menu patch planner, portable layout validator, and TOML locale editor."
 
 [dependencies]
+fs-guard.workspace = true
 ts-rs.workspace = true
 asar-core = { path = "../../foundation/asar-core" }
 i18n-pack = { path = "../../foundation/i18n-pack" }

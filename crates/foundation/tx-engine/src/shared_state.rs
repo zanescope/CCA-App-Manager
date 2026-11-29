@@ -82,13 +82,7 @@ pub fn checked_path(path: &Path) -> Result<PathBuf> {
     for p in clean.ancestors() {
         match fs::symlink_metadata(p) {
             Ok(meta) => {
-                #[cfg(windows)]
-                let linked = {
-                    use std::os::windows::fs::MetadataExt;
-                    meta.file_attributes() & 0x400 != 0
-                };
-                #[cfg(not(windows))]
-                let linked = meta.file_type().is_symlink();
+                let linked = fs_guard::metadata_is_link(&meta);
                 if linked {
                     return Err(TxError::UnsafePath(format!(
                         "Linked transaction path: {}",

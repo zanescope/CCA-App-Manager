@@ -6,6 +6,7 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod audit_store;
+mod client_adapter;
 pub mod config_health;
 pub mod coordinator;
 pub mod diagnostics;

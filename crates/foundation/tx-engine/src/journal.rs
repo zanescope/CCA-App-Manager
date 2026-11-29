@@ -479,8 +479,8 @@ fn cleanup_tx_temp_artifacts(tx_root: &Path, journal: &TxJournal) -> Result<()> 
     Ok(())
 }
 
-/// Complete idempotent post-terminal finalization (backup-state sync + per-file audit append
-/// + error-propagating temp cleanup) without touching any live target files.
+/// Finalize backup state, per-file audit records, and temporary files without touching live targets.
+///
 /// Safe to call repeatedly across crashes/restarts.
 fn finalize_terminal_journal(
     tx_root: &Path,
@@ -1043,6 +1043,7 @@ pub struct TxRequest<'a> {
     expected_outputs: Option<&'a BTreeMap<String, String>>,
     post_commit_payload: Option<serde_json::Value>,
     post_commit_sync: Option<&'a dyn PostCommitSync>,
+    commit_gate: Option<&'a mut dyn FnMut() -> Result<()>>,
 }
 
 impl<'a> TxRequest<'a> {
@@ -1064,6 +1065,7 @@ impl<'a> TxRequest<'a> {
             expected_outputs: None,
             post_commit_payload: None,
             post_commit_sync: None,
+            commit_gate: None,
         }
     }
 
@@ -1081,6 +1083,11 @@ impl<'a> TxRequest<'a> {
     /// against that digest, including files changed after planning.
     pub fn expected_outputs(mut self, hashes: &'a BTreeMap<String, String>) -> Self {
         self.expected_outputs = Some(hashes);
+        self
+    }
+
+    pub fn before_commit(mut self, gate: &'a mut dyn FnMut() -> Result<()>) -> Self {
+        self.commit_gate = Some(gate);
         self
     }
 
@@ -1116,6 +1123,7 @@ fn execute_request(
         expected_outputs,
         post_commit_payload,
         post_commit_sync,
+        commit_gate,
     } = request;
     if post_commit_payload
         .as_ref()
@@ -1264,6 +1272,21 @@ fn execute_request(
         return Err(TxError::ValidationFailed(
             "injected crash: AfterPreparing".into(),
         ));
+    }
+
+    if let Some(gate) = commit_gate {
+        if let Err(error) = gate() {
+            journal.state = TxState::RolledBack;
+            save_journal(&tx_root, &mut journal)?;
+            finalize_terminal_journal(
+                &tx_root,
+                &mut journal,
+                audit_sink,
+                post_commit_sync,
+                CrashPoint::None,
+            )?;
+            return Err(error);
+        }
     }
 
     // 4. Transition to durable COMMITTING and atomically swap all files.

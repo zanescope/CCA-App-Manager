@@ -724,3 +724,37 @@ test.each(["pending", "verified"])(
     }
   },
 );
+
+test("older refresh cannot republish its inventory, health, audit rows or failure after a newer scan starts", async () => {
+  const h = await mount(useWorkbench, false);
+  const auditRead = deferred(), managed = deferred(), health = deferred(), scanning = deferred(), started = deferred();
+  ipc.listManagedInstallations.mockReturnValueOnce(managed.promise);
+  ipc.getConfigHealth.mockReturnValueOnce(health.promise);
+  ipc.getAuditLogs.mockImplementationOnce(() => { started.resolve(); return auditRead.promise; });
+  const older = await begin(() => h.current.lifecycle.refreshAll());
+  await started.promise;
+  ipc.scanAllApps.mockReturnValueOnce(scanning.promise);
+  const newer = await begin(() => h.current.lifecycle.refreshAll(true));
+  await act(async () => { managed.resolve([{installId: "stale"}]); health.reject(new Error("old health")); auditRead.resolve([{note: "stale"}]); await older.done; });
+  expect(h.current.lifecycle.managedInstalls).toEqual([]);
+  expect(h.current.audit.auditLogs).toEqual([]);
+  expect(h.current.statusMessage).toBeFalsy();
+  expect(h.current.lifecycle.scanning).toBe(true);
+  ipc.getConfigHealth.mockResolvedValue({status:"healthy"});
+  ipc.listManagedInstallations.mockResolvedValue([{installId: "new"}]);
+  await act(async () => { scanning.resolve({os:"latest"}); await newer.done; });
+  expect(h.current.lifecycle.managedInstalls).toEqual([{installId:"new"}]);
+  expect(h.current.lifecycle.configHealth.status).toBe("healthy");
+});
+
+test("notices retain independent errors, prioritize them over warnings, and dismiss only their source", async () => {
+  const h = await mount(useWorkbench, false);
+  ipc.verifyEndpointModels.mockRejectedValueOnce(new Error("verification unavailable"));
+  await act(async () => h.current.verification.handleVerifyModels());
+  const blocked = ipc.listenQuitBlocked.mock.calls[0][0];
+  await act(async () => blocked({decision:"block", reason:"正在提交"}));
+  expect(h.current.notifications.map((n) => n.level)).toEqual(["error","warning"]);
+  const [error] = h.current.notifications;
+  await act(async () => h.current.dismissNotice(error.source, error.message));
+  expect(h.current.notifications.map((n) => n.source)).toEqual(["quit-guard"]);
+});

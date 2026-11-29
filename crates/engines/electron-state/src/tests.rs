@@ -929,3 +929,5 @@ fn cleanup_failure_keeps_temp_cleaned_false_and_retries_after_unlock() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+mod retention_signing;

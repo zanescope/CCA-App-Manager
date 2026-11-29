@@ -348,13 +348,7 @@ impl PathGuard {
     /// inside any read-only detected installation root (such as `WindowsApps` MSIX).
     pub fn validate_writable_destination(&self, target: &Path) -> Result<PathBuf, WorkbenchError> {
         if let Ok(meta) = std::fs::symlink_metadata(target) {
-            #[cfg(windows)]
-            let is_link = {
-                use std::os::windows::fs::MetadataExt;
-                meta.file_attributes() & 0x400 != 0
-            };
-            #[cfg(not(windows))]
-            let is_link = meta.file_type().is_symlink();
+            let is_link = fs_guard::metadata_is_link(&meta);
             if is_link {
                 return Err(WorkbenchError::new(
                     ErrorCode::UnsafePath,

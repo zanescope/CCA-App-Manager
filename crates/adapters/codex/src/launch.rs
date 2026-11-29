@@ -194,32 +194,17 @@ fn has_non_empty_env_override(val: Option<&OsStr>) -> bool {
     val.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
-fn is_symlink_or_reparse(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                meta.file_attributes() & 0x400 != 0
-            }
-            #[cfg(not(windows))]
-            {
-                meta.file_type().is_symlink()
-            }
-        }
-        Err(_) => false,
-    }
-}
+use fs_guard::is_symlink_or_reparse;
 
 fn ensure_contained_non_link(root: &Path, target: &Path, label: &str) -> Result<PathBuf> {
-    if is_symlink_or_reparse(target) {
+    if is_symlink_or_reparse(target).unwrap_or(true) {
         return Err(CodexError::InvalidPortableDestination(format!(
             "便携启动拒绝通过符号链接或重解析点访问{label}: {}",
             target.display()
         )));
     }
     for ancestor in target.ancestors().take_while(|p| p.starts_with(root)) {
-        if is_symlink_or_reparse(ancestor) {
+        if is_symlink_or_reparse(ancestor).unwrap_or(true) {
             return Err(CodexError::InvalidPortableDestination(format!(
                 "便携启动路径中包含符号链接或重解析点（{label}）: {}",
                 ancestor.display()
@@ -246,7 +231,7 @@ pub fn plan_codex_portable_launch(
     user_profile: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<CodexPortableLaunchSpec> {
-    if is_symlink_or_reparse(install_root) {
+    if is_symlink_or_reparse(install_root).unwrap_or(true) {
         return Err(CodexError::InvalidPortableDestination(format!(
             "拒绝启动符号链接或重解析点安装目录: {}",
             install_root.display()

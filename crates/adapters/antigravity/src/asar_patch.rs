@@ -3033,7 +3033,8 @@ console.log("ANTIGRAVITY_BAD_SELECTOR_ISOLATION_OK");
         let cfg_cjs = format!("{start}module.exports={{D,U}};");
         let ec = "import {BrowserWindow} from 'electron';import c from './cfg.cjs';";
 
-        let r8_cases: Vec<(&str, Option<&str>, Vec<(&str, String)>)> = vec![
+        type GraphCase<'a> = (&'a str, Option<&'a str>, Vec<(&'a str, String)>);
+        let r8_cases: Vec<GraphCase<'_>> = vec![
             (
                 "loaded_after_dormant_refuses",
                 None,
@@ -3477,7 +3478,13 @@ console.log("ANTIGRAVITY_BAD_SELECTOR_ISOLATION_OK");
             RefuseMultipleWindows,
         }
 
-        let mut cases: Vec<(&str, bool, ExpectedPreload, Vec<(&'static str, String)>)> = vec![
+        type PreloadCase = (
+            &'static str,
+            bool,
+            ExpectedPreload,
+            Vec<(&'static str, String)>,
+        );
+        let mut cases: Vec<PreloadCase> = vec![
             // Group A: unified module resolver (exports declaration order, root conditions, #imports, self-ref, ESM %20)
             (
                 "conditional_default_first_selects_ui",

@@ -68,22 +68,15 @@ fn scan_target(
     let secondary_path = secondary.filter(|path| *path != primary_path);
     let exe_path = exe.map(PathBuf::from);
     #[cfg(windows)]
-    let exe_path = match (exe_path, app) {
-        (None, "codex" | "claude") => {
-            let binary = if app == "codex" {
-                "Codex.exe"
-            } else {
-                "Claude.exe"
-            };
-            Some(
-                std::path::Path::new(primary_path)
-                    .parent()?
-                    .parent()?
-                    .join(binary),
-            )
-        }
-        (path, _) => path,
-    };
+    let exe_path = exe_path.or_else(|| {
+        let binary = crate::client_adapter::ClientAdapter::find(app)?.fallback_exe?;
+        Some(
+            std::path::Path::new(primary_path)
+                .parent()?
+                .parent()?
+                .join(binary),
+        )
+    });
     Some(InstallTargetFiles {
         app: app.into(),
         install_root: root?.into(),
@@ -226,7 +219,7 @@ fn scan_results(
                 let Ok(raw) = std::fs::read(&marker) else {
                     continue;
                 };
-                let Ok(jrn) = serde_json::from_slice::<installer::DirPublishJournal>(&raw) else {
+                let Ok(jrn) = installer::DirPublishJournal::decode(&raw) else {
                     continue;
                 };
                 if jrn.app_id != "codex" {
@@ -396,7 +389,7 @@ fn scan_results(
         .collect();
     for custom in persisted_codex_targets
         .into_iter()
-        .chain(originally_detected_codex.into_iter())
+        .chain(originally_detected_codex)
     {
         let p = tx_engine::checked_path(&custom.install_root)
             .unwrap_or_else(|_| custom.install_root.clone())

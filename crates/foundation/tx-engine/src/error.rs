@@ -4,6 +4,8 @@
 
 #[derive(Debug, thiserror::Error)]
 pub enum TxError {
+    #[error("{0}")]
+    CommitGate(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("unsafe path: {0}")]
     UnsafePath(String),
     #[error("missing transaction entry: {0}")]

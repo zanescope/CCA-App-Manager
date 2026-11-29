@@ -1,16 +1,20 @@
+import { useFlavor } from "./FlavorContext";
+import { BusyButton } from "../shared/BusyButton";
+
 interface WorkbenchHeaderProps {
   privacyMode: boolean;
   scanning: boolean;
   onTogglePrivacy: () => void;
-  onRescan: () => void;
+  onRescan: () => Promise<void>;
 }
 
 export function WorkbenchHeader({ privacyMode, scanning, onTogglePrivacy, onRescan }: WorkbenchHeaderProps) {
+  const flavor = useFlavor();
   return (
     <header className="topbar">
       <div>
         <h1 className="brand-title">
-          CCA-App-Manager
+          {flavor.displayName}
           <span className="license-pill">AGPL-3.0-only · 开源可审计</span>
         </h1>
         <p className="brand-sub">
@@ -24,9 +28,9 @@ export function WorkbenchHeader({ privacyMode, scanning, onTogglePrivacy, onResc
         >
           {privacyMode ? "隐私模式：已开启" : "隐私模式：已关闭"}
         </button>
-        <button className="btn btn-primary" onClick={onRescan} disabled={scanning}>
+        <BusyButton className="btn btn-primary" busyKey="manual-scan" onAction={onRescan} disabled={scanning}>
           {scanning ? "正在扫描…" : "重新扫描本机"}
-        </button>
+        </BusyButton>
       </div>
     </header>
   );

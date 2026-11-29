@@ -83,8 +83,10 @@ fn open_archive<R: ReaderAt>(
         if locator[4..8] != [0; 4]
             || locator[16..20] != 1u32.to_le_bytes()
             || !footer[4..8]
-                .chunks_exact(2)
-                .all(|field| field == [0, 0] || field == [255, 255])
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|field| *field == [0, 0] || *field == [255, 255])
         {
             return Err(invalid("不支持多卷 ZIP64"));
         }

@@ -28,14 +28,13 @@ use asar_core::AsarPatchSpec;
 use electron_state::{
     accept_unverified_version_as_local_baseline_with_bundle_sync, classify_install_baseline,
     create_versioned_backup_set_with_bundle_sync, discover_pending_journals_readonly,
-    execute_versioned_asar_patch, execute_versioned_asar_patch_with_bundle_sync,
-    execute_versioned_restore, execute_versioned_restore_with_expected_extras, load_active_backup,
-    load_journal_under_lock, recover_journal_under_lock, reread_and_finalize_under_lock,
-    resolve_blocked_journal_manually_under_lock, tx_scoped_sibling_path, AuditFileRecord,
-    AuditRecord, BackupSetManifest, BaselineClassification, BaselineProvenance, CrashPoint,
-    InstallBaselineState, InstallTargetFiles, MacosBundleSyncMode, RecoveryOutcome,
-    SharedStateRoot, SignatureVerifier, StagedFileWrite, TargetLockGuard, TxJournal, TxState,
-    VersionedPatchResult,
+    execute_versioned_asar_patch_with_precommit, execute_versioned_restore_with_precommit,
+    load_active_backup, load_journal_under_lock, recover_journal_under_lock,
+    reread_and_finalize_under_lock, resolve_blocked_journal_manually_under_lock,
+    tx_scoped_sibling_path, AuditFileRecord, AuditRecord, BackupSetManifest,
+    BaselineClassification, BaselineProvenance, CrashPoint, InstallBaselineState,
+    InstallTargetFiles, RecoveryOutcome, SharedStateRoot, SignatureVerifier, StagedFileWrite,
+    TargetLockGuard, TxJournal, TxState, VersionedPatchResult,
 };
 use i18n_pack::{resolve_pack, PackLocale, TargetApp};
 use serde::{Deserialize, Serialize};
@@ -46,9 +45,7 @@ use crate::operation_guard::{
     ActiveOperationSnapshot, OperationPhase, OperationStateTracker, QuitPolicy,
 };
 use crate::path_guard::PathGuard;
-use crate::process_guard::{
-    check_app_processes_for_target_with_probe, check_app_processes_with_probe, ProcessProbe,
-};
+use crate::process_guard::{check_app_processes_for_target_with_probe, ProcessProbe};
 use crate::signature_registry::SignatureVerifierRegistry;
 use crate::{ErrorCode, WorkbenchError};
 
@@ -57,6 +54,7 @@ mod claude;
 mod codex;
 mod installations;
 mod lifecycle;
+mod mutation;
 pub(crate) mod portable;
 mod recovery;
 
@@ -77,13 +75,8 @@ pub use lifecycle::{
 };
 pub use portable::{PortableCopyFault, RegisteredPortableEntry};
 
-pub(super) fn macos_bundle_sync_mode_for(app: &str) -> MacosBundleSyncMode {
-    match app {
-        "antigravity" => MacosBundleSyncMode::PlistOnly,
-        "claude" | "codex" => MacosBundleSyncMode::PlistAndFramework,
-        _ => MacosBundleSyncMode::Disabled,
-    }
-}
+use crate::client_adapter::ClientAdapter;
+use mutation::InstallMutation;
 
 pub(super) struct GuardedTargetLocks {
     pub(super) install: TargetLockGuard,
@@ -115,6 +108,7 @@ pub struct OperationCoordinator {
     pub codex_config_path: Option<PathBuf>,
     pub operation_tracker: OperationStateTracker,
     pub signature_verifiers: SignatureVerifierRegistry,
+    bundle_signer: std::sync::Arc<dyn electron_state::PreCommitBundleSigner>,
     pub(super) scan_digests: electron_state::ScanDigestCache,
 }
 
@@ -133,6 +127,7 @@ impl OperationCoordinator {
             codex_config_path: None,
             operation_tracker: OperationStateTracker::new(),
             signature_verifiers: SignatureVerifierRegistry::conservative(),
+            bundle_signer: std::sync::Arc::new(electron_state::PlatformBundleSigner),
             scan_digests: Default::default(),
         }
     }
@@ -142,6 +137,13 @@ impl OperationCoordinator {
     }
     pub fn with_signature_verifiers(mut self, registry: SignatureVerifierRegistry) -> Self {
         self.signature_verifiers = registry;
+        self
+    }
+    pub fn with_bundle_signer(
+        mut self,
+        signer: std::sync::Arc<dyn electron_state::PreCommitBundleSigner>,
+    ) -> Self {
+        self.bundle_signer = signer;
         self
     }
     pub fn signature_verifier_for(&self, app: &str) -> Box<dyn SignatureVerifier> {

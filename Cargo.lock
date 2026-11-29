@@ -41,6 +41,7 @@ dependencies = [
  "asar-core",
  "chrono",
  "directories",
+ "fs-guard",
  "i18n-pack",
  "regex",
  "serde",
@@ -105,6 +106,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 name = "asar-core"
 version = "0.1.0"
 dependencies = [
+ "fs-guard",
  "memchr",
  "object",
  "plist",
@@ -908,6 +910,7 @@ version = "0.1.0"
 dependencies = [
  "asar-core",
  "chrono",
+ "fs-guard",
  "plist",
  "serde",
  "serde_json",
@@ -1053,6 +1056,10 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "fs-guard"
+version = "0.1.0"
 
 [[package]]
 name = "futures-channel"
@@ -1840,6 +1847,7 @@ dependencies = [
  "crc32fast",
  "directories",
  "flate2",
+ "fs-guard",
  "http-transport",
  "rawzip",
  "rcgen",
@@ -4705,6 +4713,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "directories",
+ "fs-guard",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5448,6 +5457,7 @@ dependencies = [
  "chrono",
  "directories",
  "electron-state",
+ "fs-guard",
  "i18n-pack",
  "installer",
  "libc",

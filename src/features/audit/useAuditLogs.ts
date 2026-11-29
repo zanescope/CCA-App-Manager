@@ -76,6 +76,7 @@ export function useAuditLogs({
   async function refreshAuditLogs(
     overridePrivacyMode?: boolean,
     reportErrorInline: boolean | (() => boolean) = false,
+    isCurrent: () => boolean = () => true,
   ) {
     const reqSeq = ++listRequestSeqRef.current;
     const statusAtStart = getStatusGeneration?.();
@@ -83,7 +84,7 @@ export function useAuditLogs({
     try {
       const records = await getAuditLogs(effectivePrivacy);
       // Discard stale out-of-order responses or non-private responses arriving after privacy mode turned ON!
-      if (reqSeq !== listRequestSeqRef.current) {
+      if (reqSeq !== listRequestSeqRef.current || !isCurrent()) {
         return;
       }
       if (!effectivePrivacy && privacyModeRef.current) {
@@ -94,7 +95,7 @@ export function useAuditLogs({
         clearInlineReadError();
       }
     } catch (err) {
-      if (reqSeq !== listRequestSeqRef.current) {
+      if (reqSeq !== listRequestSeqRef.current || !isCurrent()) {
         return;
       }
       if (reportErrorInline === false) {

@@ -1,0 +1,356 @@
+use super::*;
+
+#[test]
+fn windows_authenticode_pins_both_subject_and_marketplace_issuer() {
+    let pin = OfficialPublisherPin::openai_codex();
+
+    let valid = parse_authenticode_json(
+        r#"{
+          "status":"Valid",
+          "statusMessage":"Signature verified.",
+          "subject":"CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B",
+          "issuer":"CN=Microsoft Marketplace CA G 028, O=Microsoft Corporation, C=US",
+          "thumbprint":"ABCDEF"
+        }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_authenticode_report(&valid, &pin),
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+
+    let wrong_issuer = parse_authenticode_json(
+        r#"{
+          "status":"Valid",
+          "statusMessage":"Signature verified.",
+          "subject":"CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B",
+          "issuer":"CN=Contoso CA, O=Contoso, C=US",
+          "thumbprint":"ABCDEF"
+        }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_authenticode_report(&wrong_issuer, &pin),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+
+    let unsigned = parse_authenticode_json(
+        r#"{"status":"NotSigned","statusMessage":"","subject":"","issuer":"","thumbprint":""}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate_authenticode_report(&unsigned, &pin),
+        CodeSignatureStatus::UnsignedOrUnverified
+    );
+}
+
+#[test]
+fn macos_codesign_gate_blocks_chatgpt_classic_same_team_and_detects_nofile_exhaustion() {
+    let pin = OfficialPublisherPin::openai_codex();
+
+    assert!(matches!(
+        evaluate_macos_codesign_gate(
+            true,
+            "",
+            Some("com.openai.codex"),
+            Some("2DC432GLL2"),
+            true,
+            "",
+            &pin
+        ),
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+
+    // Same OpenAI Team ID `2DC432GLL2`, WRONG product `com.openai.chat` -> REJECTED!
+    let classic = evaluate_macos_codesign_gate(
+        true,
+        "",
+        Some("com.openai.chat"),
+        Some("2DC432GLL2"),
+        true,
+        "",
+        &pin,
+    );
+    match classic {
+        CodeSignatureStatus::VerificationFailed { reason } => {
+            assert!(reason.contains("ChatGPT Classic"), "got: {reason}");
+        }
+        other => panic!("expected VerificationFailed for ChatGPT Classic, got {other:?}"),
+    }
+
+    // Gatekeeper `Too many open files` must NOT report signature rejection.
+    let nofile = evaluate_macos_codesign_gate(
+        true,
+        "",
+        Some("com.openai.codex"),
+        Some("2DC432GLL2"),
+        false,
+        "/Applications/Codex.app: Too many open files",
+        &pin,
+    );
+    match nofile {
+        CodeSignatureStatus::VerificationFailed { reason } => {
+            assert!(reason.contains("打开文件数达到上限"));
+            assert!(reason.contains("并非签名无效"));
+        }
+        other => panic!("expected VerificationFailed with nofile guidance, got {other:?}"),
+    }
+
+    assert_eq!(
+        parse_macos_team_identifier("Authority=Developer ID\nTeamIdentifier=2DC432GLL2\n"),
+        Some("2DC432GLL2".to_string())
+    );
+    assert_eq!(
+        parse_xml_bundle_identifier(
+            "<dict><key>CFBundleIdentifier</key><string>com.openai.codex</string></dict>"
+        ),
+        Some("com.openai.codex".to_string())
+    );
+
+    // Real binary (`bplist00`) Info.plist must ALSO parse cleanly!
+    let mut bplist_bytes = Vec::new();
+    let dict = plist::Dictionary::from_iter([(
+        "CFBundleIdentifier",
+        plist::Value::String("com.openai.codex".into()),
+    )]);
+    plist::Value::Dictionary(dict)
+        .to_writer_binary(&mut bplist_bytes)
+        .unwrap();
+    assert!(bplist_bytes.starts_with(b"bplist"));
+    assert_eq!(
+        parse_plist_bundle_identifier(&bplist_bytes),
+        Some("com.openai.codex".to_string())
+    );
+}
+
+#[test]
+fn windows_authenticode_accepts_official_openai_opco_exe_and_blocks_wrong_product() {
+    let pin = OfficialPublisherPin::openai_codex();
+    let openai_exe = parse_authenticode_json(
+        r#"{
+          "status":"Valid",
+          "statusMessage":"Signature verified.",
+          "subject":"CN=\"OpenAI OpCo, LLC\", O=\"OpenAI OpCo, LLC\", L=San Francisco, S=California, C=US",
+          "issuer":"CN=Microsoft ID Verified CS AOC CA 04, O=Microsoft Corporation, C=US",
+          "thumbprint":"ABCDEF"
+        }"#,
+    )
+    .unwrap();
+
+    let tmp = std::env::temp_dir().join(format!("cca_sig_product_check_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let codex_dir = tmp.join("codex");
+    let chatgpt_dir = tmp.join("chatgpt");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::create_dir_all(&chatgpt_dir).unwrap();
+    std::fs::write(
+        codex_dir.join("AppxManifest.xml"),
+        r#"<Package><Identity Name="OpenAI.Codex" Version="26.1120.5083.0" /></Package>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        chatgpt_dir.join("AppxManifest.xml"),
+        r#"<Package><Identity Name="OpenAI.ChatGPT-Desktop" Version="1.2026.1.0" /></Package>"#,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        evaluate_authenticode_report_with_root(&openai_exe, &pin, Some(&codex_dir)),
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+    assert!(matches!(
+        evaluate_authenticode_report_with_root(&openai_exe, &pin, Some(&chatgpt_dir)),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_authenticode_script_runs_under_constrained_language_mode() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let exe = std::env::current_exe().expect("resolve current test binary");
+    let prod_script = build_windows_authenticode_ps_script(&exe);
+    let wrapped = format!(
+        "$ErrorActionPreference = 'Stop'\n$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\nif ($ExecutionContext.SessionState.LanguageMode -ne 'ConstrainedLanguage') {{ throw 'failed to enter ConstrainedLanguage' }}\n{prod_script}\n"
+    );
+    let out = Command::new(powershell_executable())
+        .args(["-NoProfile", "-NonInteractive", "-Command", &wrapped])
+        .creation_flags(0x0800_0000)
+        .output()
+        .expect("spawn powershell for ConstrainedLanguage test");
+    assert!(
+        out.status.success(),
+        "Authenticode script failed under ConstrainedLanguage: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = parse_authenticode_json(String::from_utf8_lossy(&out.stdout).trim())
+        .expect("parse ConstrainedLanguage Authenticode JSON");
+    assert!(!report.status.is_empty());
+}
+
+#[test]
+fn windows_store_package_provenance_requires_registered_store_root_and_marketplace_catalog() {
+    let pin = OfficialPublisherPin::openai_codex();
+    let pkg_root =
+        Path::new(r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0");
+
+    let valid_probe = parse_windows_store_package_json(
+        r#"{
+          "PackageName":"OpenAI.Codex",
+          "PackagePublisher":"CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B",
+          "InstallLocation":"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0",
+          "SignatureKind":"Store",
+          "PackageStatus":"Ok",
+          "CatStatus":"Valid",
+          "CatSubject":"CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B",
+          "CatIssuer":"CN=Microsoft Marketplace CA G 024, OU=AOC, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+        }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_windows_store_package_provenance(&valid_probe, pkg_root, "OpenAI.Codex", &pin),
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+
+    // 1. Forged/copied directory that is NOT the OS-registered Store InstallLocation MUST fail!
+    let attacker_dir = Path::new(r"C:\Temp\FakeStoreCopy");
+    assert!(matches!(
+        evaluate_windows_store_package_provenance(&valid_probe, attacker_dir, "OpenAI.Codex", &pin),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+
+    // 2. Sideloaded / Developer package (`SignatureKind != Store`) MUST fail!
+    let mut sideloaded = valid_probe.clone();
+    sideloaded.signature_kind = Some("Developer".into());
+    assert!(matches!(
+        evaluate_windows_store_package_provenance(&sideloaded, pkg_root, "OpenAI.Codex", &pin),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+
+    // 3. Invalid or non-Marketplace CodeIntegrity.cat MUST fail!
+    let mut bad_cat = valid_probe.clone();
+    bad_cat.cat_issuer = Some("CN=Rogue CA, O=Untrusted".into());
+    assert!(matches!(
+        evaluate_windows_store_package_provenance(&bad_cat, pkg_root, "OpenAI.Codex", &pin),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+
+    // 4. Unregistered package (`PackageName = null`) stays `UnsignedOrUnverified`.
+    let unregistered = parse_windows_store_package_json(r#"{"PackageName":null}"#).unwrap();
+    assert!(matches!(
+        evaluate_windows_store_package_provenance(&unregistered, pkg_root, "OpenAI.Codex", &pin),
+        CodeSignatureStatus::UnsignedOrUnverified
+    ));
+
+    // 5. OS-registered Store InstallLocation discovery script & parser handle single string,
+    //    array, and empty outputs, and load Appx via explicit system path.
+    let disc_script = build_windows_store_discovery_ps_script("OpenAI.Codex");
+    assert!(
+        disc_script.contains(r"System32\WindowsPowerShell\v1.0\Modules\Appx\Appx.psd1")
+            && !disc_script.contains("Import-Module Appx"),
+        "Store discovery script must use explicit system Appx.psd1 path: {disc_script}"
+    );
+    assert_eq!(
+        parse_windows_store_discovery_json(
+            r#"{"Locations":"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0"}"#
+        )
+        .unwrap(),
+        vec![PathBuf::from(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.5083.0_x64__2p2nqsd0c76g0"
+        )]
+    );
+    assert_eq!(
+        parse_windows_store_discovery_json(
+            r#"{"Locations":["C:\\Program Files\\WindowsApps\\A","C:\\Program Files\\WindowsApps\\B","C:\\Program Files\\WindowsApps\\A"]}"#
+        )
+        .unwrap(),
+        vec![
+            PathBuf::from(r"C:\Program Files\WindowsApps\A"),
+            PathBuf::from(r"C:\Program Files\WindowsApps\B"),
+        ]
+    );
+    assert!(parse_windows_store_discovery_json(r#"{"Locations":[]}"#)
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_store_and_authenticode_scripts_survive_inherited_ps7_module_path() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let exe = std::env::current_exe().expect("resolve current test binary");
+    let store_script =
+        build_windows_store_package_ps_script("OpenAI.Codex", Path::new(r"C:\Fake\Pkg"));
+    assert!(
+        store_script.contains(r"System32\WindowsPowerShell\v1.0\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1"),
+        "Store probe script must load Microsoft.PowerShell.Security via explicit system path: {store_script}"
+    );
+    assert!(
+        store_script.contains(r"System32\WindowsPowerShell\v1.0\Modules\Appx\Appx.psd1"),
+        "Store probe script must load Appx via explicit system path: {store_script}"
+    );
+    assert!(
+        !store_script.contains("Import-Module Microsoft.PowerShell.Security")
+            && !store_script.contains("Import-Module Appx"),
+        "Store probe script must NEVER import modules by bare name: {store_script}"
+    );
+
+    // Simulate an inherited PowerShell 7 `PSModulePath` containing incompatible/corrupt
+    // manifests for BOTH `Microsoft.PowerShell.Security` and `Appx` that would throw
+    // `FormatXmlUpdateException` / load failure if imported by bare name.
+    let tmp = std::env::temp_dir().join(format!(
+        "cca_ps7_modpath_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let fake_sec = tmp.join("Microsoft.PowerShell.Security");
+    let fake_appx = tmp.join("Appx");
+    std::fs::create_dir_all(&fake_sec).unwrap();
+    std::fs::create_dir_all(&fake_appx).unwrap();
+    std::fs::write(
+        fake_sec.join("Microsoft.PowerShell.Security.psd1"),
+        "@{ ModuleVersion = '9.9.9'; FormatsToProcess = @('broken.ps1xml') }",
+    )
+    .unwrap();
+    std::fs::write(fake_sec.join("broken.ps1xml"), "<Configuration><BROKEN").unwrap();
+    std::fs::write(
+        fake_appx.join("Appx.psd1"),
+        "@{ ModuleVersion = '9.9.9'; FormatsToProcess = @('broken.ps1xml') }",
+    )
+    .unwrap();
+    std::fs::write(fake_appx.join("broken.ps1xml"), "<Configuration><BROKEN").unwrap();
+
+    // 1. Even with a poisoned `PSModulePath` explicitly injected into the child process,
+    //    explicit system-path imports of BOTH `Microsoft.PowerShell.Security.psd1` and
+    //    `Appx.psd1` plus Authenticode probing MUST succeed cleanly!
+    let auth_script = build_windows_authenticode_ps_script(&exe);
+    let probe_both = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $appxModule = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; \
+         Import-Module $appxModule -ErrorAction Stop; \
+         {auth_script}"
+    );
+    let out = Command::new(powershell_executable())
+        .env("PSModulePath", &tmp)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &probe_both])
+        .creation_flags(0x0800_0000)
+        .output()
+        .expect("spawn powershell with poisoned PSModulePath");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        out.status.success(),
+        "Explicit system module imports must survive poisoned PSModulePath! stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = parse_authenticode_json(String::from_utf8_lossy(&out.stdout).trim())
+        .expect("parse Authenticode JSON under poisoned PSModulePath");
+    assert!(!report.status.is_empty());
+}

@@ -96,6 +96,10 @@ fn io_code(error: &io::Error) -> ErrorCode {
 fn tx_code(error: &tx_engine::TxError) -> ErrorCode {
     use tx_engine::TxError::*;
     match error {
+        CommitGate(error) => error
+            .downcast_ref::<WorkbenchError>()
+            .map(|e| e.code)
+            .unwrap_or(ErrorCode::Unknown),
         UnsafePath(_) => ErrorCode::UnsafePath,
         TargetLocked { .. } => ErrorCode::OperationBusy,
         UnresolvedTransaction { .. } | RecoveryBlockedExternalChange(_) => {
@@ -163,6 +167,11 @@ impl From<installer::InstallerError> for WorkbenchError {
 pub(crate) fn state_code(e: &electron_state::InstallStateError) -> ErrorCode {
     use electron_state::InstallStateError::*;
     match e {
+        CommitGate(error) => error
+            .downcast_ref::<WorkbenchError>()
+            .map(|e| e.code)
+            .unwrap_or(ErrorCode::Unknown),
+        SignatureFailed(_) => ErrorCode::SignatureFailed,
         UnsafePath(_) => ErrorCode::UnsafePath,
         TargetLocked { .. } => ErrorCode::OperationBusy,
         UnresolvedTransaction { .. } | RecoveryBlockedExternalChange(_) => {

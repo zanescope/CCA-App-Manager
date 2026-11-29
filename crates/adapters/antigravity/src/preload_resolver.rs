@@ -21,6 +21,28 @@
 
 use std::collections::{HashMap, HashSet};
 
+type StarExportCandidate = (
+    String,
+    Option<(String, String)>,
+    Option<SlotId>,
+    Option<Val>,
+);
+
+#[derive(Default)]
+struct HoistedReturns {
+    exprs: Vec<(RetExpr, bool)>,
+    slots: Vec<SlotId>,
+    has_complex: bool,
+}
+
+type ReturnAnalysisFrame = (
+    usize,
+    usize,
+    HashMap<SlotId, RetExpr>,
+    Vec<SlotId>,
+    FnRetInfo,
+);
+
 use asar_core::parse_asar_bytes;
 use i18n_pack::js_module_resolver::{
     canonical_module_cache_key_for_format, is_node_builtin_specifier,
@@ -259,12 +281,6 @@ struct FnRetInfo {
     body_evaluated: bool,
 }
 
-impl Default for Val {
-    fn default() -> Self {
-        Self::Absent
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PathLattice {
     Absent,
@@ -298,8 +314,9 @@ enum NativeApi {
     ReadyPromise,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum Val {
+    #[default]
     Absent,
     /// Proven `undefined` (short-circuits `?.` AND triggers default parameter initializers).
     Nullish,
@@ -934,13 +951,7 @@ struct PreloadAnalyzer<'s> {
     generators: Vec<GeneratorInstance>,
     /// Stack of active function bodies being analyzed:
     /// `(start_obj_count, start_slot_count, local_ret_exprs, read_outer_slots, info)`.
-    fn_ret_stack: Vec<(
-        usize,
-        usize,
-        HashMap<SlotId, RetExpr>,
-        Vec<SlotId>,
-        FnRetInfo,
-    )>,
+    fn_ret_stack: Vec<ReturnAnalysisFrame>,
     /// Outer-scope objects that escaped via `return` from a function/arrow (conservatively tainted
     /// if a non-readonly method call or member write later hits an unknown local-rooted receiver).
     escaped_outer_objs: Vec<ObjId>,
@@ -1910,9 +1921,9 @@ impl<'s> PreloadAnalyzer<'s> {
             if let Some(&slot) = self.envs[env.0].bindings.get(name) {
                 return Some(slot);
             }
-            match self.envs[env.0].parent {
-                Some(parent) => env = parent,
-                None => return None,
+            {
+                let parent = self.envs[env.0].parent?;
+                env = parent
             }
         }
     }
@@ -2875,22 +2886,26 @@ impl<'s> PreloadAnalyzer<'s> {
         env: EnvId,
         start_slot_count: usize,
         in_branch: bool,
-        ret_exprs: &mut Vec<(RetExpr, bool)>,
-        ret_slots: &mut Vec<SlotId>,
-        has_complex: &mut bool,
+        returns: &mut HoistedReturns,
     ) {
         self.predeclare_hoisted_local_names(stmts, env);
         for stmt in stmts {
             match stmt {
                 Statement::ReturnStatement(r) => {
                     if let Some(arg) = &r.argument {
-                        let re = self.build_ret_expr(arg, env, start_slot_count, None, ret_slots);
+                        let re = self.build_ret_expr(
+                            arg,
+                            env,
+                            start_slot_count,
+                            None,
+                            &mut returns.slots,
+                        );
                         if matches!(re, RetExpr::Dynamic) {
-                            *has_complex = true;
+                            returns.has_complex = true;
                         }
-                        ret_exprs.push((re, in_branch));
+                        returns.exprs.push((re, in_branch));
                     } else {
-                        ret_exprs.push((RetExpr::Nullish, in_branch));
+                        returns.exprs.push((RetExpr::Nullish, in_branch));
                     }
                 }
                 Statement::BlockStatement(b) => {
@@ -2900,9 +2915,7 @@ impl<'s> PreloadAnalyzer<'s> {
                         child,
                         start_slot_count,
                         in_branch,
-                        ret_exprs,
-                        ret_slots,
-                        has_complex,
+                        returns,
                     );
                 }
                 Statement::IfStatement(ifs) => {
@@ -2911,9 +2924,7 @@ impl<'s> PreloadAnalyzer<'s> {
                         env,
                         start_slot_count,
                         true,
-                        ret_exprs,
-                        ret_slots,
-                        has_complex,
+                        returns,
                     );
                     if let Some(alt) = &ifs.alternate {
                         self.collect_hoisted_return_info(
@@ -2921,9 +2932,7 @@ impl<'s> PreloadAnalyzer<'s> {
                             env,
                             start_slot_count,
                             true,
-                            ret_exprs,
-                            ret_slots,
-                            has_complex,
+                            returns,
                         );
                     }
                 }
@@ -2935,9 +2944,7 @@ impl<'s> PreloadAnalyzer<'s> {
                             child,
                             start_slot_count,
                             true,
-                            ret_exprs,
-                            ret_slots,
-                            has_complex,
+                            returns,
                         );
                     }
                 }
@@ -2958,9 +2965,7 @@ impl<'s> PreloadAnalyzer<'s> {
                         child,
                         start_slot_count,
                         true,
-                        ret_exprs,
-                        ret_slots,
-                        has_complex,
+                        returns,
                     );
                 }
                 Statement::ForInStatement(f) => {
@@ -2980,9 +2985,7 @@ impl<'s> PreloadAnalyzer<'s> {
                         child,
                         start_slot_count,
                         true,
-                        ret_exprs,
-                        ret_slots,
-                        has_complex,
+                        returns,
                     );
                 }
                 Statement::ForOfStatement(f) => {
@@ -3002,9 +3005,7 @@ impl<'s> PreloadAnalyzer<'s> {
                         child,
                         start_slot_count,
                         true,
-                        ret_exprs,
-                        ret_slots,
-                        has_complex,
+                        returns,
                     );
                 }
                 Statement::WhileStatement(w) => self.collect_hoisted_return_info(
@@ -3012,18 +3013,14 @@ impl<'s> PreloadAnalyzer<'s> {
                     env,
                     start_slot_count,
                     true,
-                    ret_exprs,
-                    ret_slots,
-                    has_complex,
+                    returns,
                 ),
                 Statement::DoWhileStatement(w) => self.collect_hoisted_return_info(
                     std::slice::from_ref(&w.body),
                     env,
                     start_slot_count,
                     true,
-                    ret_exprs,
-                    ret_slots,
-                    has_complex,
+                    returns,
                 ),
                 Statement::TryStatement(t) => {
                     let try_env = self.new_child_env(env);
@@ -3032,9 +3029,7 @@ impl<'s> PreloadAnalyzer<'s> {
                         try_env,
                         start_slot_count,
                         true,
-                        ret_exprs,
-                        ret_slots,
-                        has_complex,
+                        returns,
                     );
                     if let Some(h) = &t.handler {
                         let catch_env = self.new_child_env(env);
@@ -3046,9 +3041,7 @@ impl<'s> PreloadAnalyzer<'s> {
                             catch_env,
                             start_slot_count,
                             true,
-                            ret_exprs,
-                            ret_slots,
-                            has_complex,
+                            returns,
                         );
                     }
                     if let Some(fin) = &t.finalizer {
@@ -3058,9 +3051,7 @@ impl<'s> PreloadAnalyzer<'s> {
                             fin_env,
                             start_slot_count,
                             in_branch,
-                            ret_exprs,
-                            ret_slots,
-                            has_complex,
+                            returns,
                         );
                     }
                 }
@@ -3069,9 +3060,7 @@ impl<'s> PreloadAnalyzer<'s> {
                     env,
                     start_slot_count,
                     in_branch,
-                    ret_exprs,
-                    ret_slots,
-                    has_complex,
+                    returns,
                 ),
                 _ => {}
             }
@@ -3091,18 +3080,19 @@ impl<'s> PreloadAnalyzer<'s> {
         if let Some(rest) = &f.params.rest {
             self.predeclare_bindings_in_pattern(&rest.rest.argument, hoist_env);
         }
-        let mut ret_exprs = Vec::new();
-        let mut ret_slots = Vec::new();
-        let mut has_complex = false;
+        let mut returns = HoistedReturns::default();
         self.collect_hoisted_return_info(
             &body.statements,
             hoist_env,
             start_slot_count,
             false,
-            &mut ret_exprs,
-            &mut ret_slots,
-            &mut has_complex,
+            &mut returns,
         );
+        let HoistedReturns {
+            exprs: ret_exprs,
+            slots: ret_slots,
+            has_complex,
+        } = returns;
         for &rs in &ret_slots {
             if !self.returned_slots.contains(&rs) {
                 self.returned_slots.push(rs);
@@ -4185,12 +4175,7 @@ impl<'s> PreloadAnalyzer<'s> {
     fn apply_esm_star_export(&mut self, esm_obj: ObjId, info: &LoadedModuleInfo) {
         // Collect all non-"default" export names from the source module together with their
         // canonical origin `(origin_module_rel, origin_name)` (or `None` if already conflicted).
-        let mut candidates: Vec<(
-            String,
-            Option<(String, String)>,
-            Option<SlotId>,
-            Option<Val>,
-        )> = Vec::new();
+        let mut candidates: Vec<StarExportCandidate> = Vec::new();
         if info.is_esm {
             let src_obj = &self.objects[info.esm_exports_obj.0];
             let mut all_keys: HashSet<String> = src_obj.props.keys().cloned().collect();
@@ -5513,7 +5498,7 @@ impl<'s> PreloadAnalyzer<'s> {
                         }
                     }
                     let start_idx =
-                        matched_idx.or_else(|| if all_prior_const { default_idx } else { None });
+                        matched_idx.or(if all_prior_const { default_idx } else { None });
                     if let Some(si) = start_idx {
                         let mut flow = StmtFlow::default();
                         for case in &sw.cases[si..] {
@@ -5808,16 +5793,16 @@ impl<'s> PreloadAnalyzer<'s> {
                             && (t.handler.is_none() || catch_flow.always_abrupt),
                         always_throws: try_flow.always_throws
                             && (t.handler.is_none() || catch_flow.always_throws),
-                        break_target: if t.handler.is_none() {
-                            try_flow.break_target
-                        } else if try_flow.break_target == catch_flow.break_target {
+                        break_target: if t.handler.is_none()
+                            || try_flow.break_target == catch_flow.break_target
+                        {
                             try_flow.break_target
                         } else {
                             None
                         },
-                        continue_target: if t.handler.is_none() {
-                            try_flow.continue_target
-                        } else if try_flow.continue_target == catch_flow.continue_target {
+                        continue_target: if t.handler.is_none()
+                            || try_flow.continue_target == catch_flow.continue_target
+                        {
                             try_flow.continue_target
                         } else {
                             None
@@ -11827,7 +11812,7 @@ pub(crate) fn resolve_preload_entry(parsed: &asar_core::ParsedAsar) -> Result<(S
         .collect();
     candidates.sort();
 
-    let (declared_main_present, main_entry) = resolve_main_js_entry(&parsed);
+    let (declared_main_present, main_entry) = resolve_main_js_entry(parsed);
 
     let chosen = if let Some((main_rel, main_src)) = main_entry {
         let main_dir = main_rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
@@ -11835,7 +11820,7 @@ pub(crate) fn resolve_preload_entry(parsed: &asar_core::ParsedAsar) -> Result<(S
             &main_rel,
             &main_src,
             main_dir,
-            Some(&parsed),
+            Some(parsed),
         );
         if scan.saw_unresolvable || scan.resolved_targets.len() != 1 {
             if !scan.saw_unresolvable && scan.resolved_targets.is_empty() && candidates.is_empty() {

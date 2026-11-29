@@ -50,6 +50,8 @@ pub fn reread_and_finalize_under_lock(
     lock: &TargetLockGuard,
     audit_sink: &dyn AuditSink,
 ) -> Result<LockInspectionSummary> {
+    crate::bundle_signing::recover_backup_expansion(lock)?;
+    tx_engine::LockedScratch::reclaim_abandoned(lock, "asar-repack")?;
     Ok(tx_engine::reread_and_finalize_under_lock_with_sync(
         lock,
         audit_sink,
@@ -64,6 +66,8 @@ pub fn recover_journal_under_lock(
     audit_sink: &dyn AuditSink,
     path_validator: &dyn Fn(&Path) -> std::result::Result<(), String>,
 ) -> Result<RecoveryOutcome> {
+    crate::bundle_signing::recover_backup_expansion(lock)?;
+    tx_engine::LockedScratch::reclaim_abandoned(lock, "asar-repack")?;
     Ok(tx_engine::recover_journal_under_lock_with_sync(
         lock,
         tx_id,
@@ -253,20 +257,55 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
     sig_verifier: &dyn SignatureVerifier,
     audit_sink: &dyn AuditSink,
 ) -> Result<VersionedPatchResult> {
+    execute_versioned_asar_patch_with_precommit(
+        lock,
+        target,
+        primary_spec,
+        secondary_spec,
+        extra_writes,
+        extra_expected_before,
+        bundle_sync,
+        tx_id,
+        flavor_id,
+        note,
+        sig_verifier,
+        audit_sink,
+        &crate::PlatformBundleSigner,
+        &mut || Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_versioned_asar_patch_with_precommit(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    primary_spec: &AsarPatchSpec,
+    secondary_spec: Option<&AsarPatchSpec>,
+    extra_writes: &[StagedFileWrite],
+    extra_expected_before: Option<&std::collections::BTreeMap<String, Option<String>>>,
+    bundle_sync: MacosBundleSyncMode,
+    tx_id: &str,
+    flavor_id: &str,
+    note: &str,
+    sig_verifier: &dyn SignatureVerifier,
+    audit_sink: &dyn AuditSink,
+    signer: &dyn crate::PreCommitBundleSigner,
+    enter_committing: &mut dyn FnMut() -> tx_engine::Result<()>,
+) -> Result<VersionedPatchResult> {
     validate_start(lock, target, tx_id, extra_writes, audit_sink)?;
     let backups_dir = lock.backups_dir();
     let classification: BaselineClassification =
         classify_install_baseline(target, &backups_dir, sig_verifier)?;
 
+    let requires_signing = crate::bundle_signing::signing_required(target, bundle_sync, signer)?;
     let bundle_targets = discover_macos_bundle_sync_targets(target, bundle_sync)?;
 
-    let mut reused_existing_backup = false;
-    let backup_manifest = match classification.state {
+    let mut backup_manifest = match classification.state {
         InstallBaselineState::UnknownModified
         | InstallBaselineState::UpgradeIncomplete
         | InstallBaselineState::UnverifiedVersionChange => {
             return Err(InstallStateError::BaselineBlocked {
-                state: classification.state.clone(),
+                state: classification.state,
                 signature_failed: matches!(
                     classification.signature_status,
                     crate::CodeSignatureStatus::VerificationFailed { .. }
@@ -297,7 +336,6 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
                         bundle_sync,
                     )?
                 } else {
-                    reused_existing_backup = true;
                     existing.clone()
                 }
             }
@@ -334,7 +372,6 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
                         bundle_sync,
                     )?
                 } else {
-                    reused_existing_backup = true;
                     existing.clone()
                 }
             }
@@ -360,7 +397,6 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
             )?
         }
         InstallBaselineState::PatchedByCca => {
-            reused_existing_backup = true;
             let existing = classification.active_backup.clone().ok_or_else(|| {
                 InstallStateError::MissingBackup("active BackupSet missing for PatchedByCca".into())
             })?;
@@ -369,7 +405,7 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
         }
     };
 
-    let _ = reused_existing_backup;
+    crate::collect_archived_backups(lock, audit_sink)?;
     if let Some(ref bundle) = bundle_targets {
         if !backup_manifest.files.iter().any(|f| f.role == "info_plist") {
             return Err(InstallStateError::IncompatibleBackup(
@@ -522,6 +558,22 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
         crate::baseline::verify_macos_bundle_headers(target, &candidate_headers)?;
     }
 
+    if requires_signing {
+        crate::bundle_signing::prepare_signed_bundle(
+            lock,
+            target,
+            scratch.path(),
+            signer,
+            crate::bundle_signing::BundleCandidates {
+                writes: &mut writes,
+                backup: &mut backup_manifest,
+                sources: &mut expected_sources,
+                outputs: &mut expected_core_patched,
+                headers: &candidate_headers,
+                mode: bundle_sync,
+            },
+        )?;
+    }
     // Compute expected post-commit core file hashes so `BackupSet.last_patched_files` is synced
     // durably inside terminal finalization even if the process crashes right after `COMMITTED`!
 
@@ -544,6 +596,15 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
         }
     }
 
+    for entry in &backup_manifest.files {
+        if crate::bundle_signing::matches_signing_role(&entry.role, &entry.relative_path) {
+            if let Some(original) = classification.current_file_hashes.get(&entry.role) {
+                expected_core_patched
+                    .entry(entry.role.clone())
+                    .or_insert_with(|| original.clone());
+            }
+        }
+    }
     writes.extend(extra_writes.iter().cloned());
 
     if let Some(extras) = extra_expected_before {
@@ -557,6 +618,7 @@ pub fn execute_versioned_asar_patch_with_bundle_sync(
         .note(note)
         .expected_sources(&expected_sources)
         .expected_outputs(&expected_core_patched)
+        .before_commit(enter_committing)
         .post_commit(payload, &ElectronBackupPostCommitSync)
         .execute(lock, audit_sink)?;
 
@@ -606,6 +668,31 @@ pub fn execute_versioned_restore_with_expected_extras(
     flavor_id: &str,
     sig_verifier: &dyn SignatureVerifier,
     audit_sink: &dyn AuditSink,
+) -> Result<TxJournal> {
+    execute_versioned_restore_with_precommit(
+        lock,
+        target,
+        extra_writes,
+        extra_expected_before,
+        tx_id,
+        flavor_id,
+        sig_verifier,
+        audit_sink,
+        &mut || Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_versioned_restore_with_precommit(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    extra_writes: &[StagedFileWrite],
+    extra_expected_before: Option<&std::collections::BTreeMap<String, Option<String>>>,
+    tx_id: &str,
+    flavor_id: &str,
+    sig_verifier: &dyn SignatureVerifier,
+    audit_sink: &dyn AuditSink,
+    enter_committing: &mut dyn FnMut() -> tx_engine::Result<()>,
 ) -> Result<TxJournal> {
     validate_start(lock, target, tx_id, extra_writes, audit_sink)?;
     let (manifest, classification) = verified_restore_basis(lock, target, sig_verifier)?;
@@ -689,6 +776,7 @@ pub fn execute_versioned_restore_with_expected_extras(
     }
 
     let (journal, _) = TxRequest::new(tx_id, &target.app, "restore", flavor_id, &writes)
+        .before_commit(enter_committing)
         .note(&note)
         .expected_sources(&expected_sources)
         .post_commit(serde_json::json!({}), &ElectronBackupPostCommitSync)

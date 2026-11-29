@@ -1,0 +1,350 @@
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticodeProbeOutput {
+    pub status: String,
+    pub status_message: String,
+    pub subject: String,
+    pub issuer: String,
+    pub thumbprint: String,
+}
+
+/// Parse an X.500 / RFC 4514 Distinguished Name respecting quoted values containing commas
+/// (such as `CN="OpenAI OpCo, LLC", O="OpenAI OpCo, LLC", L=San Francisco, S=California, C=US`),
+/// returning normalized lowercase `key=value` components with surrounding quotes stripped.
+pub(super) fn normalized_dn_components(dn: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = dn.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if !in_quotes => {
+                if let Some(escaped) = chars.next() {
+                    cur.push(escaped);
+                }
+            }
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                let item = normalize_dn_pair(&cur);
+                if !item.is_empty() {
+                    parts.push(item);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let item = normalize_dn_pair(&cur);
+    if !item.is_empty() {
+        parts.push(item);
+    }
+    parts
+}
+
+fn normalize_dn_pair(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((k, v)) = trimmed.split_once('=') {
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').trim().to_ascii_lowercase();
+        format!("{key}={val}")
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn matches_windows_profile(
+    subject_norm: &str,
+    subject_parts: &[String],
+    issuer_parts: &[String],
+    subject_exact: &[String],
+    subject_required_components: &[String],
+    issuer_required_prefixes: &[String],
+    issuer_required_exact: &[String],
+) -> bool {
+    if subject_exact.is_empty() && subject_required_components.is_empty() {
+        return false;
+    }
+    let subject_exact_ok = subject_exact.is_empty()
+        || subject_exact
+            .iter()
+            .any(|expected| subject_norm == expected.trim().to_ascii_lowercase());
+    let subject_components_ok = subject_required_components.iter().all(|req| {
+        let r = normalize_dn_pair(req);
+        subject_parts.iter().any(|comp| comp == &r)
+    });
+    let issuer_prefixes_ok = issuer_required_prefixes.iter().all(|prefix| {
+        let p = normalize_dn_pair(prefix);
+        issuer_parts.iter().any(|comp| comp.starts_with(&p))
+    });
+    let issuer_exact_ok = issuer_required_exact.iter().all(|req| {
+        let r = normalize_dn_pair(req);
+        issuer_parts.iter().any(|comp| comp == &r)
+    });
+    subject_exact_ok && subject_components_ok && issuer_prefixes_ok && issuer_exact_ok
+}
+
+fn extract_xml_identity_name(manifest_xml: &str) -> Option<String> {
+    let start = manifest_xml.find("<Identity")?;
+    let end = manifest_xml[start..].find('>')? + start;
+    let tag = &manifest_xml[start..=end];
+    let needle = "Name=\"";
+    let name_pos = tag.find(needle)? + needle.len();
+    let name_end = tag[name_pos..].find('"')? + name_pos;
+    let val = tag[name_pos..name_end].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+/// Verify that an installation root belongs to the pinned Windows product (defending against
+/// cross-product confusion when one publisher like `OpenAI OpCo, LLC` signs multiple products).
+pub fn verify_windows_product_identity(
+    install_root: &Path,
+    pin: &OfficialPublisherPin,
+) -> std::result::Result<(), String> {
+    let manifest_path = install_root.join("AppxManifest.xml");
+    if manifest_path.is_file() {
+        if let Some(ref expected_id) = pin.windows_expected_appx_identity {
+            let xml = std::fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("无法读取 AppxManifest.xml 以核验产品身份：{e}"))?;
+            let actual = extract_xml_identity_name(&xml)
+                .ok_or_else(|| "AppxManifest.xml 缺少 Identity Name 字段".to_string())?;
+            if !actual.eq_ignore_ascii_case(expected_id) {
+                return Err(format!(
+                    "Windows 包产品身份不匹配：实际 {actual}，期望 {expected_id}"
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    if let Some(ref expected_marker) = pin.windows_expected_package_marker {
+        let asar_candidates = [
+            install_root.join("resources").join("app.asar"),
+            install_root.join("app").join("resources").join("app.asar"),
+        ];
+        if let Some(asar_path) = asar_candidates.into_iter().find(|p| p.is_file()) {
+            let parsed = asar_core::parse_asar_file(&asar_path)
+                .map_err(|e| format!("无法解析 app.asar 以核验产品身份：{e}"))?;
+            let pkg_raw = parsed
+                .read_entry_utf8("package.json")
+                .map_err(|e| format!("app.asar 缺少 package.json 以核验产品身份：{e}"))?;
+            let pkg: serde_json::Value = serde_json::from_str(&pkg_raw)
+                .map_err(|e| format!("无法解析 package.json：{e}"))?;
+            let name = pkg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let product = pkg
+                .get("productName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let marker = expected_marker.to_ascii_lowercase();
+            if !name.contains(&marker) && !product.contains(&marker) {
+                return Err(format!(
+                    "产品元数据与受信锚点不匹配（name='{name}', productName='{product}', 期望包含 '{marker}'）"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Parse JSON output emitted by `build_windows_authenticode_ps_script`.
+pub fn parse_authenticode_json(json: &str) -> std::result::Result<AuthenticodeProbeOutput, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("无法解析 Authenticode JSON 输出: {e}"))?;
+    let field = |k: &str| {
+        val.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Ok(AuthenticodeProbeOutput {
+        status: field("status"),
+        status_message: field("statusMessage"),
+        subject: field("subject"),
+        issuer: field("issuer"),
+        thumbprint: field("thumbprint"),
+    })
+}
+
+/// Evaluate a Windows Authenticode probe result against a pinned `OfficialPublisherPin`,
+/// optionally corroborating installation product identity when a shared-vendor profile matches.
+pub fn evaluate_authenticode_report_with_root(
+    report: &AuthenticodeProbeOutput,
+    pin: &OfficialPublisherPin,
+    install_root: Option<&Path>,
+) -> CodeSignatureStatus {
+    if report.status.eq_ignore_ascii_case("NotSigned") {
+        return CodeSignatureStatus::UnsignedOrUnverified;
+    }
+    if !report.status.eq_ignore_ascii_case("Valid") {
+        let msg = if report.status_message.is_empty() {
+            report.status.clone()
+        } else {
+            format!("{} ({})", report.status, report.status_message)
+        };
+        return CodeSignatureStatus::VerificationFailed {
+            reason: format!("Windows Authenticode 签名未通过校验：{msg}"),
+        };
+    }
+
+    if !pin.has_windows_pin() {
+        return CodeSignatureStatus::UnsignedOrUnverified;
+    }
+
+    let subject_norm = report.subject.trim().to_ascii_lowercase();
+    let subject_parts = normalized_dn_components(&report.subject);
+    let issuer_parts = normalized_dn_components(&report.issuer);
+
+    if matches_windows_profile(
+        &subject_norm,
+        &subject_parts,
+        &issuer_parts,
+        &pin.windows_subject_exact,
+        &pin.windows_subject_required_components,
+        &pin.windows_issuer_required_prefixes,
+        &pin.windows_issuer_required_exact,
+    ) {
+        return CodeSignatureStatus::VerifiedOfficial {
+            publisher: format!("{} ({})", pin.display_name, report.subject),
+        };
+    }
+
+    for profile in &pin.windows_additional_profiles {
+        if matches_windows_profile(
+            &subject_norm,
+            &subject_parts,
+            &issuer_parts,
+            &profile.subject_exact,
+            &profile.subject_required_components,
+            &profile.issuer_required_prefixes,
+            &profile.issuer_required_exact,
+        ) {
+            if profile.require_product_identity {
+                if let Some(root) = install_root {
+                    if let Err(reason) = verify_windows_product_identity(root, pin) {
+                        return CodeSignatureStatus::VerificationFailed { reason };
+                    }
+                }
+            }
+            return CodeSignatureStatus::VerifiedOfficial {
+                publisher: format!(
+                    "{} - {} ({})",
+                    pin.display_name, profile.label, report.subject
+                ),
+            };
+        }
+    }
+
+    CodeSignatureStatus::VerificationFailed {
+        reason: format!(
+            "签名有效但发行者不在受信锚点内（subject='{}', issuer='{}'）",
+            report.subject, report.issuer
+        ),
+    }
+}
+
+/// Evaluate a Windows Authenticode probe result against a pinned `OfficialPublisherPin`.
+pub fn evaluate_authenticode_report(
+    report: &AuthenticodeProbeOutput,
+    pin: &OfficialPublisherPin,
+) -> CodeSignatureStatus {
+    evaluate_authenticode_report_with_root(report, pin, None)
+}
+
+fn ps_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Build a PowerShell Authenticode probe script safe under AppLocker / WDAC `ConstrainedLanguage`
+/// mode (plain hashtable projection -> `ConvertTo-Json -Compress`, explicit security module path,
+/// `-LiteralPath` avoiding wildcard expansion).
+pub fn build_windows_authenticode_ps_script(path: &Path) -> String {
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$securityModule = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
+Import-Module $securityModule -ErrorAction Stop
+$sig = Get-AuthenticodeSignature -LiteralPath {quoted_path}
+@{{
+  status = [string]$sig.Status
+  statusMessage = [string]$sig.StatusMessage
+  subject = if ($sig.SignerCertificate) {{ [string]$sig.SignerCertificate.Subject }} else {{ '' }}
+  issuer = if ($sig.SignerCertificate) {{ [string]$sig.SignerCertificate.Issuer }} else {{ '' }}
+  thumbprint = if ($sig.SignerCertificate) {{ [string]$sig.SignerCertificate.Thumbprint }} else {{ '' }}
+}} | ConvertTo-Json -Compress"#,
+        quoted_path = ps_single_quote(&path.to_string_lossy())
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn powershell_executable() -> std::path::PathBuf {
+    std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .map(|w| {
+            w.join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"))
+}
+
+#[cfg(windows)]
+pub(super) fn verify_windows_authenticode(
+    install_root: &Path,
+    path: &Path,
+    pin: &OfficialPublisherPin,
+) -> CodeSignatureStatus {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use tx_engine::{run_command_captured, ProcessCaptureConfig};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = build_windows_authenticode_ps_script(path);
+    let mut cmd = Command::new(powershell_executable());
+    cmd.env_remove("PSModulePath")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let cfg = ProcessCaptureConfig::default()
+        .with_total_timeout(Duration::from_secs(20))
+        .with_max_bytes(256 * 1024, 256 * 1024);
+    let output = match run_command_captured(&mut cmd, &cfg) {
+        Ok(out) => out,
+        Err(err) => {
+            return CodeSignatureStatus::VerificationFailed {
+                reason: format!("执行 PowerShell Authenticode 校验失败：{err}"),
+            };
+        }
+    };
+    if !output.success {
+        let stderr = output.stderr_text().trim().to_string();
+        return CodeSignatureStatus::VerificationFailed {
+            reason: format!("Authenticode 校验命令失败：{stderr}"),
+        };
+    }
+    let stdout = output.stdout_text().trim().to_string();
+    match parse_authenticode_json(&stdout) {
+        Ok(report) => evaluate_authenticode_report_with_root(&report, pin, Some(install_root)),
+        Err(err) => CodeSignatureStatus::VerificationFailed { reason: err },
+    }
+}

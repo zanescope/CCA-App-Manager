@@ -1,3 +1,4 @@
+import { BusyButton } from "../../shared/BusyButton";
 import { UninstallTier } from "../../shared/ipc";
 import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
@@ -110,13 +111,13 @@ export function InstallationPage({ privacyMode, lifecycle }: InstallationPagePro
           </label>
         </div>
 
-        <button
+        <BusyButton busyKey="ImportCodexArchive"
           className="btn btn-primary"
           disabled={busyAction || !archivePath.trim() || privacyMode}
-          onClick={() => void handleImportCodexArchive()}
+          onAction={() => handleImportCodexArchive()}
         >
           {busyAction ? "正在校验并安装…" : "导入并安装 / 更新 Codex 便携版"}
-        </button>
+        </BusyButton>
 
         {lastInstallResult && (
           <div className="banner" style={{ marginTop: 12 }}>
@@ -159,13 +160,13 @@ export function InstallationPage({ privacyMode, lifecycle }: InstallationPagePro
                     [{rec.installMethod}] · {maskSensitive(rec.installRoot, privacyMode)}
                   </span>
                 </div>
-                <button
+                <BusyButton busyKey={"PreviewUninstall:" + rec.installId}
                   className="btn"
                   disabled={busyAction}
-                  onClick={() => void handlePreviewUninstall(rec.installId)}
+                  onAction={() => handlePreviewUninstall(rec.installId)}
                 >
                   预览卸载清单
-                </button>
+                </BusyButton>
               </li>
             ))}
           </ul>
@@ -292,17 +293,17 @@ export function InstallationPage({ privacyMode, lifecycle }: InstallationPagePro
             )}
 
             <div style={{ marginTop: 10 }}>
-              <button
+              <BusyButton busyKey="ExecuteUninstall"
                 className="btn btn-primary"
                 disabled={!canConfirmUninstall}
-                onClick={() => void handleExecuteUninstall()}
+                onAction={() => handleExecuteUninstall()}
               >
                 {busyAction
                   ? "正在执行安全卸载…"
                   : uninstallPlan?.resumingInterruptedTx
                     ? "继续完成上次卸载"
                     : "确认执行卸载"}
-              </button>
+              </BusyButton>
             </div>
           </div>
         )}

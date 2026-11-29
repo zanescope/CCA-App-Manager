@@ -74,4 +74,3 @@ const result = { revision, sourceSHA256, frontendSHA256, platform: process.platf
   linked, control, addedBytes: linked.bytes - control.bytes };
 writeFileSync(path.join(scratch, "result.json"), JSON.stringify(result, null, 2) + "\n");
 console.log(JSON.stringify(result));
-

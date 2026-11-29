@@ -246,7 +246,7 @@ pub fn mask_nonstandard_verify_url_path(url_text: &str) -> String {
     };
     let path_start = scheme_len + slash_rel;
     let rest = &url_text[path_start..];
-    let path_end_rel = rest.find(|c| matches!(c, '?' | '#')).unwrap_or(rest.len());
+    let path_end_rel = rest.find(['?', '#']).unwrap_or(rest.len());
     let path_slice = &rest[..path_end_rel];
     let mut masked_path = String::with_capacity(path_slice.len());
     for (idx, seg) in path_slice.split('/').enumerate() {
@@ -444,10 +444,10 @@ fn try_redact_standalone_url(input: &str) -> Option<String> {
     let trailing = &input[trail_start..];
     let scheme_prefix = &trimmed[..scheme_len];
     let after_scheme = &trimmed[scheme_len..];
-    let path_part = match after_scheme.find(|c| matches!(c, '/' | '?' | '#')) {
+    let path_part = match after_scheme.find(['/', '?', '#']) {
         Some(pos) if after_scheme.as_bytes()[pos] == b'/' => {
             let from_slash = &after_scheme[pos..];
-            let raw_path = match from_slash.find(|c| matches!(c, '?' | '#')) {
+            let raw_path = match from_slash.find(['?', '#']) {
                 Some(qf_pos) => &from_slash[..qf_pos],
                 None => from_slash,
             };
@@ -823,7 +823,7 @@ fn is_fullwidth_wrapper_char(c: char) -> bool {
 
 fn compute_outer_unclosed(prefix: &str) -> [bool; WRAPPER_COUNT] {
     let seg = prefix
-        .rfind(|c| matches!(c, '\n' | '\r' | '"'))
+        .rfind(['\n', '\r', '"'])
         .map(|i| &prefix[i + 1..])
         .unwrap_or(prefix);
     let mut counts = [0usize; WRAPPER_COUNT];
@@ -1108,16 +1108,16 @@ fn find_sensitive_value_end(
                     return idx;
                 }
             }
-            ',' | ';' => {
+            ',' | ';'
                 if is_trailing_boundary_after_punct(
                     after,
                     opening_single_quote,
                     true,
                     outer_unclosed,
                     &depths,
-                ) {
-                    return idx;
-                }
+                ) =>
+            {
+                return idx;
             }
             _ => {}
         }
@@ -1535,17 +1535,17 @@ pub fn mask_sensitive(input: &str) -> String {
                         break;
                     }
                 }
-                ',' | ';' => {
+                ',' | ';'
                     if is_trailing_boundary_after_punct(
                         after,
                         opening_sq,
                         in_qf,
                         &outer_unclosed,
                         &depths,
-                    ) {
-                        rel_end = idx;
-                        break;
-                    }
+                    ) =>
+                {
+                    rel_end = idx;
+                    break;
                 }
                 _ => {}
             }
@@ -1706,7 +1706,7 @@ mod tests {
             .path_segments_mut()
             .unwrap()
             .push(slash_plus_secret);
-        let encoded_marker = display_url.path_segments().unwrap().last().unwrap();
+        let encoded_marker = display_url.path_segments().unwrap().next_back().unwrap();
         let structured_proj = sanitize_endpoint_url_for_audit_with_secrets(
             display_url.as_str(),
             &[slash_plus_secret],

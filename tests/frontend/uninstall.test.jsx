@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import test from "node:test";
+import { test } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import ts from "typescript";
 import {
   DEFAULT_UNINSTALL_SELECTION,
   applyUninstallPreviewError,
@@ -13,9 +10,8 @@ import {
   canExecuteUninstall,
   createInitialUninstallState,
   setL4Confirmation,
-} from "../src/features/lifecycle/uninstallState.ts";
-import * as errorCopy from "../src/shared/errorCopy.ts";
-import { maskSensitive } from "../src/shared/privacy.ts";
+} from "../../src/features/lifecycle/uninstallState.ts";
+import { InstallationPage } from "../../src/features/lifecycle/InstallationPage";
 
 function makePlan(installId, version, overrides = {}) {
   const effectiveSelection = overrides.effectiveSelection ?? {
@@ -40,33 +36,6 @@ function makePlan(installId, version, overrides = {}) {
     planDigest: `digest-${installId}-${version}`,
     ...overrides,
   };
-}
-
-/**
- * Load the real `InstallationPage.tsx` React component via TypeScript transpile so we verify
- * actual rendered DOM controls (checkboxes, banners, disabled button states) without a browser.
- */
-function loadRealInstallationPage() {
-  const srcPath = path.resolve("src/features/lifecycle/InstallationPage.tsx");
-  const raw = fs.readFileSync(srcPath, "utf8");
-  const { outputText } = ts.transpileModule(raw, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      jsx: ts.JsxEmit.React,
-      target: ts.ScriptTarget.ES2022,
-    },
-  });
-  const mod = { exports: {} };
-  const fakeRequire = (id) => {
-    if (id === "react") return React;
-    if (id === "../../shared/privacy") return { maskSensitive };
-    if (id === "../../shared/errorCopy") return errorCopy;
-    if (id === "../../shared/ipc") return {};
-    throw new Error(`Unexpected require in InstallationPage test: ${id}`);
-  };
-  const fn = new Function("exports", "require", "module", "React", outputText);
-  fn(mod.exports, fakeRequire, mod, React);
-  return mod.exports.InstallationPage;
 }
 
 function makeControllerFromState(state, overrides = {}) {
@@ -177,7 +146,6 @@ test("out-of-order stale preview response from target A is discarded after switc
 });
 
 test("Tab 2 renders persisted interrupted L4 plan on fresh default preview and keeps checkboxes visible on preview error", () => {
-  const InstallationPage = loadRealInstallationPage();
 
   // Scenario 1: Fresh Tab 2 clicks preview with DEFAULT selection -> backend returns interrupted L4 plan!
   let state = createInitialUninstallState();

@@ -89,19 +89,21 @@ fn node_modules_package_name(relative_path: &str) -> Option<String> {
     }
 }
 
-fn plan_combined_asars(
-    parsed_primary: asar_core::ParsedAsar,
-    parsed_secondary: Option<asar_core::ParsedAsar>,
-    sink: &asar_core::ReplacementSink<'_>,
-    dictionary: &BTreeMap<String, String>,
-) -> Result<(
+type CombinedPatchPlan = (
     AsarPatchSpec,
     JsLiteralPatchStats,
     Vec<String>,
     Option<(AsarPatchSpec, JsLiteralPatchStats, Vec<String>)>,
     Vec<String>,
     bool,
-)> {
+);
+
+fn plan_combined_asars(
+    parsed_primary: asar_core::ParsedAsar,
+    parsed_secondary: Option<asar_core::ParsedAsar>,
+    sink: &asar_core::ReplacementSink<'_>,
+    dictionary: &BTreeMap<String, String>,
+) -> Result<CombinedPatchPlan> {
     let dual = parsed_secondary.is_some();
 
     let mut package_jsons: BTreeMap<String, String> = BTreeMap::new();
@@ -1724,13 +1726,13 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
             builder.add_text("node_modules/reader/z.cjs", &plugin_src);
             for i in 0..65 {
                 builder.add_text(
-                    &format!("node_modules/noise/tool{i}.js"),
+                    format!("node_modules/noise/tool{i}.js"),
                     "module.exports={}",
                 );
             }
             for i in 0..extra_reader_files {
                 builder.add_text(
-                    &format!("node_modules/reader/a{i:03}.js"),
+                    format!("node_modules/reader/a{i:03}.js"),
                     "module.exports={}",
                 );
             }

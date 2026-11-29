@@ -6,6 +6,7 @@ license.workspace = true
 description = "Full-lifecycle application and CLI installer engine: CatalogManifest trust, multi-source resumable downloads, safe archive extraction, two-generation portable publishing, native installer intent recovery, shared PATH refcounting, and L1-L4 tiered uninstall."
 
 [dependencies]
+fs-guard.workspace = true
 ts-rs.workspace = true
 http-transport = { path = "../../foundation/http-transport" }
 tx-engine = { path = "../../foundation/tx-engine" }

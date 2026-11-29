@@ -450,6 +450,10 @@ mod tests {
                     .stdin(Stdio::null())
                     .stdout(Stdio::inherit())
                     .stderr(Stdio::inherit());
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the fixture parent must exit while its child holds the inherited pipes"
+                )]
                 let _ = grandchild.spawn().expect("spawn grandchild holding pipes");
             }
             "grandchild-hold-pipe" => {

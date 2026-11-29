@@ -1,0 +1,802 @@
+use super::*;
+
+#[test]
+fn suite_e3_and_e5_cli_lifecycle_and_shared_path_refcount() {
+    let dir = fresh_temp_dir("suite-e3-e5");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let managed_bin = dir.join("managed-bin");
+    let staging = dir.join("staging");
+    let user_codex_cfg = dir.join("home/.codex/config.toml");
+    let user_claude_cfg = dir.join("home/.claude/settings.json");
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir_all(user_codex_cfg.parent().unwrap()).unwrap();
+    fs::create_dir_all(user_claude_cfg.parent().unwrap()).unwrap();
+    let original_codex_cfg = b"# user config\nmodel = \"o3\"\n";
+    let original_claude_cfg = br#"{"theme":"dark"}"#;
+    fs::write(&user_codex_cfg, original_codex_cfg).unwrap();
+    fs::write(&user_claude_cfg, original_claude_cfg).unwrap();
+
+    let path_store = FilePathEnvStore::new(dir.join("user-path.txt"));
+    path_store
+        .write_entries(&[PathBuf::from("C:/ExistingUserTools")])
+        .unwrap();
+    let audit = MemoryAuditSink::new();
+
+    // 1. Install codex CLI v1.0.0
+    let codex_v1 = staging.join("codex-v1.bin");
+    fs::write(&codex_v1, b"CODEX-CLI-V1").unwrap();
+    let codex_v1_sha = sha256_hex(b"CODEX-CLI-V1");
+    let res1 = install_or_upgrade_cli_binary(
+        &shared,
+        "codex-cli",
+        "codex-cli",
+        "1.0.0",
+        "codex.exe",
+        &codex_v1,
+        &codex_v1_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: codex_v1.clone(),
+            manifest_sha256: codex_v1_sha.clone(),
+        },
+        &managed_bin,
+        &path_store,
+        "cli-codex-1",
+        "community",
+        &audit,
+    )
+    .unwrap();
+    assert!(res1.added_path_entry);
+    assert_eq!(fs::read(&res1.binary_path).unwrap(), b"CODEX-CLI-V1");
+    assert_eq!(path_store.read_entries().unwrap().len(), 2);
+
+    // 2. Upgrade codex CLI to v1.1.0 (PATH entry must NOT duplicate)
+    let codex_v2 = staging.join("codex-v2.bin");
+    fs::write(&codex_v2, b"CODEX-CLI-V1.1").unwrap();
+    let codex_v2_sha = sha256_hex(b"CODEX-CLI-V1.1");
+    let res2 = install_or_upgrade_cli_binary(
+        &shared,
+        "codex-cli",
+        "codex-cli",
+        "1.1.0",
+        "codex.exe",
+        &codex_v2,
+        &codex_v2_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: codex_v2.clone(),
+            manifest_sha256: codex_v2_sha.clone(),
+        },
+        &managed_bin,
+        &path_store,
+        "cli-codex-2",
+        "community",
+        &audit,
+    )
+    .unwrap();
+    assert!(!res2.added_path_entry);
+    assert_eq!(fs::read(&res2.binary_path).unwrap(), b"CODEX-CLI-V1.1");
+    assert_eq!(path_store.read_entries().unwrap().len(), 2);
+    assert_eq!(
+        get_managed_install(&shared, "codex-cli")
+            .unwrap()
+            .unwrap()
+            .version,
+        "1.1.0"
+    );
+
+    // 3. Install claude CLI sharing the EXACT same `managed_bin` directory (Suite E-#5)
+    let claude_v1 = staging.join("claude-v1.bin");
+    fs::write(&claude_v1, b"CLAUDE-CODE-V2").unwrap();
+    let claude_sha = sha256_hex(b"CLAUDE-CODE-V2");
+    let res3 = install_or_upgrade_cli_binary(
+        &shared,
+        "claude-cli",
+        "claude-code",
+        "2.0.0",
+        "claude.exe",
+        &claude_v1,
+        &claude_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: claude_v1.clone(),
+            manifest_sha256: claude_sha.clone(),
+        },
+        &managed_bin,
+        &path_store,
+        "cli-claude-1",
+        "community",
+        &audit,
+    )
+    .unwrap();
+    assert!(!res3.added_path_entry);
+    assert_eq!(path_store.read_entries().unwrap().len(), 2);
+
+    // 4. Uninstall `codex-cli`: binary removed, BUT `managed_bin` MUST remain in PATH for `claude-cli`!
+    let removed_path_1 = uninstall_managed_cli(
+        &shared,
+        "codex-cli",
+        &path_store,
+        "cli-codex-uninst",
+        "community",
+        &audit,
+    )
+    .unwrap();
+    assert!(
+        removed_path_1.is_empty(),
+        "shared PATH entry must be preserved while claude-cli still references it"
+    );
+    assert!(!res2.binary_path.exists());
+    assert!(res3.binary_path.exists());
+    assert_eq!(path_store.read_entries().unwrap().len(), 2);
+
+    // 5. Uninstall `claude-cli`: binary removed AND `managed_bin` now removed from PATH!
+    // Pre-existing `C:/ExistingUserTools` must stay untouched.
+    let removed_path_2 = uninstall_managed_cli(
+        &shared,
+        "claude-cli",
+        &path_store,
+        "cli-claude-uninst",
+        "community",
+        &audit,
+    )
+    .unwrap();
+    assert_eq!(removed_path_2.len(), 1);
+    assert!(!res3.binary_path.exists());
+    let final_path = path_store.read_entries().unwrap();
+    assert_eq!(final_path, vec![PathBuf::from("C:/ExistingUserTools")]);
+
+    // 6. User global configs untouched throughout the entire lifecycle
+    assert_eq!(fs::read(&user_codex_cfg).unwrap(), original_codex_cfg);
+    assert_eq!(fs::read(&user_claude_cfg).unwrap(), original_claude_cfg);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn suite_e4_pre_creation_lock_race_and_native_installer_lost_exit_status() {
+    let dir = fresh_temp_dir("suite-e4");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let audit = MemoryAuditSink::new();
+
+    // Part A: Pre-creation lock contention on a directory that does NOT exist yet!
+    let dest_root = dir.join("future-portable-app");
+    assert!(!dest_root.exists());
+
+    let zip_bytes = zip_from_pairs(&[("app.txt", b"hello-v1")]);
+    let zip_path = dir.join("app-v1.zip");
+    fs::write(&zip_path, &zip_bytes).unwrap();
+    let zip_sha = sha256_hex(&zip_bytes);
+
+    let holder = shared
+        .try_acquire_lock(&dest_root, "community", "holder-1", "first-install")
+        .unwrap();
+
+    // Concurrent caller trying to install to the same non-existent directory hits the exact same lock!
+    let race_err = publish_portable_zip_install(
+        &shared,
+        "demo-app",
+        "demo",
+        "1.0.0",
+        &zip_path,
+        &zip_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_path.clone(),
+            manifest_sha256: zip_sha.clone(),
+        },
+        &dest_root,
+        &[],
+        "contender-2",
+        "community",
+        &audit,
+        None,
+        DirPublishFault::None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            race_err,
+            InstallerError::Tx(tx_engine::TxError::TargetLocked { .. })
+        ),
+        "expected TargetLocked on pre-creation race, got {race_err:?}"
+    );
+    assert!(
+        !dest_root.exists(),
+        "failed contender must never create or mutate target directory"
+    );
+    drop(holder);
+
+    // Part B: Native installer returns LostExitStatus after actually installing v2.0.0 ->
+    // restart queries actual version FIRST and reconciles WITHOUT re-running installer!
+    let installer_exe = dir.join("ClaudeSetup-2.0.0.exe");
+    fs::write(&installer_exe, b"FAKE-NATIVE-INSTALLER").unwrap();
+    let installer_sha = sha256_hex(b"FAKE-NATIVE-INSTALLER");
+
+    let driver = MockNativeDriver {
+        installed_version: Mutex::new(Some("1.0.0".into())),
+        invocations: AtomicUsize::new(0),
+        fail_next_queries: Mutex::new(0),
+        next_outcome: Mutex::new(NativeExecOutcome::LostExitStatus),
+    };
+
+    let err = run_or_reconcile_native_installer(
+        &shared,
+        "claude-desktop",
+        "claude",
+        "anthropic.claude",
+        "2.0.0",
+        &installer_exe,
+        &installer_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: installer_exe.clone(),
+            manifest_sha256: installer_sha.clone(),
+        },
+        &driver,
+        "native-tx-1",
+        "community",
+        &audit,
+    )
+    .unwrap_err();
+    assert!(matches!(err, InstallerError::ManualReviewRequired(_)));
+    assert_eq!(driver.invocations.load(Ordering::SeqCst), 1);
+
+    // Delete the temporary installer file BEFORE restart to prove recovery inspects OS version first!
+    fs::remove_file(&installer_exe).unwrap();
+
+    // Restart reconciliation: must inspect actual version (2.0.0) and NEVER invoke installer again!
+    let resolution = run_or_reconcile_native_installer(
+        &shared,
+        "claude-desktop",
+        "claude",
+        "anthropic.claude",
+        "2.0.0",
+        &installer_exe,
+        &installer_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: installer_exe.clone(),
+            manifest_sha256: installer_sha.clone(),
+        },
+        &driver,
+        "native-tx-2",
+        "community",
+        &audit,
+    )
+    .unwrap();
+    assert_eq!(
+        resolution,
+        NativeInstallResolution::ReconciledAlreadyInstalled {
+            version: "2.0.0".into(),
+            invoked_installer: false,
+        }
+    );
+    assert_eq!(
+        driver.invocations.load(Ordering::SeqCst),
+        1,
+        "installer must NOT be relaunched after version reconciliation"
+    );
+    assert_eq!(
+        get_managed_install(&shared, "claude-desktop")
+            .unwrap()
+            .unwrap()
+            .version,
+        "2.0.0"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_f_cli_first_install_refuses_preexisting_same_name_same_byte_binary() {
+    let dir = fresh_temp_dir("p1-f-cli-same-bytes");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let audit = MemoryAuditSink::new();
+    let managed_bin = dir.join("managed-bin");
+    let staging = dir.join("staging");
+    fs::create_dir_all(&managed_bin).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+    let path_store = FilePathEnvStore::new(dir.join("user-path.txt"));
+
+    // User already manually installed `codex.exe` with the EXACT SAME bytes as our payload,
+    // with NO CCA `ManagedInstallRecord` and NO `cli-install-*.json` transaction marker!
+    let payload = b"IDENTICAL-OFFICIAL-CODEX-CLI-BYTES";
+    let sha = sha256_hex(payload);
+    let preexisting = managed_bin.join("codex.exe");
+    fs::write(&preexisting, payload).unwrap();
+    let src = staging.join("codex.bin");
+    fs::write(&src, payload).unwrap();
+
+    let err = install_or_upgrade_cli_binary(
+        &shared,
+        "codex-cli",
+        "codex-cli",
+        "1.0.0",
+        "codex.exe",
+        &src,
+        &sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: src.clone(),
+            manifest_sha256: sha.clone(),
+        },
+        &managed_bin,
+        &path_store,
+        "cli-same-bytes-foreign",
+        "community",
+        &audit,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, InstallerError::PreconditionFailed(_)),
+        "fresh CLI install must NEVER silently claim a pre-existing same-byte user binary, got {err:?}"
+    );
+    assert_eq!(fs::read(&preexisting).unwrap(), payload);
+    assert!(get_managed_install(&shared, "codex-cli").unwrap().is_none());
+    assert!(path_store.read_entries().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile() {
+    let dir = fresh_temp_dir("p2-a-p2-b");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let audit = MemoryAuditSink::new();
+
+    // --- P2-A: `OldMovedAside` marker left behind after synchronous rollback already restored `dest` ---
+    let dest = dir.join("portable-p2a");
+    let zip_v1_bytes = zip_from_pairs(&[("App.exe", b"V1-EXE")]);
+    let zip_v2_bytes = zip_from_pairs(&[("App.exe", b"V2-EXE")]);
+    let zip_v1 = dir.join("v1.zip");
+    let zip_v2 = dir.join("v2.zip");
+    fs::write(&zip_v1, &zip_v1_bytes).unwrap();
+    fs::write(&zip_v2, &zip_v2_bytes).unwrap();
+    let sha_v1 = sha256_hex(&zip_v1_bytes);
+    let sha_v2 = sha256_hex(&zip_v2_bytes);
+
+    publish_portable_zip_install(
+        &shared,
+        "p2a-app",
+        "demo",
+        "1.0.0",
+        &zip_v1,
+        &sha_v1,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_v1.clone(),
+            manifest_sha256: sha_v1.clone(),
+        },
+        &dest,
+        &[],
+        "p2a-v1",
+        "community",
+        &audit,
+        None,
+        DirPublishFault::None,
+    )
+    .unwrap();
+
+    let _ = publish_portable_zip_install(
+        &shared,
+        "p2a-app",
+        "demo",
+        "2.0.0",
+        &zip_v2,
+        &sha_v2,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: zip_v2.clone(),
+            manifest_sha256: sha_v2.clone(),
+        },
+        &dest,
+        &[],
+        "p2a-v2",
+        "community",
+        &audit,
+        None,
+        DirPublishFault::AfterOldMovedBeforeNewPublished,
+    )
+    .unwrap_err();
+    assert!(!dest.exists());
+
+    // Simulate synchronous rollback having already moved `.old` back to `dest` AND ALREADY REMOVED `.new`,
+    // leaving ONLY `dest` (old v1) + `dir-publish.json` (`OldMovedAside`) behind!
+    let old_backup = tx_engine::tx_scoped_sibling_path(&dest, "p2a-v2", "old");
+    let staging_dir = tx_engine::tx_scoped_sibling_path(&dest, "p2a-v2", "new");
+    fs::rename(&old_backup, &dest).unwrap();
+    fs::remove_dir_all(&staging_dir).unwrap();
+    assert!(dest.is_dir() && !old_backup.exists() && !staging_dir.exists());
+
+    let lock = shared
+        .try_acquire_lock(&dest, "community", "p2a-rec", "recover")
+        .unwrap();
+    let rec = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
+        .unwrap()
+        .expect("should cleanly recognize rolled-back dest even after .new was already deleted");
+    assert!(rec.rolled_back_to_previous);
+    assert!(!lock.install_state_dir().join("dir-publish.json").exists());
+    drop(lock);
+    assert_eq!(fs::read(dest.join("App.exe")).unwrap(), b"V1-EXE");
+
+    // --- P2-B: Leftover `NativeIntentState::Completed` survives transient OS query failure and reconciles with 0 installer calls ---
+    let product_id = "anthropic.claude.p2b";
+    let anchor = shared.base_dir().join("native-products").join(product_id);
+    let (_, native_state_dir) = shared.install_dir_for(&anchor).unwrap();
+    fs::create_dir_all(&native_state_dir).unwrap();
+    let marker = native_state_dir.join("native-intent.json");
+    let installer_exe = dir.join("ClaudeSetup-2.0.0.exe");
+    let installer_sha = sha256_hex(b"FAKE-2.0.0");
+    let completed_intent = NativeInstallerIntent {
+        schema_version: 1,
+        tx_id: "native-done-1".into(),
+        install_id: "claude-p2b".into(),
+        app_id: "claude".into(),
+        product_id: product_id.into(),
+        expected_version: "2.0.0".into(),
+        installer_sha256: installer_sha.clone(),
+        provenance: ManifestProvenance::UserSuppliedLocal {
+            source_path: installer_exe.clone(),
+            manifest_sha256: installer_sha.clone(),
+        },
+        state: NativeIntentState::Completed,
+        created_at: "2026-11-24T00:00:00Z".into(),
+        updated_at: "2026-11-24T00:00:00Z".into(),
+    };
+    fs::write(
+        &marker,
+        serde_json::to_vec_pretty(&completed_intent).unwrap(),
+    )
+    .unwrap();
+
+    // First retry experiences a transient OS query failure -> Completed marker MUST STAY on disk!
+    let driver = MockNativeDriver {
+        installed_version: Mutex::new(Some("2.0.0".into())),
+        invocations: AtomicUsize::new(0),
+        fail_next_queries: Mutex::new(1),
+        next_outcome: Mutex::new(NativeExecOutcome::Succeeded),
+    };
+    let transient_err = run_or_reconcile_native_installer(
+        &shared,
+        "claude-p2b",
+        "claude",
+        product_id,
+        "2.0.0",
+        &installer_exe,
+        &installer_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: installer_exe.clone(),
+            manifest_sha256: installer_sha.clone(),
+        },
+        &driver,
+        "native-p2b-transient-fail",
+        "community",
+        &audit,
+    )
+    .unwrap_err();
+    assert!(transient_err
+        .to_string()
+        .contains("transient OS version query failure"));
+    assert!(
+        marker.is_file(),
+        "Completed marker MUST remain on disk if OS version query fails!"
+    );
+    assert_eq!(driver.invocations.load(Ordering::SeqCst), 0);
+
+    // Second retry (still without installer_exe on disk!) succeeds with 0 installer invocations and removes marker!
+    let res = run_or_reconcile_native_installer(
+        &shared,
+        "claude-p2b",
+        "claude",
+        product_id,
+        "2.0.0",
+        &installer_exe,
+        &installer_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: installer_exe.clone(),
+            manifest_sha256: installer_sha.clone(),
+        },
+        &driver,
+        "native-p2b-retry",
+        "community",
+        &audit,
+    )
+    .unwrap();
+    assert_eq!(
+        res,
+        NativeInstallResolution::ReconciledAlreadyInstalled {
+            version: "2.0.0".into(),
+            invoked_installer: false,
+        }
+    );
+    assert_eq!(
+        driver.invocations.load(Ordering::SeqCst),
+        0,
+        "leftover Completed intent MUST NOT relaunch the OS installer!"
+    );
+    assert!(!marker.exists(), "stale Completed marker must be deleted");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
+    let dir = fresh_temp_dir("p1-6-cli-wal");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let audit = MemoryAuditSink::new();
+    let dir_a = dir.join("bin-a");
+    let dir_b = dir.join("bin-b");
+    let staging = dir.join("staging");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+    let path_store = FilePathEnvStore::new(dir.join("user-path.txt"));
+
+    let v1_bytes = b"CLI-V1-BYTES";
+    let v2_bytes = b"CLI-V2-BYTES";
+    let v1_sha = sha256_hex(v1_bytes);
+    let v2_sha = sha256_hex(v2_bytes);
+    let v1_src = staging.join("cli-v1.bin");
+    let v2_src = staging.join("cli-v2.bin");
+    fs::write(&v1_src, v1_bytes).unwrap();
+    fs::write(&v2_src, v2_bytes).unwrap();
+
+    // Part A: Install `codex-cli` into `dir_a/codex.exe`, then try reusing `install_id` to claim
+    // a user's pre-existing same-byte binary in `dir_b/codex.exe` or `dir_a/other.exe` -> REFUSED!
+    install_or_upgrade_cli_binary(
+        &shared,
+        "codex-cli",
+        "codex-cli",
+        "1.0.0",
+        "codex.exe",
+        &v1_src,
+        &v1_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: v1_src.clone(),
+            manifest_sha256: v1_sha.clone(),
+        },
+        &dir_a,
+        &path_store,
+        "cli-a-1",
+        "community",
+        &audit,
+    )
+    .unwrap();
+
+    fs::write(dir_b.join("codex.exe"), v1_bytes).unwrap();
+    let move_dir_err = install_or_upgrade_cli_binary(
+        &shared,
+        "codex-cli",
+        "codex-cli",
+        "2.0.0",
+        "codex.exe",
+        &v2_src,
+        &v2_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: v2_src.clone(),
+            manifest_sha256: v2_sha.clone(),
+        },
+        &dir_b,
+        &path_store,
+        "cli-move-dir",
+        "community",
+        &audit,
+    )
+    .unwrap_err();
+    assert!(matches!(move_dir_err, InstallerError::InstallIdConflict(_)));
+    assert_eq!(fs::read(dir_b.join("codex.exe")).unwrap(), v1_bytes);
+
+    fs::write(dir_a.join("other.exe"), v1_bytes).unwrap();
+    let rename_bin_err = install_or_upgrade_cli_binary(
+        &shared,
+        "codex-cli",
+        "codex-cli",
+        "2.0.0",
+        "other.exe",
+        &v2_src,
+        &v2_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: v2_src.clone(),
+            manifest_sha256: v2_sha.clone(),
+        },
+        &dir_a,
+        &path_store,
+        "cli-rename-bin",
+        "community",
+        &audit,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        rename_bin_err,
+        InstallerError::InstallIdConflict(_)
+    ));
+    assert_eq!(fs::read(dir_a.join("other.exe")).unwrap(), v1_bytes);
+
+    // Part B: Crash CLI upgrade RIGHT AFTER replacing `dir_a/codex.exe` with v2 bytes while the
+    // WAL transaction is STILL in `Committing`!
+    let crash_upg = installer::install_or_upgrade_cli_binary_with_fault(
+        &shared,
+        "codex-cli",
+        "codex-cli",
+        "2.0.0",
+        "codex.exe",
+        &v2_src,
+        &v2_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: v2_src.clone(),
+            manifest_sha256: v2_sha.clone(),
+        },
+        &dir_a,
+        &path_store,
+        "cli-upg-crash",
+        "community",
+        &audit,
+        installer::CliInstallFault::MidFileCommitBeforeCommitted,
+    )
+    .unwrap_err();
+    assert!(crash_upg.to_string().contains("MidCommittingAfter"));
+    // Disk already has v2 bytes while ManagedInstallRecord is STILL v1 and WAL is STILL Committing!
+    assert_eq!(fs::read(dir_a.join("codex.exe")).unwrap(), v2_bytes);
+    assert_eq!(
+        get_managed_install(&shared, "codex-cli")
+            .unwrap()
+            .unwrap()
+            .version,
+        "1.0.0"
+    );
+
+    // Retry upgrade to v2: MUST reconcile/rollback the stale Committing WAL first, then commit v2 cleanly!
+    install_or_upgrade_cli_binary(
+        &shared,
+        "codex-cli",
+        "codex-cli",
+        "2.0.0",
+        "codex.exe",
+        &v2_src,
+        &v2_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: v2_src.clone(),
+            manifest_sha256: v2_sha.clone(),
+        },
+        &dir_a,
+        &path_store,
+        "cli-upg-retry",
+        "community",
+        &audit,
+    )
+    .unwrap();
+
+    // Verify ZERO unresolved WAL journals remain, disk == v2, record == v2, PATH present, audit consistent!
+    let (_, bin_state_dir) = shared.install_dir_for(&dir_a).unwrap();
+    let remaining_unresolved: Vec<_> =
+        tx_engine::discover_pending_journals_readonly(&bin_state_dir)
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.state.is_unresolved())
+            .collect();
+    assert!(
+        remaining_unresolved.is_empty(),
+        "zero unresolved WAL journals may remain after CLI retry: {remaining_unresolved:?}"
+    );
+    assert_eq!(fs::read(dir_a.join("codex.exe")).unwrap(), v2_bytes);
+    let rec_v2 = get_managed_install(&shared, "codex-cli").unwrap().unwrap();
+    assert_eq!(rec_v2.version, "2.0.0");
+    assert_eq!(rec_v2.artifact_sha256, v2_sha);
+    assert_eq!(path_store.read_entries().unwrap().len(), 1);
+    assert!(audit
+        .snapshot()
+        .iter()
+        .any(|r| r.action == "cli-upgrade" && r.tx_id.as_deref() == Some("cli-upg-retry")));
+
+    // Part C: Crash fresh CLI install RIGHT AFTER writing `fresh.exe` while WAL is STILL Committing!
+    let dir_c = dir.join("bin-c");
+    fs::create_dir_all(&dir_c).unwrap();
+    let crash_fresh = installer::install_or_upgrade_cli_binary_with_fault(
+        &shared,
+        "fresh-cli",
+        "fresh-cli",
+        "1.0.0",
+        "fresh.exe",
+        &v1_src,
+        &v1_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: v1_src.clone(),
+            manifest_sha256: v1_sha.clone(),
+        },
+        &dir_c,
+        &path_store,
+        "cli-fresh-crash",
+        "community",
+        &audit,
+        installer::CliInstallFault::MidFileCommitBeforeCommitted,
+    )
+    .unwrap_err();
+    assert!(crash_fresh.to_string().contains("MidCommittingAfter"));
+    assert_eq!(fs::read(dir_c.join("fresh.exe")).unwrap(), v1_bytes);
+    assert!(get_managed_install(&shared, "fresh-cli").unwrap().is_none());
+
+    // Retry fresh install: reconciles Committing WAL, commits cleanly, updates PATH, record, and audit!
+    install_or_upgrade_cli_binary(
+        &shared,
+        "fresh-cli",
+        "fresh-cli",
+        "1.0.0",
+        "fresh.exe",
+        &v1_src,
+        &v1_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: v1_src.clone(),
+            manifest_sha256: v1_sha.clone(),
+        },
+        &dir_c,
+        &path_store,
+        "cli-fresh-retry",
+        "community",
+        &audit,
+    )
+    .unwrap();
+    let (_, c_state_dir) = shared.install_dir_for(&dir_c).unwrap();
+    assert!(tx_engine::discover_pending_journals_readonly(&c_state_dir)
+        .unwrap()
+        .iter()
+        .all(|j| !j.state.is_unresolved()));
+    assert_eq!(fs::read(dir_c.join("fresh.exe")).unwrap(), v1_bytes);
+    assert_eq!(
+        get_managed_install(&shared, "fresh-cli")
+            .unwrap()
+            .unwrap()
+            .artifact_sha256,
+        v1_sha
+    );
+    assert_eq!(path_store.read_entries().unwrap().len(), 2);
+    assert!(audit
+        .snapshot()
+        .iter()
+        .any(|r| r.action == "cli-install" && r.tx_id.as_deref() == Some("cli-fresh-retry")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(windows)]
+fn p2_2_cli_single_read_uses_one_open_and_matching_verified_bytes_for_wal_and_record() {
+    // A one-shot single-instance named pipe serves the payload ONCE and immediately closes;
+    // any double-read implementation (`file_sha256_hex` + `fs::read`) fails deterministically
+    // on the second open!
+    let dir = fresh_temp_dir("p2-2-cli-single-read");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let audit = MemoryAuditSink::new();
+    let managed_bin = dir.join("managed-bin");
+    fs::create_dir_all(&managed_bin).unwrap();
+    let path_store = FilePathEnvStore::new(dir.join("user-path.txt"));
+
+    let payload = b"SINGLE-READ-VERIFIED-CLI-BINARY-V1".to_vec();
+    let expected_sha = sha256_hex(&payload);
+    let (pipe_name, pipe_thread) = spawn_one_shot_named_pipe(payload.clone());
+    let pipe_path = PathBuf::from(&pipe_name);
+
+    let outcome = install_or_upgrade_cli_binary(
+        &shared,
+        "single-read-cli",
+        "codex-cli",
+        "1.0.0",
+        "codex.exe",
+        &pipe_path,
+        &expected_sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: pipe_path.clone(),
+            manifest_sha256: expected_sha.clone(),
+        },
+        &managed_bin,
+        &path_store,
+        "cli-single-read-1",
+        "community",
+        &audit,
+    )
+    .unwrap();
+    pipe_thread.join().unwrap();
+
+    assert_eq!(fs::read(&outcome.binary_path).unwrap(), payload);
+    assert_eq!(
+        tx_engine::file_sha256_hex(&outcome.binary_path).unwrap(),
+        expected_sha
+    );
+    let rec = get_managed_install(&shared, "single-read-cli")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.artifact_sha256, expected_sha);
+
+    let _ = fs::remove_dir_all(&dir);
+}

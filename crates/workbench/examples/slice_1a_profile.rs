@@ -117,7 +117,7 @@ fn prepare(root: &Path, sizes: &[usize], dense: bool) -> Result<()> {
     for i in 0..static_bytes / MIB {
         spec.insert_file(format!("assets/static-{i}.dat"), asset.clone())?;
     }
-    if static_bytes % MIB != 0 {
+    if !static_bytes.is_multiple_of(MIB) {
         spec.insert("assets/tail.dat", vec![0x57; static_bytes % MIB]);
     }
     let outcome = patch_asar_to_staged_file(&open_header(&seed)?, &spec, &files.primary_asar)?;
@@ -147,8 +147,10 @@ fn peak_bytes() -> io::Result<u64> {
         Threading::GetCurrentProcess,
     };
     let len = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    let mut counters = PROCESS_MEMORY_COUNTERS::default();
-    counters.cb = len;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: len,
+        ..Default::default()
+    };
     // The pseudo-handle refers to this process; the writable struct has cb bytes.
     if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, len) } == 0 {
         return Err(io::Error::last_os_error());

@@ -19,13 +19,6 @@ const MAX_SHARED_STATE_DIRS_SCAN: usize = 64;
 
 pub(crate) use crate::audit_store::BoundedAuditTail;
 
-pub(crate) fn read_bounded_audit_tail_bytes(
-    audit_path: &Path,
-    max_tail_bytes: usize,
-) -> Result<Option<BoundedAuditTail>, String> {
-    crate::audit_store::AuditStore::open(audit_path.to_owned()).tail_bytes(max_tail_bytes)
-}
-
 pub(crate) fn validate_audit_tail_slice(tail: &BoundedAuditTail) -> Result<(), String> {
     let Some(slice) = tail.complete_lines_slice() else {
         return Ok(());
@@ -120,7 +113,7 @@ fn inspect_state_dir_backups_and_markers(
                         guidance: format!(
                             "已保留原备份现场未做覆盖，请先核查磁盘备份文件后再执行还原或重新建立基线：{err}"
                         ),
-                        app: app_hint.map(str::to_string).or_else(|| Some(manifest.app)),
+                        app: app_hint.map(str::to_string).or(Some(manifest.app)),
                         install_root: root_hint.map(str::to_string),
                         tx_id: None,
                     });
@@ -188,18 +181,7 @@ fn inspect_state_dir_backups_and_markers(
     if dir_publish_marker.is_file() {
         let parsed = fs::read(&dir_publish_marker)
             .ok()
-            .and_then(|raw| serde_json::from_slice::<installer::DirPublishJournal>(&raw).ok())
-            .filter(|jrn| {
-                jrn.schema_version == 1
-                    && tx_engine::validate_id(&jrn.tx_id).is_ok()
-                    && tx_engine::validate_id(&jrn.install_id).is_ok()
-                    && !jrn.app_id.trim().is_empty()
-                    && !jrn.version.trim().is_empty()
-                    && !jrn.artifact_sha256.trim().is_empty()
-                    && !jrn.dest_root.trim().is_empty()
-                    && !jrn.staging_dir.trim().is_empty()
-                    && !jrn.old_backup_dir.trim().is_empty()
-            });
+            .and_then(|raw| installer::DirPublishJournal::decode(&raw).ok());
         match parsed {
             Some(jrn) => {
                 issues.push(ConfigHealthIssue {
@@ -207,11 +189,11 @@ fn inspect_state_dir_backups_and_markers(
                     severity: "warning".into(),
                     component: "dir-publish.json".into(),
                     summary: format!(
-                        "检测到未完成的便携压缩包安装/升级发布记录（阶段：{:?}）",
+                        "检测到未完成的便携目录发布记录（阶段：{:?}）",
                         jrn.phase
                     ),
                     guidance: "下次执行对应应用的汉化、备份、安装或卸载时会自动校验现场并完成收尾，无需手动删除该文件。".into(),
-                    app: app_hint.map(str::to_string).or_else(|| Some(jrn.app_id)),
+                    app: app_hint.map(str::to_string).or(Some(jrn.app_id)),
                     install_root: root_hint.map(str::to_string),
                     tx_id: Some(jrn.tx_id),
                 });
@@ -221,7 +203,7 @@ fn inspect_state_dir_backups_and_markers(
                     code: "corrupt_publish_marker".into(),
                     severity: "error".into(),
                     component: "dir-publish.json".into(),
-                    summary: "便携压缩包安装/升级发布恢复日志损坏或缺少必需字段".into(),
+                    summary: "便携目录发布恢复日志损坏或缺少必需字段".into(),
                     guidance:
                         "已保留现场未做覆盖，请先人工核对目标安装目录和共享状态目录后再重试。"
                             .into(),
@@ -246,8 +228,8 @@ pub fn inspect_config_health_with_audit_limit(
     coordinator: &OperationCoordinator,
     max_audit_tail_bytes: Option<usize>,
 ) -> ConfigHealthReport {
-    let preloaded_tail = max_audit_tail_bytes
-        .map(|limit| read_bounded_audit_tail_bytes(coordinator.audit_store.log_path(), limit));
+    let preloaded_tail =
+        max_audit_tail_bytes.map(|limit| coordinator.audit_store.tail_bytes(limit));
     inspect_config_health_with_preloaded_tail(coordinator, preloaded_tail.as_ref())
 }
 

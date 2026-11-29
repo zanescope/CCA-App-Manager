@@ -3,11 +3,14 @@ import { useAuditLogs } from "../features/audit/useAuditLogs";
 import { useLifecycle } from "../features/lifecycle/useLifecycle";
 import { useLocalization } from "../features/localization/useLocalization";
 import { useVerification } from "../features/verification/useVerification";
+import { parseStatusBanner } from "../shared/errorCopy";
 import { listenQuitBlocked } from "../shared/ipc";
 
 // Keep feature state mounted across tab changes, including unfinished verifier inputs.
 export function useWorkbench(privacyMode = false) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  type Notice = { source: string; message: string; level: "error" | "warning" | "info" };
+  const [notices, setNotices] = useState<Notice[]>([]);
   const statusOwnerRef = useRef<{ source: string; message: string } | null>(null);
   const statusGeneration = useRef(0);
   const getStatusGeneration = () => statusGeneration.current;
@@ -15,10 +18,16 @@ export function useWorkbench(privacyMode = false) {
   function publishStatus(source: string, message: string) {
     statusGeneration.current += 1;
     statusOwnerRef.current = message ? { source, message } : null;
+    const level = parseStatusBanner(message).isError ? "error" : source === "quit-guard" ? "warning" : "info";
+    setNotices((previous) => {
+      const others = previous.filter((notice) => notice.source !== source);
+      return message ? [...others, { source, message, level }] : others;
+    });
     setStatusMessage(message);
   }
 
   function clearOwnedStatus(source: string, expectedMessage: string) {
+    setNotices((previous) => previous.filter((notice) => notice.source !== source || notice.message !== expectedMessage));
     if (
       statusOwnerRef.current &&
       statusOwnerRef.current.source === source &&
@@ -41,7 +50,7 @@ export function useWorkbench(privacyMode = false) {
     getStatusGeneration,
     onStatus: (msg) => publishStatus("lifecycle", msg),
     clearOwnedStatus: (expected) => clearOwnedStatus("lifecycle", expected),
-    refreshAuditLogs: audit.refreshAuditLogs,
+    refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
   });
   const localization = useLocalization({
     onStatus: (msg) => publishStatus("localization", msg),
@@ -75,5 +84,7 @@ export function useWorkbench(privacyMode = false) {
     };
   }, []);
 
-  return { statusMessage, audit, lifecycle, localization, verification };
+  const priority = { error: 0, warning: 1, info: 2 };
+  const notifications = [...notices].reverse().sort((a, b) => priority[a.level] - priority[b.level]);
+  return { statusMessage, notifications, dismissNotice: clearOwnedStatus, audit, lifecycle, localization, verification };
 }

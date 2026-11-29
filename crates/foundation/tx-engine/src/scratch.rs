@@ -11,14 +11,35 @@ pub struct LockedScratch<'a> {
     prepared: bool,
 }
 
+fn scratch_path(guard: &TargetLockGuard, name: &str) -> Result<PathBuf> {
+    validate_id(name)?;
+    let root = guard.install_state_dir().join("inputs");
+    let path = root.join(name);
+    if checked_path(&root)? != root || checked_path(&path)? != path {
+        return Err(TxError::UnsafePath(path.display().to_string()));
+    }
+    Ok(path)
+}
+
 impl<'a> LockedScratch<'a> {
-    pub fn new(guard: &'a TargetLockGuard, name: &str) -> Result<Self> {
-        validate_id(name)?;
-        let root = guard.install_state_dir().join("inputs");
-        let path = root.join(name);
-        if checked_path(&root)? != root || checked_path(&path)? != path {
-            return Err(TxError::UnsafePath(path.display().to_string()));
+    /// A restarted owner can discard private producer inputs after the WAL has been read.
+    pub fn reclaim_abandoned(guard: &TargetLockGuard, name: &str) -> Result<()> {
+        let path = scratch_path(guard, name)?;
+        let active = guard.active_scratch.lock().expect("scratch registry");
+        if !active.contains(&path) {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(path)?,
+                Ok(_) => return Err(TxError::UnsafePath(path.display().to_string())),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err.into()),
+            }
         }
+        Ok(())
+    }
+
+    pub fn new(guard: &'a TargetLockGuard, name: &str) -> Result<Self> {
+        let path = scratch_path(guard, name)?;
+        let root = guard.install_state_dir().join("inputs");
         if !guard
             .active_scratch
             .lock()

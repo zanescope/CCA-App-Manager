@@ -50,24 +50,14 @@ impl OperationCoordinator {
         tx_id: &str,
         probe: &dyn ProcessProbe,
     ) -> Result<RecoveryOutcome, WorkbenchError> {
-        let expected_app = self.path_guard.writable_app(install_root)?;
-        if app != expected_app {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "请求的应用与已扫描的安装目录不匹配。",
-            ));
-        }
-        let phase_guard =
-            self.operation_tracker
-                .enter("recover-pending", tx_id, OperationPhase::Preparing);
-        phase_guard.checkpoint()?;
-        let locks =
-            self.acquire_install_and_shared_locks(&expected_app, install_root, tx_id, "recover")?;
-        self.check_and_reconcile_shared_codex_claim(&locks, Some(tx_id), Some(probe))?;
+        let session =
+            self.lock_mutation_root(app, install_root, tx_id, "recover-pending", "recover")?;
+        let locks = &session.locks;
+        self.check_and_reconcile_shared_codex_claim(locks, Some(tx_id), Some(probe))?;
         let lock = &locks.install;
         let journal = load_journal_under_lock(lock, tx_id)?;
         if !journal.state.is_terminal() && journal.state != TxState::RecoveryBlockedExternalChange {
-            if journal.app != expected_app {
+            if journal.app != app {
                 return Err(WorkbenchError::new(
                     ErrorCode::PreconditionFailed,
                     "事务记录的应用与安装目录不匹配。",
@@ -84,13 +74,13 @@ impl OperationCoordinator {
             }
         }
 
-        phase_guard.transition(OperationPhase::Committing)?;
+        session.enter_committing()?;
         let outcome = recover_journal_under_lock(lock, tx_id, &self.audit_store, &|p| {
-            self.validate_recovery_path(&expected_app, tx_id, p)
+            self.validate_recovery_path(app, tx_id, p)
                 .map_err(|err| err.to_string())
         })?;
-        phase_guard.transition(OperationPhase::Finishing)?;
-        self.clear_shared_codex_claim_if_safe(&locks, tx_id);
+        session.enter_finishing()?;
+        self.clear_shared_codex_claim_if_safe(locks, tx_id);
         Ok(outcome)
     }
     /// Explicitly mark a `RECOVERY_BLOCKED_EXTERNAL_CHANGE` journal resolved after user inspection.
@@ -101,26 +91,24 @@ impl OperationCoordinator {
         resolution_note: &str,
     ) -> Result<TxJournal, WorkbenchError> {
         let expected_app = self.path_guard.writable_app(install_root)?;
-        let phase_guard =
-            self.operation_tracker
-                .enter("resolve-blocked", tx_id, OperationPhase::Preparing);
-        phase_guard.checkpoint()?;
-        let locks = self.acquire_install_and_shared_locks(
+        let session = self.lock_mutation_root(
             &expected_app,
             install_root,
             tx_id,
             "resolve-blocked",
+            "resolve-blocked",
         )?;
-        self.check_and_reconcile_shared_codex_claim(&locks, Some(tx_id), None)?;
-        phase_guard.transition(OperationPhase::Committing)?;
+        let locks = &session.locks;
+        self.check_and_reconcile_shared_codex_claim(locks, Some(tx_id), None)?;
+        session.enter_committing()?;
         let journal = resolve_blocked_journal_manually_under_lock(
             &locks.install,
             tx_id,
             resolution_note,
             &self.audit_store,
         )?;
-        phase_guard.transition(OperationPhase::Finishing)?;
-        self.clear_shared_codex_claim_if_safe(&locks, tx_id);
+        session.enter_finishing()?;
+        self.clear_shared_codex_claim_if_safe(locks, tx_id);
         Ok(journal)
     }
 }

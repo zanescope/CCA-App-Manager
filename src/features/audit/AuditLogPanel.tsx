@@ -1,3 +1,4 @@
+import { BusyButton } from "../../shared/BusyButton";
 import { AuditRecord } from "../../shared/ipc";
 import { maskSensitive, maskSensitiveJson, maskUrlOrPathField } from "../../shared/privacy";
 
@@ -22,14 +23,14 @@ export function AuditLogPanel({
         <h2 className="card-title">本地操作审计日志（SHA-256 留痕）</h2>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           {onExportAuditLogs && (
-            <button className="btn" onClick={() => void onExportAuditLogs(privacyMode)}>
+            <BusyButton busyKey="ExportAuditLogs" className="btn" onAction={() => onExportAuditLogs(privacyMode)}>
               {privacyMode ? "导出脱敏审计 JSON" : "导出审计日志 JSON"}
-            </button>
+            </BusyButton>
           )}
           {onCollectDiagnostics && (
-            <button className="btn btn-primary" onClick={() => void onCollectDiagnostics()}>
+            <BusyButton busyKey="CollectDiagnostics" className="btn btn-primary" onAction={() => onCollectDiagnostics()}>
               复制脱敏诊断包
-            </button>
+            </BusyButton>
           )}
         </div>
       </div>

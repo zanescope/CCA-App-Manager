@@ -1,3 +1,4 @@
+import { BusyButton } from "../../shared/BusyButton";
 import { ConfigHealthReport } from "../../shared/ipc";
 import { maskSensitive } from "../../shared/privacy";
 
@@ -65,19 +66,19 @@ export function ConfigHealthBanner({
               </div>
               <div style={{ display: "flex", gap: 8 }}>
                 {!tx.blockedExternalChange ? (
-                  <button
+                  <BusyButton busyKey={"RecoverPending:" + tx.txId}
                     className="btn btn-primary"
-                    onClick={() => void onRecoverPending(tx.app, tx.installRoot, tx.txId)}
+                    onAction={() => onRecoverPending(tx.app, tx.installRoot, tx.txId)}
                   >
                     继续受控恢复
-                  </button>
+                  </BusyButton>
                 ) : (
-                  <button
+                  <BusyButton busyKey={"ResolveBlocked:" + tx.txId}
                     className="btn"
-                    onClick={() => void onResolveBlocked(tx.installRoot, tx.txId)}
+                    onAction={() => onResolveBlocked(tx.installRoot, tx.txId)}
                   >
                     标记已人工处理
-                  </button>
+                  </BusyButton>
                 )}
               </div>
             </div>

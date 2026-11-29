@@ -488,88 +488,26 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<CodexLocalizeResult, WorkbenchError> {
-        if target.app != "codex" {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "execute_guarded_codex_localize 仅适用于 Codex 安装目标。",
-            ));
-        }
-        self.validate_target_paths(target)?;
-        self.ensure_writable_installation(target)?;
-        if let Some(dir) = &options.override_pack_dir {
-            let _ = self.path_guard.validate_allowed(dir)?;
-        }
-
-        let phase_guard =
-            self.operation_tracker
-                .enter("codex-localize", tx_id, OperationPhase::Preparing);
-        phase_guard.checkpoint()?;
-        let locks = self.acquire_install_and_shared_locks(
-            "codex",
-            &target.install_root,
-            tx_id,
-            "localize",
-        )?;
-        let lock = &locks.install;
-        tx_engine::require_new_tx_id(lock, tx_id)?;
-        let external_codex_files = locks.codex_external_files.clone();
-
-        // Lock-inner re-read & post-terminal finalization (under Finishing quit guard!),
-        // plus cross-install shared-config check.
-        let mut inspection =
-            self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
-        self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
-        if inspection
-            .unresolved_journals
-            .iter()
-            .any(|j| j.action == "uninstall-locale-revert")
-        {
-            inspection =
-                self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
-        }
-        if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(WorkbenchError::new(
-                ErrorCode::ManualReviewRequired,
-                format!(
-                    "存在未解决事务 {}（{:?}），已阻止 Codex 汉化；请先执行受控恢复。",
-                    blocking.tx_id, blocking.state
-                ),
-            ));
-        }
-
-        let proc_report = check_app_processes_for_target_with_probe(
-            "codex",
-            Some(&target.install_root),
-            target.exe_path.as_deref(),
-            probe,
-        );
-        if let Some(blocked) = proc_report.into_blocking_error() {
-            return Err(blocked);
-        }
-
-        // Complete any interrupted portable directory publish (both M2.1 `portable-staging.json`
-        // and M2.2-L `dir-publish.json`) before reading/patching the directory, refreshing target
-        // paths in case recovery rolled back or restored a different flat/nested layout.
-        let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
-        let target_owned = Self::apply_recovered_codex_target(target, recovery);
-        let target = &target_owned;
-        // Backfill `store-provenance.json` for legacy `287e3b8` Store clones ONLY when their
-        // `AppxBlockMap.xml` matches a live, package-level verified official Store package byte-for-byte.
-        let _ = self.try_backfill_legacy_store_provenance_under_lock(
-            &phase_guard,
-            lock,
+        let session = self.begin_mutation(
             target,
+            InstallMutation::Localize(TargetApp::Codex),
+            tx_id,
+            options.override_pack_dir.as_deref(),
             sig_verifier,
+            probe,
         )?;
+        let lock = &session.locks.install;
+        let target = &session.target;
+        let external_codex_files = session.locks.codex_external_files.clone();
 
         // Load verified i18n pack (builtin or SHA-256 verified override + lint gate).
         let (pack, pack_source_kind) = resolve_pack(
             options.override_pack_dir.as_deref(),
-            TargetApp::Codex,
+            session.adapter.kind,
             options.locale,
         )?;
 
-        phase_guard.checkpoint()?;
+        session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
         let plan = plan_codex_asar_file(
             &target.primary_asar,
@@ -686,7 +624,7 @@ impl OperationCoordinator {
         {
             let backups_dir = lock.backups_dir();
             let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
-                .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
+                .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
             if classification.state == InstallBaselineState::PatchedByCca {
                 let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
                     WorkbenchError::new(
@@ -695,7 +633,7 @@ impl OperationCoordinator {
                     )
                 })?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
+                    .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
                 let primary_sha = classification
                     .current_file_hashes
                     .get("primary_asar")
@@ -705,7 +643,7 @@ impl OperationCoordinator {
                     .get("primary_asar")
                     .cloned()
                     .unwrap_or_default();
-                phase_guard.transition(OperationPhase::Finishing)?;
+                session.enter_finishing()?;
                 let now = chrono::Utc::now().to_rfc3339();
                 self.audit_store.try_push(AuditRecord {
                     timestamp: now.clone(),
@@ -759,32 +697,28 @@ impl OperationCoordinator {
             }
         }
 
-        phase_guard.transition(OperationPhase::Committing)?;
-        if !extra_writes.is_empty() {
-            self.record_shared_codex_claim(&locks, tx_id, "localize")?;
-        }
+        let _shared_claim = self.claim_for_writes(&session, &extra_writes)?;
 
-        let patch_result = execute_versioned_asar_patch_with_bundle_sync(
+        let patch_result = execute_versioned_asar_patch_with_precommit(
             lock,
             target,
             &plan.spec,
             None,
             &extra_writes,
             Some(&extra_expected_before),
-            macos_bundle_sync_mode_for("codex"),
+            session.adapter.bundle_sync,
             tx_id,
             &self.flavor_id,
             &note,
             sig_verifier,
             &self.audit_store,
+            self.bundle_signer.as_ref(),
+            &mut || session.enter_wal_commit(),
         )
-        .map_err(|e| self.baseline_error(&phase_guard, lock, target, e));
+        .map_err(|e| self.baseline_error(&session.phase, lock, target, e));
 
-        phase_guard.transition(OperationPhase::Finishing)?;
-        if !extra_writes.is_empty() {
-            self.clear_shared_codex_claim_if_safe(&locks, tx_id);
-        }
         let patch = patch_result?;
+        session.enter_finishing()?;
 
         Ok(CodexLocalizeResult {
             patch,
@@ -808,66 +742,17 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<CodexRestoreResult, WorkbenchError> {
-        if target.app != "codex" {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "execute_guarded_codex_restore 仅适用于 Codex 安装目标。",
-            ));
-        }
-        self.validate_target_paths(target)?;
-        self.ensure_writable_installation(target)?;
-
-        let phase_guard =
-            self.operation_tracker
-                .enter("codex-restore", tx_id, OperationPhase::Preparing);
-        phase_guard.checkpoint()?;
-        let locks =
-            self.acquire_install_and_shared_locks("codex", &target.install_root, tx_id, "restore")?;
-        let lock = &locks.install;
-        let external_codex_files = locks.codex_external_files.clone();
-
-        let mut inspection =
-            self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
-        self.check_and_reconcile_shared_codex_claim(&locks, None, Some(probe))?;
-        if inspection
-            .unresolved_journals
-            .iter()
-            .any(|j| j.action == "uninstall-locale-revert")
-        {
-            inspection =
-                self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
-        }
-        if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(WorkbenchError::new(
-                ErrorCode::ManualReviewRequired,
-                format!(
-                    "存在未解决事务 {}（{:?}），已阻止 Codex 还原；请先执行受控恢复。",
-                    blocking.tx_id, blocking.state
-                ),
-            ));
-        }
-
-        let proc_report = check_app_processes_for_target_with_probe(
-            "codex",
-            Some(&target.install_root),
-            target.exe_path.as_deref(),
-            probe,
-        );
-        if let Some(blocked) = proc_report.into_blocking_error() {
-            return Err(blocked);
-        }
-
-        let recovery = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
-        let target_owned = Self::apply_recovered_codex_target(target, recovery);
-        let target = &target_owned;
-        // Backfill `store-provenance.json` for legacy `287e3b8` Store clones before restore
-        // ONLY when their `AppxBlockMap.xml` matches a live package-level verified official Store package!
-        let _ = self.try_backfill_legacy_store_provenance_under_lock(
-            &phase_guard,
-            lock,
+        let session = self.begin_mutation(
             target,
+            InstallMutation::CodexRestore,
+            tx_id,
+            [],
             sig_verifier,
+            probe,
         )?;
+        let lock = &session.locks.install;
+        let target = &session.target;
+        let external_codex_files = session.locks.codex_external_files.clone();
 
         let mut extra_writes: Vec<StagedFileWrite> = Vec::new();
         let mut extra_expected_before: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -953,12 +838,9 @@ impl OperationCoordinator {
             )
         };
 
-        phase_guard.transition(OperationPhase::Committing)?;
-        if !extra_writes.is_empty() {
-            self.record_shared_codex_claim(&locks, tx_id, "restore")?;
-        }
+        let _shared_claim = self.claim_for_writes(&session, &extra_writes)?;
 
-        let restore_result = execute_versioned_restore_with_expected_extras(
+        let restore_result = execute_versioned_restore_with_precommit(
             lock,
             target,
             &extra_writes,
@@ -967,14 +849,12 @@ impl OperationCoordinator {
             &self.flavor_id,
             sig_verifier,
             &self.audit_store,
+            &mut || session.enter_wal_commit(),
         )
-        .map_err(|e| self.baseline_error(&phase_guard, lock, target, e));
+        .map_err(|e| self.baseline_error(&session.phase, lock, target, e));
 
-        phase_guard.transition(OperationPhase::Finishing)?;
-        if !extra_writes.is_empty() {
-            self.clear_shared_codex_claim_if_safe(&locks, tx_id);
-        }
         let journal = restore_result?;
+        session.enter_finishing()?;
 
         if locale_status == CodexLocaleRevertStatus::ConflictPreserved {
             if let Some(cfg_path) = preserved_conflict_cfg {
@@ -1024,12 +904,6 @@ impl OperationCoordinator {
         tx_id: &str,
         crash_point: CrashPoint,
     ) -> Result<AuditRecord, WorkbenchError> {
-        let phase_guard = self.operation_tracker.enter(
-            "codex-locale-conflict-resolve",
-            tx_id,
-            OperationPhase::Preparing,
-        );
-        phase_guard.checkpoint()?;
         let app = self.path_guard.writable_app(install_root)?;
         if app != "codex" {
             return Err(WorkbenchError::new(
@@ -1037,12 +911,14 @@ impl OperationCoordinator {
                 "此安装目录不属于 Codex，无法清理 Codex 语言配置冲突状态。",
             ));
         }
-        let locks = self.acquire_install_and_shared_locks(
-            "codex",
+        let session = self.lock_mutation_root(
+            &app,
             install_root,
             tx_id,
+            "codex-locale-conflict-resolve",
             "resolve-codex-locale-conflict",
         )?;
+        let locks = &session.locks;
         let lock = &locks.install;
         let Some((cfg_path, patch_path)) = locks.codex_external_files.clone() else {
             return Err(WorkbenchError::new(
@@ -1050,26 +926,8 @@ impl OperationCoordinator {
                 "未配置 Codex config.toml 路径。",
             ));
         };
-        let mut inspection =
-            self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
-        self.check_and_reconcile_shared_codex_claim(&locks, None, None)?;
-        if inspection
-            .unresolved_journals
-            .iter()
-            .any(|j| j.action == "uninstall-locale-revert")
-        {
-            inspection =
-                self.finalize_terminal_journals_under_lock(lock, "codex-install-wal-finalize")?;
-        }
-        if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(WorkbenchError::new(
-                ErrorCode::ManualReviewRequired,
-                format!(
-                    "存在未解决事务 {}（{:?}），请先完成恢复后再清理语言配置冲突状态。",
-                    blocking.tx_id, blocking.state
-                ),
-            ));
-        }
+        let inspection =
+            self.reconcile_before_install_write(locks, "codex-install-wal-finalize", None)?;
         let _ = self.reconcile_all_pending_publishes_under_lock(lock, "codex")?;
         if !patch_path.is_file() {
             // If an earlier conflict-resolution tx crashed after COMMITTED before audit/cleanup,
@@ -1080,7 +938,7 @@ impl OperationCoordinator {
                     if jrn.action == "codex-locale-conflict-resolved"
                         && jrn.state == TxState::Committed
                     {
-                        phase_guard.transition(OperationPhase::Finishing)?;
+                        session.enter_finishing()?;
                         return Ok(AuditRecord {
                             timestamp: jrn.updated_at,
                             app: "codex".into(),
@@ -1124,8 +982,7 @@ impl OperationCoordinator {
             target_path: patch_path.clone(),
             payload: None,
         }];
-        phase_guard.transition(OperationPhase::Committing)?;
-        self.record_shared_codex_claim(&locks, tx_id, "resolve-codex-locale-conflict")?;
+        let _shared_claim = self.claim_for_writes(&session, &writes)?;
         let tx_res = tx_engine::fault_injection::with(crash_point, || {
             tx_engine::TxRequest::new(
                 tx_id,
@@ -1135,12 +992,12 @@ impl OperationCoordinator {
                 &writes,
             )
             .note(&note)
+            .before_commit(&mut || session.enter_wal_commit())
             .execute(lock, &self.audit_store)
         })
         .map_err(WorkbenchError::from);
-        phase_guard.transition(OperationPhase::Finishing)?;
-        self.clear_shared_codex_claim_if_safe(&locks, tx_id);
         let (journal, _) = tx_res?;
+        session.enter_finishing()?;
 
         Ok(AuditRecord {
             timestamp: journal.updated_at,

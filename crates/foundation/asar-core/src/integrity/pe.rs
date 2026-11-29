@@ -100,7 +100,9 @@ fn native_resources<'a, R: ReadRef<'a>, Pe: ImageNtHeaders>(
                     .read_bytes_at(relative(offset + 2, chars * 2)?, u64::from(chars) * 2)
                     .map_err(|_| invalid("invalid resource name"))?;
                 if !bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .zip(name.bytes())
                     .all(|(unit, ascii)| unit[1] == 0 && unit[0].eq_ignore_ascii_case(&ascii))
                 {

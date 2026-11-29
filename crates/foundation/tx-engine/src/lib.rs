@@ -14,6 +14,8 @@ pub mod hash;
 pub mod journal;
 pub mod process_capture;
 mod scratch;
+mod tree;
+pub use tree::{ensure_tree_has_no_links, remove_tree_no_links};
 mod tx_id;
 pub use tx_id::next_tx_id;
 pub mod shared_state;

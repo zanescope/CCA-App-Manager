@@ -6,6 +6,7 @@ license.workspace = true
 description = "Cross-process target locks, transient Windows filesystem retries, atomic replacement, recoverable WAL journals, and audit records."
 
 [dependencies]
+fs-guard.workspace = true
 ts-rs.workspace = true
 chrono.workspace = true
 directories.workspace = true

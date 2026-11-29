@@ -156,7 +156,7 @@ fn verify_endpoint_models_ipc_scrubs_transport_error_url_and_content_type_mime_p
             "control"
         });
         let marker = if annotated {
-            loc.path_segments().unwrap().last().unwrap().to_owned()
+            loc.path_segments().unwrap().next_back().unwrap().to_owned()
         } else {
             "Fixture%2FLabel+Value=".to_owned()
         };

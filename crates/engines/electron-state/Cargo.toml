@@ -6,6 +6,7 @@ license.workspace = true
 description = "Electron 7-state installation baselines, version-bound BackupSets, and versioned ASAR/executable patch and restore transactions."
 
 [dependencies]
+fs-guard.workspace = true
 ts-rs.workspace = true
 asar-core = { path = "../../foundation/asar-core" }
 tx-engine = { path = "../../foundation/tx-engine" }

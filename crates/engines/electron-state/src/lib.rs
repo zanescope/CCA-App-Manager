@@ -3,6 +3,10 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+mod backup_gc;
+mod bundle_signing;
+pub use backup_gc::collect_archived_backups;
+pub use bundle_signing::{PlatformBundleSigner, PreCommitBundleSigner};
 pub mod baseline;
 pub mod error;
 pub mod platform_signature;
@@ -38,8 +42,9 @@ pub use platform_signature::{
 pub use tx::{
     default_backup_path, execute_versioned_asar_patch,
     execute_versioned_asar_patch_with_bundle_sync,
-    execute_versioned_asar_patch_with_expected_extras, execute_versioned_restore,
-    execute_versioned_restore_with_expected_extras, recover_journal_under_lock,
+    execute_versioned_asar_patch_with_expected_extras, execute_versioned_asar_patch_with_precommit,
+    execute_versioned_restore, execute_versioned_restore_with_expected_extras,
+    execute_versioned_restore_with_precommit, recover_journal_under_lock,
     reread_and_finalize_under_lock, resolve_blocked_journal_manually_under_lock,
     ElectronBackupPostCommitSync, VersionedPatchResult,
 };

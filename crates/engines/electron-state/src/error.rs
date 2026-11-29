@@ -3,6 +3,10 @@
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstallStateError {
+    #[error("{0}")]
+    CommitGate(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("bundle signing or verification failed: {0}")]
+    SignatureFailed(String),
     #[error("invalid ASAR archive: {0}")]
     InvalidArchive(String),
     #[error("unsafe ASAR entry path: {0}")]
@@ -74,6 +78,7 @@ impl From<asar_core::AsarError> for InstallStateError {
 impl From<tx_engine::TxError> for InstallStateError {
     fn from(error: tx_engine::TxError) -> Self {
         match error {
+            tx_engine::TxError::CommitGate(error) => Self::CommitGate(error),
             tx_engine::TxError::UnsafePath(value) => Self::UnsafePath(value),
             tx_engine::TxError::EntryNotFound(value) => Self::EntryNotFound(value),
             tx_engine::TxError::ValidationFailed(value) => Self::ValidationFailed(value),

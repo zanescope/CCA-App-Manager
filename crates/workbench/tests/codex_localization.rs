@@ -923,7 +923,7 @@ fn portable_clone_concurrent_first_creation_and_interrupted_staging_recovery() {
             PortableCopyFault::AfterStagingBeforePublish,
         )
         .unwrap_err();
-    assert!(fault_err.message.contains("AfterStagingBeforePublish"));
+    assert!(fault_err.message.contains("AfterStagingBeforeSwap"));
     assert!(
         !dest_retry.exists(),
         "interrupted staging copy must not leave half-filled dest_root"
@@ -935,7 +935,7 @@ fn portable_clone_concurrent_first_creation_and_interrupted_staging_recovery() {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("codex-retry.cca.") && n.ends_with(".stage"))
+                .is_some_and(|n| n.starts_with("codex-retry.cca.") && n.ends_with(".new"))
         })
         .collect();
     assert_eq!(
@@ -1352,6 +1352,10 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
             "dest_after_rename_before_flip",
             PortableCopyFault::AfterRenameBeforePublishedMarker,
         ),
+        (
+            "dest_legacy_published",
+            PortableCopyFault::AfterPublishBeforeAudit,
+        ),
     ] {
         let dest = portable_parent.join(name);
         let coordinator = make_coordinator();
@@ -1378,6 +1382,29 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
             "audit was not yet persisted before crash"
         );
 
+        if name == "dest_legacy_published" {
+            let (_, state) = coordinator.shared_state.install_dir_for(&dest).unwrap();
+            let marker = state.join("dir-publish.json");
+            let new: serde_json::Value =
+                serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+            let payload = &new["publishKind"]["provenancePayload"];
+            let tx = new["txId"].as_str().unwrap();
+            let legacy = serde_json::json!({
+                "schemaVersion": 1, "phase": "published", "txId": tx,
+                "stagingDir": tx_engine::tx_scoped_sibling_path(&dest, tx, "stage"),
+                "destRoot": dest, "sourceRoot": payload["sourceRoot"], "payloadRoot": payload["payloadRoot"],
+                "appVersion": new["version"], "copiedFileCount": payload["copiedFileCount"],
+                "expectedAsarSha256": new["artifactSha256"], "expectedHeaderSha256": payload["headerSha256"],
+                "expectedExeSha256": payload["exeSha256"], "expectedUnpackedDigest": payload["unpackedTreeDigest"],
+                "expectedFullTreeDigest": new["expectedNewFingerprint"], "registered": false, "auditCommitted": false
+            });
+            fs::write(
+                state.join("portable-staging.json"),
+                serde_json::to_vec(&legacy).unwrap(),
+            )
+            .unwrap();
+            fs::remove_file(marker).unwrap();
+        }
         drop(coordinator);
         let coordinator = std::sync::Arc::new(make_coordinator());
         let weak = std::sync::Arc::downgrade(&coordinator);
@@ -1465,6 +1492,7 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
             1
         );
         let (_, state_dir) = coordinator.shared_state.install_dir_for(&dest).unwrap();
+        assert!(!state_dir.join("dir-publish.json").exists());
         assert!(!state_dir.join("portable-staging.json").exists());
     }
 
@@ -1708,7 +1736,7 @@ fn same_root_codex_home_crash_after_all_four_files_blocks_second_install_until_r
 /// When a portable copy crashes after rename (`AfterRenameBeforePublishedMarker` or
 /// `AfterPublishBeforeAudit`) and the destination directory is subsequently modified externally,
 /// both retry (`prepare_codex_portable_copy`) and desktop operations (`localize_codex`) MUST
-/// report a conflict and preserve BOTH the target directory and `portable-staging.json`.
+/// report a conflict and preserve BOTH the target directory and `dir-publish.json`.
 #[test]
 fn portable_publish_target_mutated_after_rename_preserves_target_and_marker() {
     for (idx, fault) in [
@@ -1758,7 +1786,7 @@ fn portable_publish_target_mutated_after_rename_preserves_target_and_marker() {
         assert!(dest.is_dir());
 
         let (_, state_dir) = shared.install_dir_for(&dest).unwrap();
-        let marker = state_dir.join("portable-staging.json");
+        let marker = state_dir.join("dir-publish.json");
         assert!(marker.is_file(), "recovery marker must exist after crash");
         let marker_before = fs::read(&marker).unwrap();
 
@@ -1778,7 +1806,7 @@ fn portable_publish_target_mutated_after_rename_preserves_target_and_marker() {
         assert_eq!(
             fs::read(&marker).unwrap(),
             marker_before,
-            "portable-staging.json must NOT be deleted on conflict!"
+            "dir-publish.json must NOT be deleted on conflict!"
         );
 
         // Desktop-reachable localize on the mutated directory MUST also fail preserving target & marker!
@@ -1870,7 +1898,7 @@ fn portable_clone_rejects_mid_copy_non_core_source_mutation() {
     );
     let (_, state_dir) = coordinator.shared_state.install_dir_for(&dest).unwrap();
     assert!(
-        !state_dir.join("portable-staging.json").exists(),
+        !state_dir.join("dir-publish.json").exists(),
         "staging marker must be cleaned up on aborted drift copy"
     );
 
@@ -1935,4 +1963,127 @@ fn portable_clone_refuses_to_overwrite_corrupt_registered_installations_file() {
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn shared_config_claim_covers_generic_patch_restore_and_precommit_cancel() {
+    let base = new_test_base("generic-shared-wal");
+    let a = build_synthetic_codex_install(&base.join("a"), "1.0", CODEX_SYNTHETIC_MAIN_JS);
+    let b = build_synthetic_codex_install(&base.join("b"), "1.0", CODEX_SYNTHETIC_MAIN_JS);
+    let home = base.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let config = home.join("config.toml");
+    fs::write(
+        &config,
+        b"model = 'test'
+",
+    )
+    .unwrap();
+    let coordinator = make_codex_coordinator(&base, &a, &home, "test");
+    coordinator
+        .path_guard
+        .set_detected_installations(vec![a.clone(), b.clone()])
+        .unwrap();
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let probe = StaticProbe(vec![]);
+    coordinator
+        .execute_guarded_codex_localize(&a, &Default::default(), "setup", &sig, &probe)
+        .unwrap();
+    let before = snapshot_dir_sha256(&a.install_root, false).unwrap();
+    let cfg_before = fs::read(&config).unwrap();
+    let patch_path = coordinator.codex_locale_patch_path(&config).unwrap();
+    let patch_before = fs::read(&patch_path).unwrap();
+    let (_, cfg_state) = coordinator.shared_state.install_dir_for(&home).unwrap();
+    let claim_path = cfg_state.join("active-shared-tx.json");
+    let writes = [tx_engine::StagedFileWrite {
+        role: "codex_config".into(),
+        target_path: config.clone(),
+        payload: Some(
+            b"model = 'updated'
+"
+            .to_vec()
+            .into(),
+        ),
+    }];
+
+    for (patch, tx_id) in [(true, "generic-patch"), (false, "generic-restore")] {
+        let error = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
+            if patch {
+                coordinator
+                    .execute_guarded_patch(
+                        &a,
+                        &Default::default(),
+                        None,
+                        &writes,
+                        tx_id,
+                        "test",
+                        &sig,
+                        &probe,
+                    )
+                    .unwrap_err()
+            } else {
+                coordinator
+                    .execute_guarded_restore(&a, &writes, tx_id, &sig, &probe)
+                    .unwrap_err()
+            }
+        });
+        assert!(error.message.contains("AfterPreparing"), "{error}");
+        assert!(claim_path.is_file());
+        let blocked = coordinator
+            .execute_guarded_codex_localize(&b, &Default::default(), "second", &sig, &probe)
+            .unwrap_err();
+        assert!(blocked.message.contains(tx_id), "{blocked}");
+        assert_eq!(
+            coordinator
+                .recover_pending("codex", &a.install_root, tx_id, &probe)
+                .unwrap()
+                .final_state,
+            TxState::RolledBack
+        );
+        assert!(!claim_path.exists());
+        assert_eq!(fs::read(&config).unwrap(), cfg_before);
+        assert_eq!(snapshot_dir_sha256(&a.install_root, false).unwrap(), before);
+    }
+
+    struct CancelDuringRestore<'a>(&'a OperationCoordinator);
+    impl SignatureVerifier for CancelDuringRestore<'_> {
+        fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
+            let progress = self.0.operation_snapshot().progress.unwrap();
+            assert_eq!(progress.phase, workbench::OperationPhase::Preparing);
+            assert_eq!(
+                self.0.operation_tracker.cancel(&progress.operation_id),
+                workbench::CancelOutcome::Accepted
+            );
+            CodeSignatureStatus::UnsignedOrUnverified
+        }
+    }
+    let cancel = CancelDuringRestore(&coordinator);
+    for (generic, id) in [
+        (true, "cancel-generic-restore"),
+        (false, "cancel-codex-restore"),
+    ] {
+        let error = if generic {
+            coordinator
+                .execute_guarded_restore(&a, &writes, id, &cancel, &probe)
+                .unwrap_err()
+        } else {
+            coordinator
+                .execute_guarded_codex_restore(&a, id, &cancel, &probe)
+                .unwrap_err()
+        };
+        assert_eq!(
+            error.code,
+            workbench::ErrorCode::OperationCancelled,
+            "{error}"
+        );
+        assert_eq!(fs::read(&config).unwrap(), cfg_before);
+        assert_eq!(fs::read(&patch_path).unwrap(), patch_before);
+        assert_eq!(snapshot_dir_sha256(&a.install_root, false).unwrap(), before);
+        assert!(coordinator
+            .discover_pending(&a.install_root)
+            .unwrap()
+            .is_empty());
+        assert!(!claim_path.exists());
+    }
+    fs::remove_dir_all(base).unwrap();
 }

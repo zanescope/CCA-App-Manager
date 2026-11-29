@@ -1,3 +1,4 @@
+import { BusyButton } from "../../shared/BusyButton";
 import { AllAppsScanReport, BrandTitleMode } from "../../shared/ipc";
 import { maskSensitive } from "../../shared/privacy";
 import { LocalizationController } from "./useLocalization";
@@ -50,52 +51,52 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
             </li>
           </ul>
           <div className="card-actions">
-            <button
+            <BusyButton busyKey="codex:InspectAsar"
               className="btn"
               disabled={!scan?.codex.asarPath}
-              onClick={() => void handleInspectAsar(scan?.codex.asarPath ?? null)}
+              onAction={() => handleInspectAsar(scan?.codex.asarPath ?? null)}
             >
               检查 ASAR 信息
-            </button>
+            </BusyButton>
             {scan?.codex.portableRecommended ? (
-              <button
+              <BusyButton busyKey="codex:CodexPortableClone"
                 className="btn btn-primary"
                 disabled={!scan.codex.installRoot}
-                onClick={() => void handleCodexPortableClone(scan.codex.installRoot ?? null)}
+                onAction={() => handleCodexPortableClone(scan.codex.installRoot ?? null)}
               >
                 创建便携副本
-              </button>
+              </BusyButton>
             ) : (
               <>
-                <button
+                <BusyButton busyKey="codex:LocalizeCodex"
                   className="btn btn-primary"
                   disabled={!scan?.codex.asarPath}
-                  onClick={() => void handleLocalizeCodex(scan?.codex.asarPath ?? null)}
+                  onAction={() => handleLocalizeCodex(scan?.codex.asarPath ?? null)}
                 >
                   一键汉化
-                </button>
-                <button
+                </BusyButton>
+                <BusyButton busyKey="codex:Backup"
                   className="btn"
                   disabled={!scan?.codex.asarPath}
-                  onClick={() => void handleBackup("codex", scan?.codex.asarPath ?? null)}
+                  onAction={() => handleBackup("codex", scan?.codex.asarPath ?? null)}
                 >
                   备份当前版本
-                </button>
-                <button
+                </BusyButton>
+                <BusyButton busyKey="codex:Restore"
                   className="btn"
                   disabled={!scan?.codex.hasBackup}
-                  onClick={() => void handleRestore("codex", scan?.codex.asarPath ?? null)}
+                  onAction={() => handleRestore("codex", scan?.codex.asarPath ?? null)}
                 >
                   一键还原
-                </button>
+                </BusyButton>
                 {scan?.os === "windows" && scan.codex.installKind === "portable" && (
-                  <button
+                  <BusyButton busyKey="codex:LaunchCodexPortable"
                     className="btn"
                     disabled={!scan.codex.detected || !scan.codex.installRoot}
-                    onClick={() => void handleLaunchCodexPortable(scan.codex.installRoot ?? null)}
+                    onAction={() => handleLaunchCodexPortable(scan.codex.installRoot ?? null)}
                   >
                     安全启动便携版
-                  </button>
+                  </BusyButton>
                 )}
               </>
             )}
@@ -133,42 +134,42 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
             </li>
           </ul>
           <div className="card-actions">
-            <button
+            <BusyButton busyKey="claude:InspectAsar"
               className="btn"
               disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath)}
-              onClick={() =>
-                void handleInspectAsar(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+              onAction={() =>
+                handleInspectAsar(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
               }
             >
               检查 ASAR 信息
-            </button>
-            <button
+            </BusyButton>
+            <BusyButton busyKey="claude:LocalizeClaude"
               className="btn btn-primary"
               disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
-              onClick={() =>
-                void handleLocalizeClaude(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+              onAction={() =>
+                handleLocalizeClaude(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
               }
             >
               一键汉化
-            </button>
-            <button
+            </BusyButton>
+            <BusyButton busyKey="claude:Backup"
               className="btn"
               disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
-              onClick={() =>
-                void handleBackup("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+              onAction={() =>
+                handleBackup("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
               }
             >
               备份当前版本
-            </button>
-            <button
+            </BusyButton>
+            <BusyButton busyKey="claude:Restore"
               className="btn"
               disabled={!scan?.claude.hasBackup || scan.claude.installKind === "msix-store"}
-              onClick={() =>
-                void handleRestore("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+              onAction={() =>
+                handleRestore("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
               }
             >
               一键还原
-            </button>
+            </BusyButton>
           </div>
           {scan?.claude.notes.map((n, i) => (
             <div className="note-box" key={i}>
@@ -213,34 +214,34 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
             </li>
           </ul>
           <div className="card-actions">
-            <button
+            <BusyButton busyKey="antigravity:InspectAsar"
               className="btn"
               disabled={!scan?.antigravity.asarPath}
-              onClick={() => void handleInspectAsar(scan?.antigravity.asarPath ?? null)}
+              onAction={() => handleInspectAsar(scan?.antigravity.asarPath ?? null)}
             >
               检查 ASAR 信息
-            </button>
-            <button
+            </BusyButton>
+            <BusyButton busyKey="antigravity:LocalizeAntigravity"
               className="btn btn-primary"
               disabled={!scan?.antigravity.asarPath}
-              onClick={() => void handleLocalizeAntigravity(scan?.antigravity.asarPath ?? null)}
+              onAction={() => handleLocalizeAntigravity(scan?.antigravity.asarPath ?? null)}
             >
               一键汉化
-            </button>
-            <button
+            </BusyButton>
+            <BusyButton busyKey="antigravity:Backup"
               className="btn"
               disabled={!scan?.antigravity.asarPath}
-              onClick={() => void handleBackup("antigravity", scan?.antigravity.asarPath ?? null)}
+              onAction={() => handleBackup("antigravity", scan?.antigravity.asarPath ?? null)}
             >
               备份当前版本
-            </button>
-            <button
+            </BusyButton>
+            <BusyButton busyKey="antigravity:Restore"
               className="btn"
               disabled={!scan?.antigravity.hasBackup}
-              onClick={() => void handleRestore("antigravity", scan?.antigravity.asarPath ?? null)}
+              onAction={() => handleRestore("antigravity", scan?.antigravity.asarPath ?? null)}
             >
               一键还原
-            </button>
+            </BusyButton>
           </div>
           {scan?.antigravity.notes.map((n, i) => (
             <div className="note-box" key={i}>

@@ -27,9 +27,8 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tx_engine::{
-    checked_path, discover_pending_journals_readonly, file_sha256_hex, retry_transient_fs,
-    sha256_hex, validate_id, write_atomic_json, AuditRecord, AuditSink, SharedStateRoot,
-    TargetLockGuard,
+    discover_pending_journals_readonly, file_sha256_hex, retry_transient_fs, sha256_hex,
+    validate_id, write_atomic_json, AuditRecord, AuditSink, SharedStateRoot, TargetLockGuard,
 };
 
 use crate::cli_manager::{reconcile_path_entries_after_removal, PathEnvStore};
@@ -255,35 +254,18 @@ fn measure_path_bytes_no_follow(path: &Path) -> u64 {
     0
 }
 
-/// Recursively verify that neither `path` nor ANY descendant inside it is a symlink or
-/// Windows junction/reparse point BEFORE deleting anything!
-fn assert_tree_has_no_symlinks(path: &Path) -> Result<()> {
-    if !path.try_exists()? && fs::symlink_metadata(path).is_err() {
-        return Ok(());
+fn verify_removal_target(path: &Path) -> Result<()> {
+    // Keep the transaction path error for invalid roots and the installer error for linked members.
+    tx_engine::checked_path(path)?;
+    tx_engine::ensure_tree_has_no_links(path).map_err(tree_error)
+}
+
+fn tree_error(err: tx_engine::TxError) -> InstallerError {
+    match err {
+        tx_engine::TxError::UnsafePath(path) => InstallerError::UnsafePath(path),
+        tx_engine::TxError::Io(err) => InstallerError::Io(err),
+        other => other.into(),
     }
-    let _ = checked_path(path)?;
-    if is_symlink_or_reparse(path)? {
-        return Err(InstallerError::UnsafePath(format!(
-            "拒绝删除符号链接或目录联接目标: {}",
-            path.display()
-        )));
-    }
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        for entry in fs::read_dir(path)? {
-            let child = entry?.path();
-            if is_symlink_or_reparse(&child)? {
-                return Err(InstallerError::UnsafePath(format!(
-                    "拒绝删除包含越界符号链接或目录联接的目录项: {}",
-                    child.display()
-                )));
-            }
-            if fs::symlink_metadata(&child)?.is_dir() {
-                assert_tree_has_no_symlinks(&child)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Serialize)]
@@ -566,18 +548,13 @@ fn finalize_uninstall_tx(
 
     if !jrn.files_deleted {
         for path in &jrn.items_to_delete {
-            assert_tree_has_no_symlinks(path)?;
+            verify_removal_target(path)?;
         }
         for path in &jrn.items_to_delete {
             if !path.try_exists()? {
                 continue;
             }
-            let meta = fs::symlink_metadata(path)?;
-            if meta.is_dir() {
-                retry_transient_fs(|| fs::remove_dir_all(path))?;
-            } else {
-                retry_transient_fs(|| fs::remove_file(path))?;
-            }
+            tx_engine::remove_tree_no_links(path).map_err(tree_error)?;
             if !jrn.removed_paths.contains(path) {
                 jrn.removed_paths.push(path.clone());
             }
@@ -940,7 +917,7 @@ pub fn execute_uninstall_plan_with_hooks(
         .collect();
 
     for path in &items_to_delete {
-        assert_tree_has_no_symlinks(path)?;
+        verify_removal_target(path)?;
     }
 
     if record.install_method == InstallerKind::NativeInstaller {

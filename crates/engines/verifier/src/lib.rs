@@ -805,7 +805,7 @@ mod tests {
         assert!(r1.response_schema_valid);
         assert_eq!(r1.auth_evidence, AuthEvidence::ValidModelList);
         assert_eq!(r1.model_count, 2);
-        let raw_openai_req = &req1.lock().unwrap()[0];
+        let raw_openai_req = req1.lock().unwrap()[0].clone();
         assert!(raw_openai_req.contains("GET /v1/models "));
         assert!(raw_openai_req
             .to_ascii_lowercase()
@@ -827,7 +827,7 @@ mod tests {
         assert_eq!(r2.auth_evidence, AuthEvidence::ValidModelList);
         assert_eq!(r2.model_count, 2);
         assert_eq!(r2.sample_models[0], "claude-sonnet-4-6");
-        let raw_ant_req = &req2.lock().unwrap()[0];
+        let raw_ant_req = req2.lock().unwrap()[0].clone();
         assert!(raw_ant_req.contains("GET /v1/models "));
         assert!(raw_ant_req
             .to_ascii_lowercase()

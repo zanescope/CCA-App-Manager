@@ -40,10 +40,10 @@
 | **R5** | **P1** | 已实现 | `ts-rs` 自动生成 `generated.ts` 并配套断言**真实 Tauri 命令名/参数键名与向后兼容**；跨进程、跨重启全局唯一 `next_tx_id` | Slice 2 |
 | **R4** | **P1** | 公共脱敏层已实现 | `redaction.rs` 与 `privacy_redaction_cases.json` 已在 M2.2–M2.4 落地；M2.5 将**纯文本脱敏引擎下沉至 `workbench` 之下的公共基础层**（供 `verifier`/`connections` 复用，`AuditRecord` 投影留于 `workbench`）并引入 `SecretString` | Slice 2 |
 | **R2** | **P0** | 锚点已实现，体积见实测 | `oxc_parser` 替换 `js_lexer`、统一单遍历 AST 补丁器与 `antigravity` 拆分已落地；M2.5 仅补「客户端版本 + ASAR SHA-256 显式 `preloadEntryPath` 锚点」并实测 Release 体积增量 | Slice 2 |
-| **R6** | **P2** | 前端测试底座已实现，后续重构归 Slice 3 | **前端 `vitest` + `happy-dom` 前移至 Slice 2** 替代脆弱手工 `new Function` 假 Hook 测试；Slice 3 收敛公共原语、拆分巨石文件与启用 `clippy -D warnings` | Slice 2 / 3 |
-| **R3** | **P1** | 待启动 | `GuardedMutationSession` + 编译期 `ClientAdapter` 静态注册表 + 统一 `dir-publish.json`（显式持久化 `publish_kind` 与来源凭据载荷以兼顾 Store 克隆写凭据与 ZIP 发布清凭据） | Slice 3 |
-| **R10** | **P1** | 待启动 | 可审计归档备份留存 GC、**提交前暂存重签钩子 `PreCommitBundleSigner`**（严禁在不可变 `Committed` 后重签；真实 macOS 签收在 M4）、`ReplaceFileW` TOCTOU 修复 | Slice 3 |
-| **R11** | **P2** | 待启动 | 前端 `FlavorContext`、分级通知队列、`OperationProgressBar`、按钮级 `busyKey` 防连点、`refreshAll` 乱序保护与长任务重连（`useOperationReattach`） | Slice 3 |
+| **R6** | **P2** | 已签收（Slice 2 / 3） | **前端 `vitest` + `happy-dom` 前移至 Slice 2** 替代脆弱手工 `new Function` 假 Hook 测试；Slice 3 收敛公共原语、拆分巨石文件与启用 `clippy -D warnings` | Slice 2 / 3 |
+| **R3** | **P1** | 已通过 Windows 本地验收 | `GuardedMutationSession` + 编译期 `ClientAdapter` 静态注册表 + 统一 `dir-publish.json`（显式持久化 `publish_kind` 与来源凭据载荷以兼顾 Store 克隆写凭据与 ZIP 发布清凭据） | Slice 3 |
+| **R10** | **P1** | 已通过 Windows 本地验收 | 可审计归档备份留存 GC、**提交前暂存重签钩子 `PreCommitBundleSigner`**（严禁在不可变 `Committed` 后重签；真实 macOS 签收在 M4）、`ReplaceFileW` TOCTOU 修复 | Slice 3 |
+| **R11** | **P2** | 已通过 Windows 本地验收 | 前端 `FlavorContext`、分级通知队列、`OperationProgressBar`、按钮级 `busyKey` 防连点、`refreshAll` 乱序保护与长任务重连（`useOperationReattach`） | Slice 3 |
 
 ---
 
@@ -191,6 +191,21 @@ R8 的安装包下载默认仅允许同源公网 HTTPS 跳转，经摘要校验�
 - **Antigravity 入口**。外部词库可按客户端版本和整包 ASAR SHA-256 声明显式入口。已匹配但无效的入口会中止操作。工作台重复汉化时同时核对已提交的补丁身份与原备份身份。[入口契约](localization.md)
 
 **Release 体积**。Windows x64、同一组前端资源、相同 Rust Release 配置。保留 `oxc_parser` 的桌面可执行文件为 15,985,664 字节。在独立对照目录中关闭三处解析调用、保留下游 AST 消费代码后，可执行文件为 15,279,104 字节。链接解析器的实测增量为 **706,560 字节（690 KiB）**，低于蓝图的 1–1.5 MB 参考预算。运行 `npm run build` 后可用 `node scripts/measure-parser-size.mjs` 复测。[体积对照例程](../../scripts/measure-parser-size.mjs)
+
+### Slice 3 实测记录（2026-11-29）
+
+Slice 2 的实现、正式回归与文档已提交至本地 `main`，提交为 `aeec2e6`。提交前逐文件核对了 187 个文件。Slice 3 从此提交开始。
+
+| 核对项 | 可复验的场景 |
+|---|---|
+| 写入编排 | 客户端注册表提供进程、签名与 bundle 策略。安装目标授权、持锁复读、未决事务、基线与进程检查纳入写会话。通用与客户端专用入口共享提交门控，Codex 跨安装配置写入保留持久化登记，未完成的卸载阻止新还原。回归从真实工作台入口同时检查操作阶段、共享配置锁和退出保护。[写会话](../../crates/workbench/src/coordinator/mutation.rs) · [客户端注册表](../../crates/workbench/src/client_adapter.rs) |
+| 两代发布与恢复 | 父目录同步失败会停在可重放的日志阶段。Store 重命名后中断，重启补写已核验凭据；凭据写入或后续审计失败时保留标记，再次重放使用同一登记时间。ZIP 升级中断后清除旧 Store 凭据。v1 首次安装与原地升级分别在改名后中断，移走原 ZIP，再从无 `publish_kind` 的历史日志恢复。[Store 与 ZIP](../../crates/workbench/tests/suite_e_lifecycle/store.rs) · [历史格式](../../crates/engines/installer/tests/suite_e_offline/publication.rs) |
+| 暂存签名与备份 | 签名失败时核对原目录；签名成功后用独立进程中断并重启恢复；提交后逐文件核对最终摘要，再还原、再次汉化。GC 保留活跃备份和最近归档，验证未决事务阻断及审计失败后重放。[签名与 GC 回归](../../crates/engines/electron-state/src/tests/retention_signing.rs) |
+| 工作台与工程门禁 | 分级通知按来源清除，异步按钮跨页共享进行中的操作键。重连读取后端快照，提交阶段持续显示进度。新扫描使旧扫描、登记、健康结果和审计响应失效。工作区的 Windows/macOS CI 配置均启用严格 Clippy。[工作台回归](../../tests/frontend/workbench.test.jsx) · [竞态回归](../../tests/frontend/privacy.test.jsx) · [CI](../../.github/workflows/ci.yml) |
+
+**M2.5 签收结论**。Windows 本地冻结源码的全量工作区回归通过 263 项，0 项失败。另有 5 个标记为 ignored 的子进程辅助入口，由父测试调用。严格 Clippy 和编译检查覆盖工作区全部目标，Rust 格式、前端生产构建、8 项 Node 测试、38 项 React 测试与 7 组真实 Edge 回归均通过。历史差分另行重放，Claude/Codex 的 102 + 114 个场景、Antigravity 内存和磁盘入口各 326 个场景、M2.1 的 34 + 7 个场景均与签收基线一致。可进入 M3A。
+
+此前性能实测保留在 Slice 1A、1B。首次有备份完整校验中位数为 990 ms，高于 300 ms 参考目标；WAL 总读写量实测降幅为 11.11%–22.22%。本轮签名回归验证暂存、WAL 和恢复，覆盖已有签名成员的替换。签名工具改变文件集合时在准备阶段中止。Apple Silicon 真机 `codesign`、首次签名布局以及生产发布仍在 M4 验收。
 
 ### 四切片验收门禁
 

@@ -1694,13 +1694,13 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
             builder.add_text("node_modules/reader/z.cjs", &plugin_src);
             for i in 0..65 {
                 builder.add_text(
-                    &format!("node_modules/noise/tool{i}.js"),
+                    format!("node_modules/noise/tool{i}.js"),
                     "module.exports={}",
                 );
             }
             for i in 0..extra_reader_files {
                 builder.add_text(
-                    &format!("node_modules/reader/a{i:03}.js"),
+                    format!("node_modules/reader/a{i:03}.js"),
                     "module.exports={}",
                 );
             }
@@ -1999,11 +1999,11 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
             let mut b = asar_core::fixture::AsarFixtureBuilder::new();
             b.add_text(
                 format!("factory.{ext}"),
-                &format!("{PRELUDE}let q=f;{export}q=cache;"),
+                format!("{PRELUDE}let q=f;{export}q=cache;"),
             );
             b.add_text(
                 format!("main.{ext}"),
-                &format!("{import}console.log(make().get('enable_i18n',false));"),
+                format!("{import}console.log(make().get('enable_i18n',false));"),
             );
             let (bytes, _) = b.build_bytes().unwrap();
             assert!(

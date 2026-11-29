@@ -264,3 +264,8 @@ body {
   border: 1px solid var(--border);
   font-size: 13px;
 }
+
+.banner[data-level="error"] { border-inline-start: 3px solid #ad3737; }
+.banner[data-level="warning"] { border-inline-start: 3px solid #96600b; }
+.notice-dismiss { float: right; cursor: pointer; color: inherit; border: 0; background: transparent; }
+.banner progress { vertical-align: middle; margin-inline-end: 10px; }

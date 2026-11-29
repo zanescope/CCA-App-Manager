@@ -74,12 +74,7 @@ impl ProcessProbe for SystemProcessProbe {
 }
 
 pub fn expected_process_names(app: &str) -> &'static [&'static str] {
-    match app {
-        "codex" => &["Codex.exe", "Codex"],
-        "claude" => &["Claude.exe", "cowork-svc.exe", "Claude"],
-        "antigravity" => &["Antigravity.exe", "Antigravity"],
-        _ => &[],
-    }
+    crate::client_adapter::ClientAdapter::find(app).map_or(&[], |adapter| adapter.process_names)
 }
 
 pub fn parse_windows_tasklist_csv(stdout: &str) -> Vec<String> {
@@ -120,18 +115,22 @@ fn path_is_inside_or_equal(candidate: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn target_uses_chatgpt_exe(install_root: Option<&Path>, target_exe_path: Option<&Path>) -> bool {
+fn target_uses_alternate_gui(
+    name: &str,
+    install_root: Option<&Path>,
+    target_exe_path: Option<&Path>,
+) -> bool {
     if let Some(exe) = target_exe_path {
         if exe
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("ChatGPT.exe"))
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
         {
             return true;
         }
     }
     if let Some(root) = install_root {
-        if root.join("ChatGPT.exe").is_file() || root.join("app").join("ChatGPT.exe").is_file() {
+        if root.join(name).is_file() || root.join("app").join(name).is_file() {
             return true;
         }
     }
@@ -201,12 +200,13 @@ pub fn evaluate_running_processes_for_target(
 
     // 3. Codex 26.915+ `ChatGPT.exe` conservative fallback when a process's path cannot be queried
     //    (e.g. elevated process or name-only probe) and this installation actually uses `ChatGPT.exe`.
-    if app == "codex" && target_uses_chatgpt_exe(install_root, target_exe_path) {
+    if let Some(gui) = crate::client_adapter::ClientAdapter::find(app)
+        .and_then(|adapter| adapter.alternate_gui)
+        .filter(|name| target_uses_alternate_gui(name, install_root, target_exe_path))
+    {
         for proc_info in active {
-            if proc_info.name.eq_ignore_ascii_case("ChatGPT.exe")
-                && proc_info.executable_path.is_none()
-            {
-                push_unique(&mut running, "ChatGPT.exe".to_string());
+            if proc_info.name.eq_ignore_ascii_case(gui) && proc_info.executable_path.is_none() {
+                push_unique(&mut running, gui.to_string());
             }
         }
     }

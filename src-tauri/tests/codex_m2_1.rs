@@ -641,7 +641,7 @@ fn desktop_ipc_portable_publish_crash_recovers_after_restart_via_scanned_localiz
             let (_, state_dir) = fresh_shared
                 .install_dir_for(&default_portable_dest)
                 .unwrap();
-            assert!(!state_dir.join("portable-staging.json").exists());
+            assert!(!state_dir.join("dir-publish.json").exists());
 
             let reg_raw =
                 fs::read_to_string(shared_dir.join("registered-installations.json")).unwrap();

@@ -88,22 +88,7 @@ pub fn resolve_codex_payload_root(source_root: &Path) -> Result<PathBuf> {
     )))
 }
 
-fn is_symlink_or_reparse(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                meta.file_attributes() & 0x400 != 0
-            }
-            #[cfg(not(windows))]
-            {
-                meta.file_type().is_symlink()
-            }
-        }
-        Err(_) => false,
-    }
-}
+use fs_guard::is_symlink_or_reparse;
 
 fn xml_attr_value<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     let needle = format!("{attr}=\"");
@@ -183,7 +168,7 @@ pub fn parse_appx_manifest_main_executable(manifest_xml: &str) -> Option<PathBuf
 }
 
 fn validate_candidate_exe_within(base: &Path, candidate: &Path) -> Option<PathBuf> {
-    if !candidate.is_file() || is_symlink_or_reparse(candidate) {
+    if !candidate.is_file() || is_symlink_or_reparse(candidate).unwrap_or(true) {
         return None;
     }
     let canon_base = base.canonicalize().ok()?;
@@ -208,7 +193,7 @@ pub fn resolve_codex_main_exe(install_root: &Path, payload_root: &Path) -> Optio
     // 1. Check AppxManifest.xml at install_root (or payload_root).
     for manifest_base in [install_root, payload_root] {
         let manifest_path = manifest_base.join("AppxManifest.xml");
-        if manifest_path.is_file() && !is_symlink_or_reparse(&manifest_path) {
+        if manifest_path.is_file() && !is_symlink_or_reparse(&manifest_path).unwrap_or(true) {
             if let Ok(xml) = fs::read_to_string(&manifest_path) {
                 if let Some(rel_exec) = parse_appx_manifest_main_executable(&xml) {
                     let candidate = manifest_base.join(&rel_exec);

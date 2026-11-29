@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { OperationCancellation } from "./OperationCancellation";
+import { OperationProgressBar } from "./OperationProgressBar";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import { InstallationPage } from "../features/lifecycle/InstallationPage";
@@ -15,9 +15,8 @@ import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
 export default function App() {
   const [tab, setTab] = useState<TabKey>("localize");
   const [privacyMode, setPrivacyMode] = useState(false);
-  const { statusMessage, audit, lifecycle, localization, verification } = useWorkbench(privacyMode);
+  const { notifications, dismissNotice, audit, lifecycle, localization, verification } = useWorkbench(privacyMode);
   const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
-  const parsedBanner = statusMessage ? parseStatusBanner(statusMessage) : null;
 
   return (
     <div className="app-shell">
@@ -25,11 +24,11 @@ export default function App() {
         privacyMode={privacyMode}
         scanning={lifecycle.scanning}
         onTogglePrivacy={() => setPrivacyMode((value) => !value)}
-        onRescan={() => void lifecycle.refreshAll(true)}
+        onRescan={() => lifecycle.refreshAll(true)}
       />
       <WorkbenchNavigation tab={tab} setTab={setTab} auditCount={audit.auditLogs.length} />
 
-      <OperationCancellation />
+      <OperationProgressBar />
       <ConfigHealthBanner
         health={lifecycle.configHealth}
         privacyMode={privacyMode}
@@ -60,8 +59,10 @@ export default function App() {
         </div>
       )}
 
-      {parsedBanner && (
-        <div className="banner">
+      {notifications.map(({ source, message, level }) => {
+        const parsedBanner = parseStatusBanner(message);
+        return <div key={source} className="banner" data-level={level} role={level === "error" ? "alert" : "status"}>
+          <button type="button" className="notice-dismiss" onClick={() => dismissNotice(source, message)} aria-label="关闭通知">×</button>
           <div>{maskSensitive(parsedBanner.primary, privacyMode, extraSecrets)}</div>
           {parsedBanner.detail && (
             <details style={{ marginTop: 6 }}>
@@ -71,8 +72,8 @@ export default function App() {
               </div>
             </details>
           )}
-        </div>
-      )}
+        </div>;
+      })}
     </div>
   );
 }

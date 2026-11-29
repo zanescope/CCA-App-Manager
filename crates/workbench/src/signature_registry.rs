@@ -108,7 +108,9 @@ impl SignatureVerifierRegistry {
         if self.policy != SignatureVerifierPolicy::Production {
             return false;
         }
-        self.custom_pins.contains_key(app) || app == "codex"
+        self.custom_pins.contains_key(app)
+            || crate::client_adapter::ClientAdapter::find(app)
+                .is_some_and(|client| client.pinned_verifier.is_some())
     }
 
     pub fn verifier_for(&self, app: &str) -> Box<dyn SignatureVerifier> {
@@ -120,12 +122,12 @@ impl SignatureVerifierRegistry {
                 if let Some(pin) = self.custom_pins.get(app) {
                     return Box::new(PlatformSignatureVerifier::new(pin.clone()));
                 }
-                match app {
-                    "codex" => Box::new(PlatformSignatureVerifier::for_openai_codex()),
-                    // Claude & Antigravity stay honestly conservative (`UnsignedOrUnverified`)
-                    // until real Windows/macOS official signing certs are captured & verified on
-                    // hardware in M4 (never fabricate unverified cert GUIDs or Apple Team IDs).
-                    _ => Box::new(ConservativeDefaultSignatureVerifier),
+                if let Some(build) = crate::client_adapter::ClientAdapter::find(app)
+                    .and_then(|client| client.pinned_verifier)
+                {
+                    Box::new(build())
+                } else {
+                    Box::new(ConservativeDefaultSignatureVerifier)
                 }
             }
             SignatureVerifierPolicy::Conservative => Box::new(ConservativeDefaultSignatureVerifier),

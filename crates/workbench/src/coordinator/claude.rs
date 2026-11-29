@@ -52,58 +52,25 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudeLocalizeResult, WorkbenchError> {
-        if target.app != "claude" {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "execute_guarded_claude_localize 仅适用于 Claude 安装目标。",
-            ));
-        }
-        self.validate_target_paths(target)?;
-        self.ensure_writable_installation(target)?;
-        if let Some(dir) = &options.override_pack_dir {
-            let _ = self.path_guard.validate_allowed(dir)?;
-        }
-
-        let phase_guard =
-            self.operation_tracker
-                .enter("claude-localize", tx_id, OperationPhase::Preparing);
-        phase_guard.checkpoint()?;
-        let locks = self.acquire_install_and_shared_locks(
-            "claude",
-            &target.install_root,
+        let session = self.begin_mutation(
+            target,
+            InstallMutation::Localize(TargetApp::Claude),
             tx_id,
-            "localize",
+            options.override_pack_dir.as_deref(),
+            sig_verifier,
+            probe,
         )?;
-        let lock = &locks.install;
-        tx_engine::require_new_tx_id(lock, tx_id)?;
-
-        // Lock-inner re-read & post-terminal finalization (under Finishing quit guard); block if unresolved.
-        let inspection =
-            self.finalize_terminal_journals_under_lock(lock, "claude-install-wal-finalize")?;
-        if let Some(blocking) = inspection.unresolved_journals.first() {
-            return Err(WorkbenchError::new(
-                ErrorCode::ManualReviewRequired,
-                format!(
-                    "存在未解决事务 {}（{:?}），已阻止 Claude 汉化；请先执行受控恢复。",
-                    blocking.tx_id, blocking.state
-                ),
-            ));
-        }
-
-        // Enforce ProcessGuard for BOTH `Claude.exe` and `cowork-svc.exe`!
-        let proc_report = check_app_processes_with_probe("claude", probe);
-        if let Some(blocked) = proc_report.into_blocking_error() {
-            return Err(blocked);
-        }
+        let lock = &session.locks.install;
+        let target = &session.target;
 
         // Load verified i18n pack (builtin or SHA-256 verified override + lint gate).
         let (pack, pack_source_kind) = resolve_pack(
             options.override_pack_dir.as_deref(),
-            TargetApp::Claude,
+            session.adapter.kind,
             options.locale,
         )?;
 
-        phase_guard.checkpoint()?;
+        session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
         let plan = plan_claude_asar_files(
             &target.primary_asar,
@@ -132,7 +99,7 @@ impl OperationCoordinator {
         {
             let backups_dir = lock.backups_dir();
             let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
-                .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
+                .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
             if classification.state == InstallBaselineState::PatchedByCca {
                 let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
                     WorkbenchError::new(
@@ -141,13 +108,13 @@ impl OperationCoordinator {
                     )
                 })?;
                 electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
+                    .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
                 electron_state::verify_macos_bundle_sync_compatible(
                     target,
                     &classification.current_header_hashes,
-                    macos_bundle_sync_mode_for("claude"),
+                    session.adapter.bundle_sync,
                 )
-                .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
+                .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
                 let primary_sha = classification
                     .current_file_hashes
                     .get("primary_asar")
@@ -158,7 +125,7 @@ impl OperationCoordinator {
                     .cloned()
                     .unwrap_or_default();
                 let now = chrono::Utc::now().to_rfc3339();
-                phase_guard.transition(OperationPhase::Finishing)?;
+                session.enter_finishing()?;
                 self.audit_store.try_push(AuditRecord {
                     timestamp: now.clone(),
                     app: "claude".into(),
@@ -212,23 +179,24 @@ impl OperationCoordinator {
             }
         }
 
-        phase_guard.transition(OperationPhase::Committing)?;
-        let patch = execute_versioned_asar_patch_with_bundle_sync(
+        let patch = execute_versioned_asar_patch_with_precommit(
             lock,
             target,
             &plan.primary_spec,
             secondary_spec_for_tx,
             &[],
             None,
-            macos_bundle_sync_mode_for("claude"),
+            session.adapter.bundle_sync,
             tx_id,
             &self.flavor_id,
             &note,
             sig_verifier,
             &self.audit_store,
+            self.bundle_signer.as_ref(),
+            &mut || session.enter_wal_commit(),
         )
-        .map_err(|e| self.baseline_error(&phase_guard, lock, target, e))?;
-        phase_guard.transition(OperationPhase::Finishing)?;
+        .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
+        session.enter_finishing()?;
 
         Ok(ClaudeLocalizeResult {
             patch,

@@ -1,3 +1,4 @@
+import { BusyButton } from "../../shared/BusyButton";
 import { AuthEvidence } from "../../shared/ipc";
 import { formatVerifyReportForDisplay } from "../../shared/privacy";
 import { VerificationController, VerificationProtocol } from "./useVerification";
@@ -67,13 +68,13 @@ export function VerificationPanel({ privacyMode, verification }: VerificationPan
           允许本次核验跟随同源 HTTPS 重定向
         </span>
       </label>
-      <button
+      <BusyButton busyKey="VerifyModels"
         className="btn btn-primary"
         disabled={checking || !apiKey.trim()}
-        onClick={() => void handleVerifyModels()}
+        onAction={() => handleVerifyModels()}
       >
         {checking ? "正在检查…" : "开始 L0 核验"}
-      </button>
+      </BusyButton>
       {verifyReport && displayedReport && (
         <div className="banner">
           <strong>{displayedReport.message}</strong>

@@ -1,0 +1,6 @@
+[package]
+name = "fs-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Link-aware filesystem inspection shared by adapters and write engines."

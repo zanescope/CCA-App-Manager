@@ -454,15 +454,7 @@ fn copy_verified(
     Ok(())
 }
 
-pub fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    meta.is_symlink()
-}
+pub use fs_guard::metadata_is_link as is_link;
 
 /// Derive Electron's external unpacked sidecar directory (`<asar>.unpacked`).
 pub fn unpacked_sidecar_dir(asar_path: &Path) -> PathBuf {

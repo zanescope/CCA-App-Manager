@@ -991,72 +991,73 @@ fn m23_macos_antigravity_rejects_active_electron_framework_digest_slot_before_an
     let _ = fs::remove_dir_all(&base);
 }
 
+fn build_claude_macos_fixture(claude_app: &Path) -> InstallTargetFiles {
+    use asar_core::{compute_macos_integrity_dictionary_digest, ELECTRON_37_MACOS_SENTINEL};
+    let claude_primary = claude_app.join("Contents/Resources/app.asar");
+    let claude_secondary = claude_app.join("Contents/Resources/ion-dist.asar");
+    let claude_plist = claude_app.join("Contents/Info.plist");
+    let claude_fw = claude_app
+        .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
+
+    let mut cb1 = AsarFixtureBuilder::new();
+    cb1.with_package_version("claude", "1.0.10")
+        .add_text("dist/main.js", r#"const m = { label: "Quit Claude" };"#);
+    let c_h1 = cb1.write_to_disk(&claude_primary).unwrap();
+
+    let mut cb2 = AsarFixtureBuilder::new();
+    cb2.add_text(
+        "assets/ui.js",
+        r#"const b = { title: "New Conversation" };"#,
+    );
+    let c_h2 = cb2.write_to_disk(&claude_secondary).unwrap();
+
+    let mut expected_map = std::collections::BTreeMap::new();
+    expected_map.insert(
+        "Resources/app.asar".to_string(),
+        ("SHA256".into(), c_h1.clone()),
+    );
+    expected_map.insert(
+        "Resources/ion-dist.asar".to_string(),
+        ("SHA256".into(), c_h2.clone()),
+    );
+    let plist_bytes = asar_core::fixture::build_binary_info_plist(
+        "com.anthropic.claudefordesktop",
+        &[
+            ("Resources/app.asar", &c_h1),
+            ("Resources/ion-dist.asar", &c_h2),
+        ],
+    );
+    fs::create_dir_all(claude_plist.parent().unwrap()).unwrap();
+    fs::write(&claude_plist, &plist_bytes).unwrap();
+
+    let digest = compute_macos_integrity_dictionary_digest(&expected_map);
+    let mut fw = b"FAKE-UNIVERSAL-MACHO".to_vec();
+    for _ in 0..2 {
+        fw.extend_from_slice(ELECTRON_37_MACOS_SENTINEL.as_bytes());
+        fw.push(1);
+        fw.push(1);
+        fw.extend_from_slice(&digest);
+        fw.extend_from_slice(b"-GAP-");
+    }
+    fs::create_dir_all(claude_fw.parent().unwrap()).unwrap();
+    fs::write(&claude_fw, &fw).unwrap();
+
+    InstallTargetFiles {
+        app: "claude".into(),
+        install_root: claude_app.to_path_buf(),
+        primary_asar: claude_primary,
+        secondary_asar: Some(claude_secondary),
+        exe_path: None,
+        explicit_app_version: None,
+    }
+}
+
 #[test]
 fn m23_macos_claude_legacy_e49ecb9_backup_upgrades_on_manual_backup_and_localize_then_restores() {
     use asar_core::{
         compute_macos_integrity_dictionary_digest, plist_integrity_entries,
-        read_electron_framework_active_digests, ELECTRON_37_MACOS_SENTINEL,
+        read_electron_framework_active_digests,
     };
-
-    fn build_claude_macos_fixture(claude_app: &Path) -> InstallTargetFiles {
-        let claude_primary = claude_app.join("Contents/Resources/app.asar");
-        let claude_secondary = claude_app.join("Contents/Resources/ion-dist.asar");
-        let claude_plist = claude_app.join("Contents/Info.plist");
-        let claude_fw = claude_app
-            .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
-
-        let mut cb1 = AsarFixtureBuilder::new();
-        cb1.with_package_version("claude", "1.0.10")
-            .add_text("dist/main.js", r#"const m = { label: "Quit Claude" };"#);
-        let c_h1 = cb1.write_to_disk(&claude_primary).unwrap();
-
-        let mut cb2 = AsarFixtureBuilder::new();
-        cb2.add_text(
-            "assets/ui.js",
-            r#"const b = { title: "New Conversation" };"#,
-        );
-        let c_h2 = cb2.write_to_disk(&claude_secondary).unwrap();
-
-        let mut expected_map = std::collections::BTreeMap::new();
-        expected_map.insert(
-            "Resources/app.asar".to_string(),
-            ("SHA256".into(), c_h1.clone()),
-        );
-        expected_map.insert(
-            "Resources/ion-dist.asar".to_string(),
-            ("SHA256".into(), c_h2.clone()),
-        );
-        let plist_bytes = asar_core::fixture::build_binary_info_plist(
-            "com.anthropic.claudefordesktop",
-            &[
-                ("Resources/app.asar", &c_h1),
-                ("Resources/ion-dist.asar", &c_h2),
-            ],
-        );
-        fs::create_dir_all(claude_plist.parent().unwrap()).unwrap();
-        fs::write(&claude_plist, &plist_bytes).unwrap();
-
-        let digest = compute_macos_integrity_dictionary_digest(&expected_map);
-        let mut fw = b"FAKE-UNIVERSAL-MACHO".to_vec();
-        for _ in 0..2 {
-            fw.extend_from_slice(ELECTRON_37_MACOS_SENTINEL.as_bytes());
-            fw.push(1);
-            fw.push(1);
-            fw.extend_from_slice(&digest);
-            fw.extend_from_slice(b"-GAP-");
-        }
-        fs::create_dir_all(claude_fw.parent().unwrap()).unwrap();
-        fs::write(&claude_fw, &fw).unwrap();
-
-        InstallTargetFiles {
-            app: "claude".into(),
-            install_root: claude_app.to_path_buf(),
-            primary_asar: claude_primary,
-            secondary_asar: Some(claude_secondary),
-            exe_path: None,
-            explicit_app_version: None,
-        }
-    }
 
     fn seed_legacy_e49ecb9_dual_asar_backup(
         shared: &SharedStateRoot,
@@ -1512,4 +1513,142 @@ fn m23_macos_antigravity_without_plist_integrity_still_rejects_active_framework_
     }
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn guarded_localization_keeps_signing_cancellable_and_cleans_up_failed_preparation() {
+    use std::sync::{Arc, Weak};
+    use workbench::{CancelOutcome, ErrorCode, OperationPhase};
+
+    struct Signer {
+        coordinator: Weak<OperationCoordinator>,
+        cancel: bool,
+        operation: &'static str,
+        mode: electron_state::MacosBundleSyncMode,
+    }
+    impl electron_state::PreCommitBundleSigner for Signer {
+        fn sign_and_verify(
+            &self,
+            staged: &Path,
+            mode: electron_state::MacosBundleSyncMode,
+        ) -> electron_state::Result<()> {
+            assert_eq!(mode, self.mode);
+            let coordinator = self.coordinator.upgrade().unwrap();
+            let snapshot = coordinator.operation_snapshot();
+            let progress = snapshot.progress.unwrap();
+            assert_eq!(progress.operation_kind, self.operation);
+            assert_eq!(progress.phase, OperationPhase::Preparing);
+            assert!(progress.cancellable);
+            assert!(staged.join("Contents/Info.plist").is_file());
+            if self.cancel {
+                assert_eq!(
+                    coordinator.operation_tracker.cancel(&progress.operation_id),
+                    CancelOutcome::Accepted
+                );
+                Ok(())
+            } else {
+                Err(electron_state::InstallStateError::SignatureFailed(
+                    "fixture signer rejected".into(),
+                ))
+            }
+        }
+    }
+
+    for (app, generic) in [
+        ("claude", false),
+        ("claude", true),
+        ("codex", true),
+        ("antigravity", true),
+    ] {
+        for (cancel, expected) in [
+            (true, ErrorCode::OperationCancelled),
+            (false, ErrorCode::SignatureFailed),
+        ] {
+            let base = temp_case_dir("signed-mutation");
+            let mut target = build_claude_macos_fixture(&base.join("Client.app"));
+            if generic {
+                target.app = app.into();
+                // Some signed apps omit ElectronAsarIntegrity. Signing must still run there.
+                fs::write(
+                    target.install_root.join("Contents/Info.plist"),
+                    b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict></dict></plist>",
+                )
+                .unwrap();
+                fs::remove_file(target.install_root.join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework")).unwrap();
+            }
+            let original = snapshot_dir_sha256(&target.install_root, false).unwrap();
+            let coordinator = Arc::new_cyclic(|weak| {
+                OperationCoordinator::new(
+                    SharedStateRoot::with_base_dir(base.join("shared")),
+                    PathGuard::empty(),
+                    AuditStore::open(base.join("audit.jsonl")),
+                    "test",
+                )
+                .with_bundle_signer(Arc::new(Signer {
+                    coordinator: weak.clone(),
+                    cancel,
+                    operation: if generic {
+                        "localize"
+                    } else {
+                        "claude-localize"
+                    },
+                    mode: if app == "antigravity" {
+                        electron_state::MacosBundleSyncMode::PlistOnly
+                    } else {
+                        electron_state::MacosBundleSyncMode::PlistAndFramework
+                    },
+                }))
+            });
+            coordinator
+                .path_guard
+                .set_detected_installations(vec![target.clone()])
+                .unwrap();
+            let (send, events) = std::sync::mpsc::channel();
+            coordinator
+                .operation_tracker
+                .set_progress_observer(move |p| send.send(p.phase).unwrap());
+            let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+            let probe = StaticProbe(vec![]);
+            let error = if generic {
+                let mut primary = asar_core::AsarPatchSpec::new();
+                primary.replace("dist/main.js", b"const label = 'Quit'".to_vec());
+                coordinator
+                    .execute_guarded_patch(
+                        &target,
+                        &primary,
+                        None,
+                        &[],
+                        "signing-test",
+                        "generic",
+                        &sig,
+                        &probe,
+                    )
+                    .unwrap_err()
+            } else {
+                coordinator
+                    .execute_guarded_claude_localize(
+                        &target,
+                        &Default::default(),
+                        "signing-test",
+                        &sig,
+                        &probe,
+                    )
+                    .unwrap_err()
+            };
+            assert_eq!(error.code, expected, "{error}");
+            assert_eq!(
+                snapshot_dir_sha256(&target.install_root, false).unwrap(),
+                original
+            );
+            assert!(coordinator
+                .discover_pending(&target.install_root)
+                .unwrap()
+                .is_empty());
+            let phases: Vec<_> = events.try_iter().collect();
+            assert!(!phases.contains(&OperationPhase::Committing));
+            assert_eq!(phases.last(), Some(&OperationPhase::Idle));
+            drop(coordinator);
+            fs::remove_dir_all(base).unwrap();
+        }
+    }
 }

@@ -37,6 +37,7 @@ export interface LifecycleRefreshDeps {
   setManagedInstalls: (records: ManagedInstallRecord[]) => void;
   setConfigHealth: (health: ConfigHealthReport) => void;
   setStatusMessage: (message: string) => void;
+  isCurrent?: () => boolean;
   clearRefreshError?: () => void;
 }
 
@@ -60,12 +61,14 @@ export async function runLifecycleRefresh(deps: LifecycleRefreshDeps, manual = f
     failures.push(err);
   }
 
+  if (deps.isCurrent && !deps.isCurrent()) return;
   const [managedRes, healthRes, auditRes] = await Promise.allSettled([
     deps.listManagedInstallations(),
     deps.getConfigHealth(),
     deps.refreshAuditLogs(),
   ]);
 
+  if (deps.isCurrent && !deps.isCurrent()) return;
   if (managedRes.status === "fulfilled") {
     deps.setManagedInstalls(managedRes.value);
   } else {
@@ -94,7 +97,7 @@ interface LifecycleDependencies {
   onStatus: (message: string) => void;
   getStatusGeneration: () => number;
   clearOwnedStatus: (expected: string) => void;
-  refreshAuditLogs: () => Promise<void>;
+  refreshAuditLogs: (isCurrent: () => boolean) => Promise<void>;
 }
 
 export function useLifecycle({
@@ -136,10 +139,11 @@ export function useLifecycle({
     try {
       await runLifecycleRefresh(
         {
+          isCurrent: () => scanGeneration.current === generation,
           scanAllApps,
           listManagedInstallations,
           getConfigHealth,
-          refreshAuditLogs,
+          refreshAuditLogs: () => refreshAuditLogs(() => scanGeneration.current === generation),
           setScan: (report) => {
             if (scanGeneration.current === generation) setScan(report);
           },
@@ -167,6 +171,7 @@ export function useLifecycle({
 
   useEffect(() => {
     void refreshAll();
+    return () => { scanGeneration.current += 1; };
   }, []);
 
   async function handleCodexPortableClone(sourceRoot: string | null) {

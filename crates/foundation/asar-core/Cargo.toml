@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure-Rust Electron ASAR parser, patcher, SHA-256 block integrity calculator, and executable hash synchronizer for CCA-App-Manager."
 
 [dependencies]
+fs-guard.workspace = true
 ts-rs.workspace = true
 tx-engine = { path = "../tx-engine" }
 plist = "1"

@@ -154,18 +154,20 @@ impl OperationCoordinator {
                 }
             }
         }
-        let clear_store_provenance = |lk: &TargetLockGuard| -> Result<(), String> {
-            electron_state::clear_store_provenance_in_state_dir(lk.install_state_dir())
-                .map_err(|e| format!("清理旧商店副本来源记录失败：{e}"))
-        };
-        if let Some(outcome) = installer::recover_interrupted_dir_publish_under_lock_with_cleanup(
-            &self.shared_state,
-            lock,
-            &self.audit_store,
-            Some(&clear_store_provenance),
-        )? {
+        let (outcome, store_clone) = self.recover_directory_generation(lock)?;
+        if let Some(report) = store_clone {
+            refreshed_codex_target = Some(InstallTargetFiles {
+                app: "codex".into(),
+                install_root: PathBuf::from(report.dest_root),
+                primary_asar: PathBuf::from(report.asar_path),
+                secondary_asar: None,
+                exe_path: report.exe_path.map(PathBuf::from),
+                explicit_app_version: None,
+            });
+        }
+        if let Some(outcome) = outcome {
             recovered_any = true;
-            if app == "codex" && outcome.dest_root.is_dir() {
+            if app == "codex" && refreshed_codex_target.is_none() && outcome.dest_root.is_dir() {
                 if let Ok(validated) = validate_codex_portable_source(&outcome.dest_root) {
                     let target = InstallTargetFiles {
                         app: "codex".into(),
@@ -346,16 +348,15 @@ impl OperationCoordinator {
                         marker.display()
                     ))
                 })?;
-                let jrn: installer::DirPublishJournal =
-                    serde_json::from_slice(&raw).map_err(|e| {
-                        WorkbenchError::new(
-                            ErrorCode::ManualReviewRequired,
-                            format!(
-                                "目录发布恢复记录 {} 已损坏，已中止清理以保护潜在并存安装：{e}",
-                                marker.display()
-                            ),
-                        )
-                    })?;
+                let jrn = installer::DirPublishJournal::decode(&raw).map_err(|e| {
+                    WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        format!(
+                            "目录发布恢复记录 {} 已损坏，已中止清理以保护潜在并存安装：{e}",
+                            marker.display()
+                        ),
+                    )
+                })?;
                 if app_filter.is_some_and(|app| jrn.app_id != app) {
                     continue;
                 }
@@ -542,20 +543,11 @@ impl OperationCoordinator {
                 &tx_id,
                 "uninstall-precheck",
             )?;
-            let inspection = self.finalize_terminal_journals_under_lock(
-                &pre_locks.install,
+            self.reconcile_before_install_write(
+                &pre_locks,
                 "uninstall-install-wal-finalize",
+                Some(probe),
             )?;
-            self.check_and_reconcile_shared_codex_claim(&pre_locks, None, Some(probe))?;
-            if let Some(blocking) = inspection.unresolved_journals.first() {
-                return Err(WorkbenchError::new(
-                    ErrorCode::ManualReviewRequired,
-                    format!(
-                        "目标目录存在未完成事务 {}（{:?}），请先完成恢复再卸载。",
-                        blocking.tx_id, blocking.state
-                    ),
-                ));
-            }
             if self
                 .reconcile_all_pending_publishes_under_lock(&pre_locks.install, &record.app_id)?
                 .recovered_any
@@ -907,7 +899,7 @@ impl OperationCoordinator {
                                     {
                                         let now = chrono::Utc::now().to_rfc3339();
                                         phase_guard.transition(OperationPhase::Committing)?;
-                                        let _ = upsert_managed_install(
+                                        upsert_managed_install(
                                             &self.shared_state,
                                             ManagedInstallRecord {
                                                 install_id: install_id.clone(),
@@ -953,20 +945,11 @@ impl OperationCoordinator {
                     &pre_tx_id,
                     "install-precheck",
                 )?;
-                let inspection = self.finalize_terminal_journals_under_lock(
-                    &pre_locks.install,
+                self.reconcile_before_install_write(
+                    &pre_locks,
                     "install-wal-finalize",
+                    Some(probe),
                 )?;
-                self.check_and_reconcile_shared_codex_claim(&pre_locks, None, Some(probe))?;
-                if let Some(blocking) = inspection.unresolved_journals.first() {
-                    return Err(WorkbenchError::new(
-                        ErrorCode::ManualReviewRequired,
-                        format!(
-                            "目标目录存在未完成事务 {}（{:?}），请先完成恢复后再执行安装或更新。",
-                            blocking.tx_id, blocking.state
-                        ),
-                    ));
-                }
             }
         }
 
@@ -1016,16 +999,25 @@ impl OperationCoordinator {
             protected_user_data.push(cfg_dir.to_path_buf());
         }
 
-        let clear_store_provenance = |lk: &TargetLockGuard| -> Result<(), String> {
-            electron_state::clear_store_provenance_in_state_dir(lk.install_state_dir())
-                .map_err(|e| format!("清理旧商店副本来源记录失败：{e}"))
+        let finalize_store =
+            |lk: &TargetLockGuard,
+             jrn: &installer::DirPublishJournal,
+             payload: &installer::portable_publish::StoreClonePayload| {
+                self.finalize_store_publish(lk, jrn, payload)
+                    .map(|_| ())
+                    .map_err(|e| InstallerError::Hook(Box::new(e)))
+            };
+        let finalize_legacy = |lk: &TargetLockGuard| {
+            self.reconcile_existing_portable_staging(lk)
+                .map(|_| ())
+                .map_err(|e| InstallerError::Hook(Box::new(e)))
         };
         let begin_publication = || {
             phase_guard
                 .transition(OperationPhase::Committing)
                 .map_err(|_| InstallerError::Cancelled)
         };
-        let publish_res = installer::portable_publish::publish_portable_zip_controlled(
+        let publish_res = installer::portable_publish::publish_portable_zip_controlled_with_hooks(
             &self.shared_state,
             &install_id,
             "codex",
@@ -1039,7 +1031,11 @@ impl OperationCoordinator {
             &self.flavor_id,
             &self.audit_store,
             Some(&validator),
-            Some(&clear_store_provenance),
+            installer::portable_publish::PublishHooks {
+                store_finalize: Some(&finalize_store),
+                legacy_staging: Some(&finalize_legacy),
+                ..Default::default()
+            },
             &begin_publication,
             fault,
         );
