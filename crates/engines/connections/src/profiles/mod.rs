@@ -6,15 +6,32 @@ use serde::{Deserialize, Serialize};
 mod claude;
 mod codex;
 
+pub(crate) use claude::{displaced_gateway, interrupted_desktop_official, DormantGateway};
 pub(crate) use codex::is_official_auth;
 pub use codex::{official_history_provider, CODEX_PROVIDER_ID};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, ts_rs::TS)]
+#[ts(rename = "ConnectionClient")]
 #[serde(rename_all = "kebab-case")]
 pub enum Client {
     Codex,
     ClaudeCode,
     ClaudeDesktop,
+}
+
+impl<'de> Deserialize<'de> for Client {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let invalid = || serde::de::Error::custom("无效的客户端标识");
+        match String::deserialize(deserializer)
+            .map_err(|_| invalid())?
+            .as_str()
+        {
+            "codex" => Ok(Client::Codex),
+            "claude-code" => Ok(Client::ClaudeCode),
+            "claude-desktop" => Ok(Client::ClaudeDesktop),
+            _ => Err(invalid()),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +79,28 @@ pub fn provider(
     provider_with_previous(client, current, profile, api_key, None)
 }
 
+/// The native clients receive the supplied URL text. Reject spellings that a URL
+/// parser would silently repair before comparing its host with the build policy.
+pub(crate) fn endpoint_url(raw: &str) -> Result<url::Url, ProfileError> {
+    let invalid = || ProfileError::Invalid("base_url");
+    let (scheme, remainder) = raw.split_once("://").ok_or_else(invalid)?;
+    let authority = remainder.split('/').next().unwrap_or_default();
+    if !scheme.eq_ignore_ascii_case("https")
+        || authority.is_empty()
+        || authority.contains('@')
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(invalid());
+    }
+    let url = url::Url::parse(raw).map_err(|_| invalid())?;
+    if url.host().is_none() || url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
 /// Reuse the owned gateway only when the recorded previous provider proves its identity.
 pub fn provider_with_previous(
     client: Client,
@@ -70,18 +109,18 @@ pub fn provider_with_previous(
     api_key: &str,
     previous: Option<(&ProfileFiles, &str)>,
 ) -> Result<ProfileFiles, ProfileError> {
-    let url = url::Url::parse(&profile.base_url).map_err(|_| ProfileError::Invalid("base_url"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || profile.base_url.trim() != profile.base_url
-        || profile.base_url.chars().any(char::is_control)
-    {
-        return Err(ProfileError::Invalid("base_url"));
-    }
+    provider_with_dormant_gateway(client, current, profile, api_key, previous, None)
+}
+
+pub(crate) fn provider_with_dormant_gateway(
+    client: Client,
+    current: &ProfileFiles,
+    profile: &ProviderProfile,
+    api_key: &str,
+    previous: Option<(&ProfileFiles, &str)>,
+    dormant: Option<&DormantGateway>,
+) -> Result<ProfileFiles, ProfileError> {
+    endpoint_url(&profile.base_url)?;
     if api_key.trim().is_empty() || api_key.chars().any(char::is_control) {
         return Err(ProfileError::Invalid("api_key"));
     }
@@ -101,7 +140,9 @@ pub fn provider_with_previous(
     match client {
         Client::Codex => codex::provider(current, profile, api_key),
         Client::ClaudeCode => claude::code_provider(current, profile, api_key),
-        Client::ClaudeDesktop => claude::desktop_provider(current, profile, api_key, previous),
+        Client::ClaudeDesktop => {
+            claude::desktop_provider(current, profile, api_key, previous, dormant)
+        }
     }
 }
 
@@ -119,7 +160,7 @@ pub fn official(
     saved: &ProfileFiles,
     applied: &ProfileFiles,
 ) -> Result<ProfileFiles, ProfileError> {
-    restore(client, current, saved, applied, None)
+    restore(client, current, saved, applied, None, None)
 }
 
 /// The engine supplies the stored provider key to distinguish an unused plaintext
@@ -131,20 +172,21 @@ pub fn official_with_key(
     applied: &ProfileFiles,
     key: &str,
 ) -> Result<ProfileFiles, ProfileError> {
-    restore(client, current, saved, applied, Some(key))
+    restore(client, current, saved, applied, Some(key), None)
 }
 
-fn restore(
+pub(crate) fn restore(
     client: Client,
     current: &ProfileFiles,
     saved: &ProfileFiles,
     applied: &ProfileFiles,
     key: Option<&str>,
+    last_provider: Option<&str>,
 ) -> Result<ProfileFiles, ProfileError> {
     match client {
         Client::Codex => codex::official(current, saved, applied),
         Client::ClaudeCode | Client::ClaudeDesktop => {
-            claude::official(client, current, saved, applied, key)
+            claude::official(client, current, saved, applied, key, last_provider)
         }
     }
 }

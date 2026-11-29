@@ -2,7 +2,25 @@
 //! configuration values. Only known client-owned labels can appear in the diff.
 use super::*;
 
-#[derive(Debug, Serialize)]
+/// URL parsing can lowercase a hostname or convert Unicode labels to ASCII. Avoid
+/// exposing an entered or saved key in either spelling of the one dynamic diff label.
+pub(super) fn public_host(endpoint: &str, key: &str, previous_key: Option<&str>) -> Option<String> {
+    let url = url::Url::parse(endpoint).ok()?;
+    let host = url.host_str()?;
+    let (unicode, _) = idna::domain_to_unicode(host);
+    let unicode = unicode.to_lowercase();
+    for secret in std::iter::once(key).chain(previous_key) {
+        let secret = zeroize::Zeroizing::new(secret.trim().to_lowercase());
+        if !secret.is_empty()
+            && (host.contains(secret.as_str()) || unicode.contains(secret.as_str()))
+        {
+            return None;
+        }
+    }
+    Some(host.to_owned())
+}
+
+#[derive(Debug, Serialize, ts_rs::TS)]
 pub struct FieldChange {
     pub file: String,
     pub field: &'static str,

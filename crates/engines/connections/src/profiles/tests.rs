@@ -284,9 +284,13 @@ fn desktop_switches_native_selectors_preserves_other_entries_and_resumes_encrypt
         Some((&active, TOKEN)),
     )
     .unwrap();
-    assert_eq!(next[claude::GATEWAY], live[claude::GATEWAY]);
+    assert_eq!(
+        json_at(&next, claude::GATEWAY)["inferenceGatewayApiKey"],
+        TOKEN
+    );
     let off_again =
         official_with_key(Client::ClaudeDesktop, &next, &inactive, &next, TOKEN).unwrap();
+    assert_eq!(off_again[claude::GATEWAY], live[claude::GATEWAY]);
     let third = provider_with_previous(
         Client::ClaudeDesktop,
         &off_again,
@@ -295,7 +299,10 @@ fn desktop_switches_native_selectors_preserves_other_entries_and_resumes_encrypt
         Some((&next, TOKEN)),
     )
     .unwrap();
-    assert_eq!(third[claude::GATEWAY], live[claude::GATEWAY]);
+    assert_eq!(
+        json_at(&third, claude::GATEWAY)["inferenceGatewayApiKey"],
+        TOKEN
+    );
     let rotated = provider_with_previous(
         Client::ClaudeDesktop,
         &off_again,
@@ -329,6 +336,26 @@ fn desktop_foreign_uuid_or_concurrent_selector_change_blocks_the_plan() {
         official(Client::ClaudeDesktop, &live, &saved, &active),
         Err(ProfileError::Conflict(_))
     ));
+}
+
+#[test]
+fn desktop_restores_last_opaque_provider_copy_to_inactive_slot_only_when_no_official_preimage_exists(
+) {
+    let client = Client::ClaudeDesktop;
+    let original = empty(client);
+    let api = provider(client, &original, &profile(), TOKEN).unwrap();
+    let mut backup = json_at(&api, claude::GATEWAY);
+    backup["inferenceGatewayApiKey"] = "older-native-opaque".into();
+    let bytes = serde_json::to_string(&backup).unwrap();
+    let inactive = restore(client, &api, &original, &api, Some(TOKEN), Some(&bytes)).unwrap();
+    assert_eq!(inactive[claude::GATEWAY].as_deref(), Some(bytes.as_bytes()));
+    validate_official(client, &inactive).unwrap();
+    let restarted =
+        provider_with_previous(client, &inactive, &profile(), TOKEN, Some((&api, TOKEN))).unwrap();
+    assert_eq!(
+        json_at(&restarted, claude::GATEWAY)["inferenceGatewayApiKey"],
+        TOKEN
+    );
 }
 
 #[test]

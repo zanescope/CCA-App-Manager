@@ -206,18 +206,40 @@ impl OperationCoordinator {
         }
     }
 
+    pub fn connection_status_with_services(
+        &self,
+        client: Client,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<::connections::ConnectionStatus, WorkbenchError> {
+        let home = self.connection_home(client)?;
+        Ok(self
+            .connection_engine(policy, vault)
+            .status(&home, client)?)
+    }
+
     pub fn preview_connection_switch(
         &self,
         client: Client,
         selection: Selection<'_>,
         policy: &EndpointPolicy,
     ) -> Result<SwitchPreview, WorkbenchError> {
+        self.preview_connection_with_services(client, selection, policy, &SystemVault)
+    }
+
+    pub fn preview_connection_with_services(
+        &self,
+        client: Client,
+        selection: Selection<'_>,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<SwitchPreview, WorkbenchError> {
         if client == Client::ClaudeDesktop {
             ::connections::require_local_desktop_configuration()?;
         }
         let home = self.connection_home(client)?;
         Ok(self
-            .connection_engine(policy, &SystemVault)
+            .connection_engine(policy, vault)
             .preview(&home, client, selection)?)
     }
 
@@ -228,6 +250,25 @@ impl OperationCoordinator {
         policy: &EndpointPolicy,
         confirmation: &str,
     ) -> Result<Slot, WorkbenchError> {
+        self.confirm_connection_with_services(
+            client,
+            selection,
+            policy,
+            confirmation,
+            &SystemVault,
+            &SystemProcessProbe,
+        )
+    }
+
+    pub fn confirm_connection_with_services(
+        &self,
+        client: Client,
+        selection: Selection<'_>,
+        policy: &EndpointPolicy,
+        confirmation: &str,
+        vault: &dyn CredentialVault,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Slot, WorkbenchError> {
         let home = self.connection_home(client)?;
         let tx = tx_engine::next_tx_id("connection-confirm");
         let phase =
@@ -236,7 +277,7 @@ impl OperationCoordinator {
         let closed = || {
             phase
                 .checkpoint()
-                .and_then(|_| self.connection_client_closed(client, &SystemProcessProbe))
+                .and_then(|_| self.connection_client_closed(client, probe))
                 .map_err(gate_error)
         };
         let commit = || {
@@ -244,9 +285,14 @@ impl OperationCoordinator {
                 .transition(OperationPhase::Committing)
                 .map_err(gate_error)
         };
-        let slot = self
-            .connection_engine(policy, &SystemVault)
-            .confirm_with_gate(&home, client, selection, confirmation, &closed, &commit)?;
+        let slot = self.connection_engine(policy, vault).confirm_with_gate(
+            &home,
+            client,
+            selection,
+            confirmation,
+            &closed,
+            &commit,
+        )?;
         Ok(slot)
     }
 
@@ -258,7 +304,7 @@ impl OperationCoordinator {
         self.recover_connection_with_services(client, policy, &SystemVault, &SystemProcessProbe)
     }
 
-    fn recover_connection_with_services(
+    pub fn recover_connection_with_services(
         &self,
         client: Client,
         policy: &EndpointPolicy,

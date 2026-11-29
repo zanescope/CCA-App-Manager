@@ -10,7 +10,7 @@
 |---|---|---|
 | 安装检测、备份、崩溃恢复与汉化 | 已实现跨进程文件锁、多文件事务与恢复、版本化备份，以及 Codex Desktop 汉化与还原闭环。Claude 与 Antigravity 已通过汉化、备份及还原回归。 | [客户端适配与词库](design/localization.md) · [文件事务与恢复协议](design/transactions.md) · 套件 A/B/C |
 | 桌面端与命令行工具的安装、更新与卸载 | 已实现 `crates/engines/installer`、`workbench` 升级衔接汉化编排、桌面端 IPC 与 Tab 2 界面，覆盖多源断点续传下载、本地离线压缩包导入、两代目录切换恢复、命令行工具与共享 `PATH` 引用计数、系统安装意图核对及 L1–L4 分级安全卸载，通过套件 E 全部回归验证。 | [安装生命周期设计](design/lifecycle.md) · 套件 E |
-| 接口配置与发行版定制 | connections 引擎与工作台提供配置预览、双槽位确认切换和中断恢复。系统凭据存储保管槽位快照，Codex 配置与历史在同一配置目录锁内同步。Tab 3、深链导入、构建期发行版配置与可选三端快捷入口属于 M3A 后续交付（前置 M2.5 架构整固见[M2.5 架构整固蓝图](design/architecture-review-m2.5.md)）。 | [接口配置与发行版定制](design/connections.md) · [客户端快捷入口](design/client-portal.md) · M2.5 / M3A |
+| 接口配置与发行版定制 | Tab 3 经 Tauri IPC 调用工作台和 connections 引擎。原生端绑定预览、凭据与一次性确认票据，按构建期主机白名单校验第三方切换。Codex 配置与历史在同一配置目录锁内同步。切回官方支持接管受新发行版限制的未决提交。深链导入、品牌与可选三端快捷入口属于 M3A 后续交付（前置 M2.5 架构整固见[M2.5 架构整固蓝图](design/architecture-review-m2.5.md)）。 | [接口配置与发行版定制](design/connections.md) · [客户端快捷入口](design/client-portal.md) · M2.5 / M3A |
 | 模型核验与操作审计 | 已具备本地 JSONL 审计日志与防重定向、严格校验响应结构的 L0 核验能力；L1–L3 深度协议与统计核验将在 M3B 交付。 | [模型核验设计](design/verification.md) · 套件 D |
 
 各阶段里程碑与具体验收条件见[路线图与验收标准](roadmap.md)。
@@ -63,7 +63,7 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
 
 业务层在判定错误的位置选择错误类型。工作台将引擎错误映射为 `WorkbenchError`，桌面命令返回稳定的 `{ code, message }`。前端按 `code` 选择提示，并可展示原始上下文。[错误类型与映射](../crates/workbench/src/error.rs)
 
-IPC 的数据类型、命令参数和返回值生成到 [generated.ts](../src/shared/ipc/generated.ts)。修改 Rust 端后运行 `cargo run -p cca-app-manager --example export_ipc`。运行 `cargo test -p cca-app-manager --test ipc_contract` 会逐字节核对生成文件，并通过真实 Tauri 分发器检查既有命令名、参数拼写、必填项和可选项。
+IPC 的数据类型、命令参数和返回值生成到 [generated.ts](../src/shared/ipc/generated.ts)。Tab 3 的确认命令只接收客户端标识和一次性票据，恢复命令只接收客户端标识，发行版策略由原生端注入。修改 Rust 端后运行 `cargo run -p cca-app-manager --example export_ipc`。运行 `cargo test -p cca-app-manager --test ipc_contract` 会逐字节核对生成文件，并通过真实 Tauri 分发器检查既有命令名、参数拼写、必填项和可选项。
 
 桌面命令和工作台统一使用 `tx_engine::next_tx_id`。ID 由操作前缀、毫秒时间戳、进程 ID、进程内原子序号和随机后缀组成。重启后即使时钟、PID 和序号重复，生成器仍会获取新的随机后缀。恢复既有事务时使用 WAL 中保存的原 ID。[事务 ID 生成器](../crates/foundation/tx-engine/src/tx_id.rs)
 
@@ -86,7 +86,7 @@ IPC 的数据类型、命令参数和返回值生成到 [generated.ts](../src/sh
 | [electron-state/src/platform_signature.rs](../crates/engines/electron-state/src/platform_signature.rs) | 桌面生产入口默认启用 `SignatureVerifierRegistry::production()`：Codex 已接入 Windows Authenticode（兼容商店 MSIX 包发布者与官方 `OpenAI OpCo, LLC` PE 签名及产品身份防混判）与 macOS `codesign`/`spctl`；Claude 与 Antigravity 在 M4 真机取证前保持保守未验证。 | 在 M4 真机采集并核验 Claude / Antigravity 官方证书与 macOS 公证链后补齐默认生产锚点。 |
 | [engines/verifier](../crates/engines/verifier) | 已覆盖 L0 传输安全（禁止跨源重定向）与响应结构严格校验。 | 在 M3B 阶段补齐 L1–L3 协议一致性、缓存计量与统计对照验证（套件 D 完整版）。 |
 | [engines/installer](../crates/engines/installer) | 核心安装、下载、两代目录切换、命令行工具与 L1–L4 卸载引擎及套件 E 已落地；系统级安装程序驱动与用户 `PATH` 存储采用可替换接口，当前测试使用隔离实现。 | 在后续阶段对接 Windows / macOS 真实系统安装程序、注册表/壳层 `PATH` 及快捷方式创建。 |
-| `engines/connections` | 已实现双槽位引擎与 Rust 工作台入口。 | 桌面交互、发行版构建与客户端快捷入口按 [M3A 路线图](roadmap.md)继续实施。 |
+| `engines/connections` | 已接入工作台、Tauri IPC、Tab 3 及构建期端点策略。 | 深链、发行版品牌与客户端快捷入口按 [M3A 路线图](roadmap.md)继续实施。 |
 
 ## 开源与发行边界
 

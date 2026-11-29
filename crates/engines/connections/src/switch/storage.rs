@@ -42,7 +42,7 @@ pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => Err(e.into()),
     }
 }
-fn unlink(path: &Path) -> Result<()> {
+pub(super) fn unlink(path: &Path) -> Result<()> {
     let path = safe(path)?;
     match fs::remove_file(&path) {
         Ok(()) => Ok(tx_engine::sync_parent(&path)?),
@@ -91,17 +91,41 @@ impl Scope {
             outer,
         })
     }
+    pub fn has_pending(&self) -> Result<bool> {
+        Ok(safe(&self.dir.join("pending.json"))?.try_exists()?)
+    }
     pub fn active(&self) -> Result<Active> {
         let Some(bytes) = read(&self.dir.join("current.json"))? else {
             return Ok(Active::default());
         };
         let active: Active = decode(&bytes)?;
+        match active.format {
+            Format::V1 => (),
+            Format::DesktopOfficialV3
+                if self.client == Client::ClaudeDesktop
+                    && active.slot == Slot::Official
+                    && active.provider.is_some() => {}
+            _ => return Err(Error::Invalid),
+        }
         if let Some(id) = &active.provider {
             valid_revision(id)?
         } else if active.slot == Slot::Provider {
             return Err(Error::Invalid);
         }
         Ok(active)
+    }
+    pub fn dormant_gateway(
+        &self,
+        vault: &dyn CredentialVault,
+        active: &Active,
+    ) -> Result<Option<profiles::DormantGateway>> {
+        if active.format != Format::DesktopOfficialV3 {
+            // V1 made no claim about the dormant token; force the selected key
+            // when a confirmed activation overwrites a structurally owned gateway.
+            return Ok(None);
+        }
+        let id = active.provider.as_deref().ok_or(Error::Invalid)?;
+        Ok(Some(self.secret(vault, id, "dormant-gateway")?))
     }
     pub fn read_profiles(&self) -> Result<ProfileFiles> {
         profiles::paths(self.client)
@@ -117,21 +141,20 @@ impl Scope {
         }
         Ok(())
     }
-    pub fn require_idle(&self) -> Result<()> {
-        self.require_other_idle()?;
-        if safe(&self.dir.join("pending.json"))?.try_exists()? {
-            return Err(Error::Pending);
-        }
-        Ok(())
+    pub fn wal_store(&self, returning: bool) -> Result<SharedStateRoot> {
+        let name = if returning {
+            "connection-return-journals"
+        } else {
+            "connection-journals"
+        };
+        Ok(SharedStateRoot::with_base_dir(safe(
+            &self.outer.join(name),
+        )?))
     }
-    pub fn wal_lock(&self, flavor: &str, tx: &str) -> Result<TargetLockGuard> {
-        let base = safe(&self.outer.join("connection-journals"))?;
-        Ok(SharedStateRoot::with_base_dir(base).try_acquire_lock(
-            &self.dir,
-            flavor,
-            tx,
-            "connection-wal",
-        )?)
+    pub fn wal_lock(&self, flavor: &str, pending: &Pending) -> Result<TargetLockGuard> {
+        Ok(self
+            .wal_store(pending.supersedes.is_some())?
+            .try_acquire_lock(&self.dir, flavor, &pending.tx, "connection-wal")?)
     }
     pub fn work(&self, tx: &str) -> Result<PathBuf> {
         valid_revision(tx)?;
@@ -141,7 +164,7 @@ impl Scope {
         valid_revision(tx)?;
         safe(&self.dir.join("origins").join(format!("{tx}.json")))
     }
-    fn key(&self, tx: &str, role: &str) -> Result<String> {
+    pub(super) fn key(&self, tx: &str, role: &str) -> Result<String> {
         valid_revision(tx)?;
         Ok(format!("{}-{tx}-{role}", self.id))
     }
@@ -171,7 +194,12 @@ impl Scope {
         id: &str,
         base_hash: &str,
     ) -> Result<HistoryOrigin> {
-        let extra = vault.get(&self.key(id, "extended-origin")?)?;
+        let sealed = self.sealed_origin(vault, id)?;
+        let extra = if let Some(hash) = sealed {
+            Some(crate::SecretBytes::new(hash.into_bytes()))
+        } else {
+            vault.get(&self.key(id, "extended-origin")?)?
+        };
         let (expected, path) = match &extra {
             Some(bytes) => {
                 let hash = std::str::from_utf8(bytes.as_slice()).map_err(|_| Error::Invalid)?;
@@ -197,7 +225,7 @@ impl Scope {
         let saved: Saved = self.secret(vault, id, "slot")?;
         self.read_origin(vault, id, &saved.origin_hash)
     }
-    pub fn clean(&self, vault: &dyn CredentialVault, p: &Pending) -> Result<()> {
+    pub fn clean_resources(&self, vault: &dyn CredentialVault, p: &Pending) -> Result<()> {
         let active = self.active()?;
         let current = active.provider.as_deref();
         for id in [Some(p.tx.as_str()), p.previous.as_deref()]
@@ -206,6 +234,7 @@ impl Scope {
         {
             if current != Some(id) {
                 vault.remove(&self.key(id, "slot")?)?;
+                vault.remove(&self.key(id, "dormant-gateway")?)?;
                 vault.remove(&self.key(id, "extended-origin")?)?;
                 tx_engine::remove_tree_no_links(&safe(&self.dir.join("extensions").join(id))?)?;
                 unlink(&self.origin_path(id)?)?;
@@ -215,7 +244,7 @@ impl Scope {
         vault.remove(&self.key(&p.tx, "tail")?)?;
         let work = self.work(&p.tx)?;
         tx_engine::remove_tree_no_links(&work)?;
-        unlink(&self.dir.join("pending.json"))
+        Ok(())
     }
 }
 
@@ -324,6 +353,23 @@ impl Materialize<'_> {
                 tx_engine::atomic_replace_file_with_tx_id(&tmp, &path, &tx)?;
             } else {
                 unlink(&path)?;
+            }
+        }
+        if intent.target.format == Format::DesktopOfficialV3 {
+            let proof = intent.dormant_gateway.as_ref().ok_or(Error::Invalid)?;
+            let id = intent.target.provider.as_deref().ok_or(Error::Invalid)?;
+            if scope.client != Client::ClaudeDesktop
+                || intent.target.slot != Slot::Official
+                || !proof.matches_files(&intent.after)?
+            {
+                return Err(Error::Invalid);
+            }
+            self.vault
+                .put(&scope.key(id, "dormant-gateway")?, &encode(proof)?)?;
+            if let Some(raw) = &intent.displaced_gateway {
+                let mut saved: Saved = scope.secret(self.vault, id, "slot")?;
+                saved.last_provider_gateway = Some(raw.clone());
+                scope.put(self.vault, id, "slot", &saved)?;
             }
         }
         Ok(())

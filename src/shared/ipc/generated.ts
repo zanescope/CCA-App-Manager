@@ -24,6 +24,8 @@ export type BaselineProvenance = "verified-official-baseline" | "recorded-local-
 
 export type BrandTitleMode = "english" | "hidden" | "translated";
 
+export type BuildFlavor = { schemaVersion: number, flavorId: string, allowCustomEndpoints: boolean, alwaysAllowOfficialSubscription: boolean, allowedEndpointHosts: Array<string>, defaultPresetId: string | null, presets: Array<ConnectionPreset>, };
+
 export type CancelOutcome = "accepted" | "past-boundary" | "not-active";
 
 export type CatalogAppKind = "desktop" | "cli";
@@ -58,9 +60,23 @@ export type ConfigHealthReport = { checkedAt: string, status: ConfigHealthStatus
 
 export type ConfigHealthStatus = "healthy" | "warning" | "degraded";
 
+export type ConnectionClient = "codex" | "claude-code" | "claude-desktop";
+
+export type ConnectionPreset = { id: string, name: string, group: string | null, baseUrl: string, model: string, sonnetModel: string | null, opusModel: string | null, haikuModel: string | null, subagentModel: string | null, };
+
+export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvider" } | { "kind": "provider", baseUrl: string, model: string, apiKey: string, sonnetModel?: string | null, opusModel?: string | null, haikuModel?: string | null, subagentModel?: string | null, };
+
+export type ConnectionSlot = "Official" | "Provider";
+
+export type ConnectionStatus = { slot: ConnectionSlot | null, hasSavedProvider: boolean, recoveryPending: boolean, canReturnOfficial: boolean, };
+
 export type DirPublishOutcome = { txId: string, installId: string, destRoot: string, version: string, artifactSha256: string, newFingerprint: string, recoveredFromInterruptedPublish: boolean, rolledBackToPrevious: boolean, preservedUserFilesDir?: string, };
 
 export type ErrorCode = "process_running" | "operation_busy" | "install_id_conflict" | "l4_confirmation_required" | "manual_review_required" | "signature_failed" | "integrity_mismatch" | "unsafe_path" | "permission" | "timeout" | "network" | "precondition_failed" | "operation_cancelled" | "unknown";
+
+export type FieldChange = { file: string, field: string, };
+
+export type FileChange = "Create" | "Update" | "Remove";
 
 export type I18nGateResult = { status: I18nGateStatus, changedCount: number, recognizedCount: number, ambiguousCount: number, };
 
@@ -106,6 +122,8 @@ export type QuitPolicy = { "decision": "allow" } | { "decision": "confirm" } | {
 export type RecoveryOutcome = { txId: string, finalState: TxState, rolledBackFiles: number, detail: string, };
 
 export type RelocalizeHandoffStatus = "not-requested" | "applied" | "awaiting-baseline-confirmation" | "skipped-incompatible-client";
+
+export type SwitchPreview = { from: ConnectionSlot, to: ConnectionSlot, files: Array<[string, FileChange]>, fields: Array<FieldChange>, providerHost: string | null, synchronizeHistory: boolean, confirmation: string, };
 
 export type TargetApp = "codex" | "claude" | "antigravity";
 
@@ -167,15 +185,19 @@ export interface IpcCommands {
   cancel_operation: { args: { operationId: string }; result: CancelOutcome };
   check_app_processes: { args: { app: string }; result: ProcessCheckReport };
   collect_diagnostics: { args: Record<string, never>; result: string };
+  confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionSlot };
   create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
+  discard_connection_preview: { args: { confirmation: string }; result: boolean };
   discover_pending_transactions: { args: { installRoot: string }; result: Array<TxJournal> };
   download_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string }; result: string };
   evaluate_quit_policy: { args: { forceQuit?: boolean | null; confirmClose?: boolean | null }; result: QuitPolicy };
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
   get_audit_logs: { args: { privacyMode?: boolean | null }; result: Array<AuditRecord> };
+  get_build_flavor: { args: Record<string, never>; result: BuildFlavor };
   get_builtin_pack_summaries: { args: Record<string, never>; result: Array<PackSummary> };
   get_config_health: { args: Record<string, never>; result: ConfigHealthReport };
+  get_connection_status: { args: { client: ConnectionClient }; result: ConnectionStatus };
   get_operation_snapshot: { args: Record<string, never>; result: ActiveOperationSnapshot };
   import_local_codex_archive: { args: { archivePath: string; destRoot?: string | null; expectedSha256?: string | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; locale?: string | null }; result: CodexArchiveInstallResult };
   inspect_asar_summary: { args: { asarPath: string }; result: AsarSummary };
@@ -186,7 +208,9 @@ export interface IpcCommands {
   localize_codex: { args: { asarPath: string; locale?: string | null; forceLocaleOverride?: boolean | null; patchConfigToml?: boolean | null; overridePackDir?: string | null }; result: CodexLocalizeResult };
   plan_codex_portable_launch: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };
+  preview_connection_switch: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: SwitchPreview };
   preview_uninstall_plan: { args: { installId: string; selection: UninstallSelection }; result: UninstallPlan };
+  recover_connection_switch: { args: { client: ConnectionClient }; result: ConnectionSlot };
   recover_pending_transaction: { args: { app: string; installRoot: string; txId: string }; result: RecoveryOutcome };
   resolve_blocked_transaction: { args: { installRoot: string; txId: string; resolutionNote: string }; result: TxJournal };
   resolve_codex_locale_conflict: { args: { installRoot: string; resolutionNote: string }; result: AuditRecord };

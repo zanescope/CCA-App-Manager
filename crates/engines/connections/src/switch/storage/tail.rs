@@ -7,6 +7,35 @@ struct SealedTail {
     plan_hash: String,
     extended_origin: Option<String>,
 }
+impl Scope {
+    pub(super) fn sealed_origin(
+        &self,
+        vault: &dyn CredentialVault,
+        id: &str,
+    ) -> Result<Option<String>> {
+        let Some(bytes) = vault.get(&self.key(id, "tail")?)? else {
+            return Ok(None);
+        };
+        Ok(decode::<SealedTail>(bytes.as_slice())?.extended_origin)
+    }
+
+    pub(in crate::switch) fn discard_tail_stages(
+        &self,
+        vault: &dyn CredentialVault,
+        id: &str,
+    ) -> Result<()> {
+        if let Some(bytes) = vault.get(&self.key(id, "tail")?)? {
+            let seal: SealedTail = decode(bytes.as_slice())?;
+            let data = read(&self.work(id)?.join("late/plan.json"))?.ok_or(Error::Invalid)?;
+            if tx_engine::sha256_hex(&data) != seal.plan_hash {
+                return Err(Error::Invalid);
+            }
+            history::discard_stages(&self.home, &decode(&data)?)?;
+        }
+        Ok(())
+    }
+}
+
 impl Materialize<'_> {
     pub(super) fn reconcile_late_history(&self, work: &Path, target: &Active) -> Result<()> {
         let scope = self.scope;

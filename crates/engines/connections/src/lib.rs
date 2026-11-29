@@ -44,8 +44,8 @@ pub use desktop_policy::require_local_desktop_configuration;
 mod switch;
 pub use profiles::{Client, ProviderProfile};
 pub use switch::{
-    require_no_pending_switch, ConnectionEngine, EndpointPolicy, FieldChange, FileChange,
-    OfficialProfile, Selection, Slot, SwitchPreview,
+    require_no_pending_switch, ConnectionEngine, ConnectionStatus, EndpointPolicy, FieldChange,
+    FileChange, OfficialProfile, Selection, Slot, SwitchPreview,
 };
 
 impl From<profiles::ProfileError> for ConnectionError {

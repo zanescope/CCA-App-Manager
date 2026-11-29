@@ -337,6 +337,100 @@ fn changed_history_or_config_and_client_reopening_invalidate_confirm() {
     assert!(f.vault.0.lock().unwrap().is_empty());
 }
 
+#[test]
+fn endpoint_raw_syntax_is_checked_before_preview_and_before_generating_native_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let allowed = EndpointPolicy {
+        allow_custom_endpoints: false,
+        allowed_hosts: [
+            "gateway.fixture.test".to_owned(),
+            "[2001:db8::1]".to_owned(),
+        ]
+        .into(),
+    };
+    let engine = f.with_policy(&allowed);
+    let mut candidate = profile();
+    let files = connections::profiles::ProfileFiles::from([
+        ("config.toml".into(), Some(CONFIG.to_vec())),
+        ("auth.json".into(), Some(AUTH.to_vec())),
+    ]);
+    for raw in [
+        "https:gateway.fixture.test/v1",
+        "https:/gateway.fixture.test/v1",
+        "https:////gateway.fixture.test/v1",
+        r"https://gateway.fixture.test\other/path",
+        "https://@gateway.fixture.test/v1",
+        "https://gateway.fixture.test/some path",
+        "https://gateway.fixture.test/v\t1",
+        "http://gateway.fixture.test/v1",
+    ] {
+        candidate.base_url = raw.into();
+        assert!(
+            matches!(
+                engine.preview(&f.home, Client::Codex, Selection::Provider(&candidate, KEY)),
+                Err(ConnectionError::Endpoint)
+            ),
+            "unexpected preview acceptance: {raw:?}"
+        );
+        assert!(connections::profiles::provider(Client::Codex, &files, &candidate, KEY).is_err());
+    }
+    for raw in [
+        "https://gateway.fixture.test:8443/proxy/route/v1",
+        "https://[2001:db8::1]:9443/custom%20path/v1",
+    ] {
+        candidate.base_url = raw.into();
+        engine
+            .preview(&f.home, Client::Codex, Selection::Provider(&candidate, KEY))
+            .unwrap();
+        let config =
+            connections::profiles::provider(Client::Codex, &files, &candidate, KEY).unwrap();
+        assert!(
+            std::str::from_utf8(config["config.toml"].as_deref().unwrap())
+                .unwrap()
+                .contains(raw)
+        );
+    }
+    assert_file(&f.home.join("config.toml"), CONFIG);
+    assert!(f.vault.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn endpoint_raw_syntax_is_rechecked_before_replaying_a_legacy_saved_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let old = partially_applied_provider(&f);
+    // An older build could save a WHATWG-repaired spelling for an allowlisted host.
+    {
+        let mut vault = f.vault.0.lock().unwrap();
+        let (_, slot) = vault
+            .iter_mut()
+            .find(|(id, _)| id.ends_with("-slot"))
+            .unwrap();
+        let mut saved: serde_json::Value = serde_json::from_slice(slot).unwrap();
+        saved["profile"]["base_url"] = "https:gateway.fixture.test/v1".into();
+        *slot = serde_json::to_vec(&saved).unwrap();
+    }
+    let engine = f.engine();
+    assert!(engine.recover(&f.home, Client::Codex, CLOSED).is_err());
+    assert_eq!(pending_id(&old.directory), old.tx);
+    assert!(
+        engine
+            .status(&f.home, Client::Codex)
+            .unwrap()
+            .can_return_official
+    );
+    assert_file(&f.home.join("config.toml"), &old.provider_config);
+    assert_file(&f.home.join("auth.json"), REFRESHED);
+    assert_jsonl(
+        &f.home.join("sessions/original.jsonl"),
+        "original",
+        "openai",
+    );
+    assert_file(&db_backup(&old.directory, &old.tx), &old.backup);
+}
+
 // The parent retains a synthetic credential store across the abrupt child exit. Its
 // contents travel through a captured pipe, never through a real credential backend.
 fn run_until_exit(f: &Fixture, phase: usize) -> ! {
@@ -867,24 +961,715 @@ fn claude_desktop_switches_only_its_gateway_and_selectors_preserving_cookies_and
         } else {
             Slot::Provider
         };
+        if expected == Slot::Provider {
+            let diff = e
+                .preview(&f.home, Client::ClaudeDesktop, selection)
+                .unwrap();
+            assert!(diff
+                .fields
+                .iter()
+                .any(|f| f.field == "inferenceGatewayApiKey"));
+        }
         assert_eq!(switch(selection), expected);
         let index = json_file(&meta);
         if expected == Slot::Official {
             assert_file(&config, desktop);
             assert_eq!(index["appliedId"], user_id);
+            assert_file(&gateway, &encrypted);
         } else {
             assert_eq!(json_file(&config)["deploymentMode"], "3p");
             assert_eq!(index["appliedId"], id);
+            assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], KEY);
         }
         assert!(index["entries"]
             .as_array()
             .unwrap()
             .iter()
             .any(|v| v["id"] == "other-local-entry"));
-        assert_file(&gateway, &encrypted);
         assert_file(&foreign, user_entry);
         assert_file(&session, session_bytes);
         assert_file(&cookies, &cookie_bytes);
         assert_file(&history, old_history);
     }
+}
+
+#[test]
+fn status_distinguishes_initial_external_and_unsettled_profiles_without_creating_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let status = || f.engine().status(&f.home, Client::Codex).unwrap();
+    assert_eq!(status().slot, Some(Slot::Official));
+    assert!(!f.home.exists() && !f.shared.base_dir().exists());
+    f.initialize();
+    fs::write(f.home.join("config.toml"), "model_provider='external'\n").unwrap();
+    assert_eq!(status().slot, None);
+    assert!(!status().has_saved_provider);
+    fs::write(f.home.join("config.toml"), CONFIG).unwrap();
+    let profile = profile();
+    let selection = Selection::Provider(&profile, KEY);
+    let engine = f.engine();
+    let preview = engine.preview(&f.home, Client::Codex, selection).unwrap();
+    assert!(tx_engine::fault_injection::with(
+        tx_engine::CrashPoint::AfterTerminalBeforeAudit,
+        || engine.confirm(
+            &f.home,
+            Client::Codex,
+            selection,
+            &preview.confirmation,
+            CLOSED
+        )
+    )
+    .is_err());
+    let pending = status();
+    assert!(pending.recovery_pending);
+    assert_eq!(pending.slot, None);
+    assert_eq!(
+        engine.recover(&f.home, Client::Codex, CLOSED).unwrap(),
+        Slot::Provider
+    );
+    assert_eq!(status().slot, Some(Slot::Provider));
+    f.select(official());
+    let back = status();
+    assert_eq!(back.slot, Some(Slot::Official));
+    assert!(back.has_saved_provider && !back.recovery_pending);
+}
+
+#[test]
+fn preview_omits_host_that_reveals_new_saved_or_previously_used_credential() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let unrestricted = EndpointPolicy {
+        allow_custom_endpoints: true,
+        ..Default::default()
+    };
+    let engine = f.with_policy(&unrestricted);
+    for (key, endpoint) in [
+        ("SyNtHeTiC", "https://synthetic.example.test/v1"),
+        ("虚构", "https://本机虚构线路.example.test/v1"),
+    ] {
+        let mut profile = profile();
+        profile.base_url = endpoint.into();
+        let select = Selection::Provider(&profile, key);
+        let preview = engine.preview(&f.home, Client::Codex, select).unwrap();
+        assert!(preview.provider_host.is_none());
+        engine
+            .confirm(
+                &f.home,
+                Client::Codex,
+                select,
+                &preview.confirmation,
+                CLOSED,
+            )
+            .unwrap();
+        let back = engine.preview(&f.home, Client::Codex, official()).unwrap();
+        engine
+            .confirm(
+                &f.home,
+                Client::Codex,
+                official(),
+                &back.confirmation,
+                CLOSED,
+            )
+            .unwrap();
+        assert!(engine
+            .preview(&f.home, Client::Codex, Selection::SavedProvider)
+            .unwrap()
+            .provider_host
+            .is_none());
+        assert!(engine
+            .preview(
+                &f.home,
+                Client::Codex,
+                Selection::Provider(&profile, "replacement-token")
+            )
+            .unwrap()
+            .provider_host
+            .is_none());
+    }
+}
+
+struct PendingProvider {
+    directory: PathBuf,
+    tx: String,
+    provider_config: Vec<u8>,
+    backup: Vec<u8>,
+    protected_session: Vec<u8>,
+}
+
+fn pending_id(directory: &Path) -> String {
+    let marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(directory.join("pending.json")).unwrap()).unwrap();
+    marker["tx"].as_str().unwrap().to_owned()
+}
+
+fn db_backup(directory: &Path, tx: &str) -> PathBuf {
+    directory.join("work").join(tx).join("history/root.sqlite")
+}
+
+// Public confirm publishes the original decision and backup. Recreate an interrupted
+// materialization using the planner's exact config bytes, plus later client activity.
+fn partially_applied_provider(f: &Fixture) -> PendingProvider {
+    f.initialize();
+    f.db().execute(
+        "INSERT INTO threads VALUES ('existing-target',?1,'belongs to the existing provider',1)",
+        [CODEX_PROVIDER_ID],
+    ).unwrap();
+    let protected_path = f.rollout(
+        "archived_sessions/existing.jsonl",
+        "existing-target",
+        CODEX_PROVIDER_ID,
+    );
+    let protected_session = fs::read(&protected_path).unwrap();
+    let candidate = profile();
+    let target = Selection::Provider(&candidate, KEY);
+    let original = f.engine();
+    let preview = original.preview(&f.home, Client::Codex, target).unwrap();
+    assert!(tx_engine::fault_injection::with(
+        tx_engine::CrashPoint::AfterTerminalBeforeAudit,
+        || original.confirm(
+            &f.home,
+            Client::Codex,
+            target,
+            &preview.confirmation,
+            CLOSED
+        )
+    )
+    .is_err());
+    let directory = f
+        .shared
+        .install_dir_for(&f.home)
+        .unwrap()
+        .1
+        .join("connection-codex");
+    let tx = pending_id(&directory);
+    let backup = fs::read(db_backup(&directory, &tx)).unwrap();
+    assert!(backup.starts_with(b"SQLite format 3\0"));
+    let files = connections::profiles::ProfileFiles::from([
+        ("config.toml".into(), Some(CONFIG.to_vec())),
+        ("auth.json".into(), Some(AUTH.to_vec())),
+    ]);
+    let applied = connections::profiles::provider(Client::Codex, &files, &candidate, KEY).unwrap();
+    let provider_config = applied["config.toml"].clone().unwrap();
+    fs::write(f.home.join("config.toml"), &provider_config).unwrap();
+    f.db()
+        .execute(
+            "UPDATE threads SET model_provider=?1 WHERE id='original'",
+            [CODEX_PROVIDER_ID],
+        )
+        .unwrap();
+    // The original rollout still has its official header. The API client also wrote a new session.
+    f.db()
+        .execute(
+            "INSERT INTO threads VALUES ('late-api',?1,'new API history',1)",
+            [CODEX_PROVIDER_ID],
+        )
+        .unwrap();
+    f.rollout("sessions/late.jsonl", "late-api", CODEX_PROVIDER_ID);
+    fs::write(f.home.join("auth.json"), REFRESHED).unwrap();
+    assert!(matches!(
+        original.preview(&f.home, Client::Codex, official()),
+        Err(ConnectionError::Pending)
+    ));
+    let old_status = original.status(&f.home, Client::Codex).unwrap();
+    assert!(old_status.recovery_pending && !old_status.can_return_official);
+    PendingProvider {
+        directory,
+        tx,
+        provider_config,
+        backup,
+        protected_session,
+    }
+}
+
+fn interrupt_official_compensation(
+    f: &Fixture,
+    old: &PendingProvider,
+    fault: tx_engine::CrashPoint,
+) -> String {
+    let restricted = EndpointPolicy::default();
+    let engine = f.with_policy(&restricted);
+    let status = engine.status(&f.home, Client::Codex).unwrap();
+    assert!(status.recovery_pending && status.can_return_official);
+    let preview = engine.preview(&f.home, Client::Codex, official()).unwrap();
+    assert_eq!((preview.from, preview.to), (Slot::Provider, Slot::Official));
+    assert!(preview.synchronize_history);
+    assert_no_secret(&serde_json::to_vec(&preview).unwrap());
+    assert!(tx_engine::fault_injection::with(fault, || engine.confirm(
+        &f.home,
+        Client::Codex,
+        official(),
+        &preview.confirmation,
+        CLOSED
+    ))
+    .is_err());
+    let replacement = pending_id(&old.directory);
+    assert_ne!(old.tx, replacement);
+    let new_snapshot = fs::read(db_backup(&old.directory, &replacement)).unwrap();
+    assert!(new_snapshot.starts_with(b"SQLite format 3\0") && new_snapshot != old.backup);
+    assert_file(&db_backup(&old.directory, &old.tx), &old.backup);
+    assert_file(&f.home.join("auth.json"), REFRESHED);
+    assert_file(&f.home.join("config.toml"), &old.provider_config);
+    replacement
+}
+
+fn check_compensated(f: &Fixture, old: &PendingProvider) {
+    let locked = EndpointPolicy::default();
+    let engine = f.with_policy(&locked);
+    let status = engine.status(&f.home, Client::Codex).unwrap();
+    assert_eq!(status.slot, Some(Slot::Official));
+    assert!(!status.recovery_pending && !status.can_return_official && status.has_saved_provider);
+    assert!(!old.directory.join("pending.json").exists());
+    assert_file(&f.home.join("config.toml"), CONFIG);
+    assert_file(&f.home.join("auth.json"), REFRESHED);
+    f.check_thread("original", "openai", "original title");
+    f.check_thread("late-api", "openai", "new API history");
+    f.check_thread(
+        "existing-target",
+        CODEX_PROVIDER_ID,
+        "belongs to the existing provider",
+    );
+    assert_jsonl(
+        &f.home.join("sessions/original.jsonl"),
+        "original",
+        "openai",
+    );
+    assert_jsonl(&f.home.join("sessions/late.jsonl"), "late-api", "openai");
+    assert_file(
+        &f.home.join("archived_sessions/existing.jsonl"),
+        &old.protected_session,
+    );
+    assert!(matches!(
+        engine.preview(&f.home, Client::Codex, Selection::SavedProvider),
+        Err(ConnectionError::Endpoint)
+    ));
+    let audit_before = serde_json::to_vec(&*f.audit.0.borrow()).unwrap();
+    assert_no_secret(&audit_before);
+    assert_eq!(
+        engine.recover(&f.home, Client::Codex, CLOSED).unwrap(),
+        Slot::Official
+    );
+    assert_eq!(
+        serde_json::to_vec(&*f.audit.0.borrow()).unwrap(),
+        audit_before
+    );
+    check_public_state(f.shared.base_dir());
+}
+
+#[test]
+fn locked_official_compensation_preparing_rollback_retains_original_intent_then_allows_a_fresh_confirmation(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let old = partially_applied_provider(&f);
+    let vault_before = f.vault.0.lock().unwrap().clone();
+    let replacement =
+        interrupt_official_compensation(&f, &old, tx_engine::CrashPoint::AfterPreparing);
+    let locked = EndpointPolicy::default();
+    let engine = f.with_policy(&locked);
+    assert!(matches!(
+        engine.recover(&f.home, Client::Codex, CLOSED),
+        Err(ConnectionError::Pending)
+    ));
+    assert_eq!(pending_id(&old.directory), old.tx);
+    assert!(f.vault.0.lock().unwrap().eq(&vault_before));
+    assert_file(&db_backup(&old.directory, &old.tx), &old.backup);
+    assert!(!db_backup(&old.directory, &replacement).exists());
+    assert_file(&f.home.join("config.toml"), &old.provider_config);
+    f.check_thread("original", CODEX_PROVIDER_ID, "original title");
+    assert!(f
+        .audit
+        .0
+        .borrow()
+        .iter()
+        .all(|entry| entry.tx_id.as_deref() != Some(&old.tx)));
+    let p = engine.preview(&f.home, Client::Codex, official()).unwrap();
+    assert_eq!(
+        engine
+            .confirm(&f.home, Client::Codex, official(), &p.confirmation, CLOSED)
+            .unwrap(),
+        Slot::Official
+    );
+    check_compensated(&f, &old);
+}
+
+#[test]
+fn locked_official_compensation_committed_recovery_keeps_history_and_audits_both_decisions_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let old = partially_applied_provider(&f);
+    let replacement =
+        interrupt_official_compensation(&f, &old, tx_engine::CrashPoint::AfterTerminalBeforeAudit);
+    assert!(f.audit.0.borrow().is_empty());
+    let locked = EndpointPolicy::default();
+    assert_eq!(
+        f.with_policy(&locked)
+            .recover(&f.home, Client::Codex, CLOSED)
+            .unwrap(),
+        Slot::Official
+    );
+    for id in [&old.tx, &replacement] {
+        assert_eq!(
+            f.audit
+                .0
+                .borrow()
+                .iter()
+                .filter(|entry| entry.tx_id.as_ref() == Some(id))
+                .count(),
+            1
+        );
+        assert!(!db_backup(&old.directory, id).exists());
+    }
+    check_compensated(&f, &old);
+}
+
+const ROTATED_KEY: &str = "synthetic-replacement-key";
+const DESKTOP_GATEWAY: &str = "configLibrary/7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b.json";
+
+fn committed_provider(
+    f: &Fixture,
+    client: Client,
+    candidate: &ProviderProfile,
+    key: &str,
+    interrupt: bool,
+) {
+    let e = f.engine();
+    let selected = Selection::Provider(candidate, key);
+    let preview = e.preview(&f.home, client, selected).unwrap();
+    let confirm = || e.confirm(&f.home, client, selected, &preview.confirmation, CLOSED);
+    if interrupt {
+        assert!(tx_engine::fault_injection::with(
+            tx_engine::CrashPoint::AfterTerminalBeforeAudit,
+            confirm
+        )
+        .is_err());
+    } else {
+        assert_eq!(confirm().unwrap(), Slot::Provider);
+    }
+}
+
+fn select_on(
+    engine: &ConnectionEngine<'_>,
+    home: &Path,
+    client: Client,
+    selection: Selection<'_>,
+) -> Slot {
+    let p = engine.preview(home, client, selection).unwrap();
+    engine
+        .confirm(home, client, selection, &p.confirmation, CLOSED)
+        .unwrap()
+}
+
+#[test]
+fn superseded_provider_restores_codex_and_claude_independent_edits_without_overwriting_a_foreign_route(
+) {
+    for client in [Client::Codex, Client::ClaudeCode] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let first = profile();
+        let mut next = first.clone();
+        next.model = "next-model".into();
+        next.base_url.push_str("/next");
+        committed_provider(&f, client, &first, KEY, false);
+        committed_provider(&f, client, &next, ROTATED_KEY, true);
+        let (path, independent, conflicting) = if client == Client::Codex {
+            let path = f.home.join("config.toml");
+            let src = fs::read_to_string(&path).unwrap();
+            let independent = format!("theme = 'dark'\r\n{src}");
+            let foreign = independent.replace(KEY, "unknown-native-credential");
+            fs::write(f.home.join("auth.json"), REFRESHED).unwrap();
+            (path, independent.into_bytes(), foreign.into_bytes())
+        } else {
+            let path = f.home.join("settings.json");
+            let mut current = json_file(&path);
+            current["env"]["EDITOR"] = "nano".into();
+            let independent = serde_json::to_vec(&current).unwrap();
+            current["env"]["ANTHROPIC_AUTH_TOKEN"] = "unknown-native-credential".into();
+            (path, independent, serde_json::to_vec(&current).unwrap())
+        };
+        let locked = EndpointPolicy::default();
+        let e = f.with_policy(&locked);
+        fs::write(&path, &conflicting).unwrap();
+        assert!(e.preview(&f.home, client, official()).is_err());
+        assert_file(&path, &conflicting);
+        fs::write(&path, &independent).unwrap();
+        assert_eq!(select_on(&e, &f.home, client, official()), Slot::Official);
+        if client == Client::Codex {
+            assert_file(&path, &[b"theme = 'dark'\r\n".as_slice(), CONFIG].concat());
+            assert_file(&f.home.join("auth.json"), REFRESHED);
+            f.check_thread("original", "openai", "original title");
+        } else {
+            assert_eq!(
+                json_file(&path)["env"],
+                serde_json::json!({"EDITOR":"nano"})
+            );
+        }
+        assert_eq!(
+            select_on(&f.engine(), &f.home, client, Selection::SavedProvider),
+            Slot::Provider
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains(ROTATED_KEY));
+    }
+}
+
+#[test]
+fn superseded_provider_desktop_distinguishes_rotated_keys_and_reactivates_its_verified_dormant_gateway(
+) {
+    let client = Client::ClaudeDesktop;
+    for (same_route, encrypted) in [(true, false), (true, true), (false, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        let config = fixture_file(
+            &f.home,
+            "claude_desktop_config.json",
+            br#"{"deploymentMode":"1p"}"#,
+        );
+        let first = profile();
+        let mut next = first.clone();
+        if !same_route {
+            next.base_url.push_str("/changed");
+        }
+        committed_provider(&f, client, &first, KEY, false);
+        committed_provider(&f, client, &next, ROTATED_KEY, true);
+        let gateway = f.home.join(DESKTOP_GATEWAY);
+        let mut current = json_file(&gateway);
+        if encrypted {
+            current["inferenceGatewayApiKey"] = "native-opaque-encoding".into();
+        }
+        let expected = serde_json::to_vec(&current).unwrap();
+        fs::write(&gateway, &expected).unwrap();
+        let meta = f.home.join("configLibrary/_meta.json");
+        let mut index = json_file(&meta);
+        index["uiTheme"] = "dark".into();
+        fs::write(&meta, serde_json::to_vec(&index).unwrap()).unwrap();
+        let locked = EndpointPolicy::default();
+        let restricted = f.with_policy(&locked);
+        if encrypted && !same_route {
+            let mut foreign = index.clone();
+            foreign["entries"][0]["name"] = "foreign entry".into();
+            fs::write(&meta, serde_json::to_vec(&foreign).unwrap()).unwrap();
+            assert!(restricted.preview(&f.home, client, official()).is_err());
+            assert_file(&gateway, &expected);
+            fs::write(&meta, serde_json::to_vec(&index).unwrap()).unwrap();
+            let preview = restricted.preview(&f.home, client, official()).unwrap();
+            assert!(tx_engine::fault_injection::with(
+                tx_engine::CrashPoint::AfterTerminalBeforeAudit,
+                || restricted.confirm(&f.home, client, official(), &preview.confirmation, CLOSED)
+            )
+            .is_err());
+            assert_eq!(
+                restricted.recover(&f.home, client, CLOSED).unwrap(),
+                Slot::Official
+            );
+        } else {
+            assert_eq!(
+                select_on(&restricted, &f.home, client, official()),
+                Slot::Official
+            );
+        }
+        assert_eq!(json_file(&config)["deploymentMode"], "1p");
+        assert_eq!(json_file(&meta)["uiTheme"], "dark");
+        assert!(json_file(&meta).get("appliedId").is_none());
+        if encrypted {
+            assert_file(&gateway, &expected);
+            current["inferenceGatewayApiKey"] = "changed-after-confirm".into();
+            fs::write(&gateway, serde_json::to_vec(&current).unwrap()).unwrap();
+            assert!(f
+                .engine()
+                .preview(&f.home, client, Selection::SavedProvider)
+                .is_err());
+            fs::write(&gateway, &expected).unwrap();
+        } else {
+            assert!(!gateway.exists());
+        }
+        assert_eq!(
+            select_on(&f.engine(), &f.home, client, Selection::SavedProvider),
+            Slot::Provider
+        );
+        assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], ROTATED_KEY);
+        // The next ordinary API -> Official return also seals the dormant snapshot.
+        let mut recoded = json_file(&gateway);
+        recoded["inferenceGatewayApiKey"] = "native-b-after-activation".into();
+        let recoded = serde_json::to_vec(&recoded).unwrap();
+        if encrypted {
+            fs::write(&gateway, &recoded).unwrap();
+        }
+        assert_eq!(
+            select_on(&f.engine(), &f.home, client, official()),
+            Slot::Official
+        );
+        if encrypted {
+            assert_file(&gateway, &expected);
+            let private_slot = || {
+                let vault = f.vault.0.lock().unwrap();
+                let slots: Vec<_> = vault
+                    .iter()
+                    .filter(|(id, _)| id.ends_with("-slot"))
+                    .collect();
+                assert_eq!(slots.len(), 1);
+                let (id, bytes) = slots[0];
+                let slot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                assert_eq!(
+                    slot["last_provider_gateway"].as_str().unwrap().as_bytes(),
+                    recoded.as_slice()
+                );
+                id.clone()
+            };
+            let earlier = private_slot();
+            current["inferenceGatewayApiKey"] = "changed-after-ordinary-return".into();
+            fs::write(&gateway, serde_json::to_vec(&current).unwrap()).unwrap();
+            assert!(f
+                .engine()
+                .preview(&f.home, client, Selection::SavedProvider)
+                .is_err());
+            fs::write(&gateway, &expected).unwrap();
+            assert_eq!(
+                select_on(&f.engine(), &f.home, client, Selection::SavedProvider),
+                Slot::Provider
+            );
+            assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], ROTATED_KEY);
+            assert_ne!(private_slot(), earlier);
+        } else {
+            assert!(!gateway.exists());
+        }
+    }
+}
+
+#[test]
+fn superseded_provider_desktop_first_activation_preserves_unrelated_edits_before_meta_was_written()
+{
+    let client = Client::ClaudeDesktop;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let config = fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"deploymentMode":"1p"}"#,
+    );
+    let meta = fixture_file(&f.home, "configLibrary/_meta.json", br#"{"entries":[]}"#);
+    committed_provider(&f, client, &profile(), KEY, true);
+    fs::write(
+        &meta,
+        br#"{"entries":[{"id":"another","name":"mine"}],"uiTheme":"dark"}"#,
+    )
+    .unwrap();
+    let locked = EndpointPolicy::default();
+    assert_eq!(
+        select_on(&f.with_policy(&locked), &f.home, client, official()),
+        Slot::Official
+    );
+    assert!(!f.home.join(DESKTOP_GATEWAY).exists());
+    assert_eq!(
+        json_file(&meta),
+        serde_json::json!({"entries":[{"id":"another","name":"mine"}],"uiTheme":"dark"})
+    );
+    assert_eq!(json_file(&config)["deploymentMode"], "1p");
+}
+
+#[test]
+fn desktop_official_seals_presence_and_absence_while_v1_can_only_replace_an_unverified_key_after_preview(
+) {
+    let client = Client::ClaudeDesktop;
+    for legacy in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        fixture_file(
+            &f.home,
+            "claude_desktop_config.json",
+            br#"{"deploymentMode":"1p"}"#,
+        );
+        committed_provider(&f, client, &profile(), KEY, false);
+        let e = f.engine();
+        let gateway = f.home.join(DESKTOP_GATEWAY);
+        let current = f
+            .shared
+            .install_dir_for(&f.home)
+            .unwrap()
+            .1
+            .join("connection-claude-desktop/current.json");
+        let mut g = json_file(&gateway);
+        // An actor separate from Desktop can change the field before deactivation.
+        // Its value is indistinguishable from local OS re-encoding.
+        g["inferenceGatewayApiKey"] = "foreign-before-return".into();
+        let before = serde_json::to_vec(&g).unwrap();
+        fs::write(&gateway, &before).unwrap();
+        assert_eq!(select_on(&e, &f.home, client, official()), Slot::Official);
+        assert_file(&gateway, &before);
+        let mut cursor = json_file(&current);
+        assert_eq!(cursor["format"], "DesktopOfficialV3");
+        g["inferenceGatewayApiKey"] = "foreign-while-official".into();
+        let altered = serde_json::to_vec(&g).unwrap();
+        fs::write(&gateway, &altered).unwrap();
+        assert!(e
+            .preview(&f.home, client, Selection::SavedProvider)
+            .is_err());
+        let preimage = if legacy {
+            // V1 from the accepted engine contained neither a proof nor a v3 marker.
+            let mut vault = f.vault.0.lock().unwrap();
+            vault.retain(|k, _| !k.ends_with("-dormant-gateway"));
+            drop(vault);
+            assert!(e
+                .preview(&f.home, client, Selection::SavedProvider)
+                .is_err());
+            cursor["format"] = "V1".into();
+            fs::write(&current, serde_json::to_vec(&cursor).unwrap()).unwrap();
+            &altered
+        } else {
+            fs::write(&gateway, &before).unwrap();
+            &before
+        };
+        let preview = e
+            .preview(&f.home, client, Selection::SavedProvider)
+            .unwrap();
+        assert!(preview
+            .fields
+            .iter()
+            .any(|c| c.file == DESKTOP_GATEWAY && c.field == "inferenceGatewayApiKey"));
+        assert_no_secret(&serde_json::to_vec(&preview).unwrap());
+        assert_file(&gateway, preimage);
+        assert_eq!(
+            e.confirm(
+                &f.home,
+                client,
+                Selection::SavedProvider,
+                &preview.confirmation,
+                CLOSED
+            )
+            .unwrap(),
+            Slot::Provider
+        );
+        assert_eq!(json_file(&current)["format"], "V1");
+        assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], KEY);
+        assert_eq!(select_on(&e, &f.home, client, official()), Slot::Official);
+        assert_file(&gateway, preimage);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"deploymentMode":"1p"}"#,
+    );
+    committed_provider(&f, client, &profile(), KEY, false);
+    let gateway = f.home.join(DESKTOP_GATEWAY);
+    let meta = f.home.join("configLibrary/_meta.json");
+    let active = fs::read(&gateway).unwrap();
+    let entries = json_file(&meta)["entries"].clone();
+    assert_eq!(
+        select_on(&f.engine(), &f.home, client, official()),
+        Slot::Official
+    );
+    assert!(!gateway.exists());
+    fs::write(&gateway, active).unwrap();
+    fs::write(
+        &meta,
+        serde_json::to_vec(&serde_json::json!({"entries":entries})).unwrap(),
+    )
+    .unwrap();
+    assert!(f
+        .engine()
+        .preview(&f.home, client, Selection::SavedProvider)
+        .is_err());
 }

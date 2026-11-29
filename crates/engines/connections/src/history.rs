@@ -247,6 +247,40 @@ pub fn rollback(home: &Path, work: &Path, plan: &HistoryPlan) -> Result<()> {
     execute(home, work, plan, false)
 }
 
+/// Remove transaction-owned siblings of a superseded rollout write, including its
+/// original location when the client moved the source into the archive.
+pub(crate) fn discard_stages(home: &Path, plan: &HistoryPlan) -> Result<()> {
+    if plan.rollouts.is_empty() {
+        return Ok(());
+    }
+    tx_engine::validate_id(&plan.transaction_tag).map_err(|_| HistoryError::Format)?;
+    let mut locations = None;
+    for (relative, change) in &plan.rollouts {
+        if !rollout::is_rollout_path(relative) {
+            return Err(HistoryError::UnsafePath);
+        }
+        let path = scoped_path(home, relative)?;
+        rollout::clear_stage(&tx_engine::tx_scoped_sibling_path(
+            &path,
+            &plan.transaction_tag,
+            "tmp",
+        ))?;
+        if !path.try_exists()? {
+            if locations.is_none() {
+                locations = Some(rollout::locations(home)?);
+            }
+            if let Some(moved) = locations.as_ref().and_then(|index| index.get(&change.id)) {
+                rollout::clear_stage(&tx_engine::tx_scoped_sibling_path(
+                    &scoped_path(home, moved)?,
+                    &plan.transaction_tag,
+                    "tmp",
+                ))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn execute(home: &Path, work: &Path, plan: &HistoryPlan, forward: bool) -> Result<()> {
     if !plan.rollouts.is_empty() && tx_engine::validate_id(&plan.transaction_tag).is_err() {
         return Err(HistoryError::Format);

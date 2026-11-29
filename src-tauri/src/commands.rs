@@ -16,14 +16,17 @@ use workbench::{
     UninstallExecutionReport, UninstallPlan, UninstallSelection,
 };
 
+use crate::connections::{public_error, ConnectionIpcState, ConnectionRequest};
 use crate::coordinator::{
     default_managed_app_dir, AntigravityLocalizeOptions, AntigravityLocalizeResult,
     AntigravityRestoreResult, ClaudeLocalizeOptions, ClaudeLocalizeResult,
     CodexArchiveInstallOptions, CodexArchiveInstallResult, CodexLocalizeOptions,
     CodexLocalizeResult, CodexRestoreResult,
 };
+use crate::flavor::BuildFlavor;
 use crate::process_guard::{check_app_processes as run_process_check, ProcessCheckReport};
 use crate::AppState;
+use workbench::{ConnectionClient, ConnectionSlot, ConnectionStatus, SwitchPreview};
 
 pub use workbench::scan::AllAppsScanReport;
 
@@ -582,4 +585,100 @@ pub fn collect_diagnostics(state: State<'_, AppState>) -> IpcResult<String> {
     workbench::export_diagnostics_json(&state.coordinator)
         .map_err(WorkbenchError::unknown)
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_build_flavor(connections: State<'_, ConnectionIpcState>) -> IpcResult<BuildFlavor> {
+    Ok(connections.flavor.clone())
+}
+
+#[tauri::command(async)]
+pub fn get_connection_status(
+    client: ConnectionClient,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<ConnectionStatus> {
+    state
+        .coordinator
+        .connection_status_with_services(
+            client,
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+        )
+        .map_err(public_error)
+}
+
+#[tauri::command(async)]
+pub fn preview_connection_switch(
+    client: ConnectionClient,
+    selection: ConnectionRequest,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<SwitchPreview> {
+    let receipt = connections.reserve(client);
+    let result = state
+        .coordinator
+        .preview_connection_with_services(
+            client,
+            selection.selection(),
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+        )
+        .map_err(public_error);
+    let mut preview = match result {
+        Ok(preview) => preview,
+        Err(error) => {
+            connections.discard(&receipt);
+            return Err(error);
+        }
+    };
+    let digest = std::mem::replace(&mut preview.confirmation, receipt.clone());
+    connections.finish(client, &receipt, selection, digest)?;
+    Ok(preview)
+}
+
+#[tauri::command(async)]
+pub fn confirm_connection_switch(
+    client: ConnectionClient,
+    confirmation: String,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<ConnectionSlot> {
+    let (selection, digest) = connections.take(client, &confirmation)?;
+    state
+        .coordinator
+        .confirm_connection_with_services(
+            client,
+            selection.selection(),
+            &connections.flavor.endpoint_policy(),
+            &digest,
+            connections.vault.as_ref(),
+            state.process_probe.as_ref(),
+        )
+        .map_err(public_error)
+}
+
+#[tauri::command]
+pub fn discard_connection_preview(
+    confirmation: String,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<bool> {
+    Ok(connections.discard(&confirmation))
+}
+
+#[tauri::command(async)]
+pub fn recover_connection_switch(
+    client: ConnectionClient,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<ConnectionSlot> {
+    state
+        .coordinator
+        .recover_connection_with_services(
+            client,
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+            state.process_probe.as_ref(),
+        )
+        .map_err(public_error)
 }

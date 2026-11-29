@@ -402,13 +402,17 @@ dependencies = [
  "chrono",
  "heck 0.5.0",
  "installer",
+ "serde",
  "serde_json",
  "syn 2.0.119",
  "tauri",
  "tauri-build",
  "tempfile",
+ "tokio",
  "ts-rs",
+ "url",
  "workbench",
+ "zeroize",
 ]
 
 [[package]]
@@ -504,6 +508,7 @@ version = "0.1.0"
 dependencies = [
  "core-foundation",
  "fs-guard",
+ "idna",
  "plist",
  "rusqlite",
  "serde",
@@ -512,6 +517,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml_edit 0.25.20+spec-1.1.0",
+ "ts-rs",
  "tx-engine",
  "url",
  "windows-sys 0.61.2",
@@ -5707,6 +5713,9 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"

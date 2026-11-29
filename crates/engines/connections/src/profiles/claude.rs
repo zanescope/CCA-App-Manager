@@ -1,4 +1,5 @@
 use super::{base_url_without_v1, file, Client, ProfileError, ProfileFiles, ProviderProfile};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 pub(super) const SETTINGS: &str = "settings.json";
@@ -261,6 +262,7 @@ pub(super) fn desktop_provider(
     profile: &ProviderProfile,
     api_key: &str,
     previous: Option<(&ProfileFiles, &str)>,
+    dormant: Option<&DormantGateway>,
 ) -> Result<ProfileFiles, ProfileError> {
     let mut settings = object(file(current, DESKTOP)?, DESKTOP)?;
     let mut meta = object(file(current, META)?, META)?;
@@ -269,18 +271,27 @@ pub(super) fn desktop_provider(
     let mut owned = entries.iter().filter(|v| managed(v));
     let entry = owned.next();
     let previous_gateway = match (gateway_now, entry, previous) {
-        (None, None, _) => None,
-        (Some(data), Some(record), Some((previous, previous_key))) if owned.next().is_none() => {
+        (None, None, _) if dormant.is_none_or(|proof| matches!(proof, DormantGateway::Absent)) => {
+            None
+        }
+        (Some(data), Some(record), Some((previous, _))) if owned.next().is_none() => {
             let expected = object(file(previous, GATEWAY)?, GATEWAY)?;
             let old_meta = object(file(previous, META)?, META)?;
-            if !same_gateway(&object(Some(data), GATEWAY)?, &expected)
+            let now = object(Some(data), GATEWAY)?;
+            let trusted = match dormant {
+                Some(proof) => proof.matches(Some(data)),
+                None => same_gateway(&now, &expected),
+            };
+            if !trusted
                 || !self::entries(&old_meta)?
                     .iter()
                     .any(|v| managed(v) && v == record)
             {
                 return Err(ProfileError::Conflict(GATEWAY));
             }
-            Some((expected, previous_key))
+            // A legacy or active slot without a sealed proof can establish ownership
+            // of the installation, but a changed opaque token may belong to anybody.
+            Some(now)
         }
         _ => return Err(ProfileError::Conflict(GATEWAY)),
     };
@@ -299,7 +310,7 @@ pub(super) fn desktop_provider(
     let desired_gateway = gateway.as_object().expect("object literal");
     if !previous_gateway
         .as_ref()
-        .is_some_and(|(prior, key)| *key == api_key && same_gateway(desired_gateway, prior))
+        .is_some_and(|now| now == desired_gateway)
     {
         set(&mut out, GATEWAY, desired_gateway);
     }
@@ -308,11 +319,171 @@ pub(super) fn desktop_provider(
     Ok(out)
 }
 
+/// A seal binds the exact inactive file, including an expected absence. It
+/// authenticates the preimage for replacement, never the credential it contains.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum DormantGateway {
+    Absent,
+    Present(String),
+}
+
+fn opaque_gateway<'a>(
+    raw: Option<&'a [u8]>,
+    keys: &[Option<&str>],
+) -> Result<Option<&'a [u8]>, ProfileError> {
+    let Some(bytes) = raw else {
+        return Ok(None);
+    };
+    let gateway = object(Some(bytes), GATEWAY)?;
+    let token = gateway
+        .get("inferenceGatewayApiKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(ProfileError::Conflict(GATEWAY))?;
+    Ok((!keys.contains(&Some(token))).then_some(bytes))
+}
+
+// Preserve both sides without treating an opaque token as a login credential:
+// restore the original official-side bytes first, then the live or last provider-side bytes.
+fn inactive_gateway(
+    baseline: &ProfileFiles,
+    live: Option<&[u8]>,
+    last_provider: Option<&str>,
+    keys: &[Option<&str>],
+) -> Result<Option<Vec<u8>>, ProfileError> {
+    for raw in [
+        file(baseline, GATEWAY)?,
+        live,
+        last_provider.map(str::as_bytes),
+    ] {
+        if let Some(data) = opaque_gateway(raw, keys)? {
+            return Ok(Some(data.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn displaced_gateway(
+    live: &ProfileFiles,
+    official: &ProfileFiles,
+    keys: &[Option<&str>],
+) -> Result<Option<String>, ProfileError> {
+    let raw = file(live, GATEWAY)?;
+    if raw == file(official, GATEWAY)? {
+        return Ok(None);
+    }
+    opaque_gateway(raw, keys)?
+        .map(|bytes| {
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|_| ProfileError::Invalid(GATEWAY))
+        })
+        .transpose()
+}
+impl DormantGateway {
+    pub(crate) fn freeze(files: &ProfileFiles) -> Result<Self, ProfileError> {
+        Ok(file(files, GATEWAY)?.map_or(Self::Absent, |raw| {
+            Self::Present(tx_engine::sha256_hex(raw))
+        }))
+    }
+    fn matches(&self, raw: Option<&[u8]>) -> bool {
+        match self {
+            Self::Absent => raw.is_none(),
+            Self::Present(hash) => raw.is_some_and(|v| tx_engine::sha256_hex(v) == *hash),
+        }
+    }
+    pub(crate) fn matches_files(&self, files: &ProfileFiles) -> Result<bool, ProfileError> {
+        Ok(self.matches(file(files, GATEWAY)?))
+    }
+}
+
+/// Native restart can re-encode the gateway key independently of both selector files.
+/// Compare each owned selector and entry with the recorded alternatives, retaining
+/// unrelated Desktop settings, preference order and the exact bytes of an opaque key.
+pub(crate) fn interrupted_desktop_official(
+    live: &ProfileFiles,
+    before: &ProfileFiles,
+    baseline: &ProfileFiles,
+    after: &ProfileFiles,
+    before_key: Option<&str>,
+    after_key: &str,
+    last_provider: Option<&str>,
+) -> Result<ProfileFiles, ProfileError> {
+    let mut out = live.clone();
+    let raw = file(live, GATEWAY)?;
+    if let Some(bytes) = raw {
+        let now = object(Some(bytes), GATEWAY)?;
+        let first = object(file(before, GATEWAY)?, GATEWAY)?;
+        let second = object(file(after, GATEWAY)?, GATEWAY)?;
+        let token = now
+            .get("inferenceGatewayApiKey")
+            .and_then(Value::as_str)
+            .ok_or(ProfileError::Conflict(GATEWAY))?;
+        let from_first = same_gateway(&now, &first);
+        let from_second = same_gateway(&now, &second);
+        if before_key == Some(token) || after_key == token {
+            if !(from_first && before_key == Some(token) || from_second && after_key == token) {
+                return Err(ProfileError::Conflict(GATEWAY));
+            }
+        } else if !from_first && !from_second {
+            return Err(ProfileError::Conflict(GATEWAY));
+        }
+    } else if file(before, GATEWAY)?.is_some()
+        && file(after, GATEWAY)?.is_some()
+        && file(baseline, GATEWAY)?.is_some()
+    {
+        return Err(ProfileError::Conflict(GATEWAY));
+    }
+    let restored = inactive_gateway(baseline, raw, last_provider, &[before_key, Some(after_key)])?;
+    let keep_gateway = restored.is_some();
+    out.insert(GATEWAY.into(), restored);
+    for (path, selector) in [(DESKTOP, "deploymentMode"), (META, "appliedId")] {
+        let saved = file(baseline, path)?;
+        let official = object(saved, path)?;
+        let first = object(file(before, path)?, path)?;
+        let second = object(file(after, path)?, path)?;
+        let mut now = object(file(live, path)?, path)?;
+        let known = if now.get(selector) == first.get(selector) {
+            &first
+        } else {
+            &second
+        };
+        merge_field(&mut now, selector, &official, known, path)?;
+        if path == META {
+            let reference = entries(&second)?;
+            let expected = reference
+                .iter()
+                .find(|v| managed(v))
+                .ok_or(ProfileError::Conflict(META))?;
+            let mut list = entries(&now)?;
+            let mut records = list.iter().filter(|v| managed(v));
+            let record = records.next();
+            if records.next().is_some() || record.is_some_and(|r| r != expected) {
+                return Err(ProfileError::Conflict(META));
+            }
+            if keep_gateway && record.is_none() {
+                list.push(expected.clone());
+            } else if !keep_gateway {
+                list.retain(|v| !managed(v));
+            }
+            if list.is_empty() && !official.contains_key("entries") {
+                now.remove("entries");
+            } else {
+                now.insert("entries".into(), list.into());
+            }
+        }
+        store_restored(&mut out, path, saved, &now)?;
+    }
+    validate_official(Client::ClaudeDesktop, &out)?;
+    Ok(out)
+}
+
 fn desktop_official(
     out: &mut ProfileFiles,
     saved: &ProfileFiles,
     applied: &ProfileFiles,
     original_key: Option<&str>,
+    last_provider: Option<&str>,
 ) -> Result<(), ProfileError> {
     let now = file(out, GATEWAY)?;
     let expected_gateway = file(applied, GATEWAY)?;
@@ -322,11 +493,10 @@ fn desktop_official(
         return Err(ProfileError::Conflict(GATEWAY));
     }
     let token = "inferenceGatewayApiKey";
-    let remove_gateway = actual.get(token).and_then(Value::as_str)
-        == original_key.or_else(|| expected.get(token).and_then(Value::as_str));
-    if remove_gateway {
-        out.insert(GATEWAY.into(), None);
-    }
+    let known = original_key.or_else(|| expected.get(token).and_then(Value::as_str));
+    let restored = inactive_gateway(saved, now, last_provider, &[known])?;
+    let keep_gateway = restored.is_some();
+    out.insert(GATEWAY.into(), restored);
     for (path, selector) in [(META, "appliedId"), (DESKTOP, "deploymentMode")] {
         let prior = file(saved, path)?;
         let current = file(out, path)?;
@@ -350,7 +520,7 @@ fn desktop_official(
             {
                 return Err(ProfileError::Conflict(META));
             }
-            if remove_gateway {
+            if !keep_gateway {
                 active.retain(|entry| !managed(entry));
                 if active.is_empty() && !old.contains_key("entries") {
                     obj.remove("entries");
@@ -421,11 +591,12 @@ pub(super) fn official(
     saved: &ProfileFiles,
     applied: &ProfileFiles,
     key: Option<&str>,
+    last_provider: Option<&str>,
 ) -> Result<ProfileFiles, ProfileError> {
     let mut out = current.clone();
     match client {
         Client::ClaudeCode => code_official(&mut out, saved, applied)?,
-        Client::ClaudeDesktop => desktop_official(&mut out, saved, applied, key)?,
+        Client::ClaudeDesktop => desktop_official(&mut out, saved, applied, key, last_provider)?,
         Client::Codex => unreachable!(),
     }
     validate_official(client, &out)?;

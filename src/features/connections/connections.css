@@ -1,0 +1,12 @@
+.connection-layout { display: grid; gap: 16px; }
+.connection-layout h3 { margin: 0; font-size: 14px; }
+.connection-layout .card-header, .connection-layout .form-grid, .connection-layout .card-actions,
+.connection-layout .banner { margin: 0; }
+.connection-layout .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(210px,100%), 1fr)); }
+.connection-fields { margin: 0; padding: 13px 14px; border: 1px solid var(--border); border-radius: 8px; display: grid; gap: 12px; min-width: 0; }
+.connection-fields legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
+.connection-model-options summary { cursor: pointer; color: var(--muted); }
+.connection-model-options[open] summary { margin-bottom: 8px; }
+.connection-diff { display: grid; gap: 8px; }
+.connection-diff table { margin: 0; overflow-wrap: anywhere; }
+.connection-diff .card-actions { margin-top: 4px; }

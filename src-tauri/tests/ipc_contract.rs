@@ -116,7 +116,7 @@ fn registered_commands() -> BTreeSet<String> {
         .items
         .iter()
         .find_map(|i| match i {
-            Item::Fn(f) if f.sig.ident == "configure" => Some(f),
+            Item::Fn(f) if f.sig.ident == "configure_with_connections" => Some(f),
             _ => None,
         })
         .unwrap();
@@ -195,9 +195,18 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         .unwrap();
     let signatures = contract::commands();
     assert_eq!(registered_commands(), signatures.keys().cloned().collect());
+    let connection_commands = [
+        "get_build_flavor",
+        "get_connection_status",
+        "preview_connection_switch",
+        "confirm_connection_switch",
+        "discard_connection_preview",
+        "recover_connection_switch",
+    ];
     let legacy_names = LEGACY
         .iter()
         .map(|(name, _)| *name)
+        .chain(connection_commands)
         .collect::<BTreeSet<_>>();
     assert_eq!(
         legacy_names,

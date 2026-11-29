@@ -41,6 +41,33 @@ export function invokeCommand<K extends keyof IpcCommands>(
   return invoke<IpcCommands[K]["result"]>(name, args[0]);
 }
 
+export function getBuildFlavor() {
+  return invokeCommand("get_build_flavor");
+}
+
+type ConnectionClient = IpcCommands["get_connection_status"]["args"]["client"];
+type ConnectionSelection = IpcCommands["preview_connection_switch"]["args"]["selection"];
+
+export function getConnectionStatus(client: ConnectionClient) {
+  return invokeCommand("get_connection_status", { client });
+}
+
+export function previewConnectionSwitch(client: ConnectionClient, selection: ConnectionSelection) {
+  return invokeCommand("preview_connection_switch", { client, selection });
+}
+
+export function confirmConnectionSwitch(client: ConnectionClient, confirmation: string) {
+  return invokeCommand("confirm_connection_switch", { client, confirmation });
+}
+
+export function discardConnectionPreview(confirmation: string) {
+  return invokeCommand("discard_connection_preview", { confirmation });
+}
+
+export function recoverConnectionSwitch(client: ConnectionClient) {
+  return invokeCommand("recover_connection_switch", { client });
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }

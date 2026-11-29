@@ -6,7 +6,9 @@ license.workspace = true
 description = "Recoverable official subscription and API provider profile switching."
 
 [dependencies]
+ts-rs.workspace = true
 fs-guard.workspace = true
+idna = "1"
 rusqlite = { version = "0.39", features = ["backup", "bundled"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

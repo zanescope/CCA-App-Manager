@@ -2,7 +2,7 @@
 
 [架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md) · [客户端快捷入口](client-portal.md)
 
-M3A 首个切片实现了 [connections 引擎](../../crates/engines/connections) 和 Rust 工作台入口，覆盖 Codex Desktop / CLI、Claude Code 和 Claude Desktop。工作台解析本机配置根、检查进程并调用预览、确认或恢复。后续由桌面壳层接入 Tab 3、深链和构建期发行版配置。
+M3A 的 [connections 引擎](../../crates/engines/connections) 覆盖 Codex Desktop / CLI、Claude Code 和 Claude Desktop。Tab 3 经 Tauri 调用工作台，工作台解析配置根、检查进程，并将编译进当前发行版的端点策略交给引擎执行。
 
 ## 首个切片的事务与恢复
 
@@ -22,6 +22,28 @@ API 激活期间，客户端从自身配置格式规定的字段读取第三方�
 
 Windows Credential Manager 的独立测试使用一次性应用条目，验证 8,193 字节的分块存取、覆盖、空值与删除。macOS Keychain 真机测试和桌面客户端真实账户登录保留为平台联调项目。[原生凭据库测试](../../crates/engines/connections/src/vault/tests.rs)
 
+## 桌面切换与验收
+
+桌面切片以 `main` 的引擎提交 `f1b03b6` 为基线。打开 Tab 3 后，`get_build_flavor` 读取公开的发行版配置，`get_connection_status` 只读查询当前槽位、已保存的服务商与待恢复状态。现有客户端配置无法辨认时，界面显示「当前槽位尚未识别」。
+
+| 用户操作 | 桌面契约 |
+| --- | --- |
+| 预览变更 | `preview_connection_switch` 接受客户端和目标槽位。预览列出文件、动作、字段名称与是否同步历史。可显示的目标主机在隐私模式下隐藏。新密钥从密码框交给原生端后清空。 |
+| 确认或取消 | `confirm_connection_switch` 只接受客户端和随机票据。原生端持有已预览的请求与摘要，并在配置锁内重新核对。每个客户端仅保留最新票据，确认消费一次，取消调用 `discard_connection_preview`，五分钟后自动释放。 |
+| 恢复 | `recover_connection_switch` 检查客户端进程、配置一致性及当前发行版授权。界面根据结果重读状态，允许关闭进程或解决现场冲突后重试。 |
+
+如果社区版提交了服务商切换，随后在配置或历史同步中断，锁定版会拒绝继续写入已失去授权的服务商。用户仍能点「预览切回官方」，查看影响并单独确认。引擎保留原事务，在独立恢复日志中登记这次官方切换，只将官方目标写入客户端。确认后再次中断时，恢复入口按持久化的提交决定回退或收尾。完成后保留已刷新的官方登录和应随槽位迁回的会话，并将被取代的旧切换记入审计。若中断发生在第三方线路 A 换到 B 期间，引擎核对两侧已记录的受管字段，保留用户同时编辑的主题和其他独立设置。
+
+Claude Desktop 可用操作系统的安全存储对本地网关凭据重编码。回官方时，管理器保留停用条目的不透明凭据，并在系统凭据库中记录它的完整性证明。恢复第三方线路时会重验现场；凭据归属无法确认时，预览会列出 `inferenceGatewayApiKey` 字段，确认后写入所选线路的密钥。原值保存在受保护快照中，供下次回官方时还原。旧 V1 存档也能读取。新版本完成 Claude Desktop 回切后会写入带版本的槽位指针，旧引擎无法把依赖新完整性证明的休眠凭据当作已保存线路直接激活。[Claude Desktop 本地配置说明](https://claude.com/docs/third-party/claude-desktop/configuration-format)
+
+`CCA_FLAVOR_CONFIG` 接受 schema v2 配置。Tab 3 使用 `flavorId`、`allowCustomEndpoints`、`alwaysAllowOfficialSubscription`、`allowedEndpointHosts`、`defaultPresetId` 和 `presets`。预设包含 `id`、`name`、`baseUrl` 和 `model`，可指定线路分组 `group` 及 Sonnet、Opus、Haiku、Subagent 模型。锁定版允许的主机由显式主机与预设 HTTPS 主机合并后精确匹配；构建拒绝关闭官方入口。打包配置中的其他功能段保留给后续切片，这次 IPC 只返回接口配置的公开字段。
+
+正式回归入口包括 [Tab 3 组件测试](../../tests/frontend/connections.test.jsx)、[真实 Tauri 命令分派](../../src-tauri/tests/connections_ipc.rs)、[发行版构建测试](../../src-tauri/tests/build_flavor.rs)和[引擎恢复测试](../../crates/engines/connections/tests/switch.rs)。测试使用独立配置目录和合成凭据，核对预览、错误返回、审计记录与公开事务文件的可见内容。
+
+2026-11-29 在 Windows 本地签收 Tab 3、六个桌面命令与构建期端点策略。冻结源码的 Rust 工作区全量回归通过 323 项，失败 0 项。默认忽略的 6 个入口中，5 个由父测试启动，Windows Credential Manager 一次性条目另行运行通过。`cargo fmt --all -- --check`、全部目标编译检查和 `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 均通过。
+
+前端生产构建、8 项 Node 测试、50 项 React 测试（含 12 项 Tab 3）和 7 组真实 Edge DOM 回归通过。生产前端另在无头 Edge 中通过合成 IPC 走完双向预览和确认。社区版和锁定版各自编译，各通过 6 项发行策略回归。历史差分重放覆盖 Claude/Codex 的 216 个场景、Antigravity 两种入口各 326 个场景和 M2.1 门控的 41 个场景，均与已签收基线一致。
+
 ## 中立的多服务商接口配置与官方订阅无损互切规范
 
 - **完全可选、透明可控**：接口配置功能（Tab 3）与安装、汉化、模型核验完全解耦。API 密钥与官方 OAuth 快照统一交给操作系统钥匙串（Windows Credential Manager / macOS Keychain）管理，修改本地配置文件前必须先向用户展示变更对比（Diff 预览）并获得确认。国内非技术用户只需填写国内可直连的接口地址和 API Key，即可直接启用各客户端，无需手动编辑环境变量或配置系统代理。
@@ -39,11 +61,11 @@ Windows Credential Manager 的独立测试使用一次性应用条目，验证 8
 
 1. **编译期注入发行版配置（`CCA_FLAVOR_CONFIG`）**：
    - `src-tauri/build.rs` 在编译阶段读取环境变量 `CCA_FLAVOR_CONFIG=/path/to/flavor.json`（该文件保存在仓库外部的打包目录中，不提交到公开仓库）。
-   - 未设置该环境变量时，默认构建 `community` 社区中立版：仅提供官方直连模板，允许用户自由填写任意接口地址、自定义软件清单和深链导入，且 `clientPortal` 为 `null`（三大客户端零额外入口植入）。
-   - 设置该环境变量时，编译期先校验配置格式，再将其嵌入编译产物，由只读命令 `get_build_flavor()` 统一驱动前端品牌展示、Tab 2 国内下载镜像清单、Tab 3 后端的接口白名单校验，以及可选的三大客户端快捷入口（详见[构建期客户端快捷入口与官方订阅无损互切设计](client-portal.md)）。
+   - 未设置该环境变量时，默认构建 `community` 社区版。Tab 3 提供官方订阅与自定义 HTTPS 接口，不附带服务商预设。社区版的 `clientPortal` 默认为 `null`。
+   - 设置该环境变量时，编译期先校验接口配置，将其公开字段嵌入产物。当前 `get_build_flavor()` 和原生端使用同一份 Tab 3 配置。前端品牌、Tab 2 下载镜像和可选客户端快捷入口按后续切片交付（详见[构建期客户端快捷入口与官方订阅无损互切设计](client-portal.md)）。
 2. **前后端双层接口锁定（仅作用于 Tab 3 接入配置，当 `allowCustomEndpoints` 为 `false` 时生效）**：
    - **界面层**：Tab 3 隐藏自定义接口地址输入框，只展示预置服务商、线路分组、推荐模型映射与「切回官方订阅」开关，用户只需粘贴 API Key 即可一键配置。
-   - **后端强制校验（防止绕过界面）**：`workbench` 在执行配置写入和深链导入时，使用同一套注入到 `engines/connections` 的端点策略，强制校验第三方 `base_url` 的主机名必须精确命中 `allowedEndpointHosts` 或预置列表，拒绝向任何未授权地址写入配置；同时始终放行切回官方订阅模式。
+   - **后端强制校验**。预览、确认与中断恢复共用 `engines/connections` 的端点策略，第三方 `base_url` 的主机名必须精确命中 `allowedEndpointHosts` 或预设主机。切回官方使用独立的官方槽位。后续深链导入须经过同一后端策略。
    - **模型核验始终保持独立开放**：Tab 4 对应的模型核验引擎（`crates/engines/verifier`）**不受发行版接口锁定限制**，在任何版本中都允许用户自由测试任意接口地址或对照基线，且核验过程严格只读，绝不向本地客户端配置文件写入任何地址或密钥。
 3. **品牌名称与图标替换（无需改动主仓库源码或图片）**：
    - **系统与安装包层（借助 Tauri v2 原生 `--config` 叠加配置）**：通过 `npm run tauri:build -- --config /path/to/flavor-tauri.conf.json` 覆盖 `productName`（应用与安装包名称）、`identifier`（独立应用标识，使定制版与社区版拥有各自独立的私有数据与审计目录；两者修改同一目标安装目录时，仍按[文件事务与恢复协议](transactions.md)共用跨发行版独占锁防冲突）、窗口标题以及 `.ico` / `.icns` / 托盘图标。

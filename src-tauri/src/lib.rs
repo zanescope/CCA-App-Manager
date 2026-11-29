@@ -3,6 +3,8 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod commands;
+pub mod connections;
+pub mod flavor;
 pub use workbench::{
     audit_store, coordinator, path_guard, process_guard, read_current_locale_override, AuditRecord,
     CodexPortableCloneReport, I18nGateStatus, InstallTargetFiles, PackLocale, SharedStateRoot,
@@ -24,7 +26,7 @@ impl AppState {
                     workbench::SharedStateRoot::default_persistent().map_err(|e| e.to_string())?,
                     path_guard::PathGuard::new(),
                     audit_store::AuditStore::open(audit_store::AuditStore::default_log_path()?),
-                    "community",
+                    flavor::BuildFlavor::embedded().flavor_id.clone(),
                 )
                 .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
                 if let Some(path) = workbench::default_codex_config_path() {
@@ -50,8 +52,21 @@ pub fn configure<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
     state: AppState,
 ) -> tauri::Builder<R> {
+    configure_with_connections(
+        builder,
+        state,
+        connections::ConnectionIpcState::production(),
+    )
+}
+
+pub fn configure_with_connections<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    state: AppState,
+    connections: connections::ConnectionIpcState,
+) -> tauri::Builder<R> {
     builder
         .manage(state)
+        .manage(connections)
         .setup(|app| {
             let handle = app.handle().clone();
             app.state::<AppState>()
@@ -102,6 +117,12 @@ pub fn configure<R: tauri::Runtime>(
             commands::restore_claude_localization,
             commands::localize_antigravity,
             commands::restore_antigravity_localization,
+            commands::get_build_flavor,
+            commands::get_connection_status,
+            commands::preview_connection_switch,
+            commands::confirm_connection_switch,
+            commands::discard_connection_preview,
+            commands::recover_connection_switch,
             commands::get_config_health,
             commands::collect_diagnostics,
         ])

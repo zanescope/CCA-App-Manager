@@ -31,8 +31,10 @@ pub use config_health::{
     PendingTransactionSummary,
 };
 pub use connections::{
-    Client as ConnectionClient, EndpointPolicy, OfficialProfile, ProviderProfile,
-    Selection as ConnectionSelection, Slot as ConnectionSlot, SwitchPreview,
+    vault::{CredentialVault, SystemVault},
+    Client as ConnectionClient, ConnectionError, ConnectionStatus, EndpointPolicy, OfficialProfile,
+    ProviderProfile, SecretBytes, Selection as ConnectionSelection, Slot as ConnectionSlot,
+    SwitchPreview,
 };
 pub use diagnostics::{
     collect_diagnostics, export_diagnostics_json, scrub_diagnostics_text, DiagnosticReport,

@@ -1,0 +1,225 @@
+//! Build-time policy projection and the configuration compiled into the desktop executable.
+use cca_app_manager_lib::flavor as flavor_schema;
+#[path = "../build_support/flavor_config.rs"]
+mod flavor_config;
+
+use flavor_config::compile;
+use serde_json::{json, Value};
+
+fn locked_source() -> Value {
+    json!({
+        "schemaVersion": 2,
+        "flavorId": "fixture-locked",
+        "allowCustomEndpoints": false,
+        "alwaysAllowOfficialSubscription": true,
+        "allowedEndpointHosts": ["GATEWAY.example", "例子.test"],
+        "defaultPresetId":"main",
+        "presets": [{
+            "id":"main","name":"Test route","group":"Routes","baseUrl":"https://alt.example/api/v1",
+            "model":"model-test", "sonnetModel":"sonnet-test"
+        }]
+    })
+}
+
+#[test]
+fn community_accepts_custom_endpoints_and_has_no_distributor_presets() {
+    let community = compile(None).unwrap();
+    assert!(community.allow_custom_endpoints && community.always_allow_official_subscription);
+    assert_eq!(community.flavor_id, "community");
+    assert!(community.allowed_endpoint_hosts.is_empty() && community.presets.is_empty());
+}
+
+#[test]
+fn locked_policy_uses_exact_normalized_hosts_and_includes_preset_hosts() {
+    let mut source = locked_source();
+    source["allowedEndpointHosts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("alt.example"));
+    let output = compile(Some(&serde_json::to_vec(&source).unwrap())).unwrap();
+    let policy = output.endpoint_policy();
+    assert!(!policy.allow_custom_endpoints);
+    assert!(output.always_allow_official_subscription);
+    assert_eq!(output.default_preset_id.as_deref(), Some("main"));
+    assert_eq!(output.presets[0].group.as_deref(), Some("Routes"));
+    assert_eq!(
+        output.presets[0].sonnet_model.as_deref(),
+        Some("sonnet-test")
+    );
+    assert_eq!(
+        policy.allowed_hosts,
+        ["alt.example", "gateway.example", "xn--fsqu00a.test"]
+            .map(String::from)
+            .into()
+    );
+    let minimal = json!({"schemaVersion":2,"flavorId":"locked","allowCustomEndpoints":false,"alwaysAllowOfficialSubscription":true});
+    let no_routes = compile(Some(&serde_json::to_vec(&minimal).unwrap())).unwrap();
+    assert!(!no_routes.allow_custom_endpoints && no_routes.always_allow_official_subscription);
+    assert!(no_routes.allowed_endpoint_hosts.is_empty());
+}
+
+#[test]
+fn private_material_and_future_feature_data_never_enter_public_projection_or_errors() {
+    const SECRET: &str = "test-only-unpublished-value";
+    let mut source = locked_source();
+    source["branding"] = json!({"privateNote":SECRET});
+    source["clientPortal"] = json!({"futureSetting":SECRET});
+    let public = compile(Some(&serde_json::to_vec(&source).unwrap())).unwrap();
+    let projection = serde_json::to_string(&public).unwrap();
+    for value in [SECRET, "branding", "clientPortal"] {
+        assert!(!projection.contains(value));
+    }
+    source["presets"][0]["apiKey"] = json!(SECRET);
+    assert!(!compile(Some(&serde_json::to_vec(&source).unwrap()))
+        .unwrap_err()
+        .contains(SECRET));
+    source["presets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("apiKey");
+    for url in [
+        format!("https://user:{SECRET}@gateway.example"),
+        format!("https://gateway.example/api?key={SECRET}"),
+        format!("https://gateway.example/#{SECRET}"),
+        "http://gateway.example".into(),
+        "https:////gateway.example".into(),
+        "https:gateway.example/path://x".into(),
+    ] {
+        source["presets"][0]["baseUrl"] = json!(url);
+        assert!(!compile(Some(&serde_json::to_vec(&source).unwrap()))
+            .unwrap_err()
+            .contains(SECRET));
+    }
+}
+
+#[test]
+fn malformed_or_ambiguous_policies_fail_closed() {
+    for (field, value) in [
+        ("schemaVersion", json!(1)),
+        ("allowCustomEndpoints", json!("false")),
+        ("alwaysAllowOfficialSubscription", json!(false)),
+        ("authorizedEndpointHosts", json!(["typo.example"])),
+        ("allowedEndpointHosts", json!(["*.example"])),
+        ("allowedEndpointHosts", json!(["gateway.example:443"])),
+        ("allowedEndpointHosts", json!(["gate%77ay.example"])),
+        ("allowedEndpointHosts", json!(["gateway.example/path"])),
+        ("defaultPresetId", json!("unknown")),
+    ] {
+        let mut source = locked_source();
+        source[field] = value;
+        assert!(
+            compile(Some(&serde_json::to_vec(&source).unwrap())).is_err(),
+            "{field}"
+        );
+    }
+    let mut source = locked_source();
+    source["presets"] = json!([source["presets"][0], source["presets"][0]]);
+    assert!(compile(Some(&serde_json::to_vec(&source).unwrap())).is_err());
+    let repeated = br#"{"schemaVersion":2,"flavorId":"f","allowCustomEndpoints":false,"allowCustomEndpoints":true,"alwaysAllowOfficialSubscription":true}"#;
+    assert!(compile(Some(repeated)).is_err());
+}
+
+#[test]
+fn desktop_policy_matches_the_public_projection_of_its_build_input() {
+    // Cargo tests run with the build environment. The same assertion verifies downstream locked
+    // builds and the default community executable, including changes to a watched file in place.
+    let source = std::env::var_os("CCA_FLAVOR_CONFIG").map(|path| std::fs::read(path).unwrap());
+    assert_eq!(
+        flavor_schema::BuildFlavor::embedded(),
+        &compile(source.as_deref()).unwrap()
+    );
+}
+
+#[test]
+fn installed_invoke_handler_reads_compiled_policy_for_custom_endpoint_and_official_preview() {
+    use cca_app_manager_lib::{
+        audit_store::AuditStore, configure, coordinator::OperationCoordinator,
+        path_guard::PathGuard, process_guard::SystemProcessProbe, AppState, SharedStateRoot,
+    };
+    use tauri::{
+        ipc::{CallbackFn, InvokeBody},
+        test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY},
+        webview::InvokeRequest,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("fixture-client");
+    std::fs::create_dir(&home).unwrap();
+    let paths = PathGuard::empty();
+    paths.allow_root(&home).unwrap();
+    let flavor = flavor_schema::BuildFlavor::embedded();
+    let state = AppState {
+        coordinator: OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(root.join("state")),
+            paths,
+            AuditStore::open(root.join("audit.jsonl")),
+            &flavor.flavor_id,
+        )
+        .with_codex_config_path(home.join("config.toml")),
+        process_probe: Box::new(SystemProcessProbe),
+    };
+    let app = configure(mock_builder(), state)
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let invoke = |name: &str, body: Value| -> Result<Value, Value> {
+        get_ipc_response(
+            &view,
+            InvokeRequest {
+                cmd: name.into(),
+                callback: CallbackFn(1),
+                error: CallbackFn(2),
+                url: if cfg!(windows) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }
+                .parse()
+                .unwrap(),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+                body: InvokeBody::Json(body),
+            },
+        )
+        .map(|reply| reply.deserialize().unwrap())
+    };
+    assert_eq!(
+        invoke("get_build_flavor", json!({})).unwrap(),
+        serde_json::to_value(flavor).unwrap()
+    );
+    let outside = (0..)
+        .map(|i| format!("outside-{i}.invalid"))
+        .find(|h| !flavor.allowed_endpoint_hosts.contains(h))
+        .unwrap();
+    let provider = invoke(
+        "preview_connection_switch",
+        json!({
+            "client":"codex","allowCustomEndpoints":true,
+            "selection":{"kind":"provider","baseUrl":format!("https://{outside}/v1"),"model":"model-test","apiKey":"test-only-key"}
+        }),
+    );
+    if flavor.allow_custom_endpoints {
+        assert!(provider.unwrap()["confirmation"].is_string());
+    } else {
+        let error = provider.unwrap_err();
+        assert_eq!(error["code"], "precondition_failed");
+        assert!(error["message"].is_string());
+        assert!(!error.to_string().contains("test-only-key"));
+        if let Some(preset) = flavor.presets.first() {
+            let allowed=invoke("preview_connection_switch",json!({
+                "client":"codex","selection":{"kind":"provider","baseUrl":preset.base_url,"model":preset.model,"apiKey":"test-only-key"}
+            })).unwrap();
+            assert!(allowed["confirmation"].is_string());
+        }
+    }
+    let official = invoke(
+        "preview_connection_switch",
+        json!({"client":"codex","selection":{"kind":"official"}}),
+    )
+    .unwrap();
+    assert!(official["confirmation"].is_string());
+    assert!(std::fs::read_dir(home).unwrap().next().is_none());
+}

@@ -9,6 +9,10 @@ type PlanInput = IpcCommands["execute_uninstall_plan"]["args"]["expectedPlan"];
 type PlanOutput = IpcCommands["preview_uninstall_plan"]["result"];
 
 export type WireShape = [
+  Assert<Equal<keyof IpcCommands["preview_connection_switch"]["args"], "client" | "selection">>,
+  Assert<Equal<keyof IpcCommands["confirm_connection_switch"]["args"], "client" | "confirmation">>,
+  Assert<Equal<keyof IpcCommands["recover_connection_switch"]["args"], "client">>,
+  Assert<Equal<IpcCommands["get_connection_status"]["result"]["canReturnOfficial"], boolean>>,
   Assert<OptionalKey<PlanInput, "filesAlreadyDeleted">>,
   Assert<OptionalKey<PlanInput, "effectiveSelection">>,
   Assert<OptionalKey<PlanInput, "resumingInterruptedTx">>,

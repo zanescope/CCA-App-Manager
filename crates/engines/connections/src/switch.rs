@@ -15,6 +15,7 @@ use std::{
 use tx_engine::{AuditSink, SharedStateRoot, StagedFileWrite, TxRequest};
 use ConnectionError as Error;
 
+mod official_return;
 mod preview;
 mod profile_text;
 mod storage;
@@ -23,7 +24,8 @@ pub use storage::require_no_pending_switch;
 use storage::*;
 type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[ts(rename = "ConnectionSlot")]
 pub enum Slot {
     #[default]
     Official,
@@ -46,18 +48,13 @@ pub struct EndpointPolicy {
 }
 impl EndpointPolicy {
     fn check(&self, profile: &ProviderProfile) -> Result<()> {
-        let url = url::Url::parse(&profile.base_url).map_err(|_| Error::Endpoint)?;
+        let url = profiles::endpoint_url(&profile.base_url).map_err(|_| Error::Endpoint)?;
         let host = url.host_str().ok_or(Error::Endpoint)?;
-        if url.scheme() != "https"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || (!self.allow_custom_endpoints
-                && !self
-                    .allowed_hosts
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(host)))
+        if !self.allow_custom_endpoints
+            && !self
+                .allowed_hosts
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(host))
         {
             return Err(Error::Endpoint);
         }
@@ -65,13 +62,14 @@ impl EndpointPolicy {
     }
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, PartialEq, Eq, ts_rs::TS)]
 pub enum FileChange {
     Create,
     Update,
     Remove,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
 pub struct SwitchPreview {
     pub from: Slot,
     pub to: Slot,
@@ -82,10 +80,55 @@ pub struct SwitchPreview {
     pub confirmation: String,
 }
 
+/// The last settled slot, or the recognizable initial subscription route.
+/// An in-flight commit may already have changed the pointer but still have client files to sync.
+#[derive(Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionStatus {
+    pub slot: Option<Slot>,
+    pub has_saved_provider: bool,
+    pub recovery_pending: bool,
+    pub can_return_official: bool,
+}
+
+impl ConnectionEngine<'_> {
+    pub fn status(&self, home: &Path, client: Client) -> Result<ConnectionStatus> {
+        let scope = Scope::new(self.shared, home, client)?;
+        let unsettled = || ConnectionStatus {
+            slot: None,
+            has_saved_provider: false,
+            recovery_pending: true,
+            can_return_official: self.interrupted_provider(&scope).is_ok(),
+        };
+        if scope.has_pending()? {
+            return Ok(unsettled());
+        }
+        let active = scope.active()?;
+        let slot = if active.provider.is_some()
+            || profiles::validate_official(client, &scope.read_profiles()?).is_ok()
+        {
+            Some(active.slot)
+        } else {
+            None
+        };
+        if scope.has_pending()? {
+            return Ok(unsettled());
+        }
+        Ok(ConnectionStatus {
+            slot,
+            has_saved_provider: active.provider.is_some(),
+            recovery_pending: false,
+            can_return_official: false,
+        })
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Format {
     #[default]
     V1,
+    OfficialReturnV2,
+    DesktopOfficialV3,
 }
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Active {
@@ -102,6 +145,8 @@ struct Saved {
     #[serde(with = "profile_text")]
     applied: ProfileFiles,
     origin_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_provider_gateway: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Intent {
@@ -112,26 +157,40 @@ struct Intent {
     #[serde(with = "profile_text")]
     after: ProfileFiles,
     history_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dormant_gateway: Option<profiles::DormantGateway>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displaced_gateway: Option<String>,
 }
 impl Drop for Saved {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.key.zeroize();
+        self.last_provider_gateway.zeroize();
         profile_text::clear(&mut self.official);
         profile_text::clear(&mut self.applied);
     }
 }
 impl Drop for Intent {
     fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.displaced_gateway.zeroize();
         profile_text::clear(&mut self.before);
         profile_text::clear(&mut self.after);
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+struct PriorSwitch {
+    tx: String,
+    previous: Option<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     format: Format,
     tx: String,
     previous: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersedes: Option<PriorSwitch>,
 }
 
 struct Planned {
@@ -140,9 +199,12 @@ struct Planned {
     current: ProfileFiles,
     desired: ProfileFiles,
     saved: Option<Saved>,
+    dormant_gateway: Option<profiles::DormantGateway>,
+    displaced_gateway: Option<String>,
     origin: HistoryOrigin,
     migrate: Option<(String, String)>,
     history_fingerprint: String,
+    interrupted: Option<Pending>,
 }
 
 pub struct ConnectionEngine<'a> {
@@ -161,11 +223,19 @@ impl ConnectionEngine<'_> {
         selection: Selection<'_>,
     ) -> Result<SwitchPreview> {
         let scope = Scope::new(self.shared, home, client)?;
-        scope.require_idle()?;
         Ok(self.plan(&scope, selection)?.preview)
     }
 
     fn plan(&self, scope: &Scope, selection: Selection<'_>) -> Result<Planned> {
+        scope.require_other_idle()?;
+        let interrupted = if scope.has_pending()? {
+            if !matches!(selection, Selection::Official(_)) {
+                return Err(Error::Pending);
+            }
+            Some(self.interrupted_provider(scope)?)
+        } else {
+            None
+        };
         let active: Active = scope.active()?;
         let current = scope.read_profiles()?;
         let saved = if active.slot == Slot::Official && matches!(selection, Selection::Official(_))
@@ -194,17 +264,47 @@ impl ConnectionEngine<'_> {
         } else {
             HistoryOrigin::default()
         };
+        let prior_slot = if scope.client == Client::ClaudeDesktop {
+            interrupted
+                .as_ref()
+                .and_then(|(p, _)| p.previous.as_ref())
+                .map(|id| scope.secret::<Saved>(self.vault, id, "slot"))
+                .transpose()?
+        } else {
+            None
+        };
+        let prior_key = prior_slot.as_ref().map(|slot| slot.key.as_str());
         let official = if active.slot == Slot::Provider {
             let previous = saved.as_ref().ok_or(Error::Invalid)?;
-            profiles::official_with_key(
-                scope.client,
-                &current,
-                &previous.official,
-                &previous.applied,
-                &previous.key,
-            )?
+            if let Some((_, Some(intent))) = &interrupted {
+                self.restore_interrupted_profile(scope, &current, previous, prior_key, intent)?
+            } else {
+                profiles::restore(
+                    scope.client,
+                    &current,
+                    &previous.official,
+                    &previous.applied,
+                    Some(&previous.key),
+                    previous.last_provider_gateway.as_deref(),
+                )?
+            }
         } else {
             current.clone()
+        };
+        let mut dormant_gateway =
+            if scope.client == Client::ClaudeDesktop && active.slot == Slot::Provider {
+                Some(profiles::DormantGateway::freeze(&official)?)
+            } else {
+                None
+            };
+        let mut displaced_gateway = if dormant_gateway.is_some() {
+            profiles::displaced_gateway(
+                &current,
+                &official,
+                &[prior_key, saved.as_ref().map(|slot| slot.key.as_str())],
+            )?
+        } else {
+            None
         };
         let mut next = None;
         let desired = if to == Slot::Provider {
@@ -217,7 +317,13 @@ impl ConnectionEngine<'_> {
                 Selection::Official(_) => unreachable!(),
             };
             self.endpoints.check(profile)?;
-            let files = profiles::provider_with_previous(
+            let dormant = if scope.client == Client::ClaudeDesktop && active.slot == Slot::Official
+            {
+                scope.dormant_gateway(self.vault, &active)?
+            } else {
+                dormant_gateway.take()
+            };
+            let files = profiles::provider_with_dormant_gateway(
                 scope.client,
                 &official,
                 profile,
@@ -225,6 +331,7 @@ impl ConnectionEngine<'_> {
                 saved
                     .as_ref()
                     .map(|previous| (&previous.applied, previous.key.as_str())),
+                dormant.as_ref(),
             )?;
             next = Some(Saved {
                 profile: profile.clone(),
@@ -232,6 +339,14 @@ impl ConnectionEngine<'_> {
                 official: official.clone(),
                 applied: files.clone(),
                 origin_hash: String::new(),
+                last_provider_gateway: saved
+                    .as_ref()
+                    .filter(|prior| &prior.profile == profile && prior.key == key)
+                    .and_then(|prior| {
+                        displaced_gateway
+                            .take()
+                            .or_else(|| prior.last_provider_gateway.clone())
+                    }),
             });
             files
         } else {
@@ -276,10 +391,13 @@ impl ConnectionEngine<'_> {
             })
             .collect();
         let fields = preview::changes(&current, &desired)?;
-        let provider_host = next
-            .as_ref()
-            .and_then(|slot| url::Url::parse(&slot.profile.base_url).ok())
-            .and_then(|url| url.host_str().map(str::to_owned));
+        let provider_host = next.as_ref().and_then(|slot| {
+            preview::public_host(
+                &slot.profile.base_url,
+                &slot.key,
+                saved.as_ref().map(|last| last.key.as_str()),
+            )
+        });
         let confirmation = digest(&(
             &scope.id,
             scope.client,
@@ -288,6 +406,7 @@ impl ConnectionEngine<'_> {
             to,
             &desired,
             &history_fingerprint,
+            interrupted.as_ref().map(|(prior, _)| &prior.tx),
         ))?;
         Ok(Planned {
             preview: SwitchPreview {
@@ -303,9 +422,12 @@ impl ConnectionEngine<'_> {
             current,
             desired,
             saved: next,
+            dormant_gateway,
+            displaced_gateway,
             origin,
             migrate,
             history_fingerprint,
+            interrupted: interrupted.map(|(prior, _)| prior),
         })
     }
 
@@ -335,7 +457,6 @@ impl ConnectionEngine<'_> {
         let _outer =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-switch")?;
-        scope.require_idle()?;
         let mut planned = self.plan(&scope, selection)?;
         if planned.preview.confirmation != confirmation {
             return Err(Error::Conflict);
@@ -343,12 +464,21 @@ impl ConnectionEngine<'_> {
         if planned.active.slot == planned.preview.to && planned.current == planned.desired {
             return Ok(planned.active.slot);
         }
-        let lock = scope.wal_lock(self.flavor, &tx)?;
+        let supersedes = planned.interrupted.take().map(|p| PriorSwitch {
+            tx: p.tx,
+            previous: p.previous,
+        });
         let pending = Pending {
-            format: Format::V1,
+            format: if supersedes.is_some() {
+                Format::OfficialReturnV2
+            } else {
+                Format::V1
+            },
+            supersedes,
             tx: tx.clone(),
             previous: planned.active.provider.clone(),
         };
+        let lock = scope.wal_lock(self.flavor, &pending)?;
         tx_engine::write_atomic_json(&scope.dir.join("pending.json"), &pending, &tx)?;
         let outcome = (|| {
             let work = scope.work(&tx)?;
@@ -371,7 +501,11 @@ impl ConnectionEngine<'_> {
             let plan_bytes = encode(&plan)?;
             tx_engine::write_synced_bytes(&work.join("plan.json"), &plan_bytes)?;
             let mut result = Active {
-                format: Format::V1,
+                format: if planned.dormant_gateway.is_some() {
+                    Format::DesktopOfficialV3
+                } else {
+                    Format::V1
+                },
                 slot: planned.preview.to,
                 provider: planned.active.provider.clone(),
             };
@@ -383,6 +517,8 @@ impl ConnectionEngine<'_> {
                 result.provider = Some(tx.clone());
             }
             let intent = Intent {
+                dormant_gateway: planned.dormant_gateway,
+                displaced_gateway: planned.displaced_gateway,
                 target: result.clone(),
                 migrate_history: planned.migrate.is_some(),
                 before: planned.current,
@@ -443,7 +579,7 @@ impl ConnectionEngine<'_> {
                 .post_commit(serde_json::json!([tx, intent_hash]), &hook)
                 .note(&audit_note)
                 .execute(&lock, self.audit)?;
-            scope.clean(self.vault, &pending)?;
+            self.finish_switch(&scope, &lock, &pending, true)?;
             Ok(result.slot)
         })();
         // A rejected preparation has no published decision or live effects. Drop only this
@@ -455,7 +591,7 @@ impl ConnectionEngine<'_> {
                     .is_ok_and(|j| j.state == tx_engine::TxState::RolledBack && !j.is_blocking()),
             };
             if discard {
-                scope.clean(self.vault, &pending)?;
+                self.finish_switch(&scope, &lock, &pending, false)?;
             }
         }
         outcome
@@ -479,9 +615,9 @@ impl ConnectionEngine<'_> {
         let Some(bytes) = read(&scope.dir.join("pending.json"))? else {
             return Ok(scope.active()?.slot);
         };
-        let pending: Pending = decode(&bytes)?;
-        valid_revision(&pending.tx)?;
-        let lock = scope.wal_lock(self.flavor, &id)?;
+        let pending = Pending::parse(&bytes)?;
+        let lock = scope.wal_lock(self.flavor, &pending)?;
+        let mut committed = false;
         if let Some(dir) = tx_engine::existing_journal_dir(lock.install_state_dir(), &pending.tx)? {
             if read(&dir.join("tx-journal.json"))?.is_some() {
                 let journal = tx_engine::load_journal_under_lock(&lock, &pending.tx)?;
@@ -518,12 +654,17 @@ impl ConnectionEngine<'_> {
                         }
                     },
                 )?;
-                if tx_engine::load_journal_under_lock(&lock, &pending.tx)?.is_blocking() {
+                let settled = tx_engine::load_journal_under_lock(&lock, &pending.tx)?;
+                committed = settled.state == tx_engine::TxState::Committed;
+                if settled.is_blocking() {
                     return Err(Error::Pending);
                 }
             }
         }
-        scope.clean(self.vault, &pending)?;
+        self.finish_switch(&scope, &lock, &pending, committed)?;
+        if !committed && pending.supersedes.is_some() {
+            return Err(Error::Pending);
+        }
         Ok(scope.active()?.slot)
     }
 }

@@ -1,0 +1,243 @@
+//! A more restrictive build cannot replay a committed provider decision that the user
+//! made in another distribution. A new confirmed official switch has its own WAL. Keep
+//! both decisions until the official files and audit are durable; never apply the old key.
+use super::*;
+use tx_engine::{AuditRecord, PostCommitSync, TargetLockGuard, TxJournal, TxState};
+
+impl Pending {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
+        let pending: Self = decode(bytes)?;
+        valid_revision(&pending.tx)?;
+        if let Some(id) = &pending.previous {
+            valid_revision(id)?;
+        }
+        match (&pending.format, &pending.supersedes) {
+            (Format::V1, None) => (),
+            (Format::OfficialReturnV2, Some(old))
+                if old.tx != pending.tx && pending.previous.as_ref() == Some(&old.tx) =>
+            {
+                valid_revision(&old.tx)?;
+                if let Some(id) = &old.previous {
+                    valid_revision(id)?;
+                }
+            }
+            _ => return Err(Error::Invalid),
+        }
+        Ok(pending)
+    }
+}
+impl PriorSwitch {
+    fn original(&self) -> Pending {
+        Pending {
+            format: Format::V1,
+            tx: self.tx.clone(),
+            previous: self.previous.clone(),
+            supersedes: None,
+        }
+    }
+}
+
+fn original_provider_journal(scope: &Scope, id: &str) -> Result<TxJournal> {
+    let (root, state) = scope.wal_store(false)?.install_dir_for(&scope.dir)?;
+    let dir = tx_engine::existing_journal_dir(&state, id)?.ok_or(Error::Pending)?;
+    let journal: TxJournal = decode(&read(&dir.join("tx-journal.json"))?.ok_or(Error::Pending)?)?;
+    let target = tx_engine::checked_path(&scope.dir.join("current.json"))?;
+    if !journal.matches_identity(&root, id)
+        || journal.app != "connections"
+        || journal.action != "switch"
+        || journal.files.len() != 1
+        || journal.files[0].role != ROLE
+        || tx_engine::checked_path(Path::new(&journal.files[0].target_path))? != target
+    {
+        return Err(Error::Invalid);
+    }
+    if journal.state != TxState::Committed {
+        return Err(Error::Pending);
+    }
+    Ok(journal)
+}
+
+fn original_intent(
+    scope: &Scope,
+    vault: &dyn CredentialVault,
+    journal: &TxJournal,
+) -> Result<Option<Intent>> {
+    let (id, hash): (String, String) =
+        serde_json::from_value(journal.post_commit_payload.clone().ok_or(Error::Invalid)?)
+            .map_err(|_| Error::Invalid)?;
+    if id != journal.tx_id {
+        return Err(Error::Invalid);
+    }
+    if let Some(bytes) = vault.get(&scope.key(&id, "intent")?)? {
+        if tx_engine::sha256_hex(bytes.as_slice()) != hash {
+            return Err(Error::Invalid);
+        }
+        let intent: Intent = decode(bytes.as_slice())?;
+        if intent.target.slot != Slot::Provider || intent.target.provider.as_ref() != Some(&id) {
+            return Err(Error::Invalid);
+        }
+        return Ok(Some(intent));
+    }
+    if journal.post_commit_synced {
+        Ok(None)
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
+struct Replaced<'a> {
+    original: &'a TxJournal,
+    replacement: &'a str,
+    audit: &'a dyn AuditSink,
+}
+impl PostCommitSync for Replaced<'_> {
+    fn sync_post_commit(&self, _: &Path, payload: &serde_json::Value) -> tx_engine::Result<()> {
+        if self.original.post_commit_payload.as_ref() != Some(payload) {
+            return Err(tx_engine::TxError::ValidationFailed(
+                "unexpected replaced intent".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+impl AuditSink for Replaced<'_> {
+    fn append_idempotent(&self, mut record: AuditRecord) -> std::result::Result<(), String> {
+        record.action = "superseded-provider-switch".into();
+        record.note = format!(
+            "Superseded by confirmed official switch {}",
+            self.replacement
+        );
+        self.audit.append_idempotent(record)
+    }
+}
+
+impl ConnectionEngine<'_> {
+    pub(super) fn restore_interrupted_profile(
+        &self,
+        scope: &Scope,
+        live: &ProfileFiles,
+        saved: &Saved,
+        prior_key: Option<&str>,
+        intent: &Intent,
+    ) -> Result<ProfileFiles> {
+        if !intent.before.keys().eq(live.keys()) || intent.after != saved.applied {
+            return Err(Error::Invalid);
+        }
+        if scope.client == Client::ClaudeDesktop {
+            return Ok(profiles::interrupted_desktop_official(
+                live,
+                &intent.before,
+                &saved.official,
+                &intent.after,
+                prior_key,
+                &saved.key,
+                saved.last_provider_gateway.as_deref(),
+            )?);
+        }
+        // Both clients have one provider configuration file. Its owned fields
+        // must match a recorded side; each adapter independently preserves live
+        // preferences and, for Codex, validates refreshed official OAuth.
+        let restore = |applied| {
+            profiles::official_with_key(scope.client, live, &saved.official, applied, &saved.key)
+        };
+        Ok(restore(&intent.after).or_else(|_| restore(&intent.before))?)
+    }
+
+    pub(super) fn interrupted_provider(&self, scope: &Scope) -> Result<(Pending, Option<Intent>)> {
+        let pending =
+            Pending::parse(&read(&scope.dir.join("pending.json"))?.ok_or(Error::Pending)?)?;
+        let active = scope.active()?;
+        if pending.supersedes.is_some()
+            || active.slot != Slot::Provider
+            || active.provider.as_ref() != Some(&pending.tx)
+        {
+            return Err(Error::Pending);
+        }
+        let original = original_provider_journal(scope, &pending.tx)?;
+        // After effects synced, ordinary recovery can finish auditing with no endpoint write.
+        if original.post_commit_synced {
+            return Err(Error::Pending);
+        }
+        let cursor = read(&scope.dir.join("current.json"))?.ok_or(Error::Invalid)?;
+        if original.files[0].expected_after_sha256 != Some(tx_engine::sha256_hex(&cursor)) {
+            return Err(Error::Conflict);
+        }
+        let saved: Saved = scope.secret(self.vault, &pending.tx, "slot")?;
+        if !matches!(self.endpoints.check(&saved.profile), Err(Error::Endpoint)) {
+            return Err(Error::Pending);
+        }
+        let intent = original_intent(scope, self.vault, &original)?;
+        Ok((pending, intent))
+    }
+
+    pub(super) fn finish_switch(
+        &self,
+        scope: &Scope,
+        lock: &TargetLockGuard,
+        request: &Pending,
+        committed: bool,
+    ) -> Result<()> {
+        let marker = scope.dir.join("pending.json");
+        if let Some(old) = &request.supersedes {
+            let prior = old.original();
+            if !committed {
+                // The second WAL rolled back (or was never created). Keep the original
+                // intent, backups and cursor for recovery or a fresh official preview.
+                scope.clean_resources(self.vault, request)?;
+                tx_engine::write_atomic_json(&marker, &prior, &request.tx)?;
+                return Ok(());
+            }
+            let settled = tx_engine::load_journal_under_lock(lock, &request.tx)?;
+            let active = scope.active()?;
+            if settled.state != TxState::Committed
+                || settled.is_blocking()
+                || active.slot != Slot::Official
+                || active.provider.as_ref() != Some(&old.tx)
+            {
+                return Err(Error::Conflict);
+            }
+            let original_lock = scope.wal_lock(self.flavor, &prior)?;
+            let original = original_provider_journal(scope, &old.tx)?;
+            let cursor = read(&scope.dir.join("current.json"))?.ok_or(Error::Invalid)?;
+            if settled.files.len() != 1
+                || settled.files[0].expected_before_sha256
+                    != original.files[0].expected_after_sha256
+                || settled.files[0].expected_after_sha256 != Some(tx_engine::sha256_hex(&cursor))
+            {
+                return Err(Error::Conflict);
+            }
+            let replacement = Replaced {
+                original: &original,
+                replacement: &request.tx,
+                audit: self.audit,
+            };
+            tx_engine::recover_journal_under_lock_with_sync(
+                &original_lock,
+                &old.tx,
+                &replacement,
+                Some(&replacement),
+                &|_| Err("settled decision only".into()),
+            )?;
+            if let Some(intent) = original_intent(scope, self.vault, &original)? {
+                let work = scope.work(&old.tx)?;
+                if let Some(bytes) = read(&work.join("plan.json"))? {
+                    if tx_engine::sha256_hex(&bytes) != intent.history_hash {
+                        return Err(Error::Invalid);
+                    }
+                    history::discard_stages(&scope.home, &decode(&bytes)?)?;
+                }
+            }
+            scope.discard_tail_stages(self.vault, &old.tx)?;
+            for name in profiles::paths(scope.client) {
+                unlink(&tx_engine::tx_scoped_sibling_path(
+                    &scope.home.join(name),
+                    &old.tx,
+                    "tmp",
+                ))?;
+            }
+            scope.clean_resources(self.vault, &prior)?;
+        }
+        scope.clean_resources(self.vault, request)?;
+        unlink(&marker)
+    }
+}

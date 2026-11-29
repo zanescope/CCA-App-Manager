@@ -45,7 +45,7 @@ export default function App() {
         />
       )}
       {tab === "install" && <InstallationPage privacyMode={privacyMode} lifecycle={lifecycle} />}
-      {tab === "connect" && <ConnectionsPage />}
+      {tab === "connect" && <ConnectionsPage privacyMode={privacyMode} onApplied={() => { void audit.refreshAuditLogs(); }} />}
       {tab === "audit" && (
         <div style={{ display: "grid", gap: 14 }}>
           <VerificationPanel privacyMode={privacyMode} verification={verification} />
