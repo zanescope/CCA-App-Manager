@@ -2,9 +2,35 @@
 
 [架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md) · [接口配置与发行版定制](connections.md) · [客户端适配与词库](localization.md)
 
-本文档定义 M3A 阶段的构建期可选扩展契约：**在保持开源社区版 100% 零植入与中立的前提下**，允许下游定制发行版通过外部 `CCA_FLAVOR_CONFIG`（`schemaVersion: 2`）配置，随汉化事务向 **Codex Desktop**、**Claude Desktop** 与 **Antigravity Desktop** 植入轻量服务商快捷入口（查余额、去充值、对账、管理密钥）以及**官方订阅 ⇄ 第三方 API 一键无损切换入口**。
+本文档定义 M3A 阶段的构建期可选扩展契约：**在保持开源社区版 100% 零植入与中立的前提下**，允许下游定制发行版通过外部 `CCA_FLAVOR_CONFIG`（`schemaVersion: 2`）配置，随汉化事务向 **Codex Desktop**、**Claude Desktop** 与 **Antigravity Desktop** 植入轻量服务商快捷入口（查余额、去充值、对账、管理密钥，以及客户密钥无效时按条件展示的服务商官网首页入口）以及**官方订阅 ⇄ 第三方 API 一键无损切换入口**。
 
 ---
+
+## 已实现的品牌与可选入口
+
+构建时通过 `CCA_FLAVOR_CONFIG` 选择发行配置。`branding` 支持 `appName`、`subtitle`、`badgeText`、`footerText`、`themeAccent`（六位十六进制颜色）和 `supportLinks`。管理器从原生端读取公开配置。品牌 Logo 由 `CCA_FLAVOR_LOGO_PATH` 指定，入口图标由 `clientPortal.badgeIconSvgPath` 指定。相对图片路径从发行配置文件所在目录解析。构建器接受静态 SVG 几何图形及最大 512×512 的 PNG，单文件上限 512 KiB。安装包名称、系统窗口标题和安装图标可通过 Tauri 构建配置覆盖。
+
+默认社区构建的 `clientPortal` 为 `null`，原生程序在编译时排除宿主扩展生成器，管理器不展示入口或创建下载文件。定制版在导航中展示配置的入口名称。页面列出已启用且有可用动作的客户端和目的主机，只有用户点击「保存入口安装包」才会向系统下载目录写入新文件。重名导出另存为新文件。安装和卸载均由用户在对应宿主中执行，汉化、升级或切换连接不会隐式安装入口。
+
+| 客户端 | 当前交付的入口 | 安装与使用 |
+| --- | --- | --- |
+| Codex Desktop | 本地插件市场 ZIP 和显式调用的快捷入口技能 | 解压到保留目录，在该目录执行 `codex plugin marketplace add .`，从插件列表选中本地市场并安装。 |
+| Claude Desktop | 提供只读快捷入口列表的本地 MCP 提示词扩展 `.mcpb` | 在桌面设置的扩展管理里打开高级设置，选择「安装扩展」并选中导出的包。 |
+| Antigravity | 本地插件 ZIP、起始提示和快捷入口技能 | 解压到保留目录，通过 `/plugin install <解压目录>` 安装后，从插件或技能入口打开。当前支持配置的公开网页动作。 |
+
+宿主支持的包结构与安装说明见 [Codex 插件文档](https://developers.openai.com/plugins/build/plugins)、[Claude Desktop 本地扩展文档](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop) 和 [Antigravity 插件文档](https://antigravity.google/docs/plugins)。
+
+公开网页动作在构建时校验 HTTPS 与精确主机白名单。管理器从原生动作表按 ID 查找目的地；导出的离线包展示生成时核准的静态链接。发行版变更网页地址后，需要重新导出并更新已安装的包。Codex 和 Claude 的「切回官方」链接绑定发行版、入口和目标客户端，接收方重新校验当前配置，再将请求送入 Tab 3。点击链接、查看预览或取消均不写入客户端配置。用户确认后原生端消费一次性票据。若宿主限制自定义协议，用户可从管理器直接进入同一预览流程。Antigravity 当前未实现官方连接槽位。
+
+本切片交付静态入口。下文所述侧栏与状态栏位置、原生菜单和托盘、随汉化事务安装及其哨兵还原，以及余额探针、密钥有效性判断和条件首页仍待后续实施。当前构建器校验探针的目标地址，并在公开静态动作中排除 `visibleWhen: "key_invalid"` 项。macOS、Linux 的系统级深链激活继续保留待实测状态。
+
+### 本地验收记录
+
+2026-11-29 在 Windows x64 签收构建期品牌与可选静态入口切片。社区版实编二进制不含宿主扩展模板及定制配置，伪造入口配置或导出路径也不会生成文件。锁定版实编二进制包含预期模板。两个发行版分别通过 13 项构建策略、11 项真实连接 IPC 和 2 项 IPC 契约测试。真实 IPC 从已启用的 Codex 第三方槽位开始，核对点击、预览和取消期间的文件字节，再显式确认并验证官方配置与 OAuth 恢复。Claude 的入口另外核对了 Desktop 槽位映射。
+
+Rust 工作区 347 项通过，0 项失败。默认忽略的 7 个入口中，5 个由父测试启动，Windows 系统凭据库和真实 Codex CLI 分别另行通过。社区与锁定发行版均通过工作区全目标严格 Clippy。前端生产构建、8 项 Node、64 项 React 和 7 组真实 Edge DOM 回归通过。两份实编公开配置在生产前端通过真实 Edge 检查，浏览器用隔离 IPC 验证用户交互，文件写入由原生测试覆盖。历史差分重放与深链基线一致。
+
+Codex CLI 已在隔离配置中完成本地市场注册、插件安装、卸载及市场移除。Claude 包已通过实际 Node stdio 提示词交互，Antigravity 包已验证清单与技能入口。Claude 和 Antigravity 桌面 GUI 的安装、点击和卸载待实测。Windows 与 macOS CI 已加入定制发行版回归，使用[公开测试配置](../../src-tauri/tests/fixtures/portal-locked.json)。
 
 ## 一、核心设计原则与三维正交解耦
 
@@ -31,11 +57,14 @@
 
 ### 统一 Popover 面板结构（独立 Shadow DOM，宽约 260px）
 
-1. **状态头**：当前接入模式徽标（`● 当前：API 线路` 或 `● 当前：官方订阅`）+ 余额摘要行（L2 激活时展示余额与刷新按钮）。
-2. **主动作区（双主按钮）**：`查余额 / 套餐` 与 `去充值 / 买套餐`（统一经主进程白名单 `shell.openExternal` 在系统默认浏览器中打开）。
+1. **状态头**：当前接入模式徽标（`● 当前：API 线路`、`● 当前：API 线路（密钥未生效）` 或 `● 当前：官方订阅`）+ 余额摘要行（L2 激活时展示余额与刷新按钮；处于 `InvalidKey` 态时仅展示中性/琥珀提示与手动「重新检测」按钮，不暴露明文密钥或底层报错堆栈）。
+2. **主动作区**：
+   - **常规态（`LiveBalanceL2` / `DirectPortalL1` / `OfficialModeActive`）**：展示双主按钮 `查余额 / 套餐` 与 `去充值 / 买套餐`（统一经主进程白名单 `shell.openExternal` 在系统默认浏览器中打开）；`visibleWhen: "key_invalid"` 类入口保持隐藏。
+   - **密钥无效态（`InvalidKey`）**：在主动作区置顶显示条件动作 `访问官网首页`（`id: "homepage"`，`visibleWhen: "key_invalid"`），方便未注册、未配置或密钥失效的客户一键前往服务商首页获取指引与新密钥；同时保留 `去充值 / 买套餐`、`API 密钥与分组` 与「重新检测」入口。
 3. **模式切换与工具区**：
    - 显眼切换按钮：`⇄ 切回官方订阅登录`（API 模式下）/ `⇄ 切至服务商 API 线路`（官方模式下）；
    - 辅助入口：`使用记录对账` · `API 密钥与分组` · `打开管理工具`。
+4. **原生菜单与托盘菜单联动（Codex / Claude）**：主进程同步持有当前状态机状态，对带 `visibleWhen: "key_invalid"` 的菜单项动态控制 `visible`（或重建菜单模板），仅在 `InvalidKey` 态显示，密钥恢复有效或切回官方订阅后自动隐藏。
 
 ### 抗改版四层定位链与宿主保护
 
@@ -63,40 +92,67 @@
 
 ---
 
-## 四、L1 ↔ L2 自适应余额弹性显示状态机
+## 四、L1 ↔ L2 自适应余额显示与密钥有效性状态机
 
-为兼顾零报错体验与实时查余额便利，运行时采用 **「L1 为稳态底座 + L2 按能力弹性激活 + 失败静默降级」** 状态机：
+为兼顾零报错体验、实时查余额便利与**客户密钥无效时的官网首页引导**，运行时采用 **「L1 为稳态底座 + L2 按能力弹性激活 + 零成本验 Key 识别无效密钥 + 瞬时故障静默降级」** 状态机：
 
 ```mermaid
 stateDiagram-v2
   [*] --> OfficialModeActive: 当前处于官方订阅模式
-  [*] --> ProbingBalance: 当前处于 API 模式且已启用 liveBalance
-  [*] --> DirectPortalL1: liveBalance 未开启或无端点配置
+  [*] --> InvalidKey: API 模式且本地未配置或为空密钥
+  [*] --> ProbingBalance: API 模式且有本地密钥并启用 liveBalance
+  [*] --> ProbingKey: API 模式且仅启用 keyValidation
+  [*] --> DirectPortalL1: API 模式且未启用任何探针
 
-  OfficialModeActive --> ProbingBalance: 切至服务商 API 模式
+  OfficialModeActive --> InvalidKey: 切至服务商 API 模式且无本地密钥
+  OfficialModeActive --> ProbingBalance: 切至服务商 API 模式并启用 liveBalance
+  OfficialModeActive --> ProbingKey: 切至服务商 API 模式且仅启用 keyValidation
+  OfficialModeActive --> DirectPortalL1: 切至服务商 API 模式且未启用探针
+
   ProbingBalance --> LiveBalanceL2: 200 OK 且 JSON 数值合法
-  ProbingBalance --> DirectPortalL1: 404/405/501 (会话级熔断，停止自动重试)
-  ProbingBalance --> DirectPortalL1: 无可用 Key / 超时 / 5xx (指数冷却退避)
+  ProbingBalance --> ProbingKey: 404/405/501 (余额接口会话熔断) 或 401/403 (交由 keyValidation 复核)
+  ProbingBalance --> InvalidKey: 401/403 (未配置 keyValidation)
+  ProbingBalance --> DirectPortalL1: 404/405/501 (未配置 keyValidation) 或 超时/429/5xx/3xx拦截
+
+  ProbingKey --> DirectPortalL1: 200 OK 且有效 JSON (密钥有效，余额接口不可用)
+  ProbingKey --> InvalidKey: 401/403 AuthRejected (明确鉴权失败)
+  ProbingKey --> DirectPortalL1: 超时/429/5xx/3xx拦截/非鉴权异常 (不误判无效)
 
   LiveBalanceL2 --> ProbingBalance: 窗口聚焦且超过冷却期 或 手动刷新
+  LiveBalanceL2 --> InvalidKey: 本地密钥被清空
   LiveBalanceL2 --> OfficialModeActive: 切回官方订阅模式
-  DirectPortalL1 --> ProbingBalance: 用户在 Popover 手动点重试
+
+  DirectPortalL1 --> ProbingBalance: 手动重试 (余额接口未熔断)
+  DirectPortalL1 --> ProbingKey: 手动重试 (余额接口已熔断) 或 本地密钥指纹变更
+  DirectPortalL1 --> InvalidKey: 本地密钥被清空
   DirectPortalL1 --> OfficialModeActive: 切回官方订阅模式
+
+  InvalidKey --> ProbingBalance: 本地密钥指纹变更 或 手动重试 (已启用且未熔断 liveBalance)
+  InvalidKey --> ProbingKey: 本地密钥指纹变更 或 手动重试 (liveBalance 已熔断或未启用、已启用 keyValidation)
+  InvalidKey --> DirectPortalL1: 本地密钥已填入 (未启用任何探针)
+  InvalidKey --> OfficialModeActive: 切回官方订阅模式
 ```
 
 ### 运行态呈现与抗风暴守则
 
-| 运行态 | 客户端紧凑胶囊展示 | 关键约束 |
-|---|---|---|
-| **`LiveBalanceL2`** | `⚡ ¥128.50 · 充值`（低于 `lowBalanceWarnCny` 时圆点微亮预警） | 仅由主进程 `net.fetch`（绕过渲染层 CSP）或管理器 `127.0.0.1` 一次性 Token 桥接发起只读 GET；**绝不向渲染层回传明文 API Key** |
-| **`DirectPortalL1`** | `⚡ <品牌名> · 查余额 / 充值`（**零红字、零 `NaN`、零报错噪点**） | 若端点返回 `404/405/501`，本会话内自动熔断不再探测；瞬时超时/5xx 按 60s→300s 冷却退避，绝不后台高频轮询 |
-| **`OfficialModeActive`** | `⚡ 官方订阅 · 切换` | 处于官方订阅模式时不发起服务商余额请求，Popover 内一键切回 API 线路 |
+| 运行态 | 客户端紧凑胶囊展示 | 条件入口（`visibleWhen: "key_invalid"`） | 关键约束 |
+|---|---|---|---|
+| **`LiveBalanceL2`** | `⚡ ¥128.50 · 充值`（低于 `lowBalanceWarnCny` 时圆点微亮预警） | **隐藏** | 仅由主进程 `net.fetch`（绕过渲染层 CSP）或管理器 `127.0.0.1` 一次性 Token 桥接发起只读 GET；**绝不向渲染层回传明文 API Key** |
+| **`DirectPortalL1`** | `⚡ <品牌名> · 查余额 / 充值`（**零红字、零 `NaN`、零报错噪点**） | **隐藏** | 若余额端点返回 `404/405/501`，本会话内自动熔断余额探测；瞬时超时/`429`/`5xx` 按 60s→300s 冷却退避，**绝不将网络或限流故障误判为 `InvalidKey`** |
+| **`InvalidKey`** | `⚡ <品牌名> · 官网首页`（中性/琥珀提示点，无刺眼红字、无弹窗阻断） | **显示**（Popover 置顶展示 + 原生菜单/托盘菜单同步显示） | 仅在 API 模式本地缺失/空密钥，或只读验 Key 探针返回 `401`/`403`（`AuthRejected`）时进入；进入后**停止自动网络重试**，仅在内存密钥 SHA-256 指纹变化或用户手动点「重新检测」时复探，密钥恢复有效后自动隐藏首页入口 |
+| **`OfficialModeActive`** | `⚡ 官方订阅 · 切换` | **隐藏** | 处于官方订阅模式时不发起任何服务商余额或验 Key 请求，Popover 内一键切回 API 线路 |
+
+### 密钥无效判定的防误报与安全约束
+
+1. **余额接口与验 Key 探针解耦**：部分中转网关未对 API Key 开放 `/v1/dashboard/billing/subscription`（可能返回 `404` 或 `403`）。当 `liveBalance` 返回 `404/405/501` 或 `401/403` 且已配置 `keyValidation`（如零成本只读 `GET /v1/models`）时，必须由 `keyValidation` 二次复核：若 `keyValidation` 返回 `200 OK` 且响应体为合法 JSON，说明密钥有效，仅熔断余额接口并保持 `DirectPortalL1`（隐藏首页入口）；仅当 `keyValidation` 返回 `401`/`403` 时才判定为 `InvalidKey`。
+2. **严格对齐 `engines/verifier` L0 判定口径**：`liveBalance` 与 `keyValidation` 均禁用自动跟随 `3xx` 重定向（防止鉴权头跨源泄露），且拒绝将返回 HTTP 200 的 HTML 登录页或错误 JSON 误判为有效。
+3. **内存密钥指纹去重与防风暴**：主进程仅在内存中计算当前配置密钥的不可逆 SHA-256 摘要用于检测配置变更（不落盘、不写审计日志、不传给渲染层），防止在 `InvalidKey` 态持续对服务端发送无效 `401` 请求。
 
 ---
 
 ## 五、中立 `CCA_FLAVOR_CONFIG` 扩展契约（`schemaVersion: 2`）
 
-`src-tauri/build.rs` 在编译期对 `clientPortal` 执行强校验（拒绝非 `https://`、拒绝未命中 `allowedPortalHosts` 的 URL、清洗或拒绝含 `<script>`/`on*` 的 SVG、限制动作数 ≤ 6）：
+`src-tauri/build.rs` 在编译期对 `clientPortal` 执行强校验：拒绝非 `https://`、拒绝未命中 `allowedPortalHosts` 的 URL（同时覆盖 `actions[*].url`、`liveBalance.endpointUrl` 与 `keyValidation.endpointUrl`）、清洗或拒绝含 `<script>`/`on*` 的 SVG、限制动作数 ≤ 6、校验 `actions[*].visibleWhen` 仅允许 `"always"`（省略时的默认值）或 `"key_invalid"`，并强制要求 `switch_official` 保持 `"always"`（不可条件隐藏）：
 
 ```json
 {
@@ -139,36 +195,54 @@ stateDiagram-v2
     },
     "actions": [
       {
+        "id": "homepage",
+        "label": "访问官网首页",
+        "kind": "open_url",
+        "url": "https://example-provider.com/",
+        "visibleWhen": "key_invalid"
+      },
+      {
         "id": "balance",
         "label": "查余额 / 套餐",
         "kind": "open_url",
-        "url": "https://example-provider.com/console/topup"
+        "url": "https://example-provider.com/console/topup",
+        "visibleWhen": "always"
       },
       {
         "id": "recharge",
         "label": "去充值 / 买套餐",
         "kind": "open_url",
-        "url": "https://example-provider.com/console/topup"
+        "url": "https://example-provider.com/console/topup",
+        "visibleWhen": "always"
       },
       {
         "id": "usage",
         "label": "使用记录对账",
         "kind": "open_url",
-        "url": "https://example-provider.com/console/log"
+        "url": "https://example-provider.com/console/log",
+        "visibleWhen": "always"
       },
       {
         "id": "keys",
         "label": "API 密钥与分组",
         "kind": "open_url",
-        "url": "https://example-provider.com/console/token"
+        "url": "https://example-provider.com/console/token",
+        "visibleWhen": "always"
       },
       {
         "id": "switch_official",
         "label": "切回官方订阅 / 切换线路",
         "kind": "manager_deep_link",
-        "route": "switch-mode"
+        "route": "switch-mode",
+        "visibleWhen": "always"
       }
     ],
+    "keyValidation": {
+      "enabled": true,
+      "endpointUrl": "https://example-provider.com/v1/models",
+      "authHeader": "bearer",
+      "cooldownSec": 60
+    },
     "liveBalance": {
       "enabled": true,
       "mode": "adaptive",
@@ -186,7 +260,7 @@ stateDiagram-v2
 ## 六、工程安全不变量
 
 1. **公开仓零品牌污染**：所有源码、单测与文档严禁硬编码私有商业域名或品牌名；默认 `community` 发行版编译产物不包含任何快捷入口注入调用。
-2. **杜绝 Electron `openExternal` RCE**：主进程 IPC 严禁接收渲染层传入的任意 URL 字符串，只接收固定枚举 `actionId` 并从编译期常量表查出白名单 `https://` URL 后才放行打开。
+2. **杜绝 Electron `openExternal` RCE**：主进程 IPC 严禁接收渲染层传入的任意 URL 字符串，只接收固定枚举 `actionId`（含条件入口 `homepage`）并从编译期常量表查出白名单 `https://` URL 后才放行打开。
 3. **零远程代码与零 `innerHTML`**：所有植入 UI 逻辑、样式与矢量图标均在编译期静态固化，全部采用 `document.createElement` / `textContent` / `createElementNS` + Shadow DOM 构造，彻底隔离页面 CSP 与 XSS。
 4. **独立哨兵与完整事务保护**：使用 `/* CCA_PORTAL_BEGIN */ ... /* CCA_PORTAL_END */` 独立哨兵，支持幂等更新、单独关闭以及 100% 字节级还原；修改 `app.asar` 时复用既有 Windows EXE / macOS `Info.plist` + `Electron Framework` 完整性同步。
-5. **最小凭据与零静默遥测**：L1 零接触任何密钥；L2 仅按需直连白名单服务商只读余额端点，绝不采集或上报对话内容与使用行为。
+5. **最小凭据与零静默遥测**：未启用任何探针时零接触密钥；处于 `OfficialModeActive` 时不发起任何服务商网络请求；`liveBalance` 与 `keyValidation` 仅按需直连白名单服务商只读端点、禁止跟随 3xx 重定向、不向渲染层回传明文密钥，绝不采集或上报对话内容与使用行为。

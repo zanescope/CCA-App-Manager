@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import * as ipc from "../../src/shared/ipc";
 import { ConnectionsPage } from "../../src/features/connections/ConnectionsPage";
+import { FlavorProvider } from "../../src/app/FlavorContext";
 import { BusyProvider } from "../../src/shared/BusyButton";
 
 vi.mock("../../src/shared/ipc");
@@ -29,7 +30,7 @@ let root, container, applied;
 const byId = id => container.querySelector("#" + id);
 const button = label => [...container.querySelectorAll("button")].find(b => b.textContent === label);
 async function render(privacyMode = false) {
-  await act(async () => root.render(<BusyProvider><ConnectionsPage privacyMode={privacyMode} onApplied={applied} /></BusyProvider>));
+  await act(async () => root.render(<FlavorProvider><BusyProvider><ConnectionsPage privacyMode={privacyMode} onApplied={applied} /></BusyProvider></FlavorProvider>));
 }
 async function select(id, value) {
   const el = byId(id);

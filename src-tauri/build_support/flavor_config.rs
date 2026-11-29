@@ -1,21 +1,78 @@
-use super::flavor_schema::BuildFlavor;
+use super::flavor_schema::{BuildFlavor, ConnectionPreset};
 use serde::{de::IgnoredAny, Deserialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    path::Path,
+};
 use url::{Host, Url};
 
-// Other M3A/M3B sections are owned by their respective features. Keep only their
-// top-level names during deserialization, so their contents cannot reach the binary.
+#[path = "flavor_images.rs"]
+mod images;
+#[path = "flavor_presentation.rs"]
+mod presentation;
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Source {
-    #[serde(flatten)]
-    connections: BuildFlavor,
+    schema_version: u32,
+    flavor_id: String,
+    allow_custom_endpoints: bool,
+    always_allow_official_subscription: bool,
+    #[serde(default)]
+    allowed_endpoint_hosts: Vec<String>,
+    default_preset_id: Option<String>,
+    #[serde(default)]
+    presets: Vec<ConnectionPreset>,
+    branding: Option<presentation::BrandingSource>,
+    client_portal: Option<presentation::PortalSource>,
     #[serde(flatten)]
     other: BTreeMap<String, IgnoredAny>,
 }
 
-pub fn compile(input: Option<&[u8]>) -> Result<BuildFlavor, &'static str> {
-    let Some(bytes) = input else {
-        return Ok(BuildFlavor {
+/// Paths in a flavor file are relative to that file. The watcher receives the files
+/// actually used by this compilation, including its logo and optional portal badge.
+pub fn compile_from_paths(
+    config: Option<&Path>,
+    logo: Option<&Path>,
+    mut watch: impl FnMut(&Path),
+) -> Result<BuildFlavor, &'static str> {
+    let mut read = |path: &Path, max: u64| {
+        if path
+            .to_str()
+            .is_none_or(|s| s.is_empty() || s.chars().any(char::is_control))
+        {
+            return Err("invalid build input path");
+        }
+        watch(path);
+        if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= max) {
+            return Err("invalid build input file or size");
+        }
+        let mut data = Vec::new();
+        fs::File::open(path)
+            .and_then(|f| f.take(max + 1).read_to_end(&mut data))
+            .map_err(|_| "unreadable build input")?;
+        if data.len() as u64 > max {
+            return Err("oversized build input");
+        }
+        Ok(data)
+    };
+    let bytes = config.map(|path| read(path, 1024 * 1024)).transpose()?;
+    let directory = config.and_then(Path::parent).unwrap_or(Path::new("."));
+    compile(bytes.as_deref(), logo, |path| {
+        read(&directory.join(path), 512 * 1024)
+    })
+}
+
+pub fn compile(
+    input: Option<&[u8]>,
+    logo: Option<&Path>,
+    mut asset: impl FnMut(&Path) -> Result<Vec<u8>, &'static str>,
+) -> Result<BuildFlavor, &'static str> {
+    let source = match input {
+        Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid flavor fields")?,
+        None => Source {
             schema_version: 2,
             flavor_id: "community".into(),
             allow_custom_endpoints: true,
@@ -23,15 +80,15 @@ pub fn compile(input: Option<&[u8]>) -> Result<BuildFlavor, &'static str> {
             allowed_endpoint_hosts: Vec::new(),
             default_preset_id: None,
             presets: Vec::new(),
-        });
+            branding: None,
+            client_portal: None,
+            other: BTreeMap::new(),
+        },
     };
-    let source: Source = serde_json::from_slice(bytes).map_err(|_| "invalid flavor fields")?;
     if source.other.keys().any(|field| {
         !matches!(
             field.as_str(),
-            "branding"
-                | "clientPortal"
-                | "mirrorBaseUrls"
+            "mirrorBaseUrls"
                 | "catalogManifestUrl"
                 | "catalogVerifySha256"
                 | "remotePresetManifestUrl"
@@ -40,7 +97,17 @@ pub fn compile(input: Option<&[u8]>) -> Result<BuildFlavor, &'static str> {
     }) {
         return Err("unexpected flavor field");
     }
-    let mut flavor = source.connections;
+    let mut flavor = BuildFlavor {
+        schema_version: source.schema_version,
+        flavor_id: source.flavor_id,
+        allow_custom_endpoints: source.allow_custom_endpoints,
+        always_allow_official_subscription: source.always_allow_official_subscription,
+        allowed_endpoint_hosts: source.allowed_endpoint_hosts,
+        default_preset_id: source.default_preset_id,
+        presets: source.presets,
+        branding: Default::default(),
+        client_portal: None,
+    };
     if flavor.schema_version != 2 || !valid_id(&flavor.flavor_id) {
         return Err("invalid flavor identity or schemaVersion");
     }
@@ -86,6 +153,10 @@ pub fn compile(input: Option<&[u8]>) -> Result<BuildFlavor, &'static str> {
         return Err("defaultPresetId does not identify a preset");
     }
     flavor.allowed_endpoint_hosts = hosts.into_iter().collect();
+    flavor.branding =
+        presentation::branding(source.branding.unwrap_or_default(), logo, &mut asset)?;
+    flavor.client_portal =
+        presentation::portal(source.client_portal, &flavor.flavor_id, &mut asset)?;
     Ok(flavor)
 }
 

@@ -46,9 +46,9 @@ pub use electron_state::{
 pub use error::{ErrorCode, IpcError, WorkbenchError};
 pub use i18n_pack::PackLocale;
 pub use installer::{
-    DirPublishFault, DirPublishOutcome, ManagedInstallRecord, ManifestProvenance,
-    UninstallExecutionReport, UninstallFault, UninstallPlan, UninstallSelection, UninstallTier,
-    OWNED_FILES_MANIFEST_NAME,
+    build_zip_from_files, DirPublishFault, DirPublishOutcome, ManagedInstallRecord,
+    ManifestProvenance, UninstallExecutionReport, UninstallFault, UninstallPlan,
+    UninstallSelection, UninstallTier, OWNED_FILES_MANIFEST_NAME,
 };
 pub use operation_guard::{
     ActiveOperationSnapshot, CancelOutcome, OperationPhase, OperationProgress,
@@ -56,6 +56,6 @@ pub use operation_guard::{
 };
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
 pub use tx_engine::{
-    next_tx_id, AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal,
+    next_tx_id, sha256_hex, AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal,
 };
 pub use verifier::ModelsCheckReport;

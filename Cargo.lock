@@ -543,9 +543,12 @@ name = "cca-app-manager"
 version = "0.1.0"
 dependencies = [
  "asar-core",
+ "base64 0.22.1",
  "chrono",
  "heck 0.5.0",
  "installer",
+ "png",
+ "roxmltree",
  "serde",
  "serde_json",
  "syn 2.0.119",

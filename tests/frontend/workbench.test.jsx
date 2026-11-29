@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { BusyButton, BusyProvider } from "../../src/shared/BusyButton";
-import { FlavorContext } from "../../src/app/FlavorContext";
+import { FlavorProvider } from "../../src/app/FlavorContext";
 import { WorkbenchHeader } from "../../src/app/WorkbenchHeader";
 import { OperationProgressBar } from "../../src/app/OperationProgressBar";
 import * as ipc from "../../src/shared/ipc";
@@ -45,7 +45,9 @@ test("header reads the neutral default and the supplied distribution identity", 
   const header = <WorkbenchHeader privacyMode={false} scanning={false} onRescan={async () => {}} onTogglePrivacy={() => {}} />;
   await act(async () => root.render(header));
   expect(container.querySelector("h1").textContent).toContain("CCA-App-Manager");
-  await act(async () => root.render(<FlavorContext.Provider value={{id: "fixture", displayName: "Fixture Workbench"}}>{header}</FlavorContext.Provider>));
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ branding: { appName: "Fixture Workbench" } });
+  await act(async () => root.render(<FlavorProvider>{header}</FlavorProvider>));
   expect(container.querySelector("h1").textContent).toContain("Fixture Workbench");
 });
 

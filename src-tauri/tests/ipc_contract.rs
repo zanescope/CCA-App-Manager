@@ -19,6 +19,9 @@ use tauri::WebviewWindow;
 // Slice 1B public wire names. "?" means a caller may omit that key entirely.
 // Keep this independent of the generator: a Rust rename must break a real legacy invocation.
 const LEGACY: &[(&str, &str)] = &[
+    ("open_brand_support_link", "id"),
+    ("activate_client_portal_action", "client actionId"),
+    ("export_client_portal_package", "client"),
     ("get_pending_connection_import", ""),
     ("preview_connection_import", "importId apiKey?"),
     ("discard_connection_import", "importId"),
@@ -163,7 +166,7 @@ fn legacy_value(name: &str, path: &Path) -> Value {
         "includeL4UserData":false, "confirmL4DataLoss":false});
     match name {
         "privacyMode" => json!(false),
-        "app" => json!("codex"),
+        "app" | "client" => json!("codex"),
         "installRoot" | "asarPath" | "sourceRoot" | "archivePath" => json!(path),
         // Errors from invalid catalog/protocol/IDs stop in the application, after argument decoding.
         "selection" => selection,
@@ -190,7 +193,11 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         ),
         process_probe: Box::new(Stopped),
     };
-    let app = configure(mock_builder(), state)
+    let desktop = cca_app_manager_lib::portal::PortalDesktop::new(
+        Some(temp.path().join("downloads")),
+        |_| Ok(()),
+    );
+    let app = configure(mock_builder().manage(desktop), state)
         .build(mock_context(noop_assets()))
         .unwrap();
     let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())

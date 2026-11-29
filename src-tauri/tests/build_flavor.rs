@@ -2,8 +2,14 @@
 use cca_app_manager_lib::flavor as flavor_schema;
 #[path = "../build_support/flavor_config.rs"]
 mod flavor_config;
+#[path = "support/flavor_presentation_cases.rs"]
+mod presentation_cases;
 
-use flavor_config::compile;
+use std::path::Path;
+
+fn compile(source: Option<&[u8]>) -> Result<flavor_schema::BuildFlavor, &'static str> {
+    flavor_config::compile(source, None, |_| Err("fixture has no image"))
+}
 use serde_json::{json, Value};
 
 fn locked_source() -> Value {
@@ -62,12 +68,21 @@ fn locked_policy_uses_exact_normalized_hosts_and_includes_preset_hosts() {
 fn private_material_and_future_feature_data_never_enter_public_projection_or_errors() {
     const SECRET: &str = "test-only-unpublished-value";
     let mut source = locked_source();
-    source["branding"] = json!({"privateNote":SECRET});
-    source["clientPortal"] = json!({"futureSetting":SECRET});
+    source["remotePresetManifestUrl"] = json!(SECRET);
     let public = compile(Some(&serde_json::to_vec(&source).unwrap())).unwrap();
-    let projection = serde_json::to_string(&public).unwrap();
-    for value in [SECRET, "branding", "clientPortal"] {
-        assert!(!projection.contains(value));
+    assert!(!serde_json::to_string(&public).unwrap().contains(SECRET));
+    for (field, value) in [
+        ("branding", json!({"privateNote": SECRET})),
+        (
+            "clientPortal",
+            json!({"enabled": true, "futureSetting": SECRET}),
+        ),
+    ] {
+        source[field] = value;
+        assert!(!compile(Some(&serde_json::to_vec(&source).unwrap()))
+            .unwrap_err()
+            .contains(SECRET));
+        source.as_object_mut().unwrap().remove(field);
     }
     source["presets"][0]["apiKey"] = json!(SECRET);
     assert!(!compile(Some(&serde_json::to_vec(&source).unwrap()))
@@ -123,11 +138,15 @@ fn malformed_or_ambiguous_policies_fail_closed() {
 fn desktop_policy_matches_the_public_projection_of_its_build_input() {
     // Cargo tests run with the build environment. The same assertion verifies downstream locked
     // builds and the default community executable, including changes to a watched file in place.
-    let source = std::env::var_os("CCA_FLAVOR_CONFIG").map(|path| std::fs::read(path).unwrap());
-    assert_eq!(
-        flavor_schema::BuildFlavor::embedded(),
-        &compile(source.as_deref()).unwrap()
-    );
+    let input = std::env::var_os("CCA_FLAVOR_CONFIG");
+    let logo = std::env::var_os("CCA_FLAVOR_LOGO_PATH");
+    let expected = flavor_config::compile_from_paths(
+        input.as_deref().map(Path::new),
+        logo.as_deref().map(Path::new),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(flavor_schema::BuildFlavor::embedded(), &expected);
 }
 
 #[test]

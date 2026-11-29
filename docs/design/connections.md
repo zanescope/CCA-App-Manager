@@ -83,7 +83,7 @@ Windows 本地验收覆盖 MSI 中的 `cca` 注册和单 URL 启动命令、冷�
 1. **编译期注入发行版配置（`CCA_FLAVOR_CONFIG`）**：
    - `src-tauri/build.rs` 在编译阶段读取环境变量 `CCA_FLAVOR_CONFIG=/path/to/flavor.json`（该文件保存在仓库外部的打包目录中，不提交到公开仓库）。
    - 未设置该环境变量时，默认构建 `community` 社区版。Tab 3 提供官方订阅与自定义 HTTPS 接口，不附带服务商预设。社区版的 `clientPortal` 默认为 `null`。
-   - 设置该环境变量时，编译期先校验接口配置，将其公开字段嵌入产物。当前 `get_build_flavor()` 和原生端使用同一份 Tab 3 配置。前端品牌、Tab 2 下载镜像和可选客户端快捷入口按后续切片交付（详见[构建期客户端快捷入口与官方订阅无损互切设计](client-portal.md)）。
+   - 设置该环境变量时，编译期先校验接口配置，将其公开字段嵌入产物。当前 `get_build_flavor()` 和原生端使用同一份 Tab 3 配置。管理器读取同一份配置显示品牌和可选静态客户端入口。Tab 2 下载镜像按后续切片交付。详见[品牌与入口实现](client-portal.md#已实现的品牌与可选入口)。
 2. **前后端双层接口锁定（仅作用于 Tab 3 接入配置，当 `allowCustomEndpoints` 为 `false` 时生效）**：
    - **界面层**：Tab 3 隐藏自定义接口地址输入框，只展示预置服务商、线路分组、推荐模型映射与「切回官方订阅」开关，用户只需粘贴 API Key 即可一键配置。
    - **后端强制校验**。预览、确认与中断恢复共用 `engines/connections` 的端点策略，第三方 `base_url` 的主机名必须精确命中 `allowedEndpointHosts` 或预设主机。切回官方使用独立的官方槽位。深链收件和预览使用同一后端策略。

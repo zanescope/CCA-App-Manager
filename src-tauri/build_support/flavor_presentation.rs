@@ -1,0 +1,354 @@
+use super::super::flavor_schema::{
+    Branding, ClientPortal, PortalAction, PortalClients, SupportLink,
+};
+use super::{canonical_host, images, preset_host, valid_id};
+use serde::Deserialize;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct BrandingSource {
+    app_name: Option<String>,
+    subtitle: Option<String>,
+    badge_text: Option<String>,
+    footer_text: Option<String>,
+    theme_accent: Option<String>,
+    support_links: Vec<LinkSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkSource {
+    id: Option<String>,
+    label: String,
+    url: String,
+}
+
+fn text(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value.trim() == value
+        && !value.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '<' | '>' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+fn public_url(raw: &str) -> Result<(String, String), &'static str> {
+    let (_, rest) = raw.split_once("://").ok_or("invalid public HTTPS URL")?;
+    if raw.len() > 2048
+        || rest
+            .split('/')
+            .next()
+            .is_none_or(|authority| authority.contains('%'))
+    {
+        return Err("invalid public HTTPS URL");
+    }
+    let host = preset_host(raw).map_err(|_| "invalid public HTTPS URL")?;
+    let url = url::Url::parse(raw).map_err(|_| "invalid public HTTPS URL")?;
+    Ok((url.to_string(), host))
+}
+
+pub(super) fn branding(
+    source: BrandingSource,
+    logo: Option<&Path>,
+    asset: &mut impl FnMut(&Path) -> Result<Vec<u8>, &'static str>,
+) -> Result<Branding, &'static str> {
+    let default = Branding::default();
+    let mut output = Branding {
+        app_name: source.app_name.unwrap_or(default.app_name),
+        badge_text: source.badge_text.unwrap_or(default.badge_text),
+        subtitle: source.subtitle.unwrap_or(default.subtitle),
+        footer_text: source.footer_text.unwrap_or_default(),
+        theme_accent: source.theme_accent,
+        logo_data_url: None,
+        support_links: Vec::new(),
+    };
+    if !text(&output.app_name, 192)
+        || !text(&output.subtitle, 1024)
+        || !text(&output.badge_text, 192)
+        || !(output.footer_text.is_empty() || text(&output.footer_text, 1024))
+        || output.theme_accent.as_ref().is_some_and(|v| {
+            v.len() != 7 || !v.starts_with('#') || !v[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        || source.support_links.len() > 6
+    {
+        return Err("invalid public branding");
+    }
+    let mut ids = BTreeSet::new();
+    for (i, link) in source.support_links.into_iter().enumerate() {
+        let id = link.id.unwrap_or_else(|| format!("support-{}", i + 1));
+        if !valid_id(&id) || id.len() > 64 || !ids.insert(id.clone()) || !text(&link.label, 128) {
+            return Err("invalid or duplicate support link");
+        }
+        output.support_links.push(SupportLink {
+            id,
+            label: link.label,
+            url: public_url(&link.url)?.0,
+        });
+    }
+    output.logo_data_url = logo
+        .map(|path| images::data_url(&asset(path)?))
+        .transpose()?;
+    Ok(output)
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PortalSource {
+    enabled: bool,
+    portal_id: Option<String>,
+    display_name: Option<String>,
+    badge_icon_svg_path: Option<PathBuf>,
+    #[serde(default)]
+    allowed_portal_hosts: Vec<String>,
+    #[serde(default = "yes")]
+    default_opt_in: bool,
+    #[serde(default = "yes")]
+    allow_user_toggle: bool,
+    #[serde(default = "yes")]
+    show_official_switch_action: bool,
+    #[serde(default)]
+    clients: ClientsSource,
+    #[serde(default)]
+    actions: Vec<ActionSource>,
+    live_balance: Option<BalanceSource>,
+    key_validation: Option<KeySource>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ClientsSource {
+    codex: Option<Placement>,
+    claude: Option<Placement>,
+    antigravity: Option<Placement>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Placement {
+    enabled: bool,
+    primary_placement: Option<String>,
+    collapsed_placement: Option<String>,
+    // Reserved placement hints for the host-specific surfaces.
+    #[serde(rename = "fallbackFloating")]
+    _fallback_floating: Option<bool>,
+    #[serde(rename = "injectNativeMenu")]
+    _inject_native_menu: Option<bool>,
+    #[serde(rename = "injectTrayMenu")]
+    _inject_tray_menu: Option<bool>,
+}
+
+fn enabled(
+    placement: Option<Placement>,
+    primary: &str,
+    collapsed: &str,
+) -> Result<bool, &'static str> {
+    let Some(p) = placement else {
+        return Ok(false);
+    };
+    if p.primary_placement.as_deref().is_some_and(|v| v != primary)
+        || p.collapsed_placement
+            .as_deref()
+            .is_some_and(|v| v != collapsed)
+    {
+        return Err("unsupported client placement");
+    }
+    Ok(p.enabled)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeySource {
+    enabled: bool,
+    endpoint_url: Option<String>,
+    auth_header: Option<String>,
+    cooldown_sec: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BalanceSource {
+    enabled: bool,
+    endpoint_url: Option<String>,
+    mode: Option<String>,
+    refresh_cooldown_sec: Option<u32>,
+    low_balance_warn_cny: Option<f64>,
+    fallback_to_direct_portal: Option<bool>,
+}
+
+#[derive(Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Visibility {
+    #[default]
+    Always,
+    KeyInvalid,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ActionSource {
+    OpenUrl {
+        id: String,
+        label: String,
+        url: String,
+        #[serde(default, rename = "visibleWhen")]
+        visibility: Visibility,
+    },
+    ManagerDeepLink {
+        id: String,
+        label: String,
+        route: String,
+        #[serde(default, rename = "visibleWhen")]
+        visibility: Visibility,
+    },
+}
+
+pub(super) fn portal(
+    source: Option<PortalSource>,
+    flavor_id: &str,
+    asset: &mut impl FnMut(&Path) -> Result<Vec<u8>, &'static str>,
+) -> Result<Option<ClientPortal>, &'static str> {
+    let Some(p) = source.filter(|p| p.enabled) else {
+        return Ok(None);
+    };
+    if flavor_id.eq_ignore_ascii_case("community") {
+        return Err("community builds cannot enable clientPortal");
+    }
+    let id = p
+        .portal_id
+        .filter(|id| valid_id(id) && id.len() <= 64)
+        .ok_or("invalid portal ID")?;
+    let display_name = p
+        .display_name
+        .filter(|v| text(v, 192))
+        .ok_or("invalid portal display name")?;
+    if !p.allow_user_toggle
+        || !p.show_official_switch_action
+        || p.actions.len() > 6
+        || p.allowed_portal_hosts.len() > 32
+    {
+        return Err("invalid portal controls or limits");
+    }
+    let hosts: BTreeSet<_> = p
+        .allowed_portal_hosts
+        .iter()
+        .map(|host| canonical_host(host))
+        .collect::<Result<_, _>>()?;
+    let approved = |raw: &str| {
+        let (url, host) = public_url(raw)?;
+        hosts
+            .contains(&host)
+            .then_some(url)
+            .ok_or("unlisted portal host")
+    };
+    // These reserved probes must pass the same URL policy. They never enter this L1 runtime.
+    if let Some(key) = p.key_validation {
+        if (key.enabled && key.endpoint_url.is_none())
+            || key.auth_header.as_deref().is_some_and(|v| v != "bearer")
+            || key.cooldown_sec == Some(0)
+        {
+            return Err("invalid keyValidation configuration");
+        }
+        key.endpoint_url.as_deref().map(approved).transpose()?;
+    }
+    if let Some(probe) = p.live_balance {
+        if (probe.enabled && probe.endpoint_url.is_none())
+            || probe.mode.as_deref().is_some_and(|v| v != "adaptive")
+            || probe.refresh_cooldown_sec == Some(0)
+            || probe.low_balance_warn_cny.is_some_and(|n| n < 0.0)
+            || probe.fallback_to_direct_portal == Some(false)
+        {
+            return Err("invalid liveBalance configuration");
+        }
+        probe.endpoint_url.as_deref().map(approved).transpose()?;
+    }
+    let clients = PortalClients {
+        codex: enabled(p.clients.codex, "sidebar_bottom", "title_bar_right")?,
+        claude: enabled(
+            p.clients.claude,
+            "sidebar_bottom",
+            "sidebar_collapsed_bottom",
+        )?,
+        antigravity: enabled(p.clients.antigravity, "status_bar_right", "title_bar_right")?,
+    };
+    if !(clients.codex || clients.claude || clients.antigravity) {
+        return Err("portal requires an enabled client");
+    }
+    let mut actions = Vec::new();
+    let mut ids = BTreeSet::new();
+    for action in p.actions {
+        let (id, label) = match &action {
+            ActionSource::OpenUrl { id, label, .. }
+            | ActionSource::ManagerDeepLink { id, label, .. } => (id, label),
+        };
+        if !text(label, 128) || !ids.insert(id.clone()) {
+            return Err("invalid or duplicate portal action");
+        }
+        match action {
+            ActionSource::OpenUrl {
+                id,
+                label,
+                url,
+                visibility,
+            } => {
+                if !matches!(
+                    id.as_str(),
+                    "homepage" | "balance" | "recharge" | "usage" | "keys"
+                ) {
+                    return Err("invalid portal URL action");
+                }
+                let url = approved(&url)?;
+                if visibility == Visibility::Always {
+                    actions.push(PortalAction::OpenUrl { id, label, url });
+                }
+            }
+            ActionSource::ManagerDeepLink {
+                id,
+                label,
+                route,
+                visibility,
+            } => {
+                if id != "switch_official"
+                    || route != "switch-mode"
+                    || visibility != Visibility::Always
+                {
+                    return Err("invalid official switch action");
+                }
+                actions.push(PortalAction::ManagerDeepLink { id, label });
+            }
+        }
+    }
+    if !ids.contains("switch_official") {
+        return Err("portal requires an unconditional official switch");
+    }
+    if !clients.codex
+        && !clients.claude
+        && !actions
+            .iter()
+            .any(|a| matches!(a, PortalAction::OpenUrl { .. }))
+    {
+        return Err("no usable public action for the enabled clients");
+    }
+    let badge_icon_data_url = p
+        .badge_icon_svg_path
+        .as_deref()
+        .map(|path| images::data_url(&asset(path)?))
+        .transpose()?;
+    Ok(Some(ClientPortal {
+        portal_id: id,
+        display_name,
+        badge_icon_data_url,
+        allowed_portal_hosts: hosts.into_iter().collect(),
+        default_opt_in: p.default_opt_in,
+        clients,
+        actions,
+    }))
+}

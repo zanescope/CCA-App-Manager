@@ -1,0 +1,234 @@
+use super::*;
+use cca_app_manager_lib::flavor::{ClientPortal, SupportLink};
+use tauri::{Listener, Manager};
+
+fn locked_fixture() -> BuildFlavor {
+    let mut flavor = BuildFlavor::embedded().clone();
+    flavor.flavor_id = "test-distribution".into();
+    flavor.allow_custom_endpoints = false;
+    flavor.allowed_endpoint_hosts = vec!["gateway.fixture.test".into()];
+    flavor.client_portal = Some(serde_json::from_value::<ClientPortal>(json!({
+        "portalId":"account", "displayName":"Account", "defaultOptIn":true,
+        "allowedPortalHosts":["account.example.org"], "clients":{"codex":true,"claude":false,"antigravity":true},
+        "actions":[{"kind":"open_url","id":"balance","label":"Account","url":"https://account.example.org/account"},
+                   {"kind":"manager_deep_link","id":"switch_official","label":"Official"}]
+    })).unwrap());
+    flavor.branding.support_links = vec![SupportLink {
+        id: "help".into(),
+        label: "Help".into(),
+        url: "https://help.example.org/guide".into(),
+    }];
+    flavor
+}
+
+#[test]
+fn portal_click_and_exported_link_require_new_explicit_consent_before_restoring_official() {
+    let f = Fixture::new();
+    let (app, view) = f.with_flavor(locked_fixture());
+    let provider = preview(&view, selection("gateway.fixture.test"));
+    assert_eq!(confirm(&view, &provider).unwrap(), "Provider");
+    let auth = f.home.join("auth.json");
+    let config = f.home.join("config.toml");
+    let provider_auth = fs::read(&auth).unwrap();
+    let provider_config = fs::read(&config).unwrap();
+    let pending = || invoke(&view, "get_pending_connection_import", json!({})).unwrap();
+    let show = |draft: &Value| {
+        invoke(
+            &view,
+            "preview_connection_import",
+            json!({"importId":draft["id"]}),
+        )
+        .unwrap()
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    view.listen("cca://connection-import", move |event| {
+        tx.send(event.payload().to_string()).unwrap()
+    });
+    let result = invoke(&view, "activate_client_portal_action", json!({
+        "client":"codex","actionId":"switch_official","confirm":true,"mode":"provider","url":"https://outside.invalid"
+    })).unwrap();
+    assert!(result.is_null());
+    assert_eq!(rx.try_recv().unwrap(), "null");
+    let draft = pending();
+    assert_eq!(draft["kind"], "official");
+    assert!(invoke(
+        &view,
+        "confirm_connection_switch",
+        json!({"client":"codex","confirmation":draft["id"]})
+    )
+    .is_err());
+    let receipt = show(&draft);
+    assert_eq!(fs::read(&auth).unwrap(), provider_auth);
+    assert_eq!(fs::read(&config).unwrap(), provider_config);
+    assert_eq!(
+        invoke(
+            &view,
+            "discard_connection_import",
+            json!({"importId":draft["id"]})
+        )
+        .unwrap(),
+        true
+    );
+    assert!(confirm(&view, &receipt).is_err());
+    let link =
+        "cca://portal?flavor=test-distribution&portal=account&app=codex&action=switch_official";
+    let receiver = app.state::<ConnectionIpcState>();
+    for bad in [
+        link.replace("test-distribution", "other"),
+        link.replace("account", "retired"),
+        link.replace("codex", "claude"),
+        link.replace("codex", "antigravity"),
+        link.replace("switch_official", "balance"),
+        format!("{link}&confirm=true"),
+    ] {
+        assert!(receiver.receive_connection_link(&bad));
+        assert_eq!(pending()["kind"], "rejected");
+    }
+    assert!(receiver.receive_connection_link(link));
+    let current = show(&pending());
+    assert_ne!(current["confirmation"], receipt["confirmation"]);
+    assert_eq!(fs::read(&config).unwrap(), provider_config);
+    assert_eq!(confirm(&view, &current).unwrap(), "Official");
+    assert!(confirm(&view, &current).is_err());
+    assert_eq!(fs::read(&config).unwrap(), CONFIG.as_bytes());
+    assert_eq!(fs::read(&auth).unwrap(), f.auth);
+    assert!(f.opened.lock().unwrap().is_empty());
+}
+
+#[test]
+fn claude_shortcut_selects_desktop_and_leaves_other_slots_untouched() {
+    let f = Fixture::new();
+    let mut flavor = locked_fixture();
+    let clients = &mut flavor.client_portal.as_mut().unwrap().clients;
+    clients.claude = true;
+    clients.codex = false;
+    let (app, view) = f.with_flavor(flavor);
+    let pending = || invoke(&view, "get_pending_connection_import", json!({})).unwrap();
+    let receiver = app.state::<ConnectionIpcState>();
+    assert!(receiver.receive_connection_link(
+        "cca://portal?flavor=test-distribution&portal=account&app=claude&action=switch_official"
+    ));
+    let from_link = pending();
+    assert_eq!(from_link["client"], "claude-desktop");
+    assert_eq!(from_link["kind"], "official");
+    invoke(
+        &view,
+        "activate_client_portal_action",
+        json!({"actionId":"switch_official","client":"claude"}),
+    )
+    .unwrap();
+    assert_eq!(pending()["client"], "claude-desktop");
+    assert_ne!(pending()["id"], from_link["id"]);
+    assert!(invoke(
+        &view,
+        "preview_connection_import",
+        json!({"importId":from_link["id"]})
+    )
+    .is_err());
+    assert!(invoke(
+        &view,
+        "confirm_connection_switch",
+        json!({"client":"claude-desktop","confirmation":pending()["id"]})
+    )
+    .is_err());
+    assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+    assert!(f.memory.values.lock().unwrap().is_empty());
+}
+
+#[test]
+fn portal_and_support_ids_resolve_only_in_their_own_compiled_catalogue() {
+    let f = Fixture::new();
+    let (_app, view) = f.with_flavor(locked_fixture());
+    assert!(invoke(&view, "open_brand_support_link", json!({"id":"balance"})).is_err());
+    for (client, id) in [
+        ("claude", "balance"),
+        ("codex", "help"),
+        ("codex", "https://outside.invalid"),
+        ("antigravity", "switch_official"),
+    ] {
+        assert!(invoke(
+            &view,
+            "activate_client_portal_action",
+            json!({"client":client,"actionId":id})
+        )
+        .is_err());
+    }
+    assert!(f.opened.lock().unwrap().is_empty());
+    invoke(
+        &view,
+        "activate_client_portal_action",
+        json!({"client":"codex","actionId":"balance","url":"https://outside.invalid"}),
+    )
+    .unwrap();
+    invoke(
+        &view,
+        "open_brand_support_link",
+        json!({"id":"help","url":"https://outside.invalid"}),
+    )
+    .unwrap();
+    assert_eq!(
+        *f.opened.lock().unwrap(),
+        [
+            "https://account.example.org/account",
+            "https://help.example.org/guide"
+        ]
+    );
+    assert!(invoke(&view, "get_pending_connection_import", json!({}))
+        .unwrap()
+        .is_null());
+}
+
+#[test]
+fn embedded_portal_exports_only_enabled_clients_to_the_native_download_folder() {
+    let f = Fixture::new();
+    let flavor = BuildFlavor::embedded();
+    let (_app, view) = f.with_flavor(flavor.clone());
+    let public = invoke(&view, "get_build_flavor", json!({})).unwrap();
+    let downloads = f.root.join("downloads");
+    assert!(!downloads.exists());
+    assert_eq!(public, serde_json::to_value(flavor).unwrap());
+    for client in ["codex", "claude", "antigravity"] {
+        // A caller-supplied filename, path or portal object has no effect.
+        let result = invoke(
+            &view,
+            "export_client_portal_package",
+            json!({
+                "client":client,"path":f.root.join("injected"),"filename":"other.txt","clientPortal":{"enabled":true}
+            }),
+        );
+        let has_action = public["clientPortal"]["actions"]
+            .as_array()
+            .is_some_and(|actions| {
+                actions
+                    .iter()
+                    .any(|a| a["kind"] == "open_url" || client != "antigravity")
+            });
+        if public["clientPortal"]["clients"][client] == true && has_action {
+            let filename = result.unwrap().as_str().unwrap().to_owned();
+            assert!(filename.ends_with(if client == "claude" { ".mcpb" } else { ".zip" }));
+            assert!(fs::read(downloads.join(filename))
+                .unwrap()
+                .starts_with(b"PK"));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    if flavor.client_portal.is_none() {
+        assert!(!downloads.exists());
+        assert!(invoke(
+            &view,
+            "activate_client_portal_action",
+            json!({"client":"codex","actionId":"switch_official"})
+        )
+        .is_err());
+        assert!(invoke(&view, "get_pending_connection_import", json!({}))
+            .unwrap()
+            .is_null());
+    }
+    assert!(!f.root.join("injected").exists());
+    assert_eq!(
+        fs::read(f.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert!(f.memory.values.lock().unwrap().is_empty());
+}

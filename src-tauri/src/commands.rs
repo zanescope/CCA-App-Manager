@@ -27,6 +27,7 @@ use crate::coordinator::{
     CodexLocalizeResult, CodexRestoreResult,
 };
 use crate::flavor::BuildFlavor;
+use crate::portal::{self, Destination, PortalClient, PortalDesktop};
 use crate::process_guard::{check_app_processes as run_process_check, ProcessCheckReport};
 use crate::AppState;
 use workbench::{ConnectionClient, ConnectionSlot, ConnectionStatus, SwitchPreview};
@@ -588,6 +589,43 @@ pub fn collect_diagnostics(state: State<'_, AppState>) -> IpcResult<String> {
     workbench::export_diagnostics_json(&state.coordinator)
         .map_err(WorkbenchError::unknown)
         .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn open_brand_support_link(
+    id: String,
+    desktop: State<'_, PortalDesktop>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<()> {
+    desktop.open_website(&portal::support_url(&connections.flavor, &id)?)
+}
+
+#[tauri::command(async)]
+pub fn activate_client_portal_action<R: tauri::Runtime>(
+    client: PortalClient,
+    action_id: String,
+    webview: tauri::Webview<R>,
+    desktop: State<'_, PortalDesktop>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<()> {
+    use tauri::Manager;
+    match portal::destination(&connections.flavor, client, &action_id)? {
+        Destination::Website(url) => desktop.open_website(&url),
+        Destination::OfficialPreview(link) => {
+            connections.receive_connection_link(&link);
+            crate::protocol_activation::wake_main(webview.app_handle());
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub fn export_client_portal_package(
+    client: PortalClient,
+    desktop: State<'_, PortalDesktop>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<String> {
+    portal::export(&desktop, &connections.flavor, client)
 }
 
 #[tauri::command]

@@ -9,16 +9,17 @@ interface WorkbenchHeaderProps {
 }
 
 export function WorkbenchHeader({ privacyMode, scanning, onTogglePrivacy, onRescan }: WorkbenchHeaderProps) {
-  const flavor = useFlavor();
+  const branding = useFlavor().flavor?.branding;
   return (
     <header className="topbar">
       <div>
         <h1 className="brand-title">
-          {flavor.displayName}
-          <span className="license-pill">AGPL-3.0-only · 开源可审计</span>
+          {branding?.logoDataUrl && <img className="brand-logo" src={branding.logoDataUrl} alt="" />}
+          {branding?.appName ?? "CCA-App-Manager"}
+          <span className="license-pill">{branding?.badgeText ?? "AGPL-3.0-only · 开源可审计"}</span>
         </h1>
         <p className="brand-sub">
-          Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无遥测上报，所有文件改动均留存 SHA-256 记录）
+          {branding?.subtitle ?? "Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无遥测上报，所有文件改动均留存 SHA-256 记录）"}
         </p>
       </div>
       <div className="topbar-actions">

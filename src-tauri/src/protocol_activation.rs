@@ -22,7 +22,7 @@ pub fn with_desktop_protocol<R: Runtime>(
     }
 }
 
-fn wake_main<R: Runtime>(app: &AppHandle<R>) {
+pub(crate) fn wake_main<R: Runtime>(app: &AppHandle<R>) {
     let _ = app.emit_to("main", EVENT, ());
     focus_main(app);
 }

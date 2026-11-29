@@ -1,7 +1,7 @@
 //! The desktop commands and the renderer receive the same build-time policy.
 #[path = "../build_support/flavor_schema.rs"]
 mod schema;
-pub use schema::{BuildFlavor, ConnectionPreset};
+pub use schema::*;
 
 impl BuildFlavor {
     pub fn embedded() -> &'static Self {

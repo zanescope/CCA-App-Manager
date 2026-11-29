@@ -5,6 +5,9 @@
 pub mod commands;
 pub mod connections;
 pub mod flavor;
+pub mod portal;
+#[cfg(any(cca_client_portal, test))]
+mod portal_package;
 mod protocol_activation;
 pub use protocol_activation::with_desktop_protocol;
 pub use workbench::{
@@ -70,6 +73,9 @@ pub fn configure_with_connections<R: tauri::Runtime>(
         .manage(state)
         .manage(connections)
         .setup(|app| {
+            if app.try_state::<portal::PortalDesktop>().is_none() {
+                app.manage(portal::PortalDesktop::system(app));
+            }
             let handle = app.handle().clone();
             app.state::<AppState>()
                 .coordinator
@@ -120,6 +126,9 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::localize_antigravity,
             commands::restore_antigravity_localization,
             commands::get_build_flavor,
+            commands::open_brand_support_link,
+            commands::activate_client_portal_action,
+            commands::export_client_portal_package,
             commands::get_connection_status,
             commands::preview_connection_switch,
             commands::confirm_connection_switch,

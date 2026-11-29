@@ -11,6 +11,8 @@ export function useConnectionImport(openConnections: () => void) {
   const current = useRef<PendingImport | null>(null);
   const dismissed = useRef<string | null>(null);
   const confirming = useRef<string | null>(null);
+  const reader = useRef<(() => Promise<void>) | null>(null);
+  const refreshPending = useCallback(() => { void reader.current?.(); }, []);
 
   const beginConfirm = useCallback((id: string) => {
     if (current.current?.id === id) confirming.current = id;
@@ -53,6 +55,7 @@ export function useConnectionImport(openConnections: () => void) {
       }
       reading = false;
     }
+    reader.current = refresh;
     const resume = () => { if (document.visibilityState !== "hidden") void refresh(); };
     void listenConnectionImport(refresh).then((stop) => {
       if (active) unlisten = stop;
@@ -64,6 +67,7 @@ export function useConnectionImport(openConnections: () => void) {
     const timer = window.setInterval(() => { if ((current.current || !unlisten) && !reading) resume(); }, 10_000);
     return () => {
       active = false;
+      reader.current = null;
       unlisten?.();
       window.clearInterval(timer);
       window.removeEventListener("focus", resume);
@@ -71,5 +75,5 @@ export function useConnectionImport(openConnections: () => void) {
     };
   }, [openConnections]);
 
-  return { pending, dismiss, beginConfirm };
+  return { pending, dismiss, beginConfirm, refreshPending };
 }

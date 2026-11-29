@@ -97,6 +97,10 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
     {
         return None;
     }
+    if raw.starts_with("cca://portal?") {
+        return crate::portal::official_target(raw, flavor)
+            .map(|client| (client, ConnectionImportKind::Official, None, None));
+    }
     let (route, query) = raw.strip_prefix("cca://")?.split_once('?')?;
     let mut fields = std::collections::BTreeMap::new();
     for field in query.split('&') {

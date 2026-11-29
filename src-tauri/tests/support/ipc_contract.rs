@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
 use cca_app_manager_lib::{
     connections::{connection_import::PendingConnectionImport, ConnectionRequestWire},
     flavor::BuildFlavor,
+    portal::PortalClient,
 };
 use heck::ToLowerCamelCase;
 use syn::{FnArg, GenericArgument, Item, Pat, PathArguments, ReturnType, Type};
@@ -64,6 +65,9 @@ fn type_argument(args: &PathArguments) -> &Type {
 }
 
 fn wire_type(ty: &Type) -> String {
+    if matches!(ty, Type::Tuple(tuple) if tuple.elems.is_empty()) {
+        return "null".into();
+    }
     let (ident, args) = type_name(ty);
     match ident.to_string().as_str() {
         "IpcResult" => wire_type(type_argument(args)),
@@ -214,6 +218,7 @@ pub fn generated() -> String {
         IpcError,
         ConnectionRequestWire,
         PendingConnectionImport,
+        PortalClient,
         ConnectionClient,
         ConnectionSlot,
         SwitchPreview,

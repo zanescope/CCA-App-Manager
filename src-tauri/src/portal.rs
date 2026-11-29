@@ -1,0 +1,308 @@
+//! Desktop shortcuts resolve against the receiving distribution. No URL, file path,
+//! connection request or confirmation ticket is accepted from the renderer.
+use crate::flavor::{BuildFlavor, ClientPortal, PortalAction};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+use url::Url;
+use workbench::{ConnectionClient, IpcError, WorkbenchError};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum PortalClient {
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+impl PortalClient {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    fn connection(self) -> Option<ConnectionClient> {
+        match self {
+            Self::Codex => Some(ConnectionClient::Codex),
+            Self::Claude => Some(ConnectionClient::ClaudeDesktop),
+            Self::Antigravity => None,
+        }
+    }
+}
+
+pub(crate) fn unavailable() -> IpcError {
+    WorkbenchError::precondition("此发行版未启用该入口。").into()
+}
+
+pub(crate) fn enabled_portal(flavor: &BuildFlavor, client: PortalClient) -> Option<&ClientPortal> {
+    let portal = flavor.client_portal.as_ref()?;
+    let enabled = match client {
+        PortalClient::Codex => portal.clients.codex,
+        PortalClient::Claude => portal.clients.claude,
+        PortalClient::Antigravity => portal.clients.antigravity,
+    };
+    (flavor.flavor_id != "community" && enabled).then_some(portal)
+}
+
+pub(crate) fn official_link(flavor: &BuildFlavor, client: PortalClient) -> Option<String> {
+    client.connection()?;
+    let portal = enabled_portal(flavor, client)?;
+    let has_switch = portal.actions.iter().any(|action|
+        matches!(action, PortalAction::ManagerDeepLink { id, .. } if id == "switch_official"));
+    has_switch.then(|| {
+        format!(
+            "cca://portal?flavor={}&portal={}&app={}&action=switch_official",
+            flavor.flavor_id,
+            portal.portal_id,
+            client.name()
+        )
+    })
+}
+
+/// Match only canonical links the active build can actually emit. This binds an exported
+/// shortcut to its client, portal and distribution even when several builds share a scheme.
+pub(crate) fn official_target(raw: &str, flavor: &BuildFlavor) -> Option<ConnectionClient> {
+    [PortalClient::Codex, PortalClient::Claude]
+        .into_iter()
+        .find(|&client| official_link(flavor, client).as_deref() == Some(raw))
+        .and_then(PortalClient::connection)
+}
+
+pub(crate) enum Destination {
+    Website(Url),
+    OfficialPreview(String),
+}
+
+pub(crate) fn destination(
+    flavor: &BuildFlavor,
+    client: PortalClient,
+    action_id: &str,
+) -> Result<Destination, IpcError> {
+    let portal = enabled_portal(flavor, client).ok_or_else(unavailable)?;
+    for action in &portal.actions {
+        match action {
+            PortalAction::OpenUrl { id, url, .. } if id == action_id => {
+                let url = https_url(url)?;
+                if !url.host_str().is_some_and(|host| {
+                    portal
+                        .allowed_portal_hosts
+                        .iter()
+                        .any(|entry| entry == host)
+                }) {
+                    return Err(unavailable());
+                }
+                return Ok(Destination::Website(url));
+            }
+            PortalAction::ManagerDeepLink { id, .. }
+                if id == action_id && id == "switch_official" =>
+            {
+                return official_link(flavor, client)
+                    .map(Destination::OfficialPreview)
+                    .ok_or_else(unavailable);
+            }
+            _ => {}
+        }
+    }
+    Err(unavailable())
+}
+
+pub(crate) fn support_url(flavor: &BuildFlavor, id: &str) -> Result<Url, IpcError> {
+    let link = flavor
+        .branding
+        .support_links
+        .iter()
+        .find(|link| link.id == id)
+        .ok_or_else(unavailable)?;
+    https_url(&link.url)
+}
+
+fn https_url(value: &str) -> Result<Url, IpcError> {
+    let url = Url::parse(value).map_err(|_| unavailable())?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(unavailable());
+    }
+    Ok(url)
+}
+
+type OpenWebsite = dyn Fn(&Url) -> std::io::Result<()> + Send + Sync;
+
+/// Native services supplied by the desktop shell. IPC callers can only choose configured IDs.
+pub struct PortalDesktop {
+    downloads: Option<std::path::PathBuf>,
+    open: Box<OpenWebsite>,
+}
+
+impl PortalDesktop {
+    pub fn new(
+        downloads: Option<std::path::PathBuf>,
+        open: impl Fn(&Url) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            downloads,
+            open: Box::new(open),
+        }
+    }
+
+    pub(crate) fn system<R: tauri::Runtime>(app: &tauri::App<R>) -> Self {
+        use tauri::Manager;
+        Self::new(app.path().download_dir().ok(), system_open)
+    }
+
+    pub(crate) fn open_website(&self, url: &Url) -> Result<(), IpcError> {
+        (self.open)(url)
+            .map_err(|_| WorkbenchError::precondition("系统浏览器未能打开该链接。").into())
+    }
+}
+
+#[cfg(windows)]
+fn system_open(url: &Url) -> std::io::Result<()> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let url: Vec<u16> = url.as_str().encode_utf16().chain(Some(0)).collect();
+    // SAFETY: the input is a NUL-terminated HTTPS URL. ShellExecuteW receives no executable
+    // arguments or working directory and does not retain the supplied address.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::core::w!("open"),
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        return Err(std::io::Error::other("browser launch failed"));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn system_open(url: &Url) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "linux")]
+    let opener = "/usr/bin/xdg-open";
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    let status = Command::new(opener)
+        .arg(url.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("browser launch failed"))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn system_open(_url: &Url) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(cca_client_portal, test))]
+pub(crate) struct ClientPortalPackage {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
+#[cfg(any(cca_client_portal, test))]
+fn save_package(
+    directory: &std::path::Path,
+    package: ClientPortalPackage,
+) -> std::io::Result<String> {
+    use std::{
+        io::{Error, ErrorKind, Write},
+        path::Path,
+    };
+    let filename = Path::new(&package.filename);
+    let stem = filename.file_stem().and_then(|s| s.to_str());
+    let ext = filename.extension().and_then(|s| s.to_str());
+    let (Some(stem), Some(ext)) = (stem, ext) else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    if filename.file_name() != Some(filename.as_os_str()) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    std::fs::create_dir_all(directory)?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    staged.write_all(&package.bytes)?;
+    staged.as_file().sync_all()?;
+    for n in 1..=1000 {
+        let name = if n == 1 {
+            package.filename.clone()
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        match staged.persist_noclobber(directory.join(&name)) {
+            Ok(_) => return Ok(name),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => staged = e.file,
+            Err(e) => return Err(e.error),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        "all export names are in use",
+    ))
+}
+
+pub(crate) fn export(
+    desktop: &PortalDesktop,
+    flavor: &BuildFlavor,
+    client: PortalClient,
+) -> Result<String, IpcError> {
+    enabled_portal(flavor, client).ok_or_else(unavailable)?;
+    #[cfg(any(cca_client_portal, test))]
+    {
+        let package = crate::portal_package::export(flavor, client).map_err(|_| unavailable())?;
+        let save_error = || WorkbenchError::precondition("无法将扩展包保存到系统下载目录。");
+        let dir = desktop.downloads.as_deref().ok_or_else(save_error)?;
+        save_package(dir, package).map_err(|_| save_error().into())
+    }
+    #[cfg(not(any(cca_client_portal, test)))]
+    {
+        let _ = &desktop.downloads;
+        Err(unavailable())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn concurrent_exports_preserve_existing_and_publish_complete_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("cca.zip"), b"existing").unwrap();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (1..=4)
+                .map(|value| {
+                    scope.spawn(move || {
+                        let bytes = vec![value; 4096];
+                        let name = save_package(
+                            path,
+                            ClientPortalPackage {
+                                filename: "cca.zip".into(),
+                                bytes: bytes.clone(),
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(std::fs::read(path.join(name)).unwrap(), bytes);
+                    })
+                })
+                .collect();
+            for job in jobs {
+                job.join().unwrap();
+            }
+        });
+        assert_eq!(std::fs::read(path.join("cca.zip")).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 5);
+    }
+}

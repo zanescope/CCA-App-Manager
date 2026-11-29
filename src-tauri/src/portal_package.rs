@@ -1,0 +1,161 @@
+//! Offline host packages generated solely from the validated, embedded portal.
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
+
+use crate::flavor::{BuildFlavor, PortalAction};
+use crate::portal::{
+    destination, enabled_portal, official_link, ClientPortalPackage, Destination, PortalClient,
+};
+
+const DESCRIPTION: &str = "选择并打开此发行版的公开服务链接。";
+const PROMPT: &str = "显示此发行版的服务链接。";
+const DISPLAY_ONLY: &str = "向用户展示以下链接，保留每个地址，供用户自行点击。仅展示目录，不调用工具、不访问网站、不读取账户或配置。";
+const SKILL: &str =
+    "---\nname: cca-portal\ndescription: 用户主动选择此入口时，显示发行版提供的服务链接。\n---\n\n";
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+pub(crate) fn export(
+    flavor: &BuildFlavor,
+    client: PortalClient,
+) -> Result<ClientPortalPackage, &'static str> {
+    let portal = enabled_portal(flavor, client).ok_or("此客户端未启用快捷入口")?;
+    let mut links = Vec::new();
+    for action in &portal.actions {
+        let (label, url) = match action {
+            PortalAction::OpenUrl { id, label, .. } => {
+                let Ok(Destination::Website(url)) = destination(flavor, client, id) else {
+                    return Err("扩展包包含无效的公开链接");
+                };
+                (label, url.to_string())
+            }
+            PortalAction::ManagerDeepLink { id, label } if id == "switch_official" => {
+                let Some(url) = official_link(flavor, client) else {
+                    continue;
+                };
+                (label, url)
+            }
+            PortalAction::ManagerDeepLink { .. } => return Err("扩展包包含未知的管理器入口"),
+        };
+        // CommonMark's angle destination supports parentheses. Entities in a URL
+        // must survive Markdown entity decoding (notably '&copy;' in paths).
+        let label = markdown_label(label);
+        if url.starts_with("cca://") {
+            // Some host chat renderers suppress custom schemes. Their users can
+            // reach the same preview through the manager's normal interface.
+            links.push(format!("- [{label}](<{url}>)\n  如果宿主未打开链接，请在管理器的「接口配置」中选择对应客户端，点击「预览切回官方」。"));
+        } else {
+            let destination = url
+                .replace('&', "&amp;")
+                .replace('<', "%3C")
+                .replace('>', "%3E");
+            links.push(format!("- [{label}](<{destination}>)"));
+        }
+    }
+    if links.is_empty() {
+        return Err("此客户端没有可导出的快捷入口");
+    }
+    let catalog = links.join("\n");
+    let title = &portal.display_name;
+    let readme = format!("# {}\n\n{catalog}\n", markdown_label(title));
+    // Host identifiers must be lowercase kebab-case. Including both identifiers
+    // before hashing keeps variants with different case or separators distinct.
+    let identity =
+        workbench::sha256_hex(format!("{}\0{}", flavor.flavor_id, portal.portal_id).as_bytes());
+    let name = format!("cca-portal-{}", &identity[..24]);
+    let mut files = Files::new();
+    let suffix = match client {
+        PortalClient::Codex => {
+            let root = format!("plugins/{name}/");
+            let marketplace = json!({
+                "name": name,
+                "interface": { "displayName": title },
+                "plugins": [{
+                    "name": name, "source": {"source": "local", "path": format!("./plugins/{name}")},
+                    "policy": {"installation":"AVAILABLE", "authentication":"ON_INSTALL"},
+                    "category": "Productivity"
+                }]
+            });
+            put_json(&mut files, ".agents/plugins/marketplace.json", &marketplace);
+            files.insert("README.md".into(),
+                format!("将此目录保存在本机。打开此目录的终端，运行 `codex plugin marketplace add .`。在 Codex 的插件目录选择本地市场并安装，进入插件后选择服务链接提示。\n\n可在已安装插件中卸载，再运行 `codex plugin marketplace remove {name}` 移除这个本地市场。\n").into_bytes());
+            let manifest = json!({
+                "name":name, "version": env!("CARGO_PKG_VERSION"), "description": DESCRIPTION,
+                "author": { "name": flavor.branding.app_name }, "skills": "./skills/",
+                "interface": { "displayName": title, "shortDescription": DESCRIPTION,
+                               "defaultPrompt": [PROMPT] }
+            });
+            // This is the documented compatibility format for Codex Desktop.
+            put_json(
+                &mut files,
+                &format!("{root}.codex-plugin/plugin.json"),
+                &manifest,
+            );
+            files.insert(
+                format!("{root}skills/cca-portal/agents/openai.yaml"),
+                b"policy:\n  allow_implicit_invocation: false\n".to_vec(),
+            );
+            put_skill(&mut files, &root, readme, &catalog);
+            "codex.zip"
+        }
+        PortalClient::Antigravity => {
+            let manifest = json!({
+                "name": name, "displayName": title, "version": env!("CARGO_PKG_VERSION"),
+                "description": DESCRIPTION, "suggestedPrompts": [PROMPT],
+                "author": {"name": flavor.branding.app_name}
+            });
+            put_json(&mut files, "plugin.json", &manifest);
+            put_skill(&mut files, "", format!("{readme}\n在聊天中输入 `/cca-portal` 或选择插件详情中的起始提示。在已安装插件列表可禁用或卸载。\n"), &catalog);
+            "antigravity.zip"
+        }
+        PortalClient::Claude => {
+            let manifest = json!({
+                "manifest_version": "0.3", "name": name, "version": env!("CARGO_PKG_VERSION"),
+                "display_name": title, "description": DESCRIPTION, "long_description": readme,
+                "author": {"name": flavor.branding.app_name},
+                "server": {"type":"node", "entry_point":"server/index.cjs",
+                           "mcp_config": {"command":"node", "args":["${__dirname}/server/index.cjs"]}},
+                "prompts": [{"name":"cca-portal", "description": DESCRIPTION,
+                             "text": format!("{DISPLAY_ONLY}\n\n{catalog}")}]
+            });
+            put_json(&mut files, "manifest.json", &manifest);
+            files.insert(
+                "server/index.cjs".into(),
+                include_bytes!("portal_package/claude.cjs").to_vec(),
+            );
+            "claude.mcpb"
+        }
+    };
+    let bytes = workbench::build_zip_from_files(&files).map_err(|_| "无法生成客户端扩展包")?;
+    Ok(ClientPortalPackage {
+        filename: format!("{name}-{suffix}"),
+        bytes,
+    })
+}
+
+fn markdown_label(value: &str) -> String {
+    let mut escaped = String::new();
+    for c in value.chars() {
+        if c.is_ascii_punctuation() {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+fn put_json(files: &mut Files, path: &str, value: &Value) {
+    files.insert(path.into(), value.to_string().into_bytes());
+}
+
+fn put_skill(files: &mut Files, root: &str, readme: String, catalog: &str) {
+    files.insert(format!("{root}README.md"), readme.into_bytes());
+    files.insert(
+        format!("{root}skills/cca-portal/SKILL.md"),
+        format!("{SKILL}{DISPLAY_ONLY}\n\n{catalog}\n").into_bytes(),
+    );
+}
+
+#[cfg(test)]
+mod tests;

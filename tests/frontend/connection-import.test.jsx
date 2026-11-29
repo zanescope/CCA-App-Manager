@@ -235,3 +235,156 @@ test("a browser-only launch reads no link payload and never subscribes to native
   expect(password()).toBeNull();
   expect(external()).toBeNull();
 });
+
+const portalHost = "service.fixture.example";
+const brand = {
+  appName: "Fixture Workbench", subtitle: "桌面工作台", badgeText: "测试发行版",
+  footerText: "测试发行版支持", themeAccent: "#338899", logoDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  supportLinks: [{ id: "guide", label: "帮助中心", url: "https://help.fixture.example/support" }],
+};
+const portal = {
+  portalId: "fixture", displayName: "账户服务", defaultOptIn: true, badgeIconDataUrl: null,
+  allowedPortalHosts: [portalHost], clients: { codex: true, claude: true, antigravity: true },
+  actions: [
+    { kind: "open_url", id: "balance", label: "查看套餐", url: `https://${portalHost}/dashboard` },
+    { kind: "manager_deep_link", id: "switch_official", label: "切回官方订阅" },
+  ],
+};
+const locked = {
+  schemaVersion: 2, flavorId: "team", branding: brand, clientPortal: portal,
+  allowCustomEndpoints: false, alwaysAllowOfficialSubscription: true, allowedEndpointHosts: [], presets: [],
+};
+async function choosePortalClient(client) {
+  const choices = element.querySelector("#portal-client");
+  await act(async () => { choices.value = client; choices.dispatchEvent(new Event("change", { bubbles: true })); });
+}
+
+test("community, missing policy and a failed read expose no portal entry or package actions", async () => {
+  const read = Promise.withResolvers();
+  ipc.getBuildFlavor.mockReturnValueOnce(read.promise);
+  await render();
+  expect(element.querySelector(".tabs").children).toHaveLength(4);
+  expect(element.querySelector("footer")).toBeNull();
+  await act(async () => read.reject(new Error(apiKey)));
+  expect(element.textContent).not.toContain(apiKey);
+  await click("③ 接口配置");
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, flavorId: "community", clientPortal: null,
+    branding: { ...brand, appName: "CCA-App-Manager", supportLinks: [], logoDataUrl: null, footerText: "" } });
+  await click("重新读取线路");
+  expect(element.querySelector(".tabs").children).toHaveLength(4);
+  expect(element.querySelector("footer")).toBeNull();
+  expect(element.querySelector("#portal-client")).toBeNull();
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+  expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
+  expect(ipc.openBrandSupportLink).not.toHaveBeenCalled();
+});
+
+test("a compiled brand and optional portal share one build read; support and site clicks dispatch only IDs", async () => {
+  ipc.getBuildFlavor.mockResolvedValue(locked);
+  ipc.openBrandSupportLink.mockRejectedValueOnce(new Error(apiKey));
+  ipc.activateClientPortalAction.mockResolvedValue();
+  await render();
+  expect(element.querySelector("h1").textContent).toContain(brand.appName);
+  expect(document.title).toBe(brand.appName);
+  expect(element.querySelector(".brand-sub").textContent).toBe(brand.subtitle);
+  expect(element.querySelector(".license-pill").textContent).toBe(brand.badgeText);
+  expect(element.querySelector(".brand-logo").src).toBe(brand.logoDataUrl);
+  expect(element.querySelector(".app-shell").style.getPropertyValue("--accent")).toBe(brand.themeAccent);
+  expect(element.querySelector("footer").textContent).toContain(brand.footerText);
+  expect(ipc.openBrandSupportLink).not.toHaveBeenCalled();
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+  await click("帮助中心");
+  expect(ipc.openBrandSupportLink.mock.calls).toEqual([["guide"]]);
+  expect(element.querySelector("footer [role=alert]").textContent).toContain("未能打开");
+  expect(element.innerHTML).not.toContain(apiKey);
+  await click(portal.displayName);
+  expect(element.querySelector("#portal-client").options.length).toBe(3);
+  expect(element.textContent).toContain("codex plugin marketplace add .");
+  expect(element.textContent).toContain(portalHost);
+  expect(element.innerHTML).not.toContain("/dashboard");
+  await click("隐私模式：已关闭");
+  expect(element.innerHTML).not.toContain(portalHost);
+  await choosePortalClient("antigravity");
+  expect(button("切回官方订阅")).toBeUndefined();
+  await click("查看套餐");
+  expect(ipc.activateClientPortalAction.mock.calls).toEqual([["antigravity", "balance"]]);
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  await click("③ 接口配置");
+  expect(ipc.getBuildFlavor).toHaveBeenCalledTimes(1);
+});
+
+test("a locked portal official action queues a Tab 3 draft; cancel never writes and only a second explicit click can confirm", async () => {
+  ipc.getBuildFlavor.mockResolvedValue(locked);
+  ipc.getConnectionStatus.mockResolvedValue({ slot: "Provider", recoveryPending: false, hasSavedProvider: true });
+  const client = "claude-desktop";
+  let number = 0;
+  ipc.activateClientPortalAction.mockImplementation(async () => {
+    latest = { id: "portal-draft-" + ++number, client, kind: "official", providerHost: null };
+    // First activation emits the native event. The next response races a missing wakeup.
+    if (number === 1) wake();
+  });
+  ipc.previewConnectionImport.mockImplementation(async () => ({
+    ...preview, from: "Provider", to: "Official", providerHost: null, confirmation: "portal-ticket-" + number,
+  }));
+  ipc.confirmConnectionSwitch.mockResolvedValue("Official");
+  await render();
+  for (const action of ["取消预览", "确认切换"]) {
+    await click(portal.displayName);
+    await choosePortalClient("claude");
+    await click("切回官方订阅");
+    expect(external().textContent).toContain("Claude Desktop · 官方订阅");
+    expect(ipc.previewConnectionImport).toHaveBeenCalledTimes(number - 1);
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    await click("预览变更");
+    expect(diff().textContent).toContain("第三方 API → 官方订阅");
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    await click(action);
+  }
+  expect(ipc.activateClientPortalAction.mock.calls).toEqual([["claude", "switch_official"], ["claude", "switch_official"]]);
+  expect(ipc.previewConnectionImport.mock.calls).toEqual([["portal-draft-1"], ["portal-draft-2"]]);
+  expect(ipc.discardConnectionImport).toHaveBeenCalledWith("portal-draft-1");
+  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([[client, "portal-ticket-2"]]);
+  expect(element.innerHTML).not.toContain("portal-ticket-2");
+});
+
+test("package export uses the explicitly selected enabled client, shows installation guidance and redacts failures", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal, clients: { codex: false, claude: true, antigravity: true } } });
+  ipc.exportClientPortalPackage.mockResolvedValueOnce("fixture-claude.mcpb").mockRejectedValueOnce(new Error(apiKey));
+  await render();
+  await click(portal.displayName);
+  const choices = element.querySelector("#portal-client");
+  expect([...choices.options].map(o => o.value)).toEqual(["claude", "antigravity"]);
+  expect(element.textContent).toContain("桌面应用 → 扩展旁的管理 → 高级设置 → 安装扩展");
+  expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
+  await click("保存入口安装包");
+  expect(element.textContent).toContain("系统下载目录：fixture-claude.mcpb");
+  await choosePortalClient("antigravity");
+  expect(element.textContent).not.toContain("fixture-claude.mcpb");
+  expect(element.textContent).toContain("/plugin install");
+  await click("保存入口安装包");
+  expect(element.querySelector("section [role=alert]").textContent).toContain("未能完成");
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(ipc.exportClientPortalPackage.mock.calls).toEqual([["claude"], ["antigravity"]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["switch-only Antigravity", { codex: false, claude: false, antigravity: true }, [portal.actions[1]], []],
+  ["no public actions", { codex: true, claude: true, antigravity: true }, [], []],
+  ["desktop official slot only", { codex: true, claude: true, antigravity: true }, [portal.actions[1]], ["codex", "claude"]],
+])("%s exposes only hosts with a usable action and export", async (_case, clients, actions, enabled) => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal, clients, actions } });
+  await render();
+  if (!enabled.length) {
+    expect(button(portal.displayName)).toBeUndefined();
+    expect(button("保存入口安装包")).toBeUndefined();
+    expect(element.querySelector(".tabs").children).toHaveLength(4);
+  } else {
+    await click(portal.displayName);
+    expect([...element.querySelector("#portal-client").options].map(option => option.value)).toEqual(enabled);
+    expect(button("切回官方订阅")).toBeTruthy();
+    expect(button("保存入口安装包")).toBeTruthy();
+  }
+  expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
+});

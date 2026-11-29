@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import {
-  confirmConnectionSwitch, discardConnectionPreview, getBuildFlavor, getConnectionStatus, isTauriRuntime,
+  confirmConnectionSwitch, discardConnectionPreview, getConnectionStatus, isTauriRuntime,
   previewConnectionImport, previewConnectionSwitch, recoverConnectionSwitch, type PendingConnectionImport,
 } from "../../shared/ipc";
 import { ApiKeyField, blankRoute, ProviderFields, type Client, type Flavor, type RouteFields, type Selection } from "./ProviderFields";
+import { useFlavor } from "../../app/FlavorContext";
 import "./connections.css";
 
 type Status = Awaited<ReturnType<typeof getConnectionStatus>>;
@@ -69,17 +70,7 @@ export function ConnectionsPage(props: PageProps) {
 function DesktopConnectionsPage({ privacyMode, onApplied, pendingImport, onDismissImport, onBeginImportConfirm }: PageProps) {
   const [client, setClient] = useState<Client>("codex");
   const [importResult, setImportResult] = useState<Notice | null>(null);
-  const [flavor, setFlavor] = useState<Flavor | null>(null);
-  const [loadError, setLoadError] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let active = true;
-    void getBuildFlavor().then(
-      (result) => { if (active) setFlavor(result); },
-      () => { if (active) setLoadError(true); },
-    );
-    return () => { active = false; };
-  }, [attempt]);
+  const { flavor, failed: loadError, retry } = useFlavor();
   function finishImport(result: Notice | null = null) {
     if (!pendingImport) return;
     if (pendingImport.client) setClient(pendingImport.client);
@@ -102,7 +93,7 @@ function DesktopConnectionsPage({ privacyMode, onApplied, pendingImport, onDismi
     </div>}
     {!pendingImport && loadError && <div className="banner" data-level="warning" role="status">
       未读取到发行版的服务商线路。 <button type="button" className="btn"
-        onClick={() => { setLoadError(false); setAttempt((n) => n + 1); }}>重新读取线路</button>
+        onClick={retry}>重新读取线路</button>
     </div>}
     <ConnectionPanel key={pendingImport?.id ?? selectedClient} client={selectedClient} flavor={flavor} privacyMode={privacyMode}
       onApplied={onApplied} pendingImport={pendingImport} finishImport={finishImport} onBeginImportConfirm={onBeginImportConfirm}

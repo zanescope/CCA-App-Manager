@@ -34,6 +34,13 @@ jobs:
       - run: npm run test:privacy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace
+      - name: Verify the compiled locked distribution and optional client portal
+        shell: bash
+        env:
+          CCA_FLAVOR_CONFIG: ${{ github.workspace }}/src-tauri/tests/fixtures/portal-locked.json
+        run: |
+          cargo clippy -p cca-app-manager --all-targets --locked -- -D warnings
+          cargo test -p cca-app-manager --locked --test build_flavor --test connections_ipc --test ipc_contract
       - name: Test Antigravity DOM in headless Edge
         if: runner.os == 'Windows'
         run: npm run test:dom-edge

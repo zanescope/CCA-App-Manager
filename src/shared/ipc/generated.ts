@@ -24,7 +24,9 @@ export type BaselineProvenance = "verified-official-baseline" | "recorded-local-
 
 export type BrandTitleMode = "english" | "hidden" | "translated";
 
-export type BuildFlavor = { schemaVersion: number, flavorId: string, allowCustomEndpoints: boolean, alwaysAllowOfficialSubscription: boolean, allowedEndpointHosts: Array<string>, defaultPresetId: string | null, presets: Array<ConnectionPreset>, };
+export type Branding = { appName: string, subtitle: string, badgeText: string, footerText: string, themeAccent: string | null, logoDataUrl: string | null, supportLinks: Array<SupportLink>, };
+
+export type BuildFlavor = { schemaVersion: number, flavorId: string, allowCustomEndpoints: boolean, alwaysAllowOfficialSubscription: boolean, allowedEndpointHosts: Array<string>, defaultPresetId: string | null, presets: Array<ConnectionPreset>, branding: Branding, clientPortal: ClientPortal | null, };
 
 export type CancelOutcome = "accepted" | "past-boundary" | "not-active";
 
@@ -33,6 +35,8 @@ export type CatalogAppKind = "desktop" | "cli";
 export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, hasBackup: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
+
+export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, actions: Array<PortalAction>, };
 
 export type CodexArchiveInstallResult = { publish: DirPublishOutcome, installRoot: string, asarPath: string, exePath: string, detectedVersion: string, baselineStateAfterPublish: InstallBaselineState, relocalizeStatus: RelocalizeHandoffStatus, relocalizeDetail: string, localizeResult: CodexLocalizeResult | null, };
 
@@ -119,6 +123,12 @@ export type PendingConnectionImport = { id: string, client: ConnectionClient | n
 
 export type PendingTransactionSummary = { app: string, installRoot: string, txId: string, action: string, state: string, blockedExternalChange: boolean, updatedAt: string, detail: string, };
 
+export type PortalAction = { "kind": "open_url", id: string, label: string, url: string, } | { "kind": "manager_deep_link", id: string, label: string, };
+
+export type PortalClient = "codex" | "claude" | "antigravity";
+
+export type PortalClients = { codex: boolean, claude: boolean, antigravity: boolean, };
+
 export type ProcessCheckReport = { app: string, runningProcesses: Array<string>, blocking: boolean, guidance: string, };
 
 export type QuitPolicy = { "decision": "allow" } | { "decision": "confirm" } | { "decision": "block", phase: OperationPhase, reasonCode: string, reason: string, operationKind?: string, };
@@ -126,6 +136,8 @@ export type QuitPolicy = { "decision": "allow" } | { "decision": "confirm" } | {
 export type RecoveryOutcome = { txId: string, finalState: TxState, rolledBackFiles: number, detail: string, };
 
 export type RelocalizeHandoffStatus = "not-requested" | "applied" | "awaiting-baseline-confirmation" | "skipped-incompatible-client";
+
+export type SupportLink = { id: string, label: string, url: string, };
 
 export type SwitchPreview = { from: ConnectionSlot, to: ConnectionSlot, files: Array<[string, FileChange]>, fields: Array<FieldChange>, providerHost: string | null, synchronizeHistory: boolean, confirmation: string, };
 
@@ -186,6 +198,7 @@ type DefaultedPlanKeys = "resumingInterruptedTx" | "filesAlreadyDeleted" | "effe
 export type UninstallPlanInput = Omit<UninstallPlan, DefaultedPlanKeys> & Partial<Pick<UninstallPlan, DefaultedPlanKeys>>;
 
 export interface IpcCommands {
+  activate_client_portal_action: { args: { client: PortalClient; actionId: string }; result: null };
   cancel_operation: { args: { operationId: string }; result: CancelOutcome };
   check_app_processes: { args: { app: string }; result: ProcessCheckReport };
   collect_diagnostics: { args: Record<string, never>; result: string };
@@ -198,6 +211,7 @@ export interface IpcCommands {
   evaluate_quit_policy: { args: { forceQuit?: boolean | null; confirmClose?: boolean | null }; result: QuitPolicy };
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
+  export_client_portal_package: { args: { client: PortalClient }; result: string };
   get_audit_logs: { args: { privacyMode?: boolean | null }; result: Array<AuditRecord> };
   get_build_flavor: { args: Record<string, never>; result: BuildFlavor };
   get_builtin_pack_summaries: { args: Record<string, never>; result: Array<PackSummary> };
@@ -212,6 +226,7 @@ export interface IpcCommands {
   localize_antigravity: { args: { asarPath: string; locale?: string | null; brandTitleMode?: BrandTitleMode | null; clearCaches?: boolean | null; overridePackDir?: string | null }; result: AntigravityLocalizeResult };
   localize_claude: { args: { asarPath: string; locale?: string | null; overridePackDir?: string | null }; result: ClaudeLocalizeResult };
   localize_codex: { args: { asarPath: string; locale?: string | null; forceLocaleOverride?: boolean | null; patchConfigToml?: boolean | null; overridePackDir?: string | null }; result: CodexLocalizeResult };
+  open_brand_support_link: { args: { id: string }; result: null };
   plan_codex_portable_launch: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };
   preview_connection_import: { args: { importId: string; apiKey?: string | null }; result: SwitchPreview };

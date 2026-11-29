@@ -1,12 +1,13 @@
-export type TabKey = "localize" | "install" | "connect" | "audit";
+export type TabKey = "localize" | "install" | "connect" | "audit" | "portal";
 
 interface WorkbenchNavigationProps {
   tab: TabKey;
   setTab: (tab: TabKey) => void;
   auditCount: number;
+  portalLabel?: string;
 }
 
-export function WorkbenchNavigation({ tab, setTab, auditCount }: WorkbenchNavigationProps) {
+export function WorkbenchNavigation({ tab, setTab, auditCount, portalLabel }: WorkbenchNavigationProps) {
   return (
     <nav className="tabs">
       <button
@@ -33,6 +34,8 @@ export function WorkbenchNavigation({ tab, setTab, auditCount }: WorkbenchNaviga
       >
         ④ 模型核验与审计日志 ({auditCount})
       </button>
+      {portalLabel && <button className={`tab ${tab === "portal" ? "active" : ""}`}
+        onClick={() => setTab("portal")}>{portalLabel}</button>}
     </nav>
   );
 }

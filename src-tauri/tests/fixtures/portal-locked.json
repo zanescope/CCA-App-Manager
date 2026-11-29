@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 2,
+  "flavorId": "locked-deeplink-fixture",
+  "allowCustomEndpoints": false,
+  "alwaysAllowOfficialSubscription": true,
+  "allowedEndpointHosts": [
+    "gateway.example"
+  ],
+  "defaultPresetId": "team-route",
+  "presets": [
+    {
+      "id": "team-route",
+      "name": "Release fixture",
+      "baseUrl": "https://api.example.com/v1",
+      "model": "example-model"
+    }
+  ],
+  "branding": {
+    "appName": "Fixture Studio",
+    "subtitle": "Desktop workflows",
+    "badgeText": "Fixture edition",
+    "footerText": "Fixture workspace",
+    "themeAccent": "#395EA3",
+    "supportLinks": [
+      {
+        "id": "help",
+        "label": "Help",
+        "url": "https://help.example.org/support"
+      }
+    ]
+  },
+  "clientPortal": {
+    "enabled": true,
+    "portalId": "fixture-portal",
+    "displayName": "Fixture Portal",
+    "allowedPortalHosts": [
+      "accounts.example.org"
+    ],
+    "defaultOptIn": true,
+    "allowUserToggle": true,
+    "showOfficialSwitchAction": true,
+    "clients": {
+      "codex": {
+        "enabled": true
+      },
+      "claude": {
+        "enabled": true
+      },
+      "antigravity": {
+        "enabled": true
+      }
+    },
+    "actions": [
+      {
+        "id": "balance",
+        "label": "Account",
+        "kind": "open_url",
+        "url": "https://accounts.example.org/balance"
+      },
+      {
+        "id": "homepage",
+        "label": "Home",
+        "kind": "open_url",
+        "url": "https://accounts.example.org/",
+        "visibleWhen": "key_invalid"
+      },
+      {
+        "id": "switch_official",
+        "label": "切回官方订阅",
+        "kind": "manager_deep_link",
+        "route": "switch-mode"
+      }
+    ]
+  }
+}

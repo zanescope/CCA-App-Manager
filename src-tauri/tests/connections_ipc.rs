@@ -24,6 +24,8 @@ use workbench::{ConnectionError, CredentialVault, SecretBytes};
 
 #[path = "support/connection_import_cases.rs"]
 mod connection_import_cases;
+#[path = "support/portal_cases.rs"]
+mod portal_cases;
 
 const KEY: &str = "fixture-Tab3-private-api-key";
 const OAUTH: &str = "fixture-Tab3-private-oauth";
@@ -73,6 +75,7 @@ struct Fixture {
     home: PathBuf,
     auth: Vec<u8>,
     memory: Arc<Memory>,
+    opened: Arc<Mutex<Vec<String>>>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -90,6 +93,7 @@ impl Fixture {
             home,
             auth,
             memory: Arc::default(),
+            opened: Arc::default(),
         }
     }
     fn open(
@@ -112,6 +116,19 @@ impl Fixture {
         presets: Vec<cca_app_manager_lib::flavor::ConnectionPreset>,
     ) -> (tauri::App<MockRuntime>, tauri::WebviewWindow<MockRuntime>) {
         let flavor_id = if custom { "community" } else { "locked-test" };
+        let mut flavor = BuildFlavor::embedded().clone();
+        flavor.flavor_id = flavor_id.into();
+        flavor.allow_custom_endpoints = custom;
+        flavor.allowed_endpoint_hosts = allowed.iter().map(|h| h.to_string()).collect();
+        flavor.presets = presets;
+        flavor.default_preset_id = None;
+        self.with_flavor(flavor)
+    }
+
+    fn with_flavor(
+        &self,
+        flavor: BuildFlavor,
+    ) -> (tauri::App<MockRuntime>, tauri::WebviewWindow<MockRuntime>) {
         let guard = PathGuard::empty();
         guard.allow_root(&self.home).unwrap();
         let state = AppState {
@@ -119,19 +136,21 @@ impl Fixture {
                 SharedStateRoot::with_base_dir(self.root.join("state")),
                 guard,
                 AuditStore::open(self.root.join("audit.jsonl")),
-                flavor_id,
+                &flavor.flavor_id,
             )
             .with_codex_config_path(self.home.join("config.toml")),
             process_probe: Box::new(Stopped),
         };
-        let mut flavor = BuildFlavor::embedded().clone();
-        flavor.flavor_id = flavor_id.into();
-        flavor.allow_custom_endpoints = custom;
-        flavor.allowed_endpoint_hosts = allowed.iter().map(|h| h.to_string()).collect();
-        flavor.presets = presets;
-        flavor.default_preset_id = None;
+        let opened = self.opened.clone();
+        let desktop = cca_app_manager_lib::portal::PortalDesktop::new(
+            Some(self.root.join("downloads")),
+            move |url| {
+                opened.lock().unwrap().push(url.to_string());
+                Ok(())
+            },
+        );
         let services = ConnectionIpcState::new(flavor, Box::new(Vault(Arc::clone(&self.memory))));
-        let app = configure_with_connections(mock_builder(), state, services)
+        let app = configure_with_connections(mock_builder().manage(desktop), state, services)
             .build(mock_context(noop_assets()))
             .unwrap();
         let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())

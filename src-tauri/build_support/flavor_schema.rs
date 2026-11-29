@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// Public Tab 3 connection settings. Only these fields cross the build and IPC boundaries.
+/// Validated public settings embedded in the desktop binary and returned by get_build_flavor.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildFlavor {
@@ -14,6 +14,8 @@ pub struct BuildFlavor {
     pub default_preset_id: Option<String>,
     #[serde(default)]
     pub presets: Vec<ConnectionPreset>,
+    pub branding: Branding,
+    pub client_portal: Option<ClientPortal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
@@ -28,4 +30,70 @@ pub struct ConnectionPreset {
     pub opus_model: Option<String>,
     pub haiku_model: Option<String>,
     pub subagent_model: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Branding {
+    pub app_name: String,
+    pub subtitle: String,
+    pub badge_text: String,
+    pub footer_text: String,
+    pub theme_accent: Option<String>,
+    pub logo_data_url: Option<String>,
+    pub support_links: Vec<SupportLink>,
+}
+
+impl Default for Branding {
+    fn default() -> Self {
+        Self {
+            app_name: "CCA-App-Manager".into(),
+            subtitle: "Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无遥测上报，所有文件改动均留存 SHA-256 记录）".into(),
+            badge_text: "AGPL-3.0-only · 开源可审计".into(),
+            footer_text: String::new(),
+            theme_accent: None,
+            logo_data_url: None,
+            support_links: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+pub struct SupportLink {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientPortal {
+    pub portal_id: String,
+    pub display_name: String,
+    pub badge_icon_data_url: Option<String>,
+    pub allowed_portal_hosts: Vec<String>,
+    pub default_opt_in: bool,
+    pub clients: PortalClients,
+    pub actions: Vec<PortalAction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+pub struct PortalClients {
+    pub codex: bool,
+    pub claude: bool,
+    pub antigravity: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PortalAction {
+    OpenUrl {
+        id: String,
+        label: String,
+        url: String,
+    },
+    ManagerDeepLink {
+        id: String,
+        label: String,
+    },
 }

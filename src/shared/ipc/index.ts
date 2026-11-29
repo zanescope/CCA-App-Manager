@@ -20,6 +20,7 @@ import type {
   ManagedInstallRecord,
   ModelsCheckReport,
   OperationProgress,
+  PortalClient,
   QuitPolicy,
   RecoveryOutcome,
   TxJournal,
@@ -47,6 +48,18 @@ export function getBuildFlavor() {
 
 type ConnectionClient = IpcCommands["get_connection_status"]["args"]["client"];
 type ConnectionSelection = IpcCommands["preview_connection_switch"]["args"]["selection"];
+
+export async function openBrandSupportLink(id: string): Promise<void> {
+  await invokeCommand("open_brand_support_link", { id });
+}
+
+export async function activateClientPortalAction(client: PortalClient, actionId: string): Promise<void> {
+  await invokeCommand("activate_client_portal_action", { client, actionId });
+}
+
+export function exportClientPortalPackage(client: PortalClient): Promise<string> {
+  return invokeCommand("export_client_portal_package", { client });
+}
 
 export function getPendingConnectionImport() {
   return invokeCommand("get_pending_connection_import");
