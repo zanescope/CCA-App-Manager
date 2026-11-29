@@ -313,17 +313,28 @@ fn exported_sidebar_link(
     } else {
         dir.path().join("view.html")
     };
-    let html = fs::read_to_string(view_path).unwrap();
-    html.split("data-url=\"")
-        .skip(1)
-        .filter_map(|rest| {
-            rest.split_once('"')
-                .map(|(link, _)| link.replace("&amp;", "&"))
-        })
-        .find(|link| {
-            link.starts_with("cca://portal?") && link.ends_with(&format!("&action={action}"))
-        })
-        .expect("exported sidebar action")
+    let html = fs::read_to_string(&view_path).unwrap();
+    let action_suffix = format!("&action={action}");
+    let find_link = |attribute| {
+        html.split(attribute)
+            .skip(1)
+            .filter_map(|rest| {
+                rest.split_once('"')
+                    .map(|(link, _)| link.replace("&amp;", "&"))
+            })
+            .find(|link| link.starts_with("cca://portal?") && link.ends_with(&action_suffix))
+    };
+    if client == "codex" && action == "account_status" {
+        assert!(html.contains("<button type=\"button\" id=\"account-open\">"));
+        assert!(find_link("data-url=\"").is_none());
+        let catalog: Value =
+            serde_json::from_slice(&fs::read(view_path.with_file_name("catalog.json")).unwrap())
+                .unwrap();
+        let fixed_route = catalog["accountStatusUrl"].as_str().unwrap();
+        assert_eq!(find_link("data-manager=\"").as_deref(), Some(fixed_route));
+        return fixed_route.to_owned();
+    }
+    find_link("data-url=\"").expect("exported sidebar action")
 }
 
 #[cfg(cca_client_portal)]

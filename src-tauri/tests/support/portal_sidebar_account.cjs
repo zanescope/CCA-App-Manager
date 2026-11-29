@@ -19,12 +19,16 @@ function view() {
   assert.doesNotMatch(page, /<small>/);
   const manager = page.match(/data-manager="([^"]+)"/)[1].replaceAll('&amp;', '&');
   assert.match(manager, /^cca:\/\/portal\?.*&app=codex&action=account_status$/);
+  assert.match(page, /<button type="button" id="account-open">在管理器查看余额与密钥状态<\/button>/);
+  assert.doesNotMatch(page, /data-url="[^"]*action=account_status/);
   const calls = [], elements = new Map(), events = {}, intervals = new Map();
+  const timeouts = new Map();
   let time = 100, focus = false;
   let forbidAmount = 'startup';
   const parent = { postMessage: message => calls.push(message) };
   const window = { parent, focus() { focus = true; events.focus(); }, addEventListener: (type, cb) => events[type] = cb,
-    setInterval: cb => { intervals.set(1, cb); return 1; }, clearInterval: id => intervals.delete(id) };
+    setInterval: cb => { intervals.set(1, cb); return 1; }, clearInterval: id => intervals.delete(id),
+    setTimeout: cb => { timeouts.set(1, cb); return 1; }, clearTimeout: id => timeouts.delete(id) };
   const document = { visibilityState: 'visible', hasFocus: () => focus, querySelectorAll: () => [],
     addEventListener: (type, cb) => events[type] = cb,
     getElementById(id) {
@@ -51,8 +55,31 @@ function view() {
   });
   const pulse = delay => { time += delay; intervals.get(1)(); return last('privacy'); };
   const initialize = { protocolVersion: '2026-01-26', hostCapabilities: { serverTools: {} } };
+  const open = elements.get('account-open'), notice = elements.get('status');
+  open.click(); assert.equal(calls.length, 1);
   deliver(1, initialize, {}); assert.equal(calls.length, 1);
   deliver(1, initialize); assert.equal(intervals.size, 0);
+  const checkNavigation = () => {
+    const req = calls.at(-1);
+    assert.equal(req.method, 'tools/call');
+    assert.deepEqual(JSON.parse(JSON.stringify(req.params)), { name: 'open_codex_status_page', arguments: {} });
+    return req.id;
+  };
+  // Account navigation works even when the host ignores custom-scheme ui/open-link.
+  open.click();
+  const firstOpen = checkNavigation();
+  open.click(); assert.equal(checkNavigation(), firstOpen);
+  const sent = calls.length;
+  deliver(firstOpen, { isError: true });
+  assert.match(notice.textContent, /未能打开/);
+  assert.equal(calls.length, sent);
+  open.click();
+  const timedOut = checkNavigation();
+  timeouts.get(1)();
+  deliver(timedOut, { _meta: { 'cca/statusPage': 'dispatched' } });
+  assert.match(notice.textContent, /尚未收到/);
+  open.click(); deliver(checkNavigation(), { _meta: { 'cca/statusPage': 'dispatched' } });
+  assert.match(notice.textContent, /已请求打开/);
   const focusButton = elements.get('account-focus');
   assert.equal(focusButton.hidden, false); focusButton.click(); assert.equal(focusButton.hidden, true);
   reply(last('privacy'), { hidden: true }); reply(last('read'), live);
@@ -69,10 +96,10 @@ function view() {
   reply(last('privacy'), { hidden: false });
   assert.match(output.textContent, /73.25.*余额偏低/); assert.equal(button.hidden, true);
   refresh.click(); reply(last('refresh'), invalid); assert.equal(button.hidden, false);
-  button.click(); assert.equal(calls.at(-1).params.url, manager);
+  button.click(); deliver(checkNavigation(), { _meta: { 'cca/statusPage': 'dispatched' } });
   reply(pulse(1000), { hidden: true }); assert.equal(button.hidden, true);
   reply(last('read'), { ...invalid, hidden: true }); assert.equal(button.hidden, false);
-  button.click(); assert.equal(calls.at(-1).params.url, manager);
+  button.click(); deliver(checkNavigation(), { _meta: { 'cca/statusPage': 'dispatched' } });
   refresh.click(); reply(last('refresh'), { ...live, hidden: true }); assert.match(output.textContent, /已隐藏/);
   assert.doesNotMatch(output.textContent, /73|偏低/); assert.equal(button.hidden, true);
   reply(pulse(1000), { hidden: false }); reply(last('read'), { ...direct, mode: 'official' });
@@ -128,6 +155,11 @@ function view() {
   reply(pulse(1000), { hidden: false }, 'manager C'); reply(last('read'), confirmed, 'manager C');
   forbidAmount = ''; reply(last('privacy'), { hidden: false }, 'manager C');
   assert.match(output.textContent, /98.50/);
+  deliver(pulse(1000), { _meta: { [key]: { hidden: false }, 'cca/portalSession': 'manager C',
+    'cca/statusPageViaTool': false } });
+  open.click(); assert.equal(calls.at(-1).method, 'ui/open-link');
+  assert.equal(calls.at(-1).params.url, manager);
+  deliver(calls.at(-1).id, {});
   document.visibilityState = 'hidden'; events.visibilitychange(); assert.equal(intervals.size, 0);
   const claudeView = fs.readFileSync(join(claude, 'view.html'), 'utf8');
   assert.match(claudeView, /app=claude&amp;action=account_status/);
@@ -192,7 +224,10 @@ async function stdio() {
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(address, resolve));
   if (unix) fs.chmodSync(address, 0o600);
-  const child = spawn(process.execPath, [join(codex, 'stdio.cjs')], {
+  const receipt = join(home, 'status-page-dispatch.txt');
+  const entryArgs = unix ? [join(codex, 'stdio.cjs')] :
+    [join(__dirname, 'portal_status_page_tool.cjs'), codex, 'signed-pipe-stdio', receipt];
+  const child = spawn(process.execPath, entryArgs, {
     env: { ...process.env, HOME: home, USERPROFILE: home }, stdio: ['pipe', 'pipe', 'pipe'] });
   const waitExit = once(child, 'exit'), pending = new Map();
   let seq = 0, stderr = '';
@@ -225,7 +260,25 @@ async function stdio() {
   }
   try {
     const listing = (await rpc('tools/list')).result.tools;
-    assert.equal(listing.length, 2); assert.deepEqual(listing[1]._meta.ui, { visibility: ['app'] });
+    if (!unix) {
+      const open = () => rpc('tools/call', {name: 'open_codex_status_page', arguments: {}});
+      const start = operations.length;
+      peerReply = { hidden: true };
+      tamper = true;
+      const rejected = await open();
+      assert.equal(rejected.result.isError, true);
+      assert.equal(rejected.result._meta['cca/statusPage'], 'unavailable');
+      assert.equal(fs.existsSync(receipt), false);
+      tamper = false;
+      const [opened, duplicate] = await Promise.all([open(), open()]);
+      assert.equal(opened.result._meta['cca/statusPage'], 'dispatched');
+      assert.equal(opened.result.isError, undefined);
+      assert.equal(duplicate.result._meta['cca/statusPage'], 'busy');
+      assert.deepEqual(operations.slice(start), ['PRIVACY', 'PRIVACY']);
+      assert.equal(fs.readFileSync(receipt, 'utf8'), 'dispatched\n');
+      peerReply = live;
+    }
+    assert.equal(listing.length, unix ? 2 : 3); assert.deepEqual(listing[1]._meta.ui, { visibility: ['app'] });
     assert.equal(listing[1].name, 'read_account_status');
     assert.deepEqual(await read('read'), live);
     assert.equal(operations.at(-1), 'READ');

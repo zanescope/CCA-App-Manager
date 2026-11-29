@@ -194,6 +194,62 @@ fn account_tool_and_privacy_lifecycle_are_local_to_the_enabled_codex_sidebar() {
 }
 
 #[test]
+#[cfg(windows)]
+#[ignore = "runs separately in Windows CI with headless Edge"]
+fn codex_sidebar_pointer_keeps_its_target_across_focus_and_account_replies() {
+    let mut flavor = flavor();
+    flavor.client_portal.as_mut().unwrap().status_enabled = true;
+    let pkg = export(&flavor, PortalClient::Codex).unwrap();
+    let tmp = tempdir().unwrap();
+    extract_zip_bytes_safely(&pkg.bytes, tmp.path(), ExtractLimits::default()).unwrap();
+    let market = json_file(&tmp.path().join(".agents/plugins/marketplace.json"));
+    let view = tmp
+        .path()
+        .join(market["plugins"][0]["source"]["path"].as_str().unwrap())
+        .join("server/view.html");
+    let runner =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/test-antigravity-dom-edge.mjs");
+    let output = Command::new("node")
+        .arg(runner)
+        .arg("--sidebar-view")
+        .arg(view)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn local_status_navigation_dispatches_only_the_paired_packages_fixed_action() {
+    let mut flavor = flavor();
+    flavor.client_portal.as_mut().unwrap().status_enabled = true;
+    let pkg = export(&flavor, PortalClient::Codex).unwrap();
+    let tmp = tempdir().unwrap();
+    extract_zip_bytes_safely(&pkg.bytes, tmp.path(), ExtractLimits::default()).unwrap();
+    let market = json_file(&tmp.path().join(".agents/plugins/marketplace.json"));
+    let server = tmp
+        .path()
+        .join(market["plugins"][0]["source"]["path"].as_str().unwrap())
+        .join("server");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/portal_status_page_tool.cjs");
+    let out = Command::new("node")
+        .arg(script)
+        .arg(server)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn community_and_disabled_clients_have_no_sidebar_package() {
     let mut flavor = flavor();
     assert!(export(&flavor, PortalClient::Antigravity).is_err());

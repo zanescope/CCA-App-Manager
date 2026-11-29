@@ -168,4 +168,11 @@ async function read(id, operation) {
   } catch { return null; }
   finally { active[slot] = false; }
 }
-module.exports = { tool, intent, read };
+// A click requires a fresh signed round trip, independent of the visible panel's
+// periodic heartbeat. Neither request reads provider credentials.
+async function hasLiveManager(id) {
+  const peer = await rendezvous(id);
+  if (!peer) return false;
+  return (await query(peer, 'privacy')) !== null;
+}
+module.exports = { tool, intent, read, hasLiveManager };

@@ -3,7 +3,7 @@
 use super::*;
 
 // Codex stores installed plugins by manifest version. Bump when its bundled reader or UI changes.
-pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.1";
+pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.3";
 
 pub(crate) fn export(
     flavor: &BuildFlavor,
@@ -38,11 +38,15 @@ pub(crate) fn export(
                     include_bytes!("sidebar/account.cjs").to_vec(),
                 );
                 files.insert(
+                    format!("{root}/server/status-page.cjs"),
+                    include_bytes!("sidebar/status-page.cjs").to_vec(),
+                );
+                files.insert(
                     format!("{root}/server/locator-acl.ps1"),
                     include_bytes!("sidebar/locator-acl.ps1").to_vec(),
                 );
             }
-            let readme = format!("解压后在此目录运行 `codex plugin marketplace add .`。在 Codex 桌面版的插件目录中选择并安装 {name}。本地 MCP 服务需要 Node.js。打开侧栏的服务入口，在目录中选择链接。切回官方会打开管理器预览，提交前需要再次确认。\n\n在已安装插件中卸载，然后运行 `codex plugin marketplace remove {name}`。原有静态入口可单独保留。\n");
+            let readme = format!("解压后在此目录运行 `codex plugin marketplace add .`。在 Codex 桌面版的插件目录中选择并安装 {name}。本地 MCP 服务需要 Node.js。打开侧栏的服务入口，在目录中选择链接。如需切回官方订阅，可在管理器的「接口配置」页预览变更并确认。\n\n在已安装插件中卸载，然后运行 `codex plugin marketplace remove {name}`。原有静态入口可单独保留。\n");
             files.insert("README.md".into(), readme.into_bytes());
             (files, name, format!("{root}/server/"), "codex.zip", "codex")
         }
@@ -69,8 +73,9 @@ pub(crate) fn export(
     let mut catalog = json!({
         "name": name, "title": portal.display_name, "client": host, "version": version
     });
-    if account.is_some() {
+    if let Some(url) = &account {
         catalog["bridgeId"] = json!(package_name(flavor, &portal.portal_id));
+        catalog["accountStatusUrl"] = json!(url);
     }
     put_json(&mut files, &format!("{server_dir}catalog.json"), &catalog);
     files.insert(
@@ -96,6 +101,12 @@ fn page(title: &str, links: &[(&str, String)], account_link: Option<&str>) -> St
     let buttons = links
         .iter()
         .map(|(label, url)| {
+            if account_link == Some(url.as_str()) {
+                return format!(
+                    "<li><button type=\"button\" id=\"account-open\">{}</button></li>",
+                    html(label)
+                );
+            }
             let url = html(url);
             let details = if account_link.is_none() {
                 format!("<small>{url}</small>")
@@ -115,9 +126,10 @@ fn page(title: &str, links: &[(&str, String)], account_link: Option<&str>) -> St
     let panel = account_link.map_or_else(String::new, |link| {
         include_str!("sidebar/account-panel.html").replace("<!--manager-->", &html(link))
     });
-    let body = body.replace("<!--account-->", &panel);
     let script = account_link.map_or("null", |_| include_str!("sidebar/account-view.js"));
-    let tail = tail.replace("/*account-view*/null", script);
+    let tail = tail
+        .replace("<!--account-->", &panel)
+        .replace("/*account-view*/null", script);
     format!("{head}{}{body}{buttons}{tail}", html(title))
 }
 

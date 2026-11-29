@@ -27,12 +27,22 @@ const resourceMeta = { ui: { csp: { connectDomains: [], resourceDomains: [] } } 
 const invalidParams = { error: { code: -32602, message: 'Invalid parameters' } };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-function serve(method, params, account) {
+function serve(method, params, account, statusPage) {
   switch (method) {
-    case 'tools/list': return params.cursor == null ? { result: { tools: account ? [tool, account.tool] : [tool] } } : invalidParams;
+    case 'tools/list': {
+      if (params.cursor != null) return invalidParams;
+      const tools = [tool];
+      if (account) tools.push(account.tool);
+      if (statusPage) tools.push(statusPage.tool);
+      return { result: { tools } };
+    }
     case 'tools/call':
       if (account && params.name === account.tool.name) {
         return account.intent(params.arguments) ? { result: { content: [] } } : invalidParams;
+      }
+      if (statusPage && params.name === statusPage.tool.name) {
+        return params.arguments === undefined || (object(params.arguments) && Object.keys(params.arguments).length === 0)
+          ? { result: { content: [] } } : invalidParams;
       }
       if (params.name !== tool.name || (params.arguments !== undefined &&
         (!object(params.arguments) || Object.keys(params.arguments).length))) return invalidParams;
@@ -46,7 +56,7 @@ function serve(method, params, account) {
   }
 }
 
-function createSession(negotiatedVersion, account) {
+function createSession(negotiatedVersion, account, statusPage) {
   let phase = LEGACY.includes(negotiatedVersion) ? 'ready' : 'new';
   return request => {
     if (!object(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
@@ -68,7 +78,7 @@ function createSession(negotiatedVersion, account) {
         data: { supported: SUPPORTED_VERSIONS, requested } } };
       if (!object(params._meta['io.modelcontextprotocol/clientCapabilities'])) return { ...envelope, ...invalidParams };
       const reply = method === 'server/discover'
-        ? { result: { supportedVersions: SUPPORTED_VERSIONS, capabilities } } : serve(method, params, account);
+        ? { result: { supportedVersions: SUPPORTED_VERSIONS, capabilities } } : serve(method, params, account, statusPage);
       if (reply.result) {
         reply.result.resultType = 'complete';
         reply.result._meta = { 'io.modelcontextprotocol/serverInfo': serverInfo };
@@ -90,7 +100,7 @@ function createSession(negotiatedVersion, account) {
     }
     if (method === 'ping') return { ...envelope, result: {} };
     if (phase !== 'ready') return { ...envelope, error: { code: -32600, message: 'Not initialized' } };
-    return { ...envelope, ...serve(method, params, account) };
+    return { ...envelope, ...serve(method, params, account, statusPage) };
   };
 }
 

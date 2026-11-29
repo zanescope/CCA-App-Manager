@@ -44,4 +44,7 @@ jobs:
       - name: Test Antigravity DOM in headless Edge
         if: runner.os == 'Windows'
         run: npm run test:dom-edge
+      - name: Test exported Codex sidebar pointer navigation in headless Edge
+        if: runner.os == 'Windows'
+        run: cargo test -p cca-app-manager --lib codex_sidebar_pointer_keeps_its_target -- --ignored
       - run: cargo check --workspace

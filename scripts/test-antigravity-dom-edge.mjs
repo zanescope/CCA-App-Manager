@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { testSidebarStatusPointer } from "./test-sidebar-status-pointer.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -94,7 +95,8 @@ async function waitForCondition(fn, { timeoutMs = 4000, intervalMs = 50, label =
 
 async function main() {
   const browserBin = findBrowserBinary();
-  const runtime = loadProductionRuntime();
+  const sidebarArg = process.argv.indexOf("--sidebar-view");
+  const runtime = sidebarArg === -1 ? loadProductionRuntime() : null;
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-ag-dom-edge-"));
 
   const browser = spawn(
@@ -175,6 +177,16 @@ async function main() {
         throw new Error(`Runtime.evaluate exception: ${JSON.stringify(res.exceptionDetails)}`);
       }
       return res.result?.value;
+    }
+
+    if (sidebarArg !== -1) {
+      await send("Page.bringToFront", {}, sessionId);
+      await send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
+      await testSidebarStatusPointer({
+        view: fs.readFileSync(process.argv[sidebarArg + 1], "utf8"),
+        ev, waitForCondition, send: (method, params) => send(method, params, sessionId),
+      });
+      return;
     }
 
     // 1. Seed initial UI + early open ShadowRoot + literal $& + 260-level deep user message
