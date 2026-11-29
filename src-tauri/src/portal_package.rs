@@ -70,7 +70,7 @@ fn public_links(
     Ok(links)
 }
 
-fn package_name(flavor: &BuildFlavor, portal_id: &str) -> String {
+pub(crate) fn package_name(flavor: &BuildFlavor, portal_id: &str) -> String {
     let identity = workbench::sha256_hex(format!("{}\0{}", flavor.flavor_id, portal_id).as_bytes());
     format!("cca-portal-{}", &identity[..24])
 }

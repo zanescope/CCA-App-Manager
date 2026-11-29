@@ -448,6 +448,47 @@ test("a requested native menu can be exported independently of a sidebar", async
 });
 
 const monitoredPortal = { ...portal, statusEnabled: true };
+
+test("only the enabled local Codex sidebar receives the manager privacy setting in order", async () => {
+  const pending = Promise.withResolvers();
+  ipc.setPortalSidebarPrivacy.mockReturnValueOnce(pending.promise).mockResolvedValue();
+  ipc.getBuildFlavor.mockResolvedValue({
+    ...locked, clientPortal: { ...monitoredPortal, presentations: { codex: "sidebar" } },
+  });
+  await render();
+  expect(ipc.setPortalSidebarPrivacy.mock.calls).toEqual([[false]]);
+  await click("隐私模式：已关闭");
+  expect(button("隐私模式：已开启")).toBeTruthy();
+  expect(ipc.setPortalSidebarPrivacy.mock.calls).toEqual([[false]]);
+  await act(async () => pending.resolve());
+  expect(ipc.setPortalSidebarPrivacy.mock.calls).toEqual([[false], [true]]);
+});
+
+test("a failed sidebar privacy sync retries without rendering the native error", async () => {
+  vi.useFakeTimers();
+  try {
+    ipc.getBuildFlavor.mockResolvedValue({
+      ...locked, clientPortal: { ...monitoredPortal, presentations: { codex: "sidebar" } },
+    });
+    ipc.setPortalSidebarPrivacy.mockResolvedValueOnce().mockRejectedValueOnce(new Error(apiKey)).mockResolvedValue();
+    await render();
+    await click("隐私模式：已关闭");
+    expect(element.textContent).toContain("Codex 侧栏尚未同步隐私设置");
+    expect(element.textContent).not.toContain(apiKey);
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(ipc.setPortalSidebarPrivacy.mock.calls).toEqual([[false], [true], [true]]);
+    expect(element.textContent).not.toContain("尚未同步");
+  } finally { vi.useRealTimers(); }
+});
+
+test("a remote Claude sidebar alone never publishes manager privacy state", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({
+    ...locked, clientPortal: { ...monitoredPortal, presentations: { claude: "sidebar" } },
+  });
+  await render();
+  await click("隐私模式：已关闭");
+  expect(ipc.setPortalSidebarPrivacy).not.toHaveBeenCalled();
+});
 const directStatus = { mode: "direct", balanceCny: null, lowBalance: false, homepageLabel: null };
 const invalidStatus = { ...directStatus, mode: "invalidKey", homepageLabel: "访问官网首页" };
 const portalStatus = () => element.querySelector('[aria-label="服务商状态"]');

@@ -62,6 +62,10 @@ export function getClientPortalStatus(client: PortalClient, refresh: boolean) {
   return invokeCommand("get_client_portal_status", { client, refresh });
 }
 
+export async function setPortalSidebarPrivacy(privacyMode: boolean): Promise<void> {
+  await invokeCommand("set_portal_sidebar_privacy", { privacyMode });
+}
+
 export function exportClientPortalPackage(client: PortalClient, presentation?: PortalPresentation): Promise<string> {
   return invokeCommand("export_client_portal_package", { client, presentation });
 }

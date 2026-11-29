@@ -27,10 +27,13 @@ const resourceMeta = { ui: { csp: { connectDomains: [], resourceDomains: [] } } 
 const invalidParams = { error: { code: -32602, message: 'Invalid parameters' } };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-function serve(method, params) {
+function serve(method, params, account) {
   switch (method) {
-    case 'tools/list': return params.cursor == null ? { result: { tools: [tool] } } : invalidParams;
+    case 'tools/list': return params.cursor == null ? { result: { tools: account ? [tool, account.tool] : [tool] } } : invalidParams;
     case 'tools/call':
+      if (account && params.name === account.tool.name) {
+        return account.intent(params.arguments) ? { result: { content: [] } } : invalidParams;
+      }
       if (params.name !== tool.name || (params.arguments !== undefined &&
         (!object(params.arguments) || Object.keys(params.arguments).length))) return invalidParams;
       return { result: { content: [{ type: 'text', text: '已打开服务目录。请选择链接。' }] } };
@@ -43,7 +46,7 @@ function serve(method, params) {
   }
 }
 
-function createSession(negotiatedVersion) {
+function createSession(negotiatedVersion, account) {
   let phase = LEGACY.includes(negotiatedVersion) ? 'ready' : 'new';
   return request => {
     if (!object(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
@@ -65,7 +68,7 @@ function createSession(negotiatedVersion) {
         data: { supported: SUPPORTED_VERSIONS, requested } } };
       if (!object(params._meta['io.modelcontextprotocol/clientCapabilities'])) return { ...envelope, ...invalidParams };
       const reply = method === 'server/discover'
-        ? { result: { supportedVersions: SUPPORTED_VERSIONS, capabilities } } : serve(method, params);
+        ? { result: { supportedVersions: SUPPORTED_VERSIONS, capabilities } } : serve(method, params, account);
       if (reply.result) {
         reply.result.resultType = 'complete';
         reply.result._meta = { 'io.modelcontextprotocol/serverInfo': serverInfo };
@@ -87,7 +90,7 @@ function createSession(negotiatedVersion) {
     }
     if (method === 'ping') return { ...envelope, result: {} };
     if (phase !== 'ready') return { ...envelope, error: { code: -32600, message: 'Not initialized' } };
-    return { ...envelope, ...serve(method, params) };
+    return { ...envelope, ...serve(method, params, account) };
   };
 }
 

@@ -601,17 +601,16 @@ pub fn open_brand_support_link(
     desktop.open_website(&portal::support_url(&connections.flavor, &id)?)
 }
 
-async fn read_portal_account<R: tauri::Runtime>(
+pub(crate) async fn read_portal_account<R: tauri::Runtime>(
     client: PortalClient,
     intent: Read,
-    webview: &tauri::Webview<R>,
+    app: &tauri::AppHandle<R>,
     connections: &ConnectionIpcState,
 ) -> IpcResult<PortalAccountStatus> {
     use tauri::Manager;
     portal::enabled_portal(&connections.flavor, client)
         .filter(|p| p.status_enabled)
         .ok_or_else(portal::unavailable)?;
-    let app = webview.app_handle();
     Ok(connections
         .account
         .read(client, intent, || {
@@ -647,6 +646,15 @@ async fn read_portal_account<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+pub fn set_portal_sidebar_privacy(
+    privacy_mode: bool,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<()> {
+    connections.account.set_sidebar_privacy(privacy_mode);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn get_client_portal_status<R: tauri::Runtime>(
     client: PortalClient,
     refresh: bool,
@@ -658,7 +666,8 @@ pub async fn get_client_portal_status<R: tauri::Runtime>(
     } else {
         Read::Automatic
     };
-    read_portal_account(client, intent, &webview, &connections).await
+    use tauri::Manager;
+    read_portal_account(client, intent, webview.app_handle(), &connections).await
 }
 
 #[tauri::command]
@@ -677,7 +686,8 @@ pub async fn activate_client_portal_action<R: tauri::Runtime>(
             .homepage
             .as_ref()
             .ok_or_else(portal::unavailable)?;
-        let status = read_portal_account(client, Read::Cached, &webview, &connections).await?;
+        let status =
+            read_portal_account(client, Read::Cached, webview.app_handle(), &connections).await?;
         if status.mode != PortalAccountMode::InvalidKey {
             return Err(portal::unavailable());
         }

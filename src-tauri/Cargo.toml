@@ -35,7 +35,9 @@ tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true
 ts-rs.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+ring = "0.17"
+hex = "0.4"
 zeroize = { version = "1", features = ["serde"] }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
@@ -54,7 +56,10 @@ installer = { path = "../crates/engines/installer" }
 tauri = { version = "2", features = ["test"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [[test]]
 name = "desktop_protocol_delivery"

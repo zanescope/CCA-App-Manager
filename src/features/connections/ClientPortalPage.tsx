@@ -104,6 +104,9 @@ export function ClientPortalPage({ portal, available, initialClient, privacyMode
         </select>
       </div>}
       <p>{selected.install}</p>
+      {presentation === "sidebar" && portal.statusEnabled && <p>{client === "codex"
+        ? "保持本发行版管理器运行，在 Codex 侧栏打开插件即可查看本机余额与密钥状态。隐私模式会隐藏余额。"
+        : "在侧栏选择「在管理器查看余额与密钥状态」，即可查看这台设备上的 Claude 线路。"}</p>}
       {notices.length > 0 && <p>{notices.join("")}</p>}
       <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(save)}>
         保存入口安装包

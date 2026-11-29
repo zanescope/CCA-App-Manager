@@ -14,6 +14,7 @@ import { maskSensitive } from "../shared/privacy";
 import type { PendingConnectionImport, PortalClient } from "../shared/ipc";
 import { useWorkbench } from "./useWorkbench";
 import { useConnectionImport } from "./useConnectionImport";
+import { useSidebarPrivacy } from "./useSidebarPrivacy";
 import { WorkbenchHeader } from "./WorkbenchHeader";
 import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
 
@@ -64,6 +65,10 @@ function Workbench() {
     setTab(next);
   }
   const [privacyMode, setPrivacyMode] = useState(false);
+  const sidebarPrivacyFailed = useSidebarPrivacy(
+    Boolean(portal?.statusEnabled && portal.clients.codex && portal.presentations?.codex === "sidebar"),
+    privacyMode,
+  );
   const { notifications, dismissNotice, audit, lifecycle, localization, verification } = useWorkbench(privacyMode);
   const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
 
@@ -76,6 +81,9 @@ function Workbench() {
         onRescan={() => lifecycle.refreshAll(true)}
       />
       <WorkbenchNavigation tab={tab} setTab={navigate} auditCount={audit.auditLogs.length} portalLabel={portalClients.length ? portal?.displayName : undefined} />
+      {sidebarPrivacyFailed && <p className="banner" data-level="warning" role="alert">
+        Codex 侧栏尚未同步隐私设置，正在重试。
+      </p>}
 
       <OperationProgressBar />
       <ConfigHealthBanner

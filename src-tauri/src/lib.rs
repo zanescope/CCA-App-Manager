@@ -10,6 +10,8 @@ pub mod portal_account;
 #[cfg(any(cca_client_portal, test))]
 mod portal_package;
 mod protocol_activation;
+#[cfg(any(cca_client_portal, test))]
+mod sidebar_bridge;
 pub use protocol_activation::with_desktop_protocol;
 pub use workbench::{
     audit_store, coordinator, path_guard, process_guard, read_current_locale_override, AuditRecord,
@@ -130,6 +132,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::open_brand_support_link,
             commands::activate_client_portal_action,
             commands::get_client_portal_status,
+            commands::set_portal_sidebar_privacy,
             commands::export_client_portal_package,
             commands::get_connection_status,
             commands::preview_connection_switch,
@@ -149,10 +152,37 @@ pub fn run() {
     let state = AppState::production().expect("unable to locate persistent CCA state directories");
     let connections = connections::ConnectionIpcState::production();
     let builder = with_desktop_protocol(tauri::Builder::default(), &connections);
+    #[cfg(cca_client_portal)]
+    let builder = builder.on_page_load(|view, payload| {
+        if view.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
+            view.state::<connections::ConnectionIpcState>()
+                .account
+                .set_sidebar_privacy(true);
+        }
+    });
     let app = configure_with_connections(builder, state, connections)
         .build(tauri::generate_context!())
         .expect("error while building CCA-App-Manager");
-    app.run(|app_handle, event| {
+    #[cfg(cca_client_portal)]
+    let mut sidebar = sidebar_bridge::start(app.handle());
+    app.run(move |app_handle, event| {
+        #[cfg(cca_client_portal)]
+        match &event {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } if label == "main" => {
+                app_handle
+                    .state::<connections::ConnectionIpcState>()
+                    .account
+                    .set_sidebar_privacy(true);
+            }
+            tauri::RunEvent::Exit => {
+                sidebar.take();
+            }
+            _ => {}
+        }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Opened { ref urls } = event {
             protocol_activation::opened(app_handle, urls);

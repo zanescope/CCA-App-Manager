@@ -137,11 +137,55 @@ fn labels_remain_html_text_and_cannot_create_controls_or_replace_template_slots(
             "</button><script>'\"&",
             "https://service.example/?a=1&b=2".into(),
         )],
+        None,
     );
     assert!(rendered.contains("&lt;i&gt; &lt;!--links--&gt;"));
     assert!(rendered.contains("&lt;/button&gt;&lt;script&gt;&#39;&quot;&amp;"));
     assert_eq!(rendered.matches("<button ").count(), 1);
     assert_eq!(rendered.matches("<script>").count(), 1);
+}
+
+#[test]
+fn account_tool_and_privacy_lifecycle_are_local_to_the_enabled_codex_sidebar() {
+    let mut flavor = flavor();
+    flavor.client_portal.as_mut().unwrap().status_enabled = true;
+    let tmp = tempdir().unwrap();
+    let mut servers = Vec::new();
+    for client in [PortalClient::Codex, PortalClient::Claude] {
+        let pkg = export(&flavor, client).unwrap();
+        let root = tmp.path().join(&pkg.filename);
+        extract_zip_bytes_safely(&pkg.bytes, &root, ExtractLimits::default()).unwrap();
+        assert_public_files(&root);
+        let server = if client == PortalClient::Codex {
+            let market = json_file(&root.join(".agents/plugins/marketplace.json"));
+            root.join(market["plugins"][0]["source"]["path"].as_str().unwrap())
+                .join("server")
+        } else {
+            root
+        };
+        assert_eq!(
+            server.join("account.cjs").exists(),
+            client == PortalClient::Codex
+        );
+        assert_eq!(
+            json_file(&server.join("catalog.json"))["bridgeId"].is_string(),
+            client == PortalClient::Codex
+        );
+        servers.push(server);
+    }
+    let test =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/portal_sidebar_account.cjs");
+    let output = Command::new("node")
+        .arg(test)
+        .args(servers)
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

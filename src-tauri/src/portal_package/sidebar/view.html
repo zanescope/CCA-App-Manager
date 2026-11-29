@@ -13,6 +13,7 @@
   small { display: block; margin-top: .35rem; overflow-wrap: anywhere; }
 </style>
 <h1><!--title--></h1>
+<!--account-->
 <ul><!--links--></ul>
 <p id="status" role="status"></p>
 <script>
@@ -25,16 +26,19 @@
     window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
   }
   function explain() {
-    status.textContent = '若宿主未打开链接，可复制显示的公开地址。切回官方请在管理器的「接口配置」页预览并确认。';
+    status.textContent = '请在管理器中查看服务入口。切回官方请在「接口配置」页预览并确认。';
   }
+  const accountView = /*account-view*/null;
   window.addEventListener('message', event => {
     const message = event.data;
     if (event.source !== window.parent || !message || message.jsonrpc !== '2.0') return;
     if (message.id === 1 && !ready && message.result?.protocolVersion === '2026-01-26') {
       ready = true;
       post({ method: 'ui/notifications/initialized', params: {} });
+      accountView?.initialize(message.result.hostCapabilities);
       return;
     }
+    if (accountView?.receive(message)) return;
     if (pending.delete(message.id) && (message.error || message.result?.isError)) explain();
   });
   for (const button of buttons) {
