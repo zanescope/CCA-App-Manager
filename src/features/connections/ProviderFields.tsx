@@ -26,6 +26,14 @@ type Props = {
   disabled: boolean;
 };
 
+export function ApiKeyField({ password, onKeyInput, disabled }: Pick<Props, "password" | "onKeyInput"> & { disabled?: boolean }) {
+  return <div className="field">
+    <label htmlFor="connection-api-key">API 密钥</label>
+    <input id="connection-api-key" ref={password} type="password" autoComplete="new-password"
+      spellCheck={false} autoCapitalize="none" disabled={disabled} onInput={onKeyInput} />
+  </div>;
+}
+
 export function ProviderFields({ client, flavor, presetId, onPreset, route, onField, password, onKeyInput, privacyMode, disabled }: Props) {
   const preset = flavor.presets.find((p) => p.id === presetId);
   const groups = new Map<string, Flavor["presets"]>();
@@ -75,10 +83,6 @@ export function ProviderFields({ client, flavor, presetId, onPreset, route, onFi
           </div>)}</div>
       </details>}
     </>}
-    <div className="field">
-      <label htmlFor="connection-api-key">API 密钥</label>
-      <input id="connection-api-key" ref={password} type="password" autoComplete="new-password"
-        spellCheck={false} autoCapitalize="none" onInput={onKeyInput} />
-    </div>
+    <ApiKeyField password={password} onKeyInput={onKeyInput} />
   </fieldset>;
 }

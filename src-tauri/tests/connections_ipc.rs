@@ -22,6 +22,9 @@ use tauri::test::{
 use tauri::webview::InvokeRequest;
 use workbench::{ConnectionError, CredentialVault, SecretBytes};
 
+#[path = "support/connection_import_cases.rs"]
+mod connection_import_cases;
+
 const KEY: &str = "fixture-Tab3-private-api-key";
 const OAUTH: &str = "fixture-Tab3-private-oauth";
 const CONFIG: &str = "# preserve comments\r\nmodel = 'subscription-model'\r\n";
@@ -100,6 +103,14 @@ impl Fixture {
         allowed: &[&str],
         custom: bool,
     ) -> (tauri::App<MockRuntime>, tauri::WebviewWindow<MockRuntime>) {
+        self.open_with_presets(allowed, custom, Vec::new())
+    }
+    fn open_with_presets(
+        &self,
+        allowed: &[&str],
+        custom: bool,
+        presets: Vec<cca_app_manager_lib::flavor::ConnectionPreset>,
+    ) -> (tauri::App<MockRuntime>, tauri::WebviewWindow<MockRuntime>) {
         let flavor_id = if custom { "community" } else { "locked-test" };
         let guard = PathGuard::empty();
         guard.allow_root(&self.home).unwrap();
@@ -117,7 +128,7 @@ impl Fixture {
         flavor.flavor_id = flavor_id.into();
         flavor.allow_custom_endpoints = custom;
         flavor.allowed_endpoint_hosts = allowed.iter().map(|h| h.to_string()).collect();
-        flavor.presets.clear();
+        flavor.presets = presets;
         flavor.default_preset_id = None;
         let services = ConnectionIpcState::new(flavor, Box::new(Vault(Arc::clone(&self.memory))));
         let app = configure_with_connections(mock_builder(), state, services)

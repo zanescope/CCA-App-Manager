@@ -2,17 +2,24 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import {
   confirmConnectionSwitch, discardConnectionPreview, getBuildFlavor, getConnectionStatus, isTauriRuntime,
-  previewConnectionSwitch, recoverConnectionSwitch,
+  previewConnectionImport, previewConnectionSwitch, recoverConnectionSwitch, type PendingConnectionImport,
 } from "../../shared/ipc";
-import { blankRoute, ProviderFields, type Client, type Flavor, type RouteFields, type Selection } from "./ProviderFields";
+import { ApiKeyField, blankRoute, ProviderFields, type Client, type Flavor, type RouteFields, type Selection } from "./ProviderFields";
 import "./connections.css";
 
 type Status = Awaited<ReturnType<typeof getConnectionStatus>>;
 type Preview = Awaited<ReturnType<typeof previewConnectionSwitch>>;
-type PageProps = { privacyMode: boolean; onApplied?: () => void };
+type PageProps = {
+  privacyMode: boolean;
+  onApplied?: () => void;
+  pendingImport?: PendingConnectionImport | null;
+  onDismissImport?: (id: string) => void;
+  onBeginImportConfirm?: (id: string) => void;
+};
 type Notice = { text: string; error?: boolean };
 const clientNames: Record<Client, string> = { codex: "Codex Desktop / CLI", "claude-code": "Claude Code", "claude-desktop": "Claude Desktop" };
 const slotNames = { Official: "官方订阅", Provider: "第三方 API" };
+const importTargets = { official: "官方订阅", savedProvider: "已保存的 API 线路", provider: "服务商 API" };
 const actions = { Create: "新建", Update: "修改", Remove: "删除" };
 const switchCompleted = "cca:connection-switch-completed";
 
@@ -52,14 +59,16 @@ function release(ticket: string | null) {
 }
 
 export function ConnectionsPage(props: PageProps) {
-  return isTauriRuntime() ? <DesktopConnectionsPage {...props} /> : <section className="card connection-layout">
-    <h2 className="card-title">客户端连接</h2>
-    <p className="brand-sub">请在 CCA-App-Manager 桌面应用中打开此页，以预览、切换或恢复本机连接。</p>
+  return <section className="card connection-layout">
+    <header className="card-header"><h2 className="card-title">客户端连接</h2></header>
+    {isTauriRuntime() ? <DesktopConnectionsPage {...props} /> :
+      <p className="brand-sub">请在 CCA-App-Manager 桌面应用中打开此页，以预览、切换或恢复本机连接。</p>}
   </section>;
 }
 
-function DesktopConnectionsPage({ privacyMode, onApplied }: PageProps) {
+function DesktopConnectionsPage({ privacyMode, onApplied, pendingImport, onDismissImport, onBeginImportConfirm }: PageProps) {
   const [client, setClient] = useState<Client>("codex");
+  const [importResult, setImportResult] = useState<Notice | null>(null);
   const [flavor, setFlavor] = useState<Flavor | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -71,23 +80,40 @@ function DesktopConnectionsPage({ privacyMode, onApplied }: PageProps) {
     );
     return () => { active = false; };
   }, [attempt]);
-  return <section className="card connection-layout">
-    <header className="card-header"><h2 className="card-title">客户端连接</h2></header>
-    <div className="field">
+  function finishImport(result: Notice | null = null) {
+    if (!pendingImport) return;
+    if (pendingImport.client) setClient(pendingImport.client);
+    setImportResult(result);
+    onDismissImport?.(pendingImport.id);
+  }
+  const selectedClient = pendingImport?.client ?? client;
+  if (pendingImport && (pendingImport.kind === "rejected" || !pendingImport.client)) {
+    return <div className="banner" role="alert">
+      <p>外部连接请求无效或未获此发行版授权。</p>
+      <button type="button" className="btn" onClick={() => finishImport()}>关闭导入</button>
+    </div>;
+  }
+  return <>
+    {!pendingImport && <div className="field">
       <label htmlFor="connection-client">客户端</label>
-      <select id="connection-client" value={client} onChange={(e) => setClient(e.target.value as Client)}>
+      <select id="connection-client" value={client} onChange={(e) => { setImportResult(null); setClient(e.target.value as Client); }}>
         {Object.entries(clientNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
       </select>
-    </div>
-    {loadError && <div className="banner" data-level="warning" role="status">
+    </div>}
+    {!pendingImport && loadError && <div className="banner" data-level="warning" role="status">
       未读取到发行版的服务商线路。 <button type="button" className="btn"
         onClick={() => { setLoadError(false); setAttempt((n) => n + 1); }}>重新读取线路</button>
     </div>}
-    <ConnectionPanel key={client} client={client} flavor={flavor} privacyMode={privacyMode} onApplied={onApplied} />
-  </section>;
+    <ConnectionPanel key={pendingImport?.id ?? selectedClient} client={selectedClient} flavor={flavor} privacyMode={privacyMode}
+      onApplied={onApplied} pendingImport={pendingImport} finishImport={finishImport} onBeginImportConfirm={onBeginImportConfirm}
+      initialNotice={pendingImport ? null : importResult} />
+  </>;
 }
 
-function ConnectionPanel({ client, flavor, privacyMode, onApplied }: PageProps & { client: Client; flavor: Flavor | null }) {
+type PanelProps = Pick<PageProps, "privacyMode" | "onApplied" | "pendingImport" | "onBeginImportConfirm"> & {
+  client: Client; flavor: Flavor | null; initialNotice: Notice | null; finishImport: (result?: Notice | null) => void;
+};
+function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport, finishImport, onBeginImportConfirm, initialNotice }: PanelProps) {
   const [status, setStatus] = useState<Status | null>(null);
   const [statusError, setStatusError] = useState(false);
   const [mode, setMode] = useState<Selection["kind"]>("official");
@@ -102,7 +128,7 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied }: PageProps &
   const writeInFlight = useRef(false);
   const lastStatus = useRef<Status | null>(null);
   const [phase, setPhase] = useState<"preview" | "confirm" | "recover" | null>(null);
-  const [notice, setNotice] = useState<Notice | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(initialNotice);
   const mutating = phase === "confirm" || phase === "recover";
   const canUseNew = Boolean(flavor && (flavor.allowCustomEndpoints || flavor.presets.length));
   const presetId = chosenPreset ?? flavor?.defaultPresetId ?? (flavor?.allowCustomEndpoints ? "" : flavor?.presets[0]?.id ?? "");
@@ -187,6 +213,13 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied }: PageProps &
   }
 
   function sendPreview(target: Selection["kind"]) {
+    if (pendingImport) {
+      if (pendingImport.kind !== "provider") return previewConnectionImport(pendingImport.id);
+      const key = password.current?.value ?? "";
+      clearKey();
+      if (key.trim()) return previewConnectionImport(pendingImport.id, key);
+      return;
+    }
     if (target === "provider") {
       if (!flavor || (!preset && !flavor.allowCustomEndpoints)) return;
       const key = password.current?.value ?? "";
@@ -240,12 +273,15 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied }: PageProps &
     setPhase(kind);
     setNotice(null);
     try {
+      if (pendingImport && kind === "confirm") onBeginImportConfirm?.(pendingImport.id);
       const slot = kind === "recover" ? await recoverConnectionSwitch(client) : await confirmConnectionSwitch(client, confirmation!);
       if (id === generation.current) {
         const current = { slot, hasSavedProvider: slot === "Provider" || Boolean(lastStatus.current?.hasSavedProvider), recoveryPending: false, canReturnOfficial: false };
         lastStatus.current = current;
         setStatus(current);
-        setNotice({ text: kind === "recover" ? `恢复完成，当前槽位为${slotNames[slot]}。` : `已切换至${slotNames[slot]}。` });
+        const result = { text: kind === "recover" ? `恢复完成，当前槽位为${slotNames[slot]}。` : `已切换至${slotNames[slot]}。` };
+        if (pendingImport) finishImport(result);
+        else setNotice(result);
       }
       writeInFlight.current = false;
       window.dispatchEvent(new CustomEvent(switchCompleted, { detail: client }));
@@ -253,23 +289,38 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied }: PageProps &
     } catch (cause) {
       writeInFlight.current = false;
       if (id === generation.current) {
-        setNotice({ text: operationError(cause), error: true });
-        void readStatus();
+        if (pendingImport) finishImport({ text: `${operationError(cause)} 如需继续导入，请重新打开链接。`, error: true });
+        else {
+          setNotice({ text: operationError(cause), error: true });
+          void readStatus();
+        }
       }
     } finally {
       if (id === generation.current) setPhase(null);
     }
   }
 
-  const canPreview = mode === "provider" ? canUseNew && hasKey && Boolean(preset || (route.baseUrl.trim() && route.model.trim()))
+  const canPreview = pendingImport ? pendingImport.kind !== "provider" || hasKey
+    : mode === "provider" ? canUseNew && hasKey && Boolean(preset || (route.baseUrl.trim() && route.model.trim()))
     : mode === "savedProvider" ? Boolean(status?.hasSavedProvider) : true;
+  const allowPreview = !pending || Boolean(status?.canReturnOfficial && pendingImport?.kind === "official");
   return <>
     <div className="card-header">
       <span role="status">{pending ? "上次切换需要恢复" : statusError ? "无法读取槽位状态" : status?.slot ? `当前槽位 · ${slotNames[status.slot]}` :
         status ? "当前槽位尚未识别" : "正在读取槽位…"}</span>
       <BusyButton busyKey={`ConnectionStatus:${client}`} className="btn" disabled={mutating} onAction={readStatus}>刷新状态</BusyButton>
     </div>
-    {pending ? <div className="connection-diff banner" data-level="warning">
+    {pendingImport && pendingImport.kind !== "rejected" ? <div className="connection-diff banner" aria-label="外部连接请求">
+      <strong>外部连接请求</strong>
+      <span>{clientNames[client]} · {importTargets[pendingImport.kind]}</span>
+      {pendingImport.providerHost && !preview && <span>目标主机　{privacyMode ? "已隐藏" : pendingImport.providerHost}</span>}
+      {pendingImport.kind === "provider" && !pendingImport.providerHost && !preview &&
+        <span>请在变更预览中核对目标主机。预览只读取本机配置。</span>}
+      {!allowPreview && <p>请关闭导入，先处理上次未完成的切换。</p>}
+      {allowPreview && pendingImport.kind === "provider" && !preview && !mutating &&
+        <ApiKeyField password={password} onKeyInput={enteredKey} disabled={phase === "preview"} />}
+      {!preview && <button type="button" className="btn" disabled={mutating} onClick={() => finishImport()}>关闭导入</button>}
+    </div> : pending ? <div className="connection-diff banner" data-level="warning">
       <strong>恢复上次切换</strong>
       <span>请先完全退出{clientNames[client]}，再恢复配置与历史记录。</span>
       {!preview && <div className="card-actions"><BusyButton busyKey={busyKey} className="btn btn-primary"
@@ -308,11 +359,11 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied }: PageProps &
         <p className="brand-sub">请完全退出目标客户端后确认切换。</p>
         <div className="card-actions">
           <BusyButton busyKey={busyKey} className="btn btn-primary" onAction={() => apply("confirm")}>确认切换</BusyButton>
-          <button type="button" className="btn" onClick={() => edit(true)}>取消预览</button>
+          <button type="button" className="btn" onClick={() => pendingImport ? finishImport() : edit(true)}>取消预览</button>
         </div>
-      </div> : !pending && <div className="card-actions"><BusyButton busyKey={busyKey} className="btn btn-primary"
+      </div> : allowPreview && <div className="card-actions"><BusyButton busyKey={busyKey} className="btn btn-primary"
         disabled={!canPreview || mutating} onAction={() => requestPreview()}>{phase === "preview" ? "正在预览…" : phase === "confirm" ? "正在切换…" : "预览变更"}</BusyButton>
-        {phase === "preview" && <button type="button" className="btn" onClick={() => edit(true)}>取消预览</button>}
+        {phase === "preview" && !pendingImport && <button type="button" className="btn" onClick={() => edit(true)}>取消预览</button>}
       </div>}
     {notice && <div role={notice.error ? "alert" : "status"} className="banner" data-level={notice.error ? "error" : "info"}>{notice.text}</div>}
   </>;

@@ -15,6 +15,8 @@ use workbench::{
 use zeroize::Zeroizing;
 
 use crate::flavor::BuildFlavor;
+pub mod connection_import;
+use connection_import::{ImportApiKey, ImportDraft, PendingConnectionImport};
 
 const PREVIEW_LIFETIME: Duration = Duration::from_secs(300);
 
@@ -102,8 +104,48 @@ struct Ticket {
     _cancel_expiry: tokio::sync::oneshot::Sender<()>,
 }
 
+struct Pending {
+    draft: ImportDraft,
+    expires: Instant,
+    receipt: Option<String>,
+    _cancel_expiry: tokio::sync::oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct Queue {
+    by_client: BTreeMap<ConnectionClient, Ticket>,
+    pending: Option<Pending>,
+}
+
+impl Queue {
+    fn clear_pending(&mut self) {
+        if let Some(receipt) = self.pending.take().and_then(|p| p.receipt) {
+            self.by_client.retain(|_, t| t.receipt != receipt);
+        }
+    }
+
+    fn unlink_receipt(&mut self, receipt: &str) {
+        if self.pending.as_ref().and_then(|p| p.receipt.as_deref()) == Some(receipt) {
+            self.pending = None;
+        }
+    }
+
+    fn prune(&mut self) {
+        let now = Instant::now();
+        self.by_client.retain(|_, t| t.expires > now);
+        if self.pending.as_ref().is_some_and(|p| {
+            p.expires <= now
+                || p.receipt
+                    .as_ref()
+                    .is_some_and(|id| !self.by_client.values().any(|t| &t.receipt == id))
+        }) {
+            self.clear_pending();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
-struct Tickets(Arc<Mutex<BTreeMap<ConnectionClient, Ticket>>>);
+struct Tickets(Arc<Mutex<Queue>>);
 
 pub struct ConnectionIpcState {
     pub(crate) flavor: BuildFlavor,
@@ -131,6 +173,80 @@ impl ConnectionIpcState {
     pub(crate) fn reserve(&self, client: ConnectionClient) -> String {
         self.tickets.reserve(client, PREVIEW_LIFETIME)
     }
+
+    /// Native OS delivery only. A renderer can inspect the safe description, never enqueue
+    /// raw links. A single lock orders replacement, preview publication, and receipt use.
+    pub fn receive_connection_link(&self, raw: &str) -> bool {
+        if !raw.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cca:")) {
+            return false;
+        }
+        let mut queue = self.tickets.lock();
+        queue.clear_pending();
+        let expires = Instant::now() + PREVIEW_LIFETIME;
+        queue.pending = Some(Pending {
+            draft: ImportDraft::from_link(raw, &self.flavor),
+            expires,
+            receipt: None,
+            _cancel_expiry: self.tickets.expiry_timer(expires),
+        });
+        true
+    }
+
+    pub(crate) fn pending_import(&self) -> Option<PendingConnectionImport> {
+        self.tickets
+            .lock()
+            .pending
+            .as_ref()
+            .map(|p| p.draft.public.clone())
+    }
+
+    pub(crate) fn discard_import(&self, id: &str) -> bool {
+        let mut queue = self.tickets.lock();
+        if queue
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.draft.public.id == id)
+        {
+            queue.clear_pending();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn begin_import(
+        &self,
+        id: &str,
+        key: Option<ImportApiKey>,
+    ) -> Result<(ConnectionClient, String, ConnectionRequest), IpcError> {
+        let mut queue = self.tickets.lock();
+        let pending = queue
+            .pending
+            .as_ref()
+            .filter(|p| p.draft.public.id == id && p.receipt.is_none())
+            .ok_or_else(expired)?;
+        let selection = pending.draft.selection(key)?;
+        let client = pending.draft.public.client.ok_or_else(expired)?;
+        let expires = pending.expires;
+        let receipt = self.tickets.reserve_locked(&mut queue, client, expires);
+        queue
+            .pending
+            .as_mut()
+            .expect("reserved current import")
+            .receipt = Some(receipt.clone());
+        Ok((client, receipt, selection))
+    }
+
+    pub(crate) fn preview_failed(&self, id: &str) {
+        let mut queue = self.tickets.lock();
+        queue.by_client.retain(|_, t| t.receipt != id);
+        if let Some(p) = queue
+            .pending
+            .as_mut()
+            .filter(|p| p.receipt.as_deref() == Some(id))
+        {
+            p.receipt = None;
+        }
+    }
     pub(crate) fn finish(
         &self,
         client: ConnectionClient,
@@ -138,10 +254,11 @@ impl ConnectionIpcState {
         selection: ConnectionRequest,
         digest: String,
     ) -> Result<(), IpcError> {
-        let mut tickets = self.tickets.0.lock().expect("connection tickets");
-        let ticket = tickets
+        let mut queue = self.tickets.lock();
+        let ticket = queue
+            .by_client
             .get_mut(&client)
-            .filter(|t| t.receipt == id && t.expires > Instant::now())
+            .filter(|t| t.receipt == id)
             .ok_or_else(expired)?;
         ticket.ready = Some((selection, digest));
         Ok(())
@@ -151,54 +268,69 @@ impl ConnectionIpcState {
         client: ConnectionClient,
         id: &str,
     ) -> Result<(ConnectionRequest, String), IpcError> {
-        let mut tickets = self.tickets.0.lock().expect("connection tickets");
-        if tickets.get(&client).is_none_or(|t| t.receipt != id) {
+        let mut queue = self.tickets.lock();
+        if queue.by_client.get(&client).is_none_or(|t| t.receipt != id) {
             return Err(expired());
         }
-        let ticket = tickets.remove(&client).expect("matched the receipt");
-        if ticket.expires <= Instant::now() {
-            return Err(expired());
-        }
+        let ticket = queue
+            .by_client
+            .remove(&client)
+            .expect("matched the receipt");
+        queue.unlink_receipt(id);
         ticket.ready.ok_or_else(expired)
     }
     pub(crate) fn discard(&self, id: &str) -> bool {
-        let mut tickets = self.tickets.0.lock().expect("connection tickets");
-        let before = tickets.len();
-        tickets.retain(|_, ticket| ticket.receipt != id);
-        before != tickets.len()
+        let mut queue = self.tickets.lock();
+        let before = queue.by_client.len();
+        queue.by_client.retain(|_, ticket| ticket.receipt != id);
+        queue.unlink_receipt(id);
+        before != queue.by_client.len()
     }
 }
 
 impl Tickets {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        let mut queue = self.0.lock().expect("connection tickets");
+        queue.prune();
+        queue
+    }
     fn reserve(&self, client: ConnectionClient, ttl: Duration) -> String {
+        self.reserve_locked(&mut self.lock(), client, Instant::now() + ttl)
+    }
+    fn reserve_locked(
+        &self,
+        queue: &mut Queue,
+        client: ConnectionClient,
+        expires: Instant,
+    ) -> String {
         let id = workbench::next_tx_id("preview");
-        let (cancel_expiry, cancelled) = tokio::sync::oneshot::channel();
-        let expires = Instant::now() + ttl;
-        self.0.lock().expect("connection tickets").insert(
+        if let Some(old) = queue.by_client.insert(
             client,
             Ticket {
                 receipt: id.clone(),
                 expires,
                 ready: None,
-                _cancel_expiry: cancel_expiry,
+                _cancel_expiry: self.expiry_timer(expires),
             },
-        );
+        ) {
+            queue.unlink_receipt(&old.receipt);
+        }
+        id
+    }
+    fn expiry_timer(&self, expires: Instant) -> tokio::sync::oneshot::Sender<()> {
+        let (cancel_expiry, cancelled) = tokio::sync::oneshot::channel();
         // Dropping a superseded, discarded or consumed ticket cancels its timer. A quiet
         // application still destroys the credential when its deadline passes.
         let tickets = Arc::downgrade(&self.0);
-        let receipt = id.clone();
         tauri::async_runtime::spawn(async move {
             let remaining = expires.saturating_duration_since(Instant::now());
             if tokio::time::timeout(remaining, cancelled).await.is_err() {
                 if let Some(tickets) = tickets.upgrade() {
-                    let mut entries = tickets.lock().expect("connection tickets");
-                    if entries.get(&client).is_some_and(|t| t.receipt == receipt) {
-                        entries.remove(&client);
-                    }
+                    tickets.lock().expect("connection tickets").prune();
                 }
             }
         });
-        id
+        cancel_expiry
     }
 }
 
@@ -257,16 +389,73 @@ mod tests {
         let client = ConnectionClient::Codex;
         let selection:ConnectionRequest=serde_json::from_str(r#"{"kind":"provider","baseUrl":"https://example.test","apiKey":"dummy","model":"sample"}"#).unwrap();
         let current = tickets.reserve(client, Duration::from_secs(1));
-        tickets.0.lock().unwrap().get_mut(&client).unwrap().ready =
-            Some((selection, "digest".into()));
+        tickets
+            .0
+            .lock()
+            .unwrap()
+            .by_client
+            .get_mut(&client)
+            .unwrap()
+            .ready = Some((selection, "digest".into()));
         assert_eq!(
-            tickets.0.lock().unwrap().get(&client).unwrap().receipt,
+            tickets
+                .0
+                .lock()
+                .unwrap()
+                .by_client
+                .get(&client)
+                .unwrap()
+                .receipt,
             current
         );
         let limit = Instant::now() + Duration::from_secs(5);
-        while !tickets.0.lock().unwrap().is_empty() && Instant::now() < limit {
+        while !tickets.0.lock().unwrap().by_client.is_empty() && Instant::now() < limit {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(tickets.0.lock().unwrap().is_empty());
+        assert!(tickets.0.lock().unwrap().by_client.is_empty());
+    }
+
+    #[test]
+    fn replaced_import_cannot_publish_a_late_preview_or_unlink_its_replacement() {
+        let state = ConnectionIpcState::production();
+        state.receive_connection_link("cca://switch-mode?app=codex&mode=official");
+        let first = state.pending_import().unwrap();
+        let (client, receipt, old) = state.begin_import(&first.id, None).unwrap();
+        state.receive_connection_link("cca://switch-mode?app=claude-code&mode=official");
+        let next = state.pending_import().unwrap();
+        let (next_client, next_receipt, selection) = state.begin_import(&next.id, None).unwrap();
+        assert!(state
+            .finish(client, &receipt, old, "obsolete".into())
+            .is_err());
+        state.preview_failed(&receipt);
+        assert!(!state.discard_import(&first.id));
+        state
+            .finish(next_client, &next_receipt, selection, "current".into())
+            .unwrap();
+        assert_eq!(state.take(next_client, &next_receipt).unwrap().1, "current");
+        assert!(state.pending_import().is_none());
+    }
+
+    #[test]
+    fn expired_pending_draft_invalidates_its_reserved_confirmation() {
+        let state = ConnectionIpcState::production();
+        state.receive_connection_link("cca://switch-mode?app=codex&mode=official");
+        let draft = state.pending_import().unwrap();
+        let (client, receipt, req) = state.begin_import(&draft.id, None).unwrap();
+        state
+            .finish(client, &receipt, req, "digest".into())
+            .unwrap();
+        state
+            .tickets
+            .0
+            .lock()
+            .unwrap()
+            .pending
+            .as_mut()
+            .unwrap()
+            .expires = Instant::now();
+        assert!(state.take(client, &receipt).is_err());
+        assert!(state.pending_import().is_none());
+        assert!(state.begin_import(&draft.id, None).is_err());
     }
 }

@@ -62,6 +62,8 @@ export type ConfigHealthStatus = "healthy" | "warning" | "degraded";
 
 export type ConnectionClient = "codex" | "claude-code" | "claude-desktop";
 
+export type ConnectionImportKind = "official" | "savedProvider" | "provider" | "rejected";
+
 export type ConnectionPreset = { id: string, name: string, group: string | null, baseUrl: string, model: string, sonnetModel: string | null, opusModel: string | null, haikuModel: string | null, subagentModel: string | null, };
 
 export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvider" } | { "kind": "provider", baseUrl: string, model: string, apiKey: string, sonnetModel?: string | null, opusModel?: string | null, haikuModel?: string | null, subagentModel?: string | null, };
@@ -112,6 +114,8 @@ addedByCca: boolean, };
 export type PackLocale = "zh-CN" | "zh-TW";
 
 export type PackSummary = { app: TargetApp, locale: PackLocale, packVersion: string, sourceKind: string, entryCount: number, sha256: string, };
+
+export type PendingConnectionImport = { id: string, client: ConnectionClient | null, kind: ConnectionImportKind, providerHost: string | null, };
 
 export type PendingTransactionSummary = { app: string, installRoot: string, txId: string, action: string, state: string, blockedExternalChange: boolean, updatedAt: string, detail: string, };
 
@@ -187,6 +191,7 @@ export interface IpcCommands {
   collect_diagnostics: { args: Record<string, never>; result: string };
   confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionSlot };
   create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
+  discard_connection_import: { args: { importId: string }; result: boolean };
   discard_connection_preview: { args: { confirmation: string }; result: boolean };
   discover_pending_transactions: { args: { installRoot: string }; result: Array<TxJournal> };
   download_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string }; result: string };
@@ -199,6 +204,7 @@ export interface IpcCommands {
   get_config_health: { args: Record<string, never>; result: ConfigHealthReport };
   get_connection_status: { args: { client: ConnectionClient }; result: ConnectionStatus };
   get_operation_snapshot: { args: Record<string, never>; result: ActiveOperationSnapshot };
+  get_pending_connection_import: { args: Record<string, never>; result: PendingConnectionImport | null };
   import_local_codex_archive: { args: { archivePath: string; destRoot?: string | null; expectedSha256?: string | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; locale?: string | null }; result: CodexArchiveInstallResult };
   inspect_asar_summary: { args: { asarPath: string }; result: AsarSummary };
   launch_codex_portable: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
@@ -208,6 +214,7 @@ export interface IpcCommands {
   localize_codex: { args: { asarPath: string; locale?: string | null; forceLocaleOverride?: boolean | null; patchConfigToml?: boolean | null; overridePackDir?: string | null }; result: CodexLocalizeResult };
   plan_codex_portable_launch: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };
+  preview_connection_import: { args: { importId: string; apiKey?: string | null }; result: SwitchPreview };
   preview_connection_switch: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: SwitchPreview };
   preview_uninstall_plan: { args: { installId: string; selection: UninstallSelection }; result: UninstallPlan };
   recover_connection_switch: { args: { client: ConnectionClient }; result: ConnectionSlot };

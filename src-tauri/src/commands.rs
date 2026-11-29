@@ -16,7 +16,10 @@ use workbench::{
     UninstallExecutionReport, UninstallPlan, UninstallSelection,
 };
 
-use crate::connections::{public_error, ConnectionIpcState, ConnectionRequest};
+use crate::connections::{
+    connection_import::{ImportApiKey, PendingConnectionImport},
+    public_error, ConnectionIpcState, ConnectionRequest,
+};
 use crate::coordinator::{
     default_managed_app_dir, AntigravityLocalizeOptions, AntigravityLocalizeResult,
     AntigravityRestoreResult, ClaudeLocalizeOptions, ClaudeLocalizeResult,
@@ -616,6 +619,54 @@ pub fn preview_connection_switch(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<SwitchPreview> {
     let receipt = connections.reserve(client);
+    finish_connection_preview(client, selection, receipt, false, &state, &connections)
+}
+
+#[tauri::command]
+pub fn get_pending_connection_import(
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<Option<PendingConnectionImport>> {
+    Ok(connections.pending_import())
+}
+
+#[tauri::command(async)]
+pub fn preview_connection_import(
+    import_id: String,
+    api_key: Option<ImportApiKey>,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<SwitchPreview> {
+    let (client, receipt, selection) = connections.begin_import(&import_id, api_key)?;
+    let require_visible_host = matches!(
+        selection.selection(),
+        workbench::ConnectionSelection::Provider(..)
+    );
+    finish_connection_preview(
+        client,
+        selection,
+        receipt,
+        require_visible_host,
+        &state,
+        &connections,
+    )
+}
+
+#[tauri::command]
+pub fn discard_connection_import(
+    import_id: String,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<bool> {
+    Ok(connections.discard_import(&import_id))
+}
+
+fn finish_connection_preview(
+    client: ConnectionClient,
+    selection: ConnectionRequest,
+    receipt: String,
+    require_visible_host: bool,
+    state: &AppState,
+    connections: &ConnectionIpcState,
+) -> IpcResult<SwitchPreview> {
     let result = state
         .coordinator
         .preview_connection_with_services(
@@ -626,9 +677,15 @@ pub fn preview_connection_switch(
         )
         .map_err(public_error);
     let mut preview = match result {
+        Ok(preview) if require_visible_host && preview.provider_host.is_none() => {
+            connections.preview_failed(&receipt);
+            return Err(
+                WorkbenchError::precondition("无法安全显示导入目标主机，请核对来源。").into(),
+            );
+        }
         Ok(preview) => preview,
         Err(error) => {
-            connections.discard(&receipt);
+            connections.preview_failed(&receipt);
             return Err(error);
         }
     };

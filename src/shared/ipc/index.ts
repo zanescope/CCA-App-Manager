@@ -48,6 +48,23 @@ export function getBuildFlavor() {
 type ConnectionClient = IpcCommands["get_connection_status"]["args"]["client"];
 type ConnectionSelection = IpcCommands["preview_connection_switch"]["args"]["selection"];
 
+export function getPendingConnectionImport() {
+  return invokeCommand("get_pending_connection_import");
+}
+
+export function previewConnectionImport(importId: string, apiKey?: string) {
+  return invokeCommand("preview_connection_import", { importId, apiKey });
+}
+
+export function discardConnectionImport(importId: string) {
+  return invokeCommand("discard_connection_import", { importId });
+}
+
+export async function listenConnectionImport(onWake: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<null>("cca://connection-import", () => onWake(), { target: "main" });
+}
+
 export function getConnectionStatus(client: ConnectionClient) {
   return invokeCommand("get_connection_status", { client });
 }

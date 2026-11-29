@@ -5,6 +5,8 @@
 pub mod commands;
 pub mod connections;
 pub mod flavor;
+mod protocol_activation;
+pub use protocol_activation::with_desktop_protocol;
 pub use workbench::{
     audit_store, coordinator, path_guard, process_guard, read_current_locale_override, AuditRecord,
     CodexPortableCloneReport, I18nGateStatus, InstallTargetFiles, PackLocale, SharedStateRoot,
@@ -123,6 +125,9 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::confirm_connection_switch,
             commands::discard_connection_preview,
             commands::recover_connection_switch,
+            commands::get_pending_connection_import,
+            commands::preview_connection_import,
+            commands::discard_connection_import,
             commands::get_config_health,
             commands::collect_diagnostics,
         ])
@@ -131,10 +136,16 @@ pub fn configure_with_connections<R: tauri::Runtime>(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::production().expect("unable to locate persistent CCA state directories");
-    let app = configure(tauri::Builder::default(), state)
+    let connections = connections::ConnectionIpcState::production();
+    let builder = with_desktop_protocol(tauri::Builder::default(), &connections);
+    let app = configure_with_connections(builder, state, connections)
         .build(tauri::generate_context!())
         .expect("error while building CCA-App-Manager");
     app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { ref urls } = event {
+            protocol_activation::opened(app_handle, urls);
+        }
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
             let state = app_handle.state::<AppState>();
             if let Some(policy) = evaluate_quit_block(&state) {

@@ -1,7 +1,10 @@
 //! Generates the frontend contract from the production command signatures and ts-rs DTOs.
 use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
 
-use cca_app_manager_lib::{connections::ConnectionRequestWire, flavor::BuildFlavor};
+use cca_app_manager_lib::{
+    connections::{connection_import::PendingConnectionImport, ConnectionRequestWire},
+    flavor::BuildFlavor,
+};
 use heck::ToLowerCamelCase;
 use syn::{FnArg, GenericArgument, Item, Pat, PathArguments, ReturnType, Type};
 use ts_rs::{Config, TypeVisitor, TS};
@@ -67,7 +70,7 @@ fn wire_type(ty: &Type) -> String {
         "Vec" => format!("Array<{}>", wire_type(type_argument(args))),
         "Option" => format!("{} | null", wire_type(type_argument(args))),
         "bool" => "boolean".into(),
-        "String" | "PathBuf" => "string".into(),
+        "String" | "PathBuf" | "ImportApiKey" => "string".into(),
         // The scanner sends the same DTO over this optional preview channel and in its final reply.
         "JavaScriptChannelId" => "Channel<AllAppsScanReport>".into(),
         name => {
@@ -210,6 +213,7 @@ pub fn generated() -> String {
         ConfigHealthReport,
         IpcError,
         ConnectionRequestWire,
+        PendingConnectionImport,
         ConnectionClient,
         ConnectionSlot,
         SwitchPreview,

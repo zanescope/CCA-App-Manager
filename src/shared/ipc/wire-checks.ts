@@ -9,6 +9,11 @@ type PlanInput = IpcCommands["execute_uninstall_plan"]["args"]["expectedPlan"];
 type PlanOutput = IpcCommands["preview_uninstall_plan"]["result"];
 
 export type WireShape = [
+  Assert<Equal<keyof NonNullable<IpcCommands["get_pending_connection_import"]["result"]>, "id" | "client" | "kind" | "providerHost">>,
+  Assert<Equal<keyof IpcCommands["preview_connection_import"]["args"], "importId" | "apiKey">>,
+  Assert<OptionalKey<IpcCommands["preview_connection_import"]["args"], "apiKey">>,
+  Assert<Equal<IpcCommands["preview_connection_import"]["result"], IpcCommands["preview_connection_switch"]["result"]>>,
+  Assert<Equal<keyof IpcCommands["discard_connection_import"]["args"], "importId">>,
   Assert<Equal<keyof IpcCommands["preview_connection_switch"]["args"], "client" | "selection">>,
   Assert<Equal<keyof IpcCommands["confirm_connection_switch"]["args"], "client" | "confirmation">>,
   Assert<Equal<keyof IpcCommands["recover_connection_switch"]["args"], "client">>,

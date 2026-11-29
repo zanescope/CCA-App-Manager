@@ -19,6 +19,9 @@ use tauri::WebviewWindow;
 // Slice 1B public wire names. "?" means a caller may omit that key entirely.
 // Keep this independent of the generator: a Rust rename must break a real legacy invocation.
 const LEGACY: &[(&str, &str)] = &[
+    ("get_pending_connection_import", ""),
+    ("preview_connection_import", "importId apiKey?"),
+    ("discard_connection_import", "importId"),
     ("scan_all_apps", "manual? onDiscovery?"),
     ("inspect_asar_summary", "asarPath"),
     ("create_asar_backup", "app asarPath"),

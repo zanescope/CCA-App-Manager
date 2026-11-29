@@ -221,5 +221,58 @@ fn installed_invoke_handler_reads_compiled_policy_for_custom_endpoint_and_offici
     )
     .unwrap();
     assert!(official["confirmation"].is_string());
+
+    use cca_app_manager_lib::connections::ConnectionIpcState;
+    use tauri::Manager;
+    let receiver = app.state::<ConnectionIpcState>();
+    let pending = || invoke("get_pending_connection_import", json!({})).unwrap();
+    let route =
+        format!("cca://import?app=codex&baseUrl=https%3A%2F%2F{outside}%2Fv1&model=fixture");
+    assert!(receiver.receive_connection_link(&route));
+    let draft = pending();
+    let attempt = invoke(
+        "preview_connection_import",
+        json!({"importId":draft["id"],"apiKey":"test-only-key","allowCustomEndpoints":true}),
+    );
+    if flavor.allow_custom_endpoints {
+        assert_eq!(draft["kind"], "provider");
+        assert_eq!(attempt.unwrap()["providerHost"], outside);
+    } else {
+        assert_eq!(draft["kind"], "rejected");
+        assert!(!draft.to_string().contains(&outside));
+        assert!(!attempt.unwrap_err().to_string().contains("test-only-key"));
+    }
+    if let Some(preset) = flavor.presets.first() {
+        assert!(receiver
+            .receive_connection_link(&format!("cca://import?app=codex&preset={}", preset.id)));
+        let request = pending();
+        let allowed = invoke(
+            "preview_connection_import",
+            json!({"importId":request["id"],"apiKey":"test-only-key"}),
+        )
+        .unwrap();
+        assert_eq!(allowed["to"], "Provider");
+    }
+    assert!(receiver.receive_connection_link("cca://switch-mode?app=codex&mode=official"));
+    let request = pending();
+    let preview = invoke(
+        "preview_connection_import",
+        json!({"importId":request["id"]}),
+    )
+    .unwrap();
+    assert_eq!(preview["to"], "Official");
+    assert_eq!(
+        invoke(
+            "discard_connection_import",
+            json!({"importId":request["id"]})
+        )
+        .unwrap(),
+        true
+    );
+    assert!(invoke(
+        "confirm_connection_switch",
+        json!({"client":"codex","confirmation":preview["confirmation"]})
+    )
+    .is_err());
     assert!(std::fs::read_dir(home).unwrap().next().is_none());
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { OperationProgressBar } from "./OperationProgressBar";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { ConnectionsPage } from "../features/connections/ConnectionsPage";
@@ -9,11 +9,18 @@ import { VerificationPanel } from "../features/verification/VerificationPanel";
 import { parseStatusBanner } from "../shared/errorCopy";
 import { maskSensitive } from "../shared/privacy";
 import { useWorkbench } from "./useWorkbench";
+import { useConnectionImport } from "./useConnectionImport";
 import { WorkbenchHeader } from "./WorkbenchHeader";
 import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>("localize");
+  const openConnections = useCallback(() => setTab("connect"), []);
+  const connectionImport = useConnectionImport(openConnections);
+  function navigate(next: TabKey) {
+    if (next !== "connect" && connectionImport.pending) connectionImport.dismiss(connectionImport.pending.id);
+    setTab(next);
+  }
   const [privacyMode, setPrivacyMode] = useState(false);
   const { notifications, dismissNotice, audit, lifecycle, localization, verification } = useWorkbench(privacyMode);
   const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
@@ -26,7 +33,7 @@ export default function App() {
         onTogglePrivacy={() => setPrivacyMode((value) => !value)}
         onRescan={() => lifecycle.refreshAll(true)}
       />
-      <WorkbenchNavigation tab={tab} setTab={setTab} auditCount={audit.auditLogs.length} />
+      <WorkbenchNavigation tab={tab} setTab={navigate} auditCount={audit.auditLogs.length} />
 
       <OperationProgressBar />
       <ConfigHealthBanner
@@ -45,7 +52,9 @@ export default function App() {
         />
       )}
       {tab === "install" && <InstallationPage privacyMode={privacyMode} lifecycle={lifecycle} />}
-      {tab === "connect" && <ConnectionsPage privacyMode={privacyMode} onApplied={() => { void audit.refreshAuditLogs(); }} />}
+      {tab === "connect" && <ConnectionsPage privacyMode={privacyMode} pendingImport={connectionImport.pending}
+        onBeginImportConfirm={connectionImport.beginConfirm} onDismissImport={connectionImport.dismiss}
+        onApplied={() => { void audit.refreshAuditLogs(); }} />}
       {tab === "audit" && (
         <div style={{ display: "grid", gap: 14 }}>
           <VerificationPanel privacyMode={privacyMode} verification={verification} />

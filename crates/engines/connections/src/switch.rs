@@ -48,7 +48,12 @@ pub struct EndpointPolicy {
 }
 impl EndpointPolicy {
     fn check(&self, profile: &ProviderProfile) -> Result<()> {
-        let url = profiles::endpoint_url(&profile.base_url).map_err(|_| Error::Endpoint)?;
+        self.validated_endpoint(&profile.base_url).map(|_| ())
+    }
+
+    /// Validate an endpoint before it appears in an import prompt or a switch plan.
+    pub fn validated_endpoint(&self, base_url: &str) -> Result<url::Url> {
+        let url = profiles::endpoint_url(base_url).map_err(|_| Error::Endpoint)?;
         let host = url.host_str().ok_or(Error::Endpoint)?;
         if !self.allow_custom_endpoints
             && !self
@@ -58,7 +63,7 @@ impl EndpointPolicy {
         {
             return Err(Error::Endpoint);
         }
-        Ok(())
+        Ok(url)
     }
 }
 
