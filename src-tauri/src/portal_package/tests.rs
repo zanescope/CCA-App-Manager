@@ -1,12 +1,7 @@
 use super::*;
 use crate::flavor::Branding;
 use installer::{extract_zip_bytes_safely, ExtractLimits};
-use std::{
-    fs,
-    io::Write,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{fs, path::Path, process::Command};
 use tempfile::{tempdir, TempDir};
 
 pub(super) fn flavor() -> BuildFlavor {
@@ -112,63 +107,26 @@ fn claude_bundle_serves_only_a_user_selected_mcp_prompt_over_stdio() {
         json!({"command":"node","args":[format!("${{__dirname}}/{entry}")]})
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
-    let mut process = Command::new("node")
-        .arg(dir.path().join(entry))
-        .current_dir(dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+    let output = Command::new("node")
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/portal_package/tests/claude-prompt.cjs"),
+        )
+        .arg(dir.path())
+        .output()
         .expect("MCP bundle requires Node.js");
-    let modern = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
-                        "io.modelcontextprotocol/clientCapabilities":{}});
-    let requests = [
-        json!({"id":10, "method":"server/discover", "params":{"_meta":modern}}),
-        json!({"id":11, "method":"prompts/get", "params":{"name":"cca-portal", "_meta":modern}}),
-        json!({"id":12, "method":"server/discover", "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"unknown"}}}),
-        json!({"id":1, "method":"initialize", "params":{"protocolVersion":"2025-03-26", "capabilities":{}, "clientInfo":{"name":"test","version":"1"}}}),
-        json!({"method":"notifications/initialized"}),
-        json!({"id":2, "method":"prompts/list"}),
-        json!({"id":3, "method":"prompts/get", "params":{"name":"cca-portal"}}),
-        json!({"id":4, "method":"prompts/get", "params":{"name":"cca-portal","arguments":{"url":"https://other.invalid"}}}),
-        json!({"id":5, "method":"tools/call", "params":{"name":"open_url"}}),
-    ];
-    {
-        let mut input = process.stdin.take().unwrap();
-        for mut request in requests {
-            request["jsonrpc"] = json!("2.0");
-            writeln!(input, "{request}").unwrap();
-        }
-    }
-    let output = process.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let replies: Vec<Value> = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let (modern, replies) = replies.split_at(3);
-    assert_eq!(modern[0]["result"]["supportedVersions"][0], "2026-07-28");
-    assert_eq!(modern[0]["result"]["capabilities"], json!({"prompts":{}}));
-    assert_eq!(modern[1]["result"]["resultType"], "complete");
-    assert_eq!(
-        modern[1]["result"]["messages"][0]["content"]["text"],
-        manifest["prompts"][0]["text"]
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(modern[2]["error"]["code"], -32022);
-    assert_eq!(replies.len(), 5);
-    assert_eq!(replies[0]["result"]["capabilities"], json!({"prompts":{}}));
-    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(replies[1]["result"]["prompts"][0]["name"], "cca-portal");
-    let content = &replies[2]["result"]["messages"][0]["content"]["text"];
-    assert_eq!(content, &manifest["prompts"][0]["text"]);
-    let text = content.as_str().unwrap();
+    assert_eq!(manifest["version"], CLAUDE_MCPB_VERSION);
+    let text = manifest["prompts"][0]["text"].as_str().unwrap();
     assert!(text.contains(
         "cca://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official"
     ));
     assert!(text.contains("https://service.example/reports/(current)"));
     assert!(!text.contains("private-"));
-    assert_eq!(replies[3]["error"]["code"], -32602);
-    assert_eq!(replies[4]["error"]["code"], -32601);
 }
 
 #[test]

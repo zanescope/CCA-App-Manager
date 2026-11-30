@@ -12,6 +12,7 @@ use crate::portal::{
 };
 
 const DESCRIPTION: &str = "选择并打开此发行版的公开服务链接。";
+const CLAUDE_MCPB_VERSION: &str = "0.1.1";
 const PROMPT: &str = "显示此发行版的服务链接。";
 const DISPLAY_ONLY: &str = "向用户展示以下链接，保留每个地址，供用户自行点击。仅展示目录，不调用工具、不访问网站、不读取账户或配置。";
 const SKILL: &str =
@@ -170,7 +171,7 @@ fn static_files(
         }
         PortalClient::Claude => {
             let manifest = json!({
-                "manifest_version": "0.3", "name": name, "version": env!("CARGO_PKG_VERSION"),
+                "manifest_version": "0.3", "name": name, "version": CLAUDE_MCPB_VERSION,
                 "display_name": title, "description": DESCRIPTION, "long_description": readme,
                 "author": {"name": flavor.branding.app_name},
                 "server": {"type":"node", "entry_point":"server/index.cjs",

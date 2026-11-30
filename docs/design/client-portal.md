@@ -36,7 +36,7 @@ M3A 的目标是在社区版保持零植入的前提下，让下游发行版通�
 
 Codex 与 Claude 侧栏里的官方切换链接由当前构建生成。用户点击后，管理器重新验证发行版、入口和目标客户端，展示 Tab 3 预览，用户确认后才提交。限制自定义协议的宿主可从管理器走同一预览。Antigravity IDE 入口提供公开网页动作。[Codex 侧栏元数据](https://developers.openai.com/plugins/build/extensions) · [Claude 侧栏的远程连接器与账户要求](https://claude.com/docs/connectors/building/mcp-apps/entry-points) · [VS Code 状态栏 API](https://code.visualstudio.com/api/references/vscode-api#window.createStatusBarItem)
 
-侧栏和 IDE 状态栏的基线为 `674146a`。蓝图中的账号区左下角和折叠态精确定位仍待适配与真机验收。IDE 扩展和独立 Desktop 插件分别安装。存量汉化事务、宿主原包还原、余额和密钥状态分别保留原验收条件。旧版 Claude 静态 `.mcpb` 的 MCP 2026-07-28 缓存元数据兼容性另行核对，本轮的新侧栏连接器有独立的新旧协议回归。
+侧栏和 IDE 状态栏的基线为 `674146a`。蓝图中的账号区左下角和折叠态精确定位仍待适配与真机验收。IDE 扩展和独立 Desktop 插件分别安装。存量汉化事务、宿主原包还原、余额和密钥状态分别保留原验收条件。Claude 静态扩展的新旧协议验收见[Windows 本地扩展验收](#windows-本地扩展验收)。
 
 
 ### 侧栏中查看账户状态
@@ -162,7 +162,17 @@ Rust 工作区 397 项、锁定版专项 75 项、前端 94 项及两种发行�
 
 管理器正在恢复上次切换时，「可以切回官方」可能在面板显示期间发生变化。刷新状态或重新聚焦发现这项资格撤回后，管理器关闭已发起的外部预览，释放旧票据，并提示重新打开链接。迟到的预览结果也会释放，只能用新请求的票据确认。管理器内手动打开的预览同样失效，资格恢复后可重新预览。初次打开时尚无资格、还未发起预览的请求可等待首次获准。
 
-Windows 已通过 4 项新增前端回归，覆盖已展示预览、迟到回执、管理器手动入口和初次资格判定。生产前端在隔离 Edge 中复验时，旧请求关闭，新请求在显式确认前提交次数为零。锁定版原生 IPC 另验证迟到的旧票据清理不会撤销新票据。Rust 工作区 397 项、锁定版专项 75 项和前端 98 项通过，社区版及锁定版严格 Clippy 通过。 更新后的根目录人工验收 EXE 的 SHA-256 为 `aedcc2206ba52fc8eb65de0a74db9f9f08a69e56be8cbc10b91ccb06d10415f9`。安装的侧栏插件沿用 0.1.5。
+Windows 已通过 4 项新增前端回归，覆盖已展示预览、迟到回执、管理器手动入口和初次资格判定。生产前端在隔离 Edge 中复验时，旧请求关闭，新请求在显式确认前提交次数为零。锁定版原生 IPC 另验证迟到的旧票据清理不会撤销新票据。Rust 工作区 397 项、锁定版专项 75 项和前端 98 项通过，社区版及锁定版严格 Clippy 通过。该次恢复修复的人工验收 EXE 的 SHA-256 为 `aedcc2206ba52fc8eb65de0a74db9f9f08a69e56be8cbc10b91ccb06d10415f9`。安装的侧栏插件沿用 0.1.5。
+
+### Windows 本地扩展验收
+
+**Claude 本地扩展 0.1.1。** 旧包在 MCP 2026-07-28 的服务发现和提示词列表响应中遗漏了缓存字段。新版为这两份公开、固定的目录返回 `ttlMs: 60000` 和 `cacheScope: "public"`。读取提示词正文、错误响应和旧协议响应均保留各自的格式。用户仍通过 `cca-portal` 读取发行版的公开链接。[MCP 缓存规范](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching)
+
+Windows 锁定版经 Tauri 实际导出的八份包中，只有 Claude 本地扩展发生变化。该包为 2,409 字节，SHA-256 为 `183cae2ceb821396a565c0327413b8ad0a920e7d83a9b7384c821283a8431969`。官方 MCPB CLI 2.1.2 成功解包并校验清单。官方 MCP SDK 1.32.2 在含中文和空格的隔离目录调用系统 Node，读取到的提示词与清单逐字一致。另用实际扩展进程验证新版和四个旧协议、同一进程内新旧请求交错、重复握手以及未知工具和额外参数的拒绝。**Windows 本地扩展包与协议兼容已签收。** Claude Desktop 界面内的安装、调用和卸载留待实测，远程侧栏另需部署 HTTPS 连接器。[官方 MCPB 工具](https://github.com/modelcontextprotocol/mcpb/blob/main/CLI.md)
+
+**Windows 编辑器状态栏。** 从锁定发行版导出的 VSIX 在 Microsoft VS Code 1.148.0 的隔离配置中启动后，右下角显示「Fixture Portal」。实际点击后，菜单只列出清单中的公开项「Account / accounts.example.org」。按 Esc 返回编辑器，未访问该地址。在同一窗口关闭扩展的状态栏设置，入口立即消失，重新启用后立即恢复。卸载并重开隔离配置后，扩展列表为空，状态栏入口已移除。安装与卸载前后 3,303 个宿主文件逐字节一致。**Windows VS Code 兼容宿主的状态栏交互已签收。** 本机登记的是独立 Antigravity Desktop 2.36.0，Antigravity IDE 原宿主的显示与交互仍待实测。独立 Desktop 底部状态栏仍待可用的宿主接口。
+
+本轮 Windows x64 回归通过 Rust 工作区 397 项、锁定版专项 75 项、前端 98 项及真实 Edge DOM 7 组。社区版和锁定版均通过全工作区、全目标严格 Clippy。实际 Windows 凭据库、Codex CLI、编辑器安装卸载和 Edge 指针回归均通过。历史差分回放的 JS 操作键与菜单、41 个 Codex 门控用例、326 个 Antigravity 用例的内存和磁盘结果均与签收基线一致。根目录人工验收 EXE 为 18,663,936 字节，SHA-256 为 `2ac12702fa63c070d5a1ee1bc3ddbe18426d84dfbfd8c5b4a949396a87fb7ab6`。已核对内嵌前端和扩展模板，保留运行中的管理器。安装版持久关联的首次冷启动、真实服务商 L2 和跨平台宿主仍待实测。
 
 ### 本地验收记录
 

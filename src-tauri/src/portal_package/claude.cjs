@@ -14,14 +14,18 @@ function error(code, message) {
   return { error: { code, message } };
 }
 
-function dispatch(method, params) {
-  const meta = params?._meta;
+function dispatch(method, params = {}) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    return error(-32602, "Invalid parameters");
+  }
+  const meta = params._meta;
   const requested = meta?.["io.modelcontextprotocol/protocolVersion"];
-  if (requested !== undefined) {
+  const clientCapabilities = meta?.["io.modelcontextprotocol/clientCapabilities"];
+  if (method === "server/discover" || requested !== undefined || clientCapabilities !== undefined) {
+    if (typeof requested !== "string") return error(-32602, "Invalid protocol version");
     if (requested !== modern) {
       return { error: { code: -32022, message: "Unsupported protocol version", data: { supported, requested } } };
     }
-    const clientCapabilities = meta["io.modelcontextprotocol/clientCapabilities"];
     if (!clientCapabilities || typeof clientCapabilities !== "object" || Array.isArray(clientCapabilities)) {
       return error(-32602, "Invalid client capabilities");
     }
@@ -31,6 +35,11 @@ function dispatch(method, params) {
     if (response.result) {
       response.result.resultType = "complete";
       response.result._meta = { "io.modelcontextprotocol/serverInfo": serverInfo };
+      if (method === "server/discover" || method === "prompts/list") {
+        // These directories are fixed by the public metadata in this installed bundle.
+        response.result.ttlMs = 60000;
+        response.result.cacheScope = "public";
+      }
     }
     return response;
   }
