@@ -1,0 +1,123 @@
+{
+  "host": "Claude Desktop for Windows",
+  "desktopAppVersion": "18.19841.1",
+  "signedIn": true,
+  "initialExtensionsListed": 0,
+  "filename": "Fixture-Portal-0.1.1.mcpb",
+  "sha256": "183cae2ceb821396a565c0327413b8ad0a920e7d83a9b7384c821283a8431969",
+  "preview": {
+    "title": "Fixture Portal",
+    "version": "0.1.1",
+    "requirementsMet": true,
+    "prompt": "cca-portal",
+    "publicEntries": 3
+  },
+  "installation": {
+    "status": "verified",
+    "enabled": true,
+    "serverStatus": "Running",
+    "installedFilesMatchArchive": [
+      "manifest.json",
+      "server/index.cjs"
+    ]
+  },
+  "invocation": {
+    "status": "verified",
+    "menu": [
+      "+",
+      "Plugins",
+      "Add from Fixture Portal",
+      "Cca-portal"
+    ],
+    "attachment": "cca-portal_text",
+    "bodyMatchesManifestAfterWhitespaceNormalization": true,
+    "allThreeUrlsMatch": true,
+    "methodGetsBefore": 0,
+    "methodGetsAfter": 1,
+    "chatSent": false,
+    "draftAttachmentRemoved": true
+  },
+  "uninstall": {
+    "status": "verified",
+    "verifiedOnLocalDate": "2026-12-02",
+    "dialog": "Uninstall Fixture Portal?",
+    "removesExtensionConfiguration": true,
+    "installedListAfter": "No extensions installed",
+    "localMcpListAfter": "No servers added",
+    "chatPluginsSubmenuOpen": true,
+    "fixturePortalEntriesAfter": 0,
+    "extensionsParentExists": true,
+    "installedPackageDirectoryExists": false
+  },
+  "isolatedStdio": {
+    "host": "Windows x64 Node stdio (real exported bundle)",
+    "node": "v24.18.0",
+    "package": "Fixture-Portal-0.1.1.mcpb",
+    "version": "0.1.1",
+    "sha256": "183cae2ceb821396a565c0327413b8ad0a920e7d83a9b7384c821283a8431969",
+    "actualDesktopUi": false,
+    "providerAccountUsed": false,
+    "accessModel": "Node filesystem/process permissions; allowlisted package imports, outbound socket/pipe and HTTP/web primitives blocked by preload; stdin, stdout connected to test parent.",
+    "protocols": [
+      {
+        "version": "2026-07-28",
+        "discover": true,
+        "list": true,
+        "promptBytesMatchManifest": true,
+        "directAccountTool": false,
+        "directAccountPrompt": false,
+        "resources": false,
+        "dataConnections": 0,
+        "managerPipeConnections": 0,
+        "denialControlsPassed": [
+          "TCP",
+          "named pipe",
+          "fetch",
+          "outside file",
+          "child process disabled",
+          "file writes disabled",
+          "workers disabled"
+        ],
+        "entryImports": [
+          "../manifest.json",
+          "node:readline"
+        ]
+      },
+      {
+        "version": "2025-11-25",
+        "discover": true,
+        "list": true,
+        "promptBytesMatchManifest": true,
+        "directAccountTool": false,
+        "directAccountPrompt": false,
+        "resources": false,
+        "dataConnections": 0,
+        "managerPipeConnections": 0,
+        "denialControlsPassed": [
+          "TCP",
+          "named pipe",
+          "fetch",
+          "outside file",
+          "child process disabled",
+          "file writes disabled",
+          "workers disabled"
+        ],
+        "entryImports": [
+          "../manifest.json",
+          "node:readline"
+        ]
+      }
+    ],
+    "prompt": "cca-portal",
+    "links": {
+      "total": 3,
+      "publicHTTPS": 1,
+      "managerActions": [
+        "account_status",
+        "switch_official"
+      ]
+    },
+    "toolsDeclared": false,
+    "requestedLinkNavigations": 0
+  }
+}
