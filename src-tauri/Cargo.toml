@@ -7,6 +7,9 @@ authors.workspace = true
 repository.workspace = true
 description = "Auditable open-source Tauri v2 manager for Codex, Claude, and Antigravity desktop apps."
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(cca_client_portal)', 'cfg(cca_codex_account_sidebar)', 'cfg(cca_codex_route_switch)'] }
+
 [lib]
 name = "cca_app_manager_lib"
 crate-type = ["rlib"]

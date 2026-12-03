@@ -14,13 +14,21 @@ Codex 切出时保存官方凭据。API 使用独立提供商的 Bearer 凭据�
 
 API 激活期间，客户端从自身配置格式规定的字段读取第三方凭据。回官方时移除本工具写入的活跃明文密钥。Claude Desktop 使用独立的 `Claude-3p` 配置库，已由客户端原生加密的自有条目可保留为停用状态。工作台检查本机管理策略，以及 Windows 当前与历史数据目录；出现多个可能的配置根时提示核对。参见 [Claude Desktop 配置来源](https://claude.com/docs/third-party/claude-desktop/configuration-format) 和 [数据与凭据存储](https://claude.com/docs/third-party/claude-desktop/data-storage)。
 
+## Codex 原侧栏运行中切换
+
+固定 Windows 宿主的原侧栏通过已有本机 App Server 更新新会话的默认线路。管理器和侧栏共用配置根的协调锁、Windows Credential Manager 凭据库、`current.json` 活动槽位和 `pending.json` 恢复入口。运行中的切换保留登录文件和历史，后续管理器事务识别这类槽位并保留历史原有的提供商归属。[Windows 原侧栏切换验收](../acceptance/windows-codex-native-route-switch.json)
+
+预览绑定配置根、宿主窗口、当前 App Server 连接、目标槽位和用户配置层版本。取消、重复确认和配置变更后的旧确认均无权提交。确认时重核发行版策略、活动线路和恢复状态，由 `config/batchWrite` 在用户配置层同批更新默认线路、模型和受管服务商表。切回官方按已保存的官方设置恢复模型及线路，并清除完整受管服务商表。API 密钥经宿主主进程交给现有 App Server。渲染侧只收线路标签、提示和当次预览凭证。[配置层读写契约](https://github.com/openai/codex/blob/rust-v0.171.0-alpha.13.2/codex-rs/app-server-protocol/src/protocol/v2/config.rs#L1111)
+
+派发前在凭据库登记受管字段的变更前后值和目标槽位，持久化待恢复标记。回执丢失时，恢复比较磁盘上的受管字段，确认写入后发布活动指针并完成幂等审计。宿主仍运行且磁盘保留旧值时继续等待，宿主关闭后可通过管理器撤销未写入的准备。独立改动造成受管字段与两侧均不匹配时暂停恢复。清理前持久化最终槽位，保护已发布决定并支持再次清理。
+
 ## 引擎验收
 
 2026-11-29 在 Windows 上以 `7649c6d` 为基线完成首个切片验收。工作区 Rust 回归通过 301 项，另行运行的原生凭据库测试通过。全部目标的严格 Clippy（`-D warnings`）、编译检查、格式检查、前端生产构建、8 项 Node 测试、38 项 React 测试和 7 组真实 Edge 回归均通过。历史差分中，Claude/Codex 的 216 个场景、Antigravity 两条入口各 326 个场景及 M2.1 的 41 个场景均与 Slice 3 基线一致。
 
 正式回归通过引擎公开入口执行「官方 → API → 官方 → 已保存 API」。Codex 用真实 SQLite 和 JSONL 夹具核对凭据原始字节、历史归属、正文与归档，包括子进程在提交决定前后硬退出的恢复。Claude Code 与 Claude Desktop 分别核对用户配置、凭据或 Cookies、会话与历史文件。测试只使用合成账户资料。[切换回归](../../crates/engines/connections/tests/switch.rs) · [SQLite 与 JSONL 专项](../../crates/engines/connections/tests/history.rs)
 
-Windows Credential Manager 的独立测试使用一次性应用条目，验证 8,193 字节的分块存取、覆盖、空值与删除。macOS Keychain 真机测试和桌面客户端真实账户登录保留为平台联调项目。[原生凭据库测试](../../crates/engines/connections/src/vault/tests.rs)
+Windows Credential Manager 的独立测试使用一次性应用条目，验证 8,193 字节的分块存取、覆盖、空值与删除。固定 Windows Codex 另已验证真实 OAuth 登录和切回官方后的额度读取。macOS Keychain 真机测试和其他宿主的真实账户登录按平台继续验收。[原生凭据库测试](../../crates/engines/connections/src/vault/tests.rs) · [Windows Codex 验收](../acceptance/windows-codex-native-route-switch.json)
 
 ## 桌面切换与验收
 

@@ -326,6 +326,7 @@ fn windows_stock_sidebar_install_query_fixture_and_restore() {
                                 preload: include_bytes!(
                                     "../../crates/adapters/codex/src/account_portal/preload.js"
                                 ),
+                                route_switch: None,
                             },
                         )),
                         state.process_probe.as_ref(),

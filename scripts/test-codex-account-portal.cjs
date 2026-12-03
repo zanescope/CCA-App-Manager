@@ -61,6 +61,7 @@ test('Codex account portal masks native results before and after probes and rech
   let config={model_provider:'cca_managed',model_providers:{cca_managed:provider}};
   const local={
     getConnectionState:()=> 'connected',
+    getAuthMethod:async()=> 'chatgpt',
     sendAppServerRequest:async (method,args)=>{
       assert.equal(method,'config/read');assert.equal(args.includeLayers,false);
       return {config};
@@ -93,6 +94,9 @@ test('Codex account portal masks native results before and after probes and rech
   const count=calls;
   config={...config,profile:'other'};
   assert.equal((await read()).mode,'unavailable');
+  assert.equal(calls,count);
+  config={};
+  assert.deepEqual(await read(),{mode:"official",keyStatus:"not-applicable"});
   assert.equal(calls,count);
 });
 

@@ -15,11 +15,13 @@ use std::{
 use tx_engine::{AuditSink, SharedStateRoot, StagedFileWrite, TxRequest};
 use ConnectionError as Error;
 
+mod codex_live;
 mod official_return;
 mod preview;
 mod probe;
 mod profile_text;
 mod storage;
+pub use codex_live::{CodexLiveCommit, CodexLiveEdit};
 pub use preview::FieldChange;
 pub use probe::{PortalProbeContext, PortalProbeCredential};
 pub use storage::require_no_pending_switch;
@@ -136,6 +138,7 @@ enum Format {
     V1,
     OfficialReturnV2,
     DesktopOfficialV3,
+    CodexLiveV4,
 }
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Active {
@@ -198,6 +201,8 @@ struct Pending {
     previous: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     supersedes: Option<PriorSwitch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<codex_live::Phase>,
 }
 
 struct Planned {
@@ -230,10 +235,10 @@ impl ConnectionEngine<'_> {
         selection: Selection<'_>,
     ) -> Result<SwitchPreview> {
         let scope = Scope::new(self.shared, home, client)?;
-        Ok(self.plan(&scope, selection)?.preview)
+        Ok(self.plan(&scope, selection, false)?.preview)
     }
 
-    fn plan(&self, scope: &Scope, selection: Selection<'_>) -> Result<Planned> {
+    fn plan(&self, scope: &Scope, selection: Selection<'_>, live: bool) -> Result<Planned> {
         scope.require_other_idle()?;
         let interrupted = if scope.has_pending()? {
             if !matches!(selection, Selection::Official(_)) {
@@ -260,8 +265,10 @@ impl ConnectionEngine<'_> {
             Selection::Official(_) => Slot::Official,
             _ => Slot::Provider,
         };
-        let migrate_history = scope.client == Client::Codex && active.slot != to;
-        let origin = if active.slot == Slot::Provider && scope.client == Client::Codex {
+        let legacy_history =
+            scope.client == Client::Codex && !live && active.format != Format::CodexLiveV4;
+        let migrate_history = legacy_history && active.slot != to;
+        let origin = if legacy_history && active.slot == Slot::Provider {
             let previous = saved.as_ref().ok_or(Error::Invalid)?;
             scope.read_origin(
                 self.vault,
@@ -464,7 +471,7 @@ impl ConnectionEngine<'_> {
         let _outer =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-switch")?;
-        let mut planned = self.plan(&scope, selection)?;
+        let mut planned = self.plan(&scope, selection, false)?;
         if planned.preview.confirmation != confirmation {
             return Err(Error::Conflict);
         }
@@ -484,6 +491,7 @@ impl ConnectionEngine<'_> {
             supersedes,
             tx: tx.clone(),
             previous: planned.active.provider.clone(),
+            live: None,
         };
         let lock = scope.wal_lock(self.flavor, &pending)?;
         tx_engine::write_atomic_json(&scope.dir.join("pending.json"), &pending, &tx)?;
@@ -508,7 +516,9 @@ impl ConnectionEngine<'_> {
             let plan_bytes = encode(&plan)?;
             tx_engine::write_synced_bytes(&work.join("plan.json"), &plan_bytes)?;
             let mut result = Active {
-                format: if planned.dormant_gateway.is_some() {
+                format: if planned.active.format == Format::CodexLiveV4 {
+                    Format::CodexLiveV4
+                } else if planned.dormant_gateway.is_some() {
                     Format::DesktopOfficialV3
                 } else {
                     Format::V1
@@ -623,6 +633,10 @@ impl ConnectionEngine<'_> {
             return Ok(scope.active()?.slot);
         };
         let pending = Pending::parse(&bytes)?;
+        if pending.format == Format::CodexLiveV4 {
+            closed()?;
+            return self.finish_codex_live(&scope, pending, true);
+        }
         let lock = scope.wal_lock(self.flavor, &pending)?;
         let mut committed = false;
         if let Some(dir) = tx_engine::existing_journal_dir(lock.install_state_dir(), &pending.tx)? {

@@ -11,9 +11,9 @@ impl Pending {
         if let Some(id) = &pending.previous {
             valid_revision(id)?;
         }
-        match (&pending.format, &pending.supersedes) {
-            (Format::V1, None) => (),
-            (Format::OfficialReturnV2, Some(old))
+        match (&pending.format, &pending.supersedes, &pending.live) {
+            (Format::V1, None, None) | (Format::CodexLiveV4, None, Some(_)) => (),
+            (Format::OfficialReturnV2, Some(old), None)
                 if old.tx != pending.tx && pending.previous.as_ref() == Some(&old.tx) =>
             {
                 valid_revision(&old.tx)?;
@@ -33,6 +33,7 @@ impl PriorSwitch {
             tx: self.tx.clone(),
             previous: self.previous.clone(),
             supersedes: None,
+            live: None,
         }
     }
 }
@@ -147,7 +148,7 @@ impl ConnectionEngine<'_> {
         let pending =
             Pending::parse(&read(&scope.dir.join("pending.json"))?.ok_or(Error::Pending)?)?;
         let active = scope.active()?;
-        if pending.supersedes.is_some()
+        if pending.format != Format::V1
             || active.slot != Slot::Provider
             || active.provider.as_ref() != Some(&pending.tx)
         {

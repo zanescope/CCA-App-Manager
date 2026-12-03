@@ -6,6 +6,7 @@ license.workspace = true
 description = "Recoverable official subscription and API provider profile switching."
 
 [dependencies]
+chrono.workspace = true
 ts-rs.workspace = true
 fs-guard.workspace = true
 idna = "1"

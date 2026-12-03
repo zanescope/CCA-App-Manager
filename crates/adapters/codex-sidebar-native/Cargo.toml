@@ -1,0 +1,18 @@
+[package]
+name = "codex-sidebar-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "In-process Node-API binding for the pinned Windows Codex side panel."
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))'.dependencies]
+connections = { path = "../../engines/connections" }
+tx-engine = { path = "../../foundation/tx-engine" }
+workbench = { path = "../../workbench" }
+serde.workspace = true
+serde_json.workspace = true
+zeroize = "1"

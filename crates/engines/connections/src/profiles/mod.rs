@@ -7,7 +7,7 @@ mod claude;
 mod codex;
 
 pub(crate) use claude::{displaced_gateway, interrupted_desktop_official, DormantGateway};
-pub(crate) use codex::is_official_auth;
+pub(crate) use codex::{codex_live_route, is_official_auth, CodexRoute};
 pub use codex::{official_history_provider, CODEX_PROVIDER_ID};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, ts_rs::TS)]

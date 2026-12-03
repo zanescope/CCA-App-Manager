@@ -1,0 +1,114 @@
+{
+  "testedOn": "2026-12-04",
+  "platform": "Windows x64",
+  "packageVersion": "26.1120.6357.0",
+  "appServerVersion": "0.171.0-alpha.13.2",
+  "scope": "Version-pinned isolated Windows Codex Desktop native sidebar",
+  "stockControl": {
+    "originalNativeSidebarDisplayedBothSyntheticProviders": true,
+    "fixtureCredentialBytesIdentical": true
+  },
+  "nativeSwitch": {
+    "visibleControlWasNativeSidebar": true,
+    "defaults": [
+      "openai",
+      "cca_managed",
+      "openai"
+    ],
+    "previewAndCancellationPreservedConfig": true,
+    "staleConfirmationPreservedExternalEdit": true,
+    "officialReturnRemovedManagedProviderTableAndToken": true,
+    "activeHistoryAndFixtureCredentialBytesIdentical": true,
+    "bothProviderHistoriesVisibleBeforeAndAfter": true,
+    "fixtureCredentialType": "synthetic API credential for offline desktop bootstrap"
+  },
+  "processObservations": {
+    "method": "Windows Job lifetime process starts, assigned before host execution and sampled across the complete interaction sequence after a stable startup baseline",
+    "steps": [
+      {
+        "action": "official-to-api-preview",
+        "processStarts": 0
+      },
+      {
+        "action": "cancel-preview",
+        "processStarts": 0
+      },
+      {
+        "action": "confirm-api",
+        "processStarts": 0
+      },
+      {
+        "action": "reject-stale-official-preview",
+        "processStarts": 0
+      },
+      {
+        "action": "confirm-official",
+        "processStarts": 0
+      }
+    ],
+    "additionalStarts": 0,
+    "managerProcessUsed": false
+  },
+  "coldStart": {
+    "officialThreadVisible": true,
+    "apiThreadVisible": true,
+    "credentialBytesIdentical": true,
+    "historyBytesIdentical": true,
+    "activeProfileFieldsIdentical": true,
+    "managedProviderTableAbsent": true,
+    "completeConfigByteIdentical": false,
+    "changedTopOrSectionKeys": [
+      "mcp_servers.node_repl.env.SKY_CUA_NATIVE_PIPE_DIRECTORY"
+    ]
+  },
+  "isolatedAppServer": {
+    "officialDefaultAndProviderTableRemovalCommittedInOneBatch": true,
+    "syntheticOAuthAndHistoryBytesIdentical": true,
+    "archivedHistoryByteIdenticalAndListed": true,
+    "inferenceRequestsIssued": false
+  },
+  "regression": {
+    "existingSidebarAndHttpsNodeTestsPassed": 13,
+    "workspaceRustTestsPassed": 423,
+    "lockedFlavorBuildAndIpcTestsPassed": 54,
+    "nodeTestsPassed": 24,
+    "frontendTestsPassed": 113,
+    "releaseFrontendBuildPassed": true,
+    "strictWorkspaceClippyPassed": true,
+    "strictLockedFlavorClippyPassed": true,
+    "optedInNativeAddonBuildAndStrictClippyPassed": true,
+    "browserRegression": {
+      "edgeOutcome": "timeout",
+      "validatedBrowser": "Chrome 158.0.8127.88",
+      "antigravityDomSuitesPassed": 7,
+      "codexSidebarPointerPassed": true
+    }
+  },
+  "productionSwitch": {
+    "sameWindowsCredentialManagerAndActiveSlotAsManager": true,
+    "previewAndCancellationPreservedConfig": true,
+    "staleConfirmationPreservedExternalEdit": true,
+    "appServerBatchWrites": 2,
+    "faultInjectedAfterFirstBatchCommit": true,
+    "recoveredWithoutReissuingCommit": true,
+    "durableFinalSlot": "Official",
+    "savedProviderSlotRetained": true,
+    "recoveryPendingAfterExit": false,
+    "officialReturnRemovedManagedProviderTableAndToken": true,
+    "actualOAuthAccountReadSucceeded": true,
+    "authenticatedOfficialQuotaReadSucceeded": true,
+    "oauthCredentialFileByteIdentical": true,
+    "twoSyntheticHistoriesRemainedVisible": true,
+    "twoSyntheticHistoriesByteIdenticalAtEveryStepAfterStartupStabilized": true,
+    "credentialsAbsentFromPanelAndApplicationLogs": true,
+    "jobProcessStartsBefore": 53,
+    "jobProcessStartsAfter": 53,
+    "additionalJobProcessStarts": 0,
+    "managerProcessUsed": false
+  },
+  "fixturesExited": true,
+  "pending": [
+    "other desktop builds and platforms"
+  ],
+  "milestoneStatus": "accepted for the pinned Windows Codex route switch"
+}

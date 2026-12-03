@@ -174,6 +174,16 @@ function trustedWindow(event) {
 }
 
 function install(getLocalConnection, rawPolicy) {
+  if (rawPolicy.routeSwitch) {
+    try {
+      require("./cca-route-switch.cjs").install({
+        ipcMain, getLocalConnection, trustedWindow, privacyHidden, policy: rawPolicy.routeSwitch,
+        exchange: require("./cca-route-switch.node").exchange,
+      });
+    } catch {
+      ipcMain.handle("cca:codex-route:switch", () => ({ status: "unavailable" }));
+    }
+  }
   const fixture = rawPolicy.fixture === true;
   const balance = allowedUrl(rawPolicy.balance, fixture);
   const validation = allowedUrl(rawPolicy.validation, fixture);
@@ -213,7 +223,7 @@ function install(getLocalConnection, rawPolicy) {
         if (!scoped?.token) {
           session = undefined;
           if (scoped) return { mode: "provider", keyStatus: "missing", hidden: true };
-          if (config?.model_provider !== "openai") return unavailable();
+          if (!config || (config.model_provider ?? "openai") !== "openai") return unavailable();
           const method = await local.getAuthMethod?.();
           if (trustedWindow(event) && local === getLocalConnection() &&
               local.getConnectionState() === "connected" &&

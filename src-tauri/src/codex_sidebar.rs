@@ -11,12 +11,19 @@ use workbench::{
 
 use crate::{connections::ConnectionIpcState, flavor::PortalPresentation};
 
-pub(crate) fn installation_assets() -> Option<AccountSidebarAssets> {
+pub(crate) fn installation_assets() -> Option<AccountSidebarAssets<'static>> {
     #[cfg(all(windows, cca_codex_account_sidebar))]
     {
         Some(AccountSidebarAssets {
             main: include_bytes!("../../crates/adapters/codex/src/account_portal/main.cjs"),
             preload: include_bytes!("../../crates/adapters/codex/src/account_portal/preload.js"),
+            #[cfg(cca_codex_route_switch)]
+            route_switch: Some((
+                include_bytes!("../../crates/adapters/codex/src/account_portal/route-switch.cjs"),
+                include_bytes!(concat!(env!("OUT_DIR"), "/codex-sidebar-native.dll")),
+            )),
+            #[cfg(not(cca_codex_route_switch))]
+            route_switch: None,
         })
     }
     #[cfg(not(all(windows, cca_codex_account_sidebar)))]
@@ -33,8 +40,10 @@ pub(crate) fn installation_policy(
         return Ok(None);
     }
     let flavor = &connections.flavor;
-    if installation_assets().is_none()
-        || flavor.flavor_id.eq_ignore_ascii_case("community")
+    let Some(assets) = installation_assets() else {
+        return Ok(None);
+    };
+    if flavor.flavor_id.eq_ignore_ascii_case("community")
         || !flavor.client_portal.as_ref().is_some_and(|portal| {
             portal.codex_in_process_sidebar
                 && portal.clients.codex
@@ -52,15 +61,23 @@ pub(crate) fn installation_policy(
         .validation
         .as_ref()
         .ok_or_else(|| WorkbenchError::precondition("此发行版缺少 Codex 密钥核验策略。"))?;
-    flavor
-        .endpoint_policy()
-        .validated_endpoint(&balance.endpoint.url)?;
-    Ok(Some(AccountSidebarPolicy::configured(
+    let endpoints = flavor.endpoint_policy();
+    endpoints.validated_endpoint(&balance.endpoint.url)?;
+    let sidebar = AccountSidebarPolicy::configured(
         &balance.endpoint.url,
         &validation.url,
         balance.endpoint.cooldown_secs,
         validation.cooldown_secs,
-    )?))
+    )?;
+    Ok(Some(if assets.route_switch.is_some() {
+        sidebar.with_route_switch(
+            &flavor.flavor_id,
+            endpoints.allow_custom_endpoints,
+            endpoints.allowed_hosts,
+        )
+    } else {
+        sidebar
+    }))
 }
 
 struct Review {

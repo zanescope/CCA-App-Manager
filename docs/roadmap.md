@@ -57,4 +57,6 @@ Codex 固定 Windows 构建的隔离原型已通过真实侧栏验收。宿主�
 
 Codex 原侧栏的正式 HTTPS 自动回归覆盖证书、IPv4/IPv6 地址绑定、重定向、分块上限与换钥后的独立核验。隔离 Windows 真实侧栏已通过真实服务商独立核验、断连回退与重连，四次查询的进程增量均为零。补查确认兼容订阅限额与用量无法得到控制台可用余额，同一模型密钥暂未获得可用的账户余额响应。L2 可用人民币余额和实额隐私遮罩继续待验。[HTTPS 回归与联调记录](design/client-portal.md#真实服务商联调)
 
-Claude、Antigravity 和客户端内线路切换保留待验。既有真实宿主结果按历史版本保留。M3B 按[接口核验设计](design/verification.md)独立实现与验收。
+Windows 固定版 Codex 原侧栏线路切换已签收。沿用现有 Windows 凭据库、活动槽位和恢复事务。预览取消与过期确认保持原配置或外部改动。首次提交丢回执后成功收尾，切回官方清除受管线路表及 API 密钥并通过真实 OAuth 读取官方额度。宿主稳定后，OAuth 文件和两条合成历史逐阶段字节一致，Windows Job 累计进程数保持 53。[Windows Codex 原侧栏切换验收](acceptance/windows-codex-native-route-switch.json)
+
+Claude、Antigravity 的宿主专项继续待验。既有真实宿主结果按历史版本保留。M3B 按[接口核验设计](design/verification.md)独立实现与验收。

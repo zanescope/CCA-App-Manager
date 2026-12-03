@@ -1,4 +1,5 @@
 use super::{base_url_without_v1, file, ProfileError, ProfileFiles, ProviderProfile};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
@@ -7,6 +8,80 @@ const CONFIG: &str = "config.toml";
 const AUTH: &str = "auth.json";
 const PROVIDERS: &str = "model_providers";
 const SELECTORS: [&str; 2] = ["model_provider", "model"];
+
+/// The fields shared by the file adapter and the live App Server edit. They
+/// compare by value across App Server's TOML serialization.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CodexGateway {
+    name: String,
+    base_url: String,
+    wire_api: String,
+    requires_openai_auth: bool,
+    experimental_bearer_token: String,
+}
+
+impl Drop for CodexGateway {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.experimental_bearer_token.zeroize();
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CodexRoute {
+    pub model_provider: Option<String>,
+    pub model: Option<String>,
+    pub gateway: Option<CodexGateway>,
+}
+
+fn gateway(item: &Item) -> Result<CodexGateway, ProfileError> {
+    let entry = table(Some(item))?.ok_or(ProfileError::Invalid(CONFIG))?;
+    if entry.len() != 5 {
+        return Err(ProfileError::Conflict(CONFIG));
+    }
+    let string = |key| {
+        entry
+            .get(key)
+            .and_then(Item::as_str)
+            .map(str::to_owned)
+            .ok_or(ProfileError::Conflict(CONFIG))
+    };
+    Ok(CodexGateway {
+        name: string("name")?,
+        base_url: string("base_url")?,
+        wire_api: string("wire_api")?,
+        requires_openai_auth: entry
+            .get("requires_openai_auth")
+            .and_then(Item::as_bool)
+            .ok_or(ProfileError::Conflict(CONFIG))?,
+        experimental_bearer_token: string("experimental_bearer_token")?,
+    })
+}
+
+pub(crate) fn codex_live_route(files: &ProfileFiles) -> Result<CodexRoute, ProfileError> {
+    let doc = document(file(files, CONFIG)?)?;
+    require_unshadowed_route(&doc)?;
+    require_builtin_openai(&doc)?;
+    let string = |key| {
+        doc.get(key)
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or(ProfileError::Invalid(CONFIG))
+            })
+            .transpose()
+    };
+    let gateway = table(doc.get(PROVIDERS))?
+        .and_then(|t| t.get(CODEX_PROVIDER_ID))
+        .map(gateway)
+        .transpose()?;
+    Ok(CodexRoute {
+        model_provider: string("model_provider")?,
+        model: string("model")?,
+        gateway,
+    })
+}
 
 fn document(bytes: Option<&[u8]>) -> Result<DocumentMut, ProfileError> {
     std::str::from_utf8(bytes.unwrap_or_default())
@@ -142,17 +217,11 @@ pub(crate) fn codex_probe_route(
 pub fn official_history_provider(saved: &ProfileFiles) -> Result<String, ProfileError> {
     let doc = document(file(saved, CONFIG)?)?;
     require_unshadowed_route(&doc)?;
+    require_builtin_openai(&doc)?;
     if doc
         .get("model_provider")
         .is_some_and(|v| v.as_str() != Some("openai"))
-        || doc.get("openai_base_url").is_some_and(|v| {
-            v.as_str().map(|s| s.trim_end_matches('/')) != Some("https://api.openai.com/v1")
-        })
-        || doc
-            .get("forced_login_method")
-            .is_some_and(|v| v.as_str() != Some("chatgpt"))
-        || table(doc.get(PROVIDERS))?
-            .is_some_and(|t| t.contains_key("openai") || t.contains_key(CODEX_PROVIDER_ID))
+        || table(doc.get(PROVIDERS))?.is_some_and(|t| t.contains_key(CODEX_PROVIDER_ID))
     {
         return Err(ProfileError::Conflict(CONFIG));
     }
@@ -163,6 +232,19 @@ pub fn official_history_provider(saved: &ProfileFiles) -> Result<String, Profile
         }
     }
     Ok("openai".to_owned())
+}
+
+fn require_builtin_openai(doc: &DocumentMut) -> Result<(), ProfileError> {
+    if doc.get("openai_base_url").is_some_and(|v| {
+        v.as_str().map(|s| s.trim_end_matches('/')) != Some("https://api.openai.com/v1")
+    }) || doc
+        .get("forced_login_method")
+        .is_some_and(|v| v.as_str() != Some("chatgpt"))
+        || table(doc.get(PROVIDERS))?.is_some_and(|t| t.contains_key("openai"))
+    {
+        return Err(ProfileError::Conflict(CONFIG));
+    }
+    Ok(())
 }
 
 fn set_string(doc: &mut DocumentMut, key: &str, new_value: &str) {
@@ -266,7 +348,7 @@ fn restore_config(
     let now = table(doc.get(PROVIDERS))?.and_then(|t| t.get(CODEX_PROVIDER_ID));
     let expected = table(after.get(PROVIDERS))?.and_then(|t| t.get(CODEX_PROVIDER_ID));
     if let Some(entry) = now {
-        if Some(entry.to_string()) != expected.map(ToString::to_string) {
+        if Some(gateway(entry)?) != expected.map(gateway).transpose()? {
             return Err(ProfileError::Conflict(CONFIG));
         }
         let providers = doc

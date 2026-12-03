@@ -13,22 +13,41 @@ use asar_core::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options: Vec<_> = env::args_os().skip(1).collect();
-    let [stock_root, dest, fixture_port] = options.as_slice() else {
+    let [stock_root, dest, fixture_port, native @ ..] = options.as_slice() else {
         return Err(
-            "usage: stage_account_portal <isolated-original> <new-output-directory> <fixture-port>"
+            "usage: stage_account_portal <isolated-original> <new-output-directory> <fixture-port> [route-addon]"
                 .into(),
         );
+    };
+    let addon = match native {
+        [] => None,
+        [path] => Some(fs::read(path)?),
+        _ => return Err("expected at most one route addon".into()),
     };
     let stock_root = fs::canonicalize(Path::new(stock_root))?;
     let dest = Path::new(dest);
     let port = fixture_port.to_str().ok_or("bad port")?.parse::<u16>()?;
     let source = stock_root.join("resources/app.asar");
     let exe = stock_root.join("ChatGPT.exe");
+    let mut policy = AccountSidebarPolicy::fixture(port)?;
+    if addon.is_some() {
+        policy = policy.with_route_switch(
+            "isolated-route-fixture",
+            false,
+            ["provider.fixture.invalid".into()],
+        );
+    }
     let assets = AccountSidebarAssets {
         main: include_bytes!("../src/account_portal/main.cjs"),
         preload: include_bytes!("../src/account_portal/preload.js"),
+        route_switch: addon.as_deref().map(|bytes| {
+            (
+                include_bytes!("../src/account_portal/route-switch.cjs").as_slice(),
+                bytes,
+            )
+        }),
     };
-    let spec = plan_account_sidebar(&source, &exe, &AccountSidebarPolicy::fixture(port)?, assets)?;
+    let spec = plan_account_sidebar(&source, &exe, &policy, assets)?;
     let parsed = open_header(&source)?;
     fs::create_dir(dest)?;
     let outcome = patch_asar_to_staged_file(&parsed, &spec, &dest.join("app.asar"))?;

@@ -150,7 +150,7 @@ impl OperationCoordinator {
         asar: &Path,
         action: CodexAccountSidebarAction,
         confirmation: &str,
-        installation: Option<(&AccountSidebarPolicy, AccountSidebarAssets)>,
+        installation: Option<(&AccountSidebarPolicy, AccountSidebarAssets<'_>)>,
         probe: &dyn ProcessProbe,
     ) -> Result<TxJournal, WorkbenchError> {
         let policy = installation.map(|(policy, _)| policy);

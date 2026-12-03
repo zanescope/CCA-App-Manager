@@ -101,6 +101,7 @@ impl Scope {
         let active: Active = decode(&bytes)?;
         match active.format {
             Format::V1 => (),
+            Format::CodexLiveV4 if self.client == Client::Codex => (),
             Format::DesktopOfficialV3
                 if self.client == Client::ClaudeDesktop
                     && active.slot == Slot::Official

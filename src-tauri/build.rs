@@ -14,12 +14,25 @@ fn write_connection_flavor() -> Result<(), &'static str> {
         println!("cargo:rerun-if-changed={}", path.display());
     })?;
     let flavor = compiled.public;
-    println!("cargo:rustc-check-cfg=cfg(cca_client_portal)");
-    println!("cargo:rustc-check-cfg=cfg(cca_codex_account_sidebar)");
+    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo output directory")?);
     if let Some(portal) = &flavor.client_portal {
         println!("cargo:rustc-cfg=cca_client_portal");
         if portal.codex_in_process_sidebar {
             println!("cargo:rustc-cfg=cca_codex_account_sidebar");
+            if env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
+                let workspace = PathBuf::from(
+                    env::var_os("CARGO_MANIFEST_DIR").ok_or("missing Cargo manifest directory")?,
+                );
+                let addon = workspace.join("../target/release/codex_sidebar_native.dll");
+                println!("cargo:rerun-if-changed={}", addon.display());
+                if addon.is_file() {
+                    fs::copy(addon, out.join("codex-sidebar-native.dll"))
+                        .map_err(|_| "cannot embed Codex route switch addon")?;
+                    println!("cargo:rustc-cfg=cca_codex_route_switch");
+                } else if env::var("PROFILE").as_deref() == Ok("release") {
+                    return Err("build the x64 Codex sidebar addon with npm run tauri:build");
+                }
+            }
         }
         for placement in &portal.requested_host_placements {
             println!("cargo:warning=clientPortal: {placement}");
@@ -27,7 +40,6 @@ fn write_connection_flavor() -> Result<(), &'static str> {
     }
     let public =
         serde_json::to_vec(&flavor).map_err(|_| "cannot encode public connection policy")?;
-    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo output directory")?);
     let account =
         serde_json::to_vec(&compiled.account).map_err(|_| "cannot encode portal probe policy")?;
     fs::write(out.join("portal-account-policy.json"), account)
