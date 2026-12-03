@@ -2,6 +2,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+mod codex_sidebar;
 pub mod commands;
 pub mod connections;
 pub mod flavor;
@@ -77,6 +78,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
         .manage(privacy)
         .manage(state)
         .manage(connections)
+        .manage(codex_sidebar::CodexSidebarReviews::default())
         .setup(|app| {
             if app.try_state::<portal::PortalDesktop>().is_none() {
                 app.manage(portal::PortalDesktop::system(app));
@@ -105,6 +107,8 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::create_asar_backup,
             commands::restore_asar_backup,
             commands::prepare_codex_portable_copy,
+            commands::preview_codex_account_sidebar,
+            commands::apply_codex_account_sidebar,
             commands::localize_codex,
             commands::restore_codex_localization,
             commands::resolve_codex_locale_conflict,

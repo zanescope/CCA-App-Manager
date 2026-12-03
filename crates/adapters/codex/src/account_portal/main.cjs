@@ -144,8 +144,11 @@ function install(getLocalConnection, rawPolicy) {
   const balance = allowedUrl(rawPolicy.balance, fixture);
   const validation = allowedUrl(rawPolicy.validation, fixture);
   if (balance.origin !== validation.origin) throw new Error();
+  const balanceCooldown = Math.max(750, rawPolicy.balanceCooldownMs || 0);
+  const validationCooldown = Math.max(750, rawPolicy.validationCooldownMs || 0);
   let running = false;
   let lastRequestAt = -Infinity;
+  let lastValidationAt = -Infinity;
   async function snapshot(local, signal) {
     signal.throwIfAborted();
     if (local?.getConnectionState() !== "connected" || local !== getLocalConnection()) return null;
@@ -164,7 +167,7 @@ function install(getLocalConnection, rawPolicy) {
     try {
       if (extra.length > 0 || !trustedWindow(event)) return unavailable();
       if (action === "privacy") return { hidden: await privacyHidden() };
-      if (action !== "account" || running || performance.now() - lastRequestAt < 750) return unavailable();
+      if (action !== "account" || running || performance.now() - lastRequestAt < balanceCooldown) return unavailable();
       running = true;
       lastRequestAt = performance.now();
       try {
@@ -195,7 +198,9 @@ function install(getLocalConnection, rawPolicy) {
           data.currency === "CNY" && typeof amount === "number" && Number.isFinite(amount) &&
           amount !== Number(token);
         let keyStatus = hasAmount ? "valid" : "unknown";
-        if (!hasAmount && [401,403,404,405,501].includes(result.code) && await sameRoute()) {
+        if (!hasAmount && [401,403,404,405,501].includes(result.code) &&
+            performance.now() - lastValidationAt >= validationCooldown && await sameRoute()) {
+          lastValidationAt = performance.now();
           const verified = await getJson(validation, token, signal);
           if ([401,403].includes(verified.code)) keyStatus = "invalid";
           else if (verified.code === 200 && !errorEnvelope(verified.data) && Array.isArray(verified.data.data) &&

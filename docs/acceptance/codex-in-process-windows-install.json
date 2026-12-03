@@ -1,0 +1,53 @@
+{
+  "date": "2026-12-03",
+  "status": "accepted-version-pinned-windows-portable-installation",
+  "prototypeBaseline": "2583072",
+  "platform": "Windows",
+  "packageVersion": "26.1120.6357.0",
+  "internalApplicationVersion": "26.1120.50957",
+  "scope": "Version-pinned, manager-enrolled Windows portable copy in an opted-in build.",
+  "stockArchiveSha256": "c524092e7df40f372081771fe2afe1b2fdf4920c6df014c5432b4517a5330ba0",
+  "stockLauncherSha256": "3faf2e19ac473cffee6b2b27199bd922b5aedeb3c9f5b7c73f2f488f3824bbb3",
+  "loopbackCandidateArchiveSha256": "0545ec5dbe5db85208f549925fec354faae6ba66ad439687aaeaffcc8ffe0666",
+  "loopbackCandidateLauncherSha256": "6caf1e97c237d870d4b758de20ec690ca7c77e03c133d13f37d21ecb68895324",
+  "installation": {
+    "source": "Windows-registered Store package, verified against the Marketplace catalog and authenticated unpacked-file block hashes.",
+    "productionCommands": "Registered Tauri handlers invoked through the Tauri test runtime, with actual Windows source verification and the production operation coordinator.",
+    "optedInHttpsInstallAndByteExactRemove": "passed",
+    "rejected": ["read-only Store target", "superseded receipt", "receipt for a different action", "running target", "replayed receipt", "localization over an active account sidebar"],
+    "writtenInstallFiles": ["resources/app.asar", "ChatGPT.exe"],
+    "configAndHistoryFixtureBytesPreserved": true,
+    "restoreAfterLiveHostExit": "passed"
+  },
+  "liveHost": {
+    "session": "Cold start of the initialized isolated profile after the one-time configuration process exited. Both display states were tested against a synthetic loopback service in the same host.",
+    "suppliedCodexCliPath": false,
+    "stockControl": {"before": 70, "after": 70, "delta": 0},
+    "countMethod": "Lifetime process starts in a Windows Job assigned before host execution. Each query followed a 3.2-second interval with a stable cumulative count.",
+    "scenarios": ["first query", "upstream disconnect", "upstream reconnect", "independent invalid-key confirmation"],
+    "maskedQueryProcessDelta": [0, 0, 0, 0],
+    "visibleQueryProcessDelta": [0, 0, 0, 0],
+    "privacyColdStartAndReconnect": {"observerBeforePanelMount": true, "sidebarFrames": 4227, "amountMutations": 0, "amountFrames": 0},
+    "visibleSyntheticBalanceCny": 56.79,
+    "otherRuns": [
+      "An exploratory visible disconnect interval had one unclassified process start. The other three intervals were zero.",
+      "A new isolated profile stayed on the startup surface during one attempt.",
+      "Two runs timed out while requiring a continuous 18-second interval without process starts. Final measurements required stability separately before each query."
+    ]
+  },
+  "regression": {
+    "rustWorkspaceAndAllTargets": "passed",
+    "strictClippyCommunityAndOptedIn": "passed",
+    "frontendProductionBuild": "passed",
+    "nodePassed": 10,
+    "vitestPassed": 95,
+    "realEdgeDomScenariosPassed": 7
+  },
+  "manualAcceptanceArtifact": {
+    "filename": "CCA-App-Manager-M3A-Codex-Sidebar-Acceptance.exe",
+    "bytes": 18931200,
+    "sha256": "581a126769f40f7800f017924e028ff7442fd6b713aa6e8dcec374f7fdcb3933",
+    "providerPolicy": "Example HTTPS endpoints"
+  },
+  "pending": ["Live provider L2 integration", "Other host versions and platforms", "Installed manager protocol cold activation", "Claude", "Antigravity", "In-client route switching"]
+}

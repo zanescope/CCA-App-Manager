@@ -80,6 +80,8 @@ pub struct ClientPortal {
     pub requested_host_placements: Vec<PortalHostPlacement>,
     #[serde(default)]
     pub status_enabled: bool,
+    #[serde(default)]
+    pub codex_in_process_sidebar: bool,
     pub actions: Vec<PortalAction>,
 }
 

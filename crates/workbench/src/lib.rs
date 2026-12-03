@@ -23,6 +23,7 @@ pub mod signature_registry;
 pub mod verification;
 
 pub use adapter_antigravity::BrandTitleMode;
+pub use adapter_codex::account_portal::{AccountSidebarAssets, AccountSidebarPolicy};
 pub use adapter_codex::{
     default_codex_config_path, default_codex_portable_dir, read_current_locale_override,
     CodexPortableCloneReport, CodexPortableLaunchSpec, I18nGateStatus,
@@ -60,5 +61,6 @@ pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry}
 pub use tx_engine::{
     next_tx_id, sha256_hex, AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal,
 };
+pub use coordinator::{CodexAccountSidebarAction, CodexAccountSidebarPreview};
 pub use verifier::evidence::{VerificationEstimate, VerificationEvidence, VerificationSelection};
 pub use verifier::{probe_portal_account, ModelsCheckReport, PortalProbeKind, PortalProbeResult};

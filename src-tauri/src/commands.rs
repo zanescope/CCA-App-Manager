@@ -11,11 +11,13 @@ use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
     default_codex_portable_dir, ActiveOperationSnapshot, AuditRecord, BrandTitleMode,
-    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, IpcError,
+    CodexAccountSidebarAction, CodexAccountSidebarPreview, CodexPortableCloneReport,
+    CodexPortableLaunchSpec, ConfigHealthReport, IpcError,
     ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome, TxJournal,
     UninstallExecutionReport, UninstallPlan, UninstallSelection,
 };
 
+use crate::codex_sidebar::{installation_assets, installation_policy, CodexSidebarReviews};
 use crate::connections::{
     connection_import::{ImportApiKey, PendingConnectionImport},
     public_error, ConnectionIpcState, ConnectionRequest,
@@ -120,6 +122,47 @@ pub fn prepare_codex_portable_copy(
         .prepare_codex_portable_copy(
             &PathBuf::from(&source_root),
             &dest,
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn preview_codex_account_sidebar(
+    asar_path: String,
+    action: CodexAccountSidebarAction,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+    reviews: State<'_, CodexSidebarReviews>,
+) -> IpcResult<CodexAccountSidebarPreview> {
+    let policy = installation_policy(&connections, action)?;
+    let receipt = reviews.start(&asar_path, action)?;
+    let mut preview = state
+        .coordinator
+        .preview_codex_account_sidebar(&PathBuf::from(asar_path), action, policy.as_ref())?;
+    reviews.publish(&receipt, std::mem::take(&mut preview.confirmation))?;
+    preview.confirmation = receipt;
+    Ok(preview)
+}
+
+#[tauri::command(async)]
+pub fn apply_codex_account_sidebar(
+    asar_path: String,
+    action: CodexAccountSidebarAction,
+    confirmation: String,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+    reviews: State<'_, CodexSidebarReviews>,
+) -> IpcResult<TxJournal> {
+    let policy = installation_policy(&connections, action)?;
+    let digest = reviews.take(&asar_path, action, &confirmation)?;
+    state
+        .coordinator
+        .apply_codex_account_sidebar(
+            &PathBuf::from(asar_path),
+            action,
+            &digest,
+            policy.as_ref().zip(installation_assets()),
             state.process_probe.as_ref(),
         )
         .map_err(Into::into)

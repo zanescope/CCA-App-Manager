@@ -51,6 +51,8 @@
 
 以隔离的同版本原版进程树为基线。首次配置后从 Codex 原侧栏查询余额和密钥状态，要求功能在宿主现有进程中执行。验证隐私开启时启动、断开和重连各阶段均不显示金额。[验收条件](design/client-portal.md#一次配置后的日常使用与验收)
 
-Codex 固定 Windows 构建的隔离原型已通过真实侧栏验收。宿主自身初始化完成后，模拟余额、密钥状态、断连恢复和无效密钥复核的查询期间进程数增量均为零。隐私开启的冷启动与重连未检出金额。管理器内的一次配置安装、真实服务商、其他宿主版本与平台继续待验。[Windows 原型验收记录](acceptance/codex-in-process-prototype.json)
+Codex 固定 Windows 构建的隔离原型已通过真实侧栏验收。宿主自身初始化完成后，模拟余额、密钥状态、断连恢复和无效密钥复核的查询期间进程数增量均为零。隐私开启的冷启动与重连未检出金额。[Windows 原型验收记录](acceptance/codex-in-process-prototype.json)
+
+**Codex Windows 固定构建一次配置已签收。** 包版本 `26.1120.6357.0` 通过受管便携副本登记、显式确认、安装、独立查询及字节级还原。宿主启动及重连期间通过隐私检查，八个查询窗口的进程增量均为零。真实服务商、其他宿主版本和平台，以及安装版协议关联冷启动继续待验。[Windows 一次配置验收记录](acceptance/codex-in-process-windows-install.json)
 
 Claude、Antigravity 和客户端内线路切换保留待验。既有真实宿主结果按历史版本保留。M3B 按[接口核验设计](design/verification.md)独立实现与验收。

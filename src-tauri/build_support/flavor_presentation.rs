@@ -120,6 +120,8 @@ pub(super) struct PortalSource {
     clients: ClientsSource,
     #[serde(default)]
     actions: Vec<ActionSource>,
+    #[serde(default)]
+    codex_in_process_sidebar: bool,
     live_balance: Option<BalanceSource>,
     key_validation: Option<KeySource>,
 }
@@ -347,6 +349,25 @@ pub(super) fn portal(
     if !(clients.codex || clients.claude || clients.antigravity) {
         return Err("portal requires an enabled client");
     }
+    if p.codex_in_process_sidebar {
+        if presentations.codex != Some(PortalPresentation::Sidebar) {
+            return Err("codexInProcessSidebar requires an enabled Codex sidebar");
+        }
+        let balance = account.balance.as_ref().ok_or("codexInProcessSidebar requires liveBalance")?;
+        let validation = account.validation.as_ref().ok_or("codexInProcessSidebar requires keyValidation")?;
+        let probe_url = |url: &str| {
+            let url = url::Url::parse(url).map_err(|_| "invalid Codex sidebar endpoint")?;
+            if !matches!(url.host(), Some(url::Host::Domain(host)) if host.contains('.') && !host.ends_with(".localhost") && !host.ends_with(".local"))
+                || url.port() == Some(0)
+            {
+                return Err("Codex sidebar requires a public DNS hostname");
+            }
+            Ok(url)
+        };
+        if probe_url(&balance.endpoint.url)?.origin() != probe_url(&validation.url)?.origin() {
+            return Err("Codex sidebar endpoints must have the same origin");
+        }
+    }
     let mut actions = Vec::new();
     let mut ids = BTreeSet::new();
     for action in p.actions {
@@ -421,6 +442,7 @@ pub(super) fn portal(
             presentations,
             requested_host_placements: p.clients.requested_host_placements(),
             status_enabled: account.balance.is_some() || account.validation.is_some(),
+            codex_in_process_sidebar: p.codex_in_process_sidebar,
             actions,
         }),
         account,

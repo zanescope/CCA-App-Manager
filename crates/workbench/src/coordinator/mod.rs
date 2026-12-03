@@ -52,6 +52,7 @@ use crate::{ErrorCode, WorkbenchError};
 mod antigravity;
 mod claude;
 mod codex;
+mod codex_account_sidebar;
 pub(crate) mod connections;
 mod installations;
 mod lifecycle;
@@ -65,6 +66,7 @@ mod tests;
 pub use antigravity::{
     AntigravityLocalizeOptions, AntigravityLocalizeResult, AntigravityRestoreResult,
 };
+pub use codex_account_sidebar::{CodexAccountSidebarAction, CodexAccountSidebarPreview};
 pub use claude::{ClaudeLocalizeOptions, ClaudeLocalizeResult};
 pub use codex::{
     CodexLocaleRevertStatus, CodexLocaleUpdateStatus, CodexLocalizeOptions, CodexLocalizeResult,

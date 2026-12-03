@@ -1,0 +1,163 @@
+//! Native policy and single-use confirmation for the Codex account sidebar.
+
+use ring::rand::{generate, SystemRandom};
+use std::{
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use workbench::{
+    AccountSidebarAssets, AccountSidebarPolicy, CodexAccountSidebarAction, WorkbenchError,
+};
+
+use crate::{connections::ConnectionIpcState, flavor::PortalPresentation};
+
+pub(crate) fn installation_assets() -> Option<AccountSidebarAssets> {
+    #[cfg(all(windows, cca_codex_account_sidebar))]
+    {
+        Some(AccountSidebarAssets {
+            main: include_bytes!("../../crates/adapters/codex/src/account_portal/main.cjs"),
+            preload: include_bytes!("../../crates/adapters/codex/src/account_portal/preload.js"),
+        })
+    }
+    #[cfg(not(all(windows, cca_codex_account_sidebar)))]
+    {
+        None
+    }
+}
+
+pub(crate) fn installation_policy(
+    connections: &ConnectionIpcState,
+    action: CodexAccountSidebarAction,
+) -> Result<Option<AccountSidebarPolicy>, WorkbenchError> {
+    if action == CodexAccountSidebarAction::Remove {
+        return Ok(None);
+    }
+    let flavor = &connections.flavor;
+    if installation_assets().is_none()
+        || flavor.flavor_id.eq_ignore_ascii_case("community")
+        || !flavor.client_portal.as_ref().is_some_and(|portal| {
+            portal.codex_in_process_sidebar
+                && portal.clients.codex
+                && portal.presentations.codex == Some(PortalPresentation::Sidebar)
+        })
+    {
+        return Ok(None);
+    }
+    let policy = &connections.account.policy;
+    let balance = policy
+        .balance
+        .as_ref()
+        .ok_or_else(|| WorkbenchError::precondition("此发行版缺少 Codex 余额核验策略。"))?;
+    let validation = policy
+        .validation
+        .as_ref()
+        .ok_or_else(|| WorkbenchError::precondition("此发行版缺少 Codex 密钥核验策略。"))?;
+    flavor
+        .endpoint_policy()
+        .validated_endpoint(&balance.endpoint.url)?;
+    Ok(Some(AccountSidebarPolicy::configured(
+        &balance.endpoint.url,
+        &validation.url,
+        balance.endpoint.cooldown_secs,
+        validation.cooldown_secs,
+    )?))
+}
+
+struct Review {
+    receipt: String,
+    action: CodexAccountSidebarAction,
+    asar_path: String,
+    expires: Instant,
+    digest: Option<String>,
+}
+
+#[derive(Default)]
+pub struct CodexSidebarReviews(Mutex<Option<Review>>);
+
+fn stale_review() -> WorkbenchError {
+    WorkbenchError::precondition("账户侧栏预览已失效，请重新预览后确认。")
+}
+
+impl CodexSidebarReviews {
+    fn lock(&self) -> Result<MutexGuard<'_, Option<Review>>, WorkbenchError> {
+        self.0.lock().map_err(|_| stale_review())
+    }
+
+    pub(crate) fn start(
+        &self,
+        asar_path: &str,
+        action: CodexAccountSidebarAction,
+    ) -> Result<String, WorkbenchError> {
+        let receipt = generate::<[u8; 16]>(&SystemRandom::new())
+            .map_err(|_| WorkbenchError::unknown("账户侧栏预览凭证生成失败。"))?
+            .expose();
+        let receipt = hex::encode(receipt);
+        *self.lock()? = Some(Review {
+            receipt: receipt.clone(),
+            asar_path: asar_path.to_owned(),
+            action,
+            expires: Instant::now() + Duration::from_secs(300),
+            digest: None,
+        });
+        Ok(receipt)
+    }
+
+    pub(crate) fn publish(&self, receipt: &str, digest: String) -> Result<(), WorkbenchError> {
+        let mut pending = self.lock()?;
+        let review = pending
+            .as_mut()
+            .filter(|r| r.receipt == receipt && Instant::now() < r.expires)
+            .ok_or_else(stale_review)?;
+        review.digest = Some(digest);
+        Ok(())
+    }
+
+    pub(crate) fn take(
+        &self,
+        asar_path: &str,
+        action: CodexAccountSidebarAction,
+        receipt: &str,
+    ) -> Result<String, WorkbenchError> {
+        let mut pending = self.lock()?;
+        if !pending.as_ref().is_some_and(|r| {
+            r.receipt == receipt
+                && r.action == action
+                && r.asar_path == asar_path
+                && Instant::now() < r.expires
+                && r.digest.is_some()
+        }) {
+            return Err(stale_review());
+        }
+        pending
+            .take()
+            .and_then(|r| r.digest)
+            .ok_or_else(stale_review)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodexAccountSidebarAction as Action, CodexSidebarReviews, Instant};
+
+    #[test]
+    fn receipts_are_bound_to_the_latest_prepared_action_and_target() {
+        let reviews = CodexSidebarReviews::default();
+        let older = reviews.start("first", Action::Install).unwrap();
+        let latest = reviews.start("second", Action::Remove).unwrap();
+        assert!(reviews.publish(&older, "stale".into()).is_err());
+        assert!(reviews.take("second", Action::Remove, &latest).is_err());
+        reviews.publish(&latest, "pinned".into()).unwrap();
+        assert!(reviews.take("first", Action::Remove, &latest).is_err());
+        assert!(reviews.take("second", Action::Install, &latest).is_err());
+        assert_eq!(
+            reviews.take("second", Action::Remove, &latest).unwrap(),
+            "pinned"
+        );
+        assert!(reviews.take("second", Action::Remove, &latest).is_err());
+
+        let expired = reviews.start("second", Action::Install).unwrap();
+        reviews.publish(&expired, "pinned".into()).unwrap();
+        reviews.lock().unwrap().as_mut().unwrap().expires = Instant::now();
+        assert!(reviews.take("second", Action::Install, &expired).is_err());
+    }
+}

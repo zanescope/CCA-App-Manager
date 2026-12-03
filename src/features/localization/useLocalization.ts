@@ -5,6 +5,9 @@ import {
   BrandTitleMode,
   createAsarBackup,
   inspectAsarSummary,
+  invokeCommand,
+  type CodexAccountSidebarAction,
+  type CodexAccountSidebarPreview,
   launchCodexPortable,
   localizeAntigravity,
   localizeClaude,
@@ -16,7 +19,7 @@ import {
 
 interface LocalizationDependencies {
   onStatus: (message: string) => void;
-  refreshAll: () => Promise<void>;
+  refreshAll: (manual?: boolean) => Promise<void>;
 }
 
 export function useLocalization({ onStatus: setStatusMessage, refreshAll }: LocalizationDependencies) {
@@ -113,6 +116,27 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
     }
   }
 
+  async function handlePreviewCodexAccountSidebar(asarPath: string, action: CodexAccountSidebarAction) {
+    try {
+      return await invokeCommand("preview_codex_account_sidebar", { asarPath, action });
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("账户侧栏预览失败", err));
+      return null;
+    }
+  }
+
+  async function handleApplyCodexAccountSidebar(asarPath: string, preview: CodexAccountSidebarPreview) {
+    const { action, confirmation } = preview;
+    try {
+      await invokeCommand("apply_codex_account_sidebar", { asarPath, action, confirmation });
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("账户侧栏操作失败", err));
+      return;
+    }
+    setStatusMessage(action === "install" ? "已安装 Codex 原侧栏账户入口。" : "已移除账户入口并还原 Codex 原版文件。");
+    await refreshAll(true);
+  }
+
   async function handleRecoverPending(app: string, installRoot: string, txId: string) {
     try {
       const outcome = await recoverPendingTransaction(app, installRoot, txId);
@@ -144,6 +168,8 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
     handleLocalizeClaude,
     handleLocalizeAntigravity,
     handleLaunchCodexPortable,
+    handlePreviewCodexAccountSidebar,
+    handleApplyCodexAccountSidebar,
     handleRecoverPending,
     handleResolveBlocked,
   };

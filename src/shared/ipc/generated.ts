@@ -44,7 +44,11 @@ export type ClaudeInstallation = { detected: boolean, installKind: string, insta
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
 
-export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, actions: Array<PortalAction>, };
+export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, actions: Array<PortalAction>, };
+
+export type CodexAccountSidebarAction = "install" | "remove";
+
+export type CodexAccountSidebarPreview = { action: CodexAccountSidebarAction, version: string, installRoot: string, providerOrigin: string | null, confirmation: string, };
 
 export type CodexArchiveInstallResult = { publish: DirPublishOutcome, installRoot: string, asarPath: string, exePath: string, detectedVersion: string, baselineStateAfterPublish: InstallBaselineState, relocalizeStatus: RelocalizeHandoffStatus, relocalizeDetail: string, localizeResult: CodexLocalizeResult | null, };
 
@@ -239,6 +243,7 @@ export type UninstallPlanInput = Omit<UninstallPlan, DefaultedPlanKeys> & Partia
 
 export interface IpcCommands {
   activate_client_portal_action: { args: { client: PortalClient; actionId: string }; result: null };
+  apply_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction; confirmation: string }; result: TxJournal };
   cancel_operation: { args: { operationId: string }; result: CancelOutcome };
   check_app_processes: { args: { app: string }; result: ProcessCheckReport };
   collect_diagnostics: { args: Record<string, never>; result: string };
@@ -272,6 +277,7 @@ export interface IpcCommands {
   open_brand_support_link: { args: { id: string }; result: null };
   plan_codex_portable_launch: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };
+  preview_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction }; result: CodexAccountSidebarPreview };
   preview_connection_import: { args: { importId: string; apiKey?: string | null }; result: SwitchPreview };
   preview_connection_switch: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: SwitchPreview };
   preview_uninstall_plan: { args: { installId: string; selection: UninstallSelection }; result: UninstallPlan };

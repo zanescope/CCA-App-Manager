@@ -28,6 +28,29 @@ fn project(s: &Value) -> Result<super::flavor_schema::BuildFlavor, &'static str>
 }
 
 #[test]
+fn codex_in_process_sidebar_requires_explicit_opt_in_and_approved_same_origin_probes() {
+    let mut source = configured();
+    assert!(!project(&source).unwrap().client_portal.unwrap().codex_in_process_sidebar);
+    source["allowedEndpointHosts"] = json!(["portal.example"]);
+    source["clientPortal"]["codexInProcessSidebar"] = json!(true);
+    source["clientPortal"]["clients"]["codex"]["presentation"] = json!("sidebar");
+    assert!(project(&source).unwrap().client_portal.unwrap().codex_in_process_sidebar);
+    for (pointer, replacement) in [
+        ("/flavorId", json!("community")),
+        ("/allowedEndpointHosts", json!([])),
+        ("/clientPortal/clients/codex/enabled", json!(false)),
+        ("/clientPortal/liveBalance/enabled", json!(false)),
+        ("/clientPortal/keyValidation/enabled", json!(false)),
+        ("/clientPortal/keyValidation/endpointUrl", json!("https://portal.example:444/models")),
+        ("/clientPortal/keyValidation/endpointUrl", json!("https://x:y@portal.example/models")),
+    ] {
+        let mut invalid = source.clone();
+        *invalid.pointer_mut(pointer).unwrap() = replacement;
+        assert!(project(&invalid).is_err(), "{pointer}");
+    }
+}
+
+#[test]
 fn community_is_neutral_and_disabled_portals_produce_no_public_descriptor() {
     let default = compile(None).unwrap();
     assert_eq!(default.branding.app_name, "CCA-App-Manager");

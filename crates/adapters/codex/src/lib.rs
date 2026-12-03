@@ -4,6 +4,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod account_portal;
 pub mod asar_patch;
 pub mod launch;
 pub mod locale_toml;

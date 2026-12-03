@@ -15,8 +15,12 @@ fn write_connection_flavor() -> Result<(), &'static str> {
     })?;
     let flavor = compiled.public;
     println!("cargo:rustc-check-cfg=cfg(cca_client_portal)");
+    println!("cargo:rustc-check-cfg=cfg(cca_codex_account_sidebar)");
     if let Some(portal) = &flavor.client_portal {
         println!("cargo:rustc-cfg=cca_client_portal");
+        if portal.codex_in_process_sidebar {
+            println!("cargo:rustc-cfg=cca_codex_account_sidebar");
+        }
         for placement in &portal.requested_host_placements {
             println!("cargo:warning=clientPortal: {placement}");
         }

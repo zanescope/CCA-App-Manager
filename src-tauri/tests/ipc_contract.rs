@@ -34,6 +34,8 @@ const LEGACY: &[(&str, &str)] = &[
     ("create_asar_backup", "app asarPath"),
     ("restore_asar_backup", "app asarPath"),
     ("prepare_codex_portable_copy", "sourceRoot destRoot?"),
+    ("preview_codex_account_sidebar", "asarPath action"),
+    ("apply_codex_account_sidebar", "asarPath action confirmation"),
     (
         "localize_codex",
         "asarPath locale? forceLocaleOverride? patchConfigToml? overridePackDir?",
@@ -170,6 +172,8 @@ fn legacy_value(name: &str, path: &Path) -> Value {
         "includeL4UserData":false, "confirmL4DataLoss":false});
     match name {
         "privacyMode" | "refresh" => json!(false),
+        "action" => json!("install"),
+        "confirmation" => json!("unused-fixture-confirmation"),
         "app" | "client" => json!("codex"),
         "installRoot" | "asarPath" | "sourceRoot" | "archivePath" => json!(path),
         // Errors from invalid catalog/protocol/IDs stop in the application, after argument decoding.

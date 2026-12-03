@@ -177,6 +177,22 @@ fn validate_start(
     Ok(())
 }
 
+fn verify_reviewed_core(
+    classification: &BaselineClassification,
+    reviewed: Option<&BTreeMap<String, Option<String>>>,
+) -> Result<()> {
+    for (role, expected) in reviewed.into_iter().flatten() {
+        if matches!(role.as_str(), "primary_asar" | "secondary_asar" | "exe")
+            && classification.current_file_hashes.get(role) != expected.as_ref()
+        {
+            return Err(InstallStateError::RecoveryBlockedExternalChange(format!(
+                "Target changed after preview: {role}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// High-level versioned ASAR + EXE transactional patch executing under `TargetLockGuard`:
 /// 1. Classifies installation into the 7 canonical baseline states
 /// 2. Rejects `UnknownModified`, `UpgradeIncomplete`, and `UnverifiedVersionChange` (retaining old BackupSet!)
@@ -296,6 +312,7 @@ pub fn execute_versioned_asar_patch_with_precommit(
     let backups_dir = lock.backups_dir();
     let classification: BaselineClassification =
         classify_install_baseline(target, &backups_dir, sig_verifier)?;
+    verify_reviewed_core(&classification, extra_expected_before)?;
 
     let requires_signing = crate::bundle_signing::signing_required(target, bundle_sync, signer)?;
     let bundle_targets = discover_macos_bundle_sync_targets(target, bundle_sync)?;
@@ -696,6 +713,7 @@ pub fn execute_versioned_restore_with_precommit(
 ) -> Result<TxJournal> {
     validate_start(lock, target, tx_id, extra_writes, audit_sink)?;
     let (manifest, classification) = verified_restore_basis(lock, target, sig_verifier)?;
+    verify_reviewed_core(&classification, extra_expected_before)?;
     let backups_dir = lock.backups_dir();
     let mut writes = Vec::new();
     let scratch = crate::PatchScratch::repacking(lock)?;

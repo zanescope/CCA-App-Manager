@@ -6,6 +6,7 @@ import { useOperationReattach } from "./useOperationReattach";
 const kinds: Record<string, string> = {
   "catalog-download": "下载安装包", "verify-models": "核验接口", "verify-evidence": "深度核验", "codex-archive-install": "安装便携包",
   "managed-uninstall": "卸载", "codex-portable-clone": "准备便携副本",
+  "codex-sidebar-install": "安装账户侧栏", "codex-sidebar-remove": "移除账户侧栏",
 };
 const phases: Record<OperationPhase, string> = {
   idle: "空闲", preparing: "准备中", downloading: "下载中", verifying: "核验中",

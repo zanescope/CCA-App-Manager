@@ -5,6 +5,8 @@ import { BusyButton, BusyProvider } from "../../src/shared/BusyButton";
 import { FlavorProvider } from "../../src/app/FlavorContext";
 import { WorkbenchHeader } from "../../src/app/WorkbenchHeader";
 import { OperationProgressBar } from "../../src/app/OperationProgressBar";
+import { LocalizationPage } from "../../src/features/localization/LocalizationPage";
+import { useLocalization } from "../../src/features/localization/useLocalization";
 import * as ipc from "../../src/shared/ipc";
 
 vi.mock("../../src/shared/ipc");
@@ -50,6 +52,72 @@ test("header reads the neutral default and the supplied distribution identity", 
   ipc.getBuildFlavor.mockResolvedValue({ branding: { appName: "Fixture Workbench" } });
   await act(async () => root.render(<FlavorProvider>{header}</FlavorProvider>));
   expect(container.querySelector("h1").textContent).toContain("Fixture Workbench");
+});
+
+function SidebarSetupFixture({ kind = "portable", onStatus, refreshAll }) {
+  const scan = {
+    os: "windows",
+    codex: { detected: true, installKind: kind, installRoot: "D:/private-user/portable",
+      asarPath: "D:/private-user/portable/resources/app.asar", notes: [] },
+    claude: { detected: false, notes: [] },
+    antigravity: { detected: false, notes: [] },
+  };
+  const actions = useLocalization({ onStatus, refreshAll });
+  return <LocalizationPage scan={scan} privacyMode={true} actions={actions} handleCodexPortableClone={vi.fn()} />;
+}
+
+test("the Codex account setup only appears in opted-in editions on Windows portable copies", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  const optedIn = { flavorId: "fixture", clientPortal: { codexInProcessSidebar: true } };
+  for (const [flavor, kind, visible] of [
+    [{ ...optedIn, flavorId: "community" }, "portable", false],
+    [{ ...optedIn, clientPortal: { codexInProcessSidebar: false } }, "portable", false],
+    [optedIn, "msix-store", false],
+    [optedIn, "portable", true],
+  ]) {
+    ipc.getBuildFlavor.mockResolvedValue(flavor);
+    await act(async () => root.render(<FlavorProvider key={JSON.stringify([flavor, kind])}>
+      <BusyProvider><SidebarSetupFixture kind={kind} /></BusyProvider>
+    </FlavorProvider>));
+    expect(container.textContent.includes("预览安装账户侧栏")).toBe(visible);
+  }
+});
+
+test("Codex account setup previews, masks the target and applies only the latest approved action", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "fixture", clientPortal: { codexInProcessSidebar: true } });
+  const refreshAll = vi.fn(async () => {});
+  const onStatus = vi.fn();
+  const asarPath = "D:/private-user/portable/resources/app.asar";
+  ipc.invokeCommand.mockImplementation(async (command, args) => {
+    if (command === "preview_codex_account_sidebar") return {
+      version: "26.1120.6357.0", action: args.action, installRoot: "D:/private-user/portable",
+      providerOrigin: args.action === "install" ? "https://api.example.com" : null,
+      confirmation: "fixture-" + args.action,
+    };
+    if (command !== "apply_codex_account_sidebar") throw new Error(command);
+  });
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <SidebarSetupFixture onStatus={onStatus} refreshAll={refreshAll} />
+  </BusyProvider></FlavorProvider>));
+  const click = async (label) => {
+    const button = [...container.querySelectorAll("button")].find((button) => button.textContent === label);
+    expect(button).toBeDefined();
+    await act(async () => button.click());
+  };
+  await click("预览安装账户侧栏");
+  expect(container.textContent).toContain("26.1120.6357.0");
+  expect(container.querySelector('[aria-label="Codex 原侧栏账户入口"]').textContent).not.toContain("private-user");
+  expect(ipc.invokeCommand).toHaveBeenNthCalledWith(1, "preview_codex_account_sidebar", { asarPath, action: "install" });
+  await click("取消");
+  expect(ipc.invokeCommand).toHaveBeenCalledTimes(1);
+  await click("预览移除账户侧栏");
+  await click("确认移除");
+  expect(ipc.invokeCommand).toHaveBeenLastCalledWith("apply_codex_account_sidebar", {
+    asarPath, action: "remove", confirmation: "fixture-remove",
+  });
+  expect(refreshAll).toHaveBeenCalledWith(true);
+  expect(onStatus).toHaveBeenLastCalledWith("已移除账户入口并还原 Codex 原版文件。");
 });
 
 test("a remounted workbench attaches to progress, rejects stale snapshots, and honors the commit boundary", async () => {

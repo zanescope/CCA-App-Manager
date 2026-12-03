@@ -195,6 +195,7 @@ pub fn generated() -> String {
         AllAppsScanReport,
         AsarSummary,
         AuditRecord,
+        CodexAccountSidebarPreview,
         CodexPortableCloneReport,
         CodexLocalizeResult,
         CodexRestoreResult,

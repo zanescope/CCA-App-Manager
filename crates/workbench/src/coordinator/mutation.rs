@@ -8,6 +8,8 @@ pub(super) enum InstallMutation {
     Patch,
     Restore,
     CodexRestore,
+    CodexSidebarInstall,
+    CodexSidebarRemove,
     Backup,
     AcceptBaseline,
 }
@@ -17,13 +19,21 @@ impl InstallMutation {
         match self {
             Self::Localize(_) | Self::Patch => "localize",
             Self::Restore | Self::CodexRestore => "restore",
+            Self::CodexSidebarInstall => "sidebar-install",
+            Self::CodexSidebarRemove => "sidebar-remove",
             Self::Backup => "backup",
             Self::AcceptBaseline => "accept-local-baseline",
         }
     }
 
     fn adapter_specific(self) -> bool {
-        matches!(self, Self::Localize(_) | Self::CodexRestore)
+        matches!(
+            self,
+            Self::Localize(_)
+                | Self::CodexRestore
+                | Self::CodexSidebarInstall
+                | Self::CodexSidebarRemove
+        )
     }
 }
 
@@ -126,7 +136,9 @@ impl OperationCoordinator {
         let adapter = ClientAdapter::for_install(&target.app)?;
         let expected = match operation {
             InstallMutation::Localize(kind) => Some(kind),
-            InstallMutation::CodexRestore => Some(TargetApp::Codex),
+            InstallMutation::CodexRestore
+            | InstallMutation::CodexSidebarInstall
+            | InstallMutation::CodexSidebarRemove => Some(TargetApp::Codex),
             _ => None,
         };
         if expected.is_some_and(|kind| kind != adapter.kind) {
@@ -211,6 +223,18 @@ impl OperationCoordinator {
         } else {
             target.clone()
         };
+        if adapter.kind == TargetApp::Codex
+            && matches!(
+                operation,
+                InstallMutation::Localize(_) | InstallMutation::Patch
+            )
+            && adapter_codex::account_portal::has_account_sidebar(&target.primary_asar)
+                .is_ok_and(|installed| installed)
+        {
+            return Err(WorkbenchError::precondition(
+                "请先移除 Codex 原侧栏账户入口，再修改同一份资源和启动器。",
+            ));
+        }
         phase.checkpoint()?;
         Ok(GuardedMutationSession {
             locks,

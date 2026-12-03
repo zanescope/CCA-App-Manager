@@ -1,6 +1,8 @@
 import { BusyButton } from "../../shared/BusyButton";
 import { AllAppsScanReport, BrandTitleMode } from "../../shared/ipc";
 import { maskSensitive } from "../../shared/privacy";
+import { useFlavor } from "../../app/FlavorContext";
+import { CodexAccountSidebarSetup } from "./CodexAccountSidebarSetup";
 import { LocalizationController } from "./useLocalization";
 
 interface LocalizationPageProps {
@@ -11,6 +13,7 @@ interface LocalizationPageProps {
 }
 
 export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortableClone }: LocalizationPageProps) {
+  const { flavor } = useFlavor();
   const {
     asarPreview,
     antigravityBrandMode,
@@ -101,6 +104,12 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
               </>
             )}
           </div>
+          {flavor?.flavorId !== "community" && flavor?.clientPortal?.codexInProcessSidebar &&
+            scan?.os === "windows" && scan.codex.installKind === "portable" && scan.codex.asarPath && (
+              <CodexAccountSidebarSetup
+                key={scan.codex.asarPath} asarPath={scan.codex.asarPath} privacyMode={privacyMode} actions={actions}
+              />
+            )}
           {scan?.codex.notes.map((n, i) => (
             <div className="note-box" key={i}>
               {maskSensitive(n, privacyMode)}

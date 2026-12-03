@@ -71,7 +71,7 @@ IPC 的数据类型、命令参数和返回值生成到 [generated.ts](../src/sh
 
 ### M3A 一次配置后的运行边界
 
-CCA 完成首次配置后可退出。Codex 原侧栏查询原型复用现有主进程、本机 App Server 和界面进程。主进程只调用固定的只读探针，按当前线路、发行策略与隐私状态投影余额和密钥状态。纯客户端运行以同版本原版进程树为基线验收。Claude、Antigravity 和客户端内切换待独立验证。[原型设计与验收](design/client-portal.md#codex-原侧栏查询原型)
+CCA 完成首次配置后可退出。Codex 原侧栏查询复用现有主进程、本机 App Server 和界面进程。主进程调用固定的只读探针，按当前线路、发行策略与隐私状态投影余额和密钥状态。定制版通过构建选项启用入口，用户预览确认后，由 `OperationCoordinator` 将固定 Windows 构建的资源与启动器变更纳入版本绑定备份和 WAL。纯客户端运行以同版本原版进程树为基线验收。Claude、Antigravity 和客户端内切换待独立验证。[一次配置设计](design/client-portal.md#codex-原侧栏的一次配置)
 
 ## 一次写操作如何跨越各层
 
