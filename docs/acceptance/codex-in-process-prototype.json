@@ -1,0 +1,41 @@
+{
+  "date": "2026-12-03",
+  "status": "accepted-isolated-windows-prototype",
+  "platform": "Windows",
+  "packageVersion": "26.1120.6357.0",
+  "internalApplicationVersion": "26.1120.50957",
+  "stockArchiveSha256": "c524092e7df40f372081771fe2afe1b2fdf4920c6df014c5432b4517a5330ba0",
+  "originalLauncherSha256": "3faf2e19ac473cffee6b2b27199bd922b5aedeb3c9f5b7c73f2f488f3824bbb3",
+  "candidateArchiveSha256": "0982eb4ff9aae15c2fbccd3aa8c053c73b9abdd9d38f792f0a84fa1961951315",
+  "candidateLauncherSha256": "55269d8b667fe46b321e6a9cd7ab6cf7eae6344cf896e57d09532179325191fd",
+  "startupDiagnosis": {
+    "firstRunSurface": "The stock host showed its own ChatGPT welcome flow before entering Codex mode.",
+    "stockSidebarAfterNormalOnboarding": true,
+    "stableSidebarId": "app-shell-sidebar",
+    "dragCoverPresentAtRest": false
+  },
+  "environment": "Isolated stock and candidate copies, synthetic configured route and loopback account service. The one-time staging process exited before the host was tested. The installed client and current manager window were left in place.",
+  "processObservation": {
+    "method": "Windows Job Object lifetime process count, with the isolated host assigned before resuming startup. Counts were taken immediately before each sidebar click and after its result, following native runtime provisioning and a quiet interval.",
+    "stockControl": { "before": 71, "after": 71, "delta": 0 },
+    "queryScenarios": ["first query", "upstream disconnect", "upstream reconnect", "independent invalid key check"],
+    "visibleBalanceDelta": [0, 0, 0, 0],
+    "hiddenBalanceDelta": [0, 0, 0, 0],
+    "startupControlNotes": "Early samples during the stock host's own startup gained processes. One candidate reconnection sample gained one process. A separate cold candidate sample while the host was provisioning its primary runtime included Python, Node and console processes. The final masked case observed one provisioning operation finish before measuring queries. Native background starts between query intervals remain visible in the cumulative counts."
+  },
+  "originalSidebarLiveQuery": "passed",
+  "balanceWhenPrivacyOff": { "displayedSyntheticCny": 56.79, "amountFrames": 418 },
+  "privacyOnColdStartAndReconnect": {
+    "observerStartedBeforeSidebarPortal": true,
+    "framesSampledWithPortal": 15647,
+    "amountMutations": 0,
+    "amountFrames": 0,
+    "nativeProvisioningOperationsFinishedBeforeQuery": 1
+  },
+  "offlineFallbackAndRecovery": true,
+  "invalidKeyIndependentlyConfirmed": true,
+  "frontendRegression": { "nodePassed": 10, "vitestPassed": 109 },
+  "installedClientModified": false,
+  "managerWindowOperated": false,
+  "pending": ["Production setup and installation from the manager", "Live provider and additional host versions or platforms", "Claude", "Antigravity", "Client-side route switching"]
+}

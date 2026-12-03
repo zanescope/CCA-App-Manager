@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit",
-    "test:privacy": "node --test scripts/test-privacy.mjs scripts/test-error-copy.mjs && npm run test:effects",
+    "test:privacy": "node --test scripts/test-privacy.mjs scripts/test-error-copy.mjs scripts/test-codex-account-portal.cjs && npm run test:effects",
     "test:effects": "vitest run --environment happy-dom --dir tests/frontend",
     "test:dom-edge": "node scripts/test-antigravity-dom-edge.mjs",
     "preview": "vite preview",
