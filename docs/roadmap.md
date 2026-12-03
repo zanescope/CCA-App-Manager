@@ -55,6 +55,6 @@ Codex 固定 Windows 构建的隔离原型已通过真实侧栏验收。宿主�
 
 **Codex Windows 固定构建一次配置已签收。** 包版本 `26.1120.6357.0` 通过受管便携副本登记、显式确认、安装、独立查询及字节级还原。宿主启动及重连期间通过隐私检查，八个查询窗口的进程增量均为零。真实服务商、其他宿主版本和平台，以及安装版协议关联冷启动继续待验。[Windows 一次配置验收记录](acceptance/codex-in-process-windows-install.json)
 
-真实服务商联调前补齐了 Codex 原侧栏的正式 HTTPS 自动回归。测试覆盖证书、IPv4/IPv6 地址绑定、重定向、分块上限与换钥后的独立核验。真实服务商继续待验。[正式 HTTPS 回归](design/client-portal.md#codex-原侧栏的正式-https-回归)
+Codex 原侧栏的正式 HTTPS 自动回归覆盖证书、IPv4/IPv6 地址绑定、重定向、分块上限与换钥后的独立核验。隔离 Windows 真实侧栏已通过真实服务商独立核验、断连回退与重连，四次查询的进程增量均为零。候选余额接口返回订阅限额，可用人民币余额和实额隐私遮罩继续待验。[HTTPS 回归与联调记录](design/client-portal.md#真实服务商联调)
 
 Claude、Antigravity 和客户端内线路切换保留待验。既有真实宿主结果按历史版本保留。M3B 按[接口核验设计](design/verification.md)独立实现与验收。

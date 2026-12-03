@@ -242,11 +242,12 @@ function install(getLocalConnection, rawPolicy) {
         const result = await getJson(balance, token, signal);
         const data = result.data && Object.hasOwn(result.data, "data") ? result.data.data : result.data;
         const amount = data?.balance;
-        const hasAmount = result.code === 200 && !errorEnvelope(result.data) && !errorEnvelope(data) &&
+        const successfulJson = result.code === 200 && !errorEnvelope(result.data) && !errorEnvelope(data);
+        const hasAmount = successfulJson &&
           data.currency === "CNY" && typeof amount === "number" && Number.isFinite(amount) &&
           amount !== Number(token);
         let keyStatus = hasAmount ? "valid" : "unknown";
-        if (!hasAmount && [401,403,404,405,501].includes(result.code)) {
+        if (!hasAmount && (successfulJson || [401,403,404,405,501].includes(result.code))) {
           if (performance.now() - session.validationAt >= validationCooldown) {
             if (!await sameRoute()) {
               session = undefined;

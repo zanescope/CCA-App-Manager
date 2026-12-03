@@ -264,6 +264,33 @@ test("new balance evidence supersedes an earlier independent key rejection", asy
   assert.equal(requests.at(-1).url, "/v1/models");
 });
 
+test("a successful subscription response verifies the key without exposing a balance", async t => {
+  const { client, requests, wire } = await fixture(t);
+  const sidebar = client();
+  let validationCode = 200;
+  wire.respond = (req, res) => {
+    if (req.url === "/balance") {
+      return json(res, { object: "billing_subscription", hard_limit_usd: 42 });
+    }
+    if (validationCode === 200) return json(res, { data: [{ id: "synthetic-model" }] });
+    json(res, { error: "key verification unavailable" }, validationCode);
+  };
+
+  assert.deepEqual(await sidebar.read(), status("valid"));
+  assert.deepEqual(requests.map(req => req.url), ["/balance", "/v1/models"]);
+  sidebar.advance(1_000);
+  assert.deepEqual(await sidebar.read(), status("valid"));
+  assert.equal(requests.at(-1).url, "/balance");
+
+  sidebar.advance(60_000);
+  validationCode = 503;
+  assert.deepEqual(await sidebar.read(), status("unknown"));
+  sidebar.advance(60_000);
+  validationCode = 401;
+  assert.deepEqual(await sidebar.read(), status("invalid"));
+  assert.equal(requests.filter(req => req.url === "/v1/models").length, 3);
+});
+
 test("malformed or ambiguous balance responses and routes stay out of the renderer", async t => {
   const { client, requests, wire } = await fixture(t);
   const sidebar = client();
