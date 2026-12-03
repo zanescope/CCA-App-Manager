@@ -76,6 +76,7 @@ fn wire_type(ty: &Type) -> String {
         "Option" => format!("{} | null", wire_type(type_argument(args))),
         "bool" => "boolean".into(),
         "String" | "PathBuf" | "ImportApiKey" => "string".into(),
+        "VerificationInput" => "VerificationSelection".into(),
         // The scanner sends the same DTO over this optional preview channel and in its final reply.
         "JavaScriptChannelId" => "Channel<AllAppsScanReport>".into(),
         name => {
@@ -200,6 +201,9 @@ pub fn generated() -> String {
         TxJournal,
         RecoveryOutcome,
         ModelsCheckReport,
+        VerificationSelection,
+        VerificationEstimate,
+        VerificationEvidence,
         ProcessCheckReport,
         PackSummary,
         ManagedInstallRecord,

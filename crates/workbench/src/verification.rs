@@ -7,6 +7,9 @@ use crate::redaction::{sanitize_endpoint_url_for_audit_with_secrets, scrub_known
 use crate::{ErrorCode, WorkbenchError};
 use chrono::Utc;
 use tx_engine::AuditRecord;
+use verifier::evidence::{
+    verify_evidence_controlled, VerificationEstimate, VerificationEvidence, VerificationSelection,
+};
 use verifier::{
     verify_models_controlled, ApiProtocol, ModelsCheckReport, RedirectMode, VerifierError,
 };
@@ -17,7 +20,9 @@ fn sanitize_verifier_error(err: VerifierError, api_key: &str) -> WorkbenchError 
         VerifierError::TimedOut => ErrorCode::Timeout,
         VerifierError::Http(e) if e.is_timeout() => ErrorCode::Timeout,
         VerifierError::Dns | VerifierError::Http(_) => ErrorCode::Network,
-        VerifierError::InvalidUrl(_) | VerifierError::EmptyApiKey => ErrorCode::PreconditionFailed,
+        VerifierError::InvalidUrl(_)
+        | VerifierError::EmptyApiKey
+        | VerifierError::InvalidPlan(_) => ErrorCode::PreconditionFailed,
     };
     let secrets = [api_key];
     let raw = match err {
@@ -29,6 +34,62 @@ fn sanitize_verifier_error(err: VerifierError, api_key: &str) -> WorkbenchError 
         other => other.to_string(),
     };
     WorkbenchError::new(code, scrub_known_secrets_in_text(&raw, &secrets))
+}
+
+pub fn estimate_model_verification(
+    selection: &VerificationSelection,
+) -> Result<VerificationEstimate, WorkbenchError> {
+    verifier::evidence::estimate_verification(selection)
+        .map_err(|error| sanitize_verifier_error(error, ""))
+}
+
+pub async fn run_model_verification(
+    selection: VerificationSelection,
+    api_key: String,
+    baseline_api_key: Option<String>,
+    plan_id: String,
+    coordinator: &crate::coordinator::OperationCoordinator,
+) -> Result<VerificationEvidence, WorkbenchError> {
+    let target = privacy_redact::SecretString::new(api_key);
+    let baseline = privacy_redact::SecretString::new(baseline_api_key.unwrap_or_default());
+    let secrets = [
+        target.expose_secret().trim(),
+        baseline.expose_secret().trim(),
+    ];
+    let guard =
+        coordinator
+            .operation_tracker
+            .enter("verify-evidence", "", OperationPhase::Verifying);
+    let report =
+        verify_evidence_controlled(&selection, secrets[0], secrets[1], &plan_id, guard.token())
+            .await
+            .map_err(|error| {
+                let failure = sanitize_verifier_error(error, secrets[0]);
+                WorkbenchError::new(
+                    failure.code,
+                    scrub_known_secrets_in_text(&failure.message, &secrets),
+                )
+            })?;
+    guard.transition(OperationPhase::Finishing)?;
+    coordinator.audit_store.try_push(AuditRecord {
+        timestamp: Utc::now().to_rfc3339(),
+        app: "verifier".into(),
+        action: "verify-evidence".into(),
+        root_id: None,
+        tx_id: None,
+        target_path: sanitize_endpoint_url_for_audit_with_secrets(&selection.base_url, &secrets),
+        before_sha256: None,
+        after_sha256: None,
+        backup_path: None,
+        files: vec![],
+        note: format!(
+            "深度核验完成 {} 个项目，发送 {} / {} 次计划请求。",
+            report.probe_reports.len(),
+            report.completed_requests,
+            report.planned_requests
+        ),
+    })?;
+    Ok(report)
 }
 
 fn sanitize_verification_report(mut report: ModelsCheckReport, api_key: &str) -> ModelsCheckReport {

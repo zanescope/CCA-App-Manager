@@ -27,6 +27,7 @@ use url::Url;
 
 mod portal;
 pub use portal::{probe_portal_account, PortalProbeKind, PortalProbeResult};
+pub mod evidence;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VerifierError {
@@ -40,13 +41,15 @@ pub enum VerifierError {
     InvalidUrl(String),
     #[error("API Key 不能为空")]
     EmptyApiKey,
+    #[error("{0}")]
+    InvalidPlan(&'static str),
     #[error("网络请求失败：{0}")]
     Http(#[from] reqwest::Error),
 }
 
 pub type Result<T> = std::result::Result<T, VerifierError>;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApiProtocol {
     OpenAi,

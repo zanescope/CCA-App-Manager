@@ -1,11 +1,14 @@
+import { useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AuthEvidence } from "../../shared/ipc";
 import { formatVerifyReportForDisplay } from "../../shared/privacy";
 import { VerificationController, VerificationProtocol } from "./useVerification";
+import { DeepVerificationPanel } from "./DeepVerificationPanel";
 
 interface VerificationPanelProps {
   privacyMode: boolean;
   verification: VerificationController;
+  onAuditUpdated?: () => void;
 }
 
 const EVIDENCE_LABEL: Record<AuthEvidence, string> = {
@@ -17,7 +20,8 @@ const EVIDENCE_LABEL: Record<AuthEvidence, string> = {
   "http-error": "HTTP 状态异常",
 };
 
-export function VerificationPanel({ privacyMode, verification }: VerificationPanelProps) {
+export function VerificationPanel({ privacyMode, verification, onAuditUpdated }: VerificationPanelProps) {
+  const [deepBusy, setDeepBusy] = useState(false);
   const { protocol, setProtocol, baseUrl, setBaseUrl, apiKey, setApiKey, checking, verifyReport, handleVerifyModels } =
     verification;
   const activeSecrets = apiKey.trim() ? [apiKey.trim()] : [];
@@ -26,6 +30,7 @@ export function VerificationPanel({ privacyMode, verification }: VerificationPan
     : null;
 
   return (
+    <>
     <section className="card">
       <h2 className="card-title">L0 接口连通性与模型列表核验（不消耗对话 Token）</h2>
       <p className="brand-sub" style={{ marginBottom: 12 }}>
@@ -35,6 +40,7 @@ export function VerificationPanel({ privacyMode, verification }: VerificationPan
         <div className="field">
           <label>协议类型</label>
           <select
+            disabled={deepBusy}
             value={protocol}
             onChange={(e) => setProtocol(e.target.value as VerificationProtocol)}
           >
@@ -48,7 +54,7 @@ export function VerificationPanel({ privacyMode, verification }: VerificationPan
           <input
             value={privacyMode ? "https://***" : baseUrl}
             onChange={(e) => setBaseUrl(e.target.value)}
-            disabled={privacyMode}
+            disabled={privacyMode || deepBusy}
             placeholder="https://api.openai.com/v1"
           />
         </div>
@@ -57,6 +63,7 @@ export function VerificationPanel({ privacyMode, verification }: VerificationPan
         <label>API Key（仅在本次请求中使用，不写入配置文件）</label>
         <input
           type="password"
+          disabled={deepBusy}
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}
           placeholder="sk-..."
@@ -70,7 +77,7 @@ export function VerificationPanel({ privacyMode, verification }: VerificationPan
       </label>
       <BusyButton busyKey="VerifyModels"
         className="btn btn-primary"
-        disabled={checking || !apiKey.trim()}
+        disabled={checking || deepBusy || !apiKey.trim()}
         onAction={() => handleVerifyModels()}
       >
         {checking ? "正在检查…" : "开始 L0 核验"}
@@ -99,5 +106,16 @@ export function VerificationPanel({ privacyMode, verification }: VerificationPan
         </div>
       )}
     </section>
+    <DeepVerificationPanel
+      protocol={protocol === "openai" ? "open-ai" : protocol}
+      baseUrl={baseUrl}
+      apiKey={apiKey}
+      clearApiKey={() => setApiKey("")}
+      privacyMode={privacyMode}
+      blocked={checking}
+      onBusy={setDeepBusy}
+      onApplied={onAuditUpdated}
+    />
+    </>
   );
 }

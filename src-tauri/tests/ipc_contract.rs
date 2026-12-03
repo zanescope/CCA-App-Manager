@@ -221,6 +221,7 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         .iter()
         .map(|(name, _)| *name)
         .chain(connection_commands)
+        .chain(["estimate_model_verification", "run_model_verification"])
         .collect::<BTreeSet<_>>();
     assert_eq!(
         legacy_names,

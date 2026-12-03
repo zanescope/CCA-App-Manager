@@ -1,0 +1,224 @@
+import { useEffect, useRef, useState } from "react";
+import { formatFailureBanner } from "../../shared/errorCopy";
+import {
+  invokeCommand, type ApiProtocol, type BaselineConclusion, type ContextLength,
+  type ProbeCheck, type ProbeDetails, type ProbeVerdict,
+  type VerificationEstimate, type VerificationEvidence, type VerificationSelection,
+} from "../../shared/ipc";
+
+const labels: Record<ProbeCheck, string> = {
+  thinkingSignature: "L1 · 思考块签名回传",
+  promptCache: "L1 · 提示词缓存",
+  tokenCount: "L1 · Token 计量",
+  nativeTools: "L1 · 工具调用与错误格式",
+  longContext: "L2 · 三层长上下文",
+  baseline: "L3 · 独立基线对照",
+};
+
+const verdicts: Record<ProbeVerdict, string> = {
+  observed: "观察到预期证据",
+  mismatch: "观察到差异",
+  inconclusive: "证据不足",
+};
+
+const conclusions: Record<BaselineConclusion, string> = {
+  divergenceDetected: "检测到显著差异",
+  noSignificantDivergence: "未检出显著差异",
+  insufficientEvidence: "证据不足",
+};
+
+const protocolNames: Record<ApiProtocol, string> = {
+  "open-ai": "OpenAI Responses",
+  anthropic: "Anthropic Messages",
+  gemini: "Gemini",
+};
+
+const number = (value: number | null) => value === null ? "待核验" : value.toLocaleString("zh-CN");
+
+function details(detail: ProbeDetails) {
+  switch (detail.kind) {
+    case "thinkingSignature":
+      return "捕获签名 " + (detail.captured ? "是" : "否") + "，原样回传 " + (detail.originalAccepted ? "接受" : "未确认") +
+        "，改动一字节 " + (detail.modifiedRejected ? "已拒绝" : "未确认");
+    case "promptCache":
+      return "首次读缓存 " + number(detail.first) + "，复用读缓存 " + number(detail.second) +
+        "，首次写缓存 " + number(detail.cacheWrite) + "，两次总输入 " + number(detail.firstTotal) + " / " + number(detail.secondTotal);
+    case "tokenCount":
+      return "计数端点 " + number(detail.counted) + "，生成总输入 " + number(detail.observed) + "，允许差值 " + number(detail.tolerance);
+    case "nativeTools":
+      return "工具参数校验 " + (detail.schemaValid ? "通过" : "未确认") + "，结构化错误 " + (detail.errorShape ? "通过" : "未确认") +
+        "，指纹字段 " + (detail.fingerprintPresent ? "可见" : "未返回") + "，服务等级字段 " + (detail.serviceTierPresent ? "可见" : "未返回");
+    case "longContext":
+      return "每次约 " + number(detail.charsPerRequest) + " 字符，开头／中部／尾部命中 " +
+        detail.recovered.join(" / ") + "，计量相符 " + detail.comparableUsage + " 次";
+    case "baseline":
+      return "每组计划 " + detail.samplesPerGroup + " 道封闭题和 " + detail.samplesPerGroup + " 次开放采样。目标／基线答对 " +
+        detail.candidateCorrect + "/" + detail.candidateClosedSamples + " 与 " + detail.baselineCorrect + "/" +
+        detail.baselineClosedSamples + "，有效开放样本 " + detail.candidateOpenSamples + " / " + detail.baselineOpenSamples +
+        "。显著性水平 " + detail.alpha + "，两项校正阈值 " + detail.alpha / 2 + "，比例检验 p " +
+        (detail.proportionsP?.toFixed(4) ?? "待核验") + "，MMD " + (detail.mmd?.toFixed(4) ?? "待核验") +
+        "，置换检验 p " + (detail.mmdP?.toFixed(4) ?? "待核验") + "。";
+  }
+}
+
+type Props = {
+  protocol: ApiProtocol;
+  baseUrl: string;
+  apiKey: string;
+  clearApiKey: () => void;
+  privacyMode: boolean;
+  blocked: boolean;
+  onBusy: (busy: boolean) => void;
+  onApplied?: () => void;
+};
+
+export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, privacyMode, blocked, onBusy, onApplied }: Props) {
+  const [model, setModel] = useState("");
+  const [checks, setChecks] = useState<ProbeCheck[]>([]);
+  const [contextLength, setContextLength] = useState<ContextLength>("standard");
+  const [baselineUrl, setBaselineUrl] = useState("");
+  const [baselineModel, setBaselineModel] = useState("");
+  const [baselineApiKey, setBaselineApiKey] = useState("");
+  const [samplesPerGroup, setSamples] = useState(12);
+  const [quote, setQuote] = useState<{ input: string; estimate: VerificationEstimate } | null>(null);
+  const [report, setReport] = useState<VerificationEvidence | null>(null);
+  const [error, setError] = useState("");
+  const [phase, setPhase] = useState<"idle" | "review" | "running">("idle");
+  const mounted = useRef(false);
+  const inFlight = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  const usesBaseline = checks.includes("baseline");
+  const selection: VerificationSelection = {
+    protocol, baseUrl, model: model.trim(), contextLength, samplesPerGroup,
+    checks: checks.filter(check => protocol === "anthropic" || check !== "thinkingSignature"),
+    baseline: usesBaseline ? { baseUrl: baselineUrl.trim(), model: baselineModel.trim() } : null,
+  };
+  const input = JSON.stringify(selection);
+  const estimate = quote?.input === input ? quote.estimate : null;
+  const busy = phase !== "idle";
+
+  function edit(editField: () => void) {
+    editField();
+    setQuote(null);
+    setReport(null);
+    setError("");
+  }
+
+  async function review() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPhase("review");
+    setError("");
+    setQuote(null);
+    setReport(null);
+    try {
+      const estimate = await invokeCommand("estimate_model_verification", { selection });
+      if (mounted.current) setQuote({ input, estimate });
+    } catch (cause) {
+      if (mounted.current) setError(formatFailureBanner("读取核验预算失败", cause));
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setPhase("idle");
+    }
+  }
+
+  async function run() {
+    if (!estimate || inFlight.current || !apiKey.trim() || (usesBaseline && !baselineApiKey.trim())) return;
+    inFlight.current = true;
+    setPhase("running");
+    onBusy(true);
+    setError("");
+    setQuote(null);
+    setReport(null);
+    const key = apiKey;
+    const controlKey = usesBaseline ? baselineApiKey : null;
+    clearApiKey();
+    setBaselineApiKey("");
+    try {
+      const evidence = await invokeCommand("run_model_verification", {
+        selection, apiKey: key, baselineApiKey: controlKey, planId: estimate.planId,
+      });
+      if (mounted.current) {
+        setReport(evidence);
+        onApplied?.();
+      }
+    } catch (cause) {
+      if (mounted.current) setError(formatFailureBanner("深度核验失败", cause));
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setPhase("idle");
+      onBusy(false);
+    }
+  }
+
+  return <section className="card">
+    <h2 className="card-title">深度协议与模型核验</h2>
+    <fieldset disabled={busy || blocked}>
+      <label className="field">模型标识<input value={model} onChange={e => edit(() => setModel(e.target.value))} /></label>
+      <div className="form-grid">
+        {(Object.keys(labels) as ProbeCheck[]).map(check => <label key={check}>
+          <input type="checkbox" checked={selection.checks.includes(check)}
+            disabled={check === "thinkingSignature" && protocol !== "anthropic"}
+            onChange={e => edit(() => setChecks(previous => e.target.checked ? [...previous, check] : previous.filter(item => item !== check)))} />
+          {" "}{labels[check]}
+        </label>)}
+      </div>
+      {checks.includes("longContext") && <label className="field">长上下文档位
+        <select value={contextLength} onChange={e => edit(() => setContextLength(e.target.value as ContextLength))}>
+          <option value="standard">32K 字符</option>
+          <option value="long">128K 字符</option>
+          <option value="extended">210K 字符</option>
+        </select>
+      </label>}
+      {usesBaseline && <div className="form-grid">
+        <label className="field">可信基线地址
+          <input value={privacyMode ? "https://***" : baselineUrl} disabled={privacyMode}
+            onChange={e => edit(() => setBaselineUrl(e.target.value))} />
+        </label>
+        <label className="field">基线模型标识<input value={baselineModel} onChange={e => edit(() => setBaselineModel(e.target.value))} /></label>
+        <label className="field">基线 API Key<input type="password" autoComplete="off" value={baselineApiKey} onChange={e => setBaselineApiKey(e.target.value)} /></label>
+        <label className="field">每组样本数
+          <select value={samplesPerGroup} onChange={e => edit(() => setSamples(Number(e.target.value)))}>
+            {[8, 12, 16, 24].map(size => <option key={size} value={size}>{size}</option>)}
+          </select>
+        </label>
+      </div>}
+      <button type="button" className="btn" disabled={!selection.checks.length || !selection.model} onClick={() => void review()}>查看请求预算</button>
+    </fieldset>
+    {estimate && <section className="banner" aria-label="深度核验请求预算">
+      <h3>确认运行预算</h3>
+      <p>最多 {estimate.maxRequests} 次请求，预估输入 {number(estimate.estimatedInputTokens)} Token，输出上限 {number(estimate.maxOutputTokens)} Token。</p>
+      <p>生成和缓存写入可能产生费用，按服务商实际用量计费。</p>
+      <ul>{estimate.checks.map(check => <li key={check.check}>{labels[check.check]} · {check.maxRequests} 次请求</li>)}</ul>
+      <button type="button" className="btn btn-primary" disabled={blocked || busy || !apiKey.trim() || (usesBaseline && !baselineApiKey.trim())}
+        onClick={() => void run()}>确认预算并核验</button>
+      {" "}<button type="button" className="btn" onClick={() => setQuote(null)}>取消预算</button>
+    </section>}
+    {phase === "running" && <p role="status">正在核验。可从操作进度栏取消。</p>}
+    {error && <p role="alert">{error}</p>}
+    {report && <section aria-label="深度核验结果">
+      <h3>观测证据</h3>
+      <p>{protocolNames[report.protocol]} · 执行 {report.completedRequests} / {report.plannedRequests} 次计划请求。</p>
+      {!privacyMode && <p>
+        模型 {report.model}
+        {report.baselineOrigin && <span> · 用户指定基线 {report.baselineOrigin} · {report.baselineModel}</span>}
+      </p>}
+      <ul>{report.probeReports.map(probe => <li key={probe.check}>
+        <strong>{labels[probe.check]} · {probe.detail.kind === "baseline" ? conclusions[probe.detail.conclusion] : verdicts[probe.verdict]}</strong>
+        <p>{details(probe.detail)}</p>
+        <details><summary>请求与计量记录</summary>
+          <ol>{probe.requests.map((request, index) => <li key={index}>
+            {request.baseline ? "基线" : "目标"} · {request.statusCode === null ? "无 HTTP 响应" : "HTTP " + request.statusCode} · {request.latencyMs} ms
+            {request.usage ? " · 输入 " + number(request.usage.inputTokens) + "／输出 " + number(request.usage.outputTokens) : ""}
+            {!privacyMode && <><br /><code>{request.requestedUrl}</code></>}
+          </li>)}</ol>
+        </details>
+      </li>)}</ul>
+      <p>同一网关的签名回传反映协议行为。统计结论只适用于本次样本，低比例混用或轻微量化难以通过黑盒测试区分。</p>
+    </section>}
+  </section>;
+}

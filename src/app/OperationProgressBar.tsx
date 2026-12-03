@@ -4,7 +4,7 @@ import { cancelOperation, type CancelOutcome, type OperationPhase } from "../sha
 import { useOperationReattach } from "./useOperationReattach";
 
 const kinds: Record<string, string> = {
-  "catalog-download": "下载安装包", "verify-models": "核验接口", "codex-archive-install": "安装便携包",
+  "catalog-download": "下载安装包", "verify-models": "核验接口", "verify-evidence": "深度核验", "codex-archive-install": "安装便携包",
   "managed-uninstall": "卸载", "codex-portable-clone": "准备便携副本",
 };
 const phases: Record<OperationPhase, string> = {

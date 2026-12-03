@@ -262,6 +262,42 @@ pub async fn verify_endpoint_models(
     .map_err(Into::into)
 }
 
+pub struct VerificationInput(workbench::VerificationSelection);
+
+impl<'de> serde::Deserialize<'de> for VerificationInput {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        <workbench::VerificationSelection as serde::Deserialize>::deserialize(input)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("核验选项格式无效"))
+    }
+}
+
+#[tauri::command]
+pub fn estimate_model_verification(
+    selection: VerificationInput,
+) -> IpcResult<workbench::VerificationEstimate> {
+    workbench::verification::estimate_model_verification(&selection.0).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn run_model_verification(
+    selection: VerificationInput,
+    api_key: String,
+    baseline_api_key: Option<String>,
+    plan_id: String,
+    state: State<'_, AppState>,
+) -> IpcResult<workbench::VerificationEvidence> {
+    workbench::verification::run_model_verification(
+        selection.0,
+        api_key,
+        baseline_api_key,
+        plan_id,
+        &state.coordinator,
+    )
+    .await
+    .map_err(Into::into)
+}
+
 #[tauri::command(async)]
 pub fn get_audit_logs(
     privacy_mode: Option<bool>,

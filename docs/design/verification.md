@@ -2,7 +2,36 @@
 
 [架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md)
 
-本文档定义模型与接口核验引擎（[crates/engines/verifier](../../crates/engines/verifier)）的安全边界与四层检测方案。L0 阶段的传输安全（默认禁止重定向）与分协议响应结构校验已作为桌面端可用前置条件落地；L1–L3 的深度协议体检与统计对照将在 M3B 交付并通过套件 D 完整验收。
+本文档定义[模型与接口核验引擎](../../crates/engines/verifier)的安全边界与四层检测方案。L0 负责零 Token 的连通性和清单结构核验。M3B 扩展 L1–L3，全部由 Tab 4 发起。
+
+## M3B 请求预算与验收
+
+用户选择协议、模型和子项后，先查看请求预算。预览在本地生成，显示各项最多请求数、预估输入和最大输出 Token。用户确认后才发送请求。原生端按提交的选项重新计算计划标识，同时限制每项请求数。请求体、响应体和单次等待设有上限。L1–L3 共用 L0 的地址校验与解析固定策略，生成请求禁止重定向和自动重试。目标与基线分别使用各自的请求头。若把任一密钥误填进地址或模型标识，原生端在联网前拒绝执行。报告记录脱敏后的请求目标及结构化证据，开启隐私模式时隐藏地址和模型。
+
+- **L1** 根据各协议的实际请求与响应结构选择探针。Claude 总输入包含未缓存、写缓存和读缓存三部分。OpenAI Responses 的缓存读数取自输入明细，Gemini 使用原生用量字段。缺少可比数值时标为证据不足。[OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Claude 提示词缓存](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [Gemini 计数接口](https://aistudio.google.com/api-reference/tokens)
+- **L2** 待核验的三处标记每轮重新生成，报告仅记录各位置的命中次数和用量可比次数。支持 32K、128K 和 210K 字符档位。用户预算最多三次长请求。用量以字符数除以四为粗估，在估值的二分之一到两倍之间计为相符。
+- **L3** 对照线路使用用户指定的不同源接口。封闭题使用随机参数和单侧精确比例比较，方向为目标线路低于基线。开放文本使用同一提示词，经字符二元组表示后做 MMD 置换检验。每组至少八个有效样本，显著性水平为 0.05，两个检验使用 Bonferroni 校正。报告展示计划与有效样本数、使用的协议、配置的对照来源和统计量。结论只覆盖本次样本。
+- **套件 D** 同时验证 L0 既有行为、三协议请求结构、缓存总输入、长上下文三个位置、三态统计、预算失效、取消、重定向拦截，以及真实 Tauri 命令参数和审计记录。测试使用本机模拟服务和虚构凭据。
+
+### Windows 复验
+
+Windows 本机套件 D 已签收。社区版与锁定版均通过 WebView2 整链和严格 Clippy。真实服务商与其他平台待实测。[Windows 套件 D 验收记录](../acceptance/m3b-windows-suite-d.json)
+
+工作区回归覆盖 L0、L1–L3 和 Tauri 命令契约。Windows 桌面用例另用 WebView2 运行内嵌的生产前端，走预算、确认、切页回看、密钥清空及脱敏审计。
+
+```powershell
+npm run build
+npm run test:privacy
+cargo test --workspace --locked --no-fail-fast
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test -p cca-app-manager --locked --test deep_verification_webview --features tauri/custom-protocol -- --ignored --test-threads=1
+
+$env:CCA_FLAVOR_CONFIG = (Resolve-Path 'src-tauri/tests/fixtures/portal-locked.json').Path
+cargo test -p cca-app-manager --lib --tests --locked --no-fail-fast
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test -p cca-app-manager --locked --test deep_verification_webview --features tauri/custom-protocol -- --ignored --test-threads=1
+Remove-Item Env:CCA_FLAVOR_CONFIG
+```
 
 ## 传输安全约束（防止 API 密钥泄露）
 

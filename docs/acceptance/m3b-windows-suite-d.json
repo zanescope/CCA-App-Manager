@@ -1,0 +1,27 @@
+{
+  "milestone": "M3B",
+  "date": "2026-12-02",
+  "revalidatedOn": "2026-12-03",
+  "status": "accepted-isolated-windows",
+  "environment": "Windows, M3B-only checkout, fresh WebView2 profiles, loopback API fixtures and synthetic keys",
+  "startingCommit": "ff35e03",
+  "toolchain": { "rust": "1.100.0", "node": "24.18.0" },
+  "ipcContractSha256": "76d71492cc36c6fee1977d0854efb77f9118cbdd46bf1dbf601ab02ab6eb29a6",
+  "suiteD": {
+    "l0": "Existing address and redirect policy, native model lists and invalid response handling",
+    "l1": "Three protocol envelopes, Anthropic thinking replay, prompt caching, inclusive token counts, tool callbacks and structured errors",
+    "l2": "Fresh markers at all three positions in all 32K, 128K and 210K tiers, with usage checks",
+    "l3": "Separate target and control origins and credentials, both statistics independently distinguish outcomes, and all three conclusions covered",
+    "requestGuards": "Zero requests during quote, stale quote rejection, encoded credential rejected before transport, redirects blocked and in-flight cancellation without follow-up",
+    "desktop": "Actual Tauri commands and bundled Tab 4 in both editions. Budget confirmation, navigation back to results, key clearance and sanitized audit covered"
+  },
+  "regression": {
+    "workspace": { "passed": 402, "failed": 0, "ignoredByDefault": 11 },
+    "lockedDesktop": { "passed": 92, "failed": 0, "ignoredByDefault": 5 },
+    "deepEngine": { "passed": 6, "failed": 0, "includedInWorkspace": true },
+    "frontend": { "buildPassed": true, "nodePassed": 8, "vitestPassed": 93 },
+    "windowsWebView2": { "communityPassed": 1, "lockedPassed": 1 },
+    "strictClippy": { "communityPassed": true, "lockedPassed": true }
+  },
+  "pending": ["Live API providers", "Native runs on other platforms"]
+}

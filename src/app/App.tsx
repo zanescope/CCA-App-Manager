@@ -47,6 +47,7 @@ function Workbench() {
     return () => { document.title = previous; };
   }, [brandedTitle]);
   const [tab, setTab] = useState<TabKey>("localize");
+  const [verificationVisited, setVerificationVisited] = useState(false);
   const [portalEntry, setPortalEntry] = useState<{ id: string; client: PortalClient } | null>(null);
   const openConnections = useCallback(() => { setPortalEntry(null); setTab("connect"); }, []);
   const openPortal = useCallback((request: PendingConnectionImport) => {
@@ -62,6 +63,7 @@ function Workbench() {
       connectionImport.dismiss(connectionImport.pending.id);
     }
     if (next !== "portal") setPortalEntry(null);
+    if (next === "audit") setVerificationVisited(true);
     setTab(next);
   }
   const privacy = usePrivacyMode();
@@ -102,9 +104,9 @@ function Workbench() {
       {tab === "portal" && portal && portalClients.length > 0 && <ClientPortalPage key={portalEntry?.id}
         initialClient={portalEntry?.client} portal={portal} available={portalClients} privacyMode={privacyMode}
         onSwitchQueued={connectionImport.refreshPending} />}
-      {tab === "audit" && (
-        <div style={{ display: "grid", gap: 14 }}>
-          <VerificationPanel privacyMode={privacyMode} verification={verification} />
+      {verificationVisited && (
+        <div hidden={tab !== "audit"} style={{ display: tab === "audit" ? "grid" : "none", gap: 14 }}>
+          <VerificationPanel privacyMode={privacyMode} verification={verification} onAuditUpdated={() => { void audit.refreshAuditLogs(); }} />
           <AuditLogPanel
             auditLogs={audit.auditLogs}
             privacyMode={privacyMode}

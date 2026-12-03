@@ -5247,6 +5247,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 name = "verifier"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "http-transport",
  "privacy-redact",
  "rcgen",
@@ -5254,6 +5255,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "ts-rs",

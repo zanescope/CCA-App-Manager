@@ -17,6 +17,9 @@ use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
 use tauri::webview::InvokeRequest;
 
+#[path = "support/deep_verify_loopback.rs"]
+mod deep_verify_loopback;
+
 struct Stopped;
 impl ProcessProbe for Stopped {
     fn list_active_process_names(&self) -> Result<Vec<String>, String> {
@@ -220,4 +223,84 @@ fn verify_endpoint_models_ipc_scrubs_transport_error_url_and_content_type_mime_p
     drop(webview);
     drop(app);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn deep_verification_uses_the_real_budget_command_and_records_only_sanitized_evidence() {
+    use deep_verify_loopback::KEY;
+    use serde_json::{json, Value};
+    use std::sync::atomic::Ordering;
+    let temp = tempfile::tempdir().unwrap();
+    let audit_path = temp.path().join("audit.jsonl");
+    let state = AppState {
+        coordinator: OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(temp.path().join("shared")),
+            PathGuard::empty(),
+            AuditStore::open(audit_path.clone()),
+            "community-test",
+        ),
+        process_probe: Box::new(Stopped),
+    };
+    let app = configure(mock_builder(), state)
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let (url, requests, driver) = deep_verify_loopback::start();
+    let mut options = json!({
+        "protocol":"open-ai","baseUrl":url,"model":"fixture-model","checks":["tokenCount"],
+        "contextLength":"standard","baseline":null,"samplesPerGroup":8,
+    });
+    let budget: Value = call_ipc(
+        &webview,
+        "estimate_model_verification",
+        json!({"selection":options}),
+    )
+    .unwrap()
+    .deserialize()
+    .unwrap();
+    assert_eq!(budget["maxRequests"], 2);
+    assert_eq!(requests.load(Ordering::Acquire), 0);
+    let mut malformed = options.clone();
+    malformed["protocol"] = json!(KEY);
+    let invalid = call_ipc(
+        &webview,
+        "estimate_model_verification",
+        json!({"selection":malformed}),
+    )
+    .unwrap_err();
+    assert!(!invalid.contains(KEY));
+    options["model"] = json!("changed");
+    assert!(call_ipc(
+        &webview,
+        "run_model_verification",
+        json!({
+            "selection":options,"planId":budget["planId"],"apiKey":KEY
+        })
+    )
+    .is_err());
+    assert_eq!(requests.load(Ordering::Acquire), 0);
+    options["model"] = json!("fixture-model");
+    let report: Value = call_ipc(
+        &webview,
+        "run_model_verification",
+        json!({
+            "selection":options,"planId":budget["planId"],"apiKey":KEY
+        }),
+    )
+    .unwrap()
+    .deserialize()
+    .unwrap();
+    driver.join().unwrap();
+    assert_eq!(report["probeReports"][0]["detail"]["observed"], 63);
+    assert_eq!(report["probeReports"][0]["verdict"], "observed");
+    assert_eq!(
+        report["probeReports"][0]["requests"][0]["requestedUrl"],
+        format!("{url}/v1/responses/input_tokens")
+    );
+    assert!(!report.to_string().contains(KEY));
+    let audit = fs::read_to_string(audit_path).unwrap();
+    assert!(audit.contains("verify-evidence") && !audit.contains(KEY));
+    assert_eq!(audit.lines().count(), 1);
 }

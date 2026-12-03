@@ -12,6 +12,8 @@ export type AntigravityLocalizeResult = { patch: VersionedPatchResult, preloadEn
 
 export type AntigravityRestoreResult = { journal: TxJournal, clearedCacheDirs: Array<string>, skippedCacheDirs: Array<string>, };
 
+export type ApiProtocol = "open-ai" | "anthropic" | "gemini";
+
 export type AsarSummary = { path: string, fileCount: number, unpackedCount: number, symlinkCount: number, headerSha256: string, archiveSha256: string, sampleEntries: Array<string>, };
 
 export type AuditFileRecord = { targetPath: string, beforeSha256: string | null, afterSha256: string | null, };
@@ -20,7 +22,13 @@ export type AuditRecord = { timestamp: string, app: string, action: string, txId
 
 export type AuthEvidence = "valid-model-list" | "empty-model-list" | "auth-rejected" | "redirect-blocked" | "invalid-payload" | "http-error";
 
+export type BaselineConclusion = "divergenceDetected" | "noSignificantDivergence" | "insufficientEvidence";
+
 export type BaselineProvenance = "verified-official-baseline" | "recorded-local-initial-baseline";
+
+export type BaselineStatistics = { conclusion: BaselineConclusion, alpha: number, samplesPerGroup: number, baselineClosedSamples: number, candidateClosedSamples: number, baselineCorrect: number, candidateCorrect: number, baselineOpenSamples: number, candidateOpenSamples: number, proportionsP: number | null, mmd: number | null, mmdP: number | null, permutations: number, };
+
+export type BaselineTarget = { baseUrl: string, model: string, };
 
 export type BrandTitleMode = "english" | "hidden" | "translated";
 
@@ -75,6 +83,8 @@ export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvide
 export type ConnectionSlot = "Official" | "Provider";
 
 export type ConnectionStatus = { slot: ConnectionSlot | null, hasSavedProvider: boolean, recoveryPending: boolean, canReturnOfficial: boolean, };
+
+export type ContextLength = "standard" | "long" | "extended";
 
 export type DirPublishOutcome = { txId: string, installId: string, destRoot: string, version: string, artifactSha256: string, newFingerprint: string, recoveredFromInterruptedPublish: boolean, rolledBackToPrevious: boolean, preservedUserFilesDir?: string, };
 
@@ -139,6 +149,20 @@ export type PortalPresentation = "sidebar" | "ideStatusBar" | "macServicesMenu";
 
 export type PortalPresentations = { codex: PortalPresentation | null, claude: PortalPresentation | null, antigravity: PortalPresentation | null, };
 
+export type ProbeCheck = "thinkingSignature" | "promptCache" | "tokenCount" | "nativeTools" | "longContext" | "baseline";
+
+export type ProbeDetails = { "kind": "thinkingSignature", captured: boolean, originalAccepted: boolean, modifiedRejected: boolean, } | { "kind": "promptCache", first: number | null, second: number | null, firstTotal: number | null, secondTotal: number | null, cacheWrite: number | null, } | { "kind": "tokenCount", counted: number | null, observed: number | null, tolerance: number | null, } | { "kind": "nativeTools", schemaValid: boolean, errorShape: boolean, fingerprintPresent: boolean, serviceTierPresent: boolean, } | { "kind": "longContext", charsPerRequest: number, recovered: [number, number, number], comparableUsage: number, } | { "kind": "baseline" } & BaselineStatistics;
+
+export type ProbeEstimate = { check: ProbeCheck, maxRequests: number, estimatedInputTokens: number, maxOutputTokens: number, };
+
+export type ProbeReport = { check: ProbeCheck, verdict: ProbeVerdict, detail: ProbeDetails, requests: Array<ProbeRequestEvidence>, };
+
+export type ProbeRequestEvidence = { requestedUrl: string, statusCode: number | null, latencyMs: number, jsonObject: boolean, usage: ProbeUsage | null, baseline: boolean, };
+
+export type ProbeUsage = { inputTokens: number, outputTokens: number | null, cacheWriteTokens: number | null, cacheReadTokens: number | null, };
+
+export type ProbeVerdict = "observed" | "mismatch" | "inconclusive";
+
 export type ProcessCheckReport = { app: string, runningProcesses: Array<string>, blocking: boolean, guidance: string, };
 
 export type QuitPolicy = { "decision": "allow" } | { "decision": "confirm" } | { "decision": "block", phase: OperationPhase, reasonCode: string, reason: string, operationKind?: string, };
@@ -202,6 +226,12 @@ confirmL4DataLoss: boolean, };
 
 export type UninstallTier = "l1-app-body" | "l2-tool-state" | "l3-caches-and-temps" | "l4-user-data-and-chats";
 
+export type VerificationEstimate = { checks: Array<ProbeEstimate>, maxRequests: number, estimatedInputTokens: number, maxOutputTokens: number, planId: string, };
+
+export type VerificationEvidence = { probeReports: Array<ProbeReport>, plannedRequests: number, completedRequests: number, protocol: ApiProtocol, model: string, baselineOrigin: string | null, baselineModel: string | null, };
+
+export type VerificationSelection = { protocol: ApiProtocol, baseUrl: string, model: string, checks: Array<ProbeCheck>, contextLength: ContextLength, baseline: BaselineTarget | null, samplesPerGroup: number, };
+
 export type VersionedPatchResult = { txId: string, baselineStateBefore: InstallBaselineState, backupId: string, baselineProvenance: BaselineProvenance, newPrimaryHeaderSha256: string, replacedCount: number, insertedCount: number, journal: TxJournal, };
 
 type DefaultedPlanKeys = "resumingInterruptedTx" | "filesAlreadyDeleted" | "effectiveSelection";
@@ -218,6 +248,7 @@ export interface IpcCommands {
   discard_connection_preview: { args: { confirmation: string }; result: boolean };
   discover_pending_transactions: { args: { installRoot: string }; result: Array<TxJournal> };
   download_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string }; result: string };
+  estimate_model_verification: { args: { selection: VerificationSelection }; result: VerificationEstimate };
   evaluate_quit_policy: { args: { forceQuit?: boolean | null; confirmClose?: boolean | null }; result: QuitPolicy };
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
@@ -252,6 +283,7 @@ export interface IpcCommands {
   restore_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
   restore_claude_localization: { args: { asarPath: string }; result: TxJournal };
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
+  run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string }; result: VerificationEvidence };
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };
   set_privacy_mode: { args: { privacyMode: boolean }; result: null };

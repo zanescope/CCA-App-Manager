@@ -112,6 +112,8 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::recover_pending_transaction,
             commands::resolve_blocked_transaction,
             commands::verify_endpoint_models,
+            commands::estimate_model_verification,
+            commands::run_model_verification,
             commands::get_audit_logs,
             commands::export_audit_logs,
             commands::check_app_processes,

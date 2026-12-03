@@ -60,4 +60,5 @@ pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry}
 pub use tx_engine::{
     next_tx_id, sha256_hex, AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal,
 };
+pub use verifier::evidence::{VerificationEstimate, VerificationEvidence, VerificationSelection};
 pub use verifier::{probe_portal_account, ModelsCheckReport, PortalProbeKind, PortalProbeResult};

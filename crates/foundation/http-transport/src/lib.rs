@@ -152,6 +152,7 @@ struct PoolKey {
     host: String,
     addresses: Vec<SocketAddr>,
     read_timeout: Duration,
+    single_attempt: bool,
 }
 
 #[derive(Default)]
@@ -182,6 +183,42 @@ impl PinnedClients {
         headers: HeaderMap,
         read_timeout: Duration,
     ) -> Result<Response, TransportError> {
+        self.client_for_url(policy, url, read_timeout, false)
+            .await?
+            .get(url.clone())
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| TransportError::Http(e.without_url()))
+    }
+
+    /// JSON calls use exactly the same address checks and do not follow redirects.
+    pub async fn post_json(
+        &self,
+        policy: AddressPolicy,
+        url: &Url,
+        headers: HeaderMap,
+        body: Vec<u8>,
+        read_timeout: Duration,
+    ) -> Result<Response, TransportError> {
+        self.client_for_url(policy, url, read_timeout, true)
+            .await?
+            .post(url.clone())
+            .headers(headers)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| TransportError::Http(e.without_url()))
+    }
+
+    async fn client_for_url(
+        &self,
+        policy: AddressPolicy,
+        url: &Url,
+        read_timeout: Duration,
+        single_attempt: bool,
+    ) -> Result<Client, TransportError> {
         policy.validate(url).map_err(TransportError::Policy)?;
         let port = url
             .port_or_known_default()
@@ -197,13 +234,7 @@ impl PinnedClients {
                     .collect()
             }
         };
-        let client = self.for_answers(policy, url, addresses, read_timeout)?;
-        client
-            .get(url.clone())
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| TransportError::Http(e.without_url()))
+        self.for_answers(policy, url, addresses, read_timeout, single_attempt)
     }
 
     fn for_answers(
@@ -212,6 +243,7 @@ impl PinnedClients {
         url: &Url,
         mut addresses: Vec<SocketAddr>,
         read_timeout: Duration,
+        single_attempt: bool,
     ) -> Result<Client, TransportError> {
         let local = local_host(url);
         if addresses.is_empty() || addresses.iter().any(|a| !policy.allows(local, a.ip())) {
@@ -223,6 +255,7 @@ impl PinnedClients {
             host: url.host_str().unwrap().to_owned(),
             addresses,
             read_timeout,
+            single_attempt,
         };
         let mut clients = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(index) = clients.iter().position(|(k, _)| *k == key) {
@@ -242,6 +275,11 @@ impl PinnedClients {
                 host: key.host.clone(),
                 addresses: key.addresses.clone(),
             }));
+        let builder = if key.single_attempt {
+            builder.retry(reqwest::retry::never())
+        } else {
+            builder
+        };
         #[cfg(feature = "test-tls")]
         let builder = match &self.test_root {
             Some(cert) => builder.add_root_certificate(cert.clone()),
@@ -269,10 +307,12 @@ mod tests {
         let url = Url::parse("https://example.test/artifact").unwrap();
         let good = "93.184.216.34:443".parse().unwrap();
         let rebound = "127.0.0.1:443".parse().unwrap();
-        pool.for_answers(public, &url, vec![good], READ_TIMEOUT)
+        pool.for_answers(public, &url, vec![good], READ_TIMEOUT, false)
             .unwrap();
         for batch in [vec![], vec![rebound], vec![good, rebound]] {
-            assert!(pool.for_answers(public, &url, batch, READ_TIMEOUT).is_err());
+            assert!(pool
+                .for_answers(public, &url, batch, READ_TIMEOUT, false)
+                .is_err());
         }
         assert_eq!(pool.entries.lock().unwrap().len(), 1);
         let pinned = PinnedDns {
@@ -290,14 +330,14 @@ mod tests {
         assert!(pinned.resolve("other.test".parse().unwrap()).await.is_err());
         let local = AddressPolicy::PublicHttpsOrLocalService;
         assert!(pool
-            .for_answers(local, &url, vec![rebound], READ_TIMEOUT)
+            .for_answers(local, &url, vec![rebound], READ_TIMEOUT, false)
             .is_err());
         let localhost = Url::parse("http://localhost:443/").unwrap();
         assert!(pool
-            .for_answers(local, &localhost, vec![rebound], READ_TIMEOUT)
+            .for_answers(local, &localhost, vec![rebound], READ_TIMEOUT, false)
             .is_ok());
         assert!(pool
-            .for_answers(local, &localhost, vec![good], READ_TIMEOUT)
+            .for_answers(local, &localhost, vec![good], READ_TIMEOUT, false)
             .is_err());
     }
 
