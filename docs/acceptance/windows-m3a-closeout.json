@@ -1,0 +1,66 @@
+{
+  "testedOn": "2026-12-04",
+  "platform": "Windows x64",
+  "codexRouteSwitchCommit": "5f4d2f7",
+  "codexRouteSwitch": {
+    "acceptedPortableVersion": "26.1120.6357.0",
+    "cleanCommitSnapshot": {
+      "nodeRegressionsPassed": 13,
+      "connectionEngineRegressionsPassed": 3,
+      "strictWorkspaceClippyPassed": true
+    },
+    "currentlyRegisteredStoreVersion": "26.1123.13983.0",
+    "stagingNewerStoreBuild": "UnsupportedBuild",
+    "stagingDestinationCreated": false
+  },
+  "windowsLocalRegressions": {
+    "scope": "Current workspace with the existing local portal and connector implementations",
+    "frontendProductionBuildPassed": true,
+    "webView2CasesPassed": [
+      "balance display, local fallback, and the confirmed-invalid-key action",
+      "cancel an official return preview",
+      "confirm return to official subscription",
+      "confirm the saved API route"
+    ],
+    "disposableWebView2ProfilesCleaned": true,
+    "nativeColdAndForwardedProtocolActivationsPassed": true,
+    "disposableWindowsCredentialStoreRoundTripPassed": true,
+    "claudeLocalExtensionStdioPassed": true,
+    "claudeReadOnlyConnectorLoopbackPassed": true
+  },
+  "installedHostBoundaries": {
+    "antigravityApp": {
+      "version": "2.37.0",
+      "asarSha256": "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f",
+      "matchesPriorReadOnlyPlacementPreflight": true,
+      "pluginsAccountPanelAcceptanceRetained": true,
+      "bottomStatusBarAndCollapsedPlacementPending": true
+    },
+    "claudeDesktop": {
+      "msixVersion": "18.19841.1.0",
+      "matchesPriorLoopbackSessionAcceptance": true,
+      "exactBottomPlacementNativeMenuAndTrayPending": true
+    }
+  },
+  "antigravityIde": {
+    "productVersion": "2.9.0",
+    "editorEngineVersion": "1.107.0",
+    "fixtureSource": "Unpacked Google-signed Windows installer, disposable user and extension directories",
+    "installerSha256": "48d8281011643270ee4d19219c7bcbcf8c7bcf37b8f0c637493062a48de1e453",
+    "vsixSha256": "267da7dcdbd373f5bfbdeab2907b6c3b09af0f4649652aa9b999f8b35b8dc434",
+    "nativeCliInstallAndUninstallPassed": true,
+    "hostFilesByteIdenticalAfterInstallAndUninstall": 40591,
+    "statusBarEntryRenderedAtLowerRight": true,
+    "pointerOpenedApprovedServiceMenu": true,
+    "menuDismissedWithoutChoosingDestination": true,
+    "statusBarToggleOffAndOnPassed": true,
+    "statusBarEntryAbsentOnReopeningAfterUninstall": true,
+    "fixtureRetry": "One redundant CLI installation exited with a V8 error after registering the extension. The same disposable profile then passed the GUI, uninstall and reopen checks."
+  },
+  "deferred": [
+    "Claude 3P full public HTTPS session until the endpoint is stable",
+    "live provider integration",
+    "cross-platform testing"
+  ],
+  "m3aMilestoneStatus": "pending remaining native host placements, host-side switch validation, and deferred integrations"
+}
