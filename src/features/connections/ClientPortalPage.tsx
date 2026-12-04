@@ -117,7 +117,7 @@ export function ClientPortalPage({ portal, available, initialClient, privacyMode
         {installed && <p role="status">{installed === "installed"
           ? "插件已安装。请在 Antigravity App 的「自定义 → 已安装」核对。"
           : "插件已存在或安装位置已占用。请在 Antigravity App 的「自定义 → 已安装」核对。"}</p>}
-        {installed && antigravityAppMcp && <p>如果连接持续显示 Starting…，可在 App 的插件详情菜单停用后重新启用。</p>}
+        {installed && antigravityAppMcp && <p>如果连接持续显示 Starting… 或重启后面板无法查询，请在「自定义 → 已安装」打开插件详情，停用后重新启用，再打开账户面板。</p>}
         <details>
           <summary>手动安装说明</summary>
           <p>{selected.install}</p>

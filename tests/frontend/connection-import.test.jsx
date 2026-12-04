@@ -648,6 +648,8 @@ test("Windows installs only the App package after an explicit action and preserv
   await act(async () => installing.resolve("installed"));
   expect(element.textContent).toContain("插件已安装");
   expect(element.textContent).toContain("连接持续显示 Starting…");
+  expect(element.textContent).toContain("重启后面板无法查询");
+  expect(element.textContent).toContain("停用后重新启用，再打开账户面板");
   await click("安装到 Antigravity App");
   expect(element.textContent).toContain("插件已存在或安装位置已占用");
 

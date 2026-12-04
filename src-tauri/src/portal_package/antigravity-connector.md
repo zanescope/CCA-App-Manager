@@ -27,6 +27,14 @@ Antigravity CLI 会忽略工具的 `visibility: ["app"]`，同一插件可能被
 
 对话可见的 `content` 始终使用通用提示。面板数据通过 `_meta["org.cca-app-manager/account"]` 传输。面板用 `readAntigravityAccountDisplay` 读取响应，缺少面板字段时按密钥暂不可核验显示。独立校验余额、密钥与会话归属，公共工具结果、日志和对话上下文仅保留通用信息。定制验收覆盖 App 与 CLI 两端，重点核对目标 App 版本能否完整转交该私有字段。
 
+### Windows 冷启动与 MCP 会话
+
+Windows Antigravity App 2.38.0 的隔离验收中，带会话的 Streamable HTTP 连接器可以在 App 完全退出后自动恢复右侧面板查询。无状态对照中，缓存面板仍能打开，但刷新请求没有到达账户工具。目标发行需要在实际服务商的连接器上复验冷启动。
+
+使用 MCP SDK 的会话模式。在 `initialize` 响应中发放 `Mcp-Session-Id`，后续请求按该标识找到同一会话的初始化能力与授权账户。过期或已结束的会话按 MCP 规范返回 HTTP 404，由客户端重新初始化。为每个会话单独保存能力，避免将 App 的能力赋给 CLI 或其它连接。每次快照仍需校验只读授权与账户归属。参见 [Streamable HTTP 会话管理](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#session-management)。
+
+如果重启后面板无法查询，可在「自定义 → 已安装」打开插件详情，停用后重新启用，再打开账户面板。首次查询保持余额遮罩。
+
 ### 面板遮罩
 
 Antigravity App 可能保留已隐藏的面板。从右侧菜单重新打开时，有机会复用同一个 iframe。将下面的参考函数加入面板，传入同步清空金额并使在途请求失效的函数。设置遮罩时同时递增请求序号。收到结果时，只有序号仍匹配且用户仍选择显示，才能更新金额。恢复可见时保留遮罩。

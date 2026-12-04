@@ -93,7 +93,7 @@
         "firstManualRefreshReachedAccountTool": false,
         "failedRefreshKeptBalanceMasked": true,
         "nativeDisableThenEnableAndReopenRestoredKeyStatus": true,
-        "automaticAccountQueryRecovery": "pending for 2.38.0"
+        "automaticAccountQueryRecovery": "not observed in this run; see antigravityApp238ColdStartFollowUp"
       },
       "localization": {
         "appAsarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
@@ -134,5 +134,76 @@
       "standaloneFrontendCasesPassed": 98
     },
     "m3aOverall": "pending host placements and host-side switching, Claude 3P cold direct and public flows, real providers, and cross-platform verification"
+  },
+  "antigravityApp238ColdStartFollowUp": {
+    "testedOn": "2026-12-05",
+    "platform": "Windows x64",
+    "appVersion": "2.38.0",
+    "appAsarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+    "scope": "Stock App in a disposable copy, synthetic read-only loopback MCP connector, same profile, plugin and endpoint across runs. Each restart began after the previous App job reached zero active processes.",
+    "managerProcessesDuringChecks": 0,
+    "statefulColdStart": {
+      "newMcpSessionWithAppCapabilities": true,
+      "cachedRightPaneRestored": true,
+      "automaticAccountQueryWithoutClick": true,
+      "firstSnapshotReportedValidSyntheticKey": true,
+      "firstSnapshotIncludedAmount": false,
+      "maskedAmountExposures": 0
+    },
+    "statelessControl": {
+      "cachedRightPaneRestored": true,
+      "firstInitializationAdvertisedAppCapabilities": false,
+      "uiInitializeAcknowledged": true,
+      "hostBridgeErrorCode": 7,
+      "accountToolsReachedByStartupOrManualRefresh": 0,
+      "privateAccountReads": 0,
+      "panelShowedUnverifiedKeyAndKeptBalanceHidden": true
+    },
+    "statefulReturn": {
+      "sameServerProcessAsStatelessControl": true,
+      "newMcpSessionWithAppCapabilities": true,
+      "cachedRightPaneRestored": true,
+      "automaticMaskedAccountQueryWithoutClick": true,
+      "snapshotIncludedAmount": false
+    },
+    "sessionControls": "Requests without a valid session cannot read the account. A generic initialized session remains public-only after a separate App session is negotiated.",
+    "stableRefreshes": {
+      "maskedQueries": 3,
+      "responsesWithAmount": 0,
+      "secondsObserved": 12.425,
+      "jobTotalProcessesBeforeAndAfter": [26, 26],
+      "nextHostProcessAfterLastReplySeconds": 43.2
+    },
+    "fallback": "Retain the previously verified disable, re-enable and reopen sequence in the native plugin details. The exported connector guide records the session requirement for this acceptance path.",
+    "originalAntigravityWindowPreserved": true,
+    "stockAndCopyAsarSha256Unchanged": true,
+    "disposableHostAndProfileRemoved": true,
+    "loopbackFixtureStopped": true,
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "sourceScope": "Integrated Windows working tree with the synthetic three-client acceptance flavor",
+      "bytes": 21746176,
+      "sha256": "ed7837acedf2b5b847e54dd1bf2f66a3f381af8ca3160229643d29167837c26e",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "antigravitySessionGuideAndRecoveryInstructionsVerified": true,
+      "ideVsixMatchesPreviouslyAcceptedBytes": true
+    },
+    "regression": {
+      "rustWorkspacePassed": 437,
+      "lockedDesktopPassed": 115,
+      "nodePassed": 30,
+      "frontendPassed": 121,
+      "chromiumDomSuitesPassed": 8,
+      "strictClippyCommunityAndLockedWorkspacePassed": true,
+      "frontendProductionBuildPassed": true,
+      "windowsCredentialStoreDisposableRoundTripPassed": true,
+      "exportedCodexSidebarPointerPassed": true,
+      "windowsDeepVerificationWebView2Passed": true,
+      "isolatedLocalPortalWebView2CasesPassed": 4
+    },
+    "m3aOverall": "pending native host placements, Claude and Antigravity host-side switching, Claude 3P cold direct and public flows, real providers, and cross-platform verification"
   }
 }

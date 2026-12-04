@@ -124,6 +124,8 @@ fn antigravity_app_account_panel_exports_only_the_approved_remote_server() {
     assert!(connector.contains("\"type\": \"aux_pane\""));
     assert!(connector.contains("使在途请求失效"));
     assert!(connector.contains("Antigravity CLI"));
+    assert!(connector.contains("Windows 冷启动与 MCP 会话"));
+    assert!(connector.contains("Mcp-Session-Id"));
     assert!(connector.contains(include_str!("antigravity-account-protocol.js")));
     assert!(connector.contains(include_str!("antigravity-account-visibility.js")));
     assert!(!connector.contains(url));
@@ -153,6 +155,7 @@ fn antigravity_account_panel_only_exports_a_read_only_app_package() {
     assert!(!dir.path().join("skills").exists());
     let readme = fs::read_to_string(dir.path().join("README.md")).unwrap();
     assert!(readme.contains("在左侧「插件」打开账户面板"));
+    assert!(readme.contains("停用后重新启用，再打开账户面板"));
     assert!(!readme.contains("切回官方") && !readme.contains("cca-portal://"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     assert!(super::statusbar::export_statusbar(&flavor).is_err());

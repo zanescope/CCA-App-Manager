@@ -67,8 +67,10 @@ Windows Antigravity IDE `2.9.0` 原宿主状态栏通过隔离配置验收。右
 
 **Windows Antigravity App 可单独交付只读账户面板。** 定制发行仅配置已批准的 HTTPS 账户连接器，也可原生安装和导出相同的四文件插件。公开链接和 IDE 状态栏按需配置。App 线路切换继续封闭，等待可验证的桌面宿主接口。官方自定义 Gemini 端点属于 CLI 认证流程。[账户面板交付](design/client-portal.md#antigravity-app-的服务商面板) · [Windows 打包验收](acceptance/antigravity-app-windows-plugin.json)
 
-**本轮 Windows 本机复验已完成。** Antigravity App `2.38.0` 的全页和右侧面板通过合成账户验收。完整重启后恢复的卡片无法直接查询，已验通在 App 内重新启用插件并重开面板的回退。Codex 商店版的隔离安装和还原通过，三个目标文件还原后与原包字节一致。原窗口保留，隔离配置和回环服务已清理。根目录人工验收 EXE 已更新，完整回归与两种发行配置的严格 Clippy 通过。[Windows 本机收尾记录](acceptance/windows-m3a-closeout.json)
+**Windows 本机复验已完成。** Antigravity App `2.38.0` 的全页和右侧面板通过合成账户验收，已验通在 App 内重新启用插件并重开面板的回退。Codex 商店版的隔离安装和还原通过，三个目标文件还原后与原包字节一致。[Windows 本机收尾记录](acceptance/windows-m3a-closeout.json)
 
-**M3A 整体继续待验。** Claude 的精确底部入口、Windows 应用菜单和现有托盘，以及 Antigravity App 的固定底栏仍需独立宿主证据。Claude 和 Antigravity 的宿主内线路切换、Antigravity App `2.38.0` 冷启动自动恢复查询、Claude 3P 冷启动直达及公网整链、真实服务商和跨平台继续待验。[宿主内切换与账户查询的验收边界](design/client-portal.md#宿主内切换与账户查询的验收边界)
+**Antigravity App `2.38.0` 冷启动查询通过有状态连接器的合成验收。** CCA 关闭时，隔离宿主完整重启后自动恢复右侧面板查询。首个快照未返回金额，三次刷新期间零新增宿主进程。无状态对照只恢复缓存面板，刷新未到达账户工具。导出包记录 Streamable HTTP 会话要求，安装提示保留重新启用插件的回退。全量回归与两种发行配置的严格 Clippy 通过，根目录人工验收 EXE 已更新。[Windows 本机收尾记录](acceptance/windows-m3a-closeout.json)
+
+**M3A 整体继续待验。** Claude 的精确底部入口、Windows 应用菜单和现有托盘，以及 Antigravity App 的固定底栏仍需独立宿主证据。Claude 和 Antigravity 的宿主内线路切换、Claude 3P 冷启动直达及公网整链、真实服务商和跨平台继续待验。[宿主内切换与账户查询的验收边界](design/client-portal.md#宿主内切换与账户查询的验收边界)
 
 Claude、Antigravity 的宿主专项继续待验。既有真实宿主结果按历史版本保留。M3B 按[接口核验设计](design/verification.md)独立实现与验收。

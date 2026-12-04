@@ -20,6 +20,10 @@ Windows App `2.37.0` 已从正在运行的隔离窗口识别原生命令发布�
 
 只启用 Antigravity App 并配置账户连接器时，`actions` 可以省略。Windows 可直接安装或保存 ZIP，包内包含插件清单、账户连接器和安装说明。IDE 状态栏仍以公开服务链接为前提。启用 Codex 或 Claude 的发行继续要求提供预览切回官方的动作。[插件清单与目录结构](https://antigravity.google/docs/build-plugins)
 
+Windows App `2.38.0` 的隔离复验覆盖左侧全页、折叠态右侧面板和断连重连。冷启动对照复用了同一个原版宿主副本、隔离配置和合成连接器地址。带会话的 Streamable HTTP 连接器在宿主完全退出重启后自动查询，首次账户快照保持遮罩，三次刷新期间宿主作业累计进程数保持 `26 → 26`，CCA 全程关闭。无状态对照也恢复了缓存卡片，但刷新请求未到达账户工具。恢复会话模式后再次冷启动，查询自动恢复。[Windows 本机收尾记录](../acceptance/windows-m3a-closeout.json)
+
+定制方在目标宿主上验证会话模式是否能恢复面板查询。按 `Mcp-Session-Id` 保存每次初始化的界面能力，每次读取校验授权与账户归属。如果冷启动后面板无法查询，保留在「自定义 → 已安装」停用并重新启用插件，再打开面板的回退。汉化沿用已验证版本和归档摘要门控。[MCP 会话管理](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#session-management) · [Windows 本机收尾记录](../acceptance/windows-m3a-closeout.json)
+
 定制方可以为同一个 `account_status`、同一个 `ui://` 资源同时声明 `global` 和 `aux_pane`。用户主动选择入口时，App 用空参数打开面板。服务商负责只读授权、脱敏和隐私默认值，密钥留在服务端。导出包的 `CONNECTOR.md` 提供入口声明、结果投影与遮罩参考代码。参考处理器先检查当前连接协商的面板能力，再读取已授权账户。会话和 CLI 路径收到通用提示，余额与密钥状态限于面板的 `_meta` 字段。客户端从私有字段读取结果，缺少字段时保持遮罩。宿主缓存隐藏 iframe 时，离开视口、失焦或页面隐藏会清空金额，并让在途金额回复失效。定制验收覆盖 App 私有字段转交、CLI 结果、授权、刷新、重开、隐私、断连重连及查询进程对比。服务商的余额契约在定制时确认。[Antigravity MCP Apps 入口与面板生命周期](https://antigravity.google/docs/mcp-apps/#entrypoints)
 
 Windows App `2.37.0` 已通过临时插件注册、从原生 Plugins 打开面板和原生移除。退出 CCA 后，原窗口使用回环测试服务完成 9 次合成账户查询。首次打开和重连均隐藏余额。断线时清空旧金额并将密钥标为暂不可核验。重连后恢复密钥状态，用户主动显示金额后才读到新余额。迟到的一次金额回复被丢弃，隐私开启的 8,340 个展示层采样帧中金额误显为零。[Windows App 验收记录](../acceptance/antigravity-app-windows-plugin.json)
