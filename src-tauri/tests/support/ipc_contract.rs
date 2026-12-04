@@ -220,6 +220,7 @@ pub fn generated() -> String {
         ClaudeLocalizeResult,
         AntigravityLocalizeResult,
         AntigravityRestoreResult,
+        AntigravityAppPluginInstallResult,
         ConfigHealthReport,
         IpcError,
         ConnectionRequestWire,

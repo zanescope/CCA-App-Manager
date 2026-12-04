@@ -13,6 +13,7 @@ use crate::portal::{
 
 const DESCRIPTION: &str = "选择并打开此发行版的公开服务链接。";
 const CLAUDE_MCPB_VERSION: &str = "0.1.1";
+const ANTIGRAVITY_APP_PLUGIN_VERSION: &str = "0.1.1";
 const PROMPT: &str = "显示此发行版的服务链接。";
 const DISPLAY_ONLY: &str = "向用户展示以下链接，保留每个地址，供用户自行点击。仅展示目录，不调用工具、不访问网站、不读取账户或配置。";
 const SKILL: &str =
@@ -65,9 +66,6 @@ fn public_links(
     if let Some(link) = crate::portal::account_link(flavor, client) {
         links.push(("在管理器查看余额与密钥状态", link));
     }
-    if links.is_empty() {
-        return Err("此客户端没有可导出的快捷入口");
-    }
     Ok(links)
 }
 
@@ -82,8 +80,15 @@ fn static_files(
     codex_sidebar: bool,
 ) -> Result<(Files, String, &'static str), &'static str> {
     let portal = enabled_portal(flavor, client).ok_or("此客户端未启用快捷入口")?;
+    let public = public_links(flavor, client)?;
+    let account_connector_only = public.is_empty()
+        && client == PortalClient::Antigravity
+        && portal.antigravity_app_mcp_url.is_some();
+    if public.is_empty() && !account_connector_only {
+        return Err("此客户端没有可导出的快捷入口");
+    }
     let mut links = Vec::new();
-    for (label, url) in public_links(flavor, client)? {
+    for (label, url) in public {
         // CommonMark's angle destination supports parentheses. Entities in a URL
         // must survive Markdown entity decoding (notably '&copy;' in paths).
         let label = markdown_label(label);
@@ -160,13 +165,60 @@ fn static_files(
             "codex.zip"
         }
         PortalClient::Antigravity => {
-            let manifest = json!({
-                "name": name, "displayName": title, "version": env!("CARGO_PKG_VERSION"),
-                "description": DESCRIPTION, "suggestedPrompts": [PROMPT],
+            let description = if account_connector_only {
+                "在 Antigravity App 查看服务商余额和密钥状态。"
+            } else {
+                DESCRIPTION
+            };
+            let mut manifest = json!({
+                "name": name, "displayName": title, "version": ANTIGRAVITY_APP_PLUGIN_VERSION,
+                "description": description,
                 "author": {"name": flavor.branding.app_name}
             });
+            if !account_connector_only {
+                manifest["suggestedPrompts"] = json!([PROMPT]);
+            }
             put_json(&mut files, "plugin.json", &manifest);
-            put_skill(&mut files, "", format!("{readme}\n在聊天中输入 `/cca-portal` 或选择插件详情中的起始提示。在已安装插件列表可禁用或卸载。\n"), &catalog);
+            let account_help = if let Some(url) = &portal.antigravity_app_mcp_url {
+                put_json(
+                    &mut files,
+                    "mcp_config.json",
+                    &json!({
+                        "mcpServers": { "account": {
+                            "serverUrl": url,
+                            "enabledTools": ["account_status"],
+                            "timeoutSeconds": 15
+                        }}
+                    }),
+                );
+                let connector = include_str!("portal_package/antigravity-connector.md");
+                let protocol = include_str!("portal_package/antigravity-account-protocol.js");
+                let visibility = include_str!("portal_package/antigravity-account-visibility.js");
+                files.insert(
+                    "CONNECTOR.md".into(),
+                    format!(
+                        "{connector}\n## 状态请求和结果参考代码\n\n```js\n{protocol}```\n\n\
+                        ## 面板生命周期参考代码\n\n```js\n{visibility}```\n"
+                    )
+                    .into_bytes(),
+                );
+                "\n在左侧「插件」打开账户面板。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件」打开。首次连接按 App 提示完成服务商授权。\n\n维护方可参照[账户连接器接入](CONNECTOR.md)。\n"
+            } else {
+                ""
+            };
+            let service_links_help = if account_connector_only {
+                ""
+            } else {
+                "公开服务链接在详情的概览中。"
+            };
+            let readme = format!(
+                "{readme}\n将解压后的插件目录放入 `~/.gemini/config/plugins/`，然后在 Antigravity App 的「自定义 → 已安装」打开插件详情。{service_links_help}卸载时在已安装列表选择本插件的「移除（Remove）」。\n{account_help}"
+            );
+            if account_connector_only {
+                files.insert("README.md".into(), readme.into_bytes());
+            } else {
+                put_skill(&mut files, "", readme, &catalog);
+            }
             "antigravity.zip"
         }
         PortalClient::Claude => {

@@ -6,7 +6,7 @@ use crate::flavor::{
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use url::Url;
-use workbench::{ConnectionClient, IpcError, WorkbenchError};
+use workbench::{AntigravityAppPluginInstallResult, ConnectionClient, IpcError, WorkbenchError};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -187,6 +187,8 @@ type OpenWebsite = dyn Fn(&Url) -> std::io::Result<()> + Send + Sync;
 /// Native services supplied by the desktop shell. IPC callers can only choose configured IDs.
 pub struct PortalDesktop {
     downloads: Option<std::path::PathBuf>,
+    #[cfg(windows)]
+    user_home: Option<std::path::PathBuf>,
     open: Box<OpenWebsite>,
 }
 
@@ -197,13 +199,24 @@ impl PortalDesktop {
     ) -> Self {
         Self {
             downloads,
+            #[cfg(windows)]
+            user_home: None,
             open: Box::new(open),
         }
     }
 
+    #[cfg(windows)]
+    pub fn with_user_home(mut self, home: Option<std::path::PathBuf>) -> Self {
+        self.user_home = home;
+        self
+    }
+
     pub(crate) fn system<R: tauri::Runtime>(app: &tauri::App<R>) -> Self {
         use tauri::Manager;
-        Self::new(app.path().download_dir().ok(), system_open)
+        let desktop = Self::new(app.path().download_dir().ok(), system_open);
+        #[cfg(windows)]
+        let desktop = desktop.with_user_home(app.path().home_dir().ok());
+        desktop
     }
 
     pub(crate) fn open_website(&self, url: &Url) -> Result<(), IpcError> {
@@ -351,6 +364,36 @@ pub(crate) fn export(
     #[cfg(not(any(cca_client_portal, test)))]
     {
         let _ = &desktop.downloads;
+        Err(unavailable())
+    }
+}
+
+pub(crate) fn install_antigravity_app_plugin(
+    desktop: &PortalDesktop,
+    flavor: &BuildFlavor,
+    coordinator: &workbench::coordinator::OperationCoordinator,
+) -> Result<AntigravityAppPluginInstallResult, IpcError> {
+    #[cfg(all(windows, any(cca_client_portal, test)))]
+    {
+        let client = PortalClient::Antigravity;
+        let portal = enabled_portal(flavor, client).ok_or_else(unavailable)?;
+        let home = desktop.user_home.as_deref().ok_or_else(|| {
+            WorkbenchError::precondition("无法定位当前用户的 Antigravity App 插件目录。")
+        })?;
+        let package = crate::portal_package::export(flavor, client).map_err(|_| unavailable())?;
+        let name = crate::portal_package::package_name(flavor, &portal.portal_id);
+        coordinator
+            .install_antigravity_app_plugin(home, &name, &package.bytes)
+            .map_err(|error| {
+                WorkbenchError::new(error.code, "安装插件未完成，请核对目录后重试或导出 ZIP。")
+                    .into()
+            })
+    }
+    #[cfg(not(all(windows, any(cca_client_portal, test))))]
+    {
+        let _ = (&desktop, flavor, coordinator);
+        #[cfg(windows)]
+        let _ = &desktop.user_home;
         Err(unavailable())
     }
 }

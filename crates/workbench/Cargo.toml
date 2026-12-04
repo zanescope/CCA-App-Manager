@@ -30,6 +30,10 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 tokio.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 

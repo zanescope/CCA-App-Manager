@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import {
+  antigravityAccountResult,
+  readAntigravityAccountDisplay,
+} from "../src-tauri/src/portal_package/antigravity-account-protocol.js";
+import { watchAntigravityBalanceVisibility } from "../src-tauri/src/portal_package/antigravity-account-visibility.js";
 
 import {
   formatVerifyReportForDisplay,
@@ -10,6 +15,132 @@ import {
   maskUrlOrPathField,
   scrubReportEchoedSecret,
 } from "../src/shared/privacy.ts";
+
+const antigravityMimeTypes = { mimeTypes: ["text/html;profile=mcp-app"] };
+const antigravityAppCapabilities = {
+  extensions: {
+    "io.modelcontextprotocol/ui": antigravityMimeTypes,
+    "com.google.antigravity/ui": { entrypoints: ["aux_pane", "global", "file"] },
+  },
+};
+const antigravityPublicResult = { content: [{ type: "text", text: "请在 Antigravity App 的账户面板查看状态。" }] };
+
+test("Antigravity's generic and non-App paths never read the account", async () => {
+  const snapshot = { action: "snapshot", showBalance: true };
+  const nonAppClientCapabilities = [
+    undefined,
+    {},
+    { extensions: { "io.modelcontextprotocol/ui": antigravityMimeTypes } },
+    { extensions: { ...antigravityAppCapabilities.extensions, "com.google.antigravity/ui": { entrypoints: ["file"] } } },
+    { extensions: { ...antigravityAppCapabilities.extensions, "io.modelcontextprotocol/ui": { mimeTypes: "text/html;profile=mcp-app" } } },
+  ];
+  const reader = () => assert.fail("the account must remain unread");
+  for (const capabilities of nonAppClientCapabilities) {
+    const result = await antigravityAccountResult(snapshot, capabilities, reader);
+    assert.deepEqual(result, antigravityPublicResult);
+  }
+  for (const args of [{}, { action: "snapshot" }, { action: "snapshot", showBalance: "true" }]) {
+    const result = await antigravityAccountResult(args, antigravityAppCapabilities, reader);
+    assert.deepEqual(result, antigravityPublicResult);
+  }
+});
+
+test("Antigravity snapshots project private metadata and honor the mask on both sides", async () => {
+  const balance = { amount: "26.4367", currency: "USD" };
+  const expected = { keyStatus: "valid", balance };
+  const calls = [];
+  const reader = args => {
+    calls.push(args);
+    return { ...expected, credential: "fixture-credential", diagnostic: "private-provider-detail" };
+  };
+  const hidden = await antigravityAccountResult({ action: "snapshot", showBalance: false }, antigravityAppCapabilities, reader);
+  const visible = await antigravityAccountResult({ action: "snapshot", showBalance: true }, antigravityAppCapabilities, reader);
+  assert.deepEqual(calls, [{ showBalance: false }, { showBalance: true }]);
+  assert.deepEqual(hidden, {
+    ...antigravityPublicResult, _meta: { "org.cca-app-manager/account": { keyStatus: "valid" } },
+  });
+  assert.deepEqual(visible, {
+    ...antigravityPublicResult, _meta: { "org.cca-app-manager/account": expected },
+  });
+  assert.deepEqual(readAntigravityAccountDisplay(visible), { keyStatus: "valid" });
+  assert.deepEqual(readAntigravityAccountDisplay(visible, true), expected);
+  assert.deepEqual(readAntigravityAccountDisplay({ structuredContent: expected }, true), { keyStatus: "unverified" });
+  assert.deepEqual(readAntigravityAccountDisplay({ ...visible, isError: true }, true), { keyStatus: "unverified" });
+});
+
+test("Antigravity unavailable balances, invalid keys and failed reads stay masked", async () => {
+  const args = { action: "snapshot", showBalance: true };
+  const balance = { amount: "12.35", currency: "CNY" };
+  const cases = [
+    [{ keyStatus: "invalid", balance }, "invalid"],
+    [{ keyStatus: "timeout", balance }, "unverified"],
+    [{ keyStatus: "valid" }, "valid"],
+    [{ keyStatus: "valid", balance: { ...balance, amount: "private provider diagnostic" } }, "valid"],
+    [{ keyStatus: "valid", balance: { ...balance, currency: "人民币" } }, "valid"],
+  ];
+  for (const [snapshot, keyStatus] of cases) {
+    const result = await antigravityAccountResult(args, antigravityAppCapabilities, () => snapshot);
+    assert.deepEqual(result, {
+      ...antigravityPublicResult, _meta: { "org.cca-app-manager/account": { keyStatus } },
+    });
+  }
+  const failed = await antigravityAccountResult(args, antigravityAppCapabilities, () => {
+    throw new Error("private authentication error");
+  });
+  assert.deepEqual(failed, {
+    ...antigravityPublicResult, _meta: { "org.cca-app-manager/account": { keyStatus: "unverified" } },
+  });
+});
+
+test("Antigravity cached panels clear the balance and invalidate replies before reopening", () => {
+  const view = new EventTarget();
+  view.document = Object.assign(new EventTarget(), { hidden: false, documentElement: {} });
+  let onIntersection, observed, disconnected = false;
+  view.IntersectionObserver = class {
+    constructor(callback) { onIntersection = callback; }
+    observe(target) { observed = target; }
+    disconnect() { disconnected = true; }
+  };
+  let revision = 0;
+  let amount = "";
+  const reveal = () => {
+    amount = "12.35";
+    const requestRevision = ++revision;
+    return () => { if (requestRevision === revision) amount = "98.76"; };
+  };
+  const cleanup = watchAntigravityBalanceVisibility(() => {
+    revision++;
+    amount = "";
+  }, view);
+  assert.equal(observed, view.document.documentElement);
+  const delayedResponse = reveal();
+  onIntersection([{ isIntersecting: true }]);
+  assert.equal(amount, "12.35");
+  // Antigravity can keep the iframe and its visible document alive behind a hidden panel.
+  onIntersection([{ isIntersecting: false }, { isIntersecting: true }]);
+  delayedResponse();
+  assert.equal(view.document.hidden, false);
+  assert.equal(amount, "");
+
+  for (const event of ["blur", "pagehide"]) {
+    const delayed = reveal();
+    view.dispatchEvent(new Event(event));
+    delayed();
+    assert.equal(amount, "");
+  }
+  reveal();
+  view.document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(amount, "12.35");
+  view.document.hidden = true;
+  view.document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(amount, "");
+
+  cleanup();
+  assert.equal(disconnected, true);
+  reveal();
+  view.dispatchEvent(new Event("blur"));
+  assert.equal(amount, "12.35");
+});
 
 test("privacy mode masks redirect URLs, query parameters, user paths, and echoed API keys", () => {
   const secret = "sk-live-secret-987654321";

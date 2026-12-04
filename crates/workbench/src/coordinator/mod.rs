@@ -50,6 +50,7 @@ use crate::signature_registry::SignatureVerifierRegistry;
 use crate::{ErrorCode, WorkbenchError};
 
 mod antigravity;
+mod antigravity_plugin;
 mod claude;
 mod codex;
 mod codex_account_sidebar;
@@ -66,6 +67,7 @@ mod tests;
 pub use antigravity::{
     AntigravityLocalizeOptions, AntigravityLocalizeResult, AntigravityRestoreResult,
 };
+pub use antigravity_plugin::AntigravityAppPluginInstallResult;
 pub use codex_account_sidebar::{CodexAccountSidebarAction, CodexAccountSidebarPreview};
 pub use claude::{ClaudeLocalizeOptions, ClaudeLocalizeResult};
 pub use codex::{

@@ -65,6 +65,8 @@ Windows Antigravity IDE `2.9.0` 原宿主状态栏通过隔离配置验收。右
 
 **Windows Antigravity App `2.37.0` 主窗口汉化兼容性通过。** 按版本和原始 ASAR 摘要选定主窗口入口。隔离副本通过安装、重复应用、真实主窗口显示、Plugins 双入口和字节级还原。App 设置中的模型选择已核对，第三方 API 线路切换仍需 App 级接口。[Windows App 兼容性验收](acceptance/native-bottom-windows.json) · [主窗口入口策略](design/localization.md#3-antigravity-desktop)
 
+**Windows Antigravity App 可单独交付只读账户面板。** 定制发行仅配置已批准的 HTTPS 账户连接器，也可原生安装和导出相同的四文件插件。公开链接和 IDE 状态栏按需配置。App 线路切换继续封闭，等待可验证的桌面宿主接口。官方自定义 Gemini 端点属于 CLI 认证流程。[账户面板交付](design/client-portal.md#antigravity-app-的服务商面板) · [Windows 打包验收](acceptance/antigravity-app-windows-plugin.json)
+
 **M3A 整体继续待验。** Windows 的 Codex 折叠态和应用菜单、Claude 精确底部入口和菜单托盘、Antigravity App 固定底栏仍需独立宿主证据。Claude 和 Antigravity 的宿主内线路切换继续待验。Claude 3P 公网整链等 HTTPS 入口稳定后复验，真实服务商和跨平台继续待验。[宿主内切换与账户查询的验收边界](design/client-portal.md#宿主内切换与账户查询的验收边界)
 
 Claude、Antigravity 的宿主专项继续待验。既有真实宿主结果按历史版本保留。M3B 按[接口核验设计](design/verification.md)独立实现与验收。

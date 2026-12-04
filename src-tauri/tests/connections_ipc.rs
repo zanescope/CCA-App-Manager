@@ -165,6 +165,8 @@ impl Fixture {
                 Ok(())
             },
         );
+        #[cfg(windows)]
+        let desktop = desktop.with_user_home(Some(self.home.clone()));
         let services = ConnectionIpcState::new(flavor, Box::new(Vault(Arc::clone(&self.memory))));
         let services = match account {
             Some(account) => services.with_portal_account(account),

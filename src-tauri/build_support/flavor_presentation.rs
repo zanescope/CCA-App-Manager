@@ -122,6 +122,7 @@ pub(super) struct PortalSource {
     actions: Vec<ActionSource>,
     #[serde(default)]
     codex_in_process_sidebar: bool,
+    antigravity_app_mcp_url: Option<String>,
     live_balance: Option<BalanceSource>,
     key_validation: Option<KeySource>,
 }
@@ -262,11 +263,7 @@ pub(super) fn portal(
         .display_name
         .filter(|v| text(v, 192))
         .ok_or("invalid portal display name")?;
-    if !p.allow_user_toggle
-        || !p.show_official_switch_action
-        || p.actions.len() > 6
-        || p.allowed_portal_hosts.len() > 32
-    {
+    if !p.allow_user_toggle || p.actions.len() > 6 || p.allowed_portal_hosts.len() > 32 {
         return Err("invalid portal controls or limits");
     }
     let hosts: BTreeSet<_> = p
@@ -321,7 +318,7 @@ pub(super) fn portal(
             Some(value) if value != supported => Err("unsupported client presentation"),
             value => Ok(value.filter(|_| entry.is_some_and(|p| p.enabled))),
         };
-    let presentations = PortalPresentations {
+    let mut presentations = PortalPresentations {
         codex: presentation(p.clients.codex.as_ref(), PortalPresentation::Sidebar)?,
         claude: presentation(p.clients.claude.as_ref(), PortalPresentation::Sidebar)?,
         antigravity: presentation(
@@ -349,6 +346,19 @@ pub(super) fn portal(
     if !(clients.codex || clients.claude || clients.antigravity) {
         return Err("portal requires an enabled client");
     }
+    let has_switch_client = clients.codex || clients.claude;
+    let antigravity_app_mcp_url = p
+        .antigravity_app_mcp_url
+        .as_deref()
+        .map(|raw| {
+            let url = approved(raw)?;
+            let endpoint = url::Url::parse(&url).map_err(|_| "invalid Antigravity App MCP URL")?;
+            if !clients.antigravity || endpoint.query().is_some() || endpoint.fragment().is_some() {
+                return Err("invalid Antigravity App MCP configuration");
+            }
+            Ok(url)
+        })
+        .transpose()?;
     if p.codex_in_process_sidebar {
         if presentations.codex != Some(PortalPresentation::Sidebar) {
             return Err("codexInProcessSidebar requires an enabled Codex sidebar");
@@ -411,20 +421,24 @@ pub(super) fn portal(
                 {
                     return Err("invalid official switch action");
                 }
-                actions.push(PortalAction::ManagerDeepLink { id, label });
+                if has_switch_client {
+                    actions.push(PortalAction::ManagerDeepLink { id, label });
+                }
             }
         }
     }
-    if !ids.contains("switch_official") {
+    if has_switch_client && (!p.show_official_switch_action || !ids.contains("switch_official")) {
         return Err("portal requires an unconditional official switch");
     }
-    if !clients.codex
-        && !clients.claude
-        && !actions
-            .iter()
-            .any(|a| matches!(a, PortalAction::OpenUrl { .. }))
-    {
-        return Err("no usable public action for the enabled clients");
+    let has_public_link = actions
+        .iter()
+        .any(|action| matches!(action, PortalAction::OpenUrl { .. }));
+    if !has_switch_client && !has_public_link && antigravity_app_mcp_url.is_none() {
+        return Err("no usable portal entry for the enabled clients");
+    }
+    // The optional IDE extension displays public links. The App account panel is a separate entry.
+    if !has_public_link {
+        presentations.antigravity = None;
     }
     let badge_icon_data_url = p
         .badge_icon_svg_path
@@ -443,6 +457,7 @@ pub(super) fn portal(
             requested_host_placements: p.clients.requested_host_placements(),
             status_enabled: account.balance.is_some() || account.validation.is_some(),
             codex_in_process_sidebar: p.codex_in_process_sidebar,
+            antigravity_app_mcp_url,
             actions,
         }),
         account,

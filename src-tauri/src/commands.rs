@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
-    default_codex_portable_dir, ActiveOperationSnapshot, AuditRecord, BrandTitleMode,
-    CodexAccountSidebarAction, CodexAccountSidebarPreview, CodexPortableCloneReport,
-    CodexPortableLaunchSpec, ConfigHealthReport, IpcError,
+    default_codex_portable_dir, ActiveOperationSnapshot, AntigravityAppPluginInstallResult,
+    AuditRecord, BrandTitleMode, CodexAccountSidebarAction, CodexAccountSidebarPreview,
+    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, IpcError,
     ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome, TxJournal,
     UninstallExecutionReport, UninstallPlan, UninstallSelection,
 };
@@ -813,6 +813,15 @@ pub fn export_client_portal_package(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<String> {
     portal::export(&desktop, &connections.flavor, client, presentation)
+}
+
+#[tauri::command(async)]
+pub fn install_antigravity_app_plugin(
+    desktop: State<'_, PortalDesktop>,
+    connections: State<'_, ConnectionIpcState>,
+    state: State<'_, AppState>,
+) -> IpcResult<AntigravityAppPluginInstallResult> {
+    portal::install_antigravity_app_plugin(&desktop, &connections.flavor, &state.coordinator)
 }
 
 #[tauri::command]

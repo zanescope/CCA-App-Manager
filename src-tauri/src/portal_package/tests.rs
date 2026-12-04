@@ -82,15 +82,80 @@ fn antigravity_plugin_exposes_desktop_starter_and_readme_without_connection_swit
     assert_eq!(manifest["suggestedPrompts"], json!([PROMPT]));
     let skill = fs::read_to_string(dir.path().join("skills/cca-portal/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: cca-portal\n"));
+    assert!(!dir.path().join("CONNECTOR.md").exists());
     for text in [
         skill,
         fs::read_to_string(dir.path().join("README.md")).unwrap(),
     ] {
         assert!(text.contains("https://service.example/reports/(current)"));
-        assert!(!text.contains("cca://"));
+        assert!(!text.contains("cca://") && !text.contains("cca-portal://"));
         assert!(!text.contains("private-"));
     }
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn antigravity_app_account_panel_exports_only_the_approved_remote_server() {
+    let mut flavor = flavor();
+    let url = "https://service.example/mcp";
+    flavor
+        .client_portal
+        .as_mut()
+        .unwrap()
+        .antigravity_app_mcp_url = Some(url.into());
+    let dir = unpack(&flavor, PortalClient::Antigravity, "antigravity.zip");
+    let config = read_json(&dir.path().join("mcp_config.json"));
+    assert_eq!(
+        config,
+        json!({"mcpServers":{"account":{
+            "serverUrl":url, "enabledTools":["account_status"], "timeoutSeconds":15
+        }}})
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+    let readme = fs::read_to_string(dir.path().join("README.md")).unwrap();
+    assert!(readme.contains("~/.gemini/config/plugins/"));
+    assert!(readme.contains("账户面板"));
+    assert!(readme.contains("服务商启用右侧面板后"));
+    assert!(readme.contains("右上角「⋯ → 插件」"));
+    assert!(readme.contains("移除（Remove）"));
+    assert!(!readme.contains("cca://") && !readme.contains("cca-portal://"));
+    let connector = fs::read_to_string(dir.path().join("CONNECTOR.md")).unwrap();
+    assert!(connector.contains("\"type\": \"global\""));
+    assert!(connector.contains("\"type\": \"aux_pane\""));
+    assert!(connector.contains("使在途请求失效"));
+    assert!(connector.contains("Antigravity CLI"));
+    assert!(connector.contains(include_str!("antigravity-account-protocol.js")));
+    assert!(connector.contains(include_str!("antigravity-account-visibility.js")));
+    assert!(!connector.contains(url));
+    let manifest = read_json(&dir.path().join("plugin.json"));
+    assert_eq!(manifest["version"], ANTIGRAVITY_APP_PLUGIN_VERSION);
+}
+
+#[test]
+fn antigravity_account_panel_only_exports_a_read_only_app_package() {
+    let mut flavor = flavor();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    let url = "https://service.example/account/mcp";
+    portal
+        .actions
+        .retain(|action| matches!(action, PortalAction::ManagerDeepLink { .. }));
+    portal.antigravity_app_mcp_url = Some(url.into());
+    let dir = unpack(&flavor, PortalClient::Antigravity, "antigravity.zip");
+    let config = read_json(&dir.path().join("mcp_config.json"));
+    assert_eq!(
+        config,
+        json!({"mcpServers":{"account":{
+            "serverUrl":url, "enabledTools":["account_status"], "timeoutSeconds":15
+        }}})
+    );
+    let manifest = read_json(&dir.path().join("plugin.json"));
+    assert!(manifest.get("suggestedPrompts").is_none());
+    assert!(!dir.path().join("skills").exists());
+    let readme = fs::read_to_string(dir.path().join("README.md")).unwrap();
+    assert!(readme.contains("在左侧「插件」打开账户面板"));
+    assert!(!readme.contains("切回官方") && !readme.contains("cca-portal://"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+    assert!(super::statusbar::export_statusbar(&flavor).is_err());
 }
 
 #[test]

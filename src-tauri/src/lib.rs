@@ -144,6 +144,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::get_privacy_mode,
             commands::set_privacy_mode,
             commands::export_client_portal_package,
+            commands::install_antigravity_app_plugin,
             commands::get_connection_status,
             commands::preview_connection_switch,
             commands::confirm_connection_switch,

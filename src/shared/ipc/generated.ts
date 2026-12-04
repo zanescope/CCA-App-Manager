@@ -6,6 +6,8 @@ export type ActiveOperationSnapshot = { busy: boolean, phase: OperationPhase, op
 
 export type AllAppsScanReport = { scannedAt: string, os: string, arch: string, codex: CodexInstallation, claude: ClaudeInstallation, antigravity: AntigravityInstallation, };
 
+export type AntigravityAppPluginInstallResult = "installed" | "already-exists";
+
 export type AntigravityInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, hasBackup: boolean, cacheDirsFound: number, notes: Array<string>, };
 
 export type AntigravityLocalizeResult = { patch: VersionedPatchResult, preloadEntryPath: string, brandTitleMode: BrandTitleMode, entryCount: number, skipSelectorCount: number, clearedCacheDirs: Array<string>, skippedCacheDirs: Array<string>, packVersion: string, packSourceKind: string, };
@@ -44,7 +46,7 @@ export type ClaudeInstallation = { detected: boolean, installKind: string, insta
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
 
-export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, actions: Array<PortalAction>, };
+export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, antigravityAppMcpUrl: string | null, actions: Array<PortalAction>, };
 
 export type CodexAccountSidebarAction = "install" | "remove";
 
@@ -269,6 +271,7 @@ export interface IpcCommands {
   get_privacy_mode: { args: Record<string, never>; result: boolean };
   import_local_codex_archive: { args: { archivePath: string; destRoot?: string | null; expectedSha256?: string | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; locale?: string | null }; result: CodexArchiveInstallResult };
   inspect_asar_summary: { args: { asarPath: string }; result: AsarSummary };
+  install_antigravity_app_plugin: { args: Record<string, never>; result: AntigravityAppPluginInstallResult };
   launch_codex_portable: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   list_managed_installations: { args: Record<string, never>; result: Array<ManagedInstallRecord> };
   localize_antigravity: { args: { asarPath: string; locale?: string | null; brandTitleMode?: BrandTitleMode | null; clearCaches?: boolean | null; overridePackDir?: string | null }; result: AntigravityLocalizeResult };

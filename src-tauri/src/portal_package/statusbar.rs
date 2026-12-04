@@ -16,7 +16,11 @@ pub(crate) fn export_statusbar(flavor: &BuildFlavor) -> Result<ClientPortalPacka
     let client = PortalClient::Antigravity;
     let portal = enabled_portal(flavor, client).ok_or("此发行版未启用 Antigravity 入口")?;
     // Only the website action applies to the IDE. It has no managed connection slot.
-    let actions: Vec<_> = public_links(flavor, client)?
+    let links = public_links(flavor, client)?;
+    if links.is_empty() {
+        return Err("此客户端没有可导出的快捷入口");
+    }
+    let actions: Vec<_> = links
         .into_iter()
         .map(|(label, url)| json!({"label":label, "url":url}))
         .collect();

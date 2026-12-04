@@ -233,7 +233,11 @@ fn embedded_portal_exports_only_enabled_clients_to_the_native_download_folder() 
                     .iter()
                     .any(|a| a["kind"] == "open_url" || client != "antigravity")
             });
-        if public["clientPortal"]["clients"][client] == true && has_action {
+        let has_app_account_panel =
+            client == "antigravity" && public["clientPortal"]["antigravityAppMcpUrl"].is_string();
+        if public["clientPortal"]["clients"][client] == true
+            && (has_action || has_app_account_panel)
+        {
             let filename = result.unwrap().as_str().unwrap().to_owned();
             assert!(filename.ends_with(if client == "claude" { ".mcpb" } else { ".zip" }));
             assert!(fs::read(downloads.join(filename))
@@ -297,6 +301,106 @@ fn embedded_portal_exports_only_enabled_clients_to_the_native_download_folder() 
         CONFIG.as_bytes()
     );
     assert!(f.memory.values.lock().unwrap().is_empty());
+}
+
+#[test]
+fn antigravity_plugin_install_is_opt_in_and_publishes_the_same_artifact_as_export() {
+    verify_antigravity_plugin_install(false);
+}
+
+#[test]
+fn antigravity_account_panel_only_installs_without_enabling_switches() {
+    verify_antigravity_plugin_install(true);
+}
+
+fn verify_antigravity_plugin_install(account_panel_only: bool) {
+    let f = Fixture::new();
+    let mut flavor = locked_fixture();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    portal.antigravity_app_mcp_url = Some("https://account.example.org/mcp".into());
+    if account_panel_only {
+        portal.clients.codex = false;
+        portal.clients.claude = false;
+        portal.actions.clear();
+    }
+    let (_app, view) = f.with_flavor(flavor.clone());
+    let request = json!({"path":f.root.join("injected"), "url":"https://outside.invalid/mcp"});
+    let plugins = f.home.join(".gemini/config/plugins");
+    assert!(!plugins.exists());
+    let result = invoke(&view, "install_antigravity_app_plugin", request);
+    if cfg!(all(windows, cca_client_portal)) {
+        assert_eq!(result.unwrap(), "installed");
+        let mut entries = fs::read_dir(&plugins).unwrap();
+        let installed = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        let name = invoke(
+            &view,
+            "export_client_portal_package",
+            json!({"client":"antigravity"}),
+        )
+        .unwrap();
+        let zip = fs::read(f.root.join("downloads").join(name.as_str().unwrap())).unwrap();
+        let exported = f.root.join("unpacked-export");
+        installer::extract_zip_bytes_safely(&zip, &exported, installer::ExtractLimits::default())
+            .unwrap();
+        let mut package_paths = vec![
+            "plugin.json",
+            "mcp_config.json",
+            "README.md",
+            "CONNECTOR.md",
+        ];
+        if !account_panel_only {
+            package_paths.push("skills/cca-portal/SKILL.md");
+        }
+        for name in package_paths {
+            assert_eq!(
+                fs::read(installed.join(name)).unwrap(),
+                fs::read(exported.join(name)).unwrap(),
+                "{name}"
+            );
+        }
+        assert_eq!(installed.join("skills").exists(), !account_panel_only);
+        let manifest = installed.join("plugin.json");
+        fs::write(&manifest, b"fixture user changes").unwrap();
+        assert_eq!(
+            invoke(&view, "install_antigravity_app_plugin", json!({})).unwrap(),
+            "already-exists"
+        );
+        assert_eq!(fs::read(manifest).unwrap(), b"fixture user changes");
+    } else {
+        assert!(result.is_err());
+        assert!(!plugins.exists());
+    }
+    assert!(!f.root.join("injected").exists());
+    assert_eq!(
+        fs::read(f.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    if account_panel_only {
+        for action in ["switch_official", "switch_saved_provider"] {
+            assert!(invoke(
+                &view,
+                "activate_client_portal_action",
+                json!({"client":"antigravity","actionId":action}),
+            )
+            .is_err());
+        }
+        assert!(invoke(&view, "get_pending_connection_import", json!({}))
+            .unwrap()
+            .is_null());
+    }
+
+    let disabled = Fixture::new();
+    flavor.client_portal.as_mut().unwrap().clients.antigravity = false;
+    let (_app, disabled_view) = disabled.with_flavor(flavor);
+    assert!(invoke(
+        &disabled_view,
+        "install_antigravity_app_plugin",
+        json!({"enabled":true})
+    )
+    .is_err());
+    assert!(!disabled.home.join(".gemini").exists());
 }
 
 #[cfg(cca_client_portal)]

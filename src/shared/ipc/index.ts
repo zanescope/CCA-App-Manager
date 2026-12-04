@@ -81,6 +81,10 @@ export function exportClientPortalPackage(client: PortalClient, presentation?: P
   return invokeCommand("export_client_portal_package", { client, presentation });
 }
 
+export function installAntigravityAppPlugin() {
+  return invokeCommand("install_antigravity_app_plugin");
+}
+
 export function getPendingConnectionImport() {
   return invokeCommand("get_pending_connection_import");
 }

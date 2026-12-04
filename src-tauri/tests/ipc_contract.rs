@@ -26,6 +26,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("get_privacy_mode", ""),
     ("set_privacy_mode", "privacyMode"),
     ("export_client_portal_package", "client presentation?"),
+    ("install_antigravity_app_plugin", ""),
     ("get_pending_connection_import", ""),
     ("preview_connection_import", "importId apiKey?"),
     ("discard_connection_import", "importId"),

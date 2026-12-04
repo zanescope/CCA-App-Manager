@@ -259,7 +259,7 @@ fn blueprint_flavor_example_compiles_to_all_three_clients_and_static_entry_actio
 }
 
 #[test]
-fn antigravity_alone_requires_a_visible_public_url_until_it_has_connection_slots() {
+fn antigravity_alone_without_an_account_panel_requires_a_visible_public_url() {
     let mut s = configured();
     s["clientPortal"]["clients"] = json!({"antigravity":{"enabled":true}});
     s["clientPortal"]["actions"][0]["visibleWhen"] = json!("key_invalid");
@@ -269,6 +269,67 @@ fn antigravity_alone_requires_a_visible_public_url_until_it_has_connection_slots
     s["clientPortal"]["clients"]["claude"]["enabled"] = json!(false);
     s["clientPortal"]["actions"][0]["visibleWhen"] = json!("always");
     assert!(project(&s).is_ok());
+}
+
+#[test]
+fn antigravity_account_panel_only_is_a_usable_portal() {
+    let mut source = configured();
+    source["clientPortal"] = json!({
+        "enabled": true, "portalId": "app-account", "displayName": "账户面板",
+        "allowedPortalHosts": ["portal.example"], "showOfficialSwitchAction": false,
+        "clients": {"antigravity": {"enabled": true, "presentation": "ideStatusBar"}},
+        "antigravityAppMcpUrl": "https://portal.example/account/mcp"
+    });
+    let portal = project(&source).unwrap().client_portal.unwrap();
+    assert!(portal.clients.antigravity);
+    assert_eq!(
+        portal.antigravity_app_mcp_url.as_deref(),
+        Some("https://portal.example/account/mcp")
+    );
+    assert!(portal.actions.is_empty());
+    assert!(portal.presentations.antigravity.is_none());
+    assert!(!portal.status_enabled);
+
+    source["clientPortal"]["actions"] = json!([{
+        "kind": "manager_deep_link", "id": "switch_official", "label": "切回官方",
+        "route": "switch-mode"
+    }]);
+    let legacy = project(&source).unwrap().client_portal.unwrap();
+    assert!(legacy.actions.is_empty());
+
+    source["clientPortal"]["actions"] = json!([]);
+    source["clientPortal"]["clients"]["codex"] = json!({"enabled": true});
+    source["clientPortal"]["showOfficialSwitchAction"] = json!(true);
+    assert!(project(&source).is_err());
+}
+
+#[test]
+fn antigravity_app_connector_requires_an_enabled_app_and_public_https_address() {
+    let mut source = configured();
+    source["clientPortal"]["clients"]["antigravity"] = json!({"enabled":true});
+    source["clientPortal"]["antigravityAppMcpUrl"] = json!("https://portal.example/mcp");
+    let portal = project(&source).unwrap().client_portal.unwrap();
+    assert_eq!(
+        portal.antigravity_app_mcp_url.as_deref(),
+        Some("https://portal.example/mcp")
+    );
+
+    for url in [
+        "http://portal.example/mcp",
+        "https://unlisted.example/mcp",
+        "https://secret@portal.example/mcp",
+        "https://portal.example/mcp?key=secret",
+        "https://portal.example/mcp#secret",
+    ] {
+        let mut invalid = source.clone();
+        invalid["clientPortal"]["antigravityAppMcpUrl"] = json!(url);
+        assert!(
+            project(&invalid).is_err(),
+            "connector URL must be prevalidated"
+        );
+    }
+    source["clientPortal"]["clients"]["antigravity"]["enabled"] = json!(false);
+    assert!(project(&source).is_err());
 }
 
 #[test]

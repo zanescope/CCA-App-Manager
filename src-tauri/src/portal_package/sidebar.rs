@@ -11,6 +11,9 @@ pub(crate) fn export(
 ) -> Result<ClientPortalPackage, &'static str> {
     let portal = enabled_portal(flavor, client).ok_or("此客户端未启用快捷入口")?;
     let links = public_links(flavor, client)?;
+    if links.is_empty() {
+        return Err("此客户端没有可导出的快捷入口");
+    }
     let account = (client == PortalClient::Codex)
         .then(|| crate::portal::account_link(flavor, client))
         .flatten();

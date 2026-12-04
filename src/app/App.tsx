@@ -103,6 +103,7 @@ function Workbench() {
         onApplied={() => { void audit.refreshAuditLogs(); }} />}
       {tab === "portal" && portal && portalClients.length > 0 && <ClientPortalPage key={portalEntry?.id}
         initialClient={portalEntry?.client} portal={portal} available={portalClients} privacyMode={privacyMode}
+        canInstallAntigravityApp={lifecycle.scan?.os === "windows"}
         onSwitchQueued={connectionImport.refreshPending} />}
       {verificationVisited && (
         <div hidden={tab !== "audit"} style={{ display: tab === "audit" ? "grid" : "none", gap: 14 }}>

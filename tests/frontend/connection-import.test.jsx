@@ -527,7 +527,7 @@ test("package export uses the explicitly selected enabled client, shows installa
   expect(element.textContent).toContain("系统下载目录：fixture-claude.mcpb");
   await choosePortalClient("antigravity");
   expect(element.textContent).not.toContain("fixture-claude.mcpb");
-  expect(element.textContent).toContain("/plugin install");
+  expect(element.textContent).toContain("~/.gemini/config/plugins/");
   await click("保存入口安装包");
   expect(element.querySelector("section [role=alert]").textContent).toContain("未能完成");
   expect(element.innerHTML).not.toContain(apiKey);
@@ -573,6 +573,89 @@ test("host packages require build opt-in and a fresh explicit export for the sel
     expect(element.textContent).toContain("entry-package");
   }
   expect(ipc.exportClientPortalPackage).toHaveBeenCalledTimes(3);
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("Antigravity App is the default export when an IDE statusbar is also available", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal,
+    antigravityAppMcpUrl: "https://service.example/mcp",
+    presentations: { codex: null, claude: null, antigravity: "ideStatusBar" },
+  } });
+  ipc.exportClientPortalPackage.mockResolvedValue("antigravity-app.zip");
+  await render();
+  await click(portal.displayName);
+  await choosePortalClient("antigravity");
+  const select = element.querySelector("#portal-presentation");
+  expect(select.selectedOptions[0].textContent).toBe("Antigravity App 插件");
+  expect(element.textContent).toContain("账户面板");
+  expect(element.textContent).toContain("服务商启用右侧面板后");
+  expect(element.textContent).toContain("右上角「⋯ → 插件」");
+  expect(element.textContent).toContain("服务商主机 service.example");
+  expect(button("安装到 Antigravity App")).toBeUndefined();
+  await click("保存入口安装包");
+  expect(ipc.exportClientPortalPackage).toHaveBeenLastCalledWith("antigravity");
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+});
+
+test("an Antigravity App account panel without website or switch actions is available", async () => {
+  const workbench = useWorkbench.getMockImplementation()();
+  const scan = { os: "windows", codex: { notes: [] }, claude: { notes: [] }, antigravity: { notes: [] } };
+  useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan } });
+  ipc.getPrivacyMode.mockResolvedValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal,
+    clients: { codex: false, claude: false, antigravity: true },
+    actions: [], presentations: {},
+    antigravityAppMcpUrl: "https://service.example/account/mcp",
+  } });
+  ipc.installAntigravityAppPlugin.mockResolvedValue("installed");
+  ipc.exportClientPortalPackage.mockResolvedValue("antigravity-account.zip");
+  await render();
+  await click(portal.displayName);
+
+  expect(element.querySelector("#portal-client").value).toBe("antigravity");
+  expect(element.querySelector("#portal-presentation")).toBeNull();
+  expect(element.querySelector(".portal-actions")).toBeNull();
+  expect(element.textContent).toContain("服务商主机已隐藏");
+  expect(element.textContent).not.toContain("service.example");
+  expect(ipc.installAntigravityAppPlugin).not.toHaveBeenCalled();
+  await click("安装到 Antigravity App");
+  expect(ipc.installAntigravityAppPlugin).toHaveBeenCalledExactlyOnceWith();
+  await click("保存入口安装包");
+  expect(ipc.exportClientPortalPackage).toHaveBeenCalledExactlyOnceWith("antigravity");
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("Windows installs only the App package after an explicit action and preserves the ZIP option", async () => {
+  const workbench = useWorkbench.getMockImplementation()();
+  const scan = { os: "windows", codex: { notes: [] }, claude: { notes: [] }, antigravity: { notes: [] } };
+  useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan } });
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal,
+    antigravityAppMcpUrl: "https://service.example/mcp",
+    presentations: { antigravity: "ideStatusBar" },
+  } });
+  const installing = Promise.withResolvers();
+  ipc.installAntigravityAppPlugin.mockReturnValueOnce(installing.promise).mockResolvedValueOnce("already-exists");
+  await render();
+  await click(portal.displayName);
+  await choosePortalClient("antigravity");
+  expect(ipc.installAntigravityAppPlugin).not.toHaveBeenCalled();
+  expect(button("保存入口安装包")).toBeTruthy();
+  await click("安装到 Antigravity App");
+  expect(ipc.installAntigravityAppPlugin).toHaveBeenCalledExactlyOnceWith();
+  expect(button("安装到 Antigravity App").disabled).toBe(true);
+  await act(async () => installing.resolve("installed"));
+  expect(element.textContent).toContain("插件已安装");
+  expect(element.textContent).toContain("连接持续显示 Starting…");
+  await click("安装到 Antigravity App");
+  expect(element.textContent).toContain("插件已存在或安装位置已占用");
+
+  const select = element.querySelector("#portal-presentation");
+  await act(async () => { select.value = "ideStatusBar"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(button("安装到 Antigravity App")).toBeUndefined();
+  expect(element.textContent).not.toContain("插件已存在或安装位置已占用");
+  expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
   expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });

@@ -5908,6 +5908,7 @@ dependencies = [
  "privacy-redact",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "ts-rs",

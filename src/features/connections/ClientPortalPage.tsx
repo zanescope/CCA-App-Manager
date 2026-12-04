@@ -2,13 +2,14 @@ import { useState, type ReactNode } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { ClientPortalStatus } from "./ClientPortalStatus";
 import {
-  activateClientPortalAction, exportClientPortalPackage, type ClientPortal, type PortalAction, type PortalClient, type PortalPresentation,
+  activateClientPortalAction, exportClientPortalPackage, installAntigravityAppPlugin, type AntigravityAppPluginInstallResult,
+  type ClientPortal, type PortalAction, type PortalClient, type PortalPresentation,
 } from "../../shared/ipc";
 
 const clients = {
   codex: { name: "Codex Desktop", install: <>解压后进入保留目录，运行 <code>codex plugin marketplace add .</code>，然后从 Codex 插件目录选择该本地市场中的插件并安装。</> },
   claude: { name: "Claude Desktop", install: "在 Claude 的「设置 → 桌面应用 → 扩展旁的管理 → 高级设置 → 安装扩展」中选择下载的 .mcpb 文件。旧版从「设置 → 扩展」进入高级设置。安装后，可从聊天的提示词列表打开入口。" },
-  antigravity: { name: "Antigravity Desktop", install: <>解压到保留目录，在 Antigravity 输入 <code>{"/plugin install <解压目录>"}</code>。安装后，可从插件的起始提示或 <code>/cca-portal</code> 打开入口。</> },
+  antigravity: { name: "Antigravity App", install: <>将解压后的插件文件夹放入 <code>~/.gemini/config/plugins/</code>，然后在 App 的「自定义 → 已安装」打开插件详情。Windows 可在资源管理器地址栏输入 <code>%USERPROFILE%\.gemini\config\plugins</code>。</> },
 } satisfies Record<PortalClient, { name: string; install: ReactNode }>;
 
 const hostEntries = {
@@ -29,14 +30,16 @@ function availableAction(action: PortalAction, client: PortalClient) {
 
 export function availablePortalClients(portal?: ClientPortal | null) {
   return (Object.keys(clients) as PortalClient[]).filter(client =>
-    portal?.clients[client] && portal.actions.some(action => availableAction(action, client)));
+    portal?.clients[client] && ((client === "antigravity" && Boolean(portal.antigravityAppMcpUrl))
+      || portal.actions.some(action => availableAction(action, client))));
 }
 
-type Props = { portal: ClientPortal; available: PortalClient[]; initialClient?: PortalClient; privacyMode: boolean; onSwitchQueued: () => void };
-export function ClientPortalPage({ portal, available, initialClient, privacyMode, onSwitchQueued }: Props) {
+type Props = { portal: ClientPortal; available: PortalClient[]; initialClient?: PortalClient; privacyMode: boolean; canInstallAntigravityApp: boolean; onSwitchQueued: () => void };
+export function ClientPortalPage({ portal, available, initialClient, privacyMode, canInstallAntigravityApp, onSwitchQueued }: Props) {
   const [client, setClient] = useState(initialClient ?? available[0]);
   const [presentation, setPresentation] = useState<PortalPresentation | "">("");
   const [saved, setSaved] = useState("");
+  const [installed, setInstalled] = useState<AntigravityAppPluginInstallResult | null>(null);
   const [failed, setFailed] = useState(false);
   const [working, setWorking] = useState(false);
   if (!client) return null;
@@ -58,6 +61,8 @@ export function ClientPortalPage({ portal, available, initialClient, privacyMode
     : client === "claude" && requested.includes("claudeNativeMenu");
   const hostPresentation = portal.presentations?.[client];
   const selected = presentation === "macServicesMenu" ? macServices : presentation ? hostEntries[client] : clients[client];
+  const antigravityAppMcp = client === "antigravity" && !presentation ? portal.antigravityAppMcpUrl : null;
+  const quickInstall = canInstallAntigravityApp && client === "antigravity" && !presentation;
   const notices: string[] = [];
   if (menuAvailable) notices.push("可导出 macOS 服务。Windows 原生应用菜单尚未接入。");
   if (client === "claude" && requested.includes("claudeTray")) notices.push("Claude 现有系统托盘尚未接入。");
@@ -72,8 +77,8 @@ export function ClientPortalPage({ portal, available, initialClient, privacyMode
       <div className="field">
         <label htmlFor="portal-client">目标客户端</label>
         <select id="portal-client" value={client} disabled={working}
-          onChange={event => { setClient(event.target.value as PortalClient); setPresentation(""); setSaved(""); setFailed(false); }}>
-          {available.map(id => <option value={id} key={id}>{id === "antigravity" && portal.presentations?.antigravity === "ideStatusBar" ? "Antigravity（Desktop / IDE）" : clients[id].name}</option>)}
+          onChange={event => { setClient(event.target.value as PortalClient); setPresentation(""); setSaved(""); setInstalled(null); setFailed(false); }}>
+          {available.map(id => <option value={id} key={id}>{clients[id].name}</option>)}
         </select>
       </div>
     </header>
@@ -97,13 +102,28 @@ export function ClientPortalPage({ portal, available, initialClient, privacyMode
       {(hostPresentation || menuAvailable) && <div className="field">
         <label htmlFor="portal-presentation">安装包类型</label>
         <select id="portal-presentation" value={presentation} disabled={working}
-          onChange={event => { setPresentation(event.target.value as PortalPresentation | ""); setSaved(""); setFailed(false); }}>
-          <option value="">静态快捷入口</option>
+          onChange={event => { setPresentation(event.target.value as PortalPresentation | ""); setSaved(""); setInstalled(null); setFailed(false); }}>
+          <option value="">{client === "antigravity" ? "Antigravity App 插件" : "静态快捷入口"}</option>
           {hostPresentation && <option value={hostPresentation}>{hostEntries[client].name}</option>}
           {menuAvailable && <option value="macServicesMenu">{macServices.name}</option>}
         </select>
       </div>}
-      <p>{selected.install}</p>
+      {quickInstall ? <>
+        <p>安装到当前 Windows 用户的插件目录。安装后在 App 的「自定义 → 已安装」查看或移除。</p>
+        <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(async () => {
+          setInstalled(null);
+          setInstalled(await installAntigravityAppPlugin());
+        })}>安装到 Antigravity App</BusyButton>
+        {installed && <p role="status">{installed === "installed"
+          ? "插件已安装。请在 Antigravity App 的「自定义 → 已安装」核对。"
+          : "插件已存在或安装位置已占用。请在 Antigravity App 的「自定义 → 已安装」核对。"}</p>}
+        {installed && antigravityAppMcp && <p>如果连接持续显示 Starting…，可在 App 的插件详情菜单停用后重新启用。</p>}
+        <details>
+          <summary>手动安装说明</summary>
+          <p>{selected.install}</p>
+        </details>
+      </> : <p>{selected.install}</p>}
+      {antigravityAppMcp && <p>在 App 左侧「插件」打开账户面板。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件」打开。首次连接按 App 提示授权。{privacyMode ? "服务商主机已隐藏。" : `服务商主机 ${new URL(antigravityAppMcp).host}。`}</p>}
       {presentation === "sidebar" && portal.statusEnabled && <p>{client === "codex"
         ? "保持本发行版管理器运行，在 Codex 侧栏打开插件即可查看本机余额与密钥状态。隐私模式会隐藏余额。"
         : "在侧栏选择「在管理器查看余额与密钥状态」，即可查看这台设备上的 Claude 线路。"}</p>}

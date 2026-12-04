@@ -1,0 +1,324 @@
+{
+  "date": "2026-12-03",
+  "platform": "Windows x64",
+  "host": "Antigravity App",
+  "hostVersion": "2.37.0",
+  "pluginVersion": "0.1.1",
+  "scope": "Synthetic account with a read-only Streamable HTTP fixture on loopback",
+  "installation": {
+    "globalPluginDirectory": true,
+    "observedInInstalledList": true,
+    "observedConfiguredServer": true,
+    "usedExistingAppWindow": true
+  },
+  "opening": {
+    "navigation": "App sidebar Plugins to global view",
+    "observedRpcMethods": [
+      "initialize",
+      "notifications/initialized",
+      "tools/list",
+      "tools/call",
+      "resources/read"
+    ],
+    "displayedText": "模拟账户 · 已隐藏金额",
+    "sentChatMessage": false,
+    "realProviderCredentialsUsed": false,
+    "managerWindowAlsoRunning": true
+  },
+  "removal": {
+    "usedAppRemoveAction": true,
+    "returnedToOriginalInstalledPluginCount": true,
+    "sidebarEntryDisappeared": true,
+    "fixtureServerStopped": true
+  },
+  "pending": [
+    "HTTPS with a real provider and that provider's authorization, amounts and privacy implementation"
+  ],
+  "result": "passed for installation, synthetic panel rendering and removal",
+  "independenceRetest": {
+    "date": "2026-12-03",
+    "pluginVersion": "0.1.2",
+    "scope": "Windows Antigravity App 2.37.0 with CCA exited and a synthetic loopback HTTP account",
+    "opening": {
+      "usedExistingAppWindow": true,
+      "enabledPluginAgainAfterStartingState": true,
+      "openedFromNativePlugins": true,
+      "sentChatMessage": false,
+      "realProviderCredentialsUsed": false
+    },
+    "accountPanel": {
+      "accountQueries": 9,
+      "initialKeyStatus": "valid",
+      "initialBalanceHidden": true,
+      "initialAmountOnExplicitReveal": "12.35",
+      "maskedResponses": 4,
+      "maskedResponsesContainingAmount": 0,
+      "staleAmountResponsesIgnoredAfterMasking": 1,
+      "interruptedResponseClearedAmountAndKeyStatus": true,
+      "keyStatusRecoveredWithBalanceHidden": true,
+      "reconnectedAmountOnExplicitReveal": "98.76",
+      "observedMaskedFrames": 8340,
+      "observedAmountExposuresInMaskedFrames": 0
+    },
+    "processSampling": {
+      "method": "Windows Toolhelp32 snapshots from before plugin installation through removal",
+      "successfulSamples": 12728,
+      "longestSamplingGapMs": 216.5,
+      "samplingErrors": 0,
+      "ccaProcessPresentSamples": 0,
+      "hostMissingSamples": 0,
+      "newHostDescendantsObservedAtMount": ["Antigravity.exe"],
+      "newHostDescendantsObservedDuringAccountQueries": 0,
+      "cumulativeProcessStartTracingPerformed": false,
+      "counterNote": "The raw counter counted CCA-absent samples under a presence label. Presence was recomputed as successful samples minus the raw counter."
+    },
+    "removal": {
+      "usedAppRemoveAction": true,
+      "returnedToOriginalInstalledPluginCount": true,
+      "sidebarEntryDisappeared": true,
+      "globalPluginDirectoryRemoved": true,
+      "fixtureServerStopped": true,
+      "sameAppWindowStillOpen": true
+    },
+    "result": "passed for Windows host independence and synthetic account privacy and reconnect scenarios"
+  },
+  "jobRetest": {
+    "date": "2026-12-03",
+    "hostVersion": "2.37.0",
+    "pluginVersion": "0.1.2",
+    "scope": "Unmodified Windows App with an isolated profile, the original instance open, and CCA exited",
+    "transport": "Synthetic loopback HTTP server started by the test harness outside the App job",
+    "accountPanel": {
+      "accountRequests": 13,
+      "initialBalanceHidden": true,
+      "initialAmountOnExplicitReveal": "12.35",
+      "staleAmountResponsesIgnoredAfterMasking": 1,
+      "interruptedResponseClearedAmountAndKeyStatus": true,
+      "keyStatusRecoveredWithBalanceHidden": true,
+      "reconnectedAmountOnExplicitReveal": "98.76",
+      "observedMaskedFrames": 25830,
+      "observedAmountExposuresInMaskedFrames": 0
+    },
+    "processAccounting": {
+      "method": "Windows Job Object TotalProcesses with the isolated App assigned before resuming startup",
+      "cumulativeBeforePluginInstall": 25,
+      "cumulativeBeforePanelOpen": 26,
+      "activeBeforePluginInstall": 13,
+      "activeBeforePanelOpen": 13,
+      "cumulativeAtFirstAccountQuery": 27,
+      "cumulativeAfterAllQueries": 27,
+      "newDuringInstallation": 1,
+      "installationProcessImage": null,
+      "newOnFirstPanelOpen": 1,
+      "panelProcess": "Antigravity.exe renderer",
+      "newDuringQueriesAndReconnect": 0,
+      "ccaProcessCountBeforeQueries": 0,
+      "ccaProcessCountAfterQueries": 0
+    },
+    "cleanup": {
+      "removedPluginUsingApp": true,
+      "fixturePortClosed": true,
+      "isolatedAppExited": true,
+      "originalAppWindowPreserved": true
+    },
+    "result": "passed for Windows synthetic account operation and zero additional App job processes during queries and reconnect"
+  },
+  "foldedSidebarRetest": {
+    "date": "2026-12-04",
+    "hostVersion": "2.37.0",
+    "scope": "Windows App with disposable user data and an authenticated host, using a read-only synthetic connector on loopback",
+    "navigation": {
+      "sameWindow": true,
+      "foldedSidebarToMoreActionsPlugins": true,
+      "rightAuxPane": true,
+      "leftPluginsFullPage": true,
+      "sentChatMessage": false,
+      "connectorEntrypoints": ["global", "aux_pane"]
+    },
+    "privacy": {
+      "cachedIframeReproducedOldAmountOnReopenWithOriginalFixture": true,
+      "reopenedTheSameRightPaneIframeWithReferenceGuard": true,
+      "clearedRightPaneAmountWhileCached": true,
+      "reopenedFullPageMasked": true,
+      "discardedLateAmountReplies": 1,
+      "maskedFrames": 18362,
+      "amountExposuresWhileMasked": 0,
+      "offlineClearedAmount": true,
+      "reconnectedWithAmountHidden": true
+    },
+    "processAccounting": {
+      "transport": "Loopback fixture outside the App job",
+      "rightPaneFirstMountTotals": [26, 27],
+      "rightPaneQueryAndReconnectTotals": [27, 27],
+      "fullPageFirstMountTotals": [27, 28],
+      "fullPageInteractionTotals": [28, 28]
+    },
+    "cleanup": {
+      "bothIsolatedProfilesRemoved": true,
+      "fixtureServersStopped": true,
+      "originalAppWindowPreserved": true,
+      "installedArchiveSha256Unchanged": "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f"
+    },
+    "pending": [
+      "Production provider authorization and adoption of the visibility guard",
+      "Dedicated bottom status bar and host-side route switching"
+    ],
+    "result": "passed for the folded native menu and the exported connector privacy reference"
+  },
+  "privateAccountResultRetest": {
+    "date": "2026-12-04",
+    "hostVersion": "2.37.0",
+    "scope": "Windows App copy with a disposable profile and an isolated synthetic loopback connector using the exported result reference",
+    "protocol": {
+      "advertisedMimeType": "text/html;profile=mcp-app",
+      "advertisedEntrypoints": ["aux_pane", "global", "file"],
+      "simulatedTextClientReturnedOnlyPublicContent": true,
+      "simulatedTextClientTriggeredAccountReads": 0,
+      "accountRequests": 10,
+      "completedAccountResponses": 9,
+      "transportDrops": 1,
+      "completedAccountResponsesWithPrivateMetadata": 9,
+      "structuredContentResponses": 0,
+      "maskedResponsesContainingAmount": 0
+    },
+    "panel": {
+      "sameIsolatedWindow": true,
+      "readPrivateStatusAndAmountInFullPage": true,
+      "readPrivateStatusAndAmountInFoldedRightPane": true,
+      "initialAmountHiddenInBothViews": true,
+      "lateAmountRepliesDiscarded": 1,
+      "disconnectClearedAmountAndMarkedKeyUnverified": true,
+      "reconnectRestoredKeyStatusWithAmountHidden": true,
+      "explicitRevealAfterReconnectShowedNewAmount": true,
+      "reopenedRightPaneKeptAmountHidden": true,
+      "observedMaskedFrames": 17586,
+      "amountExposuresWhileMasked": 0,
+      "sentChatMessage": false
+    },
+    "processAccounting": {
+      "method": "Windows Job cumulative counts across interactions after each view was stable",
+      "fullPageDelayAndReconnectRequests3Through7": [27, 27],
+      "rightPaneRevealAndRefreshRequests9Through10": [28, 28]
+    },
+    "cleanup": {
+      "isolatedHostExited": true,
+      "fixtureServerStopped": true,
+      "loopbackPortClosed": true,
+      "isolatedProfileRemoved": true,
+      "copiedArchiveSha256Unchanged": "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f"
+    },
+    "result": "passed for the private result reference with a native Windows App and synthetic account data",
+    "pending": [
+      "Production provider authorization, private result handling and real amounts",
+      "Dedicated bottom status bar and host-side route switching"
+    ]
+  },
+  "quickInstallRetest": {
+    "date": "2026-12-04",
+    "hostVersion": "2.37.0",
+    "scope": "Windows App copy, disposable user directory, production Tauri command through a mock Tauri window, and a synthetic loopback account",
+    "install": {
+      "publishedWhileIsolatedAppWasAlreadyRunning": true,
+      "appearedInInstalledListInSameWindow": true,
+      "repeatCallReturnedExistingAndPreservedFiles": true,
+      "connectorInitiallyStayedAtStarting": true,
+      "nativeDisableThenEnableStartedConnectorInSameWindow": true
+    },
+    "account": {
+      "queryCount": 3,
+      "queryCountAfterInstallerExited": 3,
+      "initialKeyStatusVisibleAndAmountMasked": true,
+      "explicitRevealDisplayedSyntheticAmount": true,
+      "maskRestoredWithIndependentKeyStatus": true,
+      "maskedResponsesContainingAmount": 0,
+      "observedMaskedFrames": 6067,
+      "amountExposuresWhileMasked": 0,
+      "stableQueryJobCumulativeCounts": [27, 27]
+    },
+    "cleanup": {
+      "isolatedHostExited": true,
+      "loopbackPortClosed": true,
+      "temporaryProfileRemoved": true,
+      "copiedArchiveSha256Unchanged": "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f"
+    },
+    "regression": {
+      "rustWorkspacePassed": 434,
+      "customDesktopPassed": 112,
+      "nodePassed": 30,
+      "frontendPassed": 114,
+      "chromiumDomSuitesPassed": 8,
+      "frontendProductionBuildPassed": true,
+      "strictClippyCommunityAndCustomPassed": true
+    },
+    "result": "passed for Windows native package publication and same-window use with a synthetic account"
+  },
+  "coldInstallRetest": {
+    "date": "2026-12-04",
+    "hostVersion": "2.37.0",
+    "scope": "Pinned Windows App copy with a new disposable profile and a synthetic loopback account",
+    "publishedViaProductionIpcBeforeLaunch": true,
+    "installedFilesIdenticalToExport": 5,
+    "repeatInstallPreservedPackage": true,
+    "toolDiscoveryWithoutRestart": true,
+    "toolDiscoveryMsAfterFirstJobSample": 5289,
+    "accountReadsAtInitialSetup": 0,
+    "productionIpcRegressionPassed": true,
+    "result": "Passed Windows cold discovery and first account-panel use with a synthetic account",
+    "firstRunPrivacyConfirmedByUser": true,
+    "firstPanelOpenedWithoutConnectorToggle": true,
+    "initialAmountMaskedAndKeyStatusVisible": true,
+    "syntheticAmountShownAfterExplicitRequest": true,
+    "connectionLossReportedKeyUnavailable": true,
+    "reconnectRestoredKeyStatusWithoutShowingAmount": true,
+    "sameWindowAfterReconnect": true,
+    "snapshots": 5,
+    "maskedResponsesContainingAmount": 0,
+    "observedMaskedFrames": 22140,
+    "amountExposuresWhileMasked": 0,
+    "settledQueryJobCumulativeCounts": [
+      27,
+      27
+    ],
+    "isolatedHostExited": true,
+    "loopbackPortClosed": true,
+    "copiedArchiveSha256Unchanged": "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f",
+    "temporaryProfileRemoved": true
+  },
+  "accountConnectorOnly": {
+    "date": "2026-12-04",
+    "scope": "Packaged Windows CCA with an Antigravity-only flavor, a synthetic HTTPS address and an isolated WebView2 profile",
+    "configuration": {
+      "approvedAccountConnector": true,
+      "publicWebsiteActions": 0,
+      "managerSwitchActions": 0,
+      "ideStatusBarOffered": false
+    },
+    "windowsDesktop": {
+      "nativeInstallAvailable": true,
+      "nativeExportMatchesInstalledFiles": ["CONNECTOR.md", "README.md", "mcp_config.json", "plugin.json"],
+      "accountTools": ["account_status"],
+      "privacyMaskedConnectorAddress": true,
+      "switchActionsAndIdeExportRejected": true,
+      "externalWebviewRequests": 0,
+      "fixtureExecutableSha256": "45bcd5f87acd2ae075401a9fddaacb5a4eabb7fe5d320fe63fe3c67031956ed5"
+    },
+    "cleanup": {
+      "nativeInstallResolvedTheCurrentWindowsProfile": true,
+      "syntheticPluginVerifiedAndRemoved": true,
+      "exportRetestedInIsolatedDownloads": true,
+      "isolatedProfilesRemoved": true
+    },
+    "regression": {
+      "rustWorkspacePassed": 437,
+      "customDesktopPassed": 115,
+      "accountOnlyFlavorIpcPassed": 15,
+      "nodePassed": 30,
+      "frontendPassed": 121,
+      "chromiumDomSuitesPassed": 8,
+      "frontendProductionBuildPassed": true,
+      "strictClippyCommunityAndCustomPassed": true
+    },
+    "result": "Passed account-only packaging and Windows CCA entry coverage",
+    "pending": ["Antigravity App host-side route switching", "Production provider authorization and amounts"]
+  }
+}

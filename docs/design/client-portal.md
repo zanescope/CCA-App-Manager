@@ -6,9 +6,31 @@ M3A 的目标是在社区版保持零植入的前提下，让下游发行版通�
 
 下文的“已实现”部分记录各版本实际使用的通道和宿主证据。用户仅在首次配置时打开完整管理器的目标，按[一次配置后的日常使用与验收](#一次配置后的日常使用与验收)独立签收。
 
-### Antigravity App 的主窗口兼容性
+### Antigravity App 的服务商面板
+
+独立 Antigravity App 是面向普通用户的首选入口。导出的 App 插件从左侧「插件」打开服务商面板。若发行版配置了公开服务链接，插件详情也会显示链接。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件（Plugins）」打开。安装时将解压后的插件文件夹放在 `~/.gemini/config/plugins/`，然后在「自定义 → 已安装」核对入口。Windows 实测中，若 MCP 持续显示「Starting…」且左侧入口未出现，在插件详情禁用再启用该插件可重新连接。卸载时使用该列表中的「移除（Remove）」。配置了公开服务链接的发行版可选导出 IDE 状态栏安装包。
+
+Windows 的 App 插件可从 CCA 的服务商入口点选「安装到 Antigravity App」。原生命令从系统取得当前用户目录，并按定制发行版生成与 ZIP 相同的插件。`OperationCoordinator` 持有目标锁，将完整包暂存在插件扫描目录之外，再以无覆盖方式原子发布到 `~/.gemini/config/plugins/`。原生端拒绝重解析点，并通过清单标识识别改过文件夹名的旧版手动安装。位置占用或已有插件时，使用者可在 App 内核对。首次授权和移除在 App 的「自定义 → 已安装」完成。ZIP 继续提供手动安装。 [App 插件安装](https://antigravity.google/docs/plugins#manual-plugin-installation)
+
+Windows App `2.37.0` 已从正在运行的隔离窗口识别原生命令发布的插件，重复安装保留同一包。该宿主初次识别后显示 `Starting…`，在原生插件详情停用再启用后，左侧入口能打开账户面板。安装测试进程退出后，面板的 3 次合成查询通过，初始和再次遮罩时保持隐藏，稳定查询区间的 Windows Job 累计进程数保持 27。 [Windows 一次安装验收](../acceptance/antigravity-app-windows-plugin.json)
+
+2026-12-04 在全新的隔离 Windows 配置中，原生安装命令在 Antigravity App 2.37.0 启动前发布插件，5 个文件与 ZIP 导出一致。Windows Job 首次采样后约 5.3 秒完成工具发现。使用者完成首次隐私确认后，可直接从左侧「插件」打开账户面板。本次 5 次合成查询覆盖首次遮罩、主动查看、再次遮罩、断线和重连。稳定查询区间的 Windows Job 累计进程数保持 27，22,140 个遮罩采样帧的金额误显为零。定制版原生安装 IPC 专项通过。验毕清理了独立配置和回环服务。[Windows App 冷启动验收](../acceptance/antigravity-app-windows-plugin.json)
+
+定制发行可选填 `clientPortal.antigravityAppMcpUrl`，指向服务商已有的 HTTPS MCP Apps 连接器。主机必须列入 `allowedPortalHosts`，地址使用无账号、查询串和片段的公开 URL。导出包提交给 App 的配置只声明服务地址和 `account_status` 工具，首次授权由 App 完成。包内没有本地服务器、启动命令或密钥。社区版保持零植入。[App 插件安装](https://antigravity.google/docs/plugins#manual-plugin-installation) · [MCP Apps 面板契约](https://antigravity.google/docs/mcp-apps)
+
+只启用 Antigravity App 并配置账户连接器时，`actions` 可以省略。Windows 可直接安装或保存 ZIP，包内包含插件清单、账户连接器和安装说明。IDE 状态栏仍以公开服务链接为前提。启用 Codex 或 Claude 的发行继续要求提供预览切回官方的动作。[插件清单与目录结构](https://antigravity.google/docs/build-plugins)
+
+定制方可以为同一个 `account_status`、同一个 `ui://` 资源同时声明 `global` 和 `aux_pane`。用户主动选择入口时，App 用空参数打开面板。服务商负责只读授权、脱敏和隐私默认值，密钥留在服务端。导出包的 `CONNECTOR.md` 提供入口声明、结果投影与遮罩参考代码。参考处理器先检查当前连接协商的面板能力，再读取已授权账户。会话和 CLI 路径收到通用提示，余额与密钥状态限于面板的 `_meta` 字段。客户端从私有字段读取结果，缺少字段时保持遮罩。宿主缓存隐藏 iframe 时，离开视口、失焦或页面隐藏会清空金额，并让在途金额回复失效。定制验收覆盖 App 私有字段转交、CLI 结果、授权、刷新、重开、隐私、断连重连及查询进程对比。服务商的余额契约在定制时确认。[Antigravity MCP Apps 入口与面板生命周期](https://antigravity.google/docs/mcp-apps/#entrypoints)
+
+Windows App `2.37.0` 已通过临时插件注册、从原生 Plugins 打开面板和原生移除。退出 CCA 后，原窗口使用回环测试服务完成 9 次合成账户查询。首次打开和重连均隐藏余额。断线时清空旧金额并将密钥标为暂不可核验。重连后恢复密钥状态，用户主动显示金额后才读到新余额。迟到的一次金额回复被丢弃，隐私开启的 8,340 个展示层采样帧中金额误显为零。[Windows App 验收记录](../acceptance/antigravity-app-windows-plugin.json)
+
+早先的 12,728 个 Windows 进程快照中，CCA 始终缺席，首次加载时观察到一个 App 自有进程。累计计数复验使用同一版本的隔离配置，在宿主开始运行前加入 Windows Job。装入合成插件前累计为 25，安装后为 26，首次打开面板后为 27。首次打开新增的是 App 自有 `Antigravity.exe` 渲染进程。13 次查询含断连和重连，累计始终为 27。隐私开启的 25,830 个展示层采样帧中金额误显为零。真实服务商的 HTTPS、授权、实额与隐私实现继续待验。[Windows App 验收记录](../acceptance/antigravity-app-windows-plugin.json) · [Windows Job 累计进程计数](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_accounting_information)
+
+2026-12-04，Windows App `2.37.0` 在收起左栏后，从右上角「⋯ → Plugins」打开右侧账户面板，空白会话也可使用。同一连接器的左侧全页入口继续可用。旧合成面板重开时会显示缓存中的金额。使用导出包里的遮罩参考函数后，右侧面板关闭即清空，重开同一 iframe 后保持遮罩。左侧全页重开也默认遮罩。回归丢弃了一次迟到的金额回复，18,362 个遮罩采样帧的误显为零。右侧查询和重连的 Windows Job 累计进程数保持 27，左侧全页交互保持 28。真实连接器的接入与隐私表现随服务商联调验证。[Windows App 验收记录](../acceptance/antigravity-app-windows-plugin.json)
 
 Windows Antigravity App `2.37.0` 的隔离安装通过主窗口汉化、重复应用和字节还原。收起左侧栏后，原生 Plugins 菜单仍可打开右侧面板，左侧全页入口也可用。10 次回环合成查询覆盖缓存重开、迟到回执、断连和重连。右侧查询期间 Windows Job 累计进程数保持 26，1,083 个遮罩采样帧内未观察到金额误显。App 固定底栏仍需可验证的独立挂载点。[Windows App 兼容性验收](../acceptance/native-bottom-windows.json)
+
+Windows App `2.37.0` 已复验导出参考实现的私有账户结果。使用同一个隔离原版宿主，从左侧全页和收起左栏后的右侧面板读取 `_meta` 中的合成金额和密钥状态。模拟无 UI 客户端请求仅取得通用提示，账户读取次数为零。10 次合成查询中，9 次完成，1 次人为断线；遮罩响应未包含金额。两处面板累计核对 17,586 个遮罩采样帧，金额误显为零，丢弃 1 次迟到金额回复。重连后的状态刷新与右侧面板重开均保持金额遮罩。面板稳定后，全页断连重连区间及右侧显示刷新区间的 Windows Job 累计进程数各自保持不变。[Windows App 私有结果复验](../acceptance/antigravity-app-windows-plugin.json)
 
 ### Codex 原侧栏查询原型
 
@@ -354,13 +376,13 @@ Codex 或 Claude 入口只能申请预览。发行版生成的 `cca://portal` �
 3. **走 `tx-engine` WAL 事务在双配置槽位间原子切换**并记录 SHA-256 审计日志；
 4. **提示切换完成并一键重新启动客户端（保留中文汉化）**。
 
-### 三端双槽位无损保护细则
+### 客户端线路切换与原有配置保全
 
 | 客户端 | 切至第三方 API 槽位（`ProviderProfile`） | 切回官方订阅槽位（`OfficialProfile`）的无损保障 |
 |---|---|---|
 | **Codex Desktop / CLI** | `toml_edit` 写入 `model_provider`、`base_url`、`wire_api = "responses"`；必要时用 SQLite Backup API 备份并同步 `state_5.sqlite` | 首次切出前先将原官方 `config.toml` 字段与 `~/.codex/auth.json`（含 OAuth token）安全快照并托管于系统钥匙串；切回时精准移除自定义 `model_provider` 覆盖并还原官方 OAuth 快照，**完整保留 `localeOverride`、审批策略、MCP 与用户注释** |
 | **Claude Desktop & Claude Code** | Desktop 启用独立 `configLibrary/<uuid>.json`；Code 写入 `~/.claude/settings.json` 并清理残留 `apiKeyHelper` | Desktop 切出第三方网关恢复 `claude.ai` 直连，**零触碰官方 Session / Cookie**；Code 精准移除 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / 模型覆写及旧 `apiKeyHelper`，**保留用户 MCP、hooks 与权限设置** |
-| **Antigravity Desktop** | 如由管理器写入第三方兼容配置或环境变量覆写 | 快捷入口零侵入 Google 官方登录与原生配额界面；切回时仅清除管理器施加的自定义覆写，恢复原生直连配置，**保留中文汉化** |
+| **Antigravity App** | 当前 Apps 插件只提供账户查询。线路切换需取得可验证的桌面 App 配置接口和事务边界。 | 通过 App 自有登录维持 Google 会话。后续切换验收须在真实宿主核对预览确认、官方登录恢复和历史完整。自定义 Gemini 端点按 CLI 独立验收。[Antigravity 认证](https://antigravity.google/docs/install/) |
 
 ---
 

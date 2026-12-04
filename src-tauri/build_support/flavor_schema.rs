@@ -82,6 +82,8 @@ pub struct ClientPortal {
     pub status_enabled: bool,
     #[serde(default)]
     pub codex_in_process_sidebar: bool,
+    #[serde(default)]
+    pub antigravity_app_mcp_url: Option<String>,
     pub actions: Vec<PortalAction>,
 }
 
