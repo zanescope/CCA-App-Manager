@@ -62,5 +62,77 @@
     "live provider integration",
     "cross-platform testing"
   ],
-  "m3aMilestoneStatus": "pending remaining native host placements, host-side switch validation, and deferred integrations"
+  "m3aMilestoneStatus": "pending remaining native host placements, host-side switch validation, and deferred integrations",
+  "windowsFollowUp": {
+    "completedOn": "2026-12-05",
+    "antigravityAccountPackageCommit": "1b895a0",
+    "registeredHostVersions": {
+      "codexStore": "26.1123.13983.0",
+      "claudeDesktop": "18.35363.0",
+      "antigravityApp": "2.38.0"
+    },
+    "antigravityApp238": {
+      "transport": "Synthetic read-only loopback, stock Windows App copy and disposable user data",
+      "initialToolDiscoverySucceeded": true,
+      "initialDiscoveryAdvertisedAppCapabilities": false,
+      "nativeDisableThenEnableAdvertisedAppCapabilities": true,
+      "fullPageOpenedFromNativeSidebar": true,
+      "rightPaneOpenedFromCollapsedNativeMenu": true,
+      "successfulStateRecoveredAfterDisconnect": true,
+      "fullPageStableQueryJobTotals": [123, 123],
+      "rightPaneStableQueryJobTotals": [124, 124],
+      "managerProcessesDuringQueries": 0,
+      "maskedFrameObservations": [12810, 8430, 8130, 2550],
+      "maskedAmountExposures": 0,
+      "maskedAccountRequests": 6,
+      "maskedResponsesWithAmount": 0,
+      "restart": {
+        "oldJobActiveProcesses": 0,
+        "sameDisposableProfile": true,
+        "cachedRightPaneRestored": true,
+        "firstManualRefreshReachedAccountTool": false,
+        "failedRefreshKeptBalanceMasked": true,
+        "nativeDisableThenEnableAndReopenRestoredKeyStatus": true,
+        "automaticAccountQueryRecovery": "pending for 2.38.0"
+      },
+      "localization": {
+        "appAsarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+        "pinnedPlannerResult": "UnverifiedAppBuild",
+        "stockAndCopySha256Unchanged": true
+      },
+      "originalWindowPreserved": true,
+      "isolatedProfilesRemoved": true,
+      "loopbackFixtureStopped": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "sourceScope": "Integrated Windows working tree with the existing three-client synthetic flavor",
+      "bytes": 21746176,
+      "sha256": "2d715eb263ece925fb12bd72614b36a07d9d74db0ec1af6ff6f46db8e207175c",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "nativeCodexPreviewAndCancelLeftThreeFilesByteIdentical": true,
+      "ideVsixMatchesPreviouslyAcceptedBytes": true
+    },
+    "regression": {
+      "rustWorkspacePassed": 437,
+      "customDesktopPassed": 115,
+      "nodePassed": 30,
+      "frontendPassed": 121,
+      "chromiumDomSuitesPassed": 8,
+      "strictClippyCommunityAndCustomWorkspacePassed": true,
+      "frontendProductionBuildPassed": true,
+      "windowsCredentialStoreDisposableRoundTripPassed": true,
+      "windowsColdAndForwardedProtocolPassed": true,
+      "isolatedWebView2LocalPanelCasesPassed": 4,
+      "codexPinnedStoreInstallAndRestorePassed": true,
+      "codexIsolatedRestoreFilesByteIdentical": 3,
+      "standaloneCommitDesktopCasesPassed": 83,
+      "standalonePluginPublicationCasesPassed": 5,
+      "standaloneFrontendCasesPassed": 98
+    },
+    "m3aOverall": "pending host placements and host-side switching, Claude 3P cold direct and public flows, real providers, and cross-platform verification"
+  }
 }

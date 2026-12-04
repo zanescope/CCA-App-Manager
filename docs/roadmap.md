@@ -59,7 +59,7 @@ Codex 原侧栏的正式 HTTPS 自动回归覆盖证书、IPv4/IPv6 地址绑定
 
 Windows 固定版 Codex 原侧栏线路切换已签收。沿用现有 Windows 凭据库、活动槽位和恢复事务。预览取消与过期确认保持原配置或外部改动。首次提交丢回执后成功收尾，切回官方清除受管线路表及 API 密钥并通过真实 OAuth 读取官方额度。宿主稳定后，OAuth 文件和两条合成历史逐阶段字节一致，Windows Job 累计进程数保持 53。[Windows Codex 原侧栏切换验收](acceptance/windows-codex-native-route-switch.json)
 
-2026-12-04，Windows 固定版 Codex 原侧栏切换提交为 `5f4d2f7`。独立源码快照通过切换与恢复回归及严格 Clippy。当前商店版 `26.1123.13983.0` 由固定版本门控拒绝，暂存目录未生成。Windows WebView2 轻量窗口四个场景、原生协议冷启动与转发、一次性系统凭据项读写、Claude 本地扩展与回环连接器均通过。[Windows 本机收尾验收](acceptance/windows-m3a-closeout.json)
+2026-12-04，Windows 固定版 Codex 原侧栏切换提交为 `5f4d2f7`。独立源码快照通过切换与恢复回归及严格 Clippy。该基线拒绝商店版 `26.1123.13983.0`，暂存目录未生成。Windows WebView2 轻量窗口四个场景、原生协议冷启动与转发、一次性系统凭据项读写、Claude 本地扩展与回环连接器均通过。[Windows 本机收尾验收](acceptance/windows-m3a-closeout.json)
 
 Windows Antigravity IDE `2.9.0` 原宿主状态栏通过隔离配置验收。右下角入口可点击打开服务菜单，退出菜单和开关即时生效。扩展安装和卸载后比对的 40,591 个宿主文件字节一致，卸载后入口消失。已验收的 Antigravity App `2.37.0` Plugins 路径继续适用，其底栏按独立目标验收。[Windows 本机收尾验收](acceptance/windows-m3a-closeout.json)
 
@@ -67,6 +67,8 @@ Windows Antigravity IDE `2.9.0` 原宿主状态栏通过隔离配置验收。右
 
 **Windows Antigravity App 可单独交付只读账户面板。** 定制发行仅配置已批准的 HTTPS 账户连接器，也可原生安装和导出相同的四文件插件。公开链接和 IDE 状态栏按需配置。App 线路切换继续封闭，等待可验证的桌面宿主接口。官方自定义 Gemini 端点属于 CLI 认证流程。[账户面板交付](design/client-portal.md#antigravity-app-的服务商面板) · [Windows 打包验收](acceptance/antigravity-app-windows-plugin.json)
 
-**M3A 整体继续待验。** Windows 的 Codex 折叠态和应用菜单、Claude 精确底部入口和菜单托盘、Antigravity App 固定底栏仍需独立宿主证据。Claude 和 Antigravity 的宿主内线路切换继续待验。Claude 3P 公网整链等 HTTPS 入口稳定后复验，真实服务商和跨平台继续待验。[宿主内切换与账户查询的验收边界](design/client-portal.md#宿主内切换与账户查询的验收边界)
+**本轮 Windows 本机复验已完成。** Antigravity App `2.38.0` 的全页和右侧面板通过合成账户验收。完整重启后恢复的卡片无法直接查询，已验通在 App 内重新启用插件并重开面板的回退。Codex 商店版的隔离安装和还原通过，三个目标文件还原后与原包字节一致。原窗口保留，隔离配置和回环服务已清理。根目录人工验收 EXE 已更新，完整回归与两种发行配置的严格 Clippy 通过。[Windows 本机收尾记录](acceptance/windows-m3a-closeout.json)
+
+**M3A 整体继续待验。** Claude 的精确底部入口、Windows 应用菜单和现有托盘，以及 Antigravity App 的固定底栏仍需独立宿主证据。Claude 和 Antigravity 的宿主内线路切换、Antigravity App `2.38.0` 冷启动自动恢复查询、Claude 3P 冷启动直达及公网整链、真实服务商和跨平台继续待验。[宿主内切换与账户查询的验收边界](design/client-portal.md#宿主内切换与账户查询的验收边界)
 
 Claude、Antigravity 的宿主专项继续待验。既有真实宿主结果按历史版本保留。M3B 按[接口核验设计](design/verification.md)独立实现与验收。
