@@ -40,7 +40,8 @@ fn exact_anchor_selects_only_one_embedded_script_in_memory_and_on_disk() {
             .unwrap()
             .header_sha256()
     );
-    let pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+    let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+    pack.preload_anchors.clear();
     // A missing field round trips without changing the serialized pack fingerprint.
     assert!(serde_json::to_value(&pack)
         .unwrap()
@@ -51,7 +52,6 @@ fn exact_anchor_selects_only_one_embedded_script_in_memory_and_on_disk() {
         build_antigravity_asar_patch_plan(&original, &pack, mode),
         Err(AntigravityError::AmbiguousPreloadEntrypoints(_))
     ));
-    let mut pack = pack;
     let anchor = PreloadAnchor {
         client_version: "1.2.3".into(),
         asar_sha256: sha256_hex(&original).to_ascii_uppercase(),
@@ -95,6 +95,7 @@ fn exact_anchor_selects_only_one_embedded_script_in_memory_and_on_disk() {
 #[test]
 fn pack_rejects_ambiguous_keys_and_unsafe_anchor_paths() {
     let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+    pack.preload_anchors.clear();
     let anchor = PreloadAnchor {
         client_version: "1".into(),
         asar_sha256: "ab".repeat(32),
@@ -120,4 +121,50 @@ fn pack_rejects_ambiguous_keys_and_unsafe_anchor_paths() {
     pack.preload_anchors[0].asar_sha256 = anchor.asar_sha256.to_ascii_uppercase();
     pack.preload_anchors.push(anchor);
     assert!(!lint_pack(&pack).ok);
+}
+
+#[test]
+fn standalone_app_shape_requires_an_exact_anchor_and_uses_app_branding() {
+    let (archive, _) = AsarFixtureBuilder::new()
+        .add_text(
+            "package.json",
+            r#"{"name":"antigravity","version":"2.37.0","main":"dist/main.js"}"#,
+        )
+        .add_text(
+            "dist/main.js",
+            "new (require('electron').BrowserWindow)({webPreferences:{preload:require('path').join(__dirname,'preload.js')}})",
+        )
+        .add_text("dist/preload.js", "// primary App window")
+        .add_text("dist/mcpAppViews.js", "// separate MCP views")
+        .add_text("dist/desktopHost/main.js", "// desktop host")
+        .build_bytes()
+        .unwrap();
+
+    let mode = BrandTitleMode::Translated;
+    let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+    assert!(matches!(
+        build_antigravity_asar_patch_plan(&archive, &pack, mode),
+        Err(AntigravityError::UnverifiedAppBuild)
+    ));
+
+    pack.preload_anchors = vec![PreloadAnchor {
+        client_version: "2.37.0".into(),
+        asar_sha256: sha256_hex(&archive),
+        preload_entry_path: "dist/preload.js".into(),
+    }];
+    let plan = build_antigravity_asar_patch_plan(&archive, &pack, mode).unwrap();
+    assert_eq!(plan.preload_entry_path, "dist/preload.js");
+    assert_eq!(plan.spec.replacements.len(), 1);
+    let replacement = plan.spec.replacements["dist/preload.js"]
+        .read_bytes()
+        .unwrap();
+    let source = std::str::from_utf8(&replacement).unwrap();
+    assert!(source.contains(r#"const BRAND_ZH = "\u53cd\u91cd\u529b App";"#));
+
+    let mut changed = archive;
+    changed.extend_from_slice(b"other build");
+    assert!(matches!(
+        build_antigravity_asar_patch_plan(&changed, &pack, mode),
+        Err(AntigravityError::UnverifiedAppBuild)
+    ));
 }

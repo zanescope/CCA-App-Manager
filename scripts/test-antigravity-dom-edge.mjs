@@ -48,8 +48,8 @@ function findBrowserBinary() {
   );
 }
 
-function loadProductionRuntime() {
-  const argIndex = process.argv.indexOf("--runtime-file");
+function loadProductionRuntime(standaloneApp = false) {
+  const argIndex = process.argv.indexOf(standaloneApp ? "--app-runtime-file" : "--runtime-file");
   if (argIndex !== -1 && process.argv[argIndex + 1]) {
     return fs.readFileSync(process.argv[argIndex + 1], "utf8");
   }
@@ -64,8 +64,9 @@ function loadProductionRuntime() {
       "--example",
       "dump_runtime",
       "--",
-      "--extra-entry",
-      "rev.dollar|Review literal|保留 $&|menu",
+      ...(standaloneApp
+        ? ["--standalone-app", "--brand-mode", "translated"]
+        : ["--extra-entry", "rev.dollar|Review literal|保留 $&|menu"]),
     ],
     {
       cwd: REPO_ROOT,
@@ -97,6 +98,7 @@ async function main() {
   const browserBin = findBrowserBinary();
   const sidebarArg = process.argv.indexOf("--sidebar-view");
   const runtime = sidebarArg === -1 ? loadProductionRuntime() : null;
+  const appRuntime = sidebarArg === -1 ? loadProductionRuntime(true) : null;
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-ag-dom-edge-"));
 
   const browser = spawn(
@@ -162,7 +164,7 @@ async function main() {
     await send("HeapProfiler.enable", {}, sessionId);
     const { frameTree } = await send("Page.getFrameTree", {}, sessionId);
 
-    async function ev(expression, contextId) {
+    async function ev(expression, contextId, pageSessionId = sessionId) {
       const res = await send(
         "Runtime.evaluate",
         {
@@ -171,7 +173,7 @@ async function main() {
           returnByValue: true,
           awaitPromise: true,
         },
-        sessionId
+        pageSessionId
       );
       if (res.exceptionDetails) {
         throw new Error(`Runtime.evaluate exception: ${JSON.stringify(res.exceptionDetails)}`);
@@ -608,7 +610,51 @@ async function main() {
     assert.deepEqual(gcCounts, { hostsAlive: 0, plainAlive: 0 });
     console.log("PASS 7/7: detached observed hosts GC cleanly (0/30 retained)");
 
-    console.log("ALL 7 REAL-BROWSER ANTIGRAVITY DOM REGRESSION SUITES PASSED.");
+    const appTarget = await send("Target.createTarget", { url: "about:blank" });
+    const appSession = await send("Target.attachToTarget", { targetId: appTarget.targetId, flatten: true });
+    const appSessionId = appSession.sessionId;
+    await send("Page.enable", {}, appSessionId);
+    const appPage = await send("Page.getFrameTree", {}, appSessionId);
+    const appEval = (expression, contextId) => ev(expression, contextId, appSessionId);
+    await appEval(`(() => {
+      document.body.className = 'theme-standalone';
+      document.body.innerHTML = '<div id="root"><div><div class="agy-shell">' +
+        '<div data-testid="title-menu-bar"><div>' +
+        '<button data-testid="title-menu-bar-item" id="brand">Antigravity</button>' +
+        '<button data-testid="title-menu-bar-item" id="view"><span id="moving">View</span>' +
+        '<span id="projector"><span id="projected">Settings</span></span></button></div></div>' +
+        '<div class="agy-inset-shell"><div><button data-testid="app-icon-new-conversation-button"' +
+        ' id="new" aria-label="New Conversation"></button></div>' +
+        '<div role="navigation"><div><button data-testid="settings-button" id="settings">Settings</button>' +
+        '<button id="conversation">Settings</button></div></div>' +
+        '<div data-message-role="assistant" id="chat"><button data-testid="app-icon-new-conversation-button"' +
+        ' id="chat-label" aria-label="New Conversation">Settings</button></div></div></div></div></div>' +
+        '<button data-testid="title-menu-bar-item" id="unscoped">Antigravity</button>';
+      document.getElementById('projector').attachShadow({ mode: 'closed' }).innerHTML = '<slot></slot>';
+    })()`);
+    const { executionContextId: appWorld } = await send(
+      "Page.createIsolatedWorld",
+      { frameId: appPage.frameTree.frame.id, worldName: "standalone-app-preload" },
+      appSessionId
+    );
+    await appEval(appRuntime, appWorld);
+    await waitForCondition(() => appEval(`(() => {
+      const byId = id => document.getElementById(id);
+      return byId('brand').textContent === '反重力 App' && byId('moving').textContent === '视图' &&
+        byId('settings').textContent === '设置' && byId('new').getAttribute('aria-label') === '新建对话';
+    })()`), { label: "standalone App title menu and native buttons" });
+    const protectedLabels = await appEval(`(() => {
+      const byId = id => document.getElementById(id);
+      return ['projected', 'conversation', 'chat-label', 'unscoped'].map(id => byId(id).textContent)
+        .concat(byId('chat-label').getAttribute('aria-label'));
+    })()`);
+    assert.deepEqual(protectedLabels, ["Settings", "Settings", "Settings", "Antigravity", "New Conversation"]);
+    await appEval("document.getElementById('chat').append(document.getElementById('moving'))");
+    await waitForCondition(() => appEval("document.getElementById('moving').textContent === 'View'"),
+      { label: "restore App chrome text moved into user content" });
+    console.log("PASS standalone App: pinned chrome translates, with content and closed slots protected");
+
+    console.log("ALL 8 REAL-BROWSER ANTIGRAVITY DOM REGRESSION SUITES PASSED.");
   } finally {
     clearTimeout(guardTimer);
     try {

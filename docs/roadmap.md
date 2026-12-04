@@ -63,6 +63,8 @@ Windows 固定版 Codex 原侧栏线路切换已签收。沿用现有 Windows �
 
 Windows Antigravity IDE `2.9.0` 原宿主状态栏通过隔离配置验收。右下角入口可点击打开服务菜单，退出菜单和开关即时生效。扩展安装和卸载后比对的 40,591 个宿主文件字节一致，卸载后入口消失。已验收的 Antigravity App `2.37.0` Plugins 路径继续适用，其底栏按独立目标验收。[Windows 本机收尾验收](acceptance/windows-m3a-closeout.json)
 
-**M3A 整体继续待验。** Windows 的 Codex 折叠态和应用菜单、Claude 精确底部入口和菜单托盘、Antigravity App 底栏与折叠态入口仍需独立宿主证据。Claude 和 Antigravity 的宿主内线路切换继续待验。Claude 3P 公网整链等 HTTPS 入口稳定后复验，真实服务商和跨平台继续待验。[宿主内切换与账户查询的验收边界](design/client-portal.md#宿主内切换与账户查询的验收边界)
+**Windows Antigravity App `2.37.0` 主窗口汉化兼容性通过。** 按版本和原始 ASAR 摘要选定主窗口入口。隔离副本通过安装、重复应用、真实主窗口显示、Plugins 双入口和字节级还原。App 设置中的模型选择已核对，第三方 API 线路切换仍需 App 级接口。[Windows App 兼容性验收](acceptance/native-bottom-windows.json) · [主窗口入口策略](design/localization.md#3-antigravity-desktop)
+
+**M3A 整体继续待验。** Windows 的 Codex 折叠态和应用菜单、Claude 精确底部入口和菜单托盘、Antigravity App 固定底栏仍需独立宿主证据。Claude 和 Antigravity 的宿主内线路切换继续待验。Claude 3P 公网整链等 HTTPS 入口稳定后复验，真实服务商和跨平台继续待验。[宿主内切换与账户查询的验收边界](design/client-portal.md#宿主内切换与账户查询的验收边界)
 
 Claude、Antigravity 的宿主专项继续待验。既有真实宿主结果按历史版本保留。M3B 按[接口核验设计](design/verification.md)独立实现与验收。

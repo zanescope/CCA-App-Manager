@@ -4,15 +4,17 @@
 use adapter_antigravity::{
     build_antigravity_asar_patch_plan, BrandTitleMode, CCA_I18N_BEGIN, CCA_I18N_END,
 };
-use asar_core::fixture::AsarFixtureBuilder;
-use i18n_pack::{builtin_pack, PackEntry, PackLocale, TargetApp};
+use asar_core::{fixture::AsarFixtureBuilder, sha256_hex};
+use i18n_pack::{builtin_pack, PackEntry, PackLocale, PreloadAnchor, TargetApp};
 
 fn main() {
     let mut brand_mode = BrandTitleMode::English;
+    let mut standalone_app = false;
     let mut extra_entries: Vec<PackEntry> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--standalone-app" => standalone_app = true,
             "--brand-mode" => {
                 let value = args.next().expect("missing value after --brand-mode");
                 brand_mode = match value.as_str() {
@@ -50,7 +52,19 @@ fn main() {
     builder
         .with_package_version("antigravity", "0.9.1")
         .add_text("dist/preload.js", "/* shell */");
+    if standalone_app {
+        builder
+            .add_text("dist/desktopHost/main.js", "/* desktop host */")
+            .add_text("dist/mcpAppViews.js", "/* plugin views */");
+    }
     let (bytes, _) = builder.build_bytes().expect("build fixture asar");
+    if standalone_app {
+        pack.preload_anchors.push(PreloadAnchor {
+            client_version: "0.9.1".into(),
+            asar_sha256: sha256_hex(&bytes),
+            preload_entry_path: "dist/preload.js".into(),
+        });
+    }
 
     let plan = build_antigravity_asar_patch_plan(&bytes, &pack, brand_mode)
         .expect("build antigravity patch plan");

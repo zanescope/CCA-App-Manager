@@ -11788,6 +11788,11 @@ pub fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)>
 }
 
 pub(crate) fn resolve_preload_entry(parsed: &asar_core::ParsedAsar) -> Result<(String, String)> {
+    // The standalone shell has several dedicated preload roles. Its release-bound anchor
+    // is resolved by the planner before this fallback for older shells and the IDE.
+    if crate::is_standalone_app_archive(parsed) {
+        return Err(AntigravityError::UnverifiedAppBuild);
+    }
     let mut js_entries: Vec<String> = parsed
         .list_entries()?
         .into_iter()

@@ -218,7 +218,7 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
               >
                 <option value="english">保持英文 Antigravity（默认）</option>
                 <option value="hidden">隐藏左上角品牌标题</option>
-                <option value="translated">显示中文（反重力 IDE）</option>
+                <option value="translated">显示中文品牌标题</option>
               </select>
             </li>
           </ul>

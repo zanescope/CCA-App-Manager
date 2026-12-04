@@ -39,9 +39,11 @@
 
 ### 3. Antigravity Desktop
 
-Antigravity 词库可选配 `preloadAnchors` 数组。每项包含 `clientVersion`、`asarSha256` 和 `preloadEntryPath`。版本取自 ASAR 根目录的 `package.json`，摘要取整个归档，入口为大小写精确、使用正斜杠的内嵌 JavaScript 文件路径。发布者可为已经核实的构建指定入口，以支持主窗口在运行时决定 preload 的版本。每个版本与摘要组合只能声明一个入口，外置文件、符号链接和依赖包路径均被拒绝。缺少匹配项时，适配器执行既有的入口分析。已匹配的入口无效时，操作中止。
+Antigravity 词库支持 `preloadAnchors` 数组。每项包含 `clientVersion`、`asarSha256` 和 `preloadEntryPath`。版本取自 ASAR 根目录的 `package.json`，摘要取整个归档，入口为大小写精确、使用正斜杠的内嵌 JavaScript 文件路径。每个版本与摘要组合只能声明一个入口，外置文件、符号链接和依赖包路径均被拒绝。对含有 `dist/desktopHost/main.js` 和 `dist/mcpAppViews.js` 的独立 App 布局，词库必须有匹配项，否则返回前置条件错误。其他布局继续使用既有入口分析。已匹配的入口无效时，操作中止。
 
 重复汉化和切换品牌标题时，工作台从持锁的活动备份中读取原始摘要与上次提交后的摘要。当前 ASAR 必须匹配已记录的提交结果，指定入口必须已有汉化标记，才能沿用该构建的锚点。安装目录发生独立改写后需重新核对构建。
+
+内置词库已收录 Windows App `2.37.0` 的精确归档摘要和主窗口入口 `dist/preload.js`。独立 App 汉化范围为已验证的标题菜单、设置按钮和新建对话按钮。品牌标题选中文化时显示「反重力 App」。控件仍通过用户内容排除与 Shadow DOM 投影验证。替换词库时需携带对应构建的锚点。[Windows App 安装、启动与还原记录](../acceptance/native-bottom-windows.json)
 
 - **纯 ASAR 运行时注入**：不修改主程序二进制文件，在 `app.asar` 的稳定入口处以幂等起止标记注入表驱动的本地化运行时。运行时支持 Shadow DOM 穿透，并严格隔离用户内容区域（跳过 `<pre>`、`<code>`、Monaco 编辑器、xterm 终端、聊天消息正文、文件树和路径面包屑）。
 - **品牌标题选项与缓存清理**：提供品牌标题三态开关（默认保留英文 `Antigravity`，可选隐藏或中文化）；汉化与还原完成后自动清理 `Cache`、`Code Cache`、`GPUCache` 及 `Partitions/hub-browser-*` 等多级 Electron 字节码缓存，确保界面变更即时生效。

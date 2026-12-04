@@ -1,0 +1,98 @@
+{
+  "date": "2026-12-03",
+  "platform": "Windows x64",
+  "scope": "Read-only preflight for the planned bottom placements and a separately recorded Windows App compatibility retest",
+  "antigravity": {
+    "version": "2.37.0",
+    "instance": "Isolated profile running the unmodified installed App",
+    "checkedViews": [
+      "Home with an expanded sidebar",
+      "Home with a collapsed sidebar",
+      "Customizations"
+    ],
+    "commonBottomStatusBarObserved": false,
+    "viewSource": {
+      "connection": "HTTPS on loopback",
+      "listener": "language_server.exe",
+      "listenerBelongsToIsolatedApp": true,
+      "appAsarBundledHtmlCount": 0,
+      "appAsarSha256": "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f"
+    },
+    "publicBottomRegistrationIdentified": false,
+    "preloadResolverDiagnostic": {
+      "defaultDebugProcessResult": "stack overflow",
+      "twoMiBWorkerObservedStillRunningAtSeconds": 224,
+      "twoMiBWorkerResult": "returned an ambiguous preload target error",
+      "eightMiBWorkerStoppedBeforeCompletion": true,
+      "releaseBuildTested": true,
+      "releaseProbeScope": "Read-only optimized diagnostic with a two MiB resolver thread",
+      "releaseProbeBudgetSeconds": 55,
+      "releaseArchiveIntegrityReadCompleted": true,
+      "releaseResolverBudgetExhausted": true
+    },
+    "result": "The App bottom placement remains pending. The separate Plugins account-panel acceptance is retained."
+  },
+  "antigravityAppCompatibility": {
+    "date": "2026-12-04",
+    "version": "2.37.0",
+    "scope": "Windows isolated copy and separate profile",
+    "primaryPreload": "dist/preload.js",
+    "originalAndRestoredAsarSha256": "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f",
+    "patchedAsarSha256": "1e12bff4c88e5aa2d6f447fff6ea76ae26c879b1c06f9ef984213c5c31195a77",
+    "requiresVerifiedVersionAndArchiveDigest": true,
+    "guardedInstallAndRepeatedApply": "passed, repeated apply preserved the patched bytes",
+    "guardedRestore": "passed, restored archive matched the installed original",
+    "launcherUnchanged": true,
+    "verifiedLocalizedControls": ["反重力 App", "视图", "窗口", "设置", "新建对话"],
+    "modelsSettingsReadOnly": {
+      "visibleControls": ["Orchestrator Settings", "Orchestrator Model"],
+      "thirdPartyProviderFieldObserved": false
+    },
+    "syntheticLoopbackAccountPanel": {
+      "nativeFoldedMenuAndRightPane": true,
+      "leftPluginsFullPage": true,
+      "reopenCachedPaneMasked": true,
+      "staleResponseIgnored": true,
+      "disconnectAndReconnect": true,
+      "queries": 10,
+      "maskedFramesWithoutObservedAmount": 1083,
+      "rightPaneJobCumulativeBeforeAndAfterQueries": [26, 26],
+      "leftFullPageJobCumulativeBeforeAndAfterInteraction": [27, 27]
+    },
+    "regression": {
+      "rustWorkspacePassed": 428,
+      "rustWorkspaceIgnoredByDefault": 13,
+      "customDesktopPassed": 111,
+      "customDesktopIgnoredByDefault": 7,
+      "windowsInstallAndRestoreFixturePassedSeparately": true,
+      "nodePassed": 27,
+      "frontendPassed": 113,
+      "chromiumDomSuitesPassed": 8,
+      "frontendProductionBuildPassed": true,
+      "strictClippyCommunityAndCustomPassed": true
+    },
+    "isolatedProfilesRemoved": true,
+    "originalWindowAndArchivePreserved": true,
+    "fixedBottomPlacement": "pending host mount point",
+    "inAppRouteSwitch": "pending App-level provider configuration contract"
+  },
+  "claude": {
+    "version": "18.19841.1",
+    "installation": "Windows MSIX",
+    "managerPolicyForMsix": "read-only",
+    "observedStandardNavigation": ["Chat and Cowork", "Artifacts", "Hide sidebar"],
+    "isolated3PBottomPlacementTested": false,
+    "publicStatusLine": {
+      "location": "above the message box",
+      "launchesExternalCommand": true
+    },
+    "isolatedWritable3PTargetVerified": false,
+    "result": "The Claude 3P bottom placement remains pending."
+  },
+  "cleanup": {
+    "isolatedAntigravityExited": true,
+    "isolatedProfileRemoved": true,
+    "bothOriginalWindowsPreserved": true,
+    "installedAsarDigestsUnchanged": true
+  }
+}

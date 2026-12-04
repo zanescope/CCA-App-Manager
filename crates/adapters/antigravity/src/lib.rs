@@ -33,6 +33,8 @@ pub enum AntigravityError {
     MissingPreloadEntrypoint,
     #[error("目标 app.asar 中存在多个无法唯一判定的 preload.js 入口（{0}），已中止注入以防误改非主窗口。")]
     AmbiguousPreloadEntrypoints(String),
+    #[error("独立 Antigravity App 的归档未匹配已核验的 preload 入口。请使用与该构建匹配的词库。")]
+    UnverifiedAppBuild,
     #[error("检测到损坏的汉化哨兵块：{0}")]
     CorruptSentinelBlock(String),
     #[error("ASAR 解析或打包失败：{0}")]
@@ -40,6 +42,14 @@ pub enum AntigravityError {
 }
 
 pub type Result<T> = std::result::Result<T, AntigravityError>;
+
+/// The standalone Electron App ships a desktop host and MCP app renderer entry.
+/// Its main process also creates helper windows with their own preloads.
+pub(crate) fn is_standalone_app_archive(parsed: &asar_core::ParsedAsar) -> bool {
+    ["dist/desktopHost/main.js", "dist/mcpAppViews.js"]
+        .iter()
+        .all(|path| parsed.entry(path).is_some())
+}
 
 #[derive(ts_rs::TS, Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]

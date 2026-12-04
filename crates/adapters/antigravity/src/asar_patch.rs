@@ -113,7 +113,11 @@ fn plan_antigravity(
         None => resolve_preload_entry(&parsed)?,
     };
     let (runtime_block, entry_count, skip_selector_count) =
-        render_antigravity_i18n_runtime(pack, brand_title_mode)?;
+        crate::runtime::render_antigravity_i18n_runtime_for_shell(
+            pack,
+            brand_title_mode,
+            crate::is_standalone_app_archive(&parsed),
+        )?;
     let (updated_source, changed) = upsert_sentinel_block(&preload_source, &runtime_block)?;
 
     if changed {

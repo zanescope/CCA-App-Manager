@@ -17,6 +17,13 @@ use crate::{AntigravityError, BrandTitleMode, Result};
 pub const CCA_I18N_BEGIN: &str = "/* CCA_I18N_BEGIN */";
 pub const CCA_I18N_END: &str = "/* CCA_I18N_END */";
 
+// Native controls verified in the release-pinned standalone App shell.
+const STANDALONE_APP_CHROME_SELECTORS: &[&str] = &[
+    "body.theme-standalone > #root .agy-shell [data-testid='title-menu-bar'] button[data-testid='title-menu-bar-item']",
+    "body.theme-standalone > #root .agy-shell [role='navigation'] button[data-testid='settings-button']",
+    "body.theme-standalone > #root .agy-shell .agy-inset-shell button[data-testid='app-icon-new-conversation-button']",
+];
+
 pub(crate) const DEFAULT_CONTENT_SKIP_SELECTORS: &[&str] = &[
     "pre",
     "code",
@@ -73,6 +80,14 @@ pub fn render_antigravity_i18n_runtime(
     pack: &LocalizationPack,
     brand_title_mode: BrandTitleMode,
 ) -> Result<(String, usize, usize)> {
+    render_antigravity_i18n_runtime_for_shell(pack, brand_title_mode, false)
+}
+
+pub(crate) fn render_antigravity_i18n_runtime_for_shell(
+    pack: &LocalizationPack,
+    brand_title_mode: BrandTitleMode,
+    standalone_app: bool,
+) -> Result<(String, usize, usize)> {
     let mut dict = BTreeMap::new();
     let mut seen_scopes: BTreeMap<String, (String, String)> = BTreeMap::new();
     for entry in &pack.entries {
@@ -123,6 +138,14 @@ pub fn render_antigravity_i18n_runtime(
         .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
     let mode_json = serde_json::to_string(brand_mode_token(brand_title_mode))
         .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
+    let brand_suffix = if standalone_app { "App" } else { "IDE" };
+    let app_chrome_query = if standalone_app {
+        STANDALONE_APP_CHROME_SELECTORS.join(",")
+    } else {
+        String::new()
+    };
+    let app_chrome_json = serde_json::to_string(&app_chrome_query)
+        .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
 
     let script = format!(
         r#"{begin}
@@ -155,7 +178,8 @@ pub fn render_antigravity_i18n_runtime(
       }}
     }});
     const BRAND_TEXT = "Antigravity";
-    const BRAND_ZH = "\u53cd\u91cd\u529b IDE";
+    const BRAND_ZH = "\u53cd\u91cd\u529b {brand_suffix}";
+    const APP_CHROME_QUERY = {app_chrome_json};
     const closedShadowRoots = typeof WeakMap !== "undefined" ? new WeakMap() : null;
     // All HTML elements permitted by DOM §4.8 to host a ShadowRoot (plus autonomous custom
     // elements containing `-`). Because a main-world `attachShadow({{ mode: "closed" }})` root
@@ -354,7 +378,7 @@ pub fn render_antigravity_i18n_runtime(
       return readPlainWitness(host, witness);
     }}
 
-    function hasUnverifiableShadowProjection(node) {{
+    function hasUnverifiableShadowProjection(node, verifiedAppChrome) {{
       if (!node) return false;
       if (node.assignedSlot) return false;
       // An element explicitly targeting a named slot whose `assignedSlot` cannot be read
@@ -376,7 +400,8 @@ pub fn render_antigravity_i18n_runtime(
       }}
       if (isShadowCapableHostTag(parent)) {{
         const root = parent.getRootNode ? parent.getRootNode() : null;
-        if (parent !== document.body && !(root && root.host) && !isInsideVerifiedUiScope(parent)) return true;
+        if (!verifiedAppChrome && parent !== document.body && !(root && root.host) &&
+            !isInsideVerifiedUiScope(parent)) return true;
         if (!scanProofs || !scanProofs.has(parent)) {{
           if (!provesPlainHost(parent)) return true;
           if (scanProofs) scanProofs.add(parent);
@@ -462,6 +487,9 @@ pub fn render_antigravity_i18n_runtime(
     function isSkippedNode(startNode) {{
       if (!startNode) return true;
       if (startNode.isConnected === false) return true;
+      const el = startNode.nodeType === 1 ? startNode : startNode.parentElement;
+      const verifiedAppChrome = Boolean(APP_CHROME_QUERY && el && el.closest(APP_CHROME_QUERY));
+      if (APP_CHROME_QUERY && !verifiedAppChrome) return true;
       let cur = startNode;
       const path = [];
       while (cur) {{
@@ -472,7 +500,7 @@ pub fn render_antigravity_i18n_runtime(
       }}
       // Verify the outside boundary before touching any candidate within it.
       for (let i = path.length - 1; i >= 0; i--) {{
-        if (hasUnverifiableShadowProjection(path[i])) return true;
+        if (hasUnverifiableShadowProjection(path[i], verifiedAppChrome)) return true;
       }}
       return false;
     }}

@@ -294,6 +294,7 @@ impl From<adapter_antigravity::AntigravityError> for WorkbenchError {
             InvalidPack(_)
             | AmbiguousPreloadEntrypoints(_)
             | MissingPreloadEntrypoint
+            | UnverifiedAppBuild
             | CorruptSentinelBlock(_) => ErrorCode::PreconditionFailed,
         };
         Self::new(code, detail)
