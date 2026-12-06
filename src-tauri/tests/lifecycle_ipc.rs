@@ -64,7 +64,7 @@ fn fresh_base(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    dir.canonicalize().unwrap()
 }
 
 #[test]
@@ -808,7 +808,10 @@ fn desktop_ipc_interrupted_l4_uninstall_resumes_directly_from_fresh_tab2_default
                 workbench::UninstallFault::BeforeDeleteAfterJournal,
             )
             .unwrap_err();
-        assert!(crash_err.message.contains("BeforeDeleteAfterJournal"));
+        assert!(
+            crash_err.message.contains("BeforeDeleteAfterJournal"),
+            "unexpected pre-delete error: {crash_err}"
+        );
     }
     assert!(
         chat_file.is_file(),

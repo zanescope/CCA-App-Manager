@@ -241,7 +241,7 @@ fn restricted_balance_requires_independent_key_rejection_and_old_homepage_access
     // This provider allows API usage without access to the balance route.
     assert_eq!(get(&view, true), expected("invalidKey"));
     assert_eq!(get(&view, false), expected("invalidKey"));
-    assert!(home(&view).is_ok());
+    home(&view).expect("homepage must open when key is confirmed invalid");
     assert_calls(
         &upstream.calls,
         &[Kind::Balance, Kind::KeyValidation, Kind::KeyValidation],
@@ -284,7 +284,7 @@ fn unsupported_balance_stays_open_circuit_and_unknown_key_responses_stay_direct(
     assert_eq!(get(&view, false), expected("direct"));
     assert!(home(&view).is_err());
     assert_eq!(get(&view, true), expected("invalidKey"));
-    assert!(home(&view).is_ok());
+    home(&view).expect("homepage must open when key is confirmed invalid");
     assert_eq!(get(&view, true), valid_key_without_balance());
     assert!(home(&view).is_err());
     assert_calls(
