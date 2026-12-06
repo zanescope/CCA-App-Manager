@@ -41,6 +41,12 @@
 
 Antigravity 词库支持 `preloadAnchors` 数组。每项包含 `clientVersion`、`asarSha256` 和 `preloadEntryPath`。版本取自 ASAR 根目录的 `package.json`，摘要取整个归档，入口为大小写精确、使用正斜杠的内嵌 JavaScript 文件路径。每个版本与摘要组合只能声明一个入口，外置文件、符号链接和依赖包路径均被拒绝。对含有 `dist/desktopHost/main.js` 和 `dist/mcpAppViews.js` 的独立 App 布局，词库必须有匹配项，否则返回前置条件错误。其他布局继续使用既有入口分析。已匹配的入口无效时，操作中止。
 
+内置词库包含 Antigravity App `2.37.0` 和 `2.38.0` 的已核验归档入口。Windows `2.38.0` 隔离副本通过应用汉化、重复应用和字节级还原，并在真实启动页验证运行时载入。登录后的界面仍按宿主版本单独核对。[2.38 入口和还原记录](../acceptance/windows-m3a-closeout.json)
+
+macOS 自动发现会在系统和用户的 Applications 目录中查找 Antigravity App，并校验包标识 `com.google.antigravity`。两处并存时优先选含 `app.asar` 的合法包，条件相同时选系统目录。Antigravity IDE 使用独立包标识 `com.google.antigravity-ide` 和解包资源，沿用独立的 IDE 扩展入口。
+
+官方 macOS App `2.38.0` 的 Apple Silicon 和 Intel ASAR 均与各自镜像内的 CodeResources 摘要一致，也与已核验的 Windows ASAR 逐字节一致。两个 macOS 构建沿用现有的精确摘要与 `dist/preload.js` 入口。在解包副本上验证了单入口替换、其余归档内容保留、重复规划无改动，以及拒绝相同版本的未知摘要。macOS 上的实际启动、签名校验、写入和还原继续待验。[Antigravity 官方下载](https://antigravity.google/download/) · [macOS 镜像和 ASAR 验收记录](../acceptance/windows-m3a-closeout.json#macosAntigravityBundleDiscovery)
+
 重复汉化和切换品牌标题时，工作台从持锁的活动备份中读取原始摘要与上次提交后的摘要。当前 ASAR 必须匹配已记录的提交结果，指定入口必须已有汉化标记，才能沿用该构建的锚点。安装目录发生独立改写后需重新核对构建。
 
 内置词库已收录 Windows App `2.37.0` 的精确归档摘要和主窗口入口 `dist/preload.js`。独立 App 汉化范围为已验证的标题菜单、设置按钮和新建对话按钮。品牌标题选中文化时显示「反重力 App」。控件仍通过用户内容排除与 Shadow DOM 投影验证。替换词库时需携带对应构建的锚点。[Windows App 安装、启动与还原记录](../acceptance/native-bottom-windows.json)

@@ -205,5 +205,1601 @@
       "isolatedLocalPortalWebView2CasesPassed": 4
     },
     "m3aOverall": "pending native host placements, Claude and Antigravity host-side switching, Claude 3P cold direct and public flows, real providers, and cross-platform verification"
+  },
+  "antigravityApp238HostInterfaces": {
+    "testedOn": "2026-12-05",
+    "platform": "Windows x64",
+    "appVersion": "2.38.0",
+    "appAsarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+    "scope": "Unmodified App copy, isolated user profile, synthetic read-only loopback MCP connector, and read-only inspection of the App settings",
+    "placement": {
+      "advertisedMcpEntryPoints": ["aux_pane", "file", "global"],
+      "checkedViews": ["Home with sidebar expanded", "Home with sidebar collapsed", "Plugins full-page account view", "Right account pane", "Customizations and installed plugin details"],
+      "nativePluginSidebarActions": ["Hide", "Move Up", "Move Down"],
+      "nativeViewMenuActions": ["Zoom In", "Zoom Out", "Reset Zoom"],
+      "globalAndCollapsedRightPaneMaskedQueriesPassed": 2,
+      "privateRepliesWithAmount": 0,
+      "fixedBottomBarMountIdentified": false,
+      "fixedBottomBarStatus": "pending a verified App host mount"
+    },
+    "routeSwitch": {
+      "observedModelControls": ["Conversation model selector", "Orchestrator Model", "Executor Model"],
+      "nativeCredentialField": "Models > API Keys > Gemini API Key for Google AI Studio",
+      "environmentSettingsScope": "Cloud environment variables and network secrets",
+      "pluginToolsEnabled": ["account_status"],
+      "thirdPartyInferenceEndpointFieldObserved": false,
+      "thirdPartyRouteCommitOrRecoveryContractIdentified": false,
+      "credentialWrittenOrModelMessageSubmitted": false,
+      "status": "pending an App-level third-party endpoint and verifiable route transaction"
+    },
+    "originalAntigravityWindowPreserved": true,
+    "launcherAndAsarMatchedStockAfterTest": true,
+    "isolatedHostJobActiveProcessesAfterExit": 0,
+    "isolatedHostAndProfileRemoved": true,
+    "loopbackFixtureStopped": true,
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "sourceScope": "Integrated Windows working tree with the synthetic three-client acceptance flavor",
+      "bytes": 21746176,
+      "sha256": "9914cff14bbf7056e9974d6606dd0546f1430a83b2fc8e68116ea39afef4c117",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "appEntryPointAndRouteBoundaryGuideVerified": true,
+      "ideVsixMatchesPreviouslyAcceptedBytes": true
+    },
+    "regression": {
+      "rustWorkspacePassed": 437,
+      "lockedDesktopPassed": 115,
+      "nodePassed": 30,
+      "frontendPassed": 121,
+      "chromiumDomSuitesPassed": 8,
+      "strictClippyCommunityAndLockedWorkspacePassed": true,
+      "frontendProductionBuildPassed": true,
+      "windowsCredentialStoreDisposableRoundTripPassed": true,
+      "exportedCodexSidebarPointerPassed": true,
+      "windowsDeepVerificationWebView2Passed": true,
+      "isolatedLocalPortalWebView2CasesPassedOnSeparateRetry": 4,
+      "firstLocalPortalRun": "All four child flows completed. The saved-provider case left its temporary WebView2 profile at the exit assertion during parallel testing. The four cases and cleanup passed when rerun separately."
+    },
+    "subsequentClaude3pPublicAndColdEvidence": "windows-claude-3p-https.json",
+    "m3aOverall": "pending native host placements, Claude and Antigravity host-side switching, real providers, and cross-platform verification"
+  },
+  "antigravityApp238PreloadAnchor": {
+    "testedOn": "2026-12-05",
+    "platform": "Windows x64",
+    "appVersion": "2.38.0",
+    "originalArchiveSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+    "officialLinuxArchiveHasTheSameDigest": true,
+    "preloadEntry": "dist/preload.js",
+    "scope": "Isolated copy of the installed executable and archive. The host rendered onboarding without an account or a plugin.",
+    "transaction": {
+      "builtinPackUsed": true,
+      "productionProcessGuardBlockedWhileOriginalWindowWasOpen": true,
+      "applyAndRestoreUsedADisposableCopyProbe": true,
+      "changedArchiveEntries": ["dist/preload.js"],
+      "repeatedApplyChangedEntries": 0,
+      "restoredArchiveMatchesOriginalDigest": true,
+      "launcherMatchesOriginalDigestInAllPhases": true
+    },
+    "host": {
+      "patchedPreloadExecutedInTheOnboardingRenderer": true,
+      "restoredOnboardingRenderedWithoutTheCcaRuntime": true,
+      "originalWindowRetained": true,
+      "localTestListenersClosed": 2,
+      "disposableHostAndProfilesRemoved": true
+    },
+    "regression": {
+      "rustWorkspacePassed": 444,
+      "lockedDesktopPassed": 103,
+      "nodePassed": 40,
+      "frontendPassed": 122,
+      "frontendBuildPassed": true,
+      "chromiumDomSuitesPassed": 8,
+      "codexSidebarPointerPassed": true,
+      "strictClippyCommunityAndLockedPassed": true,
+      "windowsLocalPortalWebView2CasesPassed": 4,
+      "windowsDeepVerificationWebView2Passed": true,
+      "disposableWindowsCredentialStoreEntryRoundTripPassed": true,
+      "threeSandboxAclAndBridgeFailuresPassedInNativeWindows": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "bytes": 21820416,
+      "sha256": "dc2ec7125be440642af2e99e899dd698d11c48ae585d5c69234f1d8eca69e20c",
+      "embeddedAntigravity238AnchorVerified": true,
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0
+    },
+    "pending": "Fixed footer and in-client route switching, including verification after official sign-in."
+  },
+  "claudeNativeModeSwitch": {
+    "testedOn": "2026-12-05",
+    "platform": "Windows x64",
+    "appVersion": "18.35363.0",
+    "scope": "Stock Claude Desktop copy, isolated synthetic Gateway profile and loopback inference",
+    "forcedThirdPartyMode": {
+      "deploymentMode": "3p",
+      "nativeSignOutRelaunchedHost": true,
+      "welcomePageOfferedOnlyGateway": true,
+      "profileAndLibraryMetadataUnchanged": true
+    },
+    "modeChooser": {
+      "deploymentMode": "any",
+      "gatewayToOfficialRelaunchedHost": true,
+      "officialSignInPageDisplayed": true,
+      "officialOAuthCompleted": false,
+      "officialToSavedGatewayRelaunchedHost": true,
+      "savedGatewayWorkspaceRestored": true,
+      "profileAndLibraryMetadataUnchanged": true,
+      "nativeConnectionTest": "One-token completion via the saved synthetic static key"
+    },
+    "originalClaudeWindowPreserved": true,
+    "stockCopyLauncherAndArchivesUnchanged": true,
+    "isolatedHostJobActiveProcessesAfterNormalExit": 0,
+    "isolatedProfileRemoved": true,
+    "loopbackFixtureStopped": true,
+    "gatewayHistoryRetest": {
+      "testedOn": "2026-12-05",
+      "packageVersion": "18.35363.2.0",
+      "scope": "Verified stock Windows Store payload, disposable profile and synthetic loopback inference. CCA was not used during the session.",
+      "launcherAndArchivesMatchedStockBeforeAndAfter": true,
+      "nativeSignOutStartedNewHostProcess": true,
+      "savedGatewayAuthenticationSucceeded": true,
+      "gatewayProfileAndLibraryMetadataByteIdentical": true,
+      "sessionRecordAndAuditTranscriptByteIdentical": true,
+      "originalSessionReopenedFromRecents": true,
+      "sameSessionIdAndVisiblePromptAndReply": true,
+      "officialOAuthRoundTripVerified": false,
+      "originalClaudeWindowPreserved": true,
+      "systemProtocolAssociationPreserved": true,
+      "isolatedHostAndLoopbackFixtureStopped": true,
+      "isolatedProfileRemoved": true
+    },
+    "pending": "Same-window confirmed switching with recovery and preservation of an authenticated official account and its history. The tested native chooser relaunched the host."
+  },
+  "localPortalWebView2ProfileRelease": {
+    "testedOn": "2026-12-05",
+    "platform": "Windows x64",
+    "previousFailure": "The saved-provider flow had completed, but the temporary WebView2 directory was still present at the post-exit check under concurrent test load.",
+    "nativeReleaseEvent": "ICoreWebView2Environment5.BrowserProcessExited",
+    "waitDeadlineSeconds": 10,
+    "timeoutPreservesUnreleasedProfile": true,
+    "realWebView2": {
+      "caseNames": ["status", "cancel", "official", "saved"],
+      "standaloneCasesPassed": 4,
+      "concurrentCasesPassed": [4, 4],
+      "allTemporaryProfilesRemoved": true,
+      "releaseOrCleanupWarnings": 0
+    },
+    "regression": {
+      "rustWorkspacePassed": 439,
+      "lockedDesktopPassed": 117,
+      "browserReleaseStateTestsPassed": 2,
+      "nodePassed": 30,
+      "frontendPassed": 121,
+      "chromiumDomSuitesPassed": 8,
+      "strictClippyCommunityAndLockedWorkspacePassed": true,
+      "frontendProductionBuildPassed": true,
+      "windowsCredentialStoreDisposableRoundTripPassed": true,
+      "exportedCodexSidebarPointerPassed": true,
+      "windowsDeepVerificationWebView2Passed": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "sourceScope": "Integrated Windows working tree with the synthetic three-client acceptance flavor",
+      "bytes": 21782528,
+      "sha256": "d6cd1c5a198d63114eafe2db943ca7bc303a95749f278620dbc0a9232180ab8a",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "codexReviewCancellationPreservedThreeTargetFiles": true,
+      "ideVsixMatchesPreviouslyAcceptedBytes": true
+    }
+  },
+  "newApiQuotaAdapter": {
+    "testedOn": "2026-12-05",
+    "upstream": {
+      "project": "QuantumNous/new-api",
+      "version": "v1.0.0-rc.52",
+      "commit": "04dfcbb7128982d78b63a2ecb15f6d20c7305f44",
+      "scope": "Unmodified upstream model-list and token-usage handlers served on loopback with synthetic SQLite accounts and disposable keys",
+      "modelListAndTokenUsageHttpResults": {
+        "walletPermissionEnabled": [200, 200],
+        "legacyTokenWithoutWalletPermission": [200, 200],
+        "unlimitedTokenWithWalletPermission": [200, 200],
+        "exhaustedToken": [401, 200],
+        "expiredToken": [401, 200],
+        "disabledToken": [401, 401],
+        "unknownToken": [401, 401]
+      }
+    },
+    "codexAccountReader": {
+      "upstreamCasesReplayedThroughProductionTlsPath": 7,
+      "testAmounts": { "walletCny": 8.85, "keyBudgetUsd": 4.0 },
+      "walletPermissionRequired": true,
+      "confirmedInvalidRequiresTwoSameOriginRejections": true,
+      "crossOriginConfirmationDidNotTransmitRejectedModelKey": true,
+      "hiddenSnapshotsOmittedAmounts": true,
+      "publicFlavorExcludedPrivateQuotaContract": true
+    },
+    "regression": {
+      "rustWorkspacePassed": 440,
+      "lockedDesktopPassed": 118,
+      "nodePassed": 32,
+      "frontendPassed": 121,
+      "chromiumDomSuitesPassed": 8,
+      "isolatedLocalPortalWebView2CasesPassed": 4,
+      "frontendProductionBuildPassed": true,
+      "strictClippyCommunityAndLockedWorkspacePassed": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "sourceScope": "Integrated working tree under the synthetic three-client acceptance flavor",
+      "bytes": 21804032,
+      "sha256": "9903a7675e741473f4504baffe55839ebd50b2d7dd52f509164d6d7508cd17a1",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "codexReviewCancellationPreservedThreeTargetFiles": true,
+      "ideVsixMatchesPreviouslyAcceptedBytes": true
+    },
+    "pending": "Actual provider account authorization and wallet evidence inside the isolated real Codex Desktop host"
+  },
+  "sub2ApiUsageAdapter": {
+    "testedOn": "2026-12-05",
+    "upstream": {
+      "project": "Wei-Shaw/sub2api",
+      "version": "v0.2.27",
+      "releaseArchiveSha256": "c603490429b48fdff7e0ac8e1fe95f30f29a37c222624a26170eb827f058c0a8",
+      "scope": "Stock Linux release with PostgreSQL 18 and Redis 8 on isolated loopback. All accounts, balances and keys were synthetic. No inference requests were made.",
+      "modelListAndUsageHttpResults": {
+        "wallet": [200, 200],
+        "emptyWallet": [403, 200],
+        "keyQuota": [200, 200],
+        "exhaustedKeyQuota": [429, 200],
+        "expiredKey": [403, 200],
+        "disabledKey": [401, 401],
+        "rateWindowOnly": [200, 200],
+        "subscription": [200, 200],
+        "exhaustedSubscription": [200, 200],
+        "missingSubscription": [403, 200],
+        "unknownKey": [401, 401]
+      }
+    },
+    "codexAccountReader": {
+      "upstreamCasesReplayedThroughProductionTlsPath": 11,
+      "emptyWalletAndExhaustedKeyReportedZeroWithKeyStillUnverified": true,
+      "expiredAndDisabledKeysDidNotTriggerUsageRequests": true,
+      "billingRefusalsDidNotSendTheKeyToASeparateOrigin": true,
+      "uncorrelatedStatusCodesDidNotTriggerUsageRequests": true,
+      "maskedReconnectSnapshotsOmittedAmounts": true
+    },
+    "regression": {
+      "rustWorkspacePassed": 441,
+      "lockedDesktopPassed": 119,
+      "nodePassed": 34,
+      "frontendPassed": 121,
+      "chromiumDomSuitesPassed": 8,
+      "exportedCodexSidebarPointerCasesPassed": 7,
+      "frontendProductionBuildPassed": true,
+      "strictClippyCommunityAndLockedPassed": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "sourceScope": "Current working tree under the synthetic three-client acceptance flavor",
+      "bytes": 21804032,
+      "sha256": "83c997d41f3a3a7d186e83afa5d0741da2bdb3e9908ca19a9476b01fe1777d4f",
+      "billingRefusalLogicPresentInEmbeddedCodexRuntime": true,
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "codexReviewCancellationPreservedThreeTargetFiles": true
+    },
+    "pending": "Actual provider account authorization and wallet evidence inside the isolated real Codex Desktop host"
+  },
+  "standardGatewayLiveAccountReader": {
+    "testedOn": "2026-12-05",
+    "scope": "The current Codex account reader ran in its existing IPC test harness. The test origin uses TLS with an isolated fixture certificate and a pinned loopback socket. The proxy passed through fresh upstream HTTP status, MIME type and response body. All tested accounts and keys were synthetic.",
+    "sub2Api": {
+      "upstream": "Wei-Shaw/sub2api",
+      "releaseArchiveSha256": "c603490429b48fdff7e0ac8e1fe95f30f29a37c222624a26170eb827f058c0a8",
+      "setup": "Stock Linux executable, PostgreSQL 18 and Redis 8 in a disposable network namespace",
+      "proof": {
+        "gateway": "sub2api",
+        "version": "v0.2.27",
+        "tlsReaderFromCurrentWorktree": true,
+        "upstreamResponsesReplayed": false,
+        "productionTlsCertificateVerification": true,
+        "gatewayNetwork": "loopback inside a disposable network namespace",
+        "inferenceRequests": 0,
+        "syntheticKeysReturnedToRenderer": 0,
+        "verifiedWalletAmount": 8.85,
+        "walletCurrency": "USD",
+        "firstAndReconnectedResponsesMasked": true,
+        "staleAmountClearedOnBalanceTransportFailure": true,
+        "independentModelValidationSurvivedBalanceTransportFailure": true,
+        "modelValidationRepeatedAfterReconnect": true,
+        "balanceClearedAndIndependentlyVerifiedAfterKeyChange": true,
+        "scenarios": [
+          {
+            "scenario": "wallet",
+            "modelStatus": 200,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "valid",
+            "adapterBalanceShown": true
+          },
+          {
+            "scenario": "empty-wallet",
+            "modelStatus": 403,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "unknown",
+            "adapterBalanceShown": true
+          },
+          {
+            "scenario": "quota",
+            "modelStatus": 200,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "valid",
+            "adapterBalanceShown": true
+          },
+          {
+            "scenario": "exhausted-key",
+            "modelStatus": 429,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "unknown",
+            "adapterBalanceShown": true
+          },
+          {
+            "scenario": "expired-key",
+            "modelStatus": 403,
+            "balanceStatus": null,
+            "adapterKeyStatus": "invalid",
+            "adapterBalanceShown": false
+          },
+          {
+            "scenario": "disabled-key",
+            "modelStatus": 401,
+            "balanceStatus": null,
+            "adapterKeyStatus": "invalid",
+            "adapterBalanceShown": false
+          },
+          {
+            "scenario": "rate-window-only",
+            "modelStatus": 200,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "valid",
+            "adapterBalanceShown": false
+          },
+          {
+            "scenario": "subscription",
+            "modelStatus": 200,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "valid",
+            "adapterBalanceShown": true
+          },
+          {
+            "scenario": "exhausted-subscription",
+            "modelStatus": 200,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "valid",
+            "adapterBalanceShown": true
+          },
+          {
+            "scenario": "missing-subscription",
+            "modelStatus": 403,
+            "balanceStatus": null,
+            "adapterKeyStatus": "unknown",
+            "adapterBalanceShown": false
+          },
+          {
+            "scenario": "missing-key",
+            "modelStatus": 401,
+            "balanceStatus": null,
+            "adapterKeyStatus": "invalid",
+            "adapterBalanceShown": false
+          }
+        ],
+        "upstreamReads": 28
+      }
+    },
+    "newApi": {
+      "upstream": "QuantumNous/new-api",
+      "revision": "04dfcbb7128982d78b63a2ecb15f6d20c7305f44",
+      "setup": "Unmodified model-list, token-authentication and read-only quota handlers with a temporary SQLite database on Windows loopback",
+      "results": {
+        "gateway": "new-api",
+        "version": "v1.0.0-rc.52",
+        "tlsReaderFromCurrentWorktree": true,
+        "upstreamResponsesReplayed": false,
+        "productionTlsCertificateVerification": true,
+        "gatewayNetwork": "Windows loopback in a disposable test process",
+        "inferenceRequests": 0,
+        "syntheticKeysReturnedToRenderer": 0,
+        "verifiedWalletAmount": 8.85,
+        "walletCurrency": "CNY",
+        "firstAndReconnectedResponsesMasked": true,
+        "staleAmountClearedOnBalanceTransportFailure": true,
+        "independentModelValidationSurvivedBalanceTransportFailure": true,
+        "modelValidationRepeatedAfterReconnect": true,
+        "balanceClearedAndIndependentlyVerifiedAfterKeyChange": true,
+        "scenarios": [
+          {
+            "scenario": "wallet",
+            "modelStatus": 200,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "valid",
+            "adapterBalanceShown": true
+          },
+          {
+            "scenario": "legacy-token",
+            "modelStatus": 200,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "valid",
+            "adapterBalanceShown": false
+          },
+          {
+            "scenario": "unlimited-with-wallet",
+            "modelStatus": 200,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "valid",
+            "adapterBalanceShown": true
+          },
+          {
+            "scenario": "exhausted",
+            "modelStatus": 401,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "unknown",
+            "adapterBalanceShown": false
+          },
+          {
+            "scenario": "expired",
+            "modelStatus": 401,
+            "balanceStatus": 200,
+            "adapterKeyStatus": "unknown",
+            "adapterBalanceShown": false
+          },
+          {
+            "scenario": "disabled",
+            "modelStatus": 401,
+            "balanceStatus": 401,
+            "adapterKeyStatus": "invalid",
+            "adapterBalanceShown": false
+          },
+          {
+            "scenario": "missing",
+            "modelStatus": 401,
+            "balanceStatus": 401,
+            "adapterKeyStatus": "invalid",
+            "adapterBalanceShown": false
+          }
+        ],
+        "upstreamReads": 24
+      }
+    },
+    "httpsReaderRegressionTestsPassed": 21,
+    "manualAcceptanceExeSha256": "18b2e4abfb51fed605fe60be152025d2867f489cf14923d93acf3de8e204c313",
+    "deployedProviderAcceptance": "Deployed account-wallet authorization and real balance evidence remain open. Derouter Client Key quotas and Account Key balances have distinct credentials and endpoints."
+  },
+  "codexLiveModelKeyVerification": {
+    "testedOn": "2026-12-05",
+    "scope": "Windows Codex account reader with an isolated App Server fixture and live HTTPS to an OpenAI-compatible gateway. The gateway documents its model list as read-only and free of quota charges.",
+    "method": "GET /v1/models",
+    "httpStatusWithoutKey": 401,
+    "httpStatusWithKey": 200,
+    "modelsReturned": 9,
+    "systemDnsResult": "The local proxy returned an address in 198.18.0.0/15. The reader rejected the address before issuing the request.",
+    "publicDnsRetest": {
+      "transport": "Live HTTPS to the documented hostname with the public DNS answer supplied to the isolated reader. Address validation and TLS verification remained enabled.",
+      "httpStatuses": [200, 200],
+      "initialKeyStatus": "valid",
+      "disconnectedMode": "unavailable",
+      "reconnectedKeyStatus": "valid",
+      "privacyEnabledOnInitialReadAndReconnect": true,
+      "credentialReturnedInIpc": false
+    },
+    "accountAvailableBalance": "Pending a documented read-only balance contract. The model list returned no balance fields.",
+    "balanceContractRetest": {
+      "testedOn": "2026-12-06",
+      "scope": "Direct read-only HTTPS requests to the deployed gateway with a fresh model key and redirects disabled, outside the host",
+      "unauthenticatedModelListStatus": 401,
+      "invalidModelKeyListStatus": 401,
+      "negativeModelListErrorType": "new_api_error",
+      "negativeModelListHasTypedCredentialCode": false,
+      "authenticatedModelListStatus": 200,
+      "modelsReturned": 9,
+      "legacySubscriptionStatus": 200,
+      "legacySubscriptionLimitFields": 100000000,
+      "legacySubscriptionInterpretation": "The response supplies subscription limits matching the upstream unlimited-token sentinel. The account wallet and CNY amount remain unverified.",
+      "legacyUsageStatus": 200,
+      "legacyReportedTotalUsage": 0,
+      "legacyAvailableBalanceFieldPresent": false,
+      "upstreamBillingImplementation": "https://raw.githubusercontent.com/QuantumNous/new-api/v1.0.0-rc.49/controller/billing.go",
+      "standardTokenUsageStatus": 404,
+      "inferenceRequestsMade": 0,
+      "standardTokenUsageReference": "https://docs.newapi.ai/en/docs/api/management/token-management/usage-token-get",
+      "accountReaderRetest": {
+        "unsuffixedTokenUsageStatus": 404,
+        "suffixedTokenUsageStatus": 404,
+        "accountReaderTransport": "Isolated App Server fixture, live HTTPS to the verified public DNS answer",
+        "modelProbeStatuses": [200, 200],
+        "initialKeyStatus": "valid",
+        "disconnectedMode": "unavailable",
+        "reconnectedKeyStatus": "valid",
+        "initialAndReconnectedPrivacyEnabled": true,
+        "balanceReturnedInIpc": false,
+        "credentialReturnedInIpc": false
+      },
+      "acceptance": "Independent key verification passed. The L2 account balance contract remains pending. The deployed flavor remains eligible for L1 with standalone key verification."
+    }
+  },
+  "codexNativeWebActions": {
+    "testedOn": "2026-12-05",
+    "host": "Codex Desktop Windows Store payload 26.1123.13983.0",
+    "scope": "Stock-derived portable copy, separate synthetic profile and loopback transport. The CCA manager did not run in that profile.",
+    "l1WebControlPresentWithoutAnyProviderRequest": true,
+    "disconnectedQueryKeptHomepageHidden": true,
+    "confirmedInvalidKeyMadeHomepageVisible": true,
+    "existingHomepageClickAfterKeyRecoveryRanFreshIndependentModelProbeAndWasDenied": true,
+    "recoveredPanelKeptHomepageHidden": true,
+    "l1AndHomepageDestinationsAbsentFromRenderer": true,
+    "syntheticKeyAbsentFromRenderer": true,
+    "enablingPrivacyClearedTheDisplayedAmountWithoutAnotherProviderRequest": true,
+    "coldRestart": {
+      "panelStayedInOriginalWindow": true,
+      "maskedFramesSampledBeforeIntentionalReveal": 1857,
+      "amountMutationsWhileMasked": 0,
+      "framesShowingAmountWhileMasked": 0,
+      "settledJobProcessCountBefore": 106,
+      "settledJobProcessCountAfter": 106
+    },
+    "copiedProfileFirstRuns": {
+      "processIncrements": [
+        2,
+        1
+      ],
+      "sourceIdentified": false
+    },
+    "regression": {
+      "rustWorkspacePassed": 442,
+      "lockedDesktopPassed": 119,
+      "nodePassed": 37,
+      "frontendPassed": 121,
+      "chromiumDomSuitesPassed": 8,
+      "exportedCodexSidebarPointerCasesPassed": 7,
+      "frontendProductionBuildPassed": true,
+      "strictClippyCommunityAndLockedPassed": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "bytes": 21817856,
+      "sha256": "4ed481834bc5bcee380fbf4d705f8475a2d296a289ef796dd5c25a7ee7328807",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "codexReviewCancellationPreservedThreeTargetFiles": true
+    }
+  },
+  "codexValidationOnly": {
+    "testedOn": "2026-12-05",
+    "host": "Codex Desktop Windows Store payload 26.1123.13983.0",
+    "scope": "Isolated stock-derived Windows portable host with the balance probe omitted, a synthetic profile and loopback HTTPS. The CCA manager did not run in that profile.",
+    "hostApplicationArchiveSha256": "2ced68839611610fc6c67a74bc8a6bde0000072538a5273a5828364bbc338f0d",
+    "independentModelGetRequests": 8,
+    "balanceProbeRequests": 0,
+    "mountProviderRequests": 0,
+    "privacyOffDisplayedAmount": false,
+    "networkFailureAndAmbiguousRejectionsKeptHomepageHidden": true,
+    "typedInvalidKeyExposedHomepage": true,
+    "recoveredKeyRevokedOldHomepageAfterIndependentRecheck": true,
+    "reconnectRestoredVerifiedKeyState": true,
+    "syntheticKeyAndWebsiteDestinationsAbsentFromRenderer": true,
+    "coldRestart": {
+      "panelStayedInOriginalWindow": true,
+      "maskedFramesSampled": 9803,
+      "amountMutationsWhileMasked": 0,
+      "framesShowingAmountWhileMasked": 0,
+      "settledJobProcessCountBefore": 87,
+      "settledJobProcessCountAfter": 87
+    },
+    "earlierDraftRuns": {
+      "firstCopiedProfileProcessIncrementInFinalSample": 1,
+      "sourceIdentified": false,
+      "repeatedColdStartJobProcessCountBefore": 96,
+      "repeatedColdStartJobProcessCountAfter": 96
+    },
+    "gatewayResponseReplay": {
+      "sub2ApiV027ValidationOnlyCases": 11,
+      "sub2ApiV027ReadOnlyUsageCases": 11,
+      "newApiV100Rc52ReadOnlyUsageCases": 7
+    },
+    "packagedValidationOnlyPreview": {
+      "sha256": "931c4409c777a874364a88aab290d561b0b4d3ac131680cf7873231826900689",
+      "realWebView2InstallPreviewAndCancellation": true,
+      "systemProcessGuardBlockedConfirmationWhileStoreCodexWasRunning": true,
+      "sameThreeFilesAfterBlockedConfirmation": true
+    },
+    "isolatedRegisteredIpc": {
+      "source": "Pinned registered Windows Store package, copied and registered through the application coordinator",
+      "processProbeScopedToTheIsolatedTestPaths": true,
+      "runningTestCopyBlockedConfirmation": true,
+      "changedWebviewArchiveBlockedConfirmation": true,
+      "installationCommittedThroughProductionIpcAndWal": true,
+      "compiledSidebarBalancePolicyOmitted": true,
+      "independentValidationProbePresent": true,
+      "installedApplicationArchiveSha256": "689df92e26277452839ab8301510883b18b00e8ae8b593c612f40ed16d0945ce",
+      "removalCommittedThroughProductionIpcAndWal": true,
+      "threeFileDigestsAndSyntheticConfigAndHistoryMatchedOriginals": true
+    },
+    "regression": {
+      "rustWorkspacePassed": 445,
+      "lockedDesktopPassed": 120,
+      "nodePassed": 40,
+      "frontendPassed": 121,
+      "chromiumDomSuitesPassed": 8,
+      "exportedCodexSidebarPointerCasesPassed": 7,
+      "frontendProductionBuildPassed": true,
+      "strictClippyCommunityAndLockedPassed": true,
+      "ubuntuWslVerifierPassed": 26,
+      "ubuntuWslVerifierStrictClippyPassed": true,
+      "freshKeyStatusRevokedStaleHomepageAndBalanceAcrossTwoFixtureWindows": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "bytes": 21819904,
+      "sha256": "993e52d169fbd0868eb24e000ddc2054924cb295b66a7a4c6e83e8e669eafa1a",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "codexReviewCancellationPreservedThreeTargetFiles": true
+    }
+  },
+  "antigravityLinuxInstallerWindowsRegression": {
+    "testedOn": "2026-12-05",
+    "rustWorkspacePassed": 445,
+    "lockedDesktopPassed": 120,
+    "finalCodexAndAntigravityAdapterUnitTestsPassed": 34,
+    "communityAndLockedStrictClippyPassed": true,
+    "nodePassed": 40,
+    "frontendPassed": 122,
+    "frontendProductionBuildPassed": true,
+    "chromiumAntigravityDomSuitesPassed": 8,
+    "exportedCodexPointerCasesPassed": 7,
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "bytes": 21819904,
+      "sha256": "603e20d2e3ac0cdc0416586ac99842e530a2d610ec1d86f9e55f1e720735f521",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "codexReviewCancellationPreservedThreeTargetFiles": true,
+      "antigravityPluginExportSha256": "fc99bc8bf1651ebcd37b757cfa0bb6625fe5dc2b11f322ea574697432c42d322"
+    }
+  },
+  "claude3pRegisteredOAuthExport": {
+    "testedOn": "2026-12-05",
+    "scope": "Registered public OAuth client configuration in the locked Claude 3P account connector export.",
+    "configurationTests": {
+      "rejectsMissingManagedEndpoint": true,
+      "rejectsPrivateOrUnapprovedIssuers": true,
+      "rejectsOAuthSecretsAndUnsupportedFields": true,
+      "preservesExactIssuerAndOptionalScope": true,
+      "legacyExportWithoutOAuthRetainsItsPreviousFields": true
+    },
+    "regression": {
+      "communityWorkspaceTestsPassed": 446,
+      "communityWorkspaceTestsIgnoredByDefault": 14,
+      "lockedDesktopTestsPassed": 122,
+      "lockedDesktopTestsIgnoredByDefault": 8,
+      "additionalLockedNativeWebView2TestsPassed": 6,
+      "additionalWindowsCredentialStoreTestsPassed": 1,
+      "nodeTestsPassed": 40,
+      "frontendTestsPassed": 123,
+      "frontendProductionBuildPassed": true,
+      "chromiumDomSuitesPassed": 8,
+      "codexExportedSidebarPointerCasesPassed": 7,
+      "strictCommunityWorkspaceClippyPassed": true,
+      "strictLockedDesktopClippyPassed": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "bytes": 21835776,
+      "sha256": "98c731e05f4f222c770fe8cba84432f0802a208cec80c5eb5f076fb103a0f384",
+      "exportsVerifiedInWebView2": 4,
+      "claudeExportContainsExactPublicOAuthConfiguration": true,
+      "webView2ExternalRequests": 0,
+      "previousExecutablePreserved": true
+    },
+    "nativeSyntheticHttpsEvidence": "linux-m3a-wslg.json#claudeDesktop3pRegisteredOAuth"
+  },
+  "claude3pOAuthConnectGuideRegression": {
+    "testedOn": "2026-12-05",
+    "scope": "Claude 3P public OAuth onboarding in the locked Windows build and exported connector instructions.",
+    "nativeOAuthTest": "linux-m3a-wslg.json#claudeDesktop3pRegisteredOAuth",
+    "supportedGuide": {
+      "stepAppearsOnlyWithRegisteredOAuth": true,
+      "checkedInBothRealWebView2AndActualExportedReadme": true,
+      "guidesToNativeConnectAndBrowserConsent": true
+    },
+    "regression": {
+      "communityWorkspaceTestsPassed": 446,
+      "communityWorkspaceTestsIgnoredByDefault": 14,
+      "lockedDesktopTestsPassed": 122,
+      "lockedDesktopTestsIgnoredByDefault": 8,
+      "additionalLockedNativeWebView2TestsPassed": 6,
+      "additionalWindowsCredentialStoreTestsPassed": 1,
+      "exportedCodexPointerSuitesPassed": 1,
+      "chromiumDomSuitesPassed": 8,
+      "nodeTestsPassed": 40,
+      "frontendTestsPassed": 123,
+      "frontendProductionBuildPassed": true,
+      "strictCommunityWorkspaceClippyPassed": true,
+      "strictLockedDesktopClippyPassed": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "bytes": 21835776,
+      "sha256": "18b2e4abfb51fed605fe60be152025d2867f489cf14923d93acf3de8e204c313",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "previousExecutablePreserved": true,
+      "previousSha256": "98c731e05f4f222c770fe8cba84432f0802a208cec80c5eb5f076fb103a0f384"
+    }
+  },
+  "antigravityCollapsedPanelPrivacy": {
+    "testedOn": "2026-12-05",
+    "scope": "Privacy when the Antigravity account connector's iframe stays mounted during a panel collapse",
+    "chromium": {
+      "browser": "Google Chrome 158.0.8127.88 on Windows",
+      "previousHelperKeptAmountInFullyClippedPanel": true,
+      "fullyClippedPanelClearedWhileDocumentStayedVisible": true,
+      "zeroWidthAndZeroHeightViewportsCleared": true,
+      "pendingRevealDiscardedOnEachReopen": true,
+      "suitesPassed": 9
+    },
+    "nativeAppPreflight": {
+      "version": "2.38.0",
+      "disposableProfileDiscoveredSyntheticConnectorTools": true,
+      "accountReads": 0,
+      "panelSessionRetest": "The first attempt stopped at onboarding after automation lost the isolated foreground window. See nativeAppRecheck for the completed follow-up.",
+      "originalAppWindowPreserved": true,
+      "syntheticFixtureStoppedAndDisposableProfileRemoved": true
+    },
+    "nativeAppRecheck": {
+      "testedOn": "2026-12-05",
+      "version": "2.38.0",
+      "stockAppAsarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+      "executableSha256": "4a370b0cafbad553b0f1f5fcf7bfe3a937c7baa14f31ff3aab3d9e3964009dd4",
+      "exportedZipSha256": "29fc77e488d291aa085085e86d8e313127358c5527b8c014e70ff41ef3769324",
+      "protocolAndVisibilityReferencesUsedFromActualZip": true,
+      "rendererAccessibilityEnabledInDisposableHost": true,
+      "transport": "Stateful loopback MCP with synthetic account data",
+      "entry": "Antigravity App More actions → Plugins → right side panel",
+      "firstReadMaskedInUiAndReply": true,
+      "steadyRefresh": {
+        "maskedRoundTrips": 3,
+        "privateRepliesWithAmount": 0,
+        "hostCumulativeProcesses": [27, 27],
+        "ccaProcesses": [0, 0]
+      },
+      "retainedPanel": {
+        "displayedSyntheticAmountOnExplicitReveal": true,
+        "fullTabCloseAndReopenFirstReadMasked": true,
+        "toggleSidePanelClearedVisibleAmount": true,
+        "resourceLoadsBeforeAndAfterDelayedReveal": [2, 2],
+        "lateAmountReplyReachedExistingPanel": true,
+        "lateAmountRepliesIgnored": 1,
+        "balanceFlashFramesThroughRecovery": 0,
+        "hiddenFrameSamplesThroughRecovery": 17880
+      },
+      "disconnectReconnect": {
+        "disconnectedWithPriorAmountVisible": true,
+        "balanceClearedAndKeyUnverified": true,
+        "reconnectedKeyValidAndAmountMasked": true,
+        "recoveryReplyContainedAmount": false,
+        "hostCumulativeProcesses": [28, 28]
+      },
+      "coldStart": {
+        "sameDisposableProfile": true,
+        "warmProcessCountBeforeRestart": 0,
+        "restoredPanelAndQueryAutomatically": true,
+        "newMcpSessionEstablished": true,
+        "pluginReenableNeeded": false,
+        "firstReadRequestedAmount": false,
+        "firstReplyContainedAmount": false,
+        "keyStatusValid": true,
+        "hiddenFrameSamples": 26310,
+        "balanceFlashFrames": 0,
+        "ccaProcesses": 0,
+        "manualRefreshRequests": 0,
+        "manualRefreshStatus": "Additional refresh clicks were unavailable because the automation could not obtain input geometry for the cold window.",
+        "postStartupHostCumulativeProcesses": [26, 27]
+      },
+      "nativePluginMenuActions": ["Hide", "Move Up", "Move Down"],
+      "privacyRegressionTestsPassed": 10,
+      "loopbackServiceAndTestHostJobsStopped": true,
+      "disposableProfileRemoved": true,
+      "originalAntigravityAndClaudeWindowsPreserved": true
+    },
+    "regression": {
+      "communityWorkspaceTestsPassed": 446,
+      "communityWorkspaceTestsIgnoredByDefault": 14,
+      "lockedDesktopTestsPassed": 122,
+      "lockedDesktopTestsIgnoredByDefault": 8,
+      "additionalLockedNativeWebView2TestsPassed": 6,
+      "additionalWindowsCredentialStoreTestsPassed": 1,
+      "exportedCodexPointerSuitesPassed": 1,
+      "nodeTestsPassed": 40,
+      "frontendTestsPassed": 123,
+      "frontendProductionBuildPassed": true,
+      "strictCommunityWorkspaceClippyPassed": true,
+      "strictLockedDesktopClippyPassed": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "bytes": 21835776,
+      "sha256": "4a370b0cafbad553b0f1f5fcf7bfe3a937c7baa14f31ff3aab3d9e3964009dd4",
+      "exportsVerifiedInWebView2": 4,
+      "antigravityVisibilityHelperMatchedCurrentSource": true,
+      "webView2ExternalRequests": 0,
+      "previousExecutablePreserved": true,
+      "previousSha256": "18b2e4abfb51fed605fe60be152025d2867f489cf14923d93acf3de8e204c313"
+    }
+  },
+  "antigravityProviderKeyQuota": {
+    "testedOn": "2026-12-05",
+    "host": "Antigravity App 2.38.0, Windows x64 stock payload in a disposable profile",
+    "exportedZipSha256": "29fc77e488d291aa085085e86d8e313127358c5527b8c014e70ff41ef3769324",
+    "scope": "Exported visibility and private-response references. An authorized loopback connector made read-only TLS requests to a deployed gateway for model validation and USD client-key quota. CCA was not started in the test profile.",
+    "modelAndKeyQuotaReturnedVerifiedHttps200": true,
+    "unauthenticatedConnectorReturned401": true,
+    "firstReadRequestedAmount": false,
+    "explicitRevealDisplayedRealKeyQuota": true,
+    "quotaUnavailableClearedAmountAndKeptIndependentKeyStatus": true,
+    "simulatedProviderOutageReturnedUnverifiedAndClearedAmount": true,
+    "recoveryRevalidatedKeyWithoutRequestingAmount": true,
+    "globalPanel": {
+      "maskedRefreshes": 3,
+      "hostCumulativeProcessesDuringMaskedRefreshes": [27, 27],
+      "maskedFrameSamples": 12300,
+      "amountFlashFrames": 0,
+      "unidentifiedProcessStartedBeforeFirstRevealRpc": true,
+      "coldBootNegotiatedAccountUiCapability": false,
+      "coldBootRestoredAccountPanel": false
+    },
+    "rightPanel": {
+      "hostCumulativeProcessesDuringExplicitReveal": [26, 26],
+      "firstColdBootRestoredPanelResource": true,
+      "firstColdBootNegotiatedAccountUiCapability": false,
+      "firstColdBootAccountReadsIncludingManualRefresh": 0,
+      "firstColdBootRemainedMasked": true,
+      "normalReopenWithoutPluginOrConnectorChangesRestoredAccountUiCapability": true,
+      "normalReopenAutomaticallyRevalidatedKey": true,
+      "normalReopenFirstRequestAndReplyOmittedAmount": true,
+      "normalReopenMaskedRefreshes": 3,
+      "normalReopenHostCumulativeProcessesDuringRefreshes": [26, 26],
+      "normalReopenMaskedFrameSamples": 9420,
+      "normalReopenAmountFlashFrames": 0
+    },
+    "credentialScan": { "files": 18, "matches": 0 },
+    "cleanup": {
+      "disposableJobsExited": 5,
+      "loopbackConnectorStopped": true,
+      "disposableProfileAndConnectorConfigurationRemoved": true,
+      "originalAntigravityAndClaudeWindowsPreserved": true,
+      "stockHostReRegisteredAntigravityProtocolDuringTest": true,
+      "antigravityProtocolRestoredToVerifiedInstalledExecutable": true,
+      "ccaProtocolUnchangedDuringRestoration": true
+    },
+    "pending": [
+      "Reliable first cold-start query recovery",
+      "Provider-hosted HTTPS connector and production account authorization",
+      "Account wallet balance",
+      "Fixed bottom entry, in-host switching and cross-platform host verification"
+    ]
+  },
+  "antigravityAppSessionLifecycle": {
+    "testedOn": "2026-12-05",
+    "host": "Windows Antigravity App 2.38.0 using the installed stock executable with two disposable profiles",
+    "scope": "A synthetic localhost MCP account connector with independent authentication, the actual exported private-response reference, and Streamable HTTP sessions",
+    "firstColdBootMissingExtensions": {
+      "standardMcpAppsExtension": false,
+      "antigravityUiExtension": false,
+      "toolsListAndPanelResourceLoaded": true,
+      "restoredPanelRemainedMasked": true,
+      "hostRefreshErrorCode": 7,
+      "accountReadsIncludingManualRefresh": 0,
+      "normalReopenRestoredBothExtensionsAndQuery": true
+    },
+    "sessionExpiryControl": {
+      "expiryTriggeredOnlyInTheSyntheticFixture": true,
+      "secondProfileFirstColdBootAdvertisedBothExtensions": true,
+      "conditionalExpiryDidNotTriggerInThatBoot": true,
+      "expiredAnEstablishedUiSessionOnResourceRead": true,
+      "status": 404,
+      "hostDisplayedResourceLoadError": true,
+      "observedSecondsBeforeReopen": 207,
+      "automaticReinitializations": 0,
+      "accountReadsBeforeReopen": 0,
+      "normalReopenRestoredBothExtensionsAndQuery": true,
+      "firstRestoredRequestAndReplyOmittedAmount": true,
+      "maskedFrameSamplesAfterReopen": 8430,
+      "amountFlashFramesAfterReopen": 0
+    },
+    "publishedRecovery": "Exit the App completely and reopen it. If the issue persists, disable and re-enable the installed plugin and reopen the panel.",
+    "authorizationAndPrivateMetadataRulesRetained": true,
+    "originalWindowsAndInstalledProtocolPreserved": true,
+    "disposableWindowsJobsExited": 9,
+    "regression": {
+      "communityWorkspaceTestsPassed": 446,
+      "communityWorkspaceTestsIgnoredByDefault": 14,
+      "lockedDesktopTestsPassed": 122,
+      "lockedDesktopTestsIgnoredByDefault": 8,
+      "additionalLockedNativeWebView2TestsPassed": 6,
+      "additionalWindowsCredentialStoreTestsPassed": 1,
+      "exportedCodexPointerSuitesPassed": 1,
+      "nodeTestsPassed": 40,
+      "frontendTestsPassed": 123,
+      "chromiumDomSuitesPassed": 9,
+      "frontendProductionBuildPassed": true,
+      "strictCommunityWorkspaceClippyPassed": true,
+      "strictLockedDesktopClippyPassed": true,
+      "editedRustFilesFormatCheckPassed": true
+    },
+    "manualAcceptanceExecutable": {
+      "fileName": "CCA-App-Manager-M3A-Acceptance.exe",
+      "platform": "Windows x64",
+      "signature": "unsigned local build",
+      "bytes": 21835776,
+      "sha256": "25f9b4ddbc28710ed17625406b44a15d2e3c10e0ec663a10c158289c5105c6a7",
+      "previousSha256": "4a370b0cafbad553b0f1f5fcf7bfe3a937c7baa14f31ff3aab3d9e3964009dd4",
+      "exportsVerifiedInWebView2": 4,
+      "webView2ExternalRequests": 0,
+      "antigravityZipSha256": "907be16126ec1b6210577044b6ae1f0f325fe03aa75e68eb9d87c9be249879d2",
+      "claudeExportPublicOAuthFieldsVerified": true,
+      "existingProtocolsPreserved": true
+    },
+    "pending": "Reliable first cold-start recovery on the pinned host and production provider connector verification"
+  },
+  "antigravityAppMcpVersionNegotiation": {
+    "testedOn": "2026-12-06",
+    "platform": "Windows x64",
+    "appVersion": "2.38.0",
+    "officialAppAsarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+    "scope": "Unmodified installed App on non-input Windows desktops with disposable profiles and dedicated authenticated synthetic loopback connectors.",
+    "accountResponseReferenceSha256": "f61f2be53803430630081965a04cffa88df3cd0489945e7405c22b7266b3159d",
+    "negotiation": {
+      "modernVersion": "2026-07-28",
+      "firstRequestMethod": "server/discover",
+      "initialDiscoveryAdvertisedBothUiExtensions": true,
+      "legacyFallbackVersion": "2025-11-25",
+      "legacyFallbackUsedInitializeAndMcpSessionId": true,
+      "modernAccountReadsCarriedBothUiExtensionsOnEachRequest": true,
+      "modernCallsOmittedSessionId": true
+    },
+    "coldRestart": {
+      "originalViewerHadSyntheticAmountVisibleBeforeEachCompleteExit": true,
+      "legacySession": {
+        "starts": 3,
+        "automaticMaskedQueries": 3,
+        "firstSnapshotObservedMs": [
+          5841,
+          5595,
+          5639
+        ],
+        "stableRefreshes": 9.0,
+        "observedMaskedFrames": 1472.0,
+        "amountFlashFrames": 0
+      },
+      "modernPerRequest": {
+        "starts": 3,
+        "automaticMaskedQueries": 3,
+        "firstSnapshotObservedMs": [
+          5843,
+          5611,
+          5601
+        ],
+        "stableRefreshes": 9.0,
+        "observedMaskedFrames": 1473.0,
+        "amountFlashFrames": 0
+      },
+      "cumulativeHostProcessesDuringAllRefreshIntervals": [
+        26,
+        26
+      ]
+    },
+    "connectorProcessRestart": {
+      "oldProviderProcessesExitedAndLoopbackListenersClosed": true,
+      "sameHostWindowAndPanelFrameInBothArms": true,
+      "restartedConnectorUsedSameEndpointAndSyntheticAuthorization": true,
+      "disconnectedRefreshClearedAmountAndMarkedKeyUnverified": true,
+      "legacySession": {
+        "resumedOnRefresh": false,
+        "newInitializationsObserved": 0,
+        "oldSessionHttpStatus": 404
+      },
+      "modernPerRequest": {
+        "firstRequestAndReplyMasked": true,
+        "resumedOnRefresh": true,
+        "cumulativeHostProcesses": [
+          26,
+          26
+        ],
+        "amountBearingReplies": 0,
+        "stableMaskedRefreshes": 3
+      }
+    },
+    "syntheticTransportAuthorizationAndProjection": {
+      "unauthorizedRejected": true,
+      "missingCurrentCapabilitiesRejected": true,
+      "missingUiAfterDiscoveryAndAfterReadableRequestDidNotReadAccount": true,
+      "separateLegacySessionWithoutUiDidNotReadAccount": true,
+      "validReads": 2,
+      "publicContentOmittedAmount": true
+    },
+    "cleanup": {
+      "originalWindowsAndInstalledProtocolPreserved": true,
+      "disposableTreesRemoved": 10,
+      "testProcessesClosed": true
+    },
+    "dynamicToolCatalogue": {
+      "initialToolListedWithoutUiDescriptor": true,
+      "hostAdvertisedBothUiExtensionsBeforeAndAfter": true,
+      "nativeSubscriptionMethod": "subscriptions/listen",
+      "notification": "notifications/tools/list_changed",
+      "notificationsSent": 1,
+      "nativeRefetches": 1,
+      "entryAppearedInSameWindowWithoutInput": true,
+      "firstPanelQueryMasked": true,
+      "disposableTreesRemoved": 2
+    },
+    "windowsRegression": {
+      "communityWorkspace": {
+        "passed": 450.0,
+        "ignored": 14.0
+      },
+      "lockedDesktop": {
+        "passed": 122.0,
+        "ignored": 8.0
+      },
+      "nodePassed": 40,
+      "frontendPassed": 123,
+      "chromiumDomScenariosPassed": 9,
+      "strictCommunityAndLockedClippyPassed": true
+    },
+    "acceptanceArtifact": {
+      "name": "CCA-App-Manager-M3A-Acceptance.exe",
+      "sha256": "bb77599ed7e55e51a7f30bb3023e7ab96b287c478a1b20dd924ac0e24fd6ab54",
+      "bytes": 21835264,
+      "platform": "Windows x64",
+      "signed": false,
+      "nativeWebView2Exports": 4,
+      "antigravityAppExportSha256": "2fa4594025734ccd3b75c7042fa8b5a7468529d5ac0651d509513410bdae1de3",
+      "legacyAndModernGuideTextVerifiedInAppExport": true,
+      "firstInstallAndServerRestartGuideRetained": true,
+      "verifiedCodexPointerScenarios": 7,
+      "nativeWebView2ExternalRequests": 0,
+      "originalManagerWindowsAndProtocolAssociationsPreserved": true,
+      "disposableNativeSmokeTreesRemoved": 2
+    },
+    "pending": "Production provider negotiation and recovery when the actual host omits UI extensions."
+  },
+  "antigravityAppFirstInstallDiscovery": {
+    "testedOn": "2026-12-06",
+    "platform": "Windows x64",
+    "appVersion": "2.38.0",
+    "launcherSha256": "a2cfe25aa124735d61eade534e78968863bb1608849c533ba51e673c28cd148b",
+    "asarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+    "scope": "Unmodified installed App on non-input Windows desktops. A current export's plugin metadata and account response reference were used with a synthetic authenticated loopback connector. The complete plugin directory was published atomically into disposable profiles.",
+    "preinstalledBeforeAppStart": {
+      "profiles": 3,
+      "automaticInitializationsWithBothUiExtensions": 3,
+      "firstPanelQueriesOmittedAmount": 3
+    },
+    "installedAfterAppWorkspaceWasVisible": {
+      "independentControlProfiles": 4,
+      "allVisibleInInstalledList": true,
+      "automaticInitializationsAfterPublicationAndOpeningNewConversation": 0,
+      "perServerRestartMenuAbsentBeforeFirstConnectionInProfiles": 2,
+      "maskedFirstPanelReadsAfterNormalAppReopen": 4
+    },
+    "sameWindowAfterPluginReenable": {
+      "profiles": 2,
+      "observedActions": [
+        "Open Installed and the account plugin",
+        "Disable",
+        "Enable",
+        "Open the account panel"
+      ],
+      "bothUiExtensionsAdvertisedAfterReenable": true,
+      "sameWindowsAndHostProcesses": true,
+      "firstReadsAndResponsesMasked": true,
+      "stableMaskedRefreshes": 6,
+      "cumulativeHostProcessesInEachRefreshWindow": [
+        26,
+        26
+      ],
+      "maskedFrames": 990,
+      "amountFlashFrames": 0,
+      "amountBearingResponses": 0
+    },
+    "cleanup": {
+      "originalWindowsPreserved": true,
+      "installedProtocolAndPayloadPreserved": true,
+      "activeTestProcesses": 0,
+      "disposableProfileTreesRemoved": 13
+    },
+    "windowsRegression": {
+      "communityWorkspace": {
+        "passed": 450.0,
+        "ignored": 14.0
+      },
+      "lockedDesktop": {
+        "passed": 122.0,
+        "ignored": 8.0
+      },
+      "nodePassed": 40,
+      "frontendPassed": 123,
+      "chromiumDomScenariosPassed": 9,
+      "strictCommunityAndLockedClippyPassed": true
+    },
+    "acceptanceArtifact": {
+      "path": "CCA-App-Manager-M3A-Acceptance.exe",
+      "sha256": "d4d8276c85e29b443473059c42db2ccc11f5ddfb76476cf6a8ad50f652743902",
+      "bytes": 21835264,
+      "architecture": "Windows x64",
+      "signed": false,
+      "actualWebView2Exports": 4,
+      "initialInstallRecoveryVerifiedInUiAndBothExportGuides": true,
+      "actualAntigravityAppExportSha256": "28ab95269f4b992467d2b20734ff7bd071bcd74750c75b9d1f1d17c9cd3e72ca",
+      "externalWebView2Requests": 0,
+      "codexCancellationKeptAllThreeFixtureFilesUnchanged": true,
+      "exportedCodexPointerScenariosPassed": 7,
+      "disposableWebView2ProfilesRemoved": true
+    },
+    "pending": "Recovery of an already initialized session that lacks UI extensions remains unverified."
+  },
+  "antigravityApp238ColdStartRepeat": {
+    "testedOn": "2026-12-06",
+    "platform": "Windows x64",
+    "appVersion": "2.38.0",
+    "launcherSha256": "a2cfe25aa124735d61eade534e78968863bb1608849c533ba51e673c28cd148b",
+    "asarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+    "appExportSha256": "411caa916503e16af258f0d125a5b48f22f3d6e1732610a84d13a705064d791d",
+    "rootAcceptanceExeSha256": "755e7784d8b7dd6a63176d1d3f3ff5221cfb22c540fa217df4bd2c0a02f87b6e",
+    "scope": "Installed stock App on non-input Windows desktops, disposable profiles, the exported account response reference and authenticated synthetic Streamable HTTP.",
+    "repeatedNormalExits": {
+      "profiles": 2,
+      "coldLaunchesPerProfile": 4,
+      "automaticMaskedQueries": 8,
+      "loopbackDevToolsAvailableForObservation": true,
+      "previousAppExitsReachedZeroProcesses": true,
+      "syntheticAmountWasVisibleBeforeEveryPreviousExit": true,
+      "everyFirstReadUsedNewSessionWithBothUiExtensions": true,
+      "firstSnapshotObservedMilliseconds": [
+        [5843, 5594, 5311, 5613],
+        [5596, 5336, 5866, 5622]
+      ],
+      "stableMaskedRefreshes": 24,
+      "hostCumulativeProcessesDuringEachThreeRefreshWindow": [26, 26],
+      "maskedFramesBeforeOptIn": 3761,
+      "amountFlashFramesBeforeOptIn": 0,
+      "amountBearingResponsesBeforeOptIn": 0
+    },
+    "coldLaunchesWithoutDebugPort": {
+      "successfulColdLaunches": 2,
+      "firstSnapshotObservedMilliseconds": [5588, 5353],
+      "previousAppExitsReachedZeroProcesses": true,
+      "syntheticAmountWasVisibleBeforeEachPreviousExit": true,
+      "firstSnapshotUsedNewUiSessionAndOmittedAmount": true,
+      "nativeAccessibilityVerifiedMaskedBalanceAndValidKey": true,
+      "debugPortMarkerPresent": false
+    },
+    "initialSetupMissingExtensions": {
+      "occurredBeforeAnyColdRestart": true,
+      "loopbackDevToolsEnabledDuringSetup": true,
+      "nativeMainPageAndRightPaneMenuVisible": true,
+      "standardMcpAppsExtensionPresent": false,
+      "antigravityUiExtensionPresent": false,
+      "accountEntryVisible": false,
+      "accountReads": 0,
+      "additionalFreshProfilesObserved": 6,
+      "additionalProfilesAdvertisedBothExtensions": 6,
+      "serverRestartWhileExtensionsMissingVerified": false
+    },
+    "cleanup": {
+      "originalWindowsPreserved": true,
+      "installedProtocolAndPayloadPreserved": true,
+      "activeTestJobProcesses": 0
+    },
+    "pending": "Consistent host capability negotiation and automatic recovery when a startup session lacks the UI extensions."
+  },
+  "antigravityBundledServerRestart": {
+    "testedOn": "2026-12-06",
+    "platform": "Windows x64",
+    "appVersion": "2.38.0",
+    "launcherSha256": "a2cfe25aa124735d61eade534e78968863bb1608849c533ba51e673c28cd148b",
+    "asarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+    "scope": "Installed stock App executable, two disposable user profiles on non-input desktops, and synthetic authenticated loopback servers packaged as a remote account plugin.",
+    "appExportSha256": "bb4e091e15aa6a14f960326d4930f09dcf45594e4f815f38b333af6a5f92d271",
+    "publicDoc": "https://antigravity.google/docs/mcp-apps/#iterating-on-local-plugins",
+    "fault": {
+      "establishedSessionAdvertisedBothUiExtensions": true,
+      "rightPaneResourceReadExpiredSession": true,
+      "status": 404,
+      "hostReportedSessionEnded": true,
+      "automaticReinitializationsBeforeServerRestart": 0
+    },
+    "recovery": {
+      "steps": ["Plugins", "Installed", "Account plugin", "MCP", "More actions for account", "Restart", "Close and reopen the right pane"],
+      "standaloneMcpServersListed": 0,
+      "reinitializedWithBothUiExtensions": true,
+      "oldPaneStayedInErrorUntilReopened": true,
+      "sameMainProcessAndRendererTarget": true,
+      "firstSnapshotRequestedMaskedBalance": true,
+      "responsesWithAmount": 0,
+      "hostCumulativeProcessesAfterRestartBeforeRemount": 27,
+      "hostCumulativeProcessesAfterRemount": 28,
+      "stableMaskedRefreshes": 3,
+      "hostCumulativeProcessesDuringStableRefreshes": [28, 28],
+      "maskedFrames": 4740,
+      "amountFlashFrames": 0
+    },
+    "fullPageRecovery": {
+      "rightPaneWasNotUsed": true,
+      "expiredResourceStatus": 404,
+      "hostDisplayedPanelError": true,
+      "restartedSameBundledServerFromPluginDetails": true,
+      "reinitializedWithBothUiExtensions": true,
+      "reselectedLeftSidebarEntry": true,
+      "sameMainProcessAndRendererTarget": true,
+      "firstSnapshotRequestedMaskedBalance": true,
+      "responsesWithAmount": 0,
+      "stableMaskedRefreshes": 3,
+      "hostCumulativeProcessesDuringStableRefreshes": [26, 26],
+      "maskedFrames": 2880,
+      "amountFlashFrames": 0
+    },
+    "originalWindowsAndInstalledProtocolPreserved": true,
+    "installedPayloadHashesUnchanged": true,
+    "disposableProfilesAndSyntheticConnectorSettingsRemoved": true,
+    "activeTestProcessesAfterCleanup": 0,
+    "releaseVerification": {
+      "rustWorkspacePassed": 450,
+      "lockedDesktopPassed": 122,
+      "nodePassed": 40,
+      "frontendPassed": 123,
+      "chromiumDomScenariosPassed": 9,
+      "strictCommunityAndLockedClippyPassed": true,
+      "nativeWebView2": {
+        "serverRestartHelpInUiAndBothGuides": true,
+        "verifiedExports": 4,
+        "observedExternalRequests": 0,
+        "antigravityZipSha256": "411caa916503e16af258f0d125a5b48f22f3d6e1732610a84d13a705064d791d",
+        "claudeConnectorAndIdeVsixMatchedPriorBytes": true
+      },
+      "manualAcceptanceExe": {
+        "architecture": "Windows x64",
+        "signature": "unsigned",
+        "bytes": 21835264,
+        "sha256": "755e7784d8b7dd6a63176d1d3f3ff5221cfb22c540fa217df4bd2c0a02f87b6e",
+        "previousRootSha256": "fbb16ec93b4bb35a1c16d7ee981cbdb099b70f988d65b57322dc1bd29e863b71"
+      }
+    },
+    "pending": "Automatic first cold-start recovery, fixed App footer placement and in-client routing"
+  },
+  "antigravityPluginSessionRecovery": {
+    "testedOn": "2026-12-06",
+    "platform": "Windows x64",
+    "appVersion": "2.38.0",
+    "launcherSha256": "a2cfe25aa124735d61eade534e78968863bb1608849c533ba51e673c28cd148b",
+    "asarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+    "scope": "Stock App copy on a named Windows desktop that did not receive user input, a disposable profile, and a separately authenticated synthetic loopback MCP connector.",
+    "mcpManagementReference": "https://antigravity.google/docs/mcp/#antigravity-app",
+    "standaloneMcpServerCountWithPluginInstalled": 0,
+    "bundledAccountServerVisibleInPluginDetails": true,
+    "expiredResourceRequest": {
+      "status": 404,
+      "sessionAdvertisedBothUiExtensions": true,
+      "hostDisplayedPanelLoadError": true,
+      "automaticInitializationsBeforeManualRecovery": 0
+    },
+    "recovery": {
+      "userActions": ["Plugins", "Installed", "Disable the account plugin", "Enable the account plugin", "Open the account panel"],
+      "sameHostWindowAndProcess": true,
+      "newSessionAdvertisedBothUiExtensions": true,
+      "firstSnapshotOmittedAmount": true,
+      "maskedFrames": 7110,
+      "amountFlashFrames": 0,
+      "hostJobTotalProcessesBeforeRecovery": 25,
+      "hostJobTotalProcessesAfterPanelRemount": 26,
+      "stableMaskedRefreshes": 3,
+      "hostJobTotalProcessesAfterStableRefreshes": 26
+    },
+    "cleanup": {
+      "originalWindowsPreserved": true,
+      "stockCopyChangedWindowsProtocolOpenCommand": true,
+      "installedProtocolOpenCommandRestoredAndVerified": true,
+      "windowsShellResolvedInstalledOpenCommand": true,
+      "testHostAndFixtureProcessesRemaining": 0,
+      "disposableProfileAndPayloadRemoved": true
+    },
+    "windowsRegression": {
+      "communityWorkspace": { "passed": 449, "ignored": 14 },
+      "lockedDesktop": { "passed": 122, "ignored": 8 },
+      "nodePassed": 40,
+      "frontendPassed": 123,
+      "chromiumDomSuitesPassed": 9,
+      "windowsAclAndBridgeTestsRecheckedOnNativeWindows": 3,
+      "frontendBuildPassed": true,
+      "strictClippyPassed": ["community", "locked"]
+    },
+    "windowsAcceptanceExecutable": {
+      "filename": "CCA-App-Manager-M3A-Acceptance.exe",
+      "architecture": "Windows x64",
+      "signature": "unsigned",
+      "bytes": 21835264,
+      "publishedSha256": "36e9fe07d835cb552ef4f7e4c108704d347bdb666a864100ef9cd5bd86cd4309",
+      "publicationScope": "Previous root build from the Antigravity App same-window recovery update",
+      "previousRootBackupSha256": "aa75e05f10822a102aa2d9f4d7978c8c139116c962c5540ced6ef0008cd027c0",
+      "privateDesktopWebView2": {
+        "recoveryHelpVisibleBeforeInstall": true,
+        "recoveryHelpInExportedReadmeAndConnectorGuide": true,
+        "appInstallInvoked": false,
+        "codexPreviewCancelPreservedAllThreeTargetFileHashes": true,
+        "originalProtocolAssociationsPreserved": true,
+        "externalWebView2Requests": 0,
+        "remainingTestJobProcesses": 0,
+        "exports": {
+          "codexCompatibilitySidebarSha256": "53dbac7e4964ea35f12428f7a14ac05c88c79b0585448cd14723015688249353",
+          "antigravityAppSha256": "bb4e091e15aa6a14f960326d4930f09dcf45594e4f815f38b333af6a5f92d271",
+          "antigravityIdeSha256": "267da7dcdbd373f5bfbdeab2907b6c3b09af0f4649652aa9b999f8b35b8dc434",
+          "claudeAccountConnectorSha256": "2efe82119640fe42671cfb55085f92517932ff7dcfaf72711de895593798e63e"
+        }
+      }
+    },
+    "pending": "Automatic first cold-start recovery when the App omits UI capabilities, fixed bottom placement, and production provider connector verification."
+  },
+  "macosCodexBundleIdentity": {
+    "testedOn": "2026-12-06",
+    "scope": "Static inspection of official macOS installer metadata on Windows and a standalone run of the production metadata reader",
+    "officialDownloadPage": "https://learn.chatgpt.com/docs/app",
+    "installerUrl": "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg",
+    "installerSha256": "38b06e83cbe7e4bd918c7127ebe20fb2fce9bd6de4a103727769544bfb6fe9d4",
+    "bundleDirectory": "ChatGPT.app",
+    "bundleIdentifier": "com.openai.codex",
+    "bundleExecutable": "ChatGPT",
+    "version": "26.1201.41126",
+    "build": "33981",
+    "infoPlistSha256": "7bf62078fdbe275152ad3f44356ba0980248f39da999ea6763327a50343b86e7",
+    "productionIdentityReaderAcceptedOfficialPlist": true,
+    "discovery": "Check the Codex bundle identifier in both supported application names under the system and user Applications directories. Prefer a complete bundle when another candidate is incomplete.",
+    "processGuard": "Recognize the active macOS ChatGPT executable for shared Codex writes using its verified bundle identifier. A process-name-only snapshot is guarded when a recognized target contains the matching executable.",
+    "focusedIdentityAndProcessRegressionsPassed": 2,
+    "macosMetadataTransactionRegressionsPassed": 5,
+    "servicesWorkflowPackageTestsPassed": 2,
+    "windowsHeadlessRegression": {
+      "communityWorkspaceTestsPassed": 448,
+      "communityWorkspaceTestsIgnoredByDefault": 14,
+      "lockedDesktopTestsPassed": 122,
+      "lockedDesktopTestsIgnoredByDefault": 8,
+      "nodeTestsPassed": 40,
+      "frontendTestsPassed": 123,
+      "chromiumDomSuitesPassed": 9,
+      "frontendProductionBuildPassed": true,
+      "strictCommunityWorkspaceClippyPassed": true,
+      "strictLockedDesktopClippyPassed": true
+    },
+    "windowsBuildComparison": {
+      "candidateBytes": 21835776,
+      "candidateSha256": "f0b5ebe94cafb8af0d46f26c9e170d942b78124f822d5174d1c0f64b87ad0123",
+      "candidatePeAndEmbeddedFlavorVerified": true,
+      "embeddedFlavorMatchesPreviousRootBuild": true,
+      "embeddedNativeModuleMatchesPreviousRootBuild": false,
+      "previousRootSha256": "25f9b4ddbc28710ed17625406b44a15d2e3c10e0ec663a10c158289c5105c6a7",
+      "publishedSha256": "f0b5ebe94cafb8af0d46f26c9e170d942b78124f822d5174d1c0f64b87ad0123",
+      "publishedRootExecutable": "CCA-App-Manager-M3A-Acceptance.exe",
+      "publicationScope": "Previous root build from the macOS Codex bundle identity update",
+      "previousBuildBackedUpAndVerified": true,
+      "privateDesktopWebView2": {
+        "testedOn": "2026-12-06",
+        "scope": "The rebuilt Windows x64 executable ran on a new named desktop in the current window station, with isolated app data, downloads and WebView2 storage. Windows reported UOI_IO as false for both the test worker and the app's inspected threads.",
+        "userObjectFlagReference": "https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getuserobjectinformationw",
+        "codexPreviewVersion": "26.1123.13983.0",
+        "cancelPreservedAllThreeTargetFileHashes": true,
+        "originalProtocolAssociationsPreserved": true,
+        "externalWebView2Requests": 0,
+        "remainingTestJobProcesses": 0,
+        "exports": {
+          "codexCompatibilitySidebarSha256": "53dbac7e4964ea35f12428f7a14ac05c88c79b0585448cd14723015688249353",
+          "antigravityAppSha256": "907be16126ec1b6210577044b6ae1f0f325fe03aa75e68eb9d87c9be249879d2",
+          "antigravityIdeSha256": "267da7dcdbd373f5bfbdeab2907b6c3b09af0f4649652aa9b999f8b35b8dc434",
+          "claudeAccountConnectorSha256": "2efe82119640fe42671cfb55085f92517932ff7dcfaf72711de895593798e63e"
+        }
+      }
+    },
+    "pending": "Run discovery, active-process write blocking, Services menu visibility, protocol activation, signature verification and restoration on a real Mac."
+  },
+  "macosClaudeBundleDiscovery": {
+    "testedOn": "2026-12-06",
+    "officialDeploymentReference": "https://support.claude.com/en/articles/12611117-deploy-claude-desktop-for-macos",
+    "installationPaths": ["/Applications/Claude.app", "~/Applications/Claude.app"],
+    "bundleIdentifier": "com.anthropic.claudefordesktop",
+    "identityRead": "Bounded Info.plist reader shared by Claude and Codex discovery",
+    "selection": "Choose the first correctly identified bundle containing app.asar or ion-dist.asar. Preserve system-directory precedence among equivalent candidates and report an identified incomplete bundle when no ASAR is present.",
+    "fixtureCoverage": ["User application directory", "Same-name app with another bundle identifier", "Incomplete system bundle and usable user bundle", "Two usable bundles"],
+    "focusedRegression": {
+      "passed": 9,
+      "officialCodexPlistAcceptedAsCodex": true,
+      "officialCodexPlistRejectedAsClaude": true
+    },
+    "officialPkgHeadStatus": 403,
+    "darwinCrossCompilation": {
+      "rustTargetsPassed": ["aarch64-apple-darwin", "x86_64-apple-darwin"],
+      "packagesChecked": ["adapter-claude", "adapter-codex", "electron-state"],
+      "host": "Ubuntu WSL"
+    },
+    "windowsRegression": {
+      "communityWorkspace": { "passed": 449, "ignored": 14 },
+      "lockedDesktop": { "passed": 122, "ignored": 8 },
+      "nodePassed": 40,
+      "frontendPassed": 123,
+      "chromiumDomSuitesPassed": 9,
+      "frontendBuildPassed": true,
+      "strictClippyPassed": ["community", "locked"]
+    },
+    "windowsAcceptanceExecutable": {
+      "filename": "CCA-App-Manager-M3A-Acceptance.exe",
+      "architecture": "Windows x64",
+      "signature": "unsigned",
+      "bytes": 21835264,
+      "publishedSha256": "aa75e05f10822a102aa2d9f4d7978c8c139116c962c5540ced6ef0008cd027c0",
+      "publicationScope": "Previous root build from the macOS Claude bundle discovery update",
+      "previousRootBackupSha256": "f0b5ebe94cafb8af0d46f26c9e170d942b78124f822d5174d1c0f64b87ad0123",
+      "privateDesktopWebView2": {
+        "desktopReceivesInput": false,
+        "appDataAndDownloadsIsolated": true,
+        "codexPreviewVersion": "26.1123.13983.0",
+        "cancelPreservedAllThreeTargetFileHashes": true,
+        "originalProtocolAssociationsPreserved": true,
+        "externalWebView2Requests": 0,
+        "remainingTestJobProcesses": 0,
+        "exports": {
+          "codexCompatibilitySidebarSha256": "53dbac7e4964ea35f12428f7a14ac05c88c79b0585448cd14723015688249353",
+          "antigravityAppSha256": "907be16126ec1b6210577044b6ae1f0f325fe03aa75e68eb9d87c9be249879d2",
+          "antigravityIdeSha256": "267da7dcdbd373f5bfbdeab2907b6c3b09af0f4649652aa9b999f8b35b8dc434",
+          "claudeAccountConnectorSha256": "2efe82119640fe42671cfb55085f92517932ff7dcfaf72711de895593798e63e"
+        }
+      }
+    },
+    "pending": "Verify detection, Services menu, protocol dispatch and signed mutation and restore on an actual macOS host."
+  },
+  "macosAntigravityBundleDiscovery": {
+    "testedOn": "2026-12-06",
+    "officialDownloadReference": "https://antigravity.google/download/",
+    "scope": "Read-only extraction from three official Google macOS disk images and ASAR staging on disposable files. Actual launch and system signature verification require a Mac.",
+    "officialAppImages": {
+      "bundleName": "Antigravity.app",
+      "bundleIdentifier": "com.google.antigravity",
+      "version": "2.38.0",
+      "executableName": "Antigravity",
+      "commonInfoPlistSha256": "69fdac2a74f0fc11d3bb445fbe9dcc1650113eb53acc4dd0013259eb8968cb1b",
+      "asarBytes": 7237899,
+      "commonAsarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+      "appleSilicon": {
+        "dmgSource": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-arm/Antigravity.dmg",
+        "dmgSha256": "2091a419f4fc84fb253001cf16a791ce063c9a1029ac0a94e2b4635b38bcff81",
+        "codeResourcesAsarSha256Matches": true
+      },
+      "intel": {
+        "dmgSource": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.38.0-4725664708952064/darwin-x64/Antigravity.dmg",
+        "dmgSha256": "6f4cd42bd0fc00072863b2c22b2e4f39f4d5f91ffeab86717c7589f27f595ddb",
+        "codeResourcesAsarSha256Matches": true
+      }
+    },
+    "officialIdeImage": {
+      "architecture": "Apple Silicon",
+      "bundleName": "Antigravity IDE.app",
+      "bundleIdentifier": "com.google.antigravity-ide",
+      "version": "2.10.0",
+      "executableName": "Electron",
+      "dmgSource": "https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/2.10.0-5643617398816768/darwin-arm/Antigravity%20IDE.dmg",
+      "dmgSha256": "567d707eab46ac554effe2aaa316a62294d41c185afec6ea342dc00ad87cd832",
+      "resourceLayout": "Unpacked Contents/Resources/app"
+    },
+    "appDiscovery": {
+      "installationPaths": ["/Applications/Antigravity.app", "~/Applications/Antigravity.app"],
+      "selection": "Choose a correctly identified App bundle with an ASAR before an incomplete App bundle. Prefer the system location when both are usable.",
+      "fixtureCoverage": ["IDE only", "IDE copied under the App name", "App in the user Applications directory", "Incomplete system App and usable user App", "Two usable App bundles"]
+    },
+    "officialAsarProbe": {
+      "entryPath": "dist/preload.js",
+      "commonPreloadSha256": "abd8d90687c5a680a4e7955b766720be6413ca9847d8aee7dbb8ba83fbcb83d9",
+      "commonAsarHeaderSha256": "92a0ab6af5f7fad773bfa66990fdcf2fd9c480573214d2f9a3e9b1c56928f69b",
+      "headerDigestMatchesOfficialInfoPlist": true,
+      "fullAsarDigestMatchesVerifiedWindowsBuild": true,
+      "extractionCheck": "The exact data file length and the CodeResources resource digest were checked. A previous stdout extraction combined the archive with additional bytes, so its digests were discarded.",
+      "replacedEntriesPerArchitecture": 1,
+      "otherPackedEntryBytesPreserved": true,
+      "symlinkAndUnpackedEntryFlagsPreserved": true,
+      "repeatPlanWithRecordedDigestsIsNoop": true,
+      "unknownFullDigestWithIdenticalHeaderAndVersionRejected": true,
+      "originalArchivesUnchanged": true
+    },
+    "darwinCrossCompilation": {
+      "rustTargetsPassed": ["aarch64-apple-darwin", "x86_64-apple-darwin"],
+      "packagesChecked": ["adapter-antigravity", "electron-state"],
+      "host": "Ubuntu WSL"
+    },
+    "temporaryDiskImagesRemoved": true,
+    "windowsRegression": {
+      "communityWorkspace": { "passed": 450, "ignored": 14 },
+      "lockedDesktop": { "passed": 122, "ignored": 8 },
+      "nodePassed": 40,
+      "frontendPassed": 123,
+      "chromiumDomSuitesPassed": 9,
+      "frontendBuildPassed": true,
+      "strictClippyPassed": ["community", "locked"]
+    },
+    "windowsAcceptanceExecutable": {
+      "filename": "CCA-App-Manager-M3A-Acceptance.exe",
+      "architecture": "Windows x64",
+      "signature": "unsigned",
+      "bytes": 21835264,
+      "publishedSha256": "1e333b6ddc5bea4646db0068b63640eede78f3b3a3f76ec39643241cfff56625",
+      "previousRootBackupSha256": "36e9fe07d835cb552ef4f7e4c108704d347bdb666a864100ef9cd5bd86cd4309",
+      "privateDesktopWebView2": {
+        "originalProtocolAssociationsPreserved": true,
+        "codexPreviewCancelPreservedAllThreeTargetFileHashes": true,
+        "recoveryHelpVisibleBeforeInstall": true,
+        "externalWebView2Requests": 0,
+        "remainingTestJobProcesses": 0,
+        "exports": {
+          "codexCompatibilitySidebarSha256": "53dbac7e4964ea35f12428f7a14ac05c88c79b0585448cd14723015688249353",
+          "antigravityAppSha256": "bb4e091e15aa6a14f960326d4930f09dcf45594e4f815f38b333af6a5f92d271",
+          "antigravityIdeSha256": "267da7dcdbd373f5bfbdeab2907b6c3b09af0f4649652aa9b999f8b35b8dc434",
+          "claudeAccountConnectorSha256": "2efe82119640fe42671cfb55085f92517932ff7dcfaf72711de895593798e63e"
+        }
+      }
+    },
+    "pending": "Real macOS App and IDE coexistence, process and signature checks, user-confirmed mutation and restore, native account surface, and in-host switching."
+  },
+  "ubuntuWslgDesktopProtocol": {
+    "testedOn": "2026-12-05",
+    "platform": "Ubuntu 26.04 x64 on WSLg",
+    "scope": "Native GIO desktop activation under an isolated XDG profile, temporary runtime mounts and private D-Bus, with X11 presentation through WSLg",
+    "nodeRegressionPassed": 31,
+    "finalNewApiFocusedTestsPassed": 2,
+    "gioUrisDeliveredExactlyOnceAndByteIdentical": 2,
+    "systemProtocolAssociationChanged": false,
+    "nativeDesktop": {
+      "build": "Linux x64 Cargo dev build with embedded production frontend",
+      "bytes": 80334800,
+      "sha256": "d47fb70b066263d0c4e0e1e6a208766e1e5c551c0e213bc216cce92d15c9d076",
+      "binding": "Disposable .desktop handler for cca, dispatched by gio open",
+      "observedUi": "GTK and WebKit AT-SPI tree",
+      "coldTarget": "Claude Desktop",
+      "forwardedTarget": "Codex Desktop",
+      "sameX11WindowAndDbusOwner": true,
+      "secondaryExitCode": 0,
+      "primaryExitedNormally": true,
+      "primaryExitCode": 0
+    },
+    "pending": "Persistent association of the production Linux package and verification of native Linux host clients"
   }
 }

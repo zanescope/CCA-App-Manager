@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-04",
+  "scope": "Windows Codex 26.1123.13983.0 受管便携副本的原生账号区、折叠态顶栏和应用菜单",
+  "disposition": "本切片已通过，M3A 整体验收继续待验",
+  "storePackage": {
+    "version": "26.1123.13983.0",
+    "archiveSha256": "3242972edaa620ccb7d50a7bd5cc6c62815d0334ade4303808911e483ae8aed9",
+    "launcherSha256": "3a79fd7b59256a5c82ab449aeb5cb665d075be007621ee62a500b40f9097b612",
+    "webviewSha256": "5609ffc31be92c3fea3193bec625386595bdb74b84c48916c096d6ebe191c578",
+    "sourceFilesUnchanged": true
+  },
+  "installation": {
+    "registeredStoreSourceAndTauriIpc": true,
+    "missingOrMixedRendererRejected": true,
+    "rendererChangeAfterPreviewRejected": true,
+    "legacyPinnedBuildStages": "26.1120.6357.0",
+    "legacyInstallMarkerAccepted": true,
+    "windowsMenuRequiresFlavorOptIn": true,
+    "routeAddonNodeApiExportsPresent": 5,
+    "transactionWriteRoles": ["exe", "primary_asar"],
+    "rendererRemainsByteIdentical": true,
+    "restoreMatchesAllThreeOriginalDigests": true
+  },
+  "isolatedWindowsHost": {
+    "collapsedToolbarOpensPanel": true,
+    "realViewMenuOpensPanelWhileCollapsed": true,
+    "realViewMenuFocusesExistingPanelWhileExpanded": true,
+    "onePanelInTheSameWindow": true,
+    "escapeAndCloseReturnFocusToToolbar": true,
+    "openingEntryDoesNotQuery": true,
+    "maskedOnlineOfflineReconnectQueries": 3,
+    "maskedSampleFrames": 6838,
+    "unmaskedAmountMutationsOrFrames": 0,
+    "settledWindowsJobProcessTotals": [99, 99],
+    "syntheticCredentialScan": {
+      "rendererMatch": false,
+      "localLogsScanned": 22,
+      "logMatches": 0
+    },
+    "accountSource": "loopback synthetic fixture"
+  },
+  "coldRestartOfIsolatedHost": {
+    "hostOpenedWithSidebarExpanded": true,
+    "toolbarAvailableAfterFolding": true,
+    "realViewMenuOpensInBothLayouts": true,
+    "maskedOnlineOfflineReconnectQueries": 3,
+    "maskedSampleFrames": 6624,
+    "unmaskedAmountMutationsOrFrames": 0,
+    "syntheticBalanceVisibleAfterPrivacyDisabled": true,
+    "amountClearedAfterPrivacyEnabled": true,
+    "settledWindowsJobProcessTotals": [88, 88]
+  },
+  "expandedProfileFooter": {
+    "testedOn": "2026-12-06",
+    "testScope": "原版归档派生的 Windows 便携副本、独立非输入桌面和回环合成账户",
+    "priorPanelPosition": "展开时账户区位于原生个人资料按钮下方",
+    "profileButtonGapPixels": 8,
+    "entryAndOriginalProfileBothClickable": true,
+    "accountPanelOpensAboveFooterEntry": true,
+    "foldedToolbarAndViewMenuReusePanelInSameWindow": true,
+    "escapeReturnsFocusToFooter": true,
+    "accountOnlyQueriedOnExplicitRefresh": true,
+    "firstRun": {
+      "startupSidebarExpanded": true,
+      "maskedQueryScenarios": 4,
+      "maskedSampleFrames": 1060,
+      "amountMutationsOrVisibleFramesWhileMasked": 0,
+      "settledWindowsJobProcessTotals": [107, 107]
+    },
+    "coldRestart": {
+      "startupSidebarExpanded": true,
+      "maskedQueryScenarios": 4,
+      "maskedSampleFrames": 536,
+      "amountMutationsOrVisibleFramesWhileMasked": 0,
+      "settledWindowsJobProcessTotals": [76, 76],
+      "syntheticBalanceVisibleAfterPrivacyDisabled": true,
+      "amountClearedAfterPrivacyEnabled": true
+    },
+    "syntheticCredentialAbsentFromRenderer": true,
+    "originalWindowsAndProtocolPreserved": true,
+    "activeTestProcessesAfterCleanup": [0, 0],
+    "regression": {
+      "rustWorkspacePassed": 450,
+      "lockedDesktopPassed": 122,
+      "nodePassed": 40,
+      "frontendPassed": 123,
+      "realBrowserDomSuitesPassed": 9,
+      "exportedSidebarPointerCasesPassed": 7,
+      "frontendBuildPassed": true,
+      "strictClippyCommunityAndLockedPassed": true
+    },
+    "acceptanceBinary": {
+      "architecture": "Windows x64",
+      "signature": "unsigned",
+      "sha256": "3693872892b6f0e6d9f041cea6faac11d17c07fa52e5d99d04aacdc2f3218991",
+      "bytes": 21839360,
+      "nativeFooterPreloadPresent": true,
+      "privateWebView2Verified": true,
+      "exportsVerified": 4,
+      "externalWebViewRequests": 0
+    }
+  },
+  "regression": {
+    "rustWorkspacePassed": 427,
+    "rustWorkspaceIgnoredByDefault": 12,
+    "windowsStoreIpcInstallAndRestorePhasesPassed": 2,
+    "codexSidebarBrowserPointerPassed": 1,
+    "nodePassed": 26,
+    "frontendPassed": 113,
+    "realBrowserDomSuitesPassed": 7,
+    "frontendBuildPassed": true,
+    "strictClippyCommunityPassed": true,
+    "strictClippyOptedInPassed": true
+  },
+  "measurementNotes": [
+    "真实宿主使用隔离配置和回环合成账户。",
+    "首次短等待采样观察到一次进程增量。正式采样在宿主稳定后开始，并记录每次查询与菜单操作的累计进程数。",
+    "此前固定构建的真实 OAuth 往返切换另有验收记录。"
+  ],
+  "deferred": [
+    "Claude 3P 公网会话整链",
+    "Claude Windows 原生菜单、托盘、精确底部入口及客户端内线路切换",
+    "Antigravity App 底部状态栏、折叠入口及客户端内线路切换",
+    "待联调的真实服务商与 macOS、Linux 实机"
+  ]
+}

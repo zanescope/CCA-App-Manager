@@ -1,0 +1,55 @@
+{
+  "platform": "Windows x64",
+  "scope": "M3A remote account connector preflight with synthetic data",
+  "publicHttps": {
+    "tlsVerified": true,
+    "mcpInitializeAndCatalog": true,
+    "mcpAppResourceRead": true,
+    "unrelatedRouteStatus": 404,
+    "maskedResultContainsNoAmount": true,
+    "revealedAmountOnlyInAppResultMetadata": true
+  },
+  "claudeDesktop": {
+    "version": "18.19841.1",
+    "observedPath": "Plugins > Add > Add custom connector",
+    "cloudInitializeObserved": true,
+    "detectedAuthentication": "No sign-in",
+    "connectorAdded": false,
+    "artifactsPaneMounted": false,
+    "queryProcessDeltaMeasured": false,
+    "pendingAt": "The final Add action requires the account holder"
+  },
+  "antigravityApp": {
+    "version": "2.37.0",
+    "publicHttpsPluginStagedInIsolatedProfile": true,
+    "publicHttpsPanelMounted": false,
+    "pendingAt": "The isolated window requires the account holder to review privacy choices",
+    "acceptedLoopbackRun": "antigravity-app-windows-plugin.json"
+  },
+  "codexAppServer": {
+    "version": "0.171.0-alpha.13.2",
+    "staleConfigWriteRejectedWithoutFileChange": true,
+    "defaultProviderRoundtripPreservedThreadProviders": true,
+    "fixtureAuthAndRolloutsByteIdentical": true,
+    "inferenceRequestsIssued": false
+  },
+  "regression": {
+    "rustWorkspacePassed": 420,
+    "rustLockedDesktopPassed": 94,
+    "nodePassed": 21,
+    "frontendPassed": 113,
+    "antigravityRealEdgeSuitesPassed": 7,
+    "codexRealEdgePointerTestPassed": true,
+    "windowsNativeCredentialTestPassed": true,
+    "communityAndLockedStrictClippyPassed": true
+  },
+  "cleanup": {
+    "relayStopped": true,
+    "publicProbeNoLongerReturnedFixture": true,
+    "loopbackListenerClosed": true,
+    "temporarySshIdentityRemoved": true,
+    "unsubmittedClaudeFormClosed": true,
+    "isolatedAntigravityProfileRemoved": true,
+    "originalWindowsPreserved": true
+  }
+}

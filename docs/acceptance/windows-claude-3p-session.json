@@ -1,0 +1,83 @@
+{
+  "testedOn": "2026-12-03",
+  "platform": "Windows x64",
+  "claudeDesktopVersion": "18.19841.1",
+  "priorPublicConnectionRecord": "windows-claude-3p-https.json",
+  "scope": "Real Windows Claude Desktop 3P Unified Claude session with a temporary named configuration, synthetic inference gateway and synthetic managed MCP service on loopback",
+  "hostSession": {
+    "syntheticConfigurationSeparatedFromExistingEntries": true,
+    "nativeInferenceConnectionMs": 37,
+    "activeSessionCalledOpenAccountPanel": true,
+    "mcpResourceDelivered": true,
+    "inlinePanelMounted": true,
+    "nativeExpandedViewOpened": true,
+    "initialQueryMaskedAndKeyValid": true,
+    "dailySnapshotRequests": 9,
+    "totalSnapshotRequests": 10
+  },
+  "privacy": {
+    "maskedDisplayFramesSampled": 32640,
+    "maskedFramesShowingAmount": 0,
+    "maskedOrInvalidResponsesContainingAmount": 0,
+    "lateAmountResponsesDiscarded": 1,
+    "outageClearedOldAmountAndMarkedKeyUnverified": true,
+    "reconnectRestoredKeyStatusWithAmountMasked": true,
+    "manualRevealAfterReconnectShowedNewAmount": true,
+    "invalidKeyKeptAmountMasked": true
+  },
+  "queryProcessSampling": {
+    "method": "Windows Toolhelp32 snapshots of the Claude process tree and known CCA helpers, starting after panel mount and covering the nine daily queries",
+    "samples": 4898,
+    "meanIntervalMs": 33.5,
+    "baselineObservedProcesses": 13,
+    "peakObservedProcesses": 13,
+    "newlyObservedProcesses": 0,
+    "ccaOrHelperObserved": 0
+  },
+  "publicTransport": {
+    "previousNativeHttpsConnectionAccepted": true,
+    "temporaryQuickTunnelRequestStatus": 429,
+    "activeSessionPublicHttpsTested": false,
+    "followUp": {
+      "testedOn": "2026-12-03",
+      "cloudflareTunnelCreationHttpStatus": 429,
+      "publicHostnameAllocated": false,
+      "backupSshRelay": "TCP connected but no verifiable SSH host key was returned",
+      "microsoftDevTunnels": "No existing authenticated session",
+      "nativeClaudeSessionStarted": false,
+      "localReplay": {
+        "scope": "local synthetic HTTP and MCP Apps message replay",
+        "httpSequence": [
+          200,
+          429,
+          200
+        ],
+        "pendingRefreshClearedOldAmount": true,
+        "rateLimitDisplayedUnverifiedWithoutAmount": true,
+        "recoveredWhileMasked": true
+      },
+      "temporaryFixturesClosed": true
+    }
+  },
+  "cleanup": {
+    "temporaryConfigRemoved": true,
+    "previousAppliedConfigurationRestored": true,
+    "originalConfigurationFilesByteIdentical": true,
+    "existing3PSessionRootsPreserved": true,
+    "syntheticSessionRecordArchived": true,
+    "standardAccountAndHistoryVisibleAfterRelaunch": true,
+    "developerMenuAbsentAfterRelaunch": true,
+    "originalAntigravityWindowPreserved": true,
+    "syntheticGatewayAndMcpListenersClosed": true,
+    "publicRelayExited": true
+  },
+  "acceptedScope": "Windows Claude 3P loopback synthetic session panel and read-only daily queries",
+  "laterPublicSessionEvidence": "windows-claude-3p-https.json",
+  "pending": [
+    "native bottom placement and other native entries",
+    "live provider authentication and real amounts",
+    "product-controlled in-client switching",
+    "macOS and Linux host verification"
+  ],
+  "milestoneStatus": "implementing"
+}

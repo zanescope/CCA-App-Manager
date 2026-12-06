@@ -1,0 +1,76 @@
+{
+  "platform": "Windows x64",
+  "testedOn": "2026-12-03",
+  "scope": "M3A real Windows hosts with synthetic account data over temporary public HTTPS",
+  "preflightRecord": "windows-remote-account-preflight.json",
+  "antigravityApp": {
+    "version": "2.37.0",
+    "profile": "isolated",
+    "entry": "Plugins",
+    "publicHttpsPanelMounted": true,
+    "initialMountError": "EOF",
+    "retryChanges": ["closed connections after each fixture response", "restarted isolated host"],
+    "totalSnapshotRequests": 9,
+    "snapshotRequestsAfterMount": 8,
+    "managerProcessesDuringQueries": 0,
+    "jobCumulativeProcesses": {
+      "beforeMount": 25,
+      "atQueryStart": 27,
+      "peakDuringQueries": 27,
+      "atQueryEnd": 27
+    },
+    "initialAmountMasked": true,
+    "maskedDisplayFramesSampled": 17640,
+    "maskedFramesShowingAmount": 0,
+    "lateAmountResponsesDiscarded": 1,
+    "maskedResponsesContainAmount": false,
+    "outageClearedAmountAndMarkedKeyUnverified": true,
+    "reconnectRestoredKeyStatusWhileAmountWasMasked": true,
+    "explicitRevealAfterReconnectShowedNewAmount": true,
+    "invalidKeyKeptAmountHidden": true,
+    "realProviderAuthorizationAndBalanceTested": false,
+    "bottomStatusBarTested": false
+  },
+  "claudeDesktop": {
+    "version": "18.19841.1",
+    "profile": "original",
+    "entry": "Artifacts",
+    "connectorAdded": true,
+    "cloudServiceDiscoverySucceeded": true,
+    "detectedAuthentication": "No sign-in",
+    "userOneTimeApprovals": 2,
+    "entryToolCallsObserved": 2,
+    "panelResourceRequestsSucceeded": true,
+    "sdkResourceUriMatched": true,
+    "panelAttempts": [
+      { "asset": "original fixture", "status": "rendering error" },
+      { "asset": "MCP Apps SDK 2.0.4 fixture", "status": "rendering error" }
+    ],
+    "publicHttpsPanelMounted": false,
+    "accountSnapshotRequests": 0,
+    "privacyReconnectAndQueryProcessChecks": "blocked by rendering error",
+    "renderingRootCauseConfirmed": false,
+    "followUpDiagnostics": {
+      "userEnabledDeveloperMode": true,
+      "claudeRecreatedMainWindowOnEnable": true,
+      "preRestartConsoleErrorsRecovered": false,
+      "historicalLogsIdentifiedRenderingErrorCause": false
+    }
+  },
+  "cleanup": {
+    "publicRelayExited": true,
+    "fixtureBackendExited": true,
+    "loopbackListenerClosed": true,
+    "publicHttpsProbeRespondedAfterShutdown": { "claude": false, "antigravity": false },
+    "ephemeralSshIdentityRemoved": true,
+    "isolatedAntigravityAppProfileRemoved": true,
+    "originalClaudeWindowPreservedThroughRelayShutdown": true,
+    "claudeOpenAfterDiagnosticRelaunch": true,
+    "originalAntigravityWindowPreserved": true,
+    "claudeConnectorRemoved": true,
+    "claudeDeveloperToolsWindowClosed": true,
+    "claudePersistedDeveloperSettingRestored": true,
+    "claudeDeveloperMenuStillInRunningWindow": true
+  },
+  "milestoneStatus": "implementing"
+}

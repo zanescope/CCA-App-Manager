@@ -1,0 +1,464 @@
+{
+  "testedOn": "2026-12-04",
+  "platform": "Windows x64",
+  "packageVersion": "18.35363.0.0",
+  "desktopVersion": "18.35363.0",
+  "scope": "Stock Claude Desktop MSIX app files copied into an isolated profile, with synthetic 3P inference and managed MCP over loopback",
+  "isolation": {
+    "installedPackageMode": "read-only",
+    "packageFilesMatchOriginal": true,
+    "launcherSha256": "356658f9c2d50eb5a66bb3d03fdbe5ba13ad8adf19917afca6c0944d384ac8a8",
+    "appAsarSha256": "0cbf61a8e0d85869aeb2d9ec14d7552dcb246e01c1adcf8b51231f55a4d0af81",
+    "ionDistAsarSha256": "c70a3f95af44541236ca22e13f45d8bd734863083ca31a697935530995247626",
+    "initialProfileLaunchError": "Electron could not resolve appData",
+    "retestProfileLayout": "The Windows AppData/Roaming and AppData/Local directories resolved inside the disposable profile",
+    "separateClaudeWindow": true,
+    "noClaudeAccountSignInInFixture": true
+  },
+  "nativeSurfaces": {
+    "leftSidebar": {
+      "expandedBottom": "Host account row",
+      "collapsedBottom": "No sidebar rail shown",
+      "managedConnectorSeenInCustomize": true,
+      "connectorDetailShowsTools": ["Account status", "Open account panel"],
+      "connectorDetailPinSeen": false,
+      "accountShortcutSeenAtBottom": false
+    },
+    "applicationMenu": {
+      "observedGroups": ["File", "Edit", "View", "Go", "Help"],
+      "viewShowsSidebarCommand": true,
+      "accountShortcutSeen": false
+    },
+    "systemTray": {
+      "hostSystemTraySettingOn": true,
+      "stockMenuActions": ["Show App", "Reset Window Position", "Open Quick Entry", "Restart Claude", "Exit"],
+      "stockMenuAlsoSupportsReadOnlyHostUsageRows": true,
+      "stockMenuExposesConnectorRegistration": false,
+      "fixtureProcessStayedRunningAfterItsMainWindowClosed": true,
+      "contextMenuObservedOnBoundFixture": true,
+      "manualMenuCheck": {
+        "userReportedMenuOpened": true,
+        "screenshotReview": "reviewed user-supplied screenshot",
+        "visibleMenuActions": ["Show App", "Reset Window Position", "Open Quick Entry", "Restart Claude", "Exit"],
+        "visibleHostPlanRow": "Free plan",
+        "popupOwner": "unconfirmed",
+        "ownerEvidence": "The crop does not identify the process, executable path, or isolated profile. The menu is consistent with the stock package used by both instances. The host plan row does not bind the popup to an instance.",
+        "accountShortcutVisibleInScreenshot": false
+      },
+      "repeatAttributionCheck": {
+        "twoUserSuppliedScreenshotsReviewed": true,
+        "visibleActionsMatchStockMenuInBoth": true,
+        "accountShortcutVisibleInEitherScreenshot": false,
+        "withFreePlanRow": "The installed process reported a transient window handle in the seconds before the image was saved.",
+        "withoutPlanRow": "The isolated process reported a transient window handle in the seconds before the image was saved.",
+        "popupOwner": "unconfirmed",
+        "reason": "Process-level window handle samples do not identify the popup pictured in either screenshot.",
+        "showAppReopenVerified": false,
+        "computerUseStoppedWithEscape": true,
+        "isolatedSupervisorExited": true
+      },
+      "automaticShowAppFollowUp": {
+        "outsideSandboxLaunchAttempts": 2,
+        "automaticPermissionReviewTimedOutForBoth": true,
+        "sandboxCopyProcessExitedBeforeShowingAWindow": true,
+        "originalClaudeWindowPreserved": true,
+        "syntheticServiceStopped": true,
+        "showAppReopenVerified": false,
+        "status": "blocked on launch of an isolated copy with a visible Windows tray"
+      },
+      "manualShowAppVerification": {
+        "testedOn": "2026-12-04",
+        "source": "User manually selected Show App from the tray context menu after closing the isolated main window.",
+        "fixtureStayedAliveWhileMainWindowHidden": true,
+        "sameIsolatedProcessAndMainWindowHandleRestored": true,
+        "cumulativeJobProcessesAtHideAndReopen": [17, 17],
+        "originalClaudeWindowPreserved": true,
+        "syntheticServiceStopped": true,
+        "isolatedProfileRemoved": true,
+        "previousScreenshotsOwner": "unconfirmed"
+      },
+      "accountShortcutVerified": false
+    }
+  },
+  "sessionPanel": {
+    "inlineAccountPanelMounted": true,
+    "nativeRightPaneOpened": true,
+    "rightPaneSurvivedSidebarCollapse": true,
+    "initialSnapshotMasked": true,
+    "maskedDisplayFramesWithoutObservedAmount": 42900,
+    "maskedResponsesContainingAmount": 0,
+    "syntheticQueryErrorKeptAmountMaskedAndKeyUnverified": true,
+    "queryRecoveryRestoredValidKeyState": true,
+    "syntheticInvalidKeyStateShown": true,
+    "dailyQueriesExcludingInitialMount": 9
+  },
+  "pinnedSessionReopen": {
+    "testedOn": "2026-12-04",
+    "profile": "Fresh Windows 3P Unified Claude profile with a loopback synthetic gateway and preconfigured managed MCP connector",
+    "initialDiscovery": {
+      "catalogAdvertisedModelVisibleGlobalEntry": true,
+      "leftNavigation": ["New", "Search", "Projects", "Customize", "Recents"],
+      "artifactsSeen": false,
+      "connectorDetailsListedBothInteractiveTools": true,
+      "directLaunchOrPinInConnectorDetailsSeen": false
+    },
+    "firstOpen": {
+      "modelInvokedEntryTool": true,
+      "visibleAccountPanel": true,
+      "firstSnapshotRequestedWithoutAmount": true,
+      "nativeSessionPinAndRenameVerified": true
+    },
+    "sameRunReopen": {
+      "leftViaNewAndReopenedFromPinned": true,
+      "sessionRestoredInlinePanelAndRequestedFreshMaskedSnapshot": true,
+      "rightPaneOpenedFromExpandView": true,
+      "jobCumulativeBeforeAndAfterReopen": [76, 77],
+      "gatewayMessageRequestsBeforeAndAfterReopen": [5, 5],
+      "rightPaneQueries": ["masked refresh", "synthetic connection loss", "masked reconnect", "explicit balance reveal"],
+      "jobCumulativeBeforeAndAfterQueries": [77, 77],
+      "gatewayMessageRequestsBeforeAndAfterQueries": [5, 5],
+      "maskedResponsesWithAmount": 0,
+      "maskedDisplayFramesBeforeManualReveal": 18146,
+      "maskedFramesShowingAmount": 0
+    },
+    "fullHostRestart": {
+      "normalFileMenuExitObserved": true,
+      "oldJobActiveProcessCountBeforeRelaunch": 0,
+      "relaunchedSameIsolatedProfile": true,
+      "connectorRediscovered": true,
+      "renamedSessionPersistedInIsolatedProfile": true,
+      "userReportedSelectingPinnedConversation": true,
+      "userReportedNoAccountCardOrRefreshButton": true,
+      "automationCaptureError": "foreground window did not report a process id",
+      "accountSnapshotCountBeforeRelaunchAndAtEnd": [6, 6],
+      "gatewayMessageRequestsDuringHostStartup": 2,
+      "entryToolCallsInitiatedByModelAfterRelaunch": 0,
+      "coldAccountQueryAndMaskVerified": false
+    },
+    "coldRestartInvestigation": {
+      "testedOn": "2026-12-04",
+      "stockWindowsDesktopVersion": "18.35363.0",
+      "hostBundleReadOnly": true,
+      "hostAnnouncesSessionMcpAppDescriptorsFromLiveSessionProcess": true,
+      "hostClearsSessionMcpAppRuntimeWhenThatProcessEnds": true,
+      "rendererUsesSessionScopedMcpAppDescriptors": true,
+      "diagnosis": "The prior retained pinned conversation and missing account card are consistent with the host restoring conversation history without reconstructing the interactive tool runtime.",
+      "syntheticPanelReplay": {
+        "previousInstanceExplicitlyRevealedAmount": true,
+        "replacementInstanceRequestedNoAmountInitially": true,
+        "replacementInstanceRemainedMaskedAcrossDisconnectionAndReconnect": true,
+        "explicitRevealAfterReconnectWorked": true,
+        "liveClaudeHostEvidence": false
+      },
+      "isolatedHostRecheck": {
+        "managedConnectorDiscovered": true,
+        "managerProcessObserved": false,
+        "freshProfileStoppedAtInitialContinue": true,
+        "knownSyntheticProfileForegroundError": "foreground window did not report a process id",
+        "accountQueriesObserved": 0,
+        "nativeColdDirectReopenVerified": false,
+        "nativeSameConversationFallbackVerified": false,
+        "nativeQueryProcessDeltaMeasured": false
+      },
+      "cleanup": {
+        "bothTemporaryProfilesRemoved": true,
+        "syntheticLoopbackFixturesExited": true,
+        "originalClaudeWindowPreserved": true,
+        "stockCopyDigestsUnchanged": true
+      }
+    },
+    "coldRestartFallbackVerification": {
+      "testedOn": "2026-12-04",
+      "desktopVersion": "18.35363.0",
+      "scope": "Original Windows Claude 3P binaries, isolated profile, and synthetic gateway and managed MCP connector on loopback",
+      "restart": {
+        "nativeFileExitAndOldJobAtZeroVerified": true,
+        "sameProfileAndPinnedConversationReopened": true,
+        "savedEntryCallsAndResultsPreserved": [1, 1],
+        "savedToolHistoryContainedUiResourceReference": false,
+        "managedConnectorRediscovered": true,
+        "snapshotCountAtExitAndWhenFixedConversationInitiallyReopened": [2, 2]
+      },
+      "fallback": {
+        "operatorAskedToOpenPanelInOriginalConversation": true,
+        "onePersistedConversationWithTwoEntryCallsAndResults": true,
+        "oldEntryCallWasInModelHistory": true,
+        "newEntryToolCalls": 1,
+        "priorPanelExplicitlyRevealedSyntheticBalanceBeforeExit": true,
+        "firstNewCardSnapshotRequestedAndReturnedWithoutAmount": true,
+        "operatorSawHiddenBalanceAndValidSyntheticKey": true,
+        "additionalMaskedSnapshotsBeforeNewEntryDuringFallbackObservation": 1,
+        "gatewayMessageRequestsDuringReactivation": 2,
+        "jobCumulativeBeforeAndAfterReactivation": [18, 59]
+      },
+      "queryOnly": {
+        "actualOperatorRefreshesInRightPane": 3,
+        "allRefreshRequestsAndResponsesOmittedAmount": true,
+        "operatorConfirmedBalanceRemainedHidden": true,
+        "jobCumulativeBeforeAndAfter": [59, 59],
+        "gatewayMessageRequestsBeforeAndAfter": [9, 9],
+        "managerProcessObservedDuringEntireRun": false
+      },
+      "evidence": "Operator controls and display confirmation after the Windows foreground accessibility error, checked against MCP and gateway traces, isolated conversation history, and Windows Job counters",
+      "cleanup": {
+        "temporaryProfileRemoved": true,
+        "syntheticLoopbackFixtureExited": true,
+        "originalClaudeWindowPreserved": true,
+        "stockCopyDigestsUnchanged": true
+      },
+      "acceptedScope": "After full host restart, reopen the account panel in the original pinned 3P conversation; first snapshot masked, three subsequent queries with no CCA, new host processes, or inference requests",
+      "pending": ["automatic cold restore without a conversation request", "3P end-to-end over public HTTPS"]
+    },
+    "packagedGuide": {
+      "windowsX64UnsignedExecutableBytes": 21735936,
+      "executableSha256": "3ecb5ef3347e03066d25c5104fe9ec725989b9fd5518e12e934325a5feb54761",
+      "connectorZipSha256": "086cc1f5f699c8a7d238d66c5a75bb062102928c2669455355409b1e7482f4e3",
+      "webviewGuideAndExportVerified": true,
+      "standardGuideStillUsesArtifacts": true,
+      "thirdPartyGuideHasPinPinnedAndExpandView": true,
+      "thirdPartyGuideAddressesMissingPanelAfterRestart": true,
+      "webviewExternalRequests": 0
+    },
+    "regression": {
+      "rustWorkspacePassed": 434,
+      "rustWorkspaceIgnoredByDefault": 13,
+      "lockedDesktopPassed": 112,
+      "lockedDesktopIgnoredByDefault": 7,
+      "windowsAclAndPipeTestsPassedOutsideSandbox": true,
+      "claudeGuidePackageTestPassed": true,
+      "strictClippyOnCommunityAndLockedBuildsPassed": true,
+      "nodePassed": 30,
+      "frontendPassed": 120,
+      "chromiumAntigravityDomSuitesPassed": 8,
+      "chromiumCodexSidebarPointerTestPassed": true
+    },
+    "cleanup": {
+      "originalClaudeWindowPreserved": true,
+      "isolatedProfileRemoved": true,
+      "syntheticLoopbackFixtureExited": true,
+      "stockCopyLauncherAndBothAsarDigestsUnchanged": true
+    }
+  },
+  "processMeasurement": {
+    "methods": ["Windows Job cumulative process count", "Toolhelp32 snapshots of the isolated process tree and CCA helpers"],
+    "firstQueryWindow": {
+      "queries": 6,
+      "jobCumulativeBeforeAndAfter": [74, 74],
+      "toolhelpSamplesDuringQueryWindowAtLeast": 3340,
+      "newlyObservedProcesses": 0
+    },
+    "queryOnlyRerun": {
+      "queries": 3,
+      "jobCumulativeBeforeAndAfter": [78, 78],
+      "toolhelpSamples": 1341,
+      "newlyObservedProcesses": 0
+    },
+    "ccaOrHelperObservedDuringQueryWindows": false,
+    "settingsOpenAfterFirstQueryWindow": {
+      "jobCumulativeBeforeAndAfter": [74, 78],
+      "observedExamples": ["conhost.exe", "reg.exe", "usbkeytools.exe"]
+    }
+  },
+  "regression": {
+    "rustWorkspacePassed": 428,
+    "rustWorkspaceIgnoredByDefault": 13,
+    "customDesktopPassed": 111,
+    "customDesktopIgnoredByDefault": 7,
+    "nodePassed": 27,
+    "frontendPassed": 113,
+    "chromiumDomSuitesPassed": 8,
+    "frontendProductionBuildPassed": true,
+    "strictClippyCommunityAndCustomPassed": true
+  },
+  "cleanup": {
+    "originalClaudeWindowPreserved": true,
+    "installedLauncherAndBothAsarsStillMatchOriginalDigests": true,
+    "isolatedProfilesRemoved": true,
+    "syntheticLoopbackProcessesExited": true
+  },
+  "acceptedScope": "Real 3P session panel and day-to-day account queries in the native expanded pane, including with the left sidebar collapsed",
+  "laterPublicSessionEvidence": "windows-claude-3p-https.json",
+  "storeBuild18_35363_2Recheck": {
+    "testedOn": "2026-12-05",
+    "packageVersion": "18.35363.2.0",
+    "desktopVersion": "18.35363.2",
+    "scope": "Unmodified Windows Store app in an isolated profile, using loopback synthetic inference and managed MCP",
+    "stockCopySha256": {
+      "launcher": "06e03451a0eb9ca4ecad9dcef090017d6f1c2213c4a8f2b363bcfad8554d251a",
+      "appAsar": "7a0c69b5f22e9cd689c980bc5dc2b236d73f89f403ee68530074b90b46803748",
+      "ionDistAsar": "2797d8debf0bb2c9b0e6a7665e50be67c49f9baa8c949097e7aeb96cdc5e00cb"
+    },
+    "nativeSurfaces": {
+      "expandedSidebarFooter": "Host gateway account row",
+      "collapsedSidebar": "Show sidebar control and existing right pane",
+      "applicationMenuGroups": ["File", "Edit", "View", "Go", "Help"],
+      "connectorDetailsShowBothInteractiveTools": true,
+      "directLaunchOrPinInConnectorDetailsSeen": false,
+      "commandPaletteSearchForFixtureReturnedNoResults": true,
+      "systemTrayRechecked": false
+    },
+    "fixtureConfigurationWarning": "This fixture supplied an unsupported inferenceModels entry label. CCA's gateway profile generator does not emit that property.",
+    "queryBeforeRestart": {
+      "inlineCardAndRightPaneRendered": true,
+      "initialBalanceHiddenAndKeyValid": true,
+      "refreshModes": ["healthy", "disconnected", "reconnected"],
+      "disconnectKeptBalanceHiddenAndKeyUnverified": true,
+      "reconnectKeptBalanceHiddenAndRestoredValidKey": true,
+      "cumulativeJobProcessesInQueryInterval": [74, 74],
+      "modelMessageCountsInQueryInterval": [5, 5]
+    },
+    "coldPinnedSession": {
+      "normalExitReducedFirstJobToZero": true,
+      "newProcessReopenedSameIsolatedProfile": true,
+      "pinnedSessionClickRestoredCardWithoutNewPrompt": true,
+      "firstSnapshotHadNoAmountAndKeyWasValid": true,
+      "automaticModelMessagesDuringLaunchAndReopen": 4,
+      "automaticModelMessagesInvokedAccountTool": false,
+      "rightPaneRefreshes": 3,
+      "cumulativeJobProcessesThroughThirdRefreshResponse": [35, 35],
+      "idleJobProcessOver21SecondsAfterThirdRefreshResponse": 1,
+      "collapsedSidebarRefreshCumulativeJobProcesses": [36, 36],
+      "modelMessageCountsThroughAllStableRefreshes": [9, 9],
+      "maskedFramesSampledAfterRestart": 23700,
+      "maskedFramesWithAmount": 0
+    },
+    "totalMaskedSnapshots": 9,
+    "snapshotResponsesContainingAmount": 0,
+    "managerProcessesObservedAtQueryChecks": 0,
+    "cleanup": {
+      "isolatedHostExitedNormally": true,
+      "syntheticLoopbackExited": true,
+      "originalClaudeWindowPreserved": true,
+      "isolatedProfileAndHostCopyRemoved": true
+    }
+  },
+  "managedRenderingPolicyProbe": {
+    "testedOn": "2026-12-06",
+    "packageVersion": "18.35363.2.0",
+    "scope": "Byte-verified stock program in disposable 3P profiles on non-input Windows desktops. Each used a synthetic loopback gateway and a managed connector.",
+    "initialProbe": "The first private desktop run reached connector discovery but rendered an empty window after Welcome.",
+    "privateDesktopLaunchOptions": [
+      "--disable-gpu",
+      "--disable-backgrounding-occluded-windows"
+    ],
+    "disableNonessentialServices": {
+      "false": {
+        "discoveryRequests": 2,
+        "toolListRequests": 1,
+        "openPanelToolCalls": 1,
+        "panelResourceReads": 1,
+        "accountCardAndExpandedPaneRendered": true,
+        "firstSnapshotOmittedAmount": true,
+        "maskedUiShowsValidSyntheticKey": true,
+        "stableRefreshes": 3,
+        "cumulativeHostProcessesDuringRefreshes": [72, 72],
+        "inferenceCallsDuringRefreshes": [5, 5],
+        "responsesWithAmount": 0
+      },
+      "true": {
+        "discoveryRequests": 2,
+        "toolListRequests": 1,
+        "openPanelToolCalls": 1,
+        "panelResourceReads": 1,
+        "hostDisplayedPanelError": true,
+        "contentSecurityPolicyFrameSources": "'self'",
+        "widgetFrameDenials": 2,
+        "accountSnapshots": 0
+      }
+    },
+    "panelRenderingComparisonVerified": true,
+    "officialPolicy": {
+      "reference": "https://claude.com/docs/third-party/claude-desktop/extensions#supported-mcp-servers",
+      "blockedWidgetOrigin": "*.claudemcpcontent.com",
+      "controlsWidgetRender": "disableNonessentialServices"
+    },
+    "testDesktopsReceivedInput": false,
+    "existingHostProcessesAndClaudeProtocolAssociationPreserved": true,
+    "stockLauncherAndArchivesUnchanged": true,
+    "disposableProfilesAndStockCopyRemoved": true,
+    "activeTestProcessesAfterCleanup": 0,
+    "releaseVerification": {
+      "rustWorkspacePassed": 450,
+      "lockedDesktopPassed": 122,
+      "nodePassed": 40,
+      "frontendPassed": 123,
+      "chromiumDomScenariosPassed": 9,
+      "strictCommunityAndLockedClippyPassed": true,
+      "nativeWebView2": {
+        "rendererPolicyHelpInUiAndReadme": true,
+        "managedMcpConfigurationUnchanged": true,
+        "verifiedExports": 4,
+        "observedExternalRequests": 0,
+        "claudeZipSha256": "54e42c7d7e3fc2f3ab436e8a0bb303c59ddeb3137c044a0fff7d65138c515724"
+      },
+      "manualAcceptanceExe": {
+        "architecture": "Windows x64",
+        "signature": "unsigned",
+        "bytes": 21835264,
+        "sha256": "fbb16ec93b4bb35a1c16d7ee981cbdb099b70f988d65b57322dc1bd29e863b71",
+        "previousRootSha256": "1e333b6ddc5bea4646db0068b63640eede78f3b3a3f76ec39643241cfff56625"
+      }
+    }
+  },
+  "liveProviderClientQuota": {
+    "testedOn": "2026-12-05",
+    "packageVersion": "18.35363.2.0",
+    "scope": "Unmodified Windows Store app in a disposable profile. Synthetic inference and a private loopback managed MCP connector backed by the authorized test provider's real read-only HTTPS endpoints.",
+    "provider": {
+      "quotaCurrency": "USD",
+      "quotaScope": "keyBudget",
+      "verifiedHttpsModelListResponses": 15,
+      "verifiedHttpsQuotaResponses": 14,
+      "independentModelListVerificationBeforeCrossOriginQuota": true,
+      "actualAmountOmittedFromEvidence": true,
+      "readOnlyProviderRequests": true,
+      "publicConnectorWithActualProviderOAuthTested": false
+    },
+    "privateBoundary": {
+      "unscopedLoopbackRequestHttpStatus": 403,
+      "unscopedReplyContainedAmount": false,
+      "maskedRepliesContainingAmount": 0,
+      "syntheticInferenceRequestsOfferedAppOnlyAccountTool": 0,
+      "providerResponsesEchoingTestCredential": 0,
+      "textFilesCheckedForCredential": 68,
+      "filesContainingCredential": 0
+    },
+    "liveSession": {
+      "firstSnapshotMaskedAndIndependentKeyCheckSucceeded": true,
+      "explicitRevealMatchedTheProviderClientQuota": true,
+      "simulatedQuotaOutageClearedAmountWhileModelListVerificationSucceeded": true,
+      "simulatedConnectorDisconnectClearedAmountAndMarkedKeyUnverified": true,
+      "recoveredQuotaKeptMaskAndRestoredIndependentKeyCheck": true,
+      "cumulativeHostProcessesInWarmQueryInterval": [73, 73],
+      "inferenceRequestsInWarmQueryInterval": [5, 5],
+      "managerProcessesAtBaseline": 0
+    },
+    "coldPinnedSession": {
+      "actualClientQuotaWasVisibleBeforeExit": true,
+      "normalExitReducedOldJobToZero": true,
+      "restartedUsingSameProfileAndDifferentProcess": true,
+      "originalPinnedConversationRestoredWithoutNewUserPrompt": true,
+      "firstSnapshotReturnedVerifiedStatusAndNoAmount": true,
+      "newHostProcessesObservedDuringColdIdleBeforeTheFirstRefreshRequest": 1,
+      "stableMaskedRefreshes": 3,
+      "cumulativeHostProcessesInStableQueryInterval": [35, 35],
+      "inferenceRequestsInStableQueryInterval": [9, 9],
+      "managerProcessesAtBaseline": 0,
+      "maskedFramesSampled": 27330,
+      "framesShowingAmountWhileMasked": 0
+    },
+    "cleanup": {
+      "isolatedHostExitedNormally": true,
+      "loopbackListenersVerifiedClosed": 2,
+      "isolatedProfileAndHostCopyRemoved": true,
+      "originalClaudeWindowPreserved": true
+    }
+  },
+  "pending": [
+    "direct account shortcut in the Claude sidebar footer, Windows application menu, and existing system tray",
+    "Claude 3P in-client routing",
+    "Antigravity App fixed footer and in-client routing",
+    "live provider and cross-platform verification"
+  ],
+  "milestoneStatus": "implementing"
+}

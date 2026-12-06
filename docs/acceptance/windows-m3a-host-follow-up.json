@@ -1,0 +1,109 @@
+{
+  "testedOn": "2026-12-03",
+  "platform": "Windows x64",
+  "priorPublicHttpsRecord": "windows-remote-account-live.json",
+  "milestoneStatus": "implementing",
+  "claudeDesktop": {
+    "version": "18.19841.1",
+    "developerToolsOpenBeforeLaunch": true,
+    "entryToolInvokedAfterUserApproval": true,
+    "resourceDeliveredOverPublicHttps": true,
+    "defaultSandboxWarmImageError": "ERR_BLOCKED_BY_ORB",
+    "sandboxDocumentObservedInThatCapture": false,
+    "renderChecks": {
+      "original": "rendering error",
+      "connectorBoundSandboxOrigin": "rendering error",
+      "scriptFreeHtml": "rendering error",
+      "dualResourceUriMetadataInExistingChat": "rendering error",
+      "referenceSdk1_7_5BeforeProtocolCorrection": "rendering error"
+    },
+    "rootCauseConfirmed": true,
+    "rootCause": "The test server omitted ttlMs and cacheScope on MCP 2026-07-28 catalog and resource responses. Claude 3P reported both missing fields. The standard client's already-approved panel mounted after adding them to the same fixture and endpoint.",
+    "publicHttpsSyntheticAccountPanelAccepted": true,
+    "dailySnapshotRequests": 9,
+    "totalSnapshotRequests": 10,
+    "privacy": {
+      "initialQueryMasked": true,
+      "maskedDisplayFramesSampled": 28650,
+      "maskedFramesShowingAmount": 0,
+      "maskedResponsesContainingAmount": 0,
+      "lateAmountResponsesDiscarded": 1,
+      "outageClearedAmountAndMarkedKeyUnverified": true,
+      "reconnectRestoredKeyStatusWhileAmountWasMasked": true,
+      "manualRevealAfterReconnectShowedNewAmount": true,
+      "invalidKeyKeptAmountMasked": true
+    },
+    "queryProcessSampling": {
+      "method": "Windows Toolhelp32 snapshots of the Claude process tree and known CCA helpers",
+      "samples": 3140,
+      "meanIntervalMs": 42.4,
+      "baselineObservedProcesses": 11,
+      "peakObservedProcesses": 11,
+      "newlyObservedProcesses": 0,
+      "ccaOrHelperObserved": 0
+    },
+    "standardNativePlacement": {
+      "rightPaneOpened": true,
+      "pinCreatedEntryUnderCreate": true,
+      "pinnedShortcutVisibleWithSidebarCollapsed": false,
+      "bottomAccountPositionAccepted": false
+    },
+    "thirdPartyConfiguration": {
+      "loopbackTestSucceededAfterProtocolCorrection": true,
+      "discoveredTools": 2,
+      "publicHttpsTestError": "Unexpected content type: null",
+      "publicInitializeReachedFixture": false,
+      "draftDiscarded": true,
+      "appliedOrSwitchedMode": false
+    }
+  },
+  "codexAppServer": {
+    "version": "0.171.0-alpha.13.2",
+    "scope": "isolated config and synthetic official credentials and sessions",
+    "officialDefaultAndTokenRemovalCommittedInOneBatch": true,
+    "runtimeDefaultAfterBatch": "openai",
+    "staleBatchLeftBothManagedConfigFieldsUnchanged": true,
+    "officialCredentialsAndBothHistoryFilesByteIdentical": true,
+    "explicitAllProviderHistoryReturnsBothSessions": true,
+    "threadListWithoutProviderFilter": {
+      "initialOfficial": ["openai"],
+      "thirdPartyDefault": ["openai"],
+      "returnedToOfficial": ["openai"]
+    },
+    "inferenceRequestsSent": false,
+    "hostSidebarSwitchAccepted": false
+  },
+  "regression": {
+    "workspaceRustPassed": 420,
+    "workspaceDefaultIgnored": 12,
+    "lockedDesktopRustPassed": 111,
+    "lockedDesktopDefaultIgnored": 7,
+    "nativeWindowsAclAndPipeRerunPassed": true,
+    "communityAndLockedStrictClippyPassed": true,
+    "rustfmtChecked": true,
+    "nodePassed": 21,
+    "frontendPassed": 113,
+    "frontendBuildPassed": true,
+    "finalClaudeExportHttpRegressionPassed": true,
+    "nativeCredentialStorePassed": true,
+    "isolatedCodexCliInstallAndRemovalPassed": true,
+    "edge158ExitedBeforeDevToolsConnected": true,
+    "chromiumBrowserUsed": "Chrome 158",
+    "chromiumCodexPointerPassed": true,
+    "chromiumAntigravityDomGroupsPassed": 7
+  },
+  "cleanup": {
+    "publicRelayExited": true,
+    "fixtureBackendExited": true,
+    "loopbackListenerClosed": true,
+    "publicProbeReturnedFixture": false,
+    "temporarySshIdentityRemoved": true,
+    "temporaryClaudePinRemoved": true,
+    "temporaryClaudeConnectorRetainedAtUserRequest": true,
+    "claude3PConfigurationWindowClosed": true,
+    "developerToolsWindowClosed": true,
+    "persistedClaudeDeveloperSettingRestored": true,
+    "claudeDeveloperMenuAbsentAfterNormalRestart": true,
+    "originalAntigravityWindowPreserved": true
+  }
+}

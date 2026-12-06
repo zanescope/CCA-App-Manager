@@ -47,6 +47,12 @@ cargo check --workspace --all-targets --locked
 npm run tauri:dev
 ```
 
+在 Linux 上构建 DEB 和 RPM 时，使用项目的 npm 入口。打包进程会使用标准的 `022` 文件权限掩码，安装后普通用户可以启动程序和读取桌面入口。使用专用的发布构建目录可以避免复用其他掩码创建的二进制。CI 会检查包内权限。
+
+```bash
+CARGO_TARGET_DIR="$PWD/target/linux-release" npm run tauri:build -- --bundles deb,rpm -- --locked
+```
+
 ## 开源合规与安全反馈
 
 本项目为独立开源社区工具，与 OpenAI、Anthropic、Google 均无任何官方从属或合作关系。公开仓库不存储、也不分发任何第三方商业安装包或客户端专有文件。

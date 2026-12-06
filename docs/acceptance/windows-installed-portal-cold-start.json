@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-03",
+  "platform": "Windows x64",
+  "build": {
+    "source": "3893e36",
+    "installedExecutableSha256": "171bc3cad6724744635577486e8f7dd63dafe41ac59b9da265b7cc9b8f8b413b",
+    "installedExecutableBytes": 18635776
+  },
+  "dispatch": {
+    "source": "read-only status URL from an exported Codex sidebar package",
+    "transport": "Windows Shell protocol activation",
+    "persistentCurrentUserAssociation": true,
+    "associationModifiedByTest": false,
+    "receiverProcessesBeforeDispatch": 0,
+    "singleUrlArgument": true,
+    "windowsAfterDispatch": 1,
+    "windowOwnedByInstalledExecutable": true
+  },
+  "observedUi": {
+    "method": "Windows accessibility tree for the new window",
+    "targetClient": "Codex Desktop",
+    "selectedPage": "Fixture Portal",
+    "displayedConnectionState": "当前使用官方订阅",
+    "rejectedLinkBanner": false
+  },
+  "result": "passed"
+}

@@ -1,0 +1,197 @@
+{
+  "testedOn": "2026-12-03",
+  "platform": "Windows x64",
+  "claudeDesktopVersion": "18.19841.1",
+  "priorHostRecord": "windows-m3a-host-follow-up.json",
+  "scope": "Native Claude 3P managed connector test in an unsaved draft, using one synthetic MCP service over two temporary HTTPS routes",
+  "pinggyScreeningControl": {
+    "nativeError": "Unexpected content type: null",
+    "nativeRequestsReceivedByFixture": 0,
+    "curlDefaultReceivedFixtureJson": true,
+    "windowsDefaultHttpStatus": 200,
+    "windowsDefaultContentType": null,
+    "windowsDefaultFixtureMarkerPresent": false,
+    "screeningResponseBytes": 15468,
+    "windowsDefaultBodyMatchedBrowserUserAgentScreeningBodyByteForByte": true
+  },
+  "cloudflareQuickTunnelControl": {
+    "windowsDefaultReceivedFixtureJson": true,
+    "nativeConnectionSucceeded": true,
+    "nativeReportedConnectionMs": 822,
+    "nativeCompletedJsonRpcMethods": [
+      "server/discover",
+      "tools/list"
+    ],
+    "discoveredTools": [
+      "open_account_panel",
+      "account_status"
+    ],
+    "oauthUsed": false
+  },
+  "cleanup": {
+    "draftDiscarded": true,
+    "savedOrAppliedConfiguration": false,
+    "developerModeRestoredAndVerifiedAfterRestart": true,
+    "originalAntigravityWindowPreserved": true,
+    "priorStandardConnectorRetained": true,
+    "bothPublicRelaysExited": true,
+    "backendExited": true,
+    "loopbackListenerClosed": true,
+    "publicProbeReturnedFixture": false,
+    "temporarySshIdentityRemoved": true
+  },
+  "nativePublicSessionRecheck": {
+    "testedOn": "2026-12-05",
+    "appVersion": "18.35363.0",
+    "scope": "Unmodified Windows Claude 3P copy with a fresh profile, a loopback synthetic inference gateway, and a public HTTPS route to the read-only synthetic MCP connector",
+    "transport": {
+      "relay": "Temporary Cloudflare Quick Tunnel, cloudflared 2026.12.0",
+      "initialPublicProbe": "Address allocated. The HTTPS request did not reach the fixture.",
+      "loopbackAndRetriedHttpsInitializationHttpStatus": [200, 200],
+      "nativeDiscoveryMethods": ["server/discover", "tools/list"],
+      "nativePanelMethods": ["tools/call", "resources/read", "tools/call"],
+      "redirectFollowed": false
+    },
+    "liveSession": {
+      "initialSnapshotRequestedOrReturnedBalance": false,
+      "inlineCardAndRightPaneRendered": true,
+      "explicitRevealReturnedSyntheticAmount": true,
+      "http429AndInterruptedReplyKeptOrResetMask": true,
+      "reconnectReturnedValidKeyWithMaskedBalance": true,
+      "rightPaneQueryHttpStatuses": [200, 429, 200, 200, null, 200],
+      "maskedFramesObserved": 18750,
+      "maskedAmountFlashFrames": 0,
+      "stableQueryJobTotals": [74, 74],
+      "stableQueryModelMessageCounts": [5, 5],
+      "managerProcessesDuringChecks": 0
+    },
+    "coldPinnedSession": {
+      "previousSessionExplicitlyDisplayedSyntheticAmount": true,
+      "fileExitReducedOldJobToZero": true,
+      "restartedWithDifferentProcessAndSameProfile": true,
+      "pinnedConversationRestoredPanelWithoutSendingAnotherPrompt": true,
+      "nativeMcpMethodsAfterPinnedClick": ["resources/read", "tools/call"],
+      "firstSnapshotRequestedOrReturnedBalance": false,
+      "firstSnapshotReportedValidSyntheticKey": true,
+      "automaticModelMessageCountsBeforeExitBeforePinnedClickAndAfterPinnedClick": [5, 7, 9],
+      "automaticModelMessagesInvokedAccountTool": false,
+      "stableRightPaneRefreshes": 3,
+      "stableRefreshHttpStatuses": [200, 200, 200],
+      "stableRefreshJobTotals": [36, 36],
+      "stableRefreshModelMessageCounts": [9, 9],
+      "maskedFramesObserved": 18120,
+      "maskedAmountFlashFrames": 0
+    },
+    "cleanup": {
+      "isolatedClaudeExitedNormally": true,
+      "isolatedProfileRemoved": true,
+      "syntheticGatewayStopped": true,
+      "publicRelayStopped": true,
+      "originalClaudeWindowCountsBeforeAndAfter": [1, 1],
+      "originalAntigravityWindowPreserved": true
+    }
+  },
+  "registeredOAuthWindowsAttempt": {
+    "testedOn": "2026-12-05",
+    "desktopBuild": "18.35363.2.0",
+    "stockCopyDigestsVerified": true,
+    "loopbackSyntheticServicesReady": true,
+    "temporaryPublicRelayAllocationHttpStatus": 429,
+    "publicIssuerAllocated": false,
+    "isolatedClaudeStarted": false,
+    "defaultBrowserAuthorizationStarted": false,
+    "originalClaudeWindowPreserved": true,
+    "temporaryCopyAndListenersRemoved": true,
+    "priorPassingRegisteredOAuthEvidence": "linux-m3a-wslg.json#claudeDesktop3pRegisteredOAuth",
+    "retry": {
+      "attemptedAtUtc": "2026-12-05T11:24:10Z",
+      "temporaryPublicRelayAllocationHttpStatus": 429,
+      "alternateRelaySshClosedBeforeHostKeyVerification": true,
+      "allocatedPublicIssuer": false,
+      "isolatedClaudeStarted": false,
+      "syntheticListenersExited": true
+    },
+    "followUp": "#registeredOAuthWindows"
+  },
+  "registeredOAuthWindows": {
+    "testedOn": "2026-12-05",
+    "desktopBuild": "18.35363.2.0",
+    "scope": "Verified Windows Store payload, disposable Claude and Chrome profiles, and a time-bounded HTTPS relay for a synthetic account. The CCA manager was not used in the isolated profile.",
+    "publicPreflight": {
+      "unauthenticatedMcp": 401,
+      "protectedResourceMetadata": 200,
+      "authorizationServerMetadata": 200,
+      "resourceIssuerAndEndpointsMatched": true
+    },
+    "authorization": {
+      "shippedPublicConnectorTemplateUsed": true,
+      "registeredPublicClient": true,
+      "loopbackCallback": "http://127.0.0.1:53280/callback",
+      "pkceS256CodeExchangeVerified": true,
+      "interactiveExchangesForColdRun": 1,
+      "warmTokenRefreshVerified": true,
+      "authorizedDiscoveryAndToolListing": true,
+      "initialBrowserAttempt": "The disposable Chrome profile opened its first-run welcome page and the host timed out waiting for the callback. Prestarting the same isolated Chrome profile with first-run test switches let the system browser follow the native authorization redirect."
+    },
+    "coldStart": {
+      "previousHostActiveProcesses": 0,
+      "testBrowserClosedBeforeRestart": true,
+      "restartStartedAfterAccessTokenExpiry": true,
+      "automaticRefreshWithoutInteractiveAuthorization": true,
+      "openedSamePinnedSessionWithoutNewPrompt": true,
+      "firstQueryShowBalance": false,
+      "firstResponseIncludedAmount": false,
+      "visibleKeyStatus": "valid",
+      "visibleBalanceMasked": true
+    },
+    "processAndPrivacy": {
+      "firstMeasurement": {
+        "jobCumulativeTotals": [34, 35],
+        "shortLivedProcessObservedAtUtc": "2026-12-05T13:41:19.150Z",
+        "firstAccountSnapshotReachedAtUtc": "2026-12-05T13:41:29.179Z",
+        "processIdentityUnresolved": true
+      },
+      "timedRetestPriorQuietSeconds": 146,
+      "timedRefreshes": 3,
+      "timedRefreshJobCumulativeTotals": [35, 35],
+      "timedRefreshModelRequestCounts": [9, 9],
+      "timedRefreshRequestsAndResponsesMasked": true,
+      "disconnectDisplayedUnknownKeyStatus": true,
+      "recoveryDisplayedValidKeyWithBalanceMasked": true,
+      "disconnectAndRecoveryJobCumulativeTotals": [35, 35],
+      "disconnectAndRecoveryModelRequestCounts": [9, 9],
+      "maskedFramesObserved": 51900,
+      "maskedAmountFlashFrames": 0
+    },
+    "windowsRegression": {
+      "communityWorkspaceRustCases": 446,
+      "lockedDistributionRustCases": 122,
+      "nodePrivacyCases": 40,
+      "frontendCases": 123,
+      "chromeDomSuites": 9,
+      "codexSidebarPointerPassed": true,
+      "isolatedLocalPortalWebViewCases": 4,
+      "deepVerificationWebViewPassed": true,
+      "nativeDisposableCredentialRoundTripPassed": true,
+      "strictClippyPassed": ["community", "locked"],
+      "environmentRecovery": "The restricted run failed three ACL and local IPC tests, and all three passed in the native rerun. The frontend worker timeout cleared in serial. The DOM suite passed with the same isolated Chrome runner used for the prior acceptance, after the Edge runs timed out."
+    },
+    "cleanup": {
+      "coldHostExitedNormally": true,
+      "originalClaudeWindowCountsBeforeAndAfter": [1, 1],
+      "originalAntigravityWindowPreserved": true,
+      "systemClaudeProtocolAssociationPreserved": true,
+      "stockPayloadDigestsUnchanged": true,
+      "disposableChromeAndLoopbackServicesStopped": true,
+      "publicIssuersAfterStopHttpStatuses": [404, 404],
+      "isolatedProfileAndTemporaryRelayPackageRemoved": true
+    }
+  },
+  "pending": [
+    "native bottom entry, application menu and existing system tray placement",
+    "3P to standard mode round trip",
+    "live provider authorization and real account amounts",
+    "macOS and Linux host verification"
+  ],
+  "milestoneStatus": "implementing"
+}

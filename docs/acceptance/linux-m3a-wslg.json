@@ -1,0 +1,454 @@
+{
+  "testedOn": "2026-12-05",
+  "platform": "Ubuntu 26.04 LTS x64 on WSLg",
+  "tauriCliVersion": "2.12.6",
+  "scope": "Release Debian packages extracted to separate private installation trees. GIO used the original package desktop entries and executables. The test registered the selected entry in a private XDG profile, ended that D-Bus session and opened the links from a fresh session with the same profile.",
+  "initialFailure": {
+    "desktopExec": "cca-app-manager",
+    "protocolMimeTypesPresent": true,
+    "urlPlaceholderPresent": false
+  },
+  "packagingFix": {
+    "desktopExec": "cca-app-manager %u",
+    "sharedDebAndRpmTemplate": "src-tauri/linux/cca-app-manager.desktop",
+    "regressionTest": "protocol_activation::tests::linux_bundles_forward_one_url_and_use_the_edition_mime_types",
+    "desktopFileValidationPassed": true,
+    "fixedPackagesReusedByteIdenticalReleaseExecutables": true
+  },
+  "locked": {
+    "packageSha256": "ab3f453eca2c34b7b588c71e6ee51c5127598c1337db4daff9c83aeba0c90ff2",
+    "executableSha256": "a29357e61c9cc69ce6842a1ac23acc9a9ebdf16768568240f1dfeb1315c42960",
+    "registeredSchemes": ["cca", "cca-portal"],
+    "managerColdTarget": "Claude Desktop account status",
+    "managerHotTarget": "Codex Desktop account status",
+    "sameDbusOwnerAndX11Window": true,
+    "standalonePortalOpenedWithManagerClosed": true,
+    "standaloneStatus": "Claude Desktop, official subscription"
+  },
+  "community": {
+    "packageSha256": "8e8d833e8c6392ca96b8762d17a32af53b6366f1d990335a3fe8d714a1bc1aaa",
+    "executableSha256": "c838f2f6b77f8144594ebc7527798ebc4cd6979d4109dbbf433222d402a59650",
+    "registeredSchemes": ["cca"],
+    "managerColdTarget": "Claude Desktop official-subscription connection request",
+    "managerHotTarget": "Codex Desktop official-subscription connection request",
+    "sameDbusOwnerAndX11Window": true
+  },
+  "antigravityAppHostPreflight": {
+    "version": "2.38.0",
+    "officialLinuxArchiveSha256": "7e4ab69b1e5074faf438ec66916bc5a1ece3405447fe1d3815b20ebdee4fe07b",
+    "appAsarMatchesVerifiedWindowsBuild": true,
+    "cleanProfileReachedNativeGoogleOrBusinessSignIn": true,
+    "accountPanelTestPending": "An authenticated isolated test identity is required to reach the plugin surface from a clean profile.",
+    "isolatedWindowClosedNormally": true
+  },
+  "antigravityPluginLoader": {
+    "platform": "Ubuntu 26.04 on WSLg",
+    "scope": "Actual Antigravity App ZIP exported by the Windows acceptance binary, Google native Linux plugin loader, isolated profile and disabled network",
+    "googleCliVersion": "1.5.24",
+    "googleCliArchiveSha512MatchedOfficialManifest": true,
+    "ccaAppPluginVersion": "0.1.1",
+    "ccaExportSha256": "fc99bc8bf1651ebcd37b757cfa0bb6625fe5dc2b11f322ea574697432c42d322",
+    "vendorStrictValidationPassed": true,
+    "vendorValidationWarningsOrErrors": 0,
+    "vendorRecognizedThePluginAsEnabledAtTheDocumentedGlobalPath": true,
+    "recognizedSkills": ["cca-portal"],
+    "recognizedMcpServers": ["account"],
+    "isolatedApplicationDefaultCredentialsAvailable": false,
+    "appAccountPanelPending": "Loading this plugin in the Antigravity App GUI still requires an authenticated isolated account. Google documents App OAuth or Google Cloud Application Default Credentials."
+  },
+  "antigravityAppFirstConfiguration": {
+    "platform": "Ubuntu 26.04 on WSLg",
+    "scope": "CCA native installation into an isolated Linux home, with a locked distribution and synthetic connector",
+    "workbenchTestsPassed": 4,
+    "lockedIpcTestsPassed": 2,
+    "directoryRedirectRejected": true,
+    "concurrentInstallPublishedExactlyOnce": true,
+    "existingManualPackagePreserved": true,
+    "invalidArchiveLeftNoVisiblePackageOrStaging": true,
+    "installedFilesIdenticalToZipExport": true,
+    "accountOnlyDistributionDidNotEnableSwitches": true,
+    "nativeWebKit": {
+      "compiledApplicationSha256": "5b8779f805541506bbd096e9704d084d7d92adbe2576d8351561458d31098bd9",
+      "isolatedHomeAndDisabledNetwork": true,
+      "noPluginDirectoryBeforeExplicitClick": true,
+      "accountOnlyFilesPublished": 4,
+      "secondClickPreservedEveryInstalledByte": true,
+      "actualInstalledPluginPassedGoogleStrictValidation": true,
+      "googleCliRecognizedTheInstalledAccountTool": true,
+      "isolatedManagerExitedNormally": true
+    }
+  },
+  "claudeDesktop3p": {
+    "version": "18.35363.2",
+    "officialAptPackageSha256": "524f1235f3d5b49bcd7351569def75c5744155d81db4f1c2d05c42e94f40ea40",
+    "aptReleaseSignatureVerifiedWithVendorFingerprint": true,
+    "scope": "Unmodified native Claude Desktop, separate Linux user profile and a synthetic inference gateway and MCP server on loopback",
+    "nativeConfigurator": {
+      "inferenceConnectedWithSyntheticStaticKeyMs": 57,
+      "mcpConnectedMs": 65,
+      "discoveredTools": ["open_account_panel", "account_status"],
+      "nativeApplySwitchedToClaude3pAfterRelaunch": true
+    },
+    "liveSession": {
+      "inlineAccountAppMounted": true,
+      "expandedRightPaneMounted": true,
+      "firstSnapshotIncludedAmount": false,
+      "dailyMaskedRefreshes": 3,
+      "addedInferenceRequests": 0,
+      "observedProcessesBeforeAndAtPeak": [13, 13],
+      "newlyObservedProcesses": 0,
+      "processSamples": 783,
+      "meanSampleIntervalMs": 17.9
+    },
+    "coldStart": {
+      "explicitRevealBeforeExit": true,
+      "previousHostProcessesFullyExited": true,
+      "pinnedSessionRestoredOriginalCardWithoutNewPrompt": true,
+      "firstSnapshotIncludedAmount": false,
+      "visibleStates": ["余额已隐藏", "合成密钥有效"]
+    },
+    "reconnect": {
+      "explicitRevealVerified": true,
+      "connectionFailureClearedVisibleAmount": true,
+      "recoveredWithoutRequestingOrReceivingAmount": true,
+      "maskedFramesSampled": 2970,
+      "maskedFramesShowingAmount": 0
+    },
+    "cleanup": {
+      "isolatedClaudeProcessesRemaining": 0,
+      "fixtureListenersRemaining": 0,
+      "isolatedDeveloperPreferenceReset": true
+    }
+  },
+  "claudeDesktop3pPublicHttps": {
+    "testedOn": "2026-12-05",
+    "version": "18.35363.2",
+    "scope": "Ubuntu WSLg, unmodified official host and disposable profile, local synthetic inference and temporary public HTTPS to a synthetic MCP account",
+    "transport": {
+      "vendorPackageSha256Verified": true,
+      "relayExposedOnlyTheMcpPort": true,
+      "publicTlsInitializeHttpStatus": 200,
+      "nativeDiscoveryAndCatalogCompletedOverHttps": true,
+      "nonSecretManagedRoutingHeaderReceived": true
+    },
+    "authorizationBoundary": {
+      "nativeDiscoveryHttpStatusWhenFixtureRequiredAuthorization": 401,
+      "accountReadsWhileDenied": 0,
+      "syntheticReadOnlyEntryApprovedOnceAfterFixtureAllowedRequests": true,
+      "deployedProviderOAuthTested": false
+    },
+    "warmQuery": {
+      "inlineCardAndRightPaneMounted": true,
+      "firstSnapshotRequestedOrReturnedAmount": false,
+      "httpsStatuses": [200, 429, 200],
+      "simulatedRateLimitReachedMcpAccountTool": false,
+      "successfulRefreshesWithAmount": 0,
+      "inferenceRequestsDuringRefreshes": [6, 6],
+      "processCountsAtBaselineAndPeak": [13, 13],
+      "newlyObservedProcesses": 0,
+      "processSamples": 1525
+    },
+    "coldPinnedSession": {
+      "syntheticAmountVisibleBeforeExit": true,
+      "normalQuitLeftZeroProcessesForIsolatedExecutable": true,
+      "sameProfileRelaunchedWithDifferentPid": true,
+      "originalPinnedConversationRestoredCardWithoutUserPrompt": true,
+      "firstSnapshotRequestedOrReturnedAmount": false,
+      "visibleStates": ["余额已隐藏", "合成密钥有效"],
+      "rightPaneRefreshes": 3,
+      "refreshResponseAmounts": 0,
+      "inferenceRequestsDuringRefreshes": [9, 9],
+      "processCountsAtBaselineAndPeak": [13, 13],
+      "newlyObservedProcesses": 0,
+      "processSamples": 1200,
+      "maskedFramesSampledBeforeStableRefreshes": 3210,
+      "maskedFramesShowingAmount": 0,
+      "managerProcessesObservedDuringChecks": 0
+    },
+    "cleanup": {
+      "isolatedHostExitedNormally": true,
+      "isolatedProfileAndPackageCopyRemoved": true,
+      "syntheticLoopbackListenersRemaining": 0,
+      "relayExited": true,
+      "publicFixtureReachableAfterShutdown": false
+    }
+  },
+  "claudeDesktop3pRegisteredOAuth": {
+    "testedOn": "2026-12-05",
+    "host": "Official Ubuntu x64 Claude Desktop 18.35363.2 in an isolated WSL virtual display",
+    "packageSha256": "524f1235f3d5b49bcd7351569def75c5744155d81db4f1c2d05c42e94f40ea40",
+    "scope": "Synthetic managed Streamable HTTP MCP OAuth with preregistration and public HTTPS",
+    "unauthenticatedHttpStatus": 401,
+    "protectedResourceMetadataVerified": true,
+    "issuerMetadataMatched": true,
+    "dynamicRegistrationEndpointPresent": false,
+    "nativeHostFetchedProtectedResourceAndIssuerMetadata": true,
+    "isolatedSecretServiceUnlocked": true,
+    "nativeConnectOpenedAuthorizationWithRegisteredClientAndScope": true,
+    "nativeConnectWaitedForTheLoopbackCallback": true,
+    "dynamicRegistrationRequestsObserved": 0,
+    "initialVirtualDesktopAttempt": {
+      "browserCallbackTimedOut": true,
+      "authorizationCodeExchangeVerified": false
+    },
+    "sameGuestBrowserRetest": {
+      "browser": "Official Linux x64 Chrome for Testing 158.0.8127.107",
+      "browserArchiveSha256": "6cd5523dce2a8fe69e1578f36602afcee2ddda3d89ca8030abe25d60929353f7",
+      "browserSandboxKeptEnabled": true,
+      "isolatedBrowserReachedLoopbackInPreflight": true,
+      "usedRealPackagedManagedConnectorExportAsTemplate": true,
+      "templateZipSha256": "dd9254d2139e0c03e2f0fe817843c15a1f00e9854797b7320a3ac221c860d937",
+      "nativeConnectOpenedTheBrowserOnce": true,
+      "browserReturnedToNativeLoopbackCallback": true,
+      "verifiedS256AuthorizationCodeExchanges": 1,
+      "issuedRefreshGrantsObserved": 6,
+      "authorizedMcpDiscoveryAndToolCatalog": true
+    },
+    "authorizationCodeExchangeVerified": true,
+    "refreshVerified": true,
+    "coldPinnedSession": {
+      "syntheticAmountVisibleBeforeNormalQuit": true,
+      "isolatedExecutableProcessesAfterQuit": 0,
+      "previousAccessTokenExpiredBeforeRelaunch": true,
+      "sameProfileRelaunchedWithDifferentPid": true,
+      "authorizationAndBrowserLaunchRepeated": false,
+      "renewedTokenAfterRelaunch": true,
+      "originalPinnedConversationRestoredCardWithoutUserPrompt": true,
+      "firstSnapshotRequestedOrReturnedAmount": false,
+      "visibleStates": ["余额已隐藏", "合成密钥有效"],
+      "rightPaneRefreshes": 3,
+      "maskedSnapshotsIncludingFirstAndRefreshes": 4,
+      "maskedResponsesContainingAmount": 0,
+      "maskedFrames": 3240,
+      "framesWithVisibleAmountUnderMask": 0,
+      "processSamples": 1031,
+      "baselineAndPeakProcesses": [13, 13],
+      "newlyObservedProcesses": 0,
+      "inferenceRequestsDuringRefreshes": 0,
+      "managerProcessObservedInGuest": false
+    },
+    "rateLimitAndRecovery": {
+      "authenticatedMcpRateLimitStatus": 429,
+      "accountToolReadsWhileLimited": 0,
+      "manualRefreshRecovered": true,
+      "recoveredResponseContainedAmount": false
+    },
+    "relayClosedAndIsolatedProfileRemoved": true,
+    "publicIssuerReachableAfterShutdown": false,
+    "pending": "Deployed provider OAuth and native Linux hardware. The browser setup is specific to the isolated WSL test."
+  },
+  "linuxConnectionVault": {
+    "scope": "Linux connections backend from the current source tree. The earlier Debian package hashes in this record cover protocol activation.",
+    "service": "GNOME Keyring 50, disposable Linux home and private D-Bus session",
+    "isolatedPersistentDefaultCollection": true,
+    "nativeBinaryRoundTrip": {
+      "bytes": 8193,
+      "overwriteEmptyAndDeletePassed": true
+    },
+    "credentialWritesRejectedWithoutPublishingEntries": [
+      "missing default collection",
+      "session collection selected as default",
+      "locked persistent default collection"
+    ],
+    "claudeDesktopEngine": {
+      "test": "native_linux_vault_recovers_claude_desktop_switch_and_restores_official_files",
+      "previewDoesNotWrite": true,
+      "interruption": "after the terminal commit decision and before audit completion",
+      "recoveryPublishedProviderSlot": true,
+      "savedProviderReactivationPassed": true,
+      "officialConfigurationCookiesAndHistoryByteIdentical": true,
+      "publicStateAndAuditOmitSyntheticKey": true
+    },
+    "managerTab3": {
+      "binary": "Locked-edition debug build from the current source tree with the production frontend embedded",
+      "executableSha256": "127ac00087d1e363c1560692cd308cd25ff9958eac620f2c13458dd959103e9b",
+      "fixture": "Synthetic Claude Desktop configuration, Cookies and history in a private XDG profile",
+      "previewAndCancelLeftClientFilesUnchanged": true,
+      "userConfirmationRequired": true,
+      "distinctManagerProcesses": 5,
+      "confirmedSlots": ["Provider", "Official", "Provider", "Official"],
+      "savedProviderReusedWithoutEnteringKeyAgain": true,
+      "officialConfigurationCookiesAndHistoryByteIdentical": true,
+      "syntheticKeyAbsentFromLogsAndPublicState": true,
+      "allManagerWindowsClosedNormally": true
+    },
+    "nativeTestsPassed": 2,
+    "standardConnectionsTestsPassed": 47,
+    "strictConnectionsClippyPassed": true,
+    "disposableCredentialEntriesRemaining": 0
+  },
+  "releasePackageRecheck": {
+    "scope": "Earlier x64 release binaries extracted from the actual DEB and RPM archives and tested with their original desktop entries on Ubuntu WSLg. The Fedora installation record below supersedes these archives for machine-installed package use. Registration and activation used separate D-Bus sessions under one private XDG profile.",
+    "tauriCliVersion": "2.12.6",
+    "executableBytesMatchReleaseAfterNormalizingOnlyTheTauriFormatMarker": true,
+    "allDesktopFilesPassValidationAndForwardOneUrl": true,
+    "allFourPackagesPassedColdDeliveryAndSameWindowHotDelivery": true,
+    "locked": {
+      "registeredSchemes": ["cca", "cca-portal"],
+      "deb": {
+        "packageSha256": "bfc533f5a723ea2076e619780c0a51a86563442ae0d3af6098e730509c2a4cab",
+        "executableSha256": "de692e507d3c7680145ee72573d955e1c82da3cc6dfbf05d5d685f73e820db37"
+      },
+      "rpm": {
+        "packageSha256": "a48edf5c8c117b00105e63cf90467b9faf87fa6fe6eee3a6537b609599826369",
+        "executableSha256": "33186886646757813ea3fe58fb470549558c10fb172fd9c1ed3fb86286393c57"
+      },
+      "bothFormatsOpenStandaloneClaudeStatusWithManagerClosed": true,
+      "rpmTab3": {
+        "launchPath": "Original installed desktop entry via GIO",
+        "credentialStore": "Isolated GNOME Keyring 50",
+        "distinctManagerProcesses": 5,
+        "previewAndCancellationPreservedOriginalFiles": true,
+        "confirmedSlots": ["Provider", "Official", "Provider", "Official"],
+        "savedProviderReusedWithoutReenteringKey": true,
+        "officialConfigurationCookiesAndHistoryByteIdentical": true,
+        "syntheticKeyAbsentFromLogsAndPublicState": true,
+        "disposableCredentialEntriesRemaining": 0
+      }
+    },
+    "community": {
+      "registeredSchemes": ["cca"],
+      "deb": {
+        "packageSha256": "76cff640803da479a993d58900893a304fab9ffc0ab179a592825d94e1b4ea6d",
+        "executableSha256": "51a7e8b52dc0a94d8214a4eba9ba6e57e2a9e9d0adf46afda1f40b975e1ae7b3"
+      },
+      "rpm": {
+        "packageSha256": "bb4277815af552a5e285aaa1e76b4b5d98678bae063f51788845f8d3facf63b8",
+        "executableSha256": "a7abdc072c0d1bc163f75e9e6ad97c370261d75ad278a2e0433bdfd45de49a4b"
+      }
+    },
+    "productionSystemAssociationChanged": false
+  },
+  "appImageActivation": {
+    "testedOn": "2026-12-06",
+    "scope": "Ubuntu 26.04 on WSL2, ordinary user, private Weston headless Wayland compositor and D-Bus sessions. Tauri CLI 2.12.6 built both AppImages from the edition-specific Linux release executables extracted from previously tested DEBs.",
+    "launcherIntegration": "The test registered each packaged desktop entry with GIO under an isolated XDG profile, with Exec pointing to the AppImage's absolute path. Registration survived a fresh D-Bus session. The path contained spaces and non-ASCII characters.",
+    "runtimeModesVerified": ["FUSE", "extract-and-run"],
+    "sameWindowEvidence": "Unchanged D-Bus process owner and AT-SPI window object across the Claude Desktop cold activation and Codex Desktop forwarded activation",
+    "community": {
+      "bytes": 88840696,
+      "sha256": "9f9ebbb4b17badcb46f22ebb581f507349087e5203acdc98e42a33d6ca4b6dae",
+      "schemes": ["cca"],
+      "coldAndSameWindowHotActivationPassed": true
+    },
+    "locked": {
+      "bytes": 88947192,
+      "sha256": "d11708c5a8ac1599fae0809fe1834eae61eeeb5304485ab955a6705eda5065eb",
+      "schemes": ["cca", "cca-portal"],
+      "coldAndSameWindowHotActivationPassed": true,
+      "standaloneClaudeStatusOpenedWithManagerClosed": true
+    },
+    "packageChecks": {
+      "appImageSquashfsExecutableDesktopIconAndDirectoryModesVerified": true,
+      "bothIncorrectEditionSchemeExpectationsRejected": true,
+      "finalDebAndRpmModesRechecked": true,
+      "nativeProtocolActivationTestsPassed": 3,
+      "ciBuildAndVerifierUpdated": true
+    },
+    "productionSystemAssociationChanged": false,
+    "isolatedFuseMountsAndManagerProcessesClosed": true,
+    "pending": "Independent physical Linux desktop verification"
+  },
+  "fedoraNativeRpmInstall": {
+    "testedOn": "2026-12-05",
+    "scope": "Final community and locked Linux x64 packages. Actual DNF install and removal in an isolated Fedora 45 WSLg distribution. Actual GIO activation of Debian payloads in private Ubuntu 26.04 WSLg mount and D-Bus sessions.",
+    "image": {
+      "name": "Fedora WSL Base 45-1.4 x86_64",
+      "sha256": "d20e476140d4cb121b85b1ad2b8fd6bf9fc2750140a7212ad4051ae3c6bd1e23",
+      "signedChecksumsVerified": true
+    },
+    "oldRpmInstall": {
+      "dnfInstallSucceeded": true,
+      "installedExecutableMode": "0700",
+      "installedDesktopEntryMode": "0600",
+      "ordinaryUserCouldLaunch": false,
+      "gioCouldLoadInstalledHandler": false
+    },
+    "build": {
+      "tauriCliVersion": "2.12.6",
+      "callerUmask": "0077",
+      "linuxNpmTauriUmask": "0022",
+      "sharedHookRejectedDirectUnsafeBundlingForBothFlavors": true,
+      "allFourFinalArchivesPassedPermissionRegression": true,
+      "installedRpmExecutableMode": "0755",
+      "installedRpmDesktopEntryMode": "0644"
+    },
+    "community": {
+      "deb": {
+        "sha256": "3734979aa7497d4cace1402f180eea4e301444b08713aab52e6c113281337d95",
+        "bytes": 8050800,
+        "ubuntuWslgColdActivationAndSameWindowForwarding": true
+      },
+      "rpm": {
+        "sha256": "a5c4a156aecc778c7dd625d32d637d2259a82ba05bcdd13e7b854eb3937cef02",
+        "bytes": 8055991,
+        "installedExecutableSha256": "4dba727eb09fdd750098304bef8a82ddcf59116a1e02aa045c379f390146b434",
+        "dnfInstallAndRemoval": true,
+        "rpmFileVerificationPassed": true,
+        "fedoraWslgColdActivationAndSameWindowForwarding": true
+      },
+      "advertisedSchemes": [
+        "cca"
+      ]
+    },
+    "locked": {
+      "deb": {
+        "sha256": "023494b2a790d7fb51a479f500f8d746b65b6b38a1ad4d472e4075c5f6043010",
+        "bytes": 8163700,
+        "ubuntuWslgColdActivationAndSameWindowForwarding": true
+      },
+      "rpm": {
+        "sha256": "ae7c13d0ccf669fa04d0727c5dac170a743c5314bc8b1e99cf60ae3f92cca4c3",
+        "bytes": 8169340,
+        "installedExecutableSha256": "5e7b3b6229a5be377b1ccd6f1da7611c45b4157c7554dcbaa8de1645b3822f3d",
+        "dnfInstallAndRemoval": true,
+        "rpmFileVerificationPassed": true,
+        "fedoraWslgColdActivationAndSameWindowForwarding": true
+      },
+      "advertisedSchemes": [
+        "cca",
+        "cca-portal"
+      ],
+      "bothFormatsOpenedStandaloneClaudeStatusWithManagerClosed": true
+    },
+    "productionSystemAssociationChanged": false,
+    "laboratoryFedoraApplicationRemovedAndGuestStopped": true
+  },
+  "linuxSourceRegression": {
+    "testedOn": "2026-12-05",
+    "workspaceTestsPassed": 437,
+    "workspaceTestsIgnoredByDefault": 10,
+    "lockedDesktopTestsPassed": 118,
+    "lockedDesktopTestsIgnoredByDefault": 3,
+    "strictCommunityWorkspaceClippyPassed": true,
+    "strictLockedDesktopClippyPassed": true,
+    "codexSidebarFixture": {
+      "failureBeforeFix": "The signed-pipe fixture forced Windows navigation while running on Linux and advertised an extra status-page tool.",
+      "usesHostPlatformForNavigation": true,
+      "assertsExactToolsAndStatusPageCapability": true,
+      "targetedTestPassed": true,
+      "passedInLinuxAndWindowsCommunityAndLockedTests": true
+    }
+  },
+  "windowsRegression": {
+    "scope": "Windows regression for the initial WSLg validation. The subsequent Windows artifact is recorded under sub2ApiUsageAdapter in windows-m3a-closeout.json.",
+    "cargoWorkspaceTestsPassed": 441,
+    "cargoLockedDesktopTestsPassed": 119,
+    "nodeTestsPassed": 32,
+    "frontendTestsPassed": 121,
+    "frontendProductionBuildPassed": true,
+    "chromiumDomGroupsPassed": 8,
+    "exportedCodexSidebarPointerPassed": true,
+    "strictCommunityWorkspaceClippyPassed": true,
+    "strictLockedDesktopClippyPassed": true,
+    "rootAcceptanceExeSha256": "9903a7675e741473f4504baffe55839ebd50b2d7dd52f509164d6d7508cd17a1"
+  },
+  "productionSystemAssociationChanged": false,
+  "managerAndStandaloneWindowsClosed": true,
+  "pending": [
+    "Physical Linux desktop and client-host verification",
+    "macOS system activation and host verification",
+    "client-native surfaces and route-switching paths still open in the M3A roadmap"
+  ],
+  "milestoneStatus": "implementing"
+}

@@ -8,7 +8,9 @@ M3A 的 [connections 引擎](../../crates/engines/connections) 覆盖 Codex Desk
 
 预览返回槽位方向、目标主机、受影响的文件与字段、是否同步历史，以及绑定本次配置和历史的确认摘要。提交前在跨进程配置锁内重读。目标为第三方时，预览、确认和已提交事务的恢复均按调用方提供的端点策略核验 HTTPS 主机。返回官方时直接使用官方槽位。
 
-每个客户端、配置根分别保存槽位身份。Windows Credential Manager 或 macOS Keychain 保存第三方密钥与配置快照。公开 WAL 只登记槽位指针、摘要与恢复标识。提交决定前中断可以回滚，提交决定持久化后，恢复入口按锁内的同一份意图补齐客户端写入，再完成审计和暂存清理。现场文件出现第三种内容时暂停恢复，保留外部改动。
+每个客户端、配置根分别保存槽位身份。第三方密钥与配置快照保存在 Windows Credential Manager、macOS Keychain 或 Linux Secret Service。公开 WAL 只登记槽位指针、摘要与恢复标识。提交决定前中断可以回滚，提交决定持久化后，恢复入口按锁内的同一份意图补齐客户端写入，再完成审计和暂存清理。现场文件出现第三种内容时暂停恢复，保留外部改动。
+
+Linux 通过当前用户的 D-Bus 会话访问凭据库。新条目写入已解锁的默认持久集合，查找既有条目时跨集合匹配应用标识和不透明记录标识，避免更换默认集合后丢失引用。条目锁定或存在重复匹配时返回错误，缺少持久默认集合时拒绝创建条目。各平台共用跨进程锁和两代快照发布机制。[Secret Service 接口](https://specifications.freedesktop.org/secret-service/latest-single/)
 
 Codex 切出时保存官方凭据。API 使用独立提供商的 Bearer 凭据。切回时保留客户端已刷新的官方 OAuth，官方文件缺失时从受保护快照恢复。历史处理同时识别配置根与 `sqlite/` 下的 `state_5.sqlite`，使用 SQLite Backup API 保存本次所需备份，按会话身份修改 `threads.model_provider` 和活动、归档 JSONL 首行的提供商字段。已存在的其他提供商历史保留原归属，API 期间新建的本槽位会话随回切转入官方。完成后删除事务临时数据库副本。若客户端在管理器中断后重新运行，恢复时也会核对晚到的会话、移到归档目录的原会话及刷新的官方凭据。
 
@@ -30,9 +32,13 @@ API 激活期间，客户端从自身配置格式规定的字段读取第三方�
 
 Windows Credential Manager 的独立测试使用一次性应用条目，验证 8,193 字节的分块存取、覆盖、空值与删除。固定 Windows Codex 另已验证真实 OAuth 登录和切回官方后的额度读取。macOS Keychain 真机测试和其他宿主的真实账户登录按平台继续验收。[原生凭据库测试](../../crates/engines/connections/src/vault/tests.rs) · [Windows Codex 验收](../acceptance/windows-codex-native-route-switch.json)
 
+Ubuntu WSLg 使用隔离的 GNOME Keyring 50 验证了原生二进制凭据的分块存取和清理。缺少默认集合、默认集合为临时会话集合或持久集合锁定时，写入均被拒绝，凭据库保持空白。Claude Desktop 事务验证了提交决定已落盘但审计未完成时的恢复、回切官方与重新启用已保存线路。合成官方配置、Cookies 和历史文件字节一致，公开事务文件和审计均通过脱敏检查。[Linux 原生事务专项](../../crates/engines/connections/tests/switch/linux_vault.rs) · [Linux WSLg 验收](../acceptance/linux-m3a-wslg.json)
+
 ## 桌面切换与验收
 
 桌面切片以 `main` 的引擎提交 `f1b03b6` 为基线。打开 Tab 3 后，`get_build_flavor` 读取公开的发行版配置，`get_connection_status` 只读查询当前槽位、已保存的服务商与待恢复状态。现有客户端配置无法辨认时，界面显示「当前槽位尚未识别」。
+
+Ubuntu WSLg 上以锁定版调试构建和真实 WebKit 窗口复验 Tab 3。取消预览保留文件，确认后才提交槽位。完全关闭管理器并重启后，可预览切回官方，也可直接预览已保存线路。测试对照合成 Claude Desktop 配置、Cookies 和历史，切回官方后逐字节一致。[Tab 3 实测记录](../acceptance/linux-m3a-wslg.json)
 
 | 用户操作 | 桌面契约 |
 | --- | --- |
@@ -71,13 +77,13 @@ Windows 与 Linux 通过单实例转交接收热启动请求，macOS 使用系�
 
 `preview_connection_import` 把该请求交给现有连接引擎，返回 Tab 3 使用的差分与一次性票据。`confirm_connection_switch` 在配置锁内重新验证现场和发行策略后才写入。外部链接不能携票据完成确认。导入请求从收件起有效五分钟。后到的链接、取消或过期会使旧请求及其确认票据失效。已保存线路按现行策略重新校验，官方槽位仍可单独预览和确认。
 
-Windows 本地验收覆盖 MSI 中的 `cca` 注册和单 URL 启动命令、冷启动与双进程转交，以及原生 Tauri IPC 的白名单、票据撤销、切回官方和脱敏断言。生产前端使用隔离的 IPC 测试数据，在真实 Edge 中完成导入、预览、取消和确认。macOS 和 Linux 的系统协议激活待相应宿主实测。
+Windows 本地验收覆盖 MSI 中的 `cca` 注册和单 URL 启动命令、冷启动与双进程转交，以及原生 Tauri IPC 的白名单、票据撤销、切回官方和脱敏断言。生产前端使用隔离的 IPC 测试数据，在真实 Edge 中完成导入、预览、取消和确认。Ubuntu WSLg 已用社区版和锁定版 DEB、RPM 的包内入口验证协议冷启动及同窗口转发。锁定版 RPM 的入口也通过了 Tab 3 预览、确认和重启后的线路回切。重建后的两种 RPM 已在 Fedora 45 WSLg 通过 DNF 安装、普通用户协议启动和卸载。原生 Linux 实机和 macOS 的系统协议及宿主验收继续待验。[Linux 协议验收](../acceptance/linux-m3a-wslg.json)
 
 2026-11-29 通过 Windows 本地切片验收。Rust 工作区通过 331 项，另通过独立的 Windows 双进程协议转交和系统凭据库专项。严格 Clippy、全目标编译检查和格式检查通过。前端通过 8 项 Node 测试、57 项 React 测试（含 7 项新增深链用例）和 7 组 Edge DOM 回归。社区版与锁定版分别编译，各通过 6 项发行策略测试。
 
 ## 中立的多服务商接口配置与官方订阅无损互切规范
 
-- **完全可选、透明可控**：接口配置功能（Tab 3）与安装、汉化、模型核验完全解耦。API 密钥与官方 OAuth 快照统一交给操作系统钥匙串（Windows Credential Manager / macOS Keychain）管理，修改本地配置文件前必须先向用户展示变更对比（Diff 预览）并获得确认。国内非技术用户只需填写国内可直连的接口地址和 API Key，即可直接启用各客户端，无需手动编辑环境变量或配置系统代理。
+- **完全可选、透明可控**的接口配置（Tab 3）与安装、汉化、模型核验完全解耦。API 密钥与官方 OAuth 快照统一交给当前平台的系统凭据库。修改本地配置文件前须展示差异并获得用户确认。用户可填写可直连的接口地址和 API Key，无需手动编辑环境变量或配置系统代理。
 - **官方订阅 ⇄ 第三方 API 双槽位无损互切（强制放行）**：
   - 汉化界面与接入模式解耦：用户切回官方订阅登录时完整保留已应用的中文汉化。
   - 引擎强制保留 `alwaysAllowOfficialSubscription: true`（不可由发行版配置关闭）：即便在 `allowCustomEndpoints: false` 的锁定发行版中，后端仅禁止写入未授权的第三方中转地址，永远允许用户一键无损切回官方订阅槽位（`OfficialProfile`），且不清理官方 OAuth 凭据或浏览器会话。
