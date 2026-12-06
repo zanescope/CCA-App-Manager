@@ -156,17 +156,33 @@ mod tests {
             ag.verify_installation(std::path::Path::new("."), None),
             CodeSignatureStatus::UnsignedOrUnverified
         );
-        // Codex & Claude route to PlatformSignatureVerifier; missing exe still fails safely to UnsignedOrUnverified.
+        // Codex & Claude route to PlatformSignatureVerifier and fail safely (never VerifiedOfficial):
+        // on macOS `codesign --verify` inspects the bundle root `"."` and reports VerificationFailed;
+        // on Windows/Linux a missing `exe_path` returns UnsignedOrUnverified.
         let codex = prod.verifier_for("codex");
-        assert_eq!(
-            codex.verify_installation(std::path::Path::new("."), None),
-            CodeSignatureStatus::UnsignedOrUnverified
-        );
         let claude = prod.verifier_for("claude");
-        assert_eq!(
-            claude.verify_installation(std::path::Path::new("."), None),
-            CodeSignatureStatus::UnsignedOrUnverified
-        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                codex.verify_installation(std::path::Path::new("."), None),
+                CodeSignatureStatus::VerificationFailed { .. }
+            ));
+            assert!(matches!(
+                claude.verify_installation(std::path::Path::new("."), None),
+                CodeSignatureStatus::VerificationFailed { .. }
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                codex.verify_installation(std::path::Path::new("."), None),
+                CodeSignatureStatus::UnsignedOrUnverified
+            );
+            assert_eq!(
+                claude.verify_installation(std::path::Path::new("."), None),
+                CodeSignatureStatus::UnsignedOrUnverified
+            );
+        }
 
         // Registering an explicit hardware-verified pin activates production verification for custom apps!
         let claude_pin = OfficialPublisherPin::anthropic_claude(
