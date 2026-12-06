@@ -10,12 +10,24 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod asar_patch;
+pub mod gateway;
+pub mod portal_patch;
 pub mod preload_resolver;
 pub mod runtime;
 
 pub use asar_patch::{
     build_antigravity_asar_patch_plan, plan_antigravity_asar_file,
     plan_antigravity_asar_file_with_record, AntigravityAsarPatchPlan, RecordedAsarPatch,
+};
+pub use gateway::{
+    build_gateway_env_patch, plan_antigravity_cli_official_restore,
+    plan_antigravity_cli_provider_patch, validate_https_endpoint, AntigravityCliRoutePlan,
+    AntigravityGatewayRoute, AntigravityGatewayWireProtocol, AGY_LLM_GATEWAY_ENV_KEYS,
+};
+pub use portal_patch::{
+    build_antigravity_portal_patch_plan, strip_antigravity_portal_from_sources,
+    AntigravityPortalConfig, AntigravityPortalPatchPlan, CCA_AG_PORTAL_BEGIN, CCA_AG_PORTAL_END,
+    PORTAL_MAIN_MODULE_ENTRY,
 };
 pub use preload_resolver::find_primary_preload_entry;
 pub use runtime::{
@@ -37,6 +49,10 @@ pub enum AntigravityError {
     UnverifiedAppBuild,
     #[error("检测到损坏的汉化哨兵块：{0}")]
     CorruptSentinelBlock(String),
+    #[error("Antigravity 网关配置无效：{0}")]
+    InvalidGatewayConfig(String),
+    #[error("Antigravity 门户注入锚点校验失败：{0}")]
+    PortalAnchorMissing(String),
     #[error("ASAR 解析或打包失败：{0}")]
     Asar(#[from] asar_core::AsarError),
 }

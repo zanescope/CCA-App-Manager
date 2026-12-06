@@ -295,7 +295,9 @@ impl From<adapter_antigravity::AntigravityError> for WorkbenchError {
             | AmbiguousPreloadEntrypoints(_)
             | MissingPreloadEntrypoint
             | UnverifiedAppBuild
-            | CorruptSentinelBlock(_) => ErrorCode::PreconditionFailed,
+            | CorruptSentinelBlock(_)
+            | InvalidGatewayConfig(_)
+            | PortalAnchorMissing(_) => ErrorCode::PreconditionFailed,
         };
         Self::new(code, detail)
     }

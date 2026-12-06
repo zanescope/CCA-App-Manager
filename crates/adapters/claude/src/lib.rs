@@ -13,9 +13,15 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 pub mod asar_patch;
+pub mod statusline;
 pub use asar_patch::{
     build_claude_asar_patch_plan, patch_claude_js_literals, plan_claude_asar_files,
     ClaudeDualAsarPatchPlan, JsLiteralPatchStats,
+};
+pub use statusline::{
+    format_claude_statusline, plan_claude_code_statusline_patch,
+    plan_claude_code_statusline_remove, ClaudeStatusLineInput, ClaudeStatusLinePlan,
+    CCA_STATUSLINE_MARKER,
 };
 
 #[derive(Debug, Error)]
