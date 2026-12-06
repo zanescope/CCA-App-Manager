@@ -72,14 +72,27 @@ impl Registration {
         let file = dir.join(format!("{id}.json"));
         let lock_path = dir.join(format!("{id}.lock"));
         require_regular(&lock_path)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
+        let mut create_opts = OpenOptions::new();
+        create_opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            create_opts.mode(0o600);
         }
-        let lock = options.open(lock_path)?;
+        let lock = match create_opts.open(&lock_path) {
+            Ok(file) => {
+                #[cfg(windows)]
+                super::windows::protect_new_file(&lock_path)?;
+                file
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                require_regular(&lock_path)?;
+                let mut open_opts = OpenOptions::new();
+                open_opts.read(true).write(true);
+                open_opts.open(&lock_path)?
+            }
+            Err(e) => return Err(e),
+        };
         lock.try_lock().map_err(io::Error::from)?;
         require_regular(&file)?;
         let expected = Zeroizing::new(format!(r#"{{"version":1,"instance":"{instance}"}}"#));

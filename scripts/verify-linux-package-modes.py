@@ -2,8 +2,11 @@
 
 import argparse
 from configparser import ConfigParser
+import gzip
+import lzma
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import tarfile
 
@@ -34,8 +37,34 @@ def deb_modes(package, archive):
     return modes, desktop_contents
 
 
+def rpm_cpio_payload(package):
+    blob = package.read_bytes()
+    if len(blob) < 96 + 16 or blob[:4] != b"\xed\xab\xee\xdb":
+        raise SystemExit(f"{package}: invalid RPM lead magic")
+    sig_off = 96
+    if blob[sig_off : sig_off + 4] != b"\x8e\xad\xe8\x01":
+        raise SystemExit(f"{package}: invalid RPM signature header magic")
+    sig_nindex, sig_hsize = struct.unpack(">II", blob[sig_off + 8 : sig_off + 16])
+    sig_end = sig_off + 16 + sig_nindex * 16 + sig_hsize
+    main_off = (sig_end + 7) & ~7
+    if main_off + 16 > len(blob) or blob[main_off : main_off + 4] != b"\x8e\xad\xe8\x01":
+        raise SystemExit(f"{package}: invalid RPM main header magic")
+    main_nindex, main_hsize = struct.unpack(">II", blob[main_off + 8 : main_off + 16])
+    payload_off = main_off + 16 + main_nindex * 16 + main_hsize
+    payload = blob[payload_off:]
+    if payload.startswith(b"\x1f\x8b"):
+        return gzip.decompress(payload)
+    if payload.startswith(b"\xfd7zXZ\x00"):
+        return lzma.decompress(payload)
+    if payload.startswith(b"\x28\xb5\x2f\xfd"):
+        return subprocess.check_output(["zstd", "-dc"], input=payload)
+    if payload.startswith((b"070701", b"070702")):
+        return payload
+    raise SystemExit(f"{package}: unsupported RPM payload compression magic {payload[:8].hex()}")
+
+
 def rpm_desktop_contents(package, desktop_path):
-    raw = subprocess.check_output(["rpm2cpio", str(package)])
+    raw = rpm_cpio_payload(package)
     offset = 0
     target = desktop_path.lstrip("/")
     while offset + 110 <= len(raw):

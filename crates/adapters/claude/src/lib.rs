@@ -210,7 +210,7 @@ fn find_on_path(binary: &str) -> bool {
     fallback_dirs.iter().any(|dir| matches_in_dir(dir))
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn parse_msix_version_tuple(dir_name: &str) -> Vec<u64> {
     dir_name
         .split('_')
