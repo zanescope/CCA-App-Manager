@@ -190,6 +190,9 @@ mod tests {
         let original = cache.digest(&path).unwrap();
         cache.archive(&path).unwrap();
         cache.archive(&path).unwrap();
+        // Ensure coarse OS filesystem change-time ticks (e.g. 15.6 ms on virtualized Windows NTFS)
+        // advance before the in-place tamper so ChangeTime reflects the rewrite even when mtime is reset.
+        std::thread::sleep(std::time::Duration::from_millis(35));
         {
             let mut file = fs::File::options().write(true).open(&path).unwrap();
             file.seek(SeekFrom::End(-1)).unwrap();

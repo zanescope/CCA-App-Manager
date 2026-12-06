@@ -32,13 +32,13 @@ npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -
 
 | 文件名 | 大小 | SHA-256 |
 |---|---|---|
-| `CCA-App-Manager_0.1.0_x64-setup.exe` | 5,350,256 字节（5.10 MiB） | `7098e63a7038f25d3047da0d0e600049868b136ddb03da96a55cc06ba89f0995` |
-| `CCA-App-Manager_0.1.0_x64_en-US.msi` | 7,491,584 字节（7.14 MiB） | `e88587c94c310689ba4984b87dd0dae07d317db657bad0ce3c5bf8502ac9f1ed` |
-| `cca-app-manager.exe`（Release 主程序） | 19,653,120 字节（18.74 MiB） | `006cdc6256a98f89ee2b275aeefc157d470dbe8c0736c855295cd746a21a994c` |
+| `CCA-App-Manager_0.1.0_x64-setup.exe` | 5,327,799 字节（5.08 MiB） | `880f108eb013a363c7dbf6de8e3f09ab6c6ddb18ef3ff6f22c1cf2c8d28206b9` |
+| `CCA-App-Manager_0.1.0_x64_en-US.msi` | 7,458,816 字节（7.11 MiB） | `2df16a627e5dacb844248cad95f25131380ddd517856b2dfa7ad9cc9ffc4cfa6` |
+| `cca-app-manager.exe`（Release 主程序） | 19,546,112 字节（18.64 MiB） | `2fa61d25583b761d2bff4520370e0ffb7c68d9e45f09d0be05ee5aea6c80926b` |
 
 - **Release 主程序零 GUI 冒烟**：
-  - `--cca-claude-statusline`：54 ms 退出码 0，输出 `CCA: Provider | Claude Opus 4 | Key: Unverified | Bal: ****`，零密钥泄漏、零 GUI 弹窗。
-  - `--cca-codex-mcp-stdio`：82 ms 退出码 0，完成 JSON-RPC 握手与工具调用往返，零 Node.js、零密钥泄漏、零 GUI 弹窗。
+  - `--cca-claude-statusline`：退出码 0，输出 `CCA: Official | Claude Opus 4INJECT | Key: Unverified | Bal: ****`（含 CSI 转义注入清洗、零密钥泄漏、零 GUI 弹窗）。
+  - `--cca-codex-mcp-stdio`（社区版零植入硬门禁）：退出码 2，stderr 返回 `Codex native MCP helper is unavailable in community builds.`，零 GUI 弹窗；构建期锁定版 `cli_helpers` 集成测试单独验证免 Node 原生 stdio MCP 往返通过。
 - **产物路径一致性**：实证工作区打包输出目录为 `target/x86_64-pc-windows-msvc/release/bundle/{nsis,msi}`，与 `release.yml` 收集路径完全一致。
 
 ## 4. 正式发布前验证与用户核验指南
@@ -50,7 +50,7 @@ npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -
 - [x] Windows x64 生产安装包（NSIS + MSI）实机试构建与 Release 二进制零 GUI 冒烟通过
 - [ ] macOS 物理真机验收（`codesign` / `spctl` 签名写入、Electron 37+ 摘要槽位、三端发现 / Services / 协议与还原）
 - [ ] 原生 Linux 桌面实机验收（脱离 WSLg 的桌面协议激活与已登录态 Antigravity App 插件整链）
-- [ ] 绑定 Git 远端并经授权推送 `v0.1.0-rc.1` 标签，触发 GitHub Actions 四目标发布与 SLSA 构建来源证明
+- [ ] 经授权推送 `v0.1.0-rc.1` 标签，触发 GitHub Actions 四目标发布与 SLSA 构建来源证明
 
 ### 最终用户校验步骤（正式 GitHub Release 发布后）
 
