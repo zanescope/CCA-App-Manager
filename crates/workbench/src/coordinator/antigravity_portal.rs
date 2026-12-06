@@ -175,7 +175,7 @@ impl OperationCoordinator {
                 "社区开源版禁止植入进程内客户端入口。",
             ));
         }
-        if !cfg!(any(windows, test)) {
+        if !cfg!(windows) {
             return Err(WorkbenchError::precondition(
                 "Antigravity 进程内固定底栏仅支持 Windows（macOS 请使用原生插件以保留公证签名）。",
             ));
@@ -310,7 +310,7 @@ impl OperationCoordinator {
         asar_path: &Path,
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityPortalRemoveResult, WorkbenchError> {
-        if !cfg!(any(windows, test)) {
+        if !cfg!(windows) {
             return Err(WorkbenchError::precondition(
                 "Antigravity 进程内固定底栏移除仅支持 Windows。",
             ));

@@ -13,14 +13,22 @@ use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
 use electron_state::{CodeSignatureStatus, SignatureVerifier};
 use tempfile::tempdir;
 use workbench::audit_store::AuditStore;
-use workbench::coordinator::{
-    AntigravityLocalizeOptions, ClaudeLocalizeOptions, OperationCoordinator,
-};
+#[cfg(windows)]
+use workbench::coordinator::AntigravityLocalizeOptions;
+#[cfg(not(target_os = "macos"))]
+use workbench::coordinator::ClaudeLocalizeOptions;
+use workbench::coordinator::OperationCoordinator;
 use workbench::path_guard::PathGuard;
 use workbench::process_guard::ProcessProbe;
+#[cfg(windows)]
+use workbench::BrandTitleMode;
+#[cfg(not(windows))]
+use workbench::ErrorCode;
+#[cfg(not(target_os = "macos"))]
+use workbench::PackLocale;
 use workbench::{
-    AntigravityGatewayRoute, AntigravityGatewayWireProtocol, BrandTitleMode, InstallTargetFiles,
-    PackLocale, SharedStateRoot, CCA_STATUSLINE_MARKER,
+    AntigravityGatewayRoute, AntigravityGatewayWireProtocol, InstallTargetFiles, SharedStateRoot,
+    CCA_STATUSLINE_MARKER,
 };
 
 struct NoProcesses;
@@ -132,87 +140,117 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
     assert!(saved_json.contains("https://gateway.example.com/v1"));
     assert!(saved_json.contains("vault:ag-gw-key"));
 
-    // 2. Install in-process portal -> idempotent re-install -> exe untouched
-    let apply1 = coordinator
-        .apply_antigravity_in_process_portal(
-            &asar_path,
-            "Demo Portal",
-            Some("https://gateway.example.com/v1/usage".into()),
-            Some("https://portal.example.com".into()),
-            true,
-            &NoProcesses,
-        )
-        .unwrap();
-    assert!(!apply1.already_up_to_date);
-    assert_eq!(
-        fs::read(&exe_path).unwrap(),
-        b"ORIGINAL_ANTIGRAVITY_EXE_BYTES"
-    );
+    // 2. Platform gate: in-process portal is Windows-only; non-Windows must refuse cleanly.
+    #[cfg(not(windows))]
+    {
+        let err_apply = coordinator
+            .apply_antigravity_in_process_portal(
+                &asar_path,
+                "Demo Portal",
+                Some("https://gateway.example.com/v1/usage".into()),
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .expect_err("non-Windows must reject Antigravity in-process portal");
+        assert_eq!(err_apply.code, ErrorCode::PreconditionFailed);
 
-    let apply2 = coordinator
-        .apply_antigravity_in_process_portal(
-            &asar_path,
-            "Demo Portal",
-            Some("https://gateway.example.com/v1/usage".into()),
-            Some("https://portal.example.com".into()),
-            true,
-            &NoProcesses,
-        )
-        .unwrap();
-    assert!(apply2.already_up_to_date);
+        let err_rm = coordinator
+            .remove_antigravity_in_process_portal(&asar_path, &NoProcesses)
+            .expect_err("non-Windows must reject Antigravity in-process portal removal");
+        assert_eq!(err_rm.code, ErrorCode::PreconditionFailed);
 
-    // 3. Remove portal when no localization installed -> restores exact original bytes!
-    let rem = coordinator
-        .remove_antigravity_in_process_portal(&asar_path, &NoProcesses)
-        .unwrap();
-    assert!(!rem.preserved_localization);
-    assert!(!rem.already_clean);
-    assert_eq!(fs::read(&asar_path).unwrap(), original_bytes);
+        assert_eq!(fs::read(&asar_path).unwrap(), original_bytes);
+        assert_eq!(
+            fs::read(&exe_path).unwrap(),
+            b"ORIGINAL_ANTIGRAVITY_EXE_BYTES"
+        );
+    }
 
-    // 4. Localize first, THEN install portal, THEN remove portal -> localization preserved!
-    let target = coordinator
-        .resolve_install_target_from_asar("antigravity", &asar_path)
-        .unwrap();
-    let loc_opts = AntigravityLocalizeOptions {
-        locale: PackLocale::ZhCn,
-        brand_title_mode: BrandTitleMode::English,
-        override_pack_dir: None,
-        clear_caches: false,
-        cache_data_roots: Some(vec![]),
-    };
-    let verifier = coordinator.signature_verifier_for("antigravity");
-    coordinator
-        .execute_guarded_antigravity_localize(
-            &target,
-            &loc_opts,
-            "tx-ag-loc-1",
-            verifier.as_ref(),
-            &NoProcesses,
-        )
-        .unwrap();
+    // 2. Install in-process portal -> idempotent re-install -> exe untouched (Windows)
+    #[cfg(windows)]
+    {
+        let apply1 = coordinator
+            .apply_antigravity_in_process_portal(
+                &asar_path,
+                "Demo Portal",
+                Some("https://gateway.example.com/v1/usage".into()),
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .unwrap();
+        assert!(!apply1.already_up_to_date);
+        assert_eq!(
+            fs::read(&exe_path).unwrap(),
+            b"ORIGINAL_ANTIGRAVITY_EXE_BYTES"
+        );
 
-    coordinator
-        .apply_antigravity_in_process_portal(
-            &asar_path,
-            "Demo Portal",
-            None,
-            None,
-            true,
-            &NoProcesses,
-        )
-        .unwrap();
-    let (has_portal, has_i18n) =
-        adapter_antigravity::inspect_antigravity_portal_state(&asar_path).unwrap();
-    assert!(has_portal && has_i18n);
+        let apply2 = coordinator
+            .apply_antigravity_in_process_portal(
+                &asar_path,
+                "Demo Portal",
+                Some("https://gateway.example.com/v1/usage".into()),
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .unwrap();
+        assert!(apply2.already_up_to_date);
 
-    let rem_keep = coordinator
-        .remove_antigravity_in_process_portal(&asar_path, &NoProcesses)
-        .unwrap();
-    assert!(rem_keep.preserved_localization);
-    let parsed_after = asar_core::open_header(&asar_path).unwrap();
-    let preload_after = parsed_after.read_entry_utf8("dist/preload.js").unwrap();
-    assert!(preload_after.contains(adapter_antigravity::CCA_I18N_BEGIN));
-    assert!(!preload_after.contains(adapter_antigravity::CCA_AG_PORTAL_BEGIN));
+        // 3. Remove portal when no localization installed -> restores exact original bytes!
+        let rem = coordinator
+            .remove_antigravity_in_process_portal(&asar_path, &NoProcesses)
+            .unwrap();
+        assert!(!rem.preserved_localization);
+        assert!(!rem.already_clean);
+        assert_eq!(fs::read(&asar_path).unwrap(), original_bytes);
+
+        // 4. Localize first, THEN install portal, THEN remove portal -> localization preserved!
+        let target = coordinator
+            .resolve_install_target_from_asar("antigravity", &asar_path)
+            .unwrap();
+        let loc_opts = AntigravityLocalizeOptions {
+            locale: PackLocale::ZhCn,
+            brand_title_mode: BrandTitleMode::English,
+            override_pack_dir: None,
+            clear_caches: false,
+            cache_data_roots: Some(vec![]),
+        };
+        let verifier = coordinator.signature_verifier_for("antigravity");
+        coordinator
+            .execute_guarded_antigravity_localize(
+                &target,
+                &loc_opts,
+                "tx-ag-loc-1",
+                verifier.as_ref(),
+                &NoProcesses,
+            )
+            .unwrap();
+
+        coordinator
+            .apply_antigravity_in_process_portal(
+                &asar_path,
+                "Demo Portal",
+                None,
+                None,
+                true,
+                &NoProcesses,
+            )
+            .unwrap();
+        let (has_portal, has_i18n) =
+            adapter_antigravity::inspect_antigravity_portal_state(&asar_path).unwrap();
+        assert!(has_portal && has_i18n);
+
+        let rem_keep = coordinator
+            .remove_antigravity_in_process_portal(&asar_path, &NoProcesses)
+            .unwrap();
+        assert!(rem_keep.preserved_localization);
+        let parsed_after = asar_core::open_header(&asar_path).unwrap();
+        let preload_after = parsed_after.read_entry_utf8("dist/preload.js").unwrap();
+        assert!(preload_after.contains(adapter_antigravity::CCA_I18N_BEGIN));
+        assert!(!preload_after.contains(adapter_antigravity::CCA_AG_PORTAL_BEGIN));
+    }
 }
 
 #[test]
@@ -308,58 +346,71 @@ fn claude_store_msix_portable_clone_registers_dual_asar_and_localizes() {
             .with_verifier_override("claude", std::sync::Arc::new(VerifiedStoreMock)),
     );
 
-    let report = coordinator
-        .prepare_claude_portable_copy(&store_src, Some(&dest_portable), &NoProcesses)
-        .unwrap();
-    assert_eq!(report.app_version, "18.35363.2.0");
-    assert!(report.store_provenance_verified);
-    assert!(report.secondary_asar_path.is_some());
-    assert!(report.secondary_asar_sha256.is_some());
+    #[cfg(target_os = "macos")]
+    {
+        let err = coordinator
+            .prepare_claude_portable_copy(&store_src, Some(&dest_portable), &NoProcesses)
+            .expect_err("macOS must refuse Claude MSIX portable clone to protect Cowork VM");
+        assert_eq!(err.code, ErrorCode::PreconditionFailed);
+        assert!(err.message.contains("Cowork"), "unexpected error: {err}");
+        assert!(!dest_portable.exists());
+    }
 
-    // Persisted registry preserves secondary_asar
-    let entries = coordinator
-        .load_registered_portable_installations_checked()
-        .unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].app, "claude");
-    assert!(entries[0].secondary_asar.is_some());
+    #[cfg(not(target_os = "macos"))]
+    {
+        let report = coordinator
+            .prepare_claude_portable_copy(&store_src, Some(&dest_portable), &NoProcesses)
+            .unwrap();
+        assert_eq!(report.app_version, "18.35363.2.0");
+        assert!(report.store_provenance_verified);
+        assert!(report.secondary_asar_path.is_some());
+        assert!(report.secondary_asar_sha256.is_some());
 
-    // Localize cloned portable Claude copy (dual-ASAR + PE hash sync) -> restore byte-exact!
-    let cloned_asar = Path::new(&report.primary_asar_path);
-    let cloned_target = coordinator
-        .resolve_install_target_from_asar("claude", cloned_asar)
-        .unwrap();
-    assert!(cloned_target.secondary_asar.is_some());
+        // Persisted registry preserves secondary_asar
+        let entries = coordinator
+            .load_registered_portable_installations_checked()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].app, "claude");
+        assert!(entries[0].secondary_asar.is_some());
 
-    let verifier = coordinator.signature_verifier_for("claude");
-    let loc = coordinator
-        .execute_guarded_claude_localize(
-            &cloned_target,
-            &ClaudeLocalizeOptions {
-                locale: PackLocale::ZhCn,
-                override_pack_dir: None,
-            },
-            "tx-claude-port-loc",
-            verifier.as_ref(),
-            &NoProcesses,
-        )
-        .unwrap();
-    assert!(loc.total_stats.replaced_count > 0);
+        // Localize cloned portable Claude copy (dual-ASAR + PE hash sync) -> restore byte-exact!
+        let cloned_asar = Path::new(&report.primary_asar_path);
+        let cloned_target = coordinator
+            .resolve_install_target_from_asar("claude", cloned_asar)
+            .unwrap();
+        assert!(cloned_target.secondary_asar.is_some());
 
-    coordinator
-        .execute_guarded_claude_restore(
-            &cloned_target,
-            "tx-claude-port-rst",
-            verifier.as_ref(),
-            &NoProcesses,
-        )
-        .unwrap();
-    assert_eq!(fs::read(cloned_asar).unwrap(), app_asar_bytes);
-    assert_eq!(
-        fs::read(report.secondary_asar_path.unwrap()).unwrap(),
-        ion_asar_bytes
-    );
-    assert_eq!(fs::read(&report.exe_path).unwrap(), fake_exe);
+        let verifier = coordinator.signature_verifier_for("claude");
+        let loc = coordinator
+            .execute_guarded_claude_localize(
+                &cloned_target,
+                &ClaudeLocalizeOptions {
+                    locale: PackLocale::ZhCn,
+                    override_pack_dir: None,
+                },
+                "tx-claude-port-loc",
+                verifier.as_ref(),
+                &NoProcesses,
+            )
+            .unwrap();
+        assert!(loc.total_stats.replaced_count > 0);
+
+        coordinator
+            .execute_guarded_claude_restore(
+                &cloned_target,
+                "tx-claude-port-rst",
+                verifier.as_ref(),
+                &NoProcesses,
+            )
+            .unwrap();
+        assert_eq!(fs::read(cloned_asar).unwrap(), app_asar_bytes);
+        assert_eq!(
+            fs::read(report.secondary_asar_path.unwrap()).unwrap(),
+            ion_asar_bytes
+        );
+        assert_eq!(fs::read(&report.exe_path).unwrap(), fake_exe);
+    }
 }
 
 #[test]
@@ -421,96 +472,152 @@ fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_res
             .with_verifier_override("claude", std::sync::Arc::new(VerifiedStoreMock)),
     );
 
-    let report = coordinator
-        .prepare_claude_portable_copy(&store_src, Some(&dest_portable), &NoProcesses)
-        .unwrap();
-    let cloned_asar = Path::new(&report.primary_asar_path);
-    let cloned_exe = Path::new(&report.exe_path);
+    #[cfg(target_os = "macos")]
+    {
+        let err_clone = coordinator
+            .prepare_claude_portable_copy(&store_src, Some(&dest_portable), &NoProcesses)
+            .expect_err("macOS must refuse Claude MSIX portable clone");
+        assert_eq!(err_clone.code, ErrorCode::PreconditionFailed);
 
-    // 1. Standalone portal install -> PE hash synced, ion-dist hash untouched, idempotent on 2nd call
-    let apply1 = coordinator
-        .apply_claude_in_process_portal(
-            cloned_asar,
-            "Demo Claude",
-            Some("https://portal.example.com".into()),
-            true,
-            &NoProcesses,
-        )
-        .unwrap();
-    assert!(!apply1.already_up_to_date);
-    assert_eq!(
-        apply1.main_process_chunk,
-        ".vite/build/index.chunk-ABCD1234.js"
-    );
-    let patched_header = asar_core::open_header(cloned_asar).unwrap().header_sha256();
-    assert_eq!(
-        asar_core::integrity::read_embedded_asar_hash_file(cloned_exe, "app.asar").unwrap(),
-        patched_header
-    );
-    assert_eq!(
-        asar_core::integrity::read_embedded_asar_hash_file(cloned_exe, "ion-dist.asar").unwrap(),
-        ion_header_sha
-    );
+        let err_apply = coordinator
+            .apply_claude_in_process_portal(
+                &src_res.join("app.asar"),
+                "Demo Claude",
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .expect_err("macOS must refuse Claude in-process portal");
+        assert_eq!(err_apply.code, ErrorCode::PreconditionFailed);
 
-    let apply2 = coordinator
-        .apply_claude_in_process_portal(
-            cloned_asar,
-            "Demo Claude",
-            Some("https://portal.example.com".into()),
-            true,
-            &NoProcesses,
-        )
-        .unwrap();
-    assert!(apply2.already_up_to_date);
+        let err_rm = coordinator
+            .remove_claude_in_process_portal(&src_res.join("app.asar"), &NoProcesses)
+            .expect_err("macOS must refuse Claude in-process portal removal");
+        assert_eq!(err_rm.code, ErrorCode::PreconditionFailed);
+    }
 
-    // 2. Remove without localization -> restores byte-exact original app.asar & Claude.exe!
-    let rm1 = coordinator
-        .remove_claude_in_process_portal(cloned_asar, &NoProcesses)
-        .unwrap();
-    assert!(!rm1.preserved_localization);
-    assert!(!rm1.already_clean);
-    assert_eq!(fs::read(cloned_asar).unwrap(), app_asar_bytes);
-    assert_eq!(fs::read(cloned_exe).unwrap(), fake_exe);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let report = coordinator
+            .prepare_claude_portable_copy(&store_src, Some(&dest_portable), &NoProcesses)
+            .unwrap();
+        let cloned_asar = Path::new(&report.primary_asar_path);
+        let cloned_exe = Path::new(&report.exe_path);
 
-    // 3. Localize first, THEN install portal, THEN remove portal -> preserves localization + syncs PE!
-    let target = coordinator
-        .resolve_install_target_from_asar("claude", cloned_asar)
-        .unwrap();
-    let verifier = coordinator.signature_verifier_for("claude");
-    coordinator
-        .execute_guarded_claude_localize(
-            &target,
-            &ClaudeLocalizeOptions {
-                locale: PackLocale::ZhCn,
-                override_pack_dir: None,
-            },
-            "tx-claude-portal-loc",
-            verifier.as_ref(),
-            &NoProcesses,
-        )
-        .unwrap();
-    let localized_ion_bytes = fs::read(report.secondary_asar_path.as_ref().unwrap()).unwrap();
-    assert_ne!(localized_ion_bytes, ion_asar_bytes);
+        let err_apply = coordinator
+            .apply_claude_in_process_portal(
+                cloned_asar,
+                "Demo Claude",
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .expect_err("non-Windows must refuse Claude in-process portal");
+        assert_eq!(err_apply.code, ErrorCode::PreconditionFailed);
 
-    coordinator
-        .apply_claude_in_process_portal(cloned_asar, "Demo Claude", None, true, &NoProcesses)
-        .unwrap();
-    assert!(adapter_claude::inspect_claude_portal_installed(cloned_asar).unwrap());
+        let err_rm = coordinator
+            .remove_claude_in_process_portal(cloned_asar, &NoProcesses)
+            .expect_err("non-Windows must refuse Claude in-process portal removal");
+        assert_eq!(err_rm.code, ErrorCode::PreconditionFailed);
 
-    let rm_keep = coordinator
-        .remove_claude_in_process_portal(cloned_asar, &NoProcesses)
-        .unwrap();
-    assert!(rm_keep.preserved_localization);
-    assert!(!adapter_claude::inspect_claude_portal_installed(cloned_asar).unwrap());
-    assert_eq!(
-        fs::read(report.secondary_asar_path.as_ref().unwrap()).unwrap(),
-        localized_ion_bytes
-    );
-    let stripped_header = asar_core::open_header(cloned_asar).unwrap().header_sha256();
-    assert_eq!(
-        asar_core::integrity::read_embedded_asar_hash_file(cloned_exe, "app.asar").unwrap(),
-        stripped_header
-    );
+        assert_eq!(fs::read(cloned_asar).unwrap(), app_asar_bytes);
+        assert_eq!(fs::read(cloned_exe).unwrap(), fake_exe);
+    }
+
+    #[cfg(windows)]
+    {
+        let report = coordinator
+            .prepare_claude_portable_copy(&store_src, Some(&dest_portable), &NoProcesses)
+            .unwrap();
+        let cloned_asar = Path::new(&report.primary_asar_path);
+        let cloned_exe = Path::new(&report.exe_path);
+
+        // 1. Standalone portal install -> PE hash synced, ion-dist hash untouched, idempotent on 2nd call
+        let apply1 = coordinator
+            .apply_claude_in_process_portal(
+                cloned_asar,
+                "Demo Claude",
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .unwrap();
+        assert!(!apply1.already_up_to_date);
+        assert_eq!(
+            apply1.main_process_chunk,
+            ".vite/build/index.chunk-ABCD1234.js"
+        );
+        let patched_header = asar_core::open_header(cloned_asar).unwrap().header_sha256();
+        assert_eq!(
+            asar_core::integrity::read_embedded_asar_hash_file(cloned_exe, "app.asar").unwrap(),
+            patched_header
+        );
+        assert_eq!(
+            asar_core::integrity::read_embedded_asar_hash_file(cloned_exe, "ion-dist.asar")
+                .unwrap(),
+            ion_header_sha
+        );
+
+        let apply2 = coordinator
+            .apply_claude_in_process_portal(
+                cloned_asar,
+                "Demo Claude",
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .unwrap();
+        assert!(apply2.already_up_to_date);
+
+        // 2. Remove without localization -> restores byte-exact original app.asar & Claude.exe!
+        let rm1 = coordinator
+            .remove_claude_in_process_portal(cloned_asar, &NoProcesses)
+            .unwrap();
+        assert!(!rm1.preserved_localization);
+        assert!(!rm1.already_clean);
+        assert_eq!(fs::read(cloned_asar).unwrap(), app_asar_bytes);
+        assert_eq!(fs::read(cloned_exe).unwrap(), fake_exe);
+
+        // 3. Localize first, THEN install portal, THEN remove portal -> preserves localization + syncs PE!
+        let target = coordinator
+            .resolve_install_target_from_asar("claude", cloned_asar)
+            .unwrap();
+        let verifier = coordinator.signature_verifier_for("claude");
+        coordinator
+            .execute_guarded_claude_localize(
+                &target,
+                &ClaudeLocalizeOptions {
+                    locale: PackLocale::ZhCn,
+                    override_pack_dir: None,
+                },
+                "tx-claude-portal-loc",
+                verifier.as_ref(),
+                &NoProcesses,
+            )
+            .unwrap();
+        let localized_ion_bytes = fs::read(report.secondary_asar_path.as_ref().unwrap()).unwrap();
+        assert_ne!(localized_ion_bytes, ion_asar_bytes);
+
+        coordinator
+            .apply_claude_in_process_portal(cloned_asar, "Demo Claude", None, true, &NoProcesses)
+            .unwrap();
+        assert!(adapter_claude::inspect_claude_portal_installed(cloned_asar).unwrap());
+
+        let rm_keep = coordinator
+            .remove_claude_in_process_portal(cloned_asar, &NoProcesses)
+            .unwrap();
+        assert!(rm_keep.preserved_localization);
+        assert!(!adapter_claude::inspect_claude_portal_installed(cloned_asar).unwrap());
+        assert_eq!(
+            fs::read(report.secondary_asar_path.as_ref().unwrap()).unwrap(),
+            localized_ion_bytes
+        );
+        let stripped_header = asar_core::open_header(cloned_asar).unwrap().header_sha256();
+        assert_eq!(
+            asar_core::integrity::read_embedded_asar_hash_file(cloned_exe, "app.asar").unwrap(),
+            stripped_header
+        );
+    }
 }
 
 #[cfg(windows)]

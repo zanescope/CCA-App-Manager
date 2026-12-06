@@ -3415,20 +3415,20 @@ console.log("ANTIGRAVITY_BAD_SELECTOR_ISOLATION_OK");
                 std::fs::write(&p, body).unwrap();
             }
             let runner = if is_esm_main {
-                r#"const p=require('node:path'),{pathToFileURL}=require('node:url');
+                r#"const fs=require('node:fs'),p=require('node:path'),{pathToFileURL}=require('node:url');
 (async()=>{
-  const root=process.argv[1];
+  const root=fs.realpathSync(process.argv[1]);
   const seen=[];
   global.__qaRecord=o=>seen.push(p.relative(root,o.webPreferences.preload).split(p.sep).join('/'));
-  const pkg=JSON.parse(require('node:fs').readFileSync(p.join(root,'package.json'),'utf8'));
+  const pkg=JSON.parse(fs.readFileSync(p.join(root,'package.json'),'utf8'));
   const mod=await import(pathToFileURL(p.join(root,pkg.main)).href);
   if(mod.task)await mod.task;
   console.log(JSON.stringify(seen));
 })().catch(e=>{console.error(e);process.exit(1)});"#
             } else {
-                r#"const p=require('node:path');
+                r#"const fs=require('node:fs'),p=require('node:path');
 (async()=>{
-  const root=process.argv[1];
+  const root=fs.realpathSync(process.argv[1]);
   const seen=[];
   global.__qaRecord=o=>seen.push(p.relative(root,o.webPreferences.preload).split(p.sep).join('/'));
   const mod=require(root);

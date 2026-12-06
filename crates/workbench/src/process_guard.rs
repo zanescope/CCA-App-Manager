@@ -107,8 +107,31 @@ pub fn parse_windows_tasklist_csv(stdout: &str) -> Vec<String> {
     names
 }
 
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            missing.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if let Ok(mut canon) = parent.canonicalize() {
+            for part in missing.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
 fn normalize_path_cmp(path: &Path) -> String {
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let resolved = canonicalize_existing_ancestor(path);
     let raw = resolved.to_string_lossy().replace('\\', "/");
     let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
     #[cfg(windows)]
@@ -628,5 +651,28 @@ mod tests {
             &unknown_path,
         );
         assert!(rep_fallback.blocking);
+    }
+
+    #[test]
+    fn normalizes_deleted_leaf_against_canonical_ancestor_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let canonical_parent = parent.path().canonicalize().unwrap();
+        let deleted_canonical_root = canonical_parent.join("codex-a");
+        let deleted_uncanonical_exe = parent.path().join("codex-a").join("ChatGPT.exe");
+        let active = vec![ActiveProcessInfo {
+            name: "ChatGPT.exe".into(),
+            executable_path: Some(deleted_uncanonical_exe),
+        }];
+        let rep = evaluate_running_processes_for_target(
+            "codex",
+            Some(&deleted_canonical_root),
+            None,
+            &active,
+        );
+        assert!(
+            rep.blocking,
+            "deleted executable under existing ancestor must match canonicalized root"
+        );
+        assert_eq!(rep.running_processes, vec!["ChatGPT.exe"]);
     }
 }

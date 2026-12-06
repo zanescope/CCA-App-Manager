@@ -651,46 +651,58 @@ mod tests {
             website_url: Some("https://portal.example.com".into()),
             allow_mode_relaunch: true,
         };
-        let plan1 = build_claude_portal_patch_plan(&original, &cfg).unwrap();
-        assert!(!plan1.already_up_to_date);
-        assert_eq!(plan1.report.launcher_entry, CLAUDE_LAUNCHER_ENTRY);
-        assert_eq!(
-            plan1.report.main_process_chunk,
-            ".vite/build/index.chunk-HASH1234.js"
-        );
-        assert!(plan1.report.has_tray_anchor);
-        assert!(plan1.report.has_app_menu_anchor);
-        assert!(plan1.report.has_window_bounds_relaunch_anchor);
+        #[cfg(target_os = "macos")]
+        {
+            let err = build_claude_portal_patch_plan(&original, &cfg)
+                .expect_err("macOS must refuse ASAR portal re-signing to protect Cowork VM");
+            assert!(
+                err.to_string().contains("Cowork"),
+                "unexpected macOS error: {err}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let plan1 = build_claude_portal_patch_plan(&original, &cfg).unwrap();
+            assert!(!plan1.already_up_to_date);
+            assert_eq!(plan1.report.launcher_entry, CLAUDE_LAUNCHER_ENTRY);
+            assert_eq!(
+                plan1.report.main_process_chunk,
+                ".vite/build/index.chunk-HASH1234.js"
+            );
+            assert!(plan1.report.has_tray_anchor);
+            assert!(plan1.report.has_app_menu_anchor);
+            assert!(plan1.report.has_window_bounds_relaunch_anchor);
 
-        let patched = asar_core::patch_asar_with_spec(original.clone(), &plan1.spec)
-            .unwrap()
-            .bytes;
-        let plan2 = build_claude_portal_patch_plan(&patched, &cfg).unwrap();
-        assert!(plan2.already_up_to_date);
-
-        let parsed = asar_core::parse_asar_bytes(patched).unwrap();
-        assert!(parsed.entry(CLAUDE_PORTAL_MAIN_MODULE_ENTRY).is_some());
-        assert!(parsed.entry(CLAUDE_PORTAL_CONFIG_ENTRY).is_some());
-
-        let orig_parsed = asar_core::parse_asar_bytes(original).unwrap();
-        let stripped_preload = strip_claude_portal_from_preload(
-            &parsed.read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            stripped_preload,
-            orig_parsed
-                .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
+            let patched = asar_core::patch_asar_with_spec(original.clone(), &plan1.spec)
                 .unwrap()
-        );
-        let stripped_launcher = strip_claude_portal_from_launcher(
-            &parsed.read_entry_utf8(CLAUDE_LAUNCHER_ENTRY).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            stripped_launcher,
-            orig_parsed.read_entry_utf8(CLAUDE_LAUNCHER_ENTRY).unwrap()
-        );
+                .bytes;
+            let plan2 = build_claude_portal_patch_plan(&patched, &cfg).unwrap();
+            assert!(plan2.already_up_to_date);
+
+            let parsed = asar_core::parse_asar_bytes(patched).unwrap();
+            assert!(parsed.entry(CLAUDE_PORTAL_MAIN_MODULE_ENTRY).is_some());
+            assert!(parsed.entry(CLAUDE_PORTAL_CONFIG_ENTRY).is_some());
+
+            let orig_parsed = asar_core::parse_asar_bytes(original).unwrap();
+            let stripped_preload = strip_claude_portal_from_preload(
+                &parsed.read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                stripped_preload,
+                orig_parsed
+                    .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
+                    .unwrap()
+            );
+            let stripped_launcher = strip_claude_portal_from_launcher(
+                &parsed.read_entry_utf8(CLAUDE_LAUNCHER_ENTRY).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                stripped_launcher,
+                orig_parsed.read_entry_utf8(CLAUDE_LAUNCHER_ENTRY).unwrap()
+            );
+        }
     }
 
     #[test]

@@ -126,7 +126,7 @@ impl OperationCoordinator {
                 "社区开源版禁止植入进程内客户端入口。",
             ));
         }
-        if !cfg!(any(windows, test)) {
+        if !cfg!(windows) {
             return Err(WorkbenchError::precondition(
                 "Claude Desktop 进程内入口仅支持 Windows（macOS 请使用 Remote MCP 与 macOS 服务菜单以保留 Cowork 虚拟化权限）。",
             ));
@@ -270,7 +270,7 @@ impl OperationCoordinator {
         asar_path: &Path,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudePortalRemoveResult, WorkbenchError> {
-        if !cfg!(any(windows, test)) {
+        if !cfg!(windows) {
             return Err(WorkbenchError::precondition(
                 "Claude Desktop 进程内入口移除仅支持 Windows。",
             ));
