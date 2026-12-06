@@ -1,0 +1,147 @@
+name: Release (Cross-Platform Auditable Build & Provenance)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to build (e.g. v0.1.0-rc.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Pre-Release Quality & Dual-Flavor Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Linux Tauri build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:privacy
+      - run: npm run test:effects
+      - run: node --test scripts/test-antigravity-portal.cjs scripts/test-claude-portal.cjs scripts/test-codex-route-switch.cjs
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Verify locked flavor contract gate
+        env:
+          CCA_FLAVOR_CONFIG: ${{ github.workspace }}/src-tauri/tests/fixtures/portal-locked.json
+        run: |
+          cargo clippy -p cca-app-manager --all-targets --locked -- -D warnings
+          cargo test -p cca-app-manager --locked --test build_flavor --test connections_ipc --test ipc_contract
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg,app
+          - label: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: dmg,app
+          - label: linux-x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Linux packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev rpm squashfs-tools
+      - run: npm ci
+      - name: Build community release bundle (${{ matrix.label }})
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            umask 077
+          fi
+          npm run tauri:build -- --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" --ci -- --locked
+      - name: Verify Linux package permissions & desktop entries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 scripts/verify-linux-package-modes.py \
+            "src-tauri/target/${{ matrix.target }}/release/bundle"/deb/*.deb \
+            "src-tauri/target/${{ matrix.target }}/release/bundle"/rpm/*.rpm \
+            "src-tauri/target/${{ matrix.target }}/release/bundle"/appimage/*.AppImage
+      - name: Collect release artifacts
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          find "$BUNDLE_DIR" -maxdepth 2 -type f \( \
+            -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o \
+            -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \
+          \) -exec cp -v {} dist-release/ \;
+          ls -la dist-release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, Provenance Attestation & GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+      - name: Generate canonical SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          LC_ALL=C sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: release-assets/*

@@ -16,6 +16,8 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run test:privacy
+      - run: npm run test:effects
+      - run: node --test scripts/test-antigravity-portal.cjs scripts/test-claude-portal.cjs scripts/test-codex-route-switch.cjs
 
   linux-package-modes:
     runs-on: ubuntu-24.04
@@ -61,6 +63,9 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run test:privacy
+      - run: npm run test:effects
+      - run: node --test scripts/test-antigravity-portal.cjs scripts/test-claude-portal.cjs scripts/test-codex-route-switch.cjs
+      - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace
       - name: Verify the compiled locked distribution and optional client portal
