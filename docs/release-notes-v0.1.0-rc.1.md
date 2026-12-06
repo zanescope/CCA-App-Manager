@@ -1,0 +1,63 @@
+# CCA-App-Manager `v0.1.0-rc.1` 发行说明（预发布候选版）
+
+[架构设计](ARCHITECTURE.md) · [路线图与验收标准](roadmap.md) · [安全说明与漏洞反馈](../SECURITY.md) · [第三方开源声明](../THIRD_PARTY_NOTICES.md)
+
+## 1. 版本定位
+
+`v0.1.0-rc.1` 是 `CCA-App-Manager` 面向 **Codex（Desktop / CLI）**、**Claude（Desktop / Code）** 与 **Antigravity（Desktop）** 的首个公开发行候选版本（AGPL-3.0-only）。
+
+- **社区开源版（默认）**：完全零植入快捷入口、零后台常驻、零启动期静默联网；包含三端环境探测、跨进程安全锁与崩溃恢复、版本化备份与字节级还原、三端汉化、全生命周期安装/升级/分级卸载、双槽位服务商配置、四层只读模型核验，以及离线词库 SHA-256 手动热更新。
+- **构建期定制/锁定发行版（可选）**：在构建期显式传入发行版配置启用，不改变社区版零植入基线；支持按平台门控的客户端快捷入口（Codex 免 Node 原生 stdio MCP 侧栏、Windows Claude `18.35363+` 进程内托盘/菜单/同窗口 1P↔3P 切换、Windows Antigravity `2.38+` 纯 ASAR 固定底栏与原生 `AGY_LLM_GATEWAY_*` 窗口内切线）。
+
+## 2. 核心能力摘要
+
+1. **安全事务底座与崩溃恢复（M1 / M2.5）**：跨进程路径独占锁、WAL 事务日志与归档防重、七态安装基线识别、版本化备份集、脱敏审计日志与进程退出门控。
+2. **三端精准汉化与无损还原（M2.1–M2.4）**：
+   - **Codex Desktop**：Windows 微软商店版受管便携副本克隆、AST 级 `enable_i18n` 门控、JS 词法菜单替换、`Codex.exe` 内嵌哈希同步与 `toml_edit` 语言字段双向冲突保护。
+   - **Claude Desktop**：Windows Developer MSIX 硬件钉扎溯源 + 便携克隆、双 ASAR（`app.asar` + `ion-dist.asar`）结构陷阱免疫汉化与 PE 完整性同步。
+   - **Antigravity Desktop**：纯 ASAR 注入（`Antigravity.exe` 零字节改动）、Shadow DOM 穿透与关闭式用户消息插槽 fail-closed 保护。
+3. **全生命周期安装与分级卸载（M2.2-L / M2.2-H）**：开放清单与摘要信任分离、多源断点续传与重定向拦截、两代便携目录原子发布、独立 CLI 共享 `PATH` 引用计数，以及默认保全 L4 用户配置与聊天记录的分级卸载预览。
+4. **双槽位配置与四层只读模型核验（M3A / M3B）**：Official / Provider 无损互切、系统钥匙串凭据存储、Claude Code 原生 `statusLine`、四层模型核验（L0 模型列表、L1 协议与缓存计量、L2 长上下文定位、L3 独立基线统计，深度核验前显式预算确认）。
+5. **词库远程 SHA-256 热更新（M4）**：仅在用户手动触发时通过公网 HTTPS 拉取（禁止 3xx 重定向），强制校验 64 位清单 SHA-256 钉扎、逐包哈希与 `lint_pack` 质检后跨进程锁原子发布，并支持一键恢复内置离线词库（配套发布脚本见 [generate-i18n-pack-manifest.mjs](../scripts/generate-i18n-pack-manifest.mjs)）。
+
+## 3. Windows x64 本机生产构建实证
+
+在 `2026-12-06` 于 Windows x64 本地执行与 [.github/workflows/release.yml](../.github/workflows/release.yml) 完全一致的社区版构建命令：
+
+```powershell
+npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -- --locked --offline
+```
+
+- **实测产物与校验摘要（本地候选构建）**：
+
+| 文件名 | 大小 | SHA-256 |
+|---|---|---|
+| `CCA-App-Manager_0.1.0_x64-setup.exe` | 5,350,256 字节（5.10 MiB） | `7098e63a7038f25d3047da0d0e600049868b136ddb03da96a55cc06ba89f0995` |
+| `CCA-App-Manager_0.1.0_x64_en-US.msi` | 7,491,584 字节（7.14 MiB） | `e88587c94c310689ba4984b87dd0dae07d317db657bad0ce3c5bf8502ac9f1ed` |
+| `cca-app-manager.exe`（Release 主程序） | 19,653,120 字节（18.74 MiB） | `006cdc6256a98f89ee2b275aeefc157d470dbe8c0736c855295cd746a21a994c` |
+
+- **Release 主程序零 GUI 冒烟**：
+  - `--cca-claude-statusline`：54 ms 退出码 0，输出 `CCA: Provider | Claude Opus 4 | Key: Unverified | Bal: ****`，零密钥泄漏、零 GUI 弹窗。
+  - `--cca-codex-mcp-stdio`：82 ms 退出码 0，完成 JSON-RPC 握手与工具调用往返，零 Node.js、零密钥泄漏、零 GUI 弹窗。
+- **产物路径一致性**：实证工作区打包输出目录为 `target/x86_64-pc-windows-msvc/release/bundle/{nsis,msi}`，与 `release.yml` 收集路径完全一致。
+
+## 4. 正式发布前验证与用户核验指南
+
+### 正式打标签前（GA 阻断检查项）
+
+- [x] Windows x64 社区版 / 锁定版双构建编译、严格 Clippy、前端构建与 Vitest / Node / Rust 自动化套件全绿
+- [x] Windows x64 隔离真机验证（Antigravity `2.38.0` 固定底栏与窗口内切线、Claude Desktop `18.35363.2.0` Developer MSIX 溯源 / 托盘菜单 / 同窗口 3P→1P 重启及字节级还原）
+- [x] Windows x64 生产安装包（NSIS + MSI）实机试构建与 Release 二进制零 GUI 冒烟通过
+- [ ] macOS 物理真机验收（`codesign` / `spctl` 签名写入、Electron 37+ 摘要槽位、三端发现 / Services / 协议与还原）
+- [ ] 原生 Linux 桌面实机验收（脱离 WSLg 的桌面协议激活与已登录态 Antigravity App 插件整链）
+- [ ] 绑定 Git 远端并经授权推送 `v0.1.0-rc.1` 标签，触发 GitHub Actions 四目标发布与 SLSA 构建来源证明
+
+### 最终用户校验步骤（正式 GitHub Release 发布后）
+
+```bash
+# 1. 核对下载包 SHA-256
+sha256sum -c SHA256SUMS.txt
+
+# 2. 核对 GitHub SLSA 构建来源证明
+gh attestation verify CCA-App-Manager_0.1.0_x64-setup.exe --owner zanescope
+```
