@@ -259,25 +259,60 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
 
     #[cfg(target_os = "windows")]
     {
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<(PathBuf, &str)> = Vec::new();
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let l = PathBuf::from(local);
-            candidates.push(l.join("Programs").join("Antigravity"));
-            candidates.push(l.join("Antigravity"));
+            candidates.push((l.join("Programs").join("Antigravity"), "windows-user"));
+            candidates.push((l.join("Antigravity"), "windows-user"));
         }
-        candidates.push(PathBuf::from(r"C:\Program Files\Antigravity"));
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        candidates.push((program_files.join("Antigravity"), "windows-system"));
 
-        for root in candidates {
+        for (root, kind) in candidates {
+            if !is_real_non_link_dir(&root) {
+                continue;
+            }
             let asar = root.join("resources").join("app.asar");
             if asar.is_file() || root.join("Antigravity.exe").is_file() {
                 return AntigravityInstallation {
                     detected: true,
-                    install_kind: "windows-user".into(),
+                    install_kind: kind.into(),
                     install_root: Some(root.display().to_string()),
                     asar_path: asar.is_file().then(|| asar.display().to_string()),
                     has_backup: false,
                     cache_dirs_found,
                     notes: vec!["检测到 Windows 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记，不修改主程序文件。".into()],
+                };
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/opt/Antigravity"),
+            PathBuf::from("/usr/share/antigravity"),
+        ];
+        if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
+            candidates.push(home.join(".local/share/Antigravity"));
+            candidates.push(home.join(".local/opt/Antigravity"));
+        }
+        for root in candidates {
+            if !is_real_non_link_dir(&root) {
+                continue;
+            }
+            let asar = root.join("resources").join("app.asar");
+            if asar.is_file() {
+                return AntigravityInstallation {
+                    detected: true,
+                    install_kind: "linux-portable".into(),
+                    install_root: Some(root.display().to_string()),
+                    asar_path: Some(asar.display().to_string()),
+                    has_backup: false,
+                    cache_dirs_found,
+                    notes: vec!["检测到 Linux 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记。".into()],
                 };
             }
         }

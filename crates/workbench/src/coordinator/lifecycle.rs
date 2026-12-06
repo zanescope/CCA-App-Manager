@@ -615,15 +615,23 @@ impl OperationCoordinator {
                     .map_err(|e| InstallerError::Hook(Box::new(e)))?;
                 if selection.include_l2_tool_state && !has_other_codex {
                     tx_engine::fault_injection::with(locale_revert_crash_point, || {
-                        self.try_revert_codex_locale_on_l2_uninstall(&tx_id, probe)
+                        self.try_revert_codex_locale_on_l2_uninstall(
+                            &record.install_root,
+                            &tx_id,
+                            probe,
+                        )
                     })
                     .map_err(|e| InstallerError::Hook(Box::new(e)))?;
                 } else {
                     // Even when another Codex copy now exists (e.g. B was installed after A crashed
                     // mid-`uninstall-locale-revert`), NEVER skip recovering an unfinished
                     // `uninstall-locale-revert` WAL under shared `CODEX_HOME`!
-                    self.reconcile_interrupted_uninstall_locale_revert(&tx_id, probe)
-                        .map_err(|e| InstallerError::Hook(Box::new(e)))?;
+                    self.reconcile_interrupted_uninstall_locale_revert(
+                        &record.install_root,
+                        &tx_id,
+                        probe,
+                    )
+                    .map_err(|e| InstallerError::Hook(Box::new(e)))?;
                 }
             }
             Ok(())
@@ -648,8 +656,19 @@ impl OperationCoordinator {
         Ok(report)
     }
 
+    fn same_lock_bucket(&self, a: &Path, b: &Path) -> bool {
+        match (
+            self.shared_state.install_dir_for(a),
+            self.shared_state.install_dir_for(b),
+        ) {
+            (Ok((id_a, _)), Ok((id_b, _))) => id_a == id_b,
+            _ => false,
+        }
+    }
+
     fn reconcile_interrupted_uninstall_locale_revert(
         &self,
+        uninstall_root: &Path,
         tx_id: &str,
         probe: &dyn ProcessProbe,
     ) -> Result<(), WorkbenchError> {
@@ -661,6 +680,10 @@ impl OperationCoordinator {
         let Some(cfg_parent) = cfg_path.parent() else {
             return Ok(());
         };
+        // Avoid self-deadlock when CODEX_HOME coincides with the already-locked uninstall root.
+        if self.same_lock_bucket(cfg_parent, uninstall_root) {
+            return Ok(());
+        }
         let mut cfg_lock = self.shared_state.try_acquire_lock(
             cfg_parent,
             &self.flavor_id,
@@ -677,6 +700,7 @@ impl OperationCoordinator {
 
     fn try_revert_codex_locale_on_l2_uninstall(
         &self,
+        uninstall_root: &Path,
         tx_id: &str,
         probe: &dyn ProcessProbe,
     ) -> Result<(), WorkbenchError> {
@@ -688,6 +712,10 @@ impl OperationCoordinator {
         let Some(cfg_parent) = cfg_path.parent() else {
             return Ok(());
         };
+        // Avoid self-deadlock when CODEX_HOME coincides with the already-locked uninstall root.
+        if self.same_lock_bucket(cfg_parent, uninstall_root) {
+            return Ok(());
+        }
         let mut cfg_lock = self.shared_state.try_acquire_lock(
             cfg_parent,
             &self.flavor_id,

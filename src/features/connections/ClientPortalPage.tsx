@@ -6,6 +6,7 @@ import {
   type AntigravityAppPluginInstallResult, type ClientPortal, type CodexNativeMcpInstallReport,
   type PortalAction, type PortalClient, type PortalPresentation,
 } from "../../shared/ipc";
+import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
 
 const clients = {
@@ -53,10 +54,11 @@ type Props = {
   canConfigureCodexSidebar: boolean;
   onConfigureCodexSidebar: () => void;
   onSwitchQueued: () => void;
+  onAuditUpdated?: () => void;
 };
 export function ClientPortalPage({
   portal, available, initialClient, privacyMode, canInstallAntigravityApp, canInstallCodexNativeMcp,
-  canConfigureCodexSidebar, onConfigureCodexSidebar, onSwitchQueued,
+  canConfigureCodexSidebar, onConfigureCodexSidebar, onSwitchQueued, onAuditUpdated,
 }: Props) {
   const [client, setClient] = useState(initialClient ?? available[0]);
   const [packageChoice, setPackageChoice] = useState<PortalPresentation | "" | null>(null);
@@ -64,7 +66,7 @@ export function ClientPortalPage({
   const [installed, setInstalled] = useState<AntigravityAppPluginInstallResult | null>(null);
   const [codexNativeMcp, setCodexNativeMcp] = useState<CodexNativeMcpInstallReport | null>(null);
   const [copied, setCopied] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<{ message: string; detail: string | null } | null>(null);
   const [working, setWorking] = useState(false);
   if (!client) return null;
 
@@ -74,9 +76,9 @@ export function ClientPortalPage({
 
   async function run(action: () => Promise<void>) {
     setWorking(true);
-    setFailed(false);
+    setFailure(null);
     try { await action(); }
-    catch { setFailed(true); }
+    catch (err) { setFailure(resolveFailure(err, "未能完成操作，请重试。")); }
     finally { setWorking(false); }
   }
   async function save() {
@@ -123,7 +125,7 @@ export function ClientPortalPage({
             setInstalled(null);
             setCodexNativeMcp(null);
             setCopied(false);
-            setFailed(false);
+            setFailure(null);
           }}>
           {available.map(id => <option value={id} key={id}>{clients[id].name}</option>)}
         </select>
@@ -152,7 +154,7 @@ export function ClientPortalPage({
           onChange={event => {
             const value = event.target.value;
             setPackageChoice(value === codexSetupOption ? null : value as PortalPresentation | "");
-            setSaved(""); setInstalled(null); setCodexNativeMcp(null); setCopied(false); setFailed(false);
+            setSaved(""); setInstalled(null); setCodexNativeMcp(null); setCopied(false); setFailure(null);
           }}>
           {codexSetupAvailable && <option value={codexSetupOption}>Codex 原侧栏</option>}
           <option value="">{client === "antigravity" ? "Antigravity App 插件" : "静态快捷入口"}</option>
@@ -170,6 +172,7 @@ export function ClientPortalPage({
         <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(async () => {
           setInstalled(null);
           setInstalled(await installAntigravityAppPlugin());
+          onAuditUpdated?.();
         })}>安装到 Antigravity App</BusyButton>
         {installed && <p role="status">{installed === "installed"
           ? "插件已安装。请在 Antigravity App 的「自定义 → 已安装」核对。"
@@ -230,6 +233,7 @@ export function ClientPortalPage({
             onAction={() => run(async () => {
               setCodexNativeMcp(null);
               setCodexNativeMcp(await installCodexNativeMcpPlugin());
+              onAuditUpdated?.();
             })}
           >
             本机免 Node 部署原生 MCP 侧栏
@@ -248,6 +252,6 @@ export function ClientPortalPage({
       </BusyButton>}
       {saved && <p role="status">已保存到系统下载目录：{saved}</p>}
     </div>
-    {failed && <p className="banner" data-level="warning" role="alert">未能完成操作，请重试。</p>}
+    {failure && <p className="banner" data-level="warning" role="alert">{maskSensitive(failure.message, privacyMode)}</p>}
   </section>;
 }

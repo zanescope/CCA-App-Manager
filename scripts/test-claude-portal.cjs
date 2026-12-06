@@ -94,6 +94,10 @@ test("Claude portal augments tray & application menus idempotently without hardc
       JSON.stringify({ appliedId: "prof-1", entries: [{ id: "prof-1", name: "Provider" }] }),
     );
     fs.writeFileSync(
+      path.join(rootDir, "configLibrary", "prof-1.json"),
+      JSON.stringify({ id: "prof-1", name: "Provider" }),
+    );
+    fs.writeFileSync(
       path.join(rootDir, "claude_desktop_config.json"),
       JSON.stringify({ deploymentMode: "3p", mcpServers: { demo: { command: "echo" } } }),
     );
@@ -170,9 +174,17 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
       JSON.stringify({ appliedId: "prof-3p", entries: [{ id: "prof-3p" }] }),
     );
     fs.writeFileSync(
+      path.join(rootDir, "configLibrary", "prof-3p.json"),
+      JSON.stringify({ id: "prof-3p" }),
+    );
+    fs.writeFileSync(
       path.join(rootDir, "claude_desktop_config.json"),
       JSON.stringify({ deploymentMode: "3p", mcpServers: { keep: { command: "demo" } } }),
     );
+
+    const trustedMainFrame = { url: "app://-/index.html" };
+    const trustedEvent = { sender: { mainFrame: trustedMainFrame }, senderFrame: trustedMainFrame };
+    const untrustedEvent = { sender: { mainFrame: { url: "https://evil.example/" } }, senderFrame: { url: "https://evil.example/" } };
 
     // Cancel path leaves config untouched and never relaunches
     const cancelMock = createMockElectron({ confirmResponse: 0 });
@@ -183,7 +195,11 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
       config: { brandName: "CCA", websiteUrl: null, allowModeRelaunch: true },
     });
     const switchHandlerCancel = cancelMock.inspect().handlers.get("cca-claude-portal:switch-mode");
-    const cancelled = await switchHandlerCancel({}, { targetMode: "1p" });
+    const untrustedDenied = await switchHandlerCancel(untrustedEvent, { targetMode: "1p" });
+    assert.equal(untrustedDenied.ok, false);
+    assert.equal(untrustedDenied.reason, "untrusted-sender");
+
+    const cancelled = await switchHandlerCancel(trustedEvent, { targetMode: "1p" });
     assert.equal(cancelled.ok, false);
     assert.equal(cancelled.reason, "cancelled");
     assert.equal(cancelMock.inspect().relaunchCalls.length, 0);
@@ -198,13 +214,13 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
       config: { brandName: "CCA", websiteUrl: null, allowModeRelaunch: true },
     });
     const getState = okMock.inspect().handlers.get("cca-claude-portal:get-state");
-    const stateBefore = await getState({});
+    const stateBefore = await getState(trustedEvent);
     assert.equal(stateBefore.mode, "3p");
     assert.equal(stateBefore.maskedBalance, "****");
     assert.equal("apiKey" in stateBefore, false);
 
     const switchHandler = okMock.inspect().handlers.get("cca-claude-portal:switch-mode");
-    const sw1p = await switchHandler({}, { targetMode: "1p" });
+    const sw1p = await switchHandler(trustedEvent, { targetMode: "1p" });
     assert.equal(sw1p.ok, true);
     assert.deepEqual(okMock.inspect().relaunchCalls[0].args, [
       "--keep-me",
@@ -220,13 +236,20 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
     assert.equal(fs.readFileSync(windowStatePath, "utf8"), windowStateBytes);
 
     // Confirmed 1P -> 3P switch strips --claude-first-party-sign-in
-    const sw3p = await switchHandler({}, { targetMode: "3p" });
+    const sw3p = await switchHandler(trustedEvent, { targetMode: "3p" });
     assert.equal(sw3p.ok, true);
     assert.deepEqual(okMock.inspect().relaunchCalls[1].args, [
       "--keep-me",
       "--restarted-by-app",
     ]);
     assert.equal(portal.readCurrentClaudeMode(rootDir), "3p");
+
+    // Corrupt claude_desktop_config.json MUST fail closed without wiping user config
+    fs.writeFileSync(path.join(rootDir, "claude_desktop_config.json"), "{ invalid-json");
+    const corruptSwitch = await switchHandler(trustedEvent, { targetMode: "1p" });
+    assert.equal(corruptSwitch.ok, false);
+    assert.ok(typeof corruptSwitch.reason === "string" && corruptSwitch.reason.length > 0);
+    assert.equal(fs.readFileSync(path.join(rootDir, "claude_desktop_config.json"), "utf8"), "{ invalid-json");
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
@@ -241,14 +264,16 @@ test("Claude portal refuses switching to 3P when no saved 3P profile exists and 
       rootDir,
       config: { brandName: "CCA", websiteUrl: "http://insecure.example.com", allowModeRelaunch: true },
     });
+    const trustedMainFrame = { url: "app://-/index.html" };
+    const trustedEvent = { sender: { mainFrame: trustedMainFrame }, senderFrame: trustedMainFrame };
     const sw = inspect().handlers.get("cca-claude-portal:switch-mode");
-    const blocked = await sw({}, { targetMode: "3p" });
+    const blocked = await sw(trustedEvent, { targetMode: "3p" });
     assert.equal(blocked.ok, false);
     assert.equal(blocked.reason, "no-saved-3p-profile");
     assert.equal(inspect().relaunchCalls.length, 0);
 
     const openWeb = inspect().handlers.get("cca-claude-portal:open-website");
-    await openWeb({});
+    await openWeb(trustedEvent);
     assert.equal(inspect().openedUrls.length, 0);
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
@@ -262,6 +287,10 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     fs.writeFileSync(
       path.join(rootDir, "configLibrary", "_meta.json"),
       JSON.stringify({ appliedId: "prof-1", entries: [{ id: "prof-1", name: "Provider" }] }),
+    );
+    fs.writeFileSync(
+      path.join(rootDir, "configLibrary", "prof-1.json"),
+      JSON.stringify({ id: "prof-1", name: "Provider" }),
     );
     fs.writeFileSync(
       path.join(rootDir, "claude_desktop_config.json"),

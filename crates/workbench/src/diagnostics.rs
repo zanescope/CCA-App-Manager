@@ -39,6 +39,7 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "launch-portable",
     "resolve-locale-conflict",
     "verify-models",
+    "verify-evidence",
     "app-install",
     "app-update",
     "app-uninstall",
@@ -52,6 +53,15 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "localize-refused",
     "restore-refused",
     "backup-refused",
+    "i18n-pack-sync",
+    "i18n-pack-clear",
+    "claude-portal-install",
+    "claude-portal-remove",
+    "antigravity-portal-install",
+    "antigravity-portal-remove",
+    "statusline-install",
+    "statusline-remove",
+    "codex-native-mcp-install",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,7 +160,8 @@ fn sanitize_action_token(action: &str) -> String {
 
 fn sanitize_app_token(app: &str) -> String {
     match app {
-        "codex" | "claude" | "antigravity" | "system" => app.to_string(),
+        "codex" | "claude" | "claude-code" | "antigravity" | "i18n-packs" | "verifier"
+        | "system" => app.to_string(),
         _ => "other".to_string(),
     }
 }

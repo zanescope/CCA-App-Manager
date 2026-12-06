@@ -247,7 +247,10 @@ impl SignatureVerifier for PlatformSignatureVerifier {
     fn discover_store_package_roots(&self, expected_package_name: &str) -> Vec<PathBuf> {
         #[cfg(windows)]
         {
-            discover_windows_store_package_roots(expected_package_name)
+            discover_windows_store_package_roots(
+                expected_package_name,
+                self.pin.windows_allow_developer_msix,
+            )
         }
         #[cfg(not(windows))]
         {

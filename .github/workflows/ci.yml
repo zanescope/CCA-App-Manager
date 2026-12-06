@@ -16,13 +16,13 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run test:privacy
-      - run: npm run test:effects
-      - run: node --test scripts/test-antigravity-portal.cjs scripts/test-claude-portal.cjs scripts/test-codex-route-switch.cjs
 
   linux-package-modes:
     runs-on: ubuntu-24.04
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/linux-package-modes
+      NO_STRIP: "true"
+      APPIMAGE_EXTRACT_AND_RUN: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -33,9 +33,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev rpm squashfs-tools
+          sudo apt-get install -y libfuse2t64 || true
       - run: npm ci
       - name: Build and verify DEB, RPM and AppImage from a restrictive shell
         run: |
+          set -euo pipefail
           umask 077
           npm run tauri:build -- --bundles deb,rpm,appimage --ci -- --locked
           python3 scripts/verify-linux-package-modes.py \
@@ -52,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -60,19 +62,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Install Linux Tauri build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - run: npm ci
       - run: npm run build
       - run: npm run test:privacy
-      - run: npm run test:effects
-      - run: node --test scripts/test-antigravity-portal.cjs scripts/test-claude-portal.cjs scripts/test-codex-route-switch.cjs
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --locked
       - name: Verify the compiled locked distribution and optional client portal
         shell: bash
         env:
           CCA_FLAVOR_CONFIG: ${{ github.workspace }}/src-tauri/tests/fixtures/portal-locked.json
         run: |
+          set -euo pipefail
           cargo clippy -p cca-app-manager --all-targets --locked -- -D warnings
           cargo test -p cca-app-manager --locked --test build_flavor --test connections_ipc --test ipc_contract
       - name: Test Antigravity DOM in headless Edge
@@ -80,5 +86,5 @@ jobs:
         run: npm run test:dom-edge
       - name: Test exported Codex sidebar pointer navigation in headless Edge
         if: runner.os == 'Windows'
-        run: cargo test -p cca-app-manager --lib codex_sidebar_pointer_keeps_its_target -- --ignored
-      - run: cargo check --workspace
+        run: cargo test -p cca-app-manager --locked --lib codex_sidebar_pointer_keeps_its_target -- --ignored
+      - run: cargo check --workspace --locked

@@ -1,5 +1,6 @@
 (function initCcaAntigravityPortalPreload() {
   if (globalThis.__ccaAgPortalPreloadMounted) return;
+  if (typeof process !== 'undefined' && process.isMainFrame === false) return;
   globalThis.__ccaAgPortalPreloadMounted = true;
 
   const electron = typeof require === 'function' ? (() => { try { return require('electron'); } catch { return null; } })() : null;
@@ -69,8 +70,14 @@
     actions.appendChild(switchProviderBtn);
     actions.appendChild(refreshBtn);
 
+    const errorLine = document.createElement('div');
+    errorLine.className = 'row';
+    errorLine.style.color = '#f87171';
+    errorLine.style.display = 'none';
+
     panel.appendChild(routeRow);
     panel.appendChild(balanceRow);
+    panel.appendChild(errorLine);
     panel.appendChild(actions);
 
     const bar = document.createElement('div');
@@ -100,9 +107,19 @@
       toggleBtn.setAttribute('data-cca-ag-slot', snap.activeSlot === 'provider' ? 'provider' : 'official');
       toggleBtn.textContent = `${snap.brandName || 'CCA'} · ${slotLabel} · ${amtLabel}`;
       revealBtn.textContent = snap.amountMasked ? 'Reveal' : 'Hide';
+      const canSwitch = snap.allowRouteSwitch !== false;
+      switchOfficialBtn.style.display = canSwitch ? '' : 'none';
+      switchProviderBtn.style.display = canSwitch ? '' : 'none';
+      if (snap.lastError) {
+        errorLine.textContent = `Status: ${snap.lastError}`;
+        errorLine.style.display = '';
+      } else {
+        errorLine.style.display = 'none';
+      }
     }
 
-    toggleBtn.addEventListener('click', () => {
+    toggleBtn.addEventListener('click', (e) => {
+      if (e && e.isTrusted === false) return;
       const next = !popoverOpen;
       panel.classList.toggle('open', next);
       void setOverlayOpen(next);
@@ -112,24 +129,36 @@
       }
     });
 
-    revealBtn.addEventListener('click', () => {
+    revealBtn.addEventListener('click', (e) => {
+      if (e && e.isTrusted === false) return;
       revealRequested = !revealRequested;
       void refresh(revealRequested);
     });
 
-    refreshBtn.addEventListener('click', () => {
+    refreshBtn.addEventListener('click', (e) => {
+      if (e && e.isTrusted === false) return;
       void refresh(revealRequested);
     });
 
-    switchOfficialBtn.addEventListener('click', async () => {
+    switchOfficialBtn.addEventListener('click', async (e) => {
+      if (e && e.isTrusted === false) return;
       revealRequested = false;
-      await ipc.invoke('cca:ag-portal:switch-route', 'official');
+      const res = await ipc.invoke('cca:ag-portal:switch-route', 'official');
+      if (res && res.ok === false) {
+        errorLine.textContent = `Switch failed: ${res.error || 'error'}`;
+        errorLine.style.display = '';
+      }
       await refresh(false);
     });
 
-    switchProviderBtn.addEventListener('click', async () => {
+    switchProviderBtn.addEventListener('click', async (e) => {
+      if (e && e.isTrusted === false) return;
       revealRequested = false;
-      await ipc.invoke('cca:ag-portal:switch-route', 'provider');
+      const res = await ipc.invoke('cca:ag-portal:switch-route', 'provider');
+      if (res && res.ok === false) {
+        errorLine.textContent = `Switch failed: ${res.error || 'error'}`;
+        errorLine.style.display = '';
+      }
       await refresh(false);
     });
 

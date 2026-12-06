@@ -844,3 +844,50 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
         "Claude.exe must restore 100% byte-exact"
     );
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Read-only live Windows host scan verifying Claude Developer MSIX discovery and hardened AppxSignature.p7x AXBM binding"]
+fn live_windows_host_scan_detects_claude_developer_msix_and_verifies_p7x() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = SharedStateRoot::with_base_dir(dir.path().join("state"));
+    let audit = AuditStore::open(dir.path().join("audit.jsonl"));
+    let coordinator = OperationCoordinator::new(shared, PathGuard::new(), audit, "community")
+        .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
+
+    let report = workbench::scan::scan_all_apps(&coordinator, true).unwrap();
+    println!(
+        "LIVE_SCAN codex=({}, {}, {:?}) claude=({}, {}, {:?}, app_asar={:?}, exe={:?}) antigravity=({}, {}, {:?})",
+        report.codex.detected,
+        report.codex.install_kind,
+        report.codex.install_root,
+        report.claude.detected,
+        report.claude.install_kind,
+        report.claude.install_root,
+        report.claude.app_asar_path,
+        report.claude.exe_path,
+        report.antigravity.detected,
+        report.antigravity.install_kind,
+        report.antigravity.install_root,
+    );
+    assert!(
+        report.claude.detected,
+        "Claude Desktop MUST be detected on this Windows host! notes={:?}",
+        report.claude.notes
+    );
+    assert_eq!(report.claude.install_kind, "msix-store");
+    assert!(report.claude.app_asar_path.is_some());
+    assert!(report.claude.exe_path.is_some());
+
+    let claude_root = std::path::PathBuf::from(report.claude.install_root.as_ref().unwrap());
+    let verifier = coordinator.signature_verifier_for("claude");
+    let provenance = verifier.verify_store_package_provenance(&claude_root, "Claude");
+    println!("LIVE_CLAUDE_PROVENANCE={provenance:?}");
+    assert!(
+        matches!(
+            provenance,
+            electron_state::baseline::CodeSignatureStatus::VerifiedOfficial { .. }
+        ),
+        "Hardened AppxSignature.p7x + AXBM verification must verify real Claude MSIX: {provenance:?}"
+    );
+}

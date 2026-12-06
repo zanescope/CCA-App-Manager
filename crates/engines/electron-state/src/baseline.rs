@@ -27,7 +27,12 @@ use asar_core::integrity::{
 use asar_core::parser::{compute_unpacked_tree_digest, file_sha256_hex, sha256_hex};
 use tx_engine::{write_atomic_json, TargetLockGuard};
 
-const LOCALIZATION_MARKERS: &[&str] = &["CCA_I18N_BEGIN", "CCA_APP_MANAGER_PATCH"];
+const LOCALIZATION_MARKERS: &[&str] = &[
+    "CCA_I18N_BEGIN",
+    "CCA_APP_MANAGER_PATCH",
+    "CCA_AG_PORTAL_BEGIN",
+    "CCA_CLAUDE_PORTAL_BEGIN",
+];
 
 #[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]

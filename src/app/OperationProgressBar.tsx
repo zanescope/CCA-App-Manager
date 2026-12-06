@@ -4,9 +4,24 @@ import { cancelOperation, type CancelOutcome, type OperationPhase } from "../sha
 import { useOperationReattach } from "./useOperationReattach";
 
 const kinds: Record<string, string> = {
-  "catalog-download": "下载安装包", "verify-models": "核验接口", "verify-evidence": "深度核验", "codex-archive-install": "安装便携包",
-  "managed-uninstall": "卸载", "codex-portable-clone": "准备便携副本",
-  "codex-sidebar-install": "安装账户侧栏", "codex-sidebar-remove": "移除账户侧栏",
+  "catalog-download": "下载安装包",
+  "verify-models": "核验接口",
+  "verify-evidence": "深度核验",
+  "codex-archive-install": "安装便携包",
+  "managed-uninstall": "卸载",
+  "codex-portable-clone": "准备 Codex 便携副本",
+  "claude-portable-clone": "准备 Claude 便携副本",
+  "codex-sidebar-install": "安装账户侧栏",
+  "codex-sidebar-remove": "移除账户侧栏",
+  "codex-native-mcp-install": "部署 Codex 原生 MCP 侧栏",
+  "claude-portal-install": "安装 Claude 进程内入口",
+  "claude-portal-remove": "移除 Claude 进程内入口",
+  "antigravity-portal-install": "安装 Antigravity 进程内底栏",
+  "antigravity-portal-remove": "移除 Antigravity 进程内底栏",
+  "claude-statusline-install": "配置 Claude Code 状态栏",
+  "claude-statusline-remove": "移除 Claude Code 状态栏",
+  "i18n-pack-sync": "同步远程词库",
+  "i18n-pack-clear": "恢复内置离线词库",
 };
 const phases: Record<OperationPhase, string> = {
   idle: "空闲", preparing: "准备中", downloading: "下载中", verifying: "核验中",

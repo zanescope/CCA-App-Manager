@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AllAppsScanReport, BrandTitleMode } from "../../shared/ipc";
-import { maskSensitive } from "../../shared/privacy";
+import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { useFlavor } from "../../app/FlavorContext";
 import { CodexAccountSidebarSetup } from "./CodexAccountSidebarSetup";
 import { LocalizationController } from "./useLocalization";
@@ -33,6 +33,13 @@ export function LocalizationPage({
   useEffect(() => {
     if (focusCodex) codexHeading.current?.focus();
   }, [focusCodex]);
+  useEffect(() => {
+    setConfirmClaudePortal(null);
+  }, [scan?.claude.appAsarPath]);
+  useEffect(() => {
+    setConfirmAgPortal(null);
+  }, [scan?.antigravity.asarPath]);
+  const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
   const {
     asarPreview,
     activePacks,
@@ -70,11 +77,11 @@ export function LocalizationPage({
           <ul className="meta-list">
             <li>
               <strong>安装路径：</strong>
-              <span className="mono">{maskSensitive(scan?.codex.installRoot ?? null, privacyMode)}</span>
+              <span className="mono">{maskUrlOrPathField(scan?.codex.installRoot ?? null, privacyMode)}</span>
             </li>
             <li>
               <strong>ASAR 文件：</strong>
-              <span className="mono">{maskSensitive(scan?.codex.asarPath ?? null, privacyMode)}</span>
+              <span className="mono">{maskUrlOrPathField(scan?.codex.asarPath ?? null, privacyMode)}</span>
             </li>
             <li>
               <strong>Codex CLI：</strong>
@@ -133,7 +140,7 @@ export function LocalizationPage({
               </>
             )}
           </div>
-          {flavor?.flavorId !== "community" && flavor?.clientPortal?.codexInProcessSidebar &&
+          {!isCommunityFlavor && flavor?.clientPortal?.codexInProcessSidebar &&
             scan?.os === "windows" && scan.codex.installKind === "portable" && scan.codex.asarPath && (
               <CodexAccountSidebarSetup
                 key={scan.codex.asarPath} asarPath={scan.codex.asarPath} privacyMode={privacyMode} actions={actions}
@@ -157,18 +164,19 @@ export function LocalizationPage({
           <ul className="meta-list">
             <li>
               <strong>安装路径：</strong>
-              <span className="mono">{maskSensitive(scan?.claude.installRoot ?? null, privacyMode)}</span>
+              <span className="mono">{maskUrlOrPathField(scan?.claude.installRoot ?? null, privacyMode)}</span>
             </li>
             <li>
               <strong>前端包：</strong>
               <span className="mono">
-                {maskSensitive(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null, privacyMode)}
+                {maskUrlOrPathField(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null, privacyMode)}
               </span>
             </li>
             <li>
               <strong>Claude Code：</strong>
               {scan?.claude.cliDetected ? "已检测到" : "未检测到"} ｜ <strong>残留检查：</strong>
-              {scan?.claude.hasStaleApiKeyHelper ? "发现 apiKeyHelper 残留" : "正常"}
+              {scan?.claude.hasStaleApiKeyHelper ? "发现 apiKeyHelper 残留" : "正常"} ｜ <strong>版本绑定备份：</strong>
+              {scan?.backupCheckPending && scan.claude.detected ? "校验中" : scan?.claude.hasBackup ? "已就绪" : "无可用备份"}
             </li>
           </ul>
           <div className="card-actions">
@@ -234,7 +242,7 @@ export function LocalizationPage({
               </div>
             </div>
           )}
-          {flavor?.flavorId !== "community" && flavor?.clientPortal?.clients?.claude &&
+          {!isCommunityFlavor && flavor?.clientPortal?.clients?.claude &&
             scan?.os === "windows" && scan.claude.installKind !== "msix-store" && scan.claude.appAsarPath && (
               <div className="note-box" role="group" aria-label="Claude Desktop 进程内入口">
                 {confirmClaudePortal ? (
@@ -253,11 +261,14 @@ export function LocalizationPage({
                         className="btn btn-primary"
                         onAction={async () => {
                           const action = confirmClaudePortal;
-                          setConfirmClaudePortal(null);
-                          if (action === "install") {
-                            await handleApplyClaudeInProcessPortal(scan.claude.appAsarPath);
-                          } else {
-                            await handleRemoveClaudeInProcessPortal(scan.claude.appAsarPath);
+                          try {
+                            if (action === "install") {
+                              await handleApplyClaudeInProcessPortal(scan.claude.appAsarPath);
+                            } else {
+                              await handleRemoveClaudeInProcessPortal(scan.claude.appAsarPath);
+                            }
+                          } finally {
+                            setConfirmClaudePortal(null);
                           }
                         }}
                       >
@@ -296,11 +307,11 @@ export function LocalizationPage({
           <ul className="meta-list">
             <li>
               <strong>安装路径：</strong>
-              <span className="mono">{maskSensitive(scan?.antigravity.installRoot ?? null, privacyMode)}</span>
+              <span className="mono">{maskUrlOrPathField(scan?.antigravity.installRoot ?? null, privacyMode)}</span>
             </li>
             <li>
               <strong>ASAR 文件：</strong>
-              <span className="mono">{maskSensitive(scan?.antigravity.asarPath ?? null, privacyMode)}</span>
+              <span className="mono">{maskUrlOrPathField(scan?.antigravity.asarPath ?? null, privacyMode)}</span>
             </li>
             <li>
               <strong>发现缓存目录：</strong>
@@ -350,7 +361,7 @@ export function LocalizationPage({
               一键还原
             </BusyButton>
           </div>
-          {flavor?.flavorId !== "community" && flavor?.clientPortal?.clients?.antigravity &&
+          {!isCommunityFlavor && flavor?.clientPortal?.clients?.antigravity &&
             scan?.os === "windows" && scan.antigravity.asarPath && (
               <div className="note-box" role="group" aria-label="Antigravity 进程内底栏与原生网关">
                 {confirmAgPortal ? (
@@ -369,11 +380,14 @@ export function LocalizationPage({
                         className="btn btn-primary"
                         onAction={async () => {
                           const action = confirmAgPortal;
-                          setConfirmAgPortal(null);
-                          if (action === "install") {
-                            await handleApplyAntigravityInProcessPortal(scan.antigravity.asarPath);
-                          } else {
-                            await handleRemoveAntigravityInProcessPortal(scan.antigravity.asarPath);
+                          try {
+                            if (action === "install") {
+                              await handleApplyAntigravityInProcessPortal(scan.antigravity.asarPath);
+                            } else {
+                              await handleRemoveAntigravityInProcessPortal(scan.antigravity.asarPath);
+                            }
+                          } finally {
+                            setConfirmAgPortal(null);
                           }
                         }}
                       >
@@ -405,7 +419,7 @@ export function LocalizationPage({
       {asarPreview && (
         <div className="banner">
           <strong>ASAR 文件信息：</strong>
-          <span className="mono">{maskSensitive(asarPreview.path, privacyMode)}</span>
+          <span className="mono">{maskUrlOrPathField(asarPreview.path, privacyMode)}</span>
           <br />
           内嵌文件 <strong>{asarPreview.fileCount}</strong> · 外置解包文件{" "}
           <strong>{asarPreview.unpackedCount}</strong> · 符号链接 <strong>{asarPreview.symlinkCount}</strong>
@@ -457,7 +471,8 @@ export function LocalizationPage({
                 <input
                   type="url"
                   className="input"
-                  value={manifestUrlInput}
+                  value={privacyMode ? "https://***" : manifestUrlInput}
+                  disabled={privacyMode}
                   placeholder="https://example.com/i18n-packs/manifest.json"
                   onChange={(e) => setManifestUrlInput(e.target.value)}
                 />
@@ -468,6 +483,7 @@ export function LocalizationPage({
                   type="text"
                   className="input mono"
                   value={manifestShaInput}
+                  disabled={privacyMode}
                   placeholder="64 位小写或大写 SHA-256 摘要"
                   onChange={(e) => setManifestShaInput(e.target.value)}
                 />
@@ -477,7 +493,7 @@ export function LocalizationPage({
               <BusyButton
                 busyKey="packs:SyncRemote"
                 className="btn btn-primary"
-                disabled={!manifestUrlInput.trim() || !manifestShaInput.trim()}
+                disabled={privacyMode || !manifestUrlInput.trim() || !manifestShaInput.trim()}
                 onAction={() => handleSyncRemotePacks(manifestUrlInput.trim(), manifestShaInput.trim())}
               >
                 下载并核验词库

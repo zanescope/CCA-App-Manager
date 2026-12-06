@@ -194,7 +194,10 @@ fn anchored_preload(
         )));
     }
     let source = parsed.read_entry_utf8(path)?;
-    if direct.is_none() && !source.contains(CCA_I18N_BEGIN) {
+    if direct.is_none()
+        && !source.contains(CCA_I18N_BEGIN)
+        && !source.contains(crate::CCA_AG_PORTAL_BEGIN)
+    {
         return Err(AntigravityError::InvalidPack(
             "已汉化版本的入口与新词库不同，请先还原后再应用。".into(),
         ));

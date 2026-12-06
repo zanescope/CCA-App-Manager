@@ -763,7 +763,7 @@ pub async fn fetch_bounded_bytes_with_policy(
         biased;
         _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
         res = request => res.map_err(|e| match e {
-            http_transport::TransportError::Http(e) => InstallerError::Http(e),
+            http_transport::TransportError::Http(e) => InstallerError::Http(e.without_url()),
             http_transport::TransportError::Policy(msg) => InstallerError::InvalidUrl(msg.into()),
             http_transport::TransportError::Dns => InstallerError::Dns,
         })?,
@@ -799,7 +799,7 @@ pub async fn fetch_bounded_bytes_with_policy(
         let next_chunk = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
-            chunk = response.chunk() => chunk?,
+            chunk = response.chunk() => chunk.map_err(|e| InstallerError::Http(e.without_url()))?,
         };
         let Some(chunk) = next_chunk else {
             break;

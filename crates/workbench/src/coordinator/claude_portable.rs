@@ -155,6 +155,12 @@ impl OperationCoordinator {
                 "macOS 不需要 MSIX 便携克隆；Claude.app 禁止重签注入以保护 Cowork 虚拟化权限。",
             ));
         }
+        if is_symlink_or_reparse(source_root)? {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "Claude 源目录为符号链接或重解析点，已拒绝克隆。",
+            ));
+        }
         let canonical_source = source_root.canonicalize().map_err(|e| {
             WorkbenchError::precondition(format!(
                 "无法访问 Claude 源目录 {}：{e}",
@@ -236,6 +242,41 @@ impl OperationCoordinator {
             &tx_id,
             "claude-portable-clone",
         )?;
+        if checked_dest.exists() {
+            return Err(WorkbenchError::precondition(format!(
+                "目标 Claude 便携目录 {} 已存在，请先移除或选择空目录。",
+                checked_dest.display()
+            )));
+        }
+
+        // Verify source Claude.exe embedded PE ASAR integrity hash matches app.asar (and ion-dist.asar).
+        let primary_header_sha = asar_core::open_header(&src_layout.primary_asar)?.header_sha256();
+        let exe_bytes = fs::read(&src_layout.exe_path).ok();
+        if let Some(ref bytes) = exe_bytes {
+            if let Ok(embedded_primary) =
+                asar_core::read_embedded_asar_hash_bytes(bytes, "app.asar")
+            {
+                if !embedded_primary.eq_ignore_ascii_case(&primary_header_sha) {
+                    return Err(WorkbenchError::new(
+                        ErrorCode::IntegrityMismatch,
+                        "源目录 Claude.exe 内嵌 app.asar 完整性哈希与当前 app.asar 不一致，已中止克隆。",
+                    ));
+                }
+            }
+            if let Some(ref sec_asar) = src_layout.secondary_asar {
+                let sec_header_sha = asar_core::open_header(sec_asar)?.header_sha256();
+                if let Ok(embedded_sec) =
+                    asar_core::read_embedded_asar_hash_bytes(bytes, "ion-dist.asar")
+                {
+                    if !embedded_sec.eq_ignore_ascii_case(&sec_header_sha) {
+                        return Err(WorkbenchError::new(
+                            ErrorCode::IntegrityMismatch,
+                            "源目录 Claude.exe 内嵌 ion-dist.asar 完整性哈希与当前 ion-dist.asar 不一致，已中止克隆。",
+                        ));
+                    }
+                }
+            }
+        }
 
         // Refuse while target Claude processes are running in source or destination.
         let proc_report_src = check_app_processes_for_target_with_probe(
@@ -269,22 +310,20 @@ impl OperationCoordinator {
             create_synced_directories(parent)?;
         }
 
-        let copied_file_count = match copy_tree_no_links(&canonical_source, &staging) {
-            Ok(n) => n,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&staging);
-                return Err(err);
+        struct StagingCleanup(Option<PathBuf>);
+        impl Drop for StagingCleanup {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = fs::remove_dir_all(dir);
+                }
             }
-        };
+        }
+        let mut staging_guard = StagingCleanup(Some(staging.clone()));
+
+        let copied_file_count = copy_tree_no_links(&canonical_source, &staging)?;
 
         // Verify staged critical files match source digests before atomic publish.
-        let staged_layout = match resolve_claude_payload_layout(&staging) {
-            Ok(layout) => layout,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&staging);
-                return Err(err);
-            }
-        };
+        let staged_layout = resolve_claude_payload_layout(&staging)?;
         let staged_primary_sha = file_sha256_hex(&staged_layout.primary_asar)?;
         let staged_secondary_sha = staged_layout
             .secondary_asar
@@ -296,7 +335,6 @@ impl OperationCoordinator {
             || staged_secondary_sha != src_secondary_sha
             || staged_exe_sha != src_exe_sha
         {
-            let _ = fs::remove_dir_all(&staging);
             return Err(WorkbenchError::new(
                 ErrorCode::IntegrityMismatch,
                 "Claude 便携副本复制前后核心文件 SHA-256 不一致，已中止发布并清理暂存目录。",
@@ -305,6 +343,7 @@ impl OperationCoordinator {
 
         phase.transition(OperationPhase::Committing)?;
         retry_transient_fs(|| fs::rename(&staging, &checked_dest))?;
+        staging_guard.0 = None;
         let final_layout = resolve_claude_payload_layout(&checked_dest)?;
         let canonical_dest = checked_dest.canonicalize()?;
         let portable_target = InstallTargetFiles {

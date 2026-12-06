@@ -36,6 +36,7 @@ pub struct LocalCodexRouteSummary {
 
 /// Inspect Codex `config.toml` read-only without ever reading or returning API keys or tokens.
 pub fn read_local_codex_route_summary(config_toml_path: Option<&Path>) -> LocalCodexRouteSummary {
+    const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
     let fallback = LocalCodexRouteSummary {
         active_slot: "official".into(),
         model_provider: "openai".into(),
@@ -45,27 +46,38 @@ pub fn read_local_codex_route_summary(config_toml_path: Option<&Path>) -> LocalC
     let Some(path) = config_toml_path else {
         return fallback;
     };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return fallback;
+    };
+    if fs_guard::metadata_is_link(&meta) || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return fallback;
+    }
     let Ok(raw) = std::fs::read_to_string(path) else {
         return fallback;
     };
     let Ok(doc) = Document::parse(raw) else {
         return fallback;
     };
-    let model = doc
-        .get("model")
+    let active_profile = doc
+        .get("profile")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let model_provider = doc
-        .get("model_provider")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("openai")
-        .to_string();
-    let is_provider = model_provider != "openai";
-    let provider_base_url = if is_provider {
+        .and_then(|name| doc.get("profiles").and_then(|t| t.get(name)));
+    let lookup_str = |key: &str| -> Option<String> {
+        active_profile
+            .and_then(|p| p.get(key))
+            .or_else(|| doc.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let model = lookup_str("model");
+    let model_provider = lookup_str("model_provider").unwrap_or_else(|| "openai".into());
+    let openai_base_url = lookup_str("openai_base_url");
+    let custom_provider = !model_provider.eq_ignore_ascii_case("openai");
+    let provider_base_url = if custom_provider {
         doc.get("model_providers")
             .and_then(|t| t.get(&model_provider))
             .and_then(|p| p.get("base_url"))
@@ -73,9 +85,11 @@ pub fn read_local_codex_route_summary(config_toml_path: Option<&Path>) -> LocalC
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
+            .or(openai_base_url)
     } else {
-        None
+        openai_base_url
     };
+    let is_provider = custom_provider || provider_base_url.is_some();
     LocalCodexRouteSummary {
         active_slot: if is_provider {
             "provider".into()

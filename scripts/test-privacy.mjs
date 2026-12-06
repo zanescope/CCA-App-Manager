@@ -240,7 +240,7 @@ test("Tab 1, ConfigHealthBanner, and AuditLogPanel enforce privacy masking and w
     "utf8",
   );
   assert.equal(bannerSource.includes("maskSensitive(issue.summary, privacyMode)"), true);
-  assert.equal(bannerSource.includes("maskSensitive(tx.installRoot, privacyMode)"), true);
+  assert.equal(bannerSource.includes("maskUrlOrPathField(tx.installRoot, privacyMode)"), true);
   assert.equal(bannerSource.includes("onRecoverPending"), true);
   assert.equal(bannerSource.includes("onResolveBlocked"), true);
 

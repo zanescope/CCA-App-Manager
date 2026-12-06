@@ -116,13 +116,69 @@ pub fn plan_claude_code_statusline_remove(existing_settings: &Value) -> Result<(
     Ok((Value::Object(root), removed))
 }
 
+/// Strip ANSI/OSC/CSI terminal escape sequences and C0/C1 control characters and clamp length
+/// so untrusted stdin fields (e.g. `model.display_name`) can never spoof terminal output.
+fn sanitize_terminal_segment(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI sequence ends at 0x40..=0x7E
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC sequence ends at BEL (\x07) or ST (\x1b\\)
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            continue;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
 /// Format a single-line, privacy-safe status string for Claude Code's `statusLine` stdout.
 /// When `amount_masked` is true, never outputs balance amounts even if `amount_display` is `Some`.
 pub fn format_claude_statusline(input: &ClaudeStatusLineInput<'_>) -> String {
     let mut parts = Vec::with_capacity(4);
-    parts.push(format!("CCA: {}", input.active_slot_label.trim()));
-    if let Some(model) = input.model_display.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(model.to_string());
+    let slot = sanitize_terminal_segment(input.active_slot_label, 32);
+    parts.push(format!(
+        "CCA: {}",
+        if slot.is_empty() { "Official" } else { &slot }
+    ));
+    if let Some(model) = input
+        .model_display
+        .map(|s| sanitize_terminal_segment(s, 64))
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(model);
     }
     match input.key_verified {
         Some(true) => parts.push("Key: OK".into()),
@@ -133,7 +189,7 @@ pub fn format_claude_statusline(input: &ClaudeStatusLineInput<'_>) -> String {
         parts.push("Bal: ****".into());
     } else if let Some(amount) = input
         .amount_display
-        .map(str::trim)
+        .map(|s| sanitize_terminal_segment(s, 32))
         .filter(|s| !s.is_empty())
     {
         parts.push(format!("Bal: {amount}"));

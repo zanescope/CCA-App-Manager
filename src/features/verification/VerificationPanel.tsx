@@ -71,7 +71,7 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
       </div>
       <label className="field">
         <span><input type="checkbox" checked={verification.allowSameOriginRedirects}
-          disabled={checking} onChange={(event) => verification.setAllowSameOriginRedirects(event.target.checked)} />
+          disabled={checking || deepBusy} onChange={(event) => verification.setAllowSameOriginRedirects(event.target.checked)} />
           允许本次核验跟随同源 HTTPS 重定向
         </span>
       </label>

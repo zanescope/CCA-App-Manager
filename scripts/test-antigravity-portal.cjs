@@ -63,10 +63,27 @@ test('Antigravity portal main runtime injects/clears AGY_LLM_GATEWAY_* cleanly w
   assert.equal(masked.amountDisplay, null);
   assert.equal(masked.keyStatus, 'valid');
 
-  // Explicit reveal shows amount
+  // Explicit reveal shows amount when global CCA privacy mode is off
   const revealed = await runtime.querySnapshot({ includeAmount: true });
   assert.equal(revealed.amountMasked, false);
   assert.equal(revealed.amountDisplay, '$42.00');
+
+  // Untrusted IPC event from remote web origin or subframe MUST be rejected
+  const trustedEvent = {
+    sender: { mainFrame: { url: 'file:///app/index.html' } },
+    senderFrame: { url: 'file:///app/index.html' },
+  };
+  trustedEvent.senderFrame = trustedEvent.sender.mainFrame;
+  const untrustedEvent = {
+    sender: { mainFrame: { url: 'https://evil.example/' } },
+    senderFrame: { url: 'https://evil.example/' },
+  };
+  const rejectedSwitch = await handlers.get('cca:ag-portal:switch-route')(untrustedEvent, { targetSlot: 'official' });
+  assert.equal(rejectedSwitch.ok, false);
+  assert.equal(rejectedSwitch.error, 'untrusted_sender');
+
+  const trustedSnap = await handlers.get('cca:ag-portal:snapshot')(trustedEvent, { includeAmount: false });
+  assert.equal(trustedSnap.activeSlot, 'provider');
 
   // Switch back to official clears all AGY_LLM_GATEWAY_* and restarts LS in-window
   const sw = await runtime.switchRoute('official');
@@ -88,118 +105,141 @@ test('Antigravity portal main runtime injects/clears AGY_LLM_GATEWAY_* cleanly w
 });
 
 test('Antigravity portal main runtime discards stale late balance responses', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cca-ag-portal-stale-'));
+  const routeFile = path.join(tmpDir, 'route.json');
+  fs.writeFileSync(
+    routeFile,
+    JSON.stringify({
+      slot: 'provider',
+      gatewayUrl: 'https://gateway.example.com/v1',
+      secretRef: 'gw-key',
+    })
+  );
   let resolveFirst;
   let call = 0;
-  const runtime = portalMain.createRuntime({
-    electron: {},
-    readSecret: () => 'sk-test',
-    fetchJson: () => {
-      call += 1;
-      if (call === 1) {
-        return new Promise((r) => { resolveFirst = r; });
-      }
-      return Promise.resolve({ keyValid: true, displayAmount: '$99.99' });
-    },
-    config: {
-      balanceEndpointUrl: 'https://gateway.example.com/v1/usage',
-    },
-  });
+  try {
+    const runtime = portalMain.createRuntime({
+      electron: {},
+      readSecret: () => 'sk-test',
+      fetchJson: () => {
+        call += 1;
+        if (call === 1) {
+          return new Promise((r) => { resolveFirst = r; });
+        }
+        return Promise.resolve({ keyValid: true, displayAmount: '$99.99' });
+      },
+      config: {
+        routeStatePath: routeFile,
+        balanceEndpointUrl: 'https://gateway.example.com/v1/usage',
+      },
+    });
 
-  const p1 = runtime.querySnapshot({ includeAmount: true });
-  const p2 = runtime.querySnapshot({ includeAmount: false });
-  const res2 = await p2;
-  assert.equal(res2.amountMasked, true);
-  assert.equal(res2.amountDisplay, null);
+    const p1 = runtime.querySnapshot({ includeAmount: true });
+    const p2 = runtime.querySnapshot({ includeAmount: false });
+    const res2 = await p2;
+    assert.equal(res2.amountMasked, true);
+    assert.equal(res2.amountDisplay, null);
 
-  resolveFirst({ keyValid: true, displayAmount: '$11.11' });
-  const res1 = await p1;
-  assert.equal(res1.stale, true);
-  assert.equal(runtime.getState().amountDisplay, null);
+    resolveFirst({ keyValid: true, displayAmount: '$11.11' });
+    const res1 = await p1;
+    assert.equal(res1.stale, true);
+    assert.equal(runtime.getState().amountDisplay, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
-test('Antigravity portal validates gateway URLs and isolates secret resolution + cache clearing', async () => {
+test('Antigravity portal validates public HTTPS URLs, blocks env-test backdoors, and reconciles disk state', async () => {
+  // Production mode strictly rejects cleartext HTTP and private/loopback addresses
   assert.equal(portalMain.isSafeGatewayUrl('https://gateway.example.com/v1'), true);
-  assert.equal(portalMain.isSafeGatewayUrl('http://127.0.0.1:4312/v1'), true);
-  assert.equal(portalMain.isSafeGatewayUrl('http://localhost:8080/v1'), true);
-  assert.equal(portalMain.isSafeGatewayUrl('http://[::1]:9000/v1'), true);
+  assert.equal(portalMain.isSafeGatewayUrl('http://127.0.0.1:4312/v1'), false);
+  assert.equal(portalMain.isSafeGatewayUrl('http://localhost:8080/v1'), false);
+  assert.equal(portalMain.isSafeGatewayUrl('http://[::1]:9000/v1'), false);
+  assert.equal(portalMain.isSafeGatewayUrl('https://127.0.0.1/v1'), false);
+  assert.equal(portalMain.isSafeGatewayUrl('https://169.254.169.254/latest'), false);
   assert.equal(portalMain.isSafeGatewayUrl('http://remote.example.com/v1'), false);
   assert.equal(portalMain.isSafeGatewayUrl('https://user:pass@gateway.example.com/v1'), false);
   assert.equal(portalMain.isSafeGatewayUrl('javascript:alert(1)'), false);
 
+  // Explicit test-only loopback opt-in works without weakening production defaults
+  assert.equal(portalMain.isSafeGatewayUrl('http://127.0.0.1:4312/v1', { allowLoopbackForTest: true }), true);
+  assert.equal(portalMain.isSafeGatewayUrl('http://remote.example.com/v1', { allowLoopbackForTest: true }), false);
+
   assert.equal(portalMain.isSafeHttpsUrl('https://portal.example.com'), true);
   assert.equal(portalMain.isSafeHttpsUrl('http://127.0.0.1:4312'), false);
+  assert.equal(portalMain.isSafeHttpsUrl('https://127.0.0.1:4312'), false);
   assert.equal(portalMain.isSafeHttpsUrl('http://remote.example.com'), false);
 
-  const prevAllow = process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV;
-  const prevSecret = process.env.CCA_TEST_UNIT_KEY;
+  // env-test: backdoor is permanently removed even if env var is set
+  assert.equal(portalMain.defaultReadSecret('env-test:CCA_TEST_UNIT_KEY'), '');
+  assert.equal(portalMain.defaultReadSecret('unrelated-key-target'), '');
+  assert.equal(portalMain.defaultReadSecret('bad key with spaces'), '');
+
+  // Runtime re-reads route metadata from disk on switchRoute, enforces privacy-mode.json, and rolls back on LS failure
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cca-ag-portal-disk-'));
   try {
-    delete process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV;
-    process.env.CCA_TEST_UNIT_KEY = 'sk-unit-isolated';
+    const routeFile = path.join(tmpDir, 'route.json');
+    const privacyFile = path.join(tmpDir, 'privacy-mode.json');
+    fs.writeFileSync(routeFile, JSON.stringify({ slot: 'official' }));
+    let restarts = 0;
+    let currentSecret = 'sk-unit-isolated';
+    const runtime = portalMain.createRuntime({
+      electron: {},
+      allowLoopbackForTest: true,
+      readSecret: (ref) => (ref === 'cca-ag-key' ? currentSecret : ''),
+      fetchJson: async () => ({ keyValid: true, displayAmount: '$55.00' }),
+      languageServer: { ccaRestartForRoute: async () => { restarts += 1; } },
+      config: {
+        routeStatePath: routeFile,
+        privacyStatePath: privacyFile,
+        balanceEndpointUrl: 'http://127.0.0.1:19876/v1/usage',
+        allowRouteSwitch: true,
+      },
+    });
 
-    assert.equal(portalMain.defaultReadSecret('env-test:CCA_TEST_UNIT_KEY'), '');
-    assert.equal(portalMain.defaultReadSecret('unrelated-key-target'), '');
-    assert.equal(portalMain.defaultReadSecret('bad key with spaces'), '');
+    const blocked = await runtime.switchRoute('provider');
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.error, 'provider_not_configured');
 
-    process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV = '1';
-    const cache = new Map();
-    assert.equal(portalMain.defaultReadSecret('env-test:CCA_TEST_UNIT_KEY', cache), 'sk-unit-isolated');
-    assert.equal(cache.get('env-test:CCA_TEST_UNIT_KEY'), 'sk-unit-isolated');
+    fs.writeFileSync(
+      routeFile,
+      JSON.stringify({
+        slot: 'official',
+        gatewayUrl: 'http://127.0.0.1:19876/v1',
+        wireProtocol: 'openai',
+        providerLabel: 'LocalGW',
+        secretRef: 'cca-ag-key',
+      })
+    );
+    const swProv = await runtime.switchRoute('provider');
+    assert.equal(swProv.ok, true);
+    assert.equal(swProv.activeSlot, 'provider');
+    assert.equal(swProv.routeRestartCount, 1);
+    assert.equal(restarts, 1);
 
-    // Runtime re-reads route metadata from disk on switchRoute and tracks restarts
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cca-ag-portal-disk-'));
-    try {
-      const routeFile = path.join(tmpDir, 'route.json');
-      fs.writeFileSync(routeFile, JSON.stringify({ slot: 'official' }));
-      let restarts = 0;
-      const runtime = portalMain.createRuntime({
-        electron: {},
-        languageServer: { ccaRestartForRoute: async () => { restarts += 1; } },
-        config: { routeStatePath: routeFile, allowRouteSwitch: true },
-      });
+    // Global privacy-mode.json (bare boolean `true`, matching Rust PrivacyMode) overrides explicit includeAmount: true
+    fs.writeFileSync(privacyFile, 'true\n');
+    const forcedMasked = await runtime.querySnapshot({ includeAmount: true });
+    assert.equal(forcedMasked.amountMasked, true);
+    assert.equal(forcedMasked.amountDisplay, null);
 
-      const blocked = await runtime.switchRoute('provider');
-      assert.equal(blocked.ok, false);
-      assert.equal(blocked.error, 'provider_not_configured');
+    const envProv = {};
+    runtime.applyLsEnv(envProv);
+    assert.equal(envProv.AGY_LLM_GATEWAY_URL, 'http://127.0.0.1:19876/v1');
+    assert.equal(envProv.AGY_LLM_GATEWAY_API_KEY, 'sk-unit-isolated');
 
-      fs.writeFileSync(
-        routeFile,
-        JSON.stringify({
-          slot: 'official',
-          gatewayUrl: 'http://127.0.0.1:19876/v1',
-          wireProtocol: 'openai',
-          providerLabel: 'LocalGW',
-          secretRef: 'env-test:CCA_TEST_UNIT_KEY',
-        })
-      );
-      const swProv = await runtime.switchRoute('provider');
-      assert.equal(swProv.ok, true);
-      assert.equal(swProv.activeSlot, 'provider');
-      assert.equal(swProv.routeRestartCount, 1);
-      assert.equal(restarts, 1);
+    // Rotate secret & switch to official to confirm in-process secret cache is purged
+    currentSecret = 'sk-unit-rotated';
+    const swOff = await runtime.switchRoute('official');
+    assert.equal(swOff.ok, true);
+    assert.equal(swOff.routeRestartCount, 2);
 
-      const envProv = {};
-      runtime.applyLsEnv(envProv);
-      assert.equal(envProv.AGY_LLM_GATEWAY_URL, 'http://127.0.0.1:19876/v1');
-      assert.equal(envProv.AGY_LLM_GATEWAY_API_KEY, 'sk-unit-isolated');
-
-      // Rotate env value & switch to official to confirm in-process secret cache is purged
-      process.env.CCA_TEST_UNIT_KEY = 'sk-unit-rotated';
-      const swOff = await runtime.switchRoute('official');
-      assert.equal(swOff.ok, true);
-      assert.equal(swOff.routeRestartCount, 2);
-
-      const swProv2 = await runtime.switchRoute('provider');
-      assert.equal(swProv2.ok, true);
-      const envProv2 = {};
-      runtime.applyLsEnv(envProv2);
-      assert.equal(envProv2.AGY_LLM_GATEWAY_API_KEY, 'sk-unit-rotated');
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    const swProv2 = await runtime.switchRoute('provider');
+    assert.equal(swProv2.ok, true);
+    const envProv2 = {};
+    runtime.applyLsEnv(envProv2);
+    assert.equal(envProv2.AGY_LLM_GATEWAY_API_KEY, 'sk-unit-rotated');
   } finally {
-    if (prevAllow === undefined) delete process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV;
-    else process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV = prevAllow;
-    if (prevSecret === undefined) delete process.env.CCA_TEST_UNIT_KEY;
-    else process.env.CCA_TEST_UNIT_KEY = prevSecret;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

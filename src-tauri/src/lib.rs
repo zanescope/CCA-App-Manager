@@ -173,7 +173,10 @@ pub fn configure_with_connections<R: tauri::Runtime>(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if cli_helpers::maybe_run_cli_helper(std::env::args_os().skip(1)) {
+    if let Some(exit_code) = cli_helpers::maybe_run_cli_helper(std::env::args_os().skip(1)) {
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
         return;
     }
     let context = tauri::generate_context!();

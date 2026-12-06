@@ -204,7 +204,21 @@ pub fn discover_codex_msix_store_roots_in_dir(
         }
     }
 
-    store_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let parse_msix_ver = |name: &str| -> Vec<u64> {
+        name.split('_')
+            .nth(1)
+            .map(|ver| {
+                ver.split('.')
+                    .filter_map(|seg| seg.parse::<u64>().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    store_candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| parse_msix_ver(&b.1).cmp(&parse_msix_ver(&a.1)))
+            .then_with(|| b.1.cmp(&a.1))
+    });
     store_candidates
         .into_iter()
         .map(|(_, _, root)| root)
@@ -267,7 +281,7 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
         let candidate = home.join("zh-cn-patched");
         let payload = resolve_codex_payload_root(&candidate).unwrap_or_else(|_| candidate.clone());
         let asar = payload.join("resources").join("app.asar");
-        let exe = find_codex_exe(&payload);
+        let exe = resolve_codex_main_exe(&candidate, &payload);
         if asar.is_file() || exe.is_some() {
             notes.push("已检测到可写便携目录，可直接进行汉化与一键还原。".into());
             return CodexInstallation {

@@ -511,8 +511,31 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
         }
     }
 
+    let contains_reserved_sentinel = |s: &str| {
+        [
+            "CCA_I18N_BEGIN",
+            "CCA_I18N_END",
+            "CCA_AG_PORTAL_BEGIN",
+            "CCA_AG_PORTAL_END",
+            "CCA_CLAUDE_PORTAL_BEGIN",
+            "CCA_CLAUDE_PORTAL_END",
+        ]
+        .iter()
+        .any(|m| s.contains(m))
+    };
+
+    if contains_reserved_sentinel(&pack.pack_version)
+        || contains_reserved_sentinel(&pack.description)
+    {
+        issues.push(LintIssue {
+            severity: "error".into(),
+            entry_key: "<metadata>".into(),
+            message: "pack metadata cannot contain reserved CCA sentinel markers".into(),
+        });
+    }
+
     for (idx, selector) in pack.content_skip_selectors.iter().enumerate() {
-        if !is_valid_css_selector(selector) {
+        if !is_valid_css_selector(selector) || contains_reserved_sentinel(selector) {
             issues.push(LintIssue {
                 severity: "error".into(),
                 entry_key: format!("<contentSkipSelectors[{idx}]>"),
@@ -520,6 +543,8 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
             });
         }
     }
+
+    let mut trimmed_source_map: HashMap<String, String> = HashMap::new();
 
     for entry in &pack.entries {
         if entry.key.trim().is_empty() {
@@ -543,6 +568,32 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
                 message: "source and target text must both be non-empty".into(),
             });
             continue;
+        }
+
+        if contains_reserved_sentinel(&entry.source) || contains_reserved_sentinel(&entry.target) {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: entry.key.clone(),
+                message: "entry source/target cannot contain reserved CCA sentinel markers".into(),
+            });
+        }
+
+        if pack.app == TargetApp::Antigravity {
+            let trimmed_src = entry.source.trim().to_string();
+            if let Some(prev_target) = trimmed_source_map.get(&trimmed_src) {
+                if prev_target != &entry.target {
+                    issues.push(LintIssue {
+                        severity: "error".into(),
+                        entry_key: entry.key.clone(),
+                        message: format!(
+                            "conflicting cross-scope Antigravity translation for '{}': '{}' vs '{}'",
+                            trimmed_src, prev_target, entry.target
+                        ),
+                    });
+                }
+            } else {
+                trimmed_source_map.insert(trimmed_src, entry.target.clone());
+            }
         }
 
         let scope_key = (entry.scope.clone(), entry.source.clone());
@@ -651,16 +702,56 @@ pub fn verify_pack_file_sha256(
     Ok(())
 }
 
+fn is_link_or_reparse(path: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if md.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    if is_link_or_reparse(path) {
+        return Err(PackError::UnsafeManifestPath(label.to_string()));
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(PackError::UnsafeManifestPath(format!(
+            "{label} exceeds size limit or is not a regular file"
+        )));
+    }
+    Ok(fs::read(path)?)
+}
+
 pub fn load_verified_pack_from_dir(
     pack_dir: &Path,
     app: TargetApp,
     locale: PackLocale,
 ) -> Result<Option<LocalizationPack>> {
+    if is_link_or_reparse(pack_dir) {
+        return Err(PackError::UnsafeManifestPath(
+            pack_dir.display().to_string(),
+        ));
+    }
     let manifest_path = pack_dir.join("manifest.json");
+    if is_link_or_reparse(&manifest_path) {
+        return Err(PackError::UnsafeManifestPath("manifest.json".into()));
+    }
     if !manifest_path.is_file() {
         return Ok(None);
     }
-    let manifest: PackManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let manifest_bytes = read_bounded_regular_file(&manifest_path, 256 * 1024, "manifest.json")?;
+    let manifest: PackManifest = serde_json::from_slice(&manifest_bytes)?;
     if manifest.schema_version != 1 {
         return Err(PackError::LintFailed(
             1,
@@ -670,15 +761,24 @@ pub fn load_verified_pack_from_dir(
             ),
         ));
     }
-    let Some(entry) = manifest
+    let mut matching = manifest
         .files
         .iter()
-        .find(|f| f.app == app && f.locale == locale)
-    else {
+        .filter(|f| f.app == app && f.locale == locale);
+    let Some(entry) = matching.next() else {
         return Ok(None);
     };
+    if matching.next().is_some() {
+        return Err(PackError::LintFailed(
+            1,
+            format!("duplicate manifest slot for {:?}/{:?}", app, locale),
+        ));
+    }
 
     if entry.filename.is_empty()
+        || entry.filename.eq_ignore_ascii_case("manifest.json")
+        || !entry.filename.to_ascii_lowercase().ends_with(".json")
+        || entry.filename.chars().any(char::is_control)
         || entry.filename.contains('/')
         || entry.filename.contains('\\')
         || entry.filename.contains("..")
@@ -688,10 +788,13 @@ pub fn load_verified_pack_from_dir(
     }
 
     let file_path = pack_dir.join(&entry.filename);
+    if is_link_or_reparse(&file_path) {
+        return Err(PackError::UnsafeManifestPath(entry.filename.clone()));
+    }
     if !fs::canonicalize(&file_path)?.starts_with(fs::canonicalize(pack_dir)?) {
         return Err(PackError::UnsafeManifestPath(entry.filename.clone()));
     }
-    let bytes = fs::read(&file_path)?;
+    let bytes = read_bounded_regular_file(&file_path, 8 * 1024 * 1024, &entry.filename)?;
     verify_pack_file_sha256(&entry.filename, &bytes, &entry.sha256)?;
 
     let pack: LocalizationPack = serde_json::from_slice(&bytes)?;

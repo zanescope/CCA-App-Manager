@@ -17,11 +17,14 @@ use tx_engine::AuditRecord;
 /// Both `AuditStore::list_with_privacy(true)` and `AuditStore::export_json(true)` MUST route
 /// through this single function so preview, table view, and clipboard export never drift.
 pub fn redact_audit_record(record: &mut AuditRecord) {
-    let is_verifier = record.action == "verify-models" || record.app == "verifier";
+    let is_url_sensitive = matches!(
+        record.action.as_str(),
+        "verify-models" | "verify-evidence" | "i18n-pack-sync"
+    ) || record.app == "verifier";
     record.target_path = redact_url_or_path_field(&record.target_path);
     record.backup_path = record.backup_path.as_deref().map(redact_url_or_path_field);
     record.note = mask_sensitive(&record.note);
-    if is_verifier {
+    if is_url_sensitive {
         record.target_path = mask_nonstandard_verify_url_path(&record.target_path);
         record.backup_path = record
             .backup_path

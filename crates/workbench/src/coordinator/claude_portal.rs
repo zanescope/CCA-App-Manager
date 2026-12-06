@@ -39,11 +39,7 @@ pub struct ClaudePortalRemoveResult {
     pub already_clean: bool,
 }
 
-fn has_coexisting_claude_localization(
-    lock: &TargetLockGuard,
-    target: &InstallTargetFiles,
-    main_process_chunk: &str,
-) -> bool {
+fn has_coexisting_claude_localization(lock: &TargetLockGuard, target: &InstallTargetFiles) -> bool {
     let backups_dir = lock.backups_dir();
     let Ok(Some(backup)) = load_active_backup(&backups_dir) else {
         return false;
@@ -74,12 +70,38 @@ fn has_coexisting_claude_localization(
             asar_core::open_header(&backup_primary),
             asar_core::open_header(&target.primary_asar),
         ) {
-            if let (Ok(orig_chunk), Ok(curr_chunk)) = (
-                orig_asar.read_entry_bytes(main_process_chunk),
-                curr_asar.read_entry_bytes(main_process_chunk),
-            ) {
-                if orig_chunk != curr_chunk {
+            let portal_owned = [
+                adapter_claude::CLAUDE_LAUNCHER_ENTRY,
+                adapter_claude::CLAUDE_MAIN_VIEW_PRELOAD,
+                adapter_claude::CLAUDE_PORTAL_MAIN_MODULE_ENTRY,
+                adapter_claude::CLAUDE_PORTAL_CONFIG_ENTRY,
+            ];
+            for item in orig_asar.entries() {
+                if item.unpacked || item.is_symlink || item.offset.is_none() {
+                    continue;
+                }
+                let rel = item.relative_path.as_str();
+                if !rel.ends_with(".js") || portal_owned.contains(&rel) {
+                    continue;
+                }
+                let Some(curr_meta) = curr_asar.entry(rel) else {
                     return true;
+                };
+                if curr_meta.size != item.size
+                    || curr_meta.integrity.as_ref().map(|i| &i.hash)
+                        != item.integrity.as_ref().map(|i| &i.hash)
+                {
+                    return true;
+                }
+                if item.integrity.is_none() {
+                    if let (Ok(a), Ok(b)) = (
+                        orig_asar.read_entry_bytes(rel),
+                        curr_asar.read_entry_bytes(rel),
+                    ) {
+                        if a != b {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -99,6 +121,11 @@ impl OperationCoordinator {
         allow_mode_relaunch: bool,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudePortalApplyResult, WorkbenchError> {
+        if self.flavor_id.eq_ignore_ascii_case("community") {
+            return Err(WorkbenchError::precondition(
+                "社区开源版禁止植入进程内客户端入口。",
+            ));
+        }
         if !cfg!(any(windows, test)) {
             return Err(WorkbenchError::precondition(
                 "Claude Desktop 进程内入口仅支持 Windows（macOS 请使用 Remote MCP 与 macOS 服务菜单以保留 Cowork 虚拟化权限）。",
@@ -139,26 +166,67 @@ impl OperationCoordinator {
         )?;
 
         if plan.already_up_to_date && tx_engine::fault_injection::current() == CrashPoint::None {
-            session.enter_finishing()?;
-            self.audit_store.try_push(AuditRecord {
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                app: "claude".into(),
-                action: "claude-portal-install".into(),
-                root_id: Some(lock.root_id().to_string()),
-                tx_id: Some(tx_id.clone()),
-                target_path: target.primary_asar.display().to_string(),
-                before_sha256: None,
-                after_sha256: None,
-                backup_path: None,
-                files: vec![],
-                note: "Claude Desktop 进程内入口幂等复核通过（零字节重写）".into(),
-            })?;
-            return Ok(ClaudePortalApplyResult {
-                tx_id,
-                already_up_to_date: true,
-                main_process_chunk: plan.report.main_process_chunk,
-                touched_entries: plan.touched_entries,
-            });
+            let backups_dir = lock.backups_dir();
+            let classification =
+                classify_install_baseline(target, &backups_dir, sig_verifier.as_ref())
+                    .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
+            if classification.state == InstallBaselineState::PatchedByCca {
+                let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
+                    WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        "已修改状态缺少活动 BackupSet",
+                    )
+                })?;
+                electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
+                    .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
+                if let Some(ref exe_path) = target.exe_path {
+                    if let (Ok(exe_bytes), Some(curr_hdr)) = (
+                        fs::read(exe_path),
+                        classification.current_header_hashes.get("primary_asar"),
+                    ) {
+                        if let Ok(embedded) =
+                            asar_core::read_embedded_asar_hash_bytes(&exe_bytes, "app.asar")
+                        {
+                            if !embedded.eq_ignore_ascii_case(curr_hdr) {
+                                return Err(WorkbenchError::new(
+                                    ErrorCode::IntegrityMismatch,
+                                    "Claude.exe 内嵌 app.asar 完整性哈希与当前 app.asar 不一致，请先还原后重试。",
+                                ));
+                            }
+                        }
+                    }
+                }
+                session.enter_finishing()?;
+                self.audit_store.try_push(AuditRecord {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    app: "claude".into(),
+                    action: "claude-portal-install".into(),
+                    root_id: Some(lock.root_id().to_string()),
+                    tx_id: Some(tx_id.clone()),
+                    target_path: target.primary_asar.display().to_string(),
+                    before_sha256: classification
+                        .current_file_hashes
+                        .get("primary_asar")
+                        .cloned(),
+                    after_sha256: classification
+                        .current_file_hashes
+                        .get("primary_asar")
+                        .cloned(),
+                    backup_path: None,
+                    files: vec![],
+                    note: "Claude Desktop 进程内入口幂等复核通过（零字节重写）".into(),
+                })?;
+                return Ok(ClaudePortalApplyResult {
+                    tx_id,
+                    already_up_to_date: true,
+                    main_process_chunk: plan.report.main_process_chunk,
+                    touched_entries: plan.touched_entries,
+                });
+            }
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                "检测到进程内入口但基线状态或活动备份不一致，请先检查并还原。",
+            ));
         }
 
         let note = format!(
@@ -202,7 +270,17 @@ impl OperationCoordinator {
         asar_path: &Path,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudePortalRemoveResult, WorkbenchError> {
+        if !cfg!(any(windows, test)) {
+            return Err(WorkbenchError::precondition(
+                "Claude Desktop 进程内入口移除仅支持 Windows。",
+            ));
+        }
         let target = self.resolve_install_target_from_asar("claude", asar_path)?;
+        if target.exe_path.is_none() {
+            return Err(WorkbenchError::precondition(
+                "未定位到与 app.asar 同级的 Claude.exe，已中止移除以防 PE 完整性哈希失配。",
+            ));
+        }
         let tx_id = tx_engine::next_tx_id("claude-portal-remove");
         let sig_verifier = self.signature_verifier_for("claude");
 
@@ -231,8 +309,7 @@ impl OperationCoordinator {
             &target.primary_asar,
             &asar_core::spooled_replacements(scratch.path()),
         )?;
-        let keep_localization =
-            has_coexisting_claude_localization(lock, target, &strip_plan.report.main_process_chunk);
+        let keep_localization = has_coexisting_claude_localization(lock, target);
 
         if keep_localization {
             if !strip_plan.already_up_to_date {

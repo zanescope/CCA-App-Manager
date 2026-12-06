@@ -468,7 +468,7 @@ pub fn patch_asar_to_staged_file(
     })();
     drop(file);
     if result.is_err() {
-        fs::remove_file(destination)?;
+        let _ = fs::remove_file(destination);
     }
     result
 }

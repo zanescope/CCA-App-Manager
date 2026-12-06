@@ -117,30 +117,72 @@ pub fn validate_https_endpoint(raw: &str) -> Result<String> {
                 "IPv6 主机格式无效。".into(),
             ));
         };
-        if ipv6.is_empty() || (!tail.is_empty() && !tail.starts_with(':')) {
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(AntigravityError::InvalidGatewayConfig(
-                "IPv6 主机或端口格式无效。".into(),
+                "IPv6 地址格式无效。".into(),
             ));
+        }
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return Err(AntigravityError::InvalidGatewayConfig(
+                    "IPv6 端口格式无效。".into(),
+                ));
+            };
+            if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return Err(AntigravityError::InvalidGatewayConfig(
+                    "服务商地址端口超出合法范围（1-65535）。".into(),
+                ));
+            }
         }
         ipv6
     } else {
         let mut parts = authority.split(':');
         let h = parts.next().unwrap_or_default();
         if let Some(port) = parts.next() {
-            if port.is_empty()
-                || !port.chars().all(|c| c.is_ascii_digit())
-                || parts.next().is_some()
-            {
+            if parts.next().is_some() || port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
                 return Err(AntigravityError::InvalidGatewayConfig(
-                    "服务商地址端口格式无效。".into(),
+                    "服务商地址端口格式无效或超出范围。".into(),
                 ));
             }
         }
         h
     };
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+    let non_public = host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+            std::net::IpAddr::V4(v4) => {
+                let [a, b, c, _] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || (a == 100 && (64..=127).contains(&b))
+                    || (a == 192 && b == 0 && (c == 0 || c == 2))
+                    || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                    || (a == 203 && b == 0 && c == 113)
+                    || a >= 224
+            }
+            std::net::IpAddr::V6(v6) => {
+                let [a, b, ..] = v6.segments();
+                !((a & 0xe000) == 0x2000
+                    && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
+                    && a != 0x2002
+                    && !(a == 0x3fff && b < 0x1000))
+            }
+        });
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        || non_public
+    {
         return Err(AntigravityError::InvalidGatewayConfig(
-            "服务商主机名无效。".into(),
+            "服务商主机名无效或指向非公网保留地址。".into(),
         ));
     }
     Ok(trimmed.trim_end_matches('/').to_string())

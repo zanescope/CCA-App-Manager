@@ -177,15 +177,50 @@ pub fn plan_claude_code_settings_patch(
 }
 
 fn find_on_path(binary: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                dir.join(binary).is_file()
-                    || dir.join(format!("{binary}.exe")).is_file()
-                    || dir.join(format!("{binary}.cmd")).is_file()
-            })
-        })
+    let matches_in_dir = |dir: &Path| {
+        dir.join(binary).is_file()
+            || dir.join(format!("{binary}.exe")).is_file()
+            || dir.join(format!("{binary}.cmd")).is_file()
+            || dir.join(format!("{binary}.bat")).is_file()
+            || dir.join(format!("{binary}.ps1")).is_file()
+    };
+    if std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| matches_in_dir(&dir)))
         .unwrap_or(false)
+    {
+        return true;
+    }
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
+        fallback_dirs.push(home.join(".local").join("bin"));
+        fallback_dirs.push(home.join(".claude").join("local"));
+        fallback_dirs.push(home.join(".volta").join("bin"));
+        fallback_dirs.push(home.join(".npm-global").join("bin"));
+        fallback_dirs.push(home.join(".bun").join("bin"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        fallback_dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fallback_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        fallback_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    fallback_dirs.iter().any(|dir| matches_in_dir(dir))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_msix_version_tuple(dir_name: &str) -> Vec<u64> {
+    dir_name
+        .split('_')
+        .nth(1)
+        .map(|ver| {
+            ver.split('.')
+                .filter_map(|seg| seg.parse::<u64>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Parse a Windows Squirrel `app-X.Y.Z` directory name into numeric version components
@@ -300,9 +335,21 @@ pub fn detect_claude_in_base_dir(
 }
 
 pub fn detect_claude_installation() -> ClaudeInstallation {
+    detect_claude_installation_with_registered_store_roots(&[])
+}
+
+pub fn detect_claude_installation_with_registered_store_roots(
+    registered_store_roots: &[PathBuf],
+) -> ClaudeInstallation {
+    #[cfg(not(target_os = "windows"))]
+    let _ = registered_store_roots;
     let cli_detected = find_on_path("claude");
-    let settings_file =
-        directories::UserDirs::new().map(|u| u.home_dir().join(".claude").join("settings.json"));
+    let settings_file = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|dir| PathBuf::from(dir).join("settings.json"))
+        .or_else(|| {
+            directories::UserDirs::new().map(|u| u.home_dir().join(".claude").join("settings.json"))
+        });
     let (settings_path, has_stale_api_key_helper) = match settings_file {
         Some(p) if p.is_file() => {
             let stale = fs::read_to_string(&p)
@@ -318,7 +365,7 @@ pub fn detect_claude_installation() -> ClaudeInstallation {
 
     let mut notes = Vec::new();
     if has_stale_api_key_helper {
-        notes.push("~/.claude/settings.json 存在 apiKeyHelper 残留，换站前建议清理。".into());
+        notes.push("Claude Code settings.json 存在 apiKeyHelper 残留，换站前建议清理。".into());
     }
 
     #[cfg(target_os = "windows")]
@@ -336,36 +383,74 @@ pub fn detect_claude_installation() -> ClaudeInstallation {
             }
         }
 
-        let win_apps = PathBuf::from(r"C:\Program Files\WindowsApps");
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        let win_apps = program_files.join("WindowsApps");
+        let mut msix_candidates: Vec<(bool, Vec<u64>, String, PathBuf)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut consider_msix = |root: PathBuf| {
+            if !root.is_dir() {
+                return;
+            }
+            let key = root.to_string_lossy().to_ascii_lowercase();
+            if !seen.insert(key) {
+                return;
+            }
+            let resources = root.join("app").join("resources");
+            let app_asar = resources.join("app.asar");
+            let ion_asar = resources.join("ion-dist.asar");
+            if !app_asar.is_file() && !ion_asar.is_file() {
+                return;
+            }
+            let has_exe = root.join("app").join("Claude.exe").is_file();
+            let name = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let ver = parse_msix_version_tuple(&name);
+            msix_candidates.push((has_exe, ver, name, root));
+        };
+
+        for reg in registered_store_roots {
+            consider_msix(reg.clone());
+        }
         if let Ok(entries) = fs::read_dir(&win_apps) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.starts_with("Claude_") {
-                    let root = entry.path();
-                    let resources = root.join("app").join("resources");
-                    let app_asar = resources.join("app.asar");
-                    let ion_asar = resources.join("ion-dist.asar");
-                    notes.push(
-                        "检测到 MSIX / AppX 布局的 Claude Desktop，WindowsApps 受系统 ACL 保护。"
-                            .into(),
-                    );
-                    return ClaudeInstallation {
-                        detected: true,
-                        install_kind: "msix-store".into(),
-                        install_root: Some(root.display().to_string()),
-                        app_asar_path: app_asar.is_file().then(|| app_asar.display().to_string()),
-                        frontend_asar_path: ion_asar
-                            .is_file()
-                            .then(|| ion_asar.display().to_string()),
-                        exe_path: None,
-                        has_backup: false,
-                        cli_detected,
-                        settings_path,
-                        has_stale_api_key_helper,
-                        notes,
-                    };
+                    consider_msix(entry.path());
                 }
             }
+        }
+
+        msix_candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        if let Some((_, _, _, root)) = msix_candidates.pop() {
+            let resources = root.join("app").join("resources");
+            let app_asar = resources.join("app.asar");
+            let ion_asar = resources.join("ion-dist.asar");
+            let exe = root.join("app").join("Claude.exe");
+            notes.push(
+                "检测到 MSIX / AppX 布局的 Claude Desktop，WindowsApps 受系统 ACL 保护，建议点击「创建便携副本」后再汉化或安装进程内入口。".into(),
+            );
+            return ClaudeInstallation {
+                detected: true,
+                install_kind: "msix-store".into(),
+                install_root: Some(root.display().to_string()),
+                app_asar_path: app_asar.is_file().then(|| app_asar.display().to_string()),
+                frontend_asar_path: ion_asar.is_file().then(|| ion_asar.display().to_string()),
+                exe_path: exe.is_file().then(|| exe.display().to_string()),
+                has_backup: false,
+                cli_detected,
+                settings_path,
+                has_stale_api_key_helper,
+                notes,
+            };
         }
     }
 
@@ -558,6 +643,55 @@ mod tests {
         assert!(detected.app_asar_path.is_some());
         assert!(detected.frontend_asar_path.is_some());
         assert!(detected.exe_path.is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registered_store_roots_detect_claude_developer_msix_with_numeric_version_sort() {
+        let base = std::env::temp_dir().join(format!(
+            "cca-claude-msix-detect-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let older = base.join("Claude_18.900.1.0_x64__pzs8sxrjxfjjc");
+        fs::create_dir_all(older.join("app").join("resources")).unwrap();
+        fs::write(older.join("app").join("resources").join("app.asar"), b"old").unwrap();
+        fs::write(older.join("app").join("Claude.exe"), b"exe").unwrap();
+
+        let newer = base.join("Claude_18.35363.2.0_x64__pzs8sxrjxfjjc");
+        fs::create_dir_all(newer.join("app").join("resources")).unwrap();
+        fs::write(newer.join("app").join("resources").join("app.asar"), b"new").unwrap();
+        fs::write(
+            newer.join("app").join("resources").join("ion-dist.asar"),
+            b"ion",
+        )
+        .unwrap();
+        fs::write(newer.join("app").join("Claude.exe"), b"exe").unwrap();
+
+        assert_eq!(
+            parse_msix_version_tuple("Claude_18.35363.2.0_x64__pzs8sxrjxfjjc"),
+            vec![18, 35363, 2, 0]
+        );
+        assert!(
+            parse_msix_version_tuple("Claude_18.35363.2.0_x64__pzs8sxrjxfjjc")
+                > parse_msix_version_tuple("Claude_18.900.1.0_x64__pzs8sxrjxfjjc")
+        );
+
+        let detected =
+            detect_claude_installation_with_registered_store_roots(&[older, newer.clone()]);
+        assert!(detected.detected);
+        // Only assert MSIX selection when host has no native Squirrel install taking precedence.
+        if detected.install_kind == "msix-store" {
+            assert!(detected
+                .install_root
+                .as_deref()
+                .is_some_and(|r| r.contains("18.35363.2.0")));
+            assert!(detected.app_asar_path.is_some());
+            assert!(detected.exe_path.is_some());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

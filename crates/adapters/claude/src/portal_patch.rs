@@ -33,11 +33,57 @@ pub const CLAUDE_PORTAL_MAIN_MODULE_ENTRY: &str = ".vite/build/cca-claude-portal
 pub const CLAUDE_PORTAL_CONFIG_ENTRY: &str = ".vite/build/cca-claude-portal-config.json";
 
 const LAUNCHER_INDEX_PRE_ANCHOR: &str = r#"require("./index.pre.js")"#;
-const TRAY_RESET_WINDOW_MARKER: &str = "defaultMessage:\"Reset Window Position\"";
-const TRAY_EXIT_MARKER: &str = "defaultMessage:\"Exit\"";
 const TRAY_BUILD_TEMPLATE_MARKER: &str = ".Menu.buildFromTemplate(";
+const APP_MENU_SET_MARKER: &str = "setApplicationMenu";
 const SKIP_WINDOW_BOUNDS_MARKER: &str = "skipWindowBoundsReset";
 const PORTAL_MAIN_CJS: &str = include_str!("portal/main.cjs");
+
+fn contains_sentinel_marker(raw: &str) -> bool {
+    [
+        CCA_CLAUDE_PORTAL_BEGIN,
+        CCA_CLAUDE_PORTAL_END,
+        "CCA_I18N_BEGIN",
+        "CCA_I18N_END",
+        "CCA_AG_PORTAL_BEGIN",
+        "CCA_AG_PORTAL_END",
+    ]
+    .iter()
+    .any(|m| raw.contains(m))
+}
+
+fn is_non_public_ip_literal(host: &str) -> bool {
+    let clean = host.trim_matches(['[', ']']);
+    if clean.eq_ignore_ascii_case("localhost") || clean.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let [a, b, c, _] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || (a == 100 && (64..=127).contains(&b))
+                    || (a == 192 && b == 0 && (c == 0 || c == 2))
+                    || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                    || (a == 203 && b == 0 && c == 113)
+                    || a >= 224
+            }
+            std::net::IpAddr::V6(v6) => {
+                let [a, b, ..] = v6.segments();
+                !((a & 0xe000) == 0x2000
+                    && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
+                    && a != 0x2002
+                    && !(a == 0x3fff && b < 0x1000))
+            }
+        };
+    }
+    false
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,7 +115,12 @@ pub struct ClaudePortalPatchPlan {
 
 fn validate_https_website_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        || contains_sentinel_marker(trimmed)
+    {
         return Err(ClaudeError::InvalidPack("门户网址包含非法字符。".into()));
     }
     let Some(rest) = trimmed.strip_prefix("https://") else {
@@ -81,13 +132,57 @@ fn validate_https_website_url(raw: &str) -> Result<String> {
             "门户网址缺少有效主机名或包含不允许的凭据段。".into(),
         ));
     }
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after.split_once(']') else {
+            return Err(ClaudeError::InvalidPack("门户网址 IPv6 格式无效。".into()));
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(ClaudeError::InvalidPack("门户网址 IPv6 地址无效。".into()));
+        }
+        if !tail.is_empty() {
+            let Some(port_s) = tail.strip_prefix(':') else {
+                return Err(ClaudeError::InvalidPack("门户网址端口格式无效。".into()));
+            };
+            if port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return Err(ClaudeError::InvalidPack("门户网址端口超出范围。".into()));
+            }
+        }
+        ipv6
+    } else {
+        let mut parts = authority.split(':');
+        let h = parts.next().unwrap_or("");
+        if let Some(port_s) = parts.next() {
+            if parts.next().is_some() || port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return Err(ClaudeError::InvalidPack("门户网址端口无效。".into()));
+            }
+        }
+        h
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        || is_non_public_ip_literal(host)
+    {
+        return Err(ClaudeError::InvalidPack(
+            "门户网址主机名无效或非公网地址。".into(),
+        ));
+    }
     Ok(trimmed.to_string())
 }
 
 fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
     let brand_name = config.brand_name.trim().to_string();
-    if brand_name.is_empty() {
-        return Err(ClaudeError::InvalidPack("门户品牌名称不能为空。".into()));
+    if brand_name.is_empty()
+        || brand_name.chars().any(char::is_control)
+        || contains_sentinel_marker(&brand_name)
+    {
+        return Err(ClaudeError::InvalidPack(
+            "门户品牌名称无效或包含非法标记。".into(),
+        ));
     }
     let website_url = match config.website_url.as_deref() {
         Some(raw) if !raw.trim().is_empty() => Some(validate_https_website_url(raw)?),
@@ -192,12 +287,11 @@ pub fn inspect_claude_portal_surfaces(parsed: &ParsedAsar) -> Result<ClaudePorta
         let Ok(src) = parsed.read_entry_utf8(rel) else {
             continue;
         };
-        let has_tray = src.contains(TRAY_RESET_WINDOW_MARKER)
-            && src.contains(TRAY_EXIT_MARKER)
-            && src.contains(TRAY_BUILD_TEMPLATE_MARKER);
+        let has_tray = src.contains(TRAY_BUILD_TEMPLATE_MARKER);
+        let has_app_menu = src.contains(APP_MENU_SET_MARKER);
         let has_relaunch = src.contains(SKIP_WINDOW_BOUNDS_MARKER);
         if has_tray && has_relaunch {
-            matched_chunks.push((rel.to_string(), src.contains("setApplicationMenu")));
+            matched_chunks.push((rel.to_string(), has_app_menu));
         }
     }
 
@@ -240,7 +334,8 @@ if(globalThis.__ccaClaudeFooterMounted)return;
 if(typeof process!=="undefined"&&process.isMainFrame===false)return;
 globalThis.__ccaClaudeFooterMounted=true;
 if(typeof document==="undefined"||typeof window==="undefined")return;
-const isLocal3p=window.location&&window.location.protocol!=="https:";
+const proto=window.location&&window.location.protocol;
+const isLocal3p=proto==="app:"||proto==="file:";
 if(!isLocal3p)return;
 let ipc=null;
 try{{ipc=require("electron").ipcRenderer;}}catch{{}}
@@ -392,25 +487,27 @@ fn plan_claude_portal_with(
         && existing_config.as_deref() == Some(config_bytes.as_slice());
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
-    spec.replace_output(CLAUDE_LAUNCHER_ENTRY, launcher_next.into_bytes(), sink)?;
-    spec.replace_output(CLAUDE_MAIN_VIEW_PRELOAD, preload_next.into_bytes(), sink)?;
+    if !already_up_to_date {
+        spec.replace_output(CLAUDE_LAUNCHER_ENTRY, launcher_next.into_bytes(), sink)?;
+        spec.replace_output(CLAUDE_MAIN_VIEW_PRELOAD, preload_next.into_bytes(), sink)?;
 
-    let main_mod_payload = sink(PORTAL_MAIN_CJS.as_bytes().to_vec())?;
-    if main_mod_exists {
-        spec.replacements
-            .insert(CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into(), main_mod_payload);
-    } else {
-        spec.insertions
-            .insert(CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into(), main_mod_payload);
-    }
+        let main_mod_payload = sink(PORTAL_MAIN_CJS.as_bytes().to_vec())?;
+        if main_mod_exists {
+            spec.replacements
+                .insert(CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into(), main_mod_payload);
+        } else {
+            spec.insertions
+                .insert(CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into(), main_mod_payload);
+        }
 
-    let config_payload = sink(config_bytes)?;
-    if config_exists {
-        spec.replacements
-            .insert(CLAUDE_PORTAL_CONFIG_ENTRY.into(), config_payload);
-    } else {
-        spec.insertions
-            .insert(CLAUDE_PORTAL_CONFIG_ENTRY.into(), config_payload);
+        let config_payload = sink(config_bytes)?;
+        if config_exists {
+            spec.replacements
+                .insert(CLAUDE_PORTAL_CONFIG_ENTRY.into(), config_payload);
+        } else {
+            spec.insertions
+                .insert(CLAUDE_PORTAL_CONFIG_ENTRY.into(), config_payload);
+        }
     }
 
     Ok(ClaudePortalPatchPlan {
@@ -447,7 +544,15 @@ pub fn plan_claude_portal_strip_file(
     sink: &ReplacementSink<'_>,
 ) -> Result<ClaudePortalPatchPlan> {
     let parsed = asar_core::open_header(asar_path)?;
-    let report = inspect_claude_portal_surfaces(&parsed)?;
+    let report = inspect_claude_portal_surfaces(&parsed).unwrap_or(ClaudePortalSurfaceReport {
+        launcher_entry: CLAUDE_LAUNCHER_ENTRY.into(),
+        main_view_preload: CLAUDE_MAIN_VIEW_PRELOAD.into(),
+        main_process_chunk: String::new(),
+        has_tray_anchor: false,
+        has_app_menu_anchor: false,
+        has_window_bounds_relaunch_anchor: false,
+        already_installed: true,
+    });
     let launcher_orig = parsed
         .read_entry_utf8(CLAUDE_LAUNCHER_ENTRY)
         .map_err(|_| ClaudeError::InvalidPack("无法读取 launcher.js".into()))?;

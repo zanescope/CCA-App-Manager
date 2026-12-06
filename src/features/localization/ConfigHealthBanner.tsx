@@ -1,6 +1,6 @@
 import { BusyButton } from "../../shared/BusyButton";
 import { ConfigHealthReport } from "../../shared/ipc";
-import { maskSensitive } from "../../shared/privacy";
+import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 
 interface ConfigHealthBannerProps {
   health: ConfigHealthReport | null;
@@ -62,7 +62,7 @@ export function ConfigHealthBanner({
                 <span className="mono">
                   {tx.app} / {tx.txId} ({tx.state})
                 </span>{" "}
-                — {maskSensitive(tx.installRoot, privacyMode)}
+                — {maskUrlOrPathField(tx.installRoot, privacyMode)}
               </div>
               <div style={{ display: "flex", gap: 8 }}>
                 {!tx.blockedExternalChange ? (

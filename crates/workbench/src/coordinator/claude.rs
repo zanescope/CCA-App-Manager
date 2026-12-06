@@ -52,6 +52,27 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudeLocalizeResult, WorkbenchError> {
+        #[cfg(target_os = "macos")]
+        {
+            // Inspect live bundle entitlements before mutating macOS Claude.app: ad-hoc re-signing
+            // invalidates restricted Apple entitlements such as `com.apple.security.virtualization`
+            // (Cowork VM), causing AMFI to SIGKILL Claude Desktop on Apple Silicon launch.
+            let cfg = tx_engine::ProcessCaptureConfig::default()
+                .with_total_timeout(std::time::Duration::from_secs(5))
+                .with_max_bytes(64 * 1024, 64 * 1024);
+            let mut cmd = std::process::Command::new("codesign");
+            cmd.args(["-d", "--entitlements", ":-"])
+                .arg(&target.install_root)
+                .stdin(std::process::Stdio::null());
+            if let Ok(out) = tx_engine::run_command_captured(&mut cmd, &cfg) {
+                let text = format!("{}{}", out.stdout_text(), out.stderr_text());
+                if text.contains("com.apple.security.virtualization") {
+                    return Err(WorkbenchError::precondition(
+                        "检测到 macOS Claude.app 含有受限虚拟化权限（com.apple.security.virtualization），自签重包会导致 Apple Silicon 启动时被 AMFI 终止；已中止修改。",
+                    ));
+                }
+            }
+        }
         let session = self.begin_mutation(
             target,
             InstallMutation::Localize(TargetApp::Claude),

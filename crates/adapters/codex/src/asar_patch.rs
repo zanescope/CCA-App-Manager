@@ -151,6 +151,12 @@ fn plan_codex(
     sink: &asar_core::ReplacementSink<'_>,
     open: impl FnOnce() -> Result<ParsedAsar>,
 ) -> Result<CodexAsarPatchPlan> {
+    if pack.app != i18n_pack::TargetApp::Codex {
+        return Err(CodexError::InvalidPack(format!(
+            "期望 Codex 词库，实际收到 {:?}。",
+            pack.app
+        )));
+    }
     let lint = lint_pack(pack);
     if !lint.ok {
         let detail = lint

@@ -9,18 +9,65 @@ import tarfile
 
 
 def deb_modes(package, archive):
+    modes = {}
+    desktop_contents = {}
     with subprocess.Popen(
         ["dpkg-deb", archive, str(package)], stdout=subprocess.PIPE
     ) as process:
         with tarfile.open(fileobj=process.stdout, mode="r|*") as stream:
-            modes = {
-                entry.name.removeprefix("./").rstrip("/"): (entry.isdir(), entry.mode)
-                for entry in stream
-                if entry.isfile() or entry.isdir()
-            }
+            for entry in stream:
+                if not (entry.isfile() or entry.isdir()):
+                    continue
+                rel = entry.name.removeprefix("./").rstrip("/")
+                modes[rel] = (entry.isdir(), entry.mode)
+                if (
+                    archive == "--fsys-tarfile"
+                    and entry.isfile()
+                    and rel.startswith("usr/share/applications/")
+                    and rel.endswith(".desktop")
+                ):
+                    extracted = stream.extractfile(entry)
+                    if extracted is not None:
+                        desktop_contents[rel] = extracted.read().decode("utf-8")
         if process.wait():
             raise subprocess.CalledProcessError(process.returncode, process.args)
-    return modes
+    return modes, desktop_contents
+
+
+def rpm_desktop_contents(package, desktop_path):
+    raw = subprocess.check_output(["rpm2cpio", str(package)])
+    offset = 0
+    target = desktop_path.lstrip("/")
+    while offset + 110 <= len(raw):
+        magic = raw[offset : offset + 6]
+        if magic not in (b"070701", b"070702"):
+            break
+        namesize = int(raw[offset + 94 : offset + 102], 16)
+        filesize = int(raw[offset + 54 : offset + 62], 16)
+        name_start = offset + 110
+        name_end = name_start + namesize
+        name = raw[name_start:name_end].rstrip(b"\x00").decode("utf-8", errors="replace")
+        if name == "TRAILER!!!":
+            break
+        data_start = (name_end + 3) & ~3
+        data_end = data_start + filesize
+        normalized = name.removeprefix("./").lstrip("/")
+        if normalized == target:
+            return raw[data_start:data_end].decode("utf-8")
+        offset = (data_end + 3) & ~3
+    raise SystemExit(f"{package}: unable to extract desktop entry {desktop_path} from RPM payload")
+
+
+def verify_desktop_entry(package, desktop_contents, with_portal):
+    desktop = ConfigParser(interpolation=None)
+    desktop.read_string(desktop_contents)
+    entry = desktop["Desktop Entry"]
+    schemes = ["x-scheme-handler/cca"]
+    if with_portal:
+        schemes.append("x-scheme-handler/cca-portal")
+    actual = sorted(filter(None, entry.get("MimeType", "").split(";")))
+    if entry.get("Exec") != "cca-app-manager %u" or actual != schemes:
+        raise SystemExit(f"{package}: expected Exec='cca-app-manager %u' and schemes {schemes}, got Exec={entry.get('Exec')!r}, MimeType={actual!r}")
 
 
 def rpm_modes(package):
@@ -82,18 +129,10 @@ def verify_appimage(package, with_portal):
         if mode != expected:
             raise SystemExit(f"{package}: {path} has mode {mode}, expected {expected}")
 
-    desktop = ConfigParser(interpolation=None)
     desktop_contents = subprocess.check_output(
         [*squashfs, "-cat", str(package), desktops[0]], text=True
     )
-    desktop.read_string(desktop_contents)
-    entry = desktop["Desktop Entry"]
-    schemes = ["x-scheme-handler/cca"]
-    if with_portal:
-        schemes.append("x-scheme-handler/cca-portal")
-    actual = sorted(filter(None, entry.get("MimeType", "").split(";")))
-    if entry.get("Exec") != "cca-app-manager %u" or actual != schemes:
-        raise SystemExit(f"{package}: expected a single URL argument and schemes {schemes}")
+    verify_desktop_entry(package, desktop_contents, with_portal)
     print(f"{package}: executable, desktop entry, icons, directory modes and protocol schemes verified")
 
 
@@ -101,9 +140,10 @@ def verify(package, with_portal=False):
     if package.suffix == ".AppImage":
         verify_appimage(package, with_portal)
         return
+    desktop_contents_map = {}
     if package.suffix == ".deb":
-        modes = deb_modes(package, "--fsys-tarfile")
-        controls = deb_modes(package, "--ctrl-tarfile")
+        modes, desktop_contents_map = deb_modes(package, "--fsys-tarfile")
+        controls, _ = deb_modes(package, "--ctrl-tarfile")
         for path in ("control", "md5sums"):
             check_mode(package, path, file_mode(controls, path), 0o644)
     elif package.suffix == ".rpm":
@@ -125,7 +165,14 @@ def verify(package, with_portal=False):
             check_mode(package, path, mode, 0o755)
         elif path in desktop_entries or path.startswith("usr/share/icons/"):
             check_mode(package, path, mode, 0o644)
-    print(f"{package}: executable, desktop entry, icons and directory modes verified")
+    desktop_path = desktop_entries[0]
+    desktop_contents = (
+        desktop_contents_map[desktop_path]
+        if package.suffix == ".deb"
+        else rpm_desktop_contents(package, desktop_path)
+    )
+    verify_desktop_entry(package, desktop_contents, with_portal)
+    print(f"{package}: executable, desktop entry, icons, directory modes and protocol schemes verified")
 
 
 if __name__ == "__main__":

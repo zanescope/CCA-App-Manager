@@ -43,7 +43,8 @@ function userLayer(reply, home) {
 }
 
 function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, policy, exchange }) {
-  const home = process.env.CODEX_HOME ?? path.join(homedir(), ".codex");
+  const envHome = typeof process.env.CODEX_HOME === "string" ? process.env.CODEX_HOME.trim() : "";
+  const home = envHome || path.join(homedir(), ".codex");
   if (!path.isAbsolute(home)) return;
   const absoluteHome = path.resolve(home);
   const call = operation => JSON.parse(exchange(JSON.stringify({ ...policy, home: absoluteHome, operation })));

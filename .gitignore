@@ -1,10 +1,17 @@
 # Dependencies & build outputs
 node_modules/
 dist/
+dist-release/
+release-assets/
 target/
 src-tauri/target/
 src-tauri/gen/schemas/
-/CCA-App-Manager-M3A-Acceptance.exe
+/*.exe
+/*.msi
+/*.dmg
+/*.deb
+/*.rpm
+/*.AppImage
 
 # OS & editor artifacts
 .DS_Store

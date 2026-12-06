@@ -37,9 +37,10 @@ function accentStyle(accent?: string | null): CSSProperties | undefined {
 function Workbench() {
   const { flavor, failed: flavorFailed } = useFlavor();
   const branding = flavor?.branding;
-  const portal = flavor?.flavorId === "community" ? null : flavor?.clientPortal;
+  const isCommunity = !flavor || flavor.flavorId?.toLowerCase() === "community";
+  const portal = isCommunity ? null : flavor.clientPortal;
   const portalClients = availablePortalClients(portal);
-  const brandedTitle = flavor?.flavorId !== "community" ? branding?.appName : undefined;
+  const brandedTitle = !isCommunity ? branding?.appName : undefined;
   useEffect(() => {
     if (!brandedTitle) return;
     const previous = document.title;
@@ -111,7 +112,8 @@ function Workbench() {
         canInstallCodexNativeMcp={Boolean(lifecycle.scan?.os && lifecycle.scan.os !== "browser-preview")}
         canConfigureCodexSidebar={portal.codexInProcessSidebar && lifecycle.scan?.os === "windows" && lifecycle.scan.arch === "x86_64"}
         onConfigureCodexSidebar={() => navigate("localize", true)}
-        onSwitchQueued={connectionImport.refreshPending} />}
+        onSwitchQueued={connectionImport.refreshPending}
+        onAuditUpdated={() => { void audit.refreshAuditLogs(); }} />}
       {verificationVisited && (
         <div hidden={tab !== "audit"} style={{ display: tab === "audit" ? "grid" : "none", gap: 14 }}>
           <VerificationPanel privacyMode={privacyMode} verification={verification} onAuditUpdated={() => { void audit.refreshAuditLogs(); }} />

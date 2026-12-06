@@ -74,8 +74,35 @@ impl OperationCoordinator {
         provider_label: &str,
         secret_ref: &str,
     ) -> Result<PathBuf, WorkbenchError> {
+        let tx_id = tx_engine::next_tx_id("ag-route");
+        let guard = self.operation_tracker.enter(
+            "antigravity-route-save",
+            &tx_id,
+            OperationPhase::Committing,
+        );
         let state_path = self.antigravity_portal_route_state_path();
-        if state_path.exists() && is_symlink_or_reparse(&state_path).unwrap_or(true) {
+        if let Some(parent) = state_path.parent() {
+            if fs::symlink_metadata(parent).is_ok() && is_symlink_or_reparse(parent).unwrap_or(true)
+            {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "Antigravity 路由状态目录为符号链接或重解析点，已拒绝写入。",
+                ));
+            }
+            tx_engine::create_synced_directories(parent)?;
+        }
+        let lock_root = state_path
+            .parent()
+            .unwrap_or_else(|| self.shared_state.base_dir());
+        let _lock = self.shared_state.try_acquire_lock(
+            lock_root,
+            &self.flavor_id,
+            &tx_id,
+            "antigravity-route-save",
+        )?;
+        if fs::symlink_metadata(&state_path).is_ok()
+            && is_symlink_or_reparse(&state_path).unwrap_or(true)
+        {
             return Err(WorkbenchError::new(
                 ErrorCode::UnsafePath,
                 "Antigravity 路由状态文件为符号链接或重解析点，已拒绝写入。",
@@ -127,11 +154,8 @@ impl OperationCoordinator {
                 }
             }
         };
-        if let Some(parent) = state_path.parent() {
-            tx_engine::create_synced_directories(parent)?;
-        }
-        let tx_id = tx_engine::next_tx_id("ag-route");
         tx_engine::write_atomic_json(&state_path, &state, &tx_id)?;
+        guard.transition(OperationPhase::Finishing)?;
         Ok(state_path)
     }
 
@@ -146,6 +170,11 @@ impl OperationCoordinator {
         allow_route_switch: bool,
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityPortalApplyResult, WorkbenchError> {
+        if self.flavor_id.eq_ignore_ascii_case("community") {
+            return Err(WorkbenchError::precondition(
+                "社区开源版禁止植入进程内客户端入口。",
+            ));
+        }
         if !cfg!(any(windows, test)) {
             return Err(WorkbenchError::precondition(
                 "Antigravity 进程内固定底栏仅支持 Windows（macOS 请使用原生插件以保留公证签名）。",
@@ -195,26 +224,49 @@ impl OperationCoordinator {
         )?;
 
         if plan.already_up_to_date && tx_engine::fault_injection::current() == CrashPoint::None {
-            session.enter_finishing()?;
-            self.audit_store.try_push(AuditRecord {
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                app: "antigravity".into(),
-                action: "antigravity-portal-install".into(),
-                root_id: Some(lock.root_id().to_string()),
-                tx_id: Some(tx_id.clone()),
-                target_path: pure_target.primary_asar.display().to_string(),
-                before_sha256: None,
-                after_sha256: None,
-                backup_path: None,
-                files: vec![],
-                note: "Antigravity 进程内固定底栏幂等复核通过（零字节重写）".into(),
-            })?;
-            return Ok(AntigravityPortalApplyResult {
-                tx_id,
-                already_up_to_date: true,
-                touched_entries: plan.touched_entries,
-                route_state_path: route_state_path.display().to_string(),
-            });
+            let backups_dir = lock.backups_dir();
+            let classification = classify_install_baseline(pure_target, &backups_dir, sig_verifier)
+                .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
+            if classification.state == InstallBaselineState::PatchedByCca {
+                let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
+                    WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        "已修改状态缺少活动 BackupSet",
+                    )
+                })?;
+                electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
+                    .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
+                session.enter_finishing()?;
+                self.audit_store.try_push(AuditRecord {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    app: "antigravity".into(),
+                    action: "antigravity-portal-install".into(),
+                    root_id: Some(lock.root_id().to_string()),
+                    tx_id: Some(tx_id.clone()),
+                    target_path: pure_target.primary_asar.display().to_string(),
+                    before_sha256: classification
+                        .current_file_hashes
+                        .get("primary_asar")
+                        .cloned(),
+                    after_sha256: classification
+                        .current_file_hashes
+                        .get("primary_asar")
+                        .cloned(),
+                    backup_path: None,
+                    files: vec![],
+                    note: "Antigravity 进程内固定底栏幂等复核通过（零字节重写）".into(),
+                })?;
+                return Ok(AntigravityPortalApplyResult {
+                    tx_id,
+                    already_up_to_date: true,
+                    touched_entries: plan.touched_entries,
+                    route_state_path: route_state_path.display().to_string(),
+                });
+            }
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                "检测到进程内底栏但基线状态或活动备份不一致，请先检查并还原。",
+            ));
         }
 
         let note = format!(
@@ -258,6 +310,11 @@ impl OperationCoordinator {
         asar_path: &Path,
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityPortalRemoveResult, WorkbenchError> {
+        if !cfg!(any(windows, test)) {
+            return Err(WorkbenchError::precondition(
+                "Antigravity 进程内固定底栏移除仅支持 Windows。",
+            ));
+        }
         let target = self.resolve_install_target_from_asar("antigravity", asar_path)?;
         let pure_target = InstallTargetFiles {
             app: "antigravity".into(),

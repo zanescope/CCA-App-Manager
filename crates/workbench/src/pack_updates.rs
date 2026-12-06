@@ -12,17 +12,21 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
+use fs_guard::{is_symlink_or_reparse, metadata_is_link};
 use i18n_pack::{
     lint_pack, resolve_pack, verify_pack_file_sha256, LocalizationPack, PackLocale, PackManifest,
     PackSummary, TargetApp,
 };
 use installer::{fetch_bounded_bytes_with_policy, AddressPolicy};
 use serde::{Deserialize, Serialize};
-use tx_engine::{atomic_replace_file_with_tx_id, next_tx_id, sha256_hex, AuditRecord};
+use tx_engine::{
+    atomic_replace_file_with_tx_id, create_synced_directories, next_tx_id, sha256_hex, AuditRecord,
+};
 use url::Url;
 
 use crate::coordinator::OperationCoordinator;
@@ -60,10 +64,21 @@ fn validate_sha256_pin(raw: &str) -> Result<String, WorkbenchError> {
     Ok(trimmed)
 }
 
+fn sanitize_published_at(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(64).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "unknown".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn is_safe_manifest_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     !name.is_empty()
-        && name.ends_with(".json")
-        && name != "manifest.json"
+        && lower.ends_with(".json")
+        && lower != "manifest.json"
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains("..")
@@ -73,6 +88,38 @@ fn is_safe_manifest_filename(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+fn check_no_symlink_file(path: &Path, label: &str) -> Result<bool, WorkbenchError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if metadata_is_link(&meta) || !meta.is_file() {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    format!("词库覆盖目录中存在不安全的符号链接或非文件条目：{label}"),
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn check_no_symlink_dir(path: &Path) -> Result<bool, WorkbenchError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if metadata_is_link(&meta) || !meta.is_dir() {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "托管词库覆盖目录为不安全的符号链接或非目录。",
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn write_verified_temp_and_replace(
     dir: &Path,
     filename: &str,
@@ -80,14 +127,22 @@ fn write_verified_temp_and_replace(
     tx_id: &str,
 ) -> Result<(), WorkbenchError> {
     let target = dir.join(filename);
-    if target.try_exists()? && fs_guard::is_symlink_or_reparse(&target)? {
-        return Err(WorkbenchError::new(
-            ErrorCode::UnsafePath,
-            format!("词库覆盖目录中存在不安全的符号链接文件：{filename}"),
-        ));
-    }
+    check_no_symlink_file(&target, filename)?;
     let tmp = dir.join(format!(".{filename}.{tx_id}.tmp"));
-    fs::write(&tmp, bytes)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    drop(file);
     if let Err(err) = atomic_replace_file_with_tx_id(&tmp, &target, tx_id) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
@@ -102,14 +157,17 @@ impl OperationCoordinator {
     }
 
     /// Resolve effective override directory for localization: explicit caller override wins,
-    /// otherwise falls back to the managed verified override directory if a manifest is present.
+    /// otherwise falls back to the managed verified override directory if a valid manifest is present.
     pub fn resolve_effective_pack_dir(&self, explicit_override: Option<&Path>) -> Option<PathBuf> {
         if let Some(dir) = explicit_override {
             return Some(dir.to_path_buf());
         }
         let managed = self.managed_override_packs_dir();
+        if !matches!(check_no_symlink_dir(&managed), Ok(true)) {
+            return None;
+        }
         let manifest = managed.join("manifest.json");
-        if manifest.is_file() && !fs_guard::is_symlink_or_reparse(&manifest).unwrap_or(true) {
+        if matches!(check_no_symlink_file(&manifest, "manifest.json"), Ok(true)) {
             Some(managed)
         } else {
             None
@@ -117,11 +175,18 @@ impl OperationCoordinator {
     }
 
     /// Return active localization pack summaries for all three clients (`verified-override` or `builtin`).
+    /// If a managed override entry is corrupted on disk, gracefully degrades to the builtin pack
+    /// instead of permanently breaking the localization overview page.
     pub fn get_active_pack_summaries(&self) -> Result<Vec<PackSummary>, WorkbenchError> {
         let override_dir = self.resolve_effective_pack_dir(None);
         let mut out = Vec::with_capacity(3);
         for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
-            let (pack, source_kind) = resolve_pack(override_dir.as_deref(), app, PackLocale::ZhCn)?;
+            let (pack, source_kind) =
+                match resolve_pack(override_dir.as_deref(), app, PackLocale::ZhCn) {
+                    Ok(found) => found,
+                    Err(_) if override_dir.is_some() => resolve_pack(None, app, PackLocale::ZhCn)?,
+                    Err(e) => return Err(e.into()),
+                };
             out.push(pack.summarize(&source_kind)?);
         }
         Ok(out)
@@ -190,13 +255,15 @@ impl OperationCoordinator {
         if manifest.files.is_empty() {
             return Err(WorkbenchError::precondition("词库清单未包含任何词库文件。"));
         }
+        let published_at = sanitize_published_at(&manifest.published_at);
 
         let mut seen_slots = HashSet::new();
-        let mut seen_files = HashSet::new();
+        let mut seen_files_lower = HashSet::new();
         let mut staged_packs: Vec<(String, Vec<u8>, PackSummary)> =
             Vec::with_capacity(manifest.files.len());
 
         for entry in &manifest.files {
+            guard.checkpoint()?;
             if !is_safe_manifest_filename(&entry.filename) {
                 return Err(WorkbenchError::new(
                     ErrorCode::UnsafePath,
@@ -209,7 +276,7 @@ impl OperationCoordinator {
                     entry.app, entry.locale
                 )));
             }
-            if !seen_files.insert(entry.filename.clone()) {
+            if !seen_files_lower.insert(entry.filename.to_ascii_lowercase()) {
                 return Err(WorkbenchError::precondition(format!(
                     "词库清单包含重复的文件名：{}",
                     entry.filename
@@ -269,19 +336,14 @@ impl OperationCoordinator {
 
         guard.transition(OperationPhase::Committing)?;
         let packs_dir = self.managed_override_packs_dir();
-        if packs_dir.try_exists()? && fs_guard::is_symlink_or_reparse(&packs_dir)? {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                "托管词库覆盖目录为不安全的符号链接。",
-            ));
-        }
-        fs::create_dir_all(&packs_dir)?;
         let _lock = self.shared_state.try_acquire_lock(
             &packs_dir,
             &self.flavor_id,
             &tx_id,
             "i18n-pack-sync",
         )?;
+        check_no_symlink_dir(&packs_dir)?;
+        create_synced_directories(&packs_dir)?;
 
         // Write every verified pack payload first; commit manifest.json LAST so crash recovery
         // never observes a manifest pointing to missing or half-written pack files.
@@ -297,7 +359,11 @@ impl OperationCoordinator {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if name.ends_with(".json") && name != "manifest.json" && !seen_files.contains(name)
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".json")
+                    && lower != "manifest.json"
+                    && !seen_files_lower.contains(&lower)
+                    && !is_symlink_or_reparse(&path).unwrap_or(true)
                 {
                     let _ = fs::remove_file(path);
                 }
@@ -321,14 +387,14 @@ impl OperationCoordinator {
                 "已同步并核验 {} 份远程词库（来源 {}，发布时间 {}）",
                 summaries.len(),
                 clean_manifest_url,
-                manifest.published_at
+                published_at
             ),
         };
         self.audit_store.try_push(record)?;
 
         Ok(RemotePackSyncReport {
             manifest_source: clean_manifest_url,
-            published_at: manifest.published_at,
+            published_at,
             manifest_sha256: actual_manifest_sha,
             updated_packs: summaries,
         })
@@ -343,33 +409,33 @@ impl OperationCoordinator {
         let packs_dir = self.managed_override_packs_dir();
         let mut removed_files = 0usize;
 
-        if packs_dir.exists() {
-            if fs_guard::is_symlink_or_reparse(&packs_dir)? {
-                return Err(WorkbenchError::new(
-                    ErrorCode::UnsafePath,
-                    "托管词库覆盖目录为不安全的符号链接。",
-                ));
-            }
-            let _lock = self.shared_state.try_acquire_lock(
-                &packs_dir,
-                &self.flavor_id,
-                &tx_id,
-                "i18n-pack-clear",
-            )?;
+        let _lock = self.shared_state.try_acquire_lock(
+            &packs_dir,
+            &self.flavor_id,
+            &tx_id,
+            "i18n-pack-clear",
+        )?;
+
+        if check_no_symlink_dir(&packs_dir)? {
             // Remove manifest.json FIRST to atomically disable overrides.
             let manifest_path = packs_dir.join("manifest.json");
-            if manifest_path.is_file() {
+            if check_no_symlink_file(&manifest_path, "manifest.json")? {
                 fs::remove_file(&manifest_path)?;
                 removed_files += 1;
             }
             if let Ok(entries) = fs::read_dir(&packs_dir) {
                 for item in entries.flatten() {
                     let path = item.path();
-                    if path.is_file()
-                        && path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if metadata_is_link(&meta) || !meta.is_file() {
+                        continue;
+                    }
+                    if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
                     {
                         fs::remove_file(&path)?;
                         removed_files += 1;

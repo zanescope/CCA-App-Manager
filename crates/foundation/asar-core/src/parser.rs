@@ -558,24 +558,6 @@ fn base64_encode_standard(bytes: &[u8]) -> String {
     out
 }
 
-fn xml_attr_value<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    let needle = format!("{attr}=\"");
-    let mut search_from = 0usize;
-    while let Some(rel) = tag[search_from..].find(&needle) {
-        let pos = search_from + rel;
-        let boundary_ok = pos == 0
-            || tag.as_bytes()[pos - 1].is_ascii_whitespace()
-            || tag.as_bytes()[pos - 1] == b'<';
-        if boundary_ok {
-            let val_start = pos + needle.len();
-            let val_end = tag[val_start..].find('"')? + val_start;
-            return Some(&tag[val_start..val_end]);
-        }
-        search_from = pos + 1;
-    }
-    None
-}
-
 /// Verify an on-disk MSIX Store file against `AppxBlockMap.xml` 64 KiB SHA-256 block hashes.
 ///
 /// Returns `Some(true)` ONLY when an entry matching one of `candidate_rel_paths` exists, its
@@ -613,25 +595,12 @@ fn verify_reader_against_appx_blockmap(
         return None;
     }
 
-    let mut cursor = 0usize;
-    while let Some(rel_start) = blockmap_xml[cursor..].find("<File") {
-        let start = cursor + rel_start;
-        let after_tag_name = start + 5;
-        if blockmap_xml
-            .as_bytes()
-            .get(after_tag_name)
-            .is_none_or(|b| !b.is_ascii_whitespace())
-        {
-            cursor = after_tag_name;
-            continue;
-        }
-        let open_end = blockmap_xml[start..].find('>')? + start;
-        let open_tag = &blockmap_xml[start..=open_end];
-        let close_rel = blockmap_xml[open_end + 1..].find("</File>")?;
-        let body = &blockmap_xml[open_end + 1..open_end + 1 + close_rel];
-        cursor = open_end + 1 + close_rel + "</File>".len();
-
-        let Some(name_attr) = xml_attr_value(open_tag, "Name") else {
+    let doc = roxmltree::Document::parse(blockmap_xml).ok()?;
+    for file_node in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "File")
+    {
+        let Some(name_attr) = file_node.attribute("Name") else {
             continue;
         };
         let norm_name = name_attr
@@ -642,8 +611,9 @@ fn verify_reader_against_appx_blockmap(
             continue;
         }
 
-        let Some(declared_size) =
-            xml_attr_value(open_tag, "Size").and_then(|s| s.parse::<usize>().ok())
+        let Some(declared_size) = file_node
+            .attribute("Size")
+            .and_then(|s| s.trim().parse::<usize>().ok())
         else {
             return Some(false);
         };
@@ -652,13 +622,11 @@ fn verify_reader_against_appx_blockmap(
         }
 
         let mut expected_hashes = Vec::new();
-        let mut bcur = 0usize;
-        while let Some(b_rel) = body[bcur..].find("<Block") {
-            let b_start = bcur + b_rel;
-            let b_end = body[b_start..].find('>')? + b_start;
-            let b_tag = &body[b_start..=b_end];
-            bcur = b_end + 1;
-            if let Some(hash) = xml_attr_value(b_tag, "Hash") {
+        for block_node in file_node
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Block")
+        {
+            if let Some(hash) = block_node.attribute("Hash") {
                 expected_hashes.push(hash.trim().to_string());
             } else {
                 return Some(false);
@@ -958,6 +926,15 @@ impl ParsedAsar {
         };
         for meta in &unpacked_files {
             let full = physical.join(&meta.relative_path);
+            let mut probe = physical.clone();
+            for comp in Path::new(&meta.relative_path).components() {
+                probe.push(comp);
+                if let Ok(md) = fs::symlink_metadata(&probe) {
+                    if is_link(&md) {
+                        return Err(AsarError::UnsafePath(probe.display().to_string()));
+                    }
+                }
+            }
             if !full.is_file() {
                 return Err(AsarError::UnpackedSidecarMissing(
                     full.display().to_string(),
@@ -1051,5 +1028,41 @@ impl ParsedAsar {
             archive_sha256: self.archive_sha256()?,
             sample_entries,
         })
+    }
+}
+
+#[cfg(test)]
+mod blockmap_xml_tests {
+    use super::*;
+
+    #[test]
+    fn blockmap_roxmltree_handles_self_closing_empty_file_and_xml_entities() {
+        let content = b"hello world";
+        let mut hasher = Sha256::new();
+        hasher.update(content);
+        let hash_b64 = base64_encode_standard(&hasher.finalize());
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" HashMethod="http://www.w3.org/2001/04/xmlenc#sha256">
+  <File Name="app\resources\empty.txt" Size="0" LfhSize="30" />
+  <File Name="app\resources\a &amp; b.asar" Size="{}" LfhSize="30">
+    <Block Hash="{}" />
+  </File>
+</BlockMap>"#,
+            content.len(),
+            hash_b64
+        );
+        assert_eq!(
+            verify_file_against_appx_blockmap(&xml, &["app/resources/empty.txt"], b""),
+            Some(true)
+        );
+        assert_eq!(
+            verify_file_against_appx_blockmap(&xml, &["app/resources/a & b.asar"], content),
+            Some(true)
+        );
+        assert_eq!(
+            verify_file_against_appx_blockmap(&xml, &["app/resources/a & b.asar"], b"tampered!!!"),
+            Some(false)
+        );
     }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { formatFailureBanner } from "../../shared/errorCopy";
+import { formatFailureBanner, parseStatusBanner } from "../../shared/errorCopy";
+import { maskSensitive } from "../../shared/privacy";
 import {
   invokeCommand, type ApiProtocol, type BaselineConclusion, type ContextLength,
   type ProbeCheck, type ProbeDetails, type ProbeVerdict,
@@ -100,6 +101,8 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
   const input = JSON.stringify(selection);
   const estimate = quote?.input === input ? quote.estimate : null;
   const busy = phase !== "idle";
+  const activeSecrets = [apiKey.trim(), baselineApiKey.trim()].filter(Boolean);
+  const parsedError = error ? parseStatusBanner(error) : null;
 
   function edit(editField: () => void) {
     editField();
@@ -158,7 +161,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
   return <section className="card">
     <h2 className="card-title">深度协议与模型核验</h2>
     <fieldset disabled={busy || blocked}>
-      <label className="field">模型标识<input value={model} onChange={e => edit(() => setModel(e.target.value))} /></label>
+      <label className="field">模型标识<input value={privacyMode ? "***" : model} disabled={privacyMode} onChange={e => edit(() => setModel(e.target.value))} /></label>
       <div className="form-grid">
         {(Object.keys(labels) as ProbeCheck[]).map(check => <label key={check}>
           <input type="checkbox" checked={selection.checks.includes(check)}
@@ -179,7 +182,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
           <input value={privacyMode ? "https://***" : baselineUrl} disabled={privacyMode}
             onChange={e => edit(() => setBaselineUrl(e.target.value))} />
         </label>
-        <label className="field">基线模型标识<input value={baselineModel} onChange={e => edit(() => setBaselineModel(e.target.value))} /></label>
+        <label className="field">基线模型标识<input value={privacyMode ? "***" : baselineModel} disabled={privacyMode} onChange={e => edit(() => setBaselineModel(e.target.value))} /></label>
         <label className="field">基线 API Key<input type="password" autoComplete="off" value={baselineApiKey} onChange={e => setBaselineApiKey(e.target.value)} /></label>
         <label className="field">每组样本数
           <select value={samplesPerGroup} onChange={e => edit(() => setSamples(Number(e.target.value)))}>
@@ -199,7 +202,17 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
       {" "}<button type="button" className="btn" onClick={() => setQuote(null)}>取消预算</button>
     </section>}
     {phase === "running" && <p role="status">正在核验。可从操作进度栏取消。</p>}
-    {error && <p role="alert">{error}</p>}
+    {parsedError && <div className="banner" data-level="error" role="alert">
+      <div>{maskSensitive(parsedError.primary, privacyMode, activeSecrets)}</div>
+      {parsedError.detail && (
+        <details style={{ marginTop: 6 }}>
+          <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
+          <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
+            {maskSensitive(parsedError.detail, privacyMode, activeSecrets)}
+          </div>
+        </details>
+      )}
+    </div>}
     {report && <section aria-label="深度核验结果">
       <h3>观测证据</h3>
       <p>{protocolNames[report.protocol]} · 执行 {report.completedRequests} / {report.plannedRequests} 次计划请求。</p>

@@ -49,7 +49,7 @@ pub(crate) fn enabled_portal(flavor: &BuildFlavor, client: PortalClient) -> Opti
         PortalClient::Claude => portal.clients.claude,
         PortalClient::Antigravity => portal.clients.antigravity,
     };
-    (flavor.flavor_id != "community" && enabled).then_some(portal)
+    (!flavor.flavor_id.eq_ignore_ascii_case("community") && enabled).then_some(portal)
 }
 
 pub(crate) fn native_menu_requested(portal: &ClientPortal, client: PortalClient) -> bool {

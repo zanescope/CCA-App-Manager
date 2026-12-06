@@ -4,14 +4,17 @@
 // Loaded from `.vite/build/launcher.js` BEFORE `require("./index.pre.js")`, outside
 // V8 compile-cache (.jsc) scope and independent of Vite chunk hashes or UI locale.
 //
-// Guarantees:
+// Security & reliability guarantees:
 // - Zero API keys or OAuth cookies read, stored, or exposed.
-// - Augments system tray (`Tray.prototype.setContextMenu`) and application menu
-//   (`Menu.setApplicationMenu` + `BrowserWindow.prototype.setMenu`) in both 1P and 3P.
-// - Performs same-window-bounds 1P <-> 3P relaunch by atomically updating ONLY
-//   `deploymentMode` in `<3p-config-root>/claude_desktop_config.json` (preserving
-//   `window-state.json`, 1P session cookies, and 3P `configLibrary/`), using
-//   official `--claude-first-party-sign-in` + `--restarted-by-app` flags.
+// - Zero test-only environment backdoors in production runtime.
+// - Validates IPC sender mainFrame + local 3P scheme before servicing renderer requests.
+// - Augments system tray (`Tray.prototype.setContextMenu` + `Tray.prototype.popUpContextMenu`)
+//   and application menu (`Menu.setApplicationMenu` + `Menu.prototype.popup` +
+//   `BrowserWindow.prototype.setMenu`) in both 1P and 3P.
+// - Performs confirmed same-window-bounds 1P <-> 3P relaunch by atomically updating ONLY
+//   `deploymentMode` in `<3p-config-root>/claude_desktop_config.json` (failing closed if an
+//   existing config file cannot be read or parsed, preserving `window-state.json`, 1P session
+//   cookies, and 3P `configLibrary/`).
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -28,9 +31,10 @@ function loadBundledConfig(configPath) {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object") {
       return {
-        brandName: typeof parsed.brandName === "string" && parsed.brandName.trim()
-          ? parsed.brandName.trim()
-          : "CCA Claude",
+        brandName:
+          typeof parsed.brandName === "string" && parsed.brandName.trim()
+            ? parsed.brandName.trim()
+            : "CCA Claude",
         websiteUrl: typeof parsed.websiteUrl === "string" ? validateHttpsUrl(parsed.websiteUrl) : null,
         allowModeRelaunch: parsed.allowModeRelaunch !== false,
       };
@@ -45,13 +49,40 @@ function loadBundledConfig(configPath) {
   };
 }
 
+function isPrivateOrLocalHostname(host) {
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || h === "localhost" || h.endsWith(".localhost") || h === "::1" || h === "::") {
+    return true;
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
+    const parts = h.split(".").map((n) => Number(n));
+    if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  if (h.includes(":") && (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:"))) {
+    return true;
+  }
+  return false;
+}
+
 function validateHttpsUrl(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed || /[\r\n\0]/.test(trimmed)) return null;
+  if (!trimmed || /[\r\n\0\\]/.test(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
+    if (
+      parsed.protocol !== "https:" ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      isPrivateOrLocalHostname(parsed.hostname)
+    ) {
       return null;
     }
     return parsed.toString();
@@ -64,38 +95,103 @@ function resolve3pConfigRoot(app, env = process.env, platform = process.platform
   if (env.CLAUDE_USER_DATA_DIR && String(env.CLAUDE_USER_DATA_DIR).trim()) {
     return String(env.CLAUDE_USER_DATA_DIR).trim();
   }
-  if (platform === "win32" && env.LOCALAPPDATA && String(env.LOCALAPPDATA).trim()) {
-    return path.join(String(env.LOCALAPPDATA).trim(), "Claude-3p");
+  const candidates = [];
+  if (platform === "win32") {
+    const local = env.LOCALAPPDATA && String(env.LOCALAPPDATA).trim();
+    const roaming = env.APPDATA && String(env.APPDATA).trim();
+    if (local) {
+      candidates.push(path.join(local, "Claude-3p"));
+      candidates.push(
+        path.join(local, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Local", "Claude-3p"),
+      );
+      candidates.push(
+        path.join(local, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", "Claude-3p"),
+      );
+    }
+    if (roaming) {
+      candidates.push(path.join(roaming, "Claude-3p"));
+    }
   }
   const userData = app && typeof app.getPath === "function" ? app.getPath("userData") : "";
-  if (!userData) return "";
-  return userData.endsWith("-3p") ? userData : `${userData}-3p`;
+  if (userData) {
+    candidates.push(userData.endsWith("-3p") ? userData : `${userData}-3p`);
+  }
+  for (const dir of candidates) {
+    try {
+      if (
+        fs.existsSync(path.join(dir, "claude_desktop_config.json")) ||
+        fs.existsSync(path.join(dir, "configLibrary", "_meta.json"))
+      ) {
+        return dir;
+      }
+    } catch {
+      // Ignore inaccessible candidates.
+    }
+  }
+  return candidates[0] || "";
 }
 
 function configFilePath(rootDir) {
   return path.join(rootDir, "claude_desktop_config.json");
 }
 
+function assertNotSymlinkIfExists(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symbolic link at ${filePath}`);
+    }
+    return true;
+  } catch (err) {
+    if (err && err.code === "ENOENT") return false;
+    throw err;
+  }
+}
+
 function readJsonObjectSafe(filePath) {
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
+    if (!assertNotSymlinkIfExists(filePath)) return {};
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed;
     }
   } catch {
-    // Missing or unreadable config defaults to empty object.
+    // Missing or unreadable config defaults to empty object for read-only inspection.
   }
   return {};
+}
+
+function readJsonObjectStrictForMutation(filePath) {
+  if (!assertNotSymlinkIfExists(filePath)) {
+    return {};
+  }
+  const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("claude_desktop_config.json 根节点不是有效 JSON 对象，已中止写入以保护原有配置。");
+  }
+  return parsed;
 }
 
 function writeJsonAtomic(filePath, value) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.cca-tmp-${process.pid}-${Date.now()}`;
+  assertNotSymlinkIfExists(dir);
+  assertNotSymlinkIfExists(filePath);
+  const tmpPath = `${filePath}.cca-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   const serialized = `${JSON.stringify(value, null, 2)}\n`;
-  fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore best-effort temp cleanup failure.
+    }
+    throw err;
+  }
 }
 
 function readCurrentClaudeMode(rootDir) {
@@ -108,12 +204,23 @@ function readCurrentClaudeMode(rootDir) {
 
 function hasSaved3pProfile(rootDir) {
   if (!rootDir) return false;
-  const metaPath = path.join(rootDir, "configLibrary", "_meta.json");
+  const libDir = path.join(rootDir, "configLibrary");
+  const metaPath = path.join(libDir, "_meta.json");
   const meta = readJsonObjectSafe(metaPath);
   if (typeof meta.appliedId === "string" && meta.appliedId.trim().length > 0) {
-    return true;
+    const id = meta.appliedId.trim();
+    if (!/[\\/:]|\.\./.test(id)) {
+      const profileFile = path.join(libDir, `${id}.json`);
+      try {
+        if (fs.lstatSync(profileFile).isFile()) {
+          return true;
+        }
+      } catch {
+        // Fall through if referenced profile JSON is missing.
+      }
+    }
   }
-  return Array.isArray(meta.entries) && meta.entries.length > 0;
+  return false;
 }
 
 function buildRelaunchArgs(argv, targetMode) {
@@ -149,7 +256,8 @@ function switchClaudeModeAndRelaunch({
     throw new Error("未检测到已保存的 3P 服务商配置，请先在 CCA 管理器中配置并确认线路。");
   }
   const cfgPath = configFilePath(rootDir);
-  const existing = readJsonObjectSafe(cfgPath);
+  // Fail closed on read/parse errors so transient locks or malformed JSON NEVER wipe mcpServers.
+  const existing = readJsonObjectStrictForMutation(cfgPath);
   // Preserve every unrelated setting and NEVER touch window-state.json or 1P cookies.
   const next = { ...existing, deploymentMode: targetMode };
   writeJsonAtomic(cfgPath, next);
@@ -171,7 +279,8 @@ function switchClaudeModeAndRelaunch({
 function buildPortalSubmenuItems({ config, rootDir, onSwitchMode, onOpenWebsite }) {
   const currentMode = readCurrentClaudeMode(rootDir);
   const saved3p = hasSaved3pProfile(rootDir);
-  const modeLabel = currentMode === "3p" ? "当前模式：3P 服务商线路（****）" : "当前模式：1P 官方订阅（****）";
+  const modeLabel =
+    currentMode === "3p" ? "当前模式：3P 服务商线路（****）" : "当前模式：1P 官方订阅（****）";
 
   const items = [
     { label: modeLabel, enabled: false },
@@ -242,6 +351,30 @@ function augmentAppMenuTemplate(template, ctx) {
   ];
 }
 
+function isTrustedPortalIpcEvent(event) {
+  if (!event || typeof event !== "object") return false;
+  if (event.senderFrame && event.sender && event.sender.mainFrame) {
+    if (event.senderFrame !== event.sender.mainFrame) {
+      return false;
+    }
+  }
+  const frameUrl =
+    (event.senderFrame && typeof event.senderFrame.url === "string" && event.senderFrame.url) ||
+    (event.sender && typeof event.sender.getURL === "function" && event.sender.getURL()) ||
+    "";
+  if (frameUrl) {
+    try {
+      const parsed = new URL(frameUrl);
+      if (parsed.protocol !== "app:" && parsed.protocol !== "file:") {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 function installClaudePortalMain(electron, options = {}) {
   if (!electron || typeof electron !== "object") return { installed: false };
   if (globalThis.__ccaClaudePortalMainInstalled && !options.force) {
@@ -270,9 +403,7 @@ function installClaudePortalMain(electron, options = {}) {
     if (targetMode === "3p" && !hasSaved3pProfile(rootDir)) {
       return { ok: false, reason: "no-saved-3p-profile" };
     }
-    const autoConfirm =
-      Boolean(opts.confirmed) ||
-      process.env.CCA_CLAUDE_PORTAL_TEST_AUTO_CONFIRM === "1";
+    const autoConfirm = Boolean(opts.confirmed && options.allowAutoConfirmForTest === true);
     if (!autoConfirm && dialog && typeof dialog.showMessageBox === "function") {
       const targetName = targetMode === "1p" ? "1P 官方订阅" : "3P 服务商线路";
       const res = await dialog.showMessageBox({
@@ -304,76 +435,19 @@ function installClaudePortalMain(electron, options = {}) {
 
   const templateByMenu = new WeakMap();
   const augmentedMenus = new WeakSet();
-  let lastBuiltFlatTemplate = null;
   const runtimeTelemetry = {
     pid: process.pid,
-    argvFlags: Array.isArray(argv) ? argv.filter((a) => String(a).startsWith("--claude-") || a === RESTARTED_FLAG) : [],
+    argvFlags: Array.isArray(argv)
+      ? argv.filter((a) => String(a).startsWith("--claude-") || a === RESTARTED_FLAG)
+      : [],
     appMenuHookCount: 0,
     trayMenuHookCount: 0,
     popupHookCount: 0,
     hasAppMenuEntry: false,
     hasTrayEntry: false,
-    lastAppMenuLabels: [],
-    lastTrayMenuLabels: [],
     footerMounted: false,
-    footerRect: null,
-    footerProtocol: null,
   };
   globalThis.__ccaClaudePortalRuntimeState = runtimeTelemetry;
-
-  let switchTriggeredForTest = false;
-  let switchTimerForTest = null;
-  const triggerTestSwitchNow = () => {
-    if (switchTriggeredForTest) return;
-    switchTriggeredForTest = true;
-    if (switchTimerForTest) {
-      clearTimeout(switchTimerForTest);
-      switchTimerForTest = null;
-    }
-    setTimeout(() => {
-      void requestModeSwitch("1p", { confirmed: true });
-    }, 500);
-  };
-  const recordTestProbe = () => {
-    const probeFile = process.env.CCA_CLAUDE_PORTAL_TEST_PROBE_FILE;
-    if (!probeFile) return;
-    try {
-      const rootDir = getRootDir();
-      const snapshot = {
-        ts: Date.now(),
-        pid: process.pid,
-        mode: readCurrentClaudeMode(rootDir),
-        hasSaved3pProfile: hasSaved3pProfile(rootDir),
-        argvFlags: runtimeTelemetry.argvFlags,
-        appMenuHookCount: runtimeTelemetry.appMenuHookCount,
-        trayMenuHookCount: runtimeTelemetry.trayMenuHookCount,
-        popupHookCount: runtimeTelemetry.popupHookCount,
-        hasAppMenuEntry: runtimeTelemetry.hasAppMenuEntry,
-        hasTrayEntry: runtimeTelemetry.hasTrayEntry,
-        lastAppMenuLabels: runtimeTelemetry.lastAppMenuLabels,
-        lastTrayMenuLabels: runtimeTelemetry.lastTrayMenuLabels,
-        footerMounted: runtimeTelemetry.footerMounted,
-        footerRect: runtimeTelemetry.footerRect,
-        footerProtocol: runtimeTelemetry.footerProtocol,
-      };
-      fs.appendFileSync(probeFile, `${JSON.stringify(snapshot)}\n`, "utf8");
-      if (
-        !switchTriggeredForTest &&
-        process.env.CCA_CLAUDE_PORTAL_TEST_TRIGGER_SWITCH_TO_1P === "1" &&
-        snapshot.mode === "3p" &&
-        snapshot.hasAppMenuEntry &&
-        snapshot.hasTrayEntry
-      ) {
-        if (snapshot.footerMounted) {
-          triggerTestSwitchNow();
-        } else if (!switchTimerForTest) {
-          switchTimerForTest = setTimeout(triggerTestSwitchNow, 7000);
-        }
-      }
-    } catch {
-      // Never impact Claude Desktop boot.
-    }
-  };
 
   if (Menu && typeof Menu.buildFromTemplate === "function") {
     const origBuild = Menu.buildFromTemplate.bind(Menu);
@@ -382,14 +456,6 @@ function installClaudePortalMain(electron, options = {}) {
       if (built && typeof built === "object") {
         templateByMenu.set(built, template);
         if (isAugmented) augmentedMenus.add(built);
-      }
-      if (
-        !isAugmented &&
-        Array.isArray(template) &&
-        template.length >= 3 &&
-        !template.some((i) => i && Array.isArray(i.submenu))
-      ) {
-        lastBuiltFlatTemplate = template;
       }
       return built;
     };
@@ -435,8 +501,6 @@ function installClaudePortalMain(electron, options = {}) {
       augmentedMenus.add(menu);
       runtimeTelemetry.appMenuHookCount += 1;
       runtimeTelemetry.hasAppMenuEntry = true;
-      runtimeTelemetry.lastAppMenuLabels = menu.items.map((item) => (item && (item.id || item.label || item.type)) || "");
-      recordTestProbe();
       return true;
     };
 
@@ -451,8 +515,6 @@ function installClaudePortalMain(electron, options = {}) {
         if (nextTpl !== tpl) {
           runtimeTelemetry.appMenuHookCount += 1;
           runtimeTelemetry.hasAppMenuEntry = true;
-          runtimeTelemetry.lastAppMenuLabels = nextTpl.map((item) => (item && (item.id || item.label || item.type)) || "");
-          recordTestProbe();
           return buildTagged(nextTpl, true);
         }
       }
@@ -494,8 +556,6 @@ function installClaudePortalMain(electron, options = {}) {
         if (nextTpl !== tpl) {
           runtimeTelemetry.trayMenuHookCount += 1;
           runtimeTelemetry.hasTrayEntry = true;
-          runtimeTelemetry.lastTrayMenuLabels = nextTpl.map((item) => (item && (item.id || item.label || item.type)) || "");
-          recordTestProbe();
           return buildTagged(nextTpl, true);
         }
       }
@@ -518,20 +578,6 @@ function installClaudePortalMain(electron, options = {}) {
         return origPopUpContextMenu.call(this, menu, position);
       };
     }
-
-    if (Tray && Tray.prototype && typeof Tray.prototype.on === "function") {
-      const origTrayOn = Tray.prototype.on;
-      Tray.prototype.on = function ccaTrayOn(eventName, listener) {
-        if (eventName === "right-click" && process.env.CCA_CLAUDE_PORTAL_TEST_PROBE_FILE && lastBuiltFlatTemplate) {
-          const previewTpl = augmentTrayTemplate(lastBuiltFlatTemplate, makeMenuCtx());
-          runtimeTelemetry.trayMenuHookCount += 1;
-          runtimeTelemetry.hasTrayEntry = true;
-          runtimeTelemetry.lastTrayMenuLabels = previewTpl.map((item) => (item && (item.id || item.label || item.type)) || "");
-          recordTestProbe();
-        }
-        return origTrayOn.call(this, eventName, listener);
-      };
-    }
   }
 
   if (ipcMain && typeof ipcMain.handle === "function") {
@@ -546,12 +592,12 @@ function installClaudePortalMain(electron, options = {}) {
       }
     };
 
-    safeRegister("cca-claude-portal:get-state", async (_event, report) => {
+    safeRegister("cca-claude-portal:get-state", async (event, report) => {
+      if (!isTrustedPortalIpcEvent(event)) {
+        return { ok: false, reason: "untrusted-sender" };
+      }
       if (report && typeof report === "object" && report.footerMounted) {
         runtimeTelemetry.footerMounted = true;
-        runtimeTelemetry.footerRect = report.rect || null;
-        runtimeTelemetry.footerProtocol = typeof report.protocol === "string" ? report.protocol : null;
-        recordTestProbe();
       }
       const rootDir = getRootDir();
       const mode = readCurrentClaudeMode(rootDir);
@@ -570,12 +616,18 @@ function installClaudePortalMain(electron, options = {}) {
       };
     });
 
-    safeRegister("cca-claude-portal:switch-mode", async (_event, payload) => {
+    safeRegister("cca-claude-portal:switch-mode", async (event, payload) => {
+      if (!isTrustedPortalIpcEvent(event)) {
+        return { ok: false, reason: "untrusted-sender" };
+      }
       const mode = payload && typeof payload === "object" ? payload.targetMode : null;
       return requestModeSwitch(mode);
     });
 
-    safeRegister("cca-claude-portal:open-website", async () => {
+    safeRegister("cca-claude-portal:open-website", async (event) => {
+      if (!isTrustedPortalIpcEvent(event)) {
+        return { ok: false, reason: "untrusted-sender" };
+      }
       if (!config.websiteUrl) return { ok: false };
       openWebsite();
       return { ok: true };
@@ -610,5 +662,6 @@ module.exports = {
   switchClaudeModeAndRelaunch,
   augmentTrayTemplate,
   augmentAppMenuTemplate,
+  isTrustedPortalIpcEvent,
   installClaudePortalMain,
 };

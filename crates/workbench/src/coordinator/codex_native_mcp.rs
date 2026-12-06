@@ -5,15 +5,17 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use fs_guard::is_symlink_or_reparse;
+use fs_guard::{is_symlink_or_reparse, metadata_is_link};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ts_rs::TS;
 
 use super::{OperationCoordinator, OperationPhase};
 use crate::{ErrorCode, WorkbenchError};
+
+const BUNDLE_DIGEST_FILE: &str = ".cca-bundle-sha256";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +40,43 @@ fn validate_plugin_name(name: &str) -> Result<(), WorkbenchError> {
     Ok(())
 }
 
+fn format_marketplace_command(dest: &Path) -> String {
+    let raw = dest.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let escaped = clean.replace('"', "\\\"");
+    format!("codex plugin marketplace add \"{escaped}\"")
+}
+
+fn check_not_symlink_or_non_dir(path: &Path, label: &str) -> Result<bool, WorkbenchError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if metadata_is_link(&meta) || !meta.is_dir() {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    format!("{label}为符号链接、重解析点或非目录文件，已拒绝操作。"),
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+struct DirCleanupGuard(Option<PathBuf>);
+impl DirCleanupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 impl OperationCoordinator {
     /// Extract the deterministic Codex sidebar plugin package into a user-local CCA-managed
     /// directory and point `.mcp.json` directly at `<cca_exe> --cca-codex-mcp-stdio ./server`
@@ -54,25 +93,19 @@ impl OperationCoordinator {
                 "无法定位当前 CCA 可执行文件，已中止本地 MCP 插件部署。",
             ));
         }
-        if is_symlink_or_reparse(cca_exe).unwrap_or(true) {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                "CCA 可执行文件路径为符号链接或重解析点，已拒绝写入 MCP 配置。",
-            ));
+        for anc in cca_exe.ancestors() {
+            if anc.file_name().is_some() && is_symlink_or_reparse(anc).unwrap_or(true) {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "CCA 可执行文件路径包含符号链接或重解析点，已拒绝写入 MCP 配置。",
+                ));
+            }
         }
 
         let base_dir = self.shared_state.base_dir().join("codex-native-mcp");
-        if base_dir.exists() && is_symlink_or_reparse(&base_dir).unwrap_or(true) {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                "Codex 本地 MCP 插件根目录为符号链接或重解析点，已拒绝操作。",
-            ));
-        }
-        tx_engine::create_synced_directories(&base_dir)?;
-
         let tx_id = tx_engine::next_tx_id("codex-native-mcp");
         let phase = self.operation_tracker.enter(
-            "安装 Codex 免 Node 原生 MCP 侧栏插件",
+            "codex-native-mcp-install",
             &tx_id,
             OperationPhase::Preparing,
         );
@@ -84,63 +117,56 @@ impl OperationCoordinator {
             "codex-native-mcp-install",
         )?;
 
-        let dest = base_dir.join(plugin_name);
-        if dest.exists() && is_symlink_or_reparse(&dest).unwrap_or(true) {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                "目标插件目录为符号链接或重解析点，已拒绝覆盖。",
-            ));
-        }
+        check_not_symlink_or_non_dir(&base_dir, "Codex 本地 MCP 插件根目录")?;
+        tx_engine::create_synced_directories(&base_dir)?;
 
+        let dest = base_dir.join(plugin_name);
+        let dest_exists = check_not_symlink_or_non_dir(&dest, "目标插件目录")?;
+
+        let exe_display = cca_exe.to_string_lossy();
+        let clean_exe = exe_display.strip_prefix(r"\\?\").unwrap_or(&exe_display);
         let mcp_json_value = json!({
             "mcpServers": {
                 "cca_portal": {
-                    "command": cca_exe.to_string_lossy(),
+                    "command": clean_exe,
                     "args": ["--cca-codex-mcp-stdio", "./server"],
                     "cwd": "."
                 }
             }
         });
+
+        let mut digest_input = Vec::with_capacity(archive.len() + clean_exe.len() + 1);
+        digest_input.extend_from_slice(archive);
+        digest_input.push(0);
+        digest_input.extend_from_slice(clean_exe.as_bytes());
+        let expected_bundle_digest = tx_engine::sha256_hex(&digest_input);
+
         let rel_mcp = Path::new("plugins").join(plugin_name).join(".mcp.json");
         let existing_mcp = dest.join(&rel_mcp);
+        let existing_digest_path = dest.join(BUNDLE_DIGEST_FILE);
 
-        if dest.is_dir() && existing_mcp.is_file() && !is_symlink_or_reparse(&existing_mcp)? {
-            let current = fs::read(&existing_mcp)
+        if dest_exists
+            && existing_mcp.is_file()
+            && !is_symlink_or_reparse(&existing_mcp).unwrap_or(true)
+            && existing_digest_path.is_file()
+            && !is_symlink_or_reparse(&existing_digest_path).unwrap_or(true)
+        {
+            let current_mcp = fs::read(&existing_mcp)
                 .ok()
                 .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
-            if current.as_ref() == Some(&mcp_json_value) {
+            let current_digest = fs::read_to_string(&existing_digest_path)
+                .ok()
+                .map(|s| s.trim().to_string());
+            if current_mcp.as_ref() == Some(&mcp_json_value)
+                && current_digest.as_deref() == Some(expected_bundle_digest.as_str())
+            {
                 return Ok(CodexNativeMcpInstallReport {
                     plugin_name: plugin_name.to_string(),
                     install_dir: dest.display().to_string(),
-                    marketplace_command: format!(
-                        "codex plugin marketplace add \"{}\"",
-                        dest.display()
-                    ),
+                    marketplace_command: format_marketplace_command(&dest),
                     already_installed: true,
                 });
             }
-            phase.transition(OperationPhase::Committing)?;
-            tx_engine::write_atomic_json(&existing_mcp, &mcp_json_value, &tx_id)?;
-            phase.transition(OperationPhase::Finishing)?;
-            self.audit_store.try_push(electron_state::AuditRecord {
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                app: "codex".into(),
-                action: "codex-native-mcp-install".into(),
-                root_id: None,
-                tx_id: Some(tx_id),
-                target_path: existing_mcp.display().to_string(),
-                before_sha256: None,
-                after_sha256: None,
-                backup_path: None,
-                files: vec![],
-                note: "更新 Codex 免 Node 原生 stdio MCP 插件入口".into(),
-            })?;
-            return Ok(CodexNativeMcpInstallReport {
-                plugin_name: plugin_name.to_string(),
-                install_dir: dest.display().to_string(),
-                marketplace_command: format!("codex plugin marketplace add \"{}\"", dest.display()),
-                already_installed: false,
-            });
         }
 
         let staged = tempfile::Builder::new()
@@ -160,35 +186,41 @@ impl OperationCoordinator {
             ));
         }
         tx_engine::write_atomic_json(&staged_mcp, &mcp_json_value, &tx_id)?;
+        fs::write(
+            staged.path().join(BUNDLE_DIGEST_FILE),
+            format!("{expected_bundle_digest}\n").as_bytes(),
+        )?;
 
+        let marketplace_command = format_marketplace_command(&dest);
         let readme = format!(
             "# {plugin_name}（免 Node.js 原生 Rust stdio MCP）\n\n\
             运行以下命令将本目录添加到 Codex 本地插件市场：\n\n\
             ```sh\n\
-            codex plugin marketplace add \"{}\"\n\
+            {marketplace_command}\n\
             ```\n\n\
             然后在 Codex 桌面版的插件目录中安装 `{plugin_name}`。\n\
-            该插件由本机 CCA 原生可执行文件直接提供 stdio MCP 服务，不依赖 Node.js，也不要求 CCA 管理器保持常驻。\n",
-            dest.display()
+            该插件由本机 CCA 原生可执行文件直接提供 stdio MCP 服务，不依赖 Node.js，也不要求 CCA 管理器保持常驻。\n"
         );
         fs::write(staged.path().join("README.md"), readme.as_bytes())?;
 
         phase.transition(OperationPhase::Committing)?;
-        match tx_engine::publish_new(staged.path(), &dest) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                return Ok(CodexNativeMcpInstallReport {
-                    plugin_name: plugin_name.to_string(),
-                    install_dir: dest.display().to_string(),
-                    marketplace_command: format!(
-                        "codex plugin marketplace add \"{}\"",
-                        dest.display()
-                    ),
-                    already_installed: true,
-                });
+        let staged_path = staged.keep();
+        let mut staged_guard = DirCleanupGuard(Some(staged_path.clone()));
+
+        if dest_exists {
+            let backup_old = base_dir.join(format!(".{plugin_name}.old.{tx_id}"));
+            fs::rename(&dest, &backup_old)?;
+            if let Err(err) = fs::rename(&staged_path, &dest) {
+                let _ = fs::rename(&backup_old, &dest);
+                return Err(err.into());
             }
-            Err(e) => return Err(e.into()),
+            staged_guard.disarm();
+            let _ = fs::remove_dir_all(&backup_old);
+        } else {
+            fs::rename(&staged_path, &dest)?;
+            staged_guard.disarm();
         }
+        tx_engine::sync_parent(&dest)?;
 
         phase.transition(OperationPhase::Finishing)?;
         self.audit_store.try_push(electron_state::AuditRecord {
@@ -199,16 +231,20 @@ impl OperationCoordinator {
             tx_id: Some(tx_id),
             target_path: dest.display().to_string(),
             before_sha256: None,
-            after_sha256: None,
+            after_sha256: Some(expected_bundle_digest),
             backup_path: None,
             files: vec![],
-            note: "部署 Codex 免 Node 原生 stdio MCP 侧栏插件".into(),
+            note: if dest_exists {
+                "更新 Codex 免 Node 原生 stdio MCP 侧栏插件".into()
+            } else {
+                "部署 Codex 免 Node 原生 stdio MCP 侧栏插件".into()
+            },
         })?;
 
         Ok(CodexNativeMcpInstallReport {
             plugin_name: plugin_name.to_string(),
             install_dir: dest.display().to_string(),
-            marketplace_command: format!("codex plugin marketplace add \"{}\"", dest.display()),
+            marketplace_command,
             already_installed: false,
         })
     }

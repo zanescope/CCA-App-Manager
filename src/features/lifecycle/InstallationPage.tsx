@@ -1,7 +1,7 @@
 import { BusyButton } from "../../shared/BusyButton";
 import { UninstallTier } from "../../shared/ipc";
 import { resolveFailure } from "../../shared/errorCopy";
-import { maskSensitive } from "../../shared/privacy";
+import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { LifecycleController } from "./useLifecycle";
 
 interface InstallationPageProps {
@@ -125,7 +125,7 @@ export function InstallationPage({ privacyMode, lifecycle }: InstallationPagePro
             <div className="mono" style={{ marginTop: 6 }}>
               已检测版本：{lastInstallResult.detectedVersion} ｜ 交接状态：
               {lastInstallResult.relocalizeStatus} ｜ 安装目录：
-              {maskSensitive(lastInstallResult.installRoot, privacyMode)}
+              {maskUrlOrPathField(lastInstallResult.installRoot, privacyMode)}
             </div>
           </div>
         )}
@@ -157,7 +157,7 @@ export function InstallationPage({ privacyMode, lifecycle }: InstallationPagePro
                     {rec.appId} ({rec.version})
                   </strong>{" "}
                   <span className="mono">
-                    [{rec.installMethod}] · {maskSensitive(rec.installRoot, privacyMode)}
+                    [{rec.installMethod}] · {maskUrlOrPathField(rec.installRoot, privacyMode)}
                   </span>
                 </div>
                 <BusyButton busyKey={"PreviewUninstall:" + rec.installId}
@@ -273,7 +273,7 @@ export function InstallationPage({ privacyMode, lifecycle }: InstallationPagePro
                   {uninstallPlan.items.map((item) => (
                     <li key={`${item.tier}-${item.path}`} className="mono">
                       [{item.willRemove ? "将移除" : "将保留"}] {TIER_LABELS[item.tier]} —{" "}
-                      {maskSensitive(item.path, privacyMode)}（{formatBytes(item.bytes)}）
+                      {maskUrlOrPathField(item.path, privacyMode)}（{formatBytes(item.bytes)}）
                     </li>
                   ))}
                 </ul>

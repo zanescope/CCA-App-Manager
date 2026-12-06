@@ -153,6 +153,9 @@ impl OperationCoordinator {
             | InstallMutation::CodexSidebarRemove => Some(TargetApp::Codex),
             InstallMutation::AntigravityPortalInstall
             | InstallMutation::AntigravityPortalRemove => Some(TargetApp::Antigravity),
+            InstallMutation::ClaudePortalInstall | InstallMutation::ClaudePortalRemove => {
+                Some(TargetApp::Claude)
+            }
             _ => None,
         };
         if expected.is_some_and(|kind| kind != adapter.kind) {

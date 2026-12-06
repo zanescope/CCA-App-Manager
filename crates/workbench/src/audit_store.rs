@@ -145,12 +145,24 @@ impl AuditStore {
 
     fn snapshot<T>(&self, read: impl Fn() -> io::Result<T>) -> io::Result<T> {
         let path = self.lock_path();
+        if fs_guard::is_symlink_or_reparse(&path).unwrap_or(false) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlinked audit lock file",
+            ));
+        }
         let lock = match File::open(&path) {
             Ok(lock) => lock,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // Opening the first writer lock can race with a read of a legacy ledger.
                 // Preserve read-only discovery; retry under the lock if a writer appeared.
                 let snapshot = read();
+                if fs_guard::is_symlink_or_reparse(&path).unwrap_or(false) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing symlinked audit lock file",
+                    ));
+                }
                 match File::open(path) {
                     Ok(lock) => lock,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return snapshot,
@@ -324,12 +336,19 @@ impl AuditStore {
 
     fn persist(&self, record: &AuditRecord) -> io::Result<()> {
         create_synced_directories(segments::parent(&self.log_path))?;
+        let lock_path = self.lock_path();
+        if fs_guard::is_symlink_or_reparse(&lock_path).unwrap_or(false) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlinked audit lock file",
+            ));
+        }
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.lock_path())?;
+            .open(&lock_path)?;
         lock.lock()?;
         if let Some(pending) = self.pending_upgrade()? {
             self.finish_upgrade(&pending)?;
@@ -424,7 +443,7 @@ impl AuditSink for AuditStore {
 }
 
 fn sanitize_record(record: &mut AuditRecord) {
-    if record.action == "verify-models" {
+    if matches!(record.action.as_str(), "verify-models" | "verify-evidence") {
         record.target_path = sanitize_endpoint_url_for_audit(&record.target_path);
     }
 }

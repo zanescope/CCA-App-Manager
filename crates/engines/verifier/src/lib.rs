@@ -373,7 +373,7 @@ async fn verify(
         ApiProtocol::Gemini => headers.insert("x-goog-api-key", credential),
     };
     let started = Instant::now();
-    let resp = VerifyPolicy(redirect_mode)
+    let mut resp = VerifyPolicy(redirect_mode)
         .get(&parsed_requested, headers, pool)
         .await?;
     let latency_ms = started.elapsed().as_millis() as u64;
@@ -460,10 +460,9 @@ async fn verify(
         });
     }
 
-    let body_bytes = match resp.bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let safe_err = scrub_error_detail(&err.without_url().to_string(), key);
+    const MAX_MODELS_RESPONSE_BYTES: usize = 1024 * 1024;
+    if let Some(declared) = resp.content_length() {
+        if declared > MAX_MODELS_RESPONSE_BYTES as u64 {
             return Ok(ModelsCheckReport {
                 ok: false,
                 status_code,
@@ -479,11 +478,61 @@ async fn verify(
                 model_count: 0,
                 sample_models: Vec::new(),
                 message: format!(
-                    "HTTP {status_code} 响应体读取失败或传输被截断（耗时 {latency_ms} ms）：{safe_err}"
+                    "HTTP {status_code} 模型清单响应过大（声明 {declared} 字节，超出 1 MiB 上限）。"
                 ),
             });
         }
-    };
+    }
+    let mut body_bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if body_bytes.len().saturating_add(chunk.len()) > MAX_MODELS_RESPONSE_BYTES {
+                    return Ok(ModelsCheckReport {
+                        ok: false,
+                        status_code,
+                        latency_ms,
+                        endpoint_checked: requested_url.clone(),
+                        requested_url,
+                        final_url,
+                        redirect_location,
+                        content_type,
+                        network_reachable: true,
+                        response_schema_valid: false,
+                        auth_evidence: AuthEvidence::InvalidPayload,
+                        model_count: 0,
+                        sample_models: Vec::new(),
+                        message: format!(
+                            "HTTP {status_code} 模型清单响应体超过 1 MiB 上限，已中止读取。"
+                        ),
+                    });
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let safe_err = scrub_error_detail(&err.without_url().to_string(), key);
+                return Ok(ModelsCheckReport {
+                    ok: false,
+                    status_code,
+                    latency_ms,
+                    endpoint_checked: requested_url.clone(),
+                    requested_url,
+                    final_url,
+                    redirect_location,
+                    content_type,
+                    network_reachable: true,
+                    response_schema_valid: false,
+                    auth_evidence: AuthEvidence::InvalidPayload,
+                    model_count: 0,
+                    sample_models: Vec::new(),
+                    message: format!(
+                        "HTTP {status_code} 响应体读取失败或传输被截断（耗时 {latency_ms} ms）：{safe_err}"
+                    ),
+                });
+            }
+        }
+    }
 
     match parse_protocol_models(protocol, &body_bytes, key) {
         Ok((model_count, sample_models)) if model_count > 0 => Ok(ModelsCheckReport {

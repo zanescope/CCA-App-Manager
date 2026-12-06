@@ -1,8 +1,7 @@
 import cli from "@tauri-apps/cli";
 
 const args = process.argv.slice(2);
-const command = args.find(argument => !argument.startsWith("-"));
-if (process.platform === "linux" && (command === "build" || command === "bundle")) {
+if (process.platform === "linux" && (args.includes("build") || args.includes("bundle"))) {
   // Tauri preserves source modes and applies the process umask to generated package files.
   process.umask(0o022);
 }

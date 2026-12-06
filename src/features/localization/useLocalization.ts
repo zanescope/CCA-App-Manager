@@ -30,9 +30,14 @@ import {
 interface LocalizationDependencies {
   onStatus: (message: string) => void;
   refreshAll: (manual?: boolean) => Promise<void>;
+  refreshAuditLogs?: (isCurrent?: () => boolean) => Promise<void>;
 }
 
-export function useLocalization({ onStatus: setStatusMessage, refreshAll }: LocalizationDependencies) {
+export function useLocalization({
+  onStatus: setStatusMessage,
+  refreshAll,
+  refreshAuditLogs,
+}: LocalizationDependencies) {
   const [asarPreview, setAsarPreview] = useState<AsarSummary | null>(null);
   const [antigravityBrandMode, setAntigravityBrandMode] = useState<BrandTitleMode>("english");
   const [activePacks, setActivePacks] = useState<PackSummary[] | null>(null);
@@ -122,6 +127,9 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
           ? "已隔离注入随包 CLI"
           : "传统免 CLI 模式";
       setStatusMessage(`已安全启动便携版 Codex（${cliDetail}，已禁用后台自更新）。`);
+      if (refreshAuditLogs) {
+        await refreshAuditLogs();
+      }
     } catch (err) {
       setStatusMessage(formatFailureBanner("启动便携版 Codex 失败", err));
     }
@@ -272,11 +280,15 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
   async function handleSyncRemotePacks(manifestUrl: string, expectedManifestSha256: string) {
     try {
       const res = await syncRemoteI18nPacks(manifestUrl, expectedManifestSha256);
-      const packs = await getActivePackSummaries();
-      setActivePacks(packs);
       setStatusMessage(
         `已核验并同步 ${res.updatedPacks.length} 份远程词库（清单发布时间 ${res.publishedAt}，SHA-256 ${res.manifestSha256.slice(0, 16)}…）。`,
       );
+      try {
+        const packs = await getActivePackSummaries();
+        setActivePacks(packs);
+      } catch {
+        setActivePacks(res.updatedPacks);
+      }
       await refreshAll();
     } catch (err) {
       setStatusMessage(formatFailureBanner("远程词库热更新失败", err));

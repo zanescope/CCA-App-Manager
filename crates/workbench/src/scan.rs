@@ -2,7 +2,10 @@
 
 use crate::{ErrorCode, WorkbenchError};
 use adapter_antigravity::{detect_antigravity_installation, AntigravityInstallation};
-use adapter_claude::{detect_claude_installation, ClaudeInstallation};
+use adapter_claude::{
+    detect_claude_installation, detect_claude_installation_with_registered_store_roots,
+    ClaudeInstallation,
+};
 use adapter_codex::{
     detect_codex_installation_in_home,
     detect_codex_installation_in_home_with_registered_store_roots, resolve_codex_main_exe,
@@ -102,7 +105,18 @@ pub fn scan_all_apps_with_preview(
     preview: impl FnOnce(&AllAppsScanReport),
 ) -> Result<AllAppsScanReport, WorkbenchError> {
     let (codex, claude, antigravity) = std::thread::scope(|scope| {
-        let claude = scope.spawn(detect_claude_installation);
+        let claude = scope.spawn(|| {
+            let mut found = detect_claude_installation();
+            if !found.detected {
+                let roots = coordinator
+                    .signature_verifier_for("claude")
+                    .discover_store_package_roots("Claude");
+                if !roots.is_empty() {
+                    found = detect_claude_installation_with_registered_store_roots(&roots);
+                }
+            }
+            found
+        });
         let antigravity = scope.spawn(detect_antigravity_installation);
         let codex_home = coordinator
             .codex_config_path
@@ -156,7 +170,13 @@ fn scan_results(
                     {
                         continue;
                     }
-                    if coordinator.path_guard.validate_allowed(&root).is_err() {
+                    if tx_engine::checked_path(&root).is_err()
+                        || fs_guard::is_symlink_or_reparse(&root).unwrap_or(true)
+                        || coordinator
+                            .path_guard
+                            .reject_read_only_overlap(&root)
+                            .is_err()
+                    {
                         continue;
                     }
                     persisted_claude_targets.push(InstallTargetFiles {
@@ -188,7 +208,13 @@ fn scan_results(
                 if !root.is_dir() || !asar.is_file() || exe.is_none() {
                     continue;
                 }
-                if coordinator.path_guard.validate_allowed(&root).is_err() {
+                if tx_engine::checked_path(&root).is_err()
+                    || fs_guard::is_symlink_or_reparse(&root).unwrap_or(true)
+                    || coordinator
+                        .path_guard
+                        .reject_read_only_overlap(&root)
+                        .is_err()
+                {
                     continue;
                 }
                 persisted_codex_targets.push(InstallTargetFiles {
@@ -355,6 +381,12 @@ fn scan_results(
         }
     }
 
+    let originally_detected_claude_msix_root = if claude.install_kind == "msix-store" {
+        claude.install_root.as_deref().map(PathBuf::from)
+    } else {
+        None
+    };
+
     if let Some(latest_claude_portable) = persisted_claude_targets.last() {
         if !claude.detected || claude.install_kind == "msix-store" {
             claude.detected = true;
@@ -369,8 +401,11 @@ fn scan_results(
                 .exe_path
                 .as_ref()
                 .map(|p| p.display().to_string());
+            claude
+                .notes
+                .retain(|n| !n.contains("WindowsApps") && !n.contains("未在本机默认目录检测到"));
             claude.notes.push(
-                "已加载本机登记的 Claude Desktop 便携副本，可进行双 ASAR 汉化与一键还原。".into(),
+                "已加载本机登记的 Claude Desktop 便携副本，可进行双 ASAR 汉化、进程内入口配置与一键还原。".into(),
             );
         }
     }
@@ -453,20 +488,25 @@ fn scan_results(
             all_targets.push(custom);
         }
     }
-    if let Some(msix_root) = originally_detected_msix_root {
-        let p = tx_engine::checked_path(&msix_root)
-            .unwrap_or_else(|_| msix_root.clone())
-            .to_string_lossy()
-            .replace('\\', "/");
-        #[cfg(windows)]
-        let p = p.to_ascii_lowercase();
-        let key = format!("codex::{p}");
-        if seen_roots.insert(key) {
-            roots.push(crate::path_guard::DetectedRoot {
-                app: "codex".into(),
-                path: msix_root,
-                read_only: true,
-            });
+    for (msix_app, msix_root) in [
+        ("codex", originally_detected_msix_root),
+        ("claude", originally_detected_claude_msix_root),
+    ] {
+        if let Some(msix_root) = msix_root {
+            let p = tx_engine::checked_path(&msix_root)
+                .unwrap_or_else(|_| msix_root.clone())
+                .to_string_lossy()
+                .replace('\\', "/");
+            #[cfg(windows)]
+            let p = p.to_ascii_lowercase();
+            let key = format!("{msix_app}::{p}");
+            if seen_roots.insert(key) {
+                roots.push(crate::path_guard::DetectedRoot {
+                    app: msix_app.into(),
+                    path: msix_root,
+                    read_only: true,
+                });
+            }
         }
     }
 

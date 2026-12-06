@@ -130,9 +130,22 @@ fn patch_language_server(source: &str) -> Result<String> {
     out.push_str(&capture_args);
     out.push_str(&with_env[mon_pos..]);
     out.push_str(&format!(
-        "\n{CCA_AG_PORTAL_BEGIN}\nexports.ccaRestartForRoute = async function ccaRestartForRoute() {{\n  const last = globalThis.__ccaAgPortalLastLsArgs;\n  if (!last) return;\n  await killLanguageServer();\n  return startAndMonitorLanguageServer(last.port, last.csrf, last.options);\n}};\n{CCA_AG_PORTAL_END}"
+        "\n{CCA_AG_PORTAL_BEGIN}\nexports.ccaRestartForRoute = async function ccaRestartForRoute() {{\n  const last = globalThis.__ccaAgPortalLastLsArgs;\n  if (!last) throw new Error('language_server_not_initialized');\n  await killLanguageServer();\n  return startAndMonitorLanguageServer(last.port, last.csrf, last.options);\n}};\n{CCA_AG_PORTAL_END}"
     ));
     Ok(out)
+}
+
+fn contains_portal_sentinel(raw: &str) -> bool {
+    [
+        CCA_AG_PORTAL_BEGIN,
+        CCA_AG_PORTAL_END,
+        crate::CCA_I18N_BEGIN,
+        crate::CCA_I18N_END,
+        "CCA_CLAUDE_PORTAL_BEGIN",
+        "CCA_CLAUDE_PORTAL_END",
+    ]
+    .iter()
+    .any(|m| raw.contains(m))
 }
 
 fn patch_main(source: &str, config: &AntigravityPortalConfig) -> Result<String> {
@@ -146,7 +159,8 @@ fn patch_main(source: &str, config: &AntigravityPortalConfig) -> Result<String> 
         )));
     }
     let cfg_json = serde_json::to_string(config)
-        .map_err(|e| AntigravityError::InvalidGatewayConfig(e.to_string()))?;
+        .map_err(|e| AntigravityError::InvalidGatewayConfig(e.to_string()))?
+        .replace('/', r"\u002f");
     let hook = format!(
         "require('./cca-ag-portal.cjs').install({{ tray: tray_1, languageServer: languageServer_1, config: {cfg_json} }});"
     );
@@ -197,9 +211,13 @@ fn plan_antigravity_portal_with(
     sink: &asar_core::ReplacementSink<'_>,
     open: impl FnOnce() -> Result<ParsedAsar>,
 ) -> Result<AntigravityPortalPatchPlan> {
-    if config.brand_name.trim().is_empty() {
+    if config.brand_name.trim().is_empty()
+        || config.brand_name.chars().any(char::is_control)
+        || contains_portal_sentinel(&config.brand_name)
+        || contains_portal_sentinel(&config.route_state_path)
+    {
         return Err(AntigravityError::InvalidGatewayConfig(
-            "门户品牌名称不能为空。".into(),
+            "门户配置包含非法品牌名、控制字符或保留哨兵标记。".into(),
         ));
     }
     if let Some(url) = &config.balance_endpoint_url {
@@ -237,16 +255,18 @@ fn plan_antigravity_portal_with(
         && existing_helper.as_deref() == Some(PORTAL_MAIN_JS.as_bytes());
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
-    spec.replace_output(PRELOAD_ENTRY, preload_next.into_bytes(), sink)?;
-    spec.replace_output(LANGUAGE_SERVER_ENTRY, ls_next.into_bytes(), sink)?;
-    spec.replace_output(MAIN_ENTRY, main_next.into_bytes(), sink)?;
-    let helper_payload = sink(PORTAL_MAIN_JS.as_bytes().to_vec())?;
-    if helper_exists {
-        spec.replacements
-            .insert(PORTAL_MAIN_MODULE_ENTRY.into(), helper_payload);
-    } else {
-        spec.insertions
-            .insert(PORTAL_MAIN_MODULE_ENTRY.into(), helper_payload);
+    if !already_up_to_date {
+        spec.replace_output(PRELOAD_ENTRY, preload_next.into_bytes(), sink)?;
+        spec.replace_output(LANGUAGE_SERVER_ENTRY, ls_next.into_bytes(), sink)?;
+        spec.replace_output(MAIN_ENTRY, main_next.into_bytes(), sink)?;
+        let helper_payload = sink(PORTAL_MAIN_JS.as_bytes().to_vec())?;
+        if helper_exists {
+            spec.replacements
+                .insert(PORTAL_MAIN_MODULE_ENTRY.into(), helper_payload);
+        } else {
+            spec.insertions
+                .insert(PORTAL_MAIN_MODULE_ENTRY.into(), helper_payload);
+        }
     }
 
     Ok(AntigravityPortalPatchPlan {
@@ -261,13 +281,16 @@ fn plan_antigravity_portal_with(
     })
 }
 
-/// Inspect whether an Antigravity `app.asar` currently contains CCA portal sentinels and/or
-/// CCA localization sentinels.
+/// Inspect whether an Antigravity `app.asar` currently contains active CCA portal sentinels
+/// and/or CCA localization sentinels.
 pub fn inspect_antigravity_portal_state(asar_path: &std::path::Path) -> Result<(bool, bool)> {
     let parsed = asar_core::open_header(asar_path)?;
     let preload = read_text_entry(&parsed, PRELOAD_ENTRY)?;
-    let has_portal =
-        preload.contains(CCA_AG_PORTAL_BEGIN) || parsed.entry(PORTAL_MAIN_MODULE_ENTRY).is_some();
+    let ls = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY).unwrap_or_default();
+    let main = read_text_entry(&parsed, MAIN_ENTRY).unwrap_or_default();
+    let has_portal = preload.contains(CCA_AG_PORTAL_BEGIN)
+        || ls.contains(CCA_AG_PORTAL_BEGIN)
+        || main.contains(CCA_AG_PORTAL_BEGIN);
     let has_i18n = preload.contains(crate::CCA_I18N_BEGIN);
     Ok((has_portal, has_i18n))
 }

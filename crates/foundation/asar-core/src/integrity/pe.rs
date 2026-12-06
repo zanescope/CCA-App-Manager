@@ -361,11 +361,12 @@ pub fn read_embedded_asar_hash_bytes(bytes: &[u8], name: &str) -> Result<String>
     read_hash(Cursor::new(bytes), name)
 }
 pub fn sync_embedded_asar_hash_file(path: &Path, name: &str, hash: &str) -> Result<bool> {
-    write_hash(
-        OpenOptions::new().read(true).write(true).open(path)?,
-        name,
-        hash,
-    )
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let changed = write_hash(&mut file, name, hash)?;
+    if changed {
+        file.sync_all()?;
+    }
+    Ok(changed)
 }
 pub fn sync_embedded_asar_hash_bytes(bytes: &mut [u8], name: &str, hash: &str) -> Result<bool> {
     write_hash(Cursor::new(bytes), name, hash)

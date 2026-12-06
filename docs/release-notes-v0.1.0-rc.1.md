@@ -54,6 +54,9 @@ npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -
 
 ### 最终用户校验步骤（正式 GitHub Release 发布后）
 
+> [!NOTE]
+> `v0.1.0-rc.1` 预发布候选包尚未配置商业 Apple Developer 公证（Notarization）或 Windows EV 代码签名。在 macOS 上首次打开未公证 `.dmg` 应用时，Gatekeeper 可能会提示无法验证开发者；请先核对下方 `SHA256SUMS.txt` 与 GitHub SLSA 构建来源证明后，再在「系统设置 → 隐私与安全性」中选择允许打开。
+
 ```bash
 # 1. 核对下载包 SHA-256
 sha256sum -c SHA256SUMS.txt

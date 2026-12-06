@@ -1033,46 +1033,106 @@ pub fn prepare_claude_portable_copy(
         .map_err(Into::into)
 }
 
+#[cfg(any(cca_client_portal, test))]
+fn always_visible_portal_website(flavor: &BuildFlavor, client: PortalClient) -> Option<String> {
+    let portal = portal::enabled_portal(flavor, client)?;
+    for action in &portal.actions {
+        if let crate::flavor::PortalAction::OpenUrl { id, url, .. } = action {
+            if id != "homepage" {
+                if let Ok(valid) = portal::account_website(flavor, client, url) {
+                    return Some(valid.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_safe_statusline_command(exe: &std::path::Path) -> Result<String, WorkbenchError> {
+    if !exe.is_absolute() || !exe.is_file() {
+        return Err(WorkbenchError::precondition(
+            "当前 CCA 可执行文件路径无效，已拒绝写入 statusLine。",
+        ));
+    }
+    for ancestor in exe.ancestors() {
+        if ancestor.file_name().is_some()
+            && workbench::is_symlink_or_reparse(ancestor).unwrap_or(true)
+        {
+            return Err(WorkbenchError::new(
+                workbench::ErrorCode::UnsafePath,
+                "CCA 可执行文件路径包含符号链接或重解析点，已拒绝写入 statusLine。",
+            ));
+        }
+    }
+    let raw = exe
+        .to_str()
+        .ok_or_else(|| WorkbenchError::precondition("CCA 可执行文件路径包含非 UTF-8 字符。"))?;
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    if clean.is_empty()
+        || clean.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '"' | '\'' | '$' | '`' | '%' | '&' | '|' | '^' | '<' | '>' | '!' | ';'
+                )
+        })
+    {
+        return Err(WorkbenchError::new(
+            workbench::ErrorCode::UnsafePath,
+            "CCA 可执行文件路径包含不安全的 Shell 元字符，请将应用移动到常规目录后重试。",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        Ok(format!("\"{clean}\" {CCA_STATUSLINE_MARKER}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!("'{clean}' {CCA_STATUSLINE_MARKER}"))
+    }
+}
+
 #[tauri::command(async)]
 pub fn apply_antigravity_in_process_portal(
     asar_path: String,
-    allow_route_switch: Option<bool>,
+    _allow_route_switch: Option<bool>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<AntigravityPortalApplyResult> {
-    let flavor = &connections.flavor;
-    let Some(portal) = flavor
-        .client_portal
-        .as_ref()
-        .filter(|p| !flavor.flavor_id.eq_ignore_ascii_case("community") && p.clients.antigravity)
-    else {
-        return Err(
-            WorkbenchError::precondition("此发行版未启用 Antigravity 进程内固定底栏。").into(),
-        );
-    };
-    let balance_endpoint_url = connections
-        .account
-        .policy
-        .balance
-        .as_ref()
-        .map(|b| b.endpoint.url.clone());
-    let website_url = connections
-        .account
-        .policy
-        .homepage
-        .as_ref()
-        .map(|h| h.url.clone());
-    state
-        .coordinator
-        .apply_antigravity_in_process_portal(
-            &PathBuf::from(&asar_path),
-            &portal.display_name,
-            balance_endpoint_url,
-            website_url,
-            allow_route_switch.unwrap_or(true),
-            state.process_probe.as_ref(),
-        )
-        .map_err(Into::into)
+    #[cfg(not(any(cca_client_portal, test)))]
+    {
+        let _ = (asar_path, _allow_route_switch, state, connections);
+        Err(portal::unavailable())
+    }
+    #[cfg(any(cca_client_portal, test))]
+    {
+        let flavor = &connections.flavor;
+        let Some(portal) = portal::enabled_portal(flavor, PortalClient::Antigravity) else {
+            return Err(WorkbenchError::precondition(
+                "此发行版未启用 Antigravity 进程内固定底栏。",
+            )
+            .into());
+        };
+        let balance_endpoint_url = connections
+            .account
+            .policy
+            .balance
+            .as_ref()
+            .map(|b| b.endpoint.url.clone());
+        let website_url = always_visible_portal_website(flavor, PortalClient::Antigravity);
+        // Official subscription escape hatch is mandatory and cannot be disabled by renderer input.
+        state
+            .coordinator
+            .apply_antigravity_in_process_portal(
+                &PathBuf::from(&asar_path),
+                &portal.display_name,
+                balance_endpoint_url,
+                website_url,
+                true,
+                state.process_probe.as_ref(),
+            )
+            .map_err(Into::into)
+    }
 }
 
 #[tauri::command(async)]
@@ -1096,7 +1156,7 @@ pub fn apply_claude_code_statusline(
     let exe = std::env::current_exe().map_err(|e| {
         WorkbenchError::precondition(format!("无法确定当前 CCA 可执行文件路径：{e}"))
     })?;
-    let cmd = format!("\"{}\" {CCA_STATUSLINE_MARKER}", exe.display());
+    let cmd = format_safe_statusline_command(&exe)?;
     state
         .coordinator
         .apply_claude_code_statusline(&cmd)
@@ -1116,36 +1176,36 @@ pub fn remove_claude_code_statusline(
 #[tauri::command(async)]
 pub fn apply_claude_in_process_portal(
     asar_path: String,
-    allow_mode_relaunch: Option<bool>,
+    _allow_mode_relaunch: Option<bool>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ClaudePortalApplyResult> {
-    let flavor = &connections.flavor;
-    let Some(portal) = flavor
-        .client_portal
-        .as_ref()
-        .filter(|p| !flavor.flavor_id.eq_ignore_ascii_case("community") && p.clients.claude)
-    else {
-        return Err(
-            WorkbenchError::precondition("此发行版未启用 Claude Desktop 进程内入口。").into(),
-        );
-    };
-    let website_url = connections
-        .account
-        .policy
-        .homepage
-        .as_ref()
-        .map(|h| h.url.clone());
-    state
-        .coordinator
-        .apply_claude_in_process_portal(
-            &PathBuf::from(&asar_path),
-            &portal.display_name,
-            website_url,
-            allow_mode_relaunch.unwrap_or(true),
-            state.process_probe.as_ref(),
-        )
-        .map_err(Into::into)
+    #[cfg(not(any(cca_client_portal, test)))]
+    {
+        let _ = (asar_path, _allow_mode_relaunch, state, connections);
+        Err(portal::unavailable())
+    }
+    #[cfg(any(cca_client_portal, test))]
+    {
+        let flavor = &connections.flavor;
+        let Some(portal) = portal::enabled_portal(flavor, PortalClient::Claude) else {
+            return Err(
+                WorkbenchError::precondition("此发行版未启用 Claude Desktop 进程内入口。").into(),
+            );
+        };
+        let website_url = always_visible_portal_website(flavor, PortalClient::Claude);
+        // Official 1P subscription relaunch escape hatch is mandatory and cannot be disabled by IPC.
+        state
+            .coordinator
+            .apply_claude_in_process_portal(
+                &PathBuf::from(&asar_path),
+                &portal.display_name,
+                website_url,
+                true,
+                state.process_probe.as_ref(),
+            )
+            .map_err(Into::into)
+    }
 }
 
 #[tauri::command(async)]

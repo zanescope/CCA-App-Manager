@@ -55,6 +55,7 @@ export function useWorkbench(privacyMode = false) {
   const localization = useLocalization({
     onStatus: (msg) => publishStatus("localization", msg),
     refreshAll: lifecycle.refreshAll,
+    refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
   });
   const verification = useVerification({
     onStatus: (msg) => publishStatus("verification", msg),

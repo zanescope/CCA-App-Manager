@@ -55,7 +55,7 @@ test("header reads the neutral default and the supplied distribution identity", 
   expect(container.querySelector("h1").textContent).toContain("Fixture Workbench");
 });
 
-function SidebarSetupFixture({ kind = "portable", onStatus, refreshAll }) {
+function SidebarSetupFixture({ kind = "portable", privacyMode = true, onStatus, refreshAll }) {
   const scan = {
     os: "windows",
     codex: { detected: true, installKind: kind, installRoot: "D:/private-user/portable",
@@ -64,7 +64,7 @@ function SidebarSetupFixture({ kind = "portable", onStatus, refreshAll }) {
     antigravity: { detected: false, notes: [] },
   };
   const actions = useLocalization({ onStatus, refreshAll });
-  return <LocalizationPage scan={scan} privacyMode={true} actions={actions} handleCodexPortableClone={vi.fn()} />;
+  return <LocalizationPage scan={scan} privacyMode={privacyMode} actions={actions} handleCodexPortableClone={vi.fn()} />;
 }
 
 test("the Codex account setup only appears in opted-in editions on Windows portable copies", async () => {
@@ -335,10 +335,11 @@ test("LocalizationPage keeps remote i18n pack updates strictly user-initiated an
 
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});
+  // 1. Privacy mode ON masks and disables remote manifest URL input & sync button
   await act(async () => root.render(
     <BusyProvider>
       <FlavorProvider>
-        <SidebarSetupFixture onStatus={onStatus} refreshAll={refreshAll} />
+        <SidebarSetupFixture privacyMode={true} onStatus={onStatus} refreshAll={refreshAll} />
       </FlavorProvider>
     </BusyProvider>,
   ));
@@ -352,6 +353,19 @@ test("LocalizationPage keeps remote i18n pack updates strictly user-initiated an
   await act(async () => checkBtn.click());
   expect(ipc.getActivePackSummaries).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("内置离线基线");
+
+  const maskedSection = container.querySelector('[aria-label="词库版本与 SHA-256 远程热更新"]');
+  expect(maskedSection.querySelector('input[type="url"]').value).toBe("https://***");
+  expect(maskedSection.querySelector('input[type="url"]').disabled).toBe(true);
+
+  // 2. Privacy mode OFF permits explicit manifest URL + SHA-256 sync and clear
+  await act(async () => root.render(
+    <BusyProvider>
+      <FlavorProvider>
+        <SidebarSetupFixture privacyMode={false} onStatus={onStatus} refreshAll={refreshAll} />
+      </FlavorProvider>
+    </BusyProvider>,
+  ));
 
   const packSection = container.querySelector('[aria-label="词库版本与 SHA-256 远程热更新"]');
   const urlInput = packSection.querySelector('input[type="url"]');

@@ -3,10 +3,12 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use std::io::ErrorKind;
+
 use adapter_claude::{
     plan_claude_code_statusline_patch, plan_claude_code_statusline_remove, ClaudeStatusLinePlan,
 };
-use fs_guard::is_symlink_or_reparse;
+use fs_guard::metadata_is_link;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -29,20 +31,38 @@ pub struct ClaudeStatusLineRemoveResult {
     pub removed: bool,
 }
 
-fn read_settings_json_safe(settings_path: &Path) -> Result<Value, WorkbenchError> {
-    if settings_path.exists() {
-        if is_symlink_or_reparse(settings_path).unwrap_or(true) {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                "Claude Code settings.json 为符号链接或重解析点，已拒绝写入。",
-            ));
+fn ensure_not_symlink_entry(path: &Path, label: &str) -> Result<bool, WorkbenchError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if metadata_is_link(&meta) {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    format!("{label}为符号链接或重解析点，已拒绝写入。"),
+                ));
+            }
+            Ok(true)
         }
-        let raw = fs::read(settings_path)?;
-        serde_json::from_slice(&raw)
-            .map_err(|e| WorkbenchError::precondition(format!("settings.json 解析失败：{e}")))
-    } else {
-        Ok(Value::Null)
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
+}
+
+fn read_settings_json_safe(settings_path: &Path) -> Result<(bool, Value), WorkbenchError> {
+    let exists = ensure_not_symlink_entry(settings_path, "Claude Code settings.json")?;
+    if !exists {
+        return Ok((false, Value::Null));
+    }
+    let meta = fs::symlink_metadata(settings_path)?;
+    if !meta.is_file() {
+        return Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            "Claude Code settings.json 不是常规文件，已拒绝写入。",
+        ));
+    }
+    let raw = fs::read(settings_path)?;
+    let parsed = serde_json::from_slice(&raw)
+        .map_err(|e| WorkbenchError::precondition(format!("settings.json 解析失败：{e}")))?;
+    Ok((true, parsed))
 }
 
 impl OperationCoordinator {
@@ -56,12 +76,7 @@ impl OperationCoordinator {
             ));
         }
         self.path_guard.reject_read_only_overlap(&home)?;
-        if home.exists() && is_symlink_or_reparse(&home).unwrap_or(true) {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                "Claude Code 配置目录为符号链接或重解析点，已拒绝写入。",
-            ));
-        }
+        ensure_not_symlink_entry(&home, "Claude Code 配置目录")?;
         Ok(home.join("settings.json"))
     }
 
@@ -81,15 +96,34 @@ impl OperationCoordinator {
         settings_path: &Path,
         helper_command: &str,
     ) -> Result<ClaudeStatusLineApplyResult, WorkbenchError> {
-        let existing = read_settings_json_safe(settings_path)?;
+        let parent = settings_path.parent().ok_or_else(|| {
+            WorkbenchError::new(ErrorCode::UnsafePath, "settings.json 缺少父目录。")
+        })?;
+        let tx_id = tx_engine::next_tx_id("claude-statusline-install");
+        let phase = self.operation_tracker.enter(
+            "claude-statusline-install",
+            &tx_id,
+            OperationPhase::Preparing,
+        );
+        phase.checkpoint()?;
+        let _lock = self.shared_state.try_acquire_lock(
+            parent,
+            &self.flavor_id,
+            &tx_id,
+            "statusline-install",
+        )?;
+        let (_, state_dir) = self.shared_state.install_dir_for(parent)?;
+        ::connections::require_no_pending_switch(&state_dir, ::connections::Client::ClaudeCode)?;
+        ensure_not_symlink_entry(parent, "Claude Code 配置目录")?;
+
+        let (_, existing) = read_settings_json_safe(settings_path)?;
         let plan: ClaudeStatusLinePlan =
             plan_claude_code_statusline_patch(&existing, helper_command)?;
         if !plan.already_up_to_date {
-            if let Some(parent) = settings_path.parent() {
-                tx_engine::create_synced_directories(parent)?;
-            }
-            let tx_id = tx_engine::next_tx_id("claude-statusline-install");
+            phase.transition(OperationPhase::Committing)?;
+            tx_engine::create_synced_directories(parent)?;
             tx_engine::write_atomic_json(settings_path, &plan.settings_json, &tx_id)?;
+            phase.transition(OperationPhase::Finishing)?;
             self.audit_store.try_push(AuditRecord {
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 app: "claude-code".into(),
@@ -123,17 +157,38 @@ impl OperationCoordinator {
         &self,
         settings_path: &Path,
     ) -> Result<ClaudeStatusLineRemoveResult, WorkbenchError> {
-        if !settings_path.exists() {
+        let parent = settings_path.parent().ok_or_else(|| {
+            WorkbenchError::new(ErrorCode::UnsafePath, "settings.json 缺少父目录。")
+        })?;
+        let tx_id = tx_engine::next_tx_id("claude-statusline-remove");
+        let phase = self.operation_tracker.enter(
+            "claude-statusline-remove",
+            &tx_id,
+            OperationPhase::Preparing,
+        );
+        phase.checkpoint()?;
+        let _lock = self.shared_state.try_acquire_lock(
+            parent,
+            &self.flavor_id,
+            &tx_id,
+            "statusline-remove",
+        )?;
+        let (_, state_dir) = self.shared_state.install_dir_for(parent)?;
+        ::connections::require_no_pending_switch(&state_dir, ::connections::Client::ClaudeCode)?;
+        ensure_not_symlink_entry(parent, "Claude Code 配置目录")?;
+
+        let (exists, existing) = read_settings_json_safe(settings_path)?;
+        if !exists {
             return Ok(ClaudeStatusLineRemoveResult {
                 settings_path: settings_path.display().to_string(),
                 removed: false,
             });
         }
-        let existing = read_settings_json_safe(settings_path)?;
         let (next, removed) = plan_claude_code_statusline_remove(&existing)?;
         if removed {
-            let tx_id = tx_engine::next_tx_id("claude-statusline-remove");
+            phase.transition(OperationPhase::Committing)?;
             tx_engine::write_atomic_json(settings_path, &next, &tx_id)?;
+            phase.transition(OperationPhase::Finishing)?;
             self.audit_store.try_push(AuditRecord {
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 app: "claude-code".into(),
