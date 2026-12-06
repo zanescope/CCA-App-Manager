@@ -16,10 +16,10 @@ const direct = { ...invalid, mode: 'direct', homepageAvailable: false };
 const key = 'cca/portalAccount';
 function view() {
   const page = fs.readFileSync(join(codex, 'view.html'), 'utf8');
-  assert.doesNotMatch(page, /<small>\s*(?:https?:|cca:)/);
+  assert.doesNotMatch(page, /<small>\s*(?:https?:|cca(?:-portal)?:)/);
   const manager = page.match(/data-manager="([^"]+)"/)[1].replaceAll('&amp;', '&');
-  assert.match(manager, /^cca:\/\/portal\?.*&app=codex&action=account_status$/);
-  assert.match(page, /<button type="button" id="account-open">在管理器查看余额与密钥状态<\/button>/);
+  assert.match(manager, /^cca-portal:\/\/portal\?.*&app=codex&action=account_status$/);
+  assert.match(page, /<button type="button" id="account-open">在本机查看余额与密钥状态<\/button>/);
   assert.doesNotMatch(page, /data-url="[^"]*action=account_status/);
   const calls = [], elements = new Map(), events = {}, intervals = new Map();
   const timeouts = new Map();
@@ -113,9 +113,9 @@ function view() {
   reply(last('privacy'), { hidden: false });
   const stale = pulse(4000); assert.doesNotMatch(output.textContent, /73/);
   reply(stale, { hidden: false }); reply(last('read'), invalid);
-  reply(pulse(1000), null); assert.equal(button.hidden, true); assert.match(output.textContent, /管理器/);
+  reply(pulse(1000), null); assert.equal(button.hidden, true); assert.match(output.textContent, /本机窗口/);
   reply(pulse(1000), { hidden: false }); reply(last('read'), direct);
-  assert.equal(button.hidden, true); assert.match(output.textContent, /管理器/);
+  assert.equal(button.hidden, true); assert.match(output.textContent, /本机窗口/);
   refresh.click(); const oldRequest = last('refresh');
   reply(pulse(1000), { hidden: true }); const freshRequest = last('read');
   reply(oldRequest, live); assert.doesNotMatch(output.textContent, /73/);
@@ -143,7 +143,7 @@ function view() {
   reply(last('privacy'), { hidden: false }, 'manager C');
   const cRead = last('read');
   reply(cRead, live, 'manager B'); // An account reply from a superseded pairing.
-  assert.match(output.textContent, /管理器/);
+  assert.match(output.textContent, /本机窗口/);
   const expired = pulse(1000); time += 4000; // timer throttled while the reply is in flight
   const beforeExpired = calls.length;
   reply(expired, { hidden: false }, 'manager C');
@@ -153,7 +153,7 @@ function view() {
   reply(last('read'), confirmed, 'manager C');
   const confirmation = last('privacy');
   time += 4000; reply(confirmation, { hidden: false }, 'manager C');
-  assert.match(output.textContent, /管理器/);
+  assert.match(output.textContent, /本机窗口/);
   reply(pulse(1000), { hidden: false }, 'manager C'); reply(last('read'), confirmed, 'manager C');
   forbidAmount = ''; reply(last('privacy'), { hidden: false }, 'manager C');
   assert.match(output.textContent, /98.50/);
@@ -250,6 +250,7 @@ async function stdio() {
     for (const field of ['structuredContent', 'ttlMs', 'cacheScope']) assert.ok(!(field in result));
     const value = result._meta[key];
     const session = result._meta['cca/portalSession'];
+    assert.equal(result._meta['cca/statusPageViaTool'], !unix);
     if (value === null) {
       assert.equal(session, null);
     } else {
@@ -261,29 +262,33 @@ async function stdio() {
   }
   try {
     const listing = (await rpc('tools/list')).result.tools;
-    const routes = [['open_codex_official_preview', 'cca/officialPreview', 'preview\n']];
+    const routes = [
+      ['open_codex_official_preview', 'cca/officialPreview', 'preview\n'],
+      ['open_codex_saved_provider_preview', 'cca/savedProviderPreview', 'saved-preview\n'],
+    ];
     if (!unix) routes.unshift(['open_codex_status_page', 'cca/statusPage', 'dispatched\n']);
+    assert.deepEqual(listing.map(tool => tool.name), [
+      'open_portal', 'read_account_status', ...routes.map(([name]) => name),
+    ]);
     let dispatches = '';
     for (const [name, receiptKey, marker] of routes) {
       const open = () => rpc('tools/call', { name, arguments: {} });
       const start = operations.length;
       peerReply = { hidden: true };
+      // An unavailable or unauthenticated balance peer cannot disclose an
+      // amount. It does not prevent the user from opening the native window.
       tamper = true;
-      const rejected = await open();
-      assert.equal(rejected.result.isError, true);
-      assert.equal(rejected.result._meta[receiptKey], 'unavailable');
-      assert.equal(fs.existsSync(receipt) ? fs.readFileSync(receipt, 'utf8') : '', dispatches);
-      tamper = false;
       const [opened, duplicate] = await Promise.all([open(), open()]);
       assert.equal(opened.result._meta[receiptKey], 'dispatched');
       assert.equal(opened.result.isError, undefined);
       assert.equal(duplicate.result._meta[receiptKey], 'busy');
-      assert.deepEqual(operations.slice(start), ['PRIVACY', 'PRIVACY']);
+      assert.deepEqual(operations.slice(start), []);
+      assert.equal(await read('read'), null);
+      tamper = false;
       dispatches += marker;
       assert.equal(fs.readFileSync(receipt, 'utf8'), dispatches);
       peerReply = live;
     }
-    assert.equal(listing.length, unix ? 3 : 4);
     assert.deepEqual(listing.find(t => t.name === 'open_codex_official_preview')._meta.ui.visibility, ['app']);
     assert.deepEqual(listing[1]._meta.ui, { visibility: ['app'] });
     assert.equal(listing[1].name, 'read_account_status');

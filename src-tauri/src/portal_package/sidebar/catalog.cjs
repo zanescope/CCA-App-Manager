@@ -12,15 +12,17 @@ const capabilities = { tools: {}, resources: {} };
 const cacheableMethods = new Set([
   'server/discover', 'tools/list', 'resources/list', 'resources/read', 'resources/templates/list',
 ]);
-const ui = { resourceUri: uri };
+const meta = { ui: { resourceUri: uri }, 'openai/ui': { entrypoints: [{ type: 'global' }] } };
 // Claude requires model visibility to list a remote entrypoint. Calling the
 // tool only displays a directory; navigation requires a click in the view.
-if (catalog.client === 'codex') ui.visibility = ['app'];
+if (catalog.client === 'codex') meta.ui.visibility = ['app'];
+// Match registerAppTool's URI metadata for older Claude app renderers.
+if (catalog.client === 'claude') meta['ui/resourceUri'] = uri;
 const tool = {
   name: 'open_portal', title: catalog.title, description: '展示此发行版的公开服务目录。',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  _meta: { ui, 'openai/ui': { entrypoints: [{ type: 'global' }] } },
+  _meta: meta,
 };
 const resource = { uri, name: 'portal-catalog', title: catalog.title, mimeType: 'text/html;profile=mcp-app' };
 const resourceMeta = { ui: { csp: { connectDomains: [], resourceDomains: [] } } };

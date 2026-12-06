@@ -17,6 +17,35 @@ jobs:
       - run: npm run build
       - run: npm run test:privacy
 
+  linux-package-modes:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/linux-package-modes
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Linux packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev rpm squashfs-tools
+      - run: npm ci
+      - name: Build and verify DEB, RPM and AppImage from a restrictive shell
+        run: |
+          umask 077
+          npm run tauri:build -- --bundles deb,rpm,appimage --ci -- --locked
+          python3 scripts/verify-linux-package-modes.py \
+            "$CARGO_TARGET_DIR"/release/bundle/deb/*.deb \
+            "$CARGO_TARGET_DIR"/release/bundle/rpm/*.rpm \
+            "$CARGO_TARGET_DIR"/release/bundle/appimage/*.AppImage
+      - name: Verify the Linux Antigravity App installer
+        run: |
+          cargo test --locked -p workbench antigravity_plugin
+          CCA_FLAVOR_CONFIG="$GITHUB_WORKSPACE/src-tauri/tests/fixtures/portal-locked.json" \
+            cargo test --locked -p cca-app-manager --test connections_ipc portal_cases::antigravity_
+
   rust-workspace:
     strategy:
       fail-fast: false

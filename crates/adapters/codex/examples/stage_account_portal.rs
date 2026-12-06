@@ -15,9 +15,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options: Vec<_> = env::args_os().skip(1).collect();
     let [stock_root, dest, fixture_port, native @ ..] = options.as_slice() else {
         return Err(
-            "usage: stage_account_portal <isolated-original> <new-output-directory> <fixture-port> [route-addon]"
+            "usage: stage_account_portal <isolated-original> <new-output-directory> <fixture-port> [--validation-only] [route-addon]"
                 .into(),
         );
+    };
+    let (validation_only, native) = match native {
+        [flag, rest @ ..] if flag == "--validation-only" => (true, rest),
+        _ => (false, native),
     };
     let addon = match native {
         [] => None,
@@ -29,7 +33,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = fixture_port.to_str().ok_or("bad port")?.parse::<u16>()?;
     let source = stock_root.join("resources/app.asar");
     let exe = stock_root.join("ChatGPT.exe");
-    let mut policy = AccountSidebarPolicy::fixture(port)?;
+    let policy = if validation_only {
+        AccountSidebarPolicy::validation_only_fixture(port)?
+    } else {
+        AccountSidebarPolicy::fixture(port)?
+    };
+    let mut policy = policy.with_windows_menu().with_web_actions([
+        (
+            "balance",
+            "查看测试余额",
+            "https://account.example.test/balance",
+        ),
+        ("homepage", "访问测试官网", "https://account.example.test/"),
+    ])?;
     if addon.is_some() {
         policy = policy.with_route_switch(
             "isolated-route-fixture",

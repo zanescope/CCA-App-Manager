@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 "use strict";
 
-const { BrowserWindow, ipcMain } = require("electron");
+const { BrowserWindow, ipcMain, shell } = require("electron");
+const openChannel = "cca:codex-account:open";
 const { createHmac, randomBytes } = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -15,6 +16,9 @@ const maxBody = 64 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const unavailable = () => ({ mode: "unavailable", keyStatus: "unknown" });
 const hasValue = value => value !== undefined && value !== null && value !== false;
+const balanceFormats = new Set(["reportedBalance", "usdKeyBudget", "usdKeyLimit", "sub2ApiUsage"]);
+const balanceScopes = new Set(["accountAvailable", "wallet", "subscription", "rebate", "keyBudget"]);
+const successCodes = [0, 200, "0", "200", "ok", "success"];
 
 async function tinyFile(file, limit) {
   const metadata = await fs.lstat(file);
@@ -51,7 +55,9 @@ function allowedUrl(raw, fixture) {
       url.port === "0") throw new Error();
   if (fixture && url.protocol === "http:" && url.hostname === "127.0.0.1" && url.port) return url;
   if (url.protocol !== "https:" || isIP(url.hostname.replace(/^\[|\]$/g, "")) ||
-      !url.hostname.includes(".") || url.hostname.endsWith(".")) throw new Error();
+      !url.hostname.includes(".") || [".", ".local", ".localhost"].some(suffix => url.hostname.endsWith(suffix))) {
+    throw new Error();
+  }
   return url;
 }
 
@@ -91,14 +97,15 @@ function pinLookup(host, options, done) {
   });
 }
 
-function errorEnvelope(value) {
+function errorEnvelope(value, successStatuses = successCodes, allowedCodes = successCodes) {
   return !value || typeof value !== "object" || Array.isArray(value) ||
     value.error != null || value.type === "error" ||
     ["ok","success"].some(key => Object.hasOwn(value,key) && value[key] !== true) ||
-    ["code","status"].some(key => Object.hasOwn(value,key) && ![0,200,"0","200","ok","success"].includes(value[key]));
+    (Object.hasOwn(value, "code") && !allowedCodes.includes(value.code)) ||
+    (Object.hasOwn(value, "status") && !successStatuses.includes(value.status));
 }
 
-function getJson(endpoint, token, signal) {
+function getJson(endpoint, token, signal, readStatuses = [200]) {
   return new Promise(resolve => {
     const secure = endpoint.protocol === "https:";
     const transport = secure ? https : http;
@@ -109,7 +116,7 @@ function getJson(endpoint, token, signal) {
     }, response => {
       const code = response.statusCode;
       const mime = String(response.headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
-      if (code !== 200 || !/^application\/(?:json|[a-z0-9.+-]+\+json)$/.test(mime) ||
+      if (!readStatuses.includes(code) || !/^application\/(?:json|[a-z0-9.+-]+\+json)$/.test(mime) ||
           Number(response.headers["content-length"]) > maxBody) {
         resolve({ code });
         response.destroy();
@@ -140,13 +147,108 @@ function getJson(endpoint, token, signal) {
   });
 }
 
-function validatedKey(result) {
-  if ([401,403].includes(result.code)) return "invalid";
+function validatedKey(result, format) {
+  const code = result.data?.code;
+  const errorCode = result.data?.error?.code;
+  if (result.code === 401) {
+    if (format === "newApiTokenUsage") return "auth-rejected";
+    return (code == null && errorCode === "invalid_api_key") ||
+      (errorCode == null && ["INVALID_API_KEY", "API_KEY_DISABLED"].includes(code)) ? "invalid" : "unknown";
+  }
+  if (format === "sub2ApiUsage" &&
+      ((result.code === 403 && code === "INSUFFICIENT_BALANCE") ||
+       (result.code === 429 && code === "API_KEY_QUOTA_EXHAUSTED"))) {
+    return "billing-limited";
+  }
+  if (result.code === 403) {
+    return format !== "newApiTokenUsage" && code === "API_KEY_EXPIRED" && errorCode == null
+      ? "invalid" : "unknown";
+  }
   if (result.code === 200 && !errorEnvelope(result.data) && Array.isArray(result.data.data) &&
       result.data.data.length && result.data.data.every(m => typeof m?.id === "string" && m.id.trim())) {
     return "valid";
   }
   return "unknown";
+}
+
+function sub2ApiBalance(data, numeric) {
+  // /v1/usage may answer for expired keys and can omit totals for window-only limits.
+  if (data.unit !== "USD" || data.isValid !== true || !numeric(data.remaining) || data.remaining < 0) return;
+  const amount = data.remaining;
+  const wallet = Object.hasOwn(data, "balance");
+  const subscription = Object.hasOwn(data, "subscription");
+  if (data.mode === "quota_limited") {
+    const quota = data.quota;
+    if (wallet || subscription || quota?.unit !== "USD" || quota.remaining !== amount ||
+        !Number.isFinite(quota.limit) || quota.limit <= 0 || amount > quota.limit ||
+        (data.status !== "active" && !(data.status === "quota_exhausted" && amount === 0))) return;
+    return { amount, scope: "keyBudget", currency: "USD" };
+  }
+  if (data.mode !== "unrestricted" || wallet === subscription || Object.hasOwn(data, "quota")) return;
+  if (wallet && data.balance === amount) return { amount, scope: "wallet", currency: "USD" };
+  if (subscription && !errorEnvelope(data.subscription)) {
+    const limits = ["daily_limit_usd", "weekly_limit_usd", "monthly_limit_usd"]
+      .map(field => data.subscription[field]).filter(limit => Number.isFinite(limit) && limit > 0);
+    if (limits.length && amount <= Math.min(...limits)) return { amount, scope: "subscription", currency: "USD" };
+  }
+}
+
+function newApiTokenBalance(data, quota, numeric) {
+  if (data.object !== "token_usage" || typeof data.unlimited_quota !== "boolean" ||
+      !Number.isSafeInteger(data.expires_at) || data.expires_at < 0 ||
+      (data.expires_at !== 0 && data.expires_at <= Date.now() / 1000)) return;
+  const keyBudget = quota.scope === "keyBudget";
+  const usage = keyBudget ? data : data.user_quota;
+  if (errorEnvelope(usage)) return;
+  const { total_available: remaining, total_used: used, total_granted: granted } = usage;
+  if (!Number.isSafeInteger(remaining) || remaining < 0 || !numeric(remaining) ||
+      !Number.isSafeInteger(used) || used < 0) return;
+  if (keyBudget && (data.unlimited_quota || !Number.isSafeInteger(granted) || granted - used !== remaining)) return;
+  const amount = remaining / quota.quotaUnitsPerCurrencyUnit;
+  if (numeric(amount) && amount <= Number.MAX_SAFE_INTEGER) {
+    return { amount, scope: quota.scope, currency: quota.currency };
+  }
+}
+
+function inspectBalance(result, format, token, newApiQuota) {
+  if (result.code !== 200) return {};
+  const numeric = amount => Number.isFinite(amount) && amount !== Number(token);
+  if (format === "sub2ApiUsage") {
+    const data = result.data;
+    const keyStatuses = data?.mode === "quota_limited" ? ["active", "quota_exhausted"] : undefined;
+    if (errorEnvelope(data, keyStatuses)) return {};
+    const balance = sub2ApiBalance(data, numeric);
+    return { successfulJson: true, fields: balance && { balance } };
+  }
+  if (newApiQuota) {
+    const envelope = result.data;
+    if (envelope?.code !== true || errorEnvelope(envelope, undefined, [true]) ||
+        errorEnvelope(envelope.data)) return {};
+    const balance = newApiTokenBalance(envelope.data, newApiQuota, numeric);
+    return { successfulJson: true, fields: balance && { balance } };
+  }
+  const data = result.data && Object.hasOwn(result.data, "data") ? result.data.data : result.data;
+  if (errorEnvelope(result.data) || errorEnvelope(data)) return {};
+
+  const cny = data.currency === "CNY";
+  let fields;
+  if (format === undefined) {
+    if (cny && numeric(data.balance)) fields = { balanceCny: data.balance };
+  } else if (format === "reportedBalance") {
+    if ((cny || data.currency === "USD") && balanceScopes.has(data.scope) &&
+        numeric(data.balance) && data.balance >= 0) {
+      fields = { balance: { amount: data.balance, scope: data.scope, currency: data.currency } };
+    }
+  } else {
+    const isBudget = format === "usdKeyBudget";
+    const amount = isBudget ? data.remaining : data.limit_remaining;
+    const ceiling = isBudget ? data.budget : data.limit;
+    if ((data.currency === undefined || data.currency === "USD") && data.is_management_key !== true &&
+        numeric(amount) && Number.isFinite(ceiling) && amount >= 0 && amount <= ceiling) {
+      fields = { balance: { amount, scope: "keyBudget", currency: "USD" } };
+    }
+  }
+  return { successfulJson: true, fields };
 }
 
 function activeManagedRoute(config, origin, fixture) {
@@ -164,13 +266,29 @@ function activeManagedRoute(config, origin, fixture) {
   return { token, baseUrl: base.href };
 }
 
-function trustedWindow(event) {
-  const contents = event.sender;
-  if (contents.isDestroyed() || event.senderFrame !== contents.mainFrame ||
+function trustedWindow({sender: contents, senderFrame: frame}) {
+  if (!frame || contents.isDestroyed() || frame !== contents.mainFrame ||
       contents.getType() !== "window" || !BrowserWindow.fromWebContents(contents)) return false;
-  const view = new URL(event.senderFrame.url);
+  const view = URL.parse(frame.url);
+  if (!view) return false;
   return view.protocol === "app:" && view.hostname === "-" && !view.username && !view.password &&
     !view.port && ["/","/index.html"].includes(view.pathname);
+}
+
+// The Windows shell derives its View menu from Electron's application menu.
+function withWindowsMenu(template, viewId) {
+  if (process.platform !== "win32") return template;
+  return template.map(item => item.id === viewId && Array.isArray(item.submenu)
+    ? {...item, submenu: [...item.submenu, {
+      id: "cca-account-portal",
+      label: "账户与线路…",
+      click(_item, owner) {
+        if (!owner || owner.isDestroyed()) return;
+        const sender = owner.webContents;
+        if (trustedWindow({sender, senderFrame: sender.mainFrame})) sender.send(openChannel);
+      },
+    }]}
+    : item);
 }
 
 function install(getLocalConnection, rawPolicy) {
@@ -185,14 +303,46 @@ function install(getLocalConnection, rawPolicy) {
     }
   }
   const fixture = rawPolicy.fixture === true;
-  const balance = allowedUrl(rawPolicy.balance, fixture);
+  const balance = rawPolicy.balance === undefined ? null : allowedUrl(rawPolicy.balance, fixture);
   const validation = allowedUrl(rawPolicy.validation, fixture);
-  if (balance.origin !== validation.origin) throw new Error();
+  const webActions = new Map();
+  for (const { id, url } of rawPolicy.webActions ?? []) {
+    if (!["homepage", "balance", "recharge", "usage", "keys"].includes(id) || webActions.has(id)) {
+      throw new Error();
+    }
+    webActions.set(id, allowedUrl(url, false));
+  }
+  const newApiQuota = rawPolicy.balanceFormat?.newApiTokenUsage;
+  const format = newApiQuota ? "newApiTokenUsage" : rawPolicy.balanceFormat;
+  if (newApiQuota) {
+    if (!["keyBudget", "wallet"].includes(newApiQuota.scope) ||
+        !["CNY", "USD"].includes(newApiQuota.currency) ||
+        !Number.isFinite(newApiQuota.quotaUnitsPerCurrencyUnit) ||
+        newApiQuota.quotaUnitsPerCurrencyUnit <= 0) throw new Error();
+  } else if (format !== undefined && !balanceFormats.has(format)) {
+    throw new Error();
+  }
+  if (!balance && (format !== undefined || rawPolicy.balanceCooldownMs !== undefined ||
+      rawPolicy.allowModelKeyOnBalanceOrigin === true)) throw new Error();
+  const separateBalanceOrigin = balance !== null && balance.origin !== validation.origin;
+  if (separateBalanceOrigin &&
+      (fixture || format === undefined || rawPolicy.allowModelKeyOnBalanceOrigin !== true)) {
+    throw new Error();
+  }
   const balanceCooldown = Math.max(750, rawPolicy.balanceCooldownMs || 0);
   const validationCooldown = Math.max(750, rawPolicy.validationCooldownMs || 0);
   const identityKey = randomBytes(32);
+  const displayed = new WeakMap();
+  const identityFor = scoped => createHmac("sha256", identityKey)
+    .update(scoped.baseUrl).update("\0").update(scoped.token ?? "").digest("hex");
+  const readStatuses = format === "sub2ApiUsage" ? [200, 401, 403, 429] : [200, 401, 403];
+  const probeKey = async (token, signal) =>
+    validatedKey(await getJson(validation, token, signal, readStatuses), format);
+  const confirmKeyRejection = async (token, signal) =>
+    (await getJson(balance, token, signal)).code === 401 ? "invalid" : "unknown";
   let running = false;
   let session;
+  let accountEvidence;
   async function snapshot(local, signal) {
     signal.throwIfAborted();
     if (local?.getConnectionState() !== "connected" || local !== getLocalConnection()) return null;
@@ -207,11 +357,81 @@ function install(getLocalConnection, rawPolicy) {
     ]).finally(() => signal.removeEventListener("abort", abort));
     return local === getLocalConnection() && local.getConnectionState() === "connected" ? result?.config : null;
   }
+  function showAccount(event, local, identity, result) {
+    if (!accountEvidence || accountEvidence.local !== local || accountEvidence.identity !== identity ||
+        accountEvidence.keyStatus !== result.keyStatus) {
+      accountEvidence = { local, identity, keyStatus: result.keyStatus };
+    }
+    const homepage = webActions.has("homepage") && ["invalid", "missing"].includes(result.keyStatus);
+    if (homepage || Object.hasOwn(result, "balance") || Object.hasOwn(result, "balanceCny")) {
+      displayed.set(event.sender, { frame: event.senderFrame, evidence: accountEvidence, homepage });
+    }
+    return homepage ? { ...result, homepageAvailable: true } : result;
+  }
+  function currentDisplay(event, proof) {
+    return displayed.get(event.sender) === proof && proof.evidence === accountEvidence && trustedWindow(event);
+  }
+  async function displayedRoute(event, proof, signal) {
+    if (!proof || proof.frame !== event.senderFrame || !currentDisplay(event, proof)) return null;
+    const { local, identity } = proof.evidence;
+    const config = await snapshot(local, signal);
+    const scoped = activeManagedRoute(config, validation.origin, fixture);
+    return scoped && identityFor(scoped) === identity && currentDisplay(event, proof) ? scoped : null;
+  }
+  async function displayState(event) {
+    const proof = displayed.get(event.sender);
+    if (!await displayedRoute(event, proof, AbortSignal.timeout(750))) {
+      if (displayed.get(event.sender) === proof) displayed.delete(event.sender);
+      return { active: false, hidden: true };
+    }
+    const hidden = await privacyHidden();
+    const { local } = proof.evidence;
+    const active = currentDisplay(event, proof) && local === getLocalConnection() && local.getConnectionState() === "connected";
+    return { active, hidden: !active || hidden };
+  }
+  async function openLink(event, id) {
+    const target = webActions.get(id);
+    if (!target) return false;
+    if (id === "homepage") {
+      const proof = displayed.get(event.sender);
+      if (running || !proof?.homepage) return false;
+      running = true;
+      try {
+        const signal = AbortSignal.timeout(7500);
+        const scoped = await displayedRoute(event, proof, signal);
+        if (!scoped) return false;
+        if (scoped.token) {
+          const { local, identity } = proof.evidence;
+          if (session?.identity === identity && session.connection === local) session = undefined;
+          let status = await probeKey(scoped.token, signal);
+          if (status === "auth-rejected" && balance && !separateBalanceOrigin) {
+            if (!await displayedRoute(event, proof, signal)) return false;
+            status = await confirmKeyRejection(scoped.token, signal);
+          }
+          if (status !== "invalid") {
+            if (accountEvidence === proof.evidence) accountEvidence = undefined;
+            if (displayed.get(event.sender) === proof) displayed.delete(event.sender);
+            return false;
+          }
+          if (!await displayedRoute(event, proof, signal)) return false;
+        }
+      } finally {
+        running = false;
+      }
+    }
+    if (!trustedWindow(event)) return false;
+    await shell.openExternal(target.href);
+    return true;
+  }
   ipcMain.handle(channel, async (event, action, ...extra) => {
     try {
-      if (extra.length > 0 || !trustedWindow(event)) return unavailable();
+      if (!trustedWindow(event)) return unavailable();
+      if (action === "open-link" && extra.length === 1) return await openLink(event, extra[0]);
+      if (extra.length > 0) return unavailable();
       if (action === "privacy") return { hidden: await privacyHidden() };
+      if (action === "display") return await displayState(event);
       if (action !== "account" || running) return unavailable();
+      displayed.delete(event.sender);
       running = true;
       try {
         const signal = AbortSignal.timeout(7500);
@@ -219,10 +439,15 @@ function install(getLocalConnection, rawPolicy) {
         const local = getLocalConnection();
         const config = await snapshot(local, signal);
         if (!trustedWindow(event)) return unavailable();
-        const scoped = activeManagedRoute(config, balance.origin, fixture);
+        const scoped = activeManagedRoute(config, validation.origin, fixture);
         if (!scoped?.token) {
           session = undefined;
-          if (scoped) return { mode: "provider", keyStatus: "missing", hidden: true };
+          if (scoped) {
+            return showAccount(event, local, identityFor(scoped), {
+              mode: "provider", keyStatus: "missing", hidden: true,
+            });
+          }
+          accountEvidence = undefined;
           if (!config || (config.model_provider ?? "openai") !== "openai") return unavailable();
           const method = await local.getAuthMethod?.();
           if (trustedWindow(event) && local === getLocalConnection() &&
@@ -233,58 +458,91 @@ function install(getLocalConnection, rawPolicy) {
           return unavailable();
         }
         const {token} = scoped;
-        const identity = createHmac("sha256", identityKey)
-          .update(scoped.baseUrl).update("\0").update(token).digest("hex");
+        const identity = identityFor(scoped);
         if (session?.connection !== local || session.identity !== identity) {
           session = {
             connection: local, identity, balanceAt: -Infinity, validationAt: -Infinity,
             keyStatus: "unknown", validationStatus: "unknown",
           };
         }
-        if (performance.now() - session.balanceAt < balanceCooldown) {
-          return { mode: "provider", keyStatus: session.keyStatus, hidden: initiallyHidden };
+        if (balance && performance.now() - session.balanceAt < balanceCooldown) {
+          return showAccount(event, local, identity, {
+            mode: "provider", keyStatus: session.keyStatus, hidden: initiallyHidden,
+          });
         }
         const sameRoute = async () => {
-          const current = activeManagedRoute(await snapshot(local, signal), balance.origin, fixture);
+          const current = activeManagedRoute(await snapshot(local, signal), validation.origin, fixture);
           return current?.token === token && current.baseUrl === scoped.baseUrl && trustedWindow(event);
         };
-        session.balanceAt = performance.now();
-        const result = await getJson(balance, token, signal);
-        const data = result.data && Object.hasOwn(result.data, "data") ? result.data.data : result.data;
-        const amount = data?.balance;
-        const successfulJson = result.code === 200 && !errorEnvelope(result.data) && !errorEnvelope(data);
-        const hasAmount = successfulJson &&
-          data.currency === "CNY" && typeof amount === "number" && Number.isFinite(amount) &&
-          amount !== Number(token);
-        let keyStatus = hasAmount ? "valid" : "unknown";
-        if (!hasAmount && (successfulJson || [401,403,404,405,501].includes(result.code))) {
+        const checkKey = async () => {
           if (performance.now() - session.validationAt >= validationCooldown) {
             if (!await sameRoute()) {
               session = undefined;
-              return unavailable();
+              accountEvidence = undefined;
+              return null;
             }
             session.validationAt = performance.now();
-            session.validationStatus = validatedKey(await getJson(validation, token, signal));
+            session.validationStatus = await probeKey(token, signal);
           }
-          keyStatus = session.validationStatus;
+          return session.validationStatus;
+        };
+
+        if (balance) session.balanceAt = performance.now();
+        let keyStatus, balanceFields;
+        if (!balance) {
+          keyStatus = await checkKey();
+        } else if (separateBalanceOrigin || format === "sub2ApiUsage" || newApiQuota) {
+          keyStatus = await checkKey();
+          // The same-origin usage route can still distinguish an invalid key or report
+          // the remaining balance after the model endpoint rejects a billed request.
+          const confirmRejection = keyStatus === "auth-rejected" && !separateBalanceOrigin;
+          const readLimitedBalance = keyStatus === "billing-limited" && !separateBalanceOrigin;
+          if (keyStatus === "valid" || confirmRejection || readLimitedBalance) {
+            if (!await sameRoute()) {
+              session = undefined;
+              accountEvidence = undefined;
+              return unavailable();
+            }
+            if (confirmRejection) {
+              keyStatus = await confirmKeyRejection(token, signal);
+            } else {
+              const result = await getJson(balance, token, signal);
+              balanceFields = inspectBalance(result, format, token, newApiQuota).fields;
+            }
+          }
+          if (keyStatus === "auth-rejected" || keyStatus === "billing-limited") {
+            keyStatus = "unknown";
+          }
         } else {
-          session.validationStatus = "unknown";
+          const result = await getJson(balance, token, signal);
+          const { successfulJson, fields } = inspectBalance(result, format, token);
+          balanceFields = fields;
+          keyStatus = fields ? "valid" : "unknown";
+          if (!fields && (successfulJson || [401,403,404,405,501].includes(result.code))) {
+            keyStatus = await checkKey();
+          } else {
+            session.validationStatus = "unknown";
+          }
         }
+        if (keyStatus === null) return unavailable();
         if (!await sameRoute()) {
           session = undefined;
+          accountEvidence = undefined;
           return unavailable();
         }
         const hidden = initiallyHidden || await privacyHidden();
         if (!trustedWindow(event) || local !== getLocalConnection() || local.getConnectionState() !== "connected") {
           session = undefined;
+          accountEvidence = undefined;
           return unavailable();
         }
         session.keyStatus = keyStatus;
-        return {
+        return showAccount(event, local, identity, {
           mode: "provider", keyStatus, hidden,
-          ...(hasAmount && !hidden ? { balanceCny: amount } : {}),
-        };
+          ...(!hidden ? balanceFields : undefined),
+        });
       } catch {
+        accountEvidence = undefined;
         if (session) {
           session.keyStatus = "unknown";
           session.validationStatus = "unknown";
@@ -295,4 +553,4 @@ function install(getLocalConnection, rawPolicy) {
   });
 }
 
-module.exports = { install };
+module.exports = { install, withWindowsMenu };

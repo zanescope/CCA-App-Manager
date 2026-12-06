@@ -1,8 +1,8 @@
 //! Per-user privacy preference and the running manager's permission to show a sidebar balance.
 use crate::{ErrorCode, WorkbenchError};
 use std::{
-    fs,
-    io::{self, Read},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -44,6 +44,12 @@ impl PrivacyMode {
             }
             result => result?,
         };
+        // Hold the same file across preference replacement so a new process
+        // never reads an old opt-out alongside a newer writer's completion.
+        let guard = self.display_guard()?;
+        if guard.try_lock_shared().is_err() || guard.metadata()?.len() != 0 {
+            return Ok(true);
+        }
         let mut bytes = Vec::new();
         fs::File::open(&self.path)?
             .take(65)
@@ -52,6 +58,21 @@ impl PrivacyMode {
             return Err(io::ErrorKind::InvalidData.into());
         }
         serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    fn display_guard(&self) -> io::Result<File> {
+        let path = self.path.with_file_name("privacy-display.guard");
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.is_file() || fs_guard::metadata_is_link(&meta) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
     }
 
     pub fn read(&self) -> Result<bool, WorkbenchError> {
@@ -79,13 +100,23 @@ impl PrivacyMode {
     pub fn set(&self, hidden: bool) -> Result<(), WorkbenchError> {
         let mut gate = self.lock()?;
         *gate = SidebarGate::SaveFailed;
-        tx_engine::write_atomic_json(&self.path, &hidden, &tx_engine::next_tx_id("privacy"))
-            .map_err(|err| {
-                WorkbenchError::new(
-                    WorkbenchError::from(err).code,
-                    "无法保存隐私设置，余额已隐藏。",
-                )
-            })?;
+        let save = || -> io::Result<()> {
+            fs::create_dir_all(self.path.parent().expect("preference has a parent"))?;
+            let mut guard = self.display_guard()?;
+            guard.lock()?;
+            guard.write_all(&[1])?;
+            guard.sync_all()?;
+            tx_engine::write_atomic_json(&self.path, &hidden, &tx_engine::next_tx_id("privacy"))?;
+            // Only a successfully persisted preference can authorize display again.
+            guard.set_len(0)?;
+            guard.sync_all()
+        };
+        save().map_err(|err| {
+            WorkbenchError::new(
+                WorkbenchError::from(err).code,
+                "无法保存隐私设置，余额已隐藏。",
+            )
+        })?;
         *gate = if hidden {
             SidebarGate::Hidden
         } else {

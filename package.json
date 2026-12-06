@@ -12,9 +12,9 @@
     "test:effects": "vitest run --environment happy-dom --dir tests/frontend",
     "test:dom-edge": "node scripts/test-antigravity-dom-edge.mjs",
     "preview": "vite preview",
-    "tauri": "tauri",
+    "tauri": "node scripts/run-tauri.mjs",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "node scripts/run-tauri.mjs build"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.4.0",

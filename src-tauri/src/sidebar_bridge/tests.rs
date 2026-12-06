@@ -11,6 +11,7 @@ const SECRET: &str = "123456789abcdef0123456789abcdef0";
 fn live() -> PortalAccountStatus {
     PortalAccountStatus {
         mode: PortalAccountMode::Live,
+        key_status: Some(crate::portal_account::PortalKeyStatus::Valid),
         balance_cny: Some(3.25),
         low_balance: true,
         homepage_label: Some("fixture private label".into()),

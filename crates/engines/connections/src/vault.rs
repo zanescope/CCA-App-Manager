@@ -16,14 +16,16 @@ pub trait CredentialVault: Send + Sync {
 #[derive(Default, Clone, Copy)]
 pub struct SystemVault;
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod bank;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 impl SystemVault {
     // Every build sharing the connections keychain namespace uses this same lock,
     // independent of its per-flavor UI configuration and its current client root.
@@ -55,11 +57,15 @@ impl SystemVault {
         let native = windows::NativeStore;
         #[cfg(target_os = "macos")]
         let native = macos::NativeStore;
-        action(&bank::Slot::new(&native, id))
+        #[cfg(any(windows, target_os = "macos"))]
+        let result = action(&bank::Slot::new(&native, id));
+        #[cfg(target_os = "linux")]
+        let result = linux::with_store(|native| action(&bank::Slot::new(native, id)));
+        result
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn lock_error(err: std::io::Error) -> ConnectionError {
     ConnectionError::Vault(format!(
         "credential store lock unavailable ({})",
@@ -67,7 +73,7 @@ fn lock_error(err: std::io::Error) -> ConnectionError {
     ))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 impl CredentialVault for SystemVault {
     fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
         self.with_slot(id, |slot| slot.get())
@@ -82,7 +88,7 @@ impl CredentialVault for SystemVault {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl CredentialVault for SystemVault {
     fn get(&self, _: &str) -> Result<Option<SecretBytes>, ConnectionError> {
         Err(ConnectionError::Vault(

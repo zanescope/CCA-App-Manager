@@ -7,18 +7,21 @@ const execute = promisify(execFile);
 
 const pages = [
   { field: 'accountStatusUrl', action: 'account_status', platforms: ['win32'],
-    name: 'open_codex_status_page', title: '在本机管理器打开 Codex 状态页',
-    description: '把已运行的本机管理器切到此发行版的 Codex 账户状态页。', receipt: 'cca/statusPage' },
+    name: 'open_codex_status_page', title: '打开 Codex 本机状态页',
+    description: '按需打开此发行版的 Codex 账户状态窗口。', receipt: 'cca/statusPage' },
   { field: 'officialPreviewUrl', action: 'switch_official', platforms: ['win32', 'darwin', 'linux'],
-    name: 'open_codex_official_preview', title: '在本机管理器预览切回官方订阅',
-    description: '在已配对的管理器中展示 Codex 官方订阅的切换请求。只有用户在管理器确认后才会切换。', receipt: 'cca/officialPreview' },
+    name: 'open_codex_official_preview', title: '在本机预览切回官方订阅',
+    description: '打开 Codex 官方订阅的本机预览窗口，供用户核对变更并确认。', receipt: 'cca/officialPreview' },
+  { field: 'savedProviderPreviewUrl', action: 'switch_saved_provider', platforms: ['win32', 'darwin', 'linux'],
+    name: 'open_codex_saved_provider_preview', title: '在本机预览已保存的 API 线路',
+    description: '打开切至已保存 Codex API 线路的本机预览窗口，供用户核对变更并确认。', receipt: 'cca/savedProviderPreview' },
 ];
 
 // The package supplies both the route and its identity. The widget cannot supply a destination.
 function fixedUri(catalog, page) {
   const uri = catalog[page.field];
   if (catalog.client !== 'codex' || typeof uri !== 'string') return null;
-  const match = /^cca:\/\/portal\?flavor=([A-Za-z0-9_-]+)&portal=([A-Za-z0-9_-]{1,64})&app=codex&action=([a-z_]+)$/.exec(uri);
+  const match = /^cca-portal:\/\/portal\?flavor=([A-Za-z0-9_-]+)&portal=([A-Za-z0-9_-]{1,64})&app=codex&action=([a-z_]+)$/.exec(uri);
   if (!match || match[0] !== uri || match[3] !== page.action || match[1].toLowerCase() === 'community') return null;
   const hash = createHash('sha256').update(match[1] + '\0' + match[2]).digest('hex');
   const id = 'cca-portal-' + hash.slice(0, 24);
@@ -34,9 +37,16 @@ async function openSystemUri(uri, platform) {
   const root = process.env.SystemRoot;
   if (!root || !/^[A-Za-z]:\\/.test(root)) throw new Error('System directory unavailable');
   const program = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  // The script is constant. The fixed URI is passed separately as environment data.
+  // An older installation only owns cca:. Check the new scheme before asking
+  // Shell to open it, so Windows does not offer its "find an app" dialog.
+  const script = [
+    "$key = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey('cca-portal')",
+    "if ($null -eq $key -or $null -eq $key.GetValue('URL Protocol')) { exit 1 }",
+    "$key.Close()",
+    "Start-Process -FilePath $env:CCA_PORTAL_URI -ErrorAction Stop",
+  ].join('\n');
   await execute(program, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-    'Start-Process -FilePath $env:CCA_PORTAL_URI -ErrorAction Stop'], {
+    script], {
     ...options,
     env: { SystemRoot: root, WINDIR: root, TEMP: process.env.TEMP, TMP: process.env.TMP,
       USERPROFILE: process.env.USERPROFILE, APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA,
@@ -44,8 +54,7 @@ async function openSystemUri(uri, platform) {
   });
 }
 
-function createNavigation(catalog, hasLiveManager, dispatch = openSystemUri, platform = process.platform) {
-  const { bridgeId } = catalog;
+function createNavigation(catalog, dispatch = openSystemUri, platform = process.platform) {
   let busy = false;
   const routes = [];
   for (const page of pages) {
@@ -64,7 +73,6 @@ function createNavigation(catalog, hasLiveManager, dispatch = openSystemUri, pla
         if (busy || performance.now() - lastDispatch < 1000) return 'busy';
         busy = true;
         try {
-          if (!await hasLiveManager(bridgeId)) return 'unavailable';
           await dispatch(uri, platform);
           lastDispatch = performance.now();
           return 'dispatched';

@@ -1,0 +1,8 @@
+{
+  "build": {
+    "beforeBundleCommand": "node scripts/check-portal-bundle.mjs portal"
+  },
+  "plugins": {
+    "deep-link": { "desktop": { "schemes": ["cca", "cca-portal"] } }
+  }
+}

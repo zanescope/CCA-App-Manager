@@ -20,10 +20,20 @@ pub enum PortalAccountMode {
     InvalidKey,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum PortalKeyStatus {
+    Valid,
+    Invalid,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PortalAccountStatus {
     pub mode: PortalAccountMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub key_status: Option<PortalKeyStatus>,
     pub balance_cny: Option<f64>,
     pub low_balance: bool,
     pub homepage_label: Option<String>,
@@ -84,6 +94,7 @@ pub struct PortalAccount {
     probe: Box<Probe>,
     codex: Mutex<Session>,
     claude: Mutex<Session>,
+    local_cooldown: Option<(std::path::PathBuf, String)>,
 }
 
 impl PortalAccount {
@@ -99,7 +110,12 @@ impl PortalAccount {
             probe: Box::new(probe),
             codex: Mutex::default(),
             claude: Mutex::default(),
+            local_cooldown: None,
         }
+    }
+
+    pub(crate) fn enable_local_cooldown(&mut self, root: &std::path::Path, flavor: &str) {
+        self.local_cooldown = Some((root.to_owned(), flavor.to_owned()));
     }
 
     pub(crate) fn system(policy: PortalAccountPolicy) -> Self {
@@ -111,6 +127,11 @@ impl PortalAccount {
     fn status(&self, mode: PortalAccountMode) -> PortalAccountStatus {
         PortalAccountStatus {
             mode,
+            key_status: match mode {
+                PortalAccountMode::InvalidKey => Some(PortalKeyStatus::Invalid),
+                PortalAccountMode::Live => Some(PortalKeyStatus::Valid),
+                _ => None,
+            },
             balance_cny: None,
             low_balance: false,
             homepage_label: if mode == PortalAccountMode::InvalidKey {
@@ -176,6 +197,19 @@ impl PortalAccount {
             return self.status(PortalAccountMode::Direct);
         }
 
+        let window_probe = if let Some((root, flavor)) = &self.local_cooldown {
+            let scope = format!("{flavor}/{client:?}");
+            match workbench::PortalProbeCooldown::start(
+                root,
+                &scope,
+                matches!(intent, Read::Manual),
+            ) {
+                Ok(Some(permit)) => Some(permit),
+                _ => return self.status(PortalAccountMode::Direct),
+            }
+        } else {
+            None
+        };
         let mut reading = Reading {
             status: self.status(PortalAccountMode::Direct),
             cooldown: 60,
@@ -241,6 +275,7 @@ impl PortalAccount {
                     reading.transient = false;
                 }
                 PortalProbeResult::KeyAccepted => {
+                    reading.status.key_status = Some(PortalKeyStatus::Valid);
                     balance_denied = denied;
                     reading.transient = false;
                 }
@@ -253,6 +288,9 @@ impl PortalAccount {
         }
         session.unsupported |= unsupported;
         session.balance_denied |= balance_denied;
+        if let Some(permit) = window_probe {
+            let _ = permit.finish(reading.cooldown.into(), reading.transient);
+        }
         session.cache(reading)
     }
 

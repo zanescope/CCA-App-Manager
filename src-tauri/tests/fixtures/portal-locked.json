@@ -75,6 +75,12 @@
         "visibleWhen": "key_invalid"
       },
       {
+        "id": "switch_saved_provider",
+        "label": "切至已保存的 API 线路",
+        "kind": "manager_deep_link",
+        "route": "switch-mode"
+      },
+      {
         "id": "switch_official",
         "label": "切回官方订阅",
         "kind": "manager_deep_link",

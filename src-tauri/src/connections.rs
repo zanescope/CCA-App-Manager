@@ -58,7 +58,9 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
             .map_err(|_| serde::de::Error::custom("连接请求格式无效"))?;
         Ok(Self(match wire {
             ConnectionRequestWire::Official => OwnedSelection::Official,
-            ConnectionRequestWire::SavedProvider => OwnedSelection::SavedProvider,
+            ConnectionRequestWire::SavedProvider => OwnedSelection::SavedProvider {
+                from_official: false,
+            },
             ConnectionRequestWire::Provider {
                 base_url,
                 model,
@@ -84,16 +86,25 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
 
 enum OwnedSelection {
     Official,
-    SavedProvider,
+    SavedProvider { from_official: bool },
     Provider(ProviderProfile, Zeroizing<String>),
 }
 impl ConnectionRequest {
     pub(crate) fn selection(&self) -> ConnectionSelection<'_> {
         match &self.0 {
             OwnedSelection::Official => ConnectionSelection::Official(OfficialProfile),
-            OwnedSelection::SavedProvider => ConnectionSelection::SavedProvider,
+            OwnedSelection::SavedProvider { .. } => ConnectionSelection::SavedProvider,
             OwnedSelection::Provider(profile, key) => ConnectionSelection::Provider(profile, key),
         }
+    }
+
+    pub(crate) fn is_portal_restore(&self) -> bool {
+        matches!(
+            &self.0,
+            OwnedSelection::SavedProvider {
+                from_official: true
+            }
+        )
     }
 }
 
@@ -190,19 +201,25 @@ impl ConnectionIpcState {
     /// Native OS delivery only. A renderer can inspect the safe description, never enqueue
     /// raw links. A single lock orders replacement, preview publication, and receipt use.
     pub fn receive_connection_link(&self, raw: &str) -> bool {
+        self.enqueue_connection_link(raw).is_some()
+    }
+
+    pub(crate) fn enqueue_connection_link(&self, raw: &str) -> Option<String> {
         if !raw.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cca:")) {
-            return false;
+            return None;
         }
         let mut queue = self.tickets.lock();
         queue.clear_pending();
         let expires = Instant::now() + PREVIEW_LIFETIME;
+        let draft = ImportDraft::from_link(raw, &self.flavor);
+        let id = draft.public.id.clone();
         queue.pending = Some(Pending {
-            draft: ImportDraft::from_link(raw, &self.flavor),
+            draft,
             expires,
             receipt: None,
             _cancel_expiry: self.tickets.expiry_timer(expires),
         });
-        true
+        Some(id)
     }
 
     pub(crate) fn pending_import(&self) -> Option<PendingConnectionImport> {
@@ -429,6 +446,17 @@ mod tests {
     }
 
     #[test]
+    fn component_preview_only_reserves_the_draft_it_enqueued() {
+        let state = ConnectionIpcState::production();
+        let link = "cca://switch-mode?app=codex&mode=official";
+        let first = state.enqueue_connection_link(link).unwrap();
+        let second = state.enqueue_connection_link(link).unwrap();
+        assert_ne!(first, second);
+        assert!(state.begin_import(&first, None).is_err());
+        assert!(state.begin_import(&second, None).is_ok());
+    }
+
+    #[test]
     fn replaced_import_cannot_publish_a_late_preview_or_unlink_its_replacement() {
         let state = ConnectionIpcState::production();
         state.receive_connection_link("cca://switch-mode?app=codex&mode=official");
@@ -451,24 +479,39 @@ mod tests {
 
     #[test]
     fn expired_pending_draft_invalidates_its_reserved_confirmation() {
-        let state = ConnectionIpcState::production();
-        state.receive_connection_link("cca://switch-mode?app=codex&mode=official");
-        let draft = state.pending_import().unwrap();
-        let (client, receipt, req) = state.begin_import(&draft.id, None).unwrap();
-        state
-            .finish(client, &receipt, req, "digest".into())
-            .unwrap();
-        state
-            .tickets
-            .0
-            .lock()
-            .unwrap()
-            .pending
-            .as_mut()
-            .unwrap()
-            .expires = Instant::now();
-        assert!(state.take(client, &receipt).is_err());
-        assert!(state.pending_import().is_none());
-        assert!(state.begin_import(&draft.id, None).is_err());
+        let mut state = ConnectionIpcState::production();
+        state.flavor.flavor_id = "expiry-fixture".into();
+        state.flavor.client_portal = Some(serde_json::from_value(serde_json::json!({
+            "portalId":"navigation", "displayName":"Portal", "allowedPortalHosts":[], "defaultOptIn":true,
+            "clients":{"codex":true,"claude":false,"antigravity":false},
+            "actions":[{"kind":"manager_deep_link","id":"switch_official","label":"Official"},
+                       {"kind":"manager_deep_link","id":"switch_saved_provider","label":"Saved API"}]
+        })).unwrap());
+        for link in [
+            "cca://switch-mode?app=codex&mode=official",
+            concat!(
+                "cca://portal?flavor=expiry-fixture&portal=navigation",
+                "&app=codex&action=switch_saved_provider",
+            ),
+        ] {
+            state.receive_connection_link(link);
+            let draft = state.pending_import().unwrap();
+            let (client, receipt, req) = state.begin_import(&draft.id, None).unwrap();
+            state
+                .finish(client, &receipt, req, "digest".into())
+                .unwrap();
+            state
+                .tickets
+                .0
+                .lock()
+                .unwrap()
+                .pending
+                .as_mut()
+                .unwrap()
+                .expires = Instant::now();
+            assert!(state.take(client, &receipt).is_err());
+            assert!(state.pending_import().is_none());
+            assert!(state.begin_import(&draft.id, None).is_err());
+        }
     }
 }

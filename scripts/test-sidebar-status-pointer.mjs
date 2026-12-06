@@ -71,7 +71,8 @@ function mountHost(view, width) {
       reads.set(params.arguments.intent, id);
     } else if (method === "tools/call" || method === "ui/open-link") {
       qa.launched.push([method, params]);
-      const receipt = params.name === "open_codex_official_preview" ? "cca/officialPreview" : "cca/statusPage";
+      const receipt = { open_codex_official_preview: "cca/officialPreview",
+        open_codex_saved_provider_preview: "cca/savedProviderPreview", open_codex_status_page: "cca/statusPage" }[params.name];
       respond(id, { _meta: { [receipt]: "dispatched" } });
     }
   };
@@ -89,8 +90,13 @@ export async function testSidebarStatusPointer({ view, ev, send, waitForConditio
     { width: 180, refocus: true, mode: "live", target: "official-preview" },
     { width: 210, refocus: true, mode: "invalidKey", target: "official-preview" },
   ];
+  if (view.includes('id="saved-provider-preview"')) {
+    cases.push({ width: 180, refocus: true, mode: "live", target: "saved-provider-preview" },
+      { width: 210, refocus: true, mode: "invalidKey", target: "saved-provider-preview" });
+  }
 
   async function clickAcrossReplies(id, transition, pressNearEdge = false) {
+    await ev("qa.button(" + JSON.stringify(id) + ").scrollIntoView({block: 'nearest'})");
     const rect = "qa.rect(" + JSON.stringify(id) + ")";
     const before = await ev(rect);
     const middle = before.x + before.width / 2, rightEdge = before.x + before.width - 2;
@@ -116,7 +122,8 @@ export async function testSidebarStatusPointer({ view, ev, send, waitForConditio
     assert.deepEqual(changes, [], id + " changed under the pointer; events: " + JSON.stringify(trace));
     await wait("qa.launched.length > " + count);
     assert.deepEqual(trace, ["pointerdown", "pointerup", "click"].map((type) => [type, id, true]));
-    const tool = id === "official-preview" ? "open_codex_official_preview" : "open_codex_status_page";
+    const tool = { "official-preview": "open_codex_official_preview",
+      "saved-provider-preview": "open_codex_saved_provider_preview" }[id] ?? "open_codex_status_page";
     assert.deepEqual(await ev("qa.launched.slice(" + count + ")"), [["tools/call", { name: tool, arguments: {} }]]);
   }
 
@@ -158,9 +165,9 @@ export async function testSidebarStatusPointer({ view, ev, send, waitForConditio
         assert.equal(await ev("qa.overflowing()"), true);
       }
     }, mode === "invalidKey");
-    if (target === "official-preview") {
-      await wait("qa.button('status').textContent.includes('管理器中查看变更并确认')");
-      await ev("qa.button('official-preview').click()");
+    if (target.endsWith("-preview")) {
+      await wait("qa.button('status').textContent.includes('本机窗口查看变更并确认')");
+      await ev("qa.button(" + JSON.stringify(target) + ").click()");
       assert.equal(await ev("qa.launched.length"), 1, "a synthetic activation must not request another preview");
     }
     if (mode === "invalidKey") {

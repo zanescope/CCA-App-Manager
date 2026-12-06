@@ -77,10 +77,13 @@ async fn probe(
         let Ok(mut response) = pool.get(policy, &url, headers, timeout).await else {
             return PortalProbeResult::Unavailable;
         };
-        match response.status().as_u16() {
-            401 | 403 => return PortalProbeResult::AuthRejected,
+        let status = response.status().as_u16();
+        match status {
+            401 | 403 if kind == PortalProbeKind::Balance => {
+                return PortalProbeResult::AuthRejected
+            }
             404 | 405 | 501 => return PortalProbeResult::Unsupported,
-            200 => {}
+            200 | 401 | 403 => {}
             _ => return PortalProbeResult::Unavailable,
         }
         if response
@@ -103,6 +106,8 @@ async fn probe(
             {
                 return PortalProbeResult::Unavailable;
             }
+        } else if status != 200 {
+            return PortalProbeResult::Unavailable;
         }
         let mut bytes = Vec::new();
         loop {
@@ -114,10 +119,35 @@ async fn probe(
                 _ => return PortalProbeResult::Unavailable,
             }
         }
-        parse_payload(&bytes, key, kind)
+        if status == 200 {
+            parse_payload(&bytes, key, kind)
+        } else {
+            parse_key_rejection(&bytes, status)
+        }
     })
     .await
     .unwrap_or(PortalProbeResult::Unavailable)
+}
+
+fn parse_key_rejection(bytes: &[u8], status: u16) -> PortalProbeResult {
+    let Ok(json) = serde_json::from_slice::<Value>(bytes) else {
+        return PortalProbeResult::Unavailable;
+    };
+    let code = json.get("code").filter(|code| !code.is_null());
+    let error_code = json.pointer("/error/code").filter(|code| !code.is_null());
+    let confirmed = match (status, code, error_code) {
+        (401, None, Some(code)) => code.as_str() == Some("invalid_api_key"),
+        (401, Some(code), None) => {
+            matches!(code.as_str(), Some("INVALID_API_KEY" | "API_KEY_DISABLED"))
+        }
+        (403, Some(code), None) => code.as_str() == Some("API_KEY_EXPIRED"),
+        _ => false,
+    };
+    if confirmed {
+        PortalProbeResult::AuthRejected
+    } else {
+        PortalProbeResult::Unavailable
+    }
 }
 
 fn signals_error(value: &Value) -> bool {

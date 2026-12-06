@@ -47,6 +47,7 @@ impl<'de> Deserialize<'de> for ImportApiKey {
 pub(super) struct ImportDraft {
     pub(super) public: PendingConnectionImport,
     profile: Option<ProviderProfile>,
+    from_portal: bool,
 }
 
 impl ImportDraft {
@@ -55,23 +56,24 @@ impl ImportDraft {
             Some((client, kind, profile, host)) => (Some(client), kind, profile, host),
             None => (None, ConnectionImportKind::Rejected, None, None),
         };
+        let from_portal = matches!(
+            raw.split_once('?'),
+            Some(("cca://portal" | "cca://portal/", _))
+        );
         Self {
             public: PendingConnectionImport {
                 id: workbench::next_tx_id("import"),
                 client,
                 kind,
                 provider_host,
-                // Only an approved Codex portal action requests the read-only diff on arrival.
-                // Ordinary switch-mode links retain their explicit preview step.
-                preview_on_open: (kind == ConnectionImportKind::Official
-                    && client == Some(ConnectionClient::Codex)
-                    && matches!(
-                        raw.split_once('?'),
-                        Some(("cca://portal" | "cca://portal/", _))
-                    ))
+                preview_on_open: (from_portal
+                    && (kind == ConnectionImportKind::SavedProvider
+                        || (kind == ConnectionImportKind::Official
+                            && client == Some(ConnectionClient::Codex))))
                 .then_some(true),
             },
             profile,
+            from_portal,
         }
     }
 
@@ -82,7 +84,9 @@ impl ImportDraft {
         use ConnectionImportKind::*;
         let selection = match (self.public.kind, &self.profile, key) {
             (Official, None, None) => OwnedSelection::Official,
-            (SavedProvider, None, None) => OwnedSelection::SavedProvider,
+            (SavedProvider, None, None) => OwnedSelection::SavedProvider {
+                from_official: self.from_portal,
+            },
             (Provider, Some(profile), Some(key)) => {
                 OwnedSelection::Provider(profile.clone(), key.0)
             }
@@ -115,11 +119,8 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
     // one trailing slash before matching the route, without normalizing segments or query bytes.
     let route = route.strip_suffix('/').unwrap_or(route);
     if route == "portal" {
-        if let Some(client) = crate::portal::account_query_target(query, flavor) {
-            return Some((client, ConnectionImportKind::PortalStatus, None, None));
-        }
-        return crate::portal::official_query_target(query, flavor)
-            .map(|client| (client, ConnectionImportKind::Official, None, None));
+        return crate::portal::query_target(query, flavor)
+            .map(|(client, kind)| (client, kind, None, None));
     }
     let mut fields = std::collections::BTreeMap::new();
     for field in query.split('&') {

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ConnectionPreviewDetails, slotNames } from "./ConnectionPreviewDetails";
+import { operationError } from "./operationError";
 import { BusyButton } from "../../shared/BusyButton";
 import {
   confirmConnectionSwitch, discardConnectionPreview, getConnectionStatus, isTauriRuntime,
@@ -23,30 +25,8 @@ type PageProps = {
 };
 type Notice = { text: string; error?: boolean };
 const clientNames: Record<Client, string> = { codex: "Codex Desktop / CLI", "claude-code": "Claude Code", "claude-desktop": "Claude Desktop" };
-const slotNames = { Official: "官方订阅", Provider: "第三方 API" };
 const importTargets = { official: "官方订阅", savedProvider: "已保存的 API 线路", provider: "服务商 API" };
-const actions = { Create: "新建", Update: "修改", Remove: "删除" };
 const switchCompleted = "cca:connection-switch-completed";
-
-// IPC messages can include operating-system diagnostics. Only the stable error code
-// participates in the UI. Raw errors, requests and confirmation tickets stay off screen.
-function operationError(cause: unknown): string {
-  let data = cause;
-  if (typeof data === "string") {
-    try { data = JSON.parse(data); } catch { data = null; }
-  }
-  const code = data && typeof data === "object" && "code" in data ? data.code : null;
-  switch (code) {
-    case "process_running": return "请完全退出目标客户端及其命令行进程后重试。";
-    case "operation_busy": return "客户端配置正被其他操作使用，请稍后重试。";
-    case "operation_cancelled": return "操作已取消。";
-    case "permission": return "无法访问本机配置或凭据库，请核对权限后重试。";
-    case "unsafe_path": return "客户端配置位置未通过安全检查，请核对本机配置目录。";
-    case "manual_review_required": return "客户端存在未决或冲突的配置，请核对状态后恢复。";
-    case "precondition_failed": return "请核对服务商授权、配置和凭据，然后重新预览。";
-    default: return "本次操作未完成，请核对客户端状态后重试。";
-  }
-}
 
 function unsafePublicField(field: keyof RouteFields, value: string, key: string): boolean {
   if (key && (value === key || (key.length >= 4 && value.includes(key)))) return true;
@@ -132,6 +112,7 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
   const presetId = chosenPreset ?? flavor?.defaultPresetId ?? (flavor?.allowCustomEndpoints ? "" : flavor?.presets[0]?.id ?? "");
   const preset = flavor?.presets.find((p) => p.id === presetId);
   const pending = status?.recoveryPending === true;
+  const savedPortal = pendingImport?.kind === "savedProvider" && pendingImport.previewOnOpen === true;
   const busyKey = `ConnectionSwitch:${client}`;
 
   const clearKey = useCallback(() => {
@@ -172,8 +153,12 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
     } catch {
       if (id !== readId.current) return;
       setStatusError(true);
+      if (savedPortal && importStage.current === "previewRequested") {
+        invalidate();
+        finishImport({ text: "无法核对已保存的线路。请重新打开入口查看最新变更。", error: true });
+      }
     }
-  }, [client, clearKey, invalidate, pendingImport, finishImport]);
+  }, [client, clearKey, invalidate, pendingImport, finishImport, savedPortal]);
 
   useEffect(() => {
     void readStatus();
@@ -270,8 +255,12 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
     return showPreview(() => sendPreview(target));
   }
 
-  const allowPreview = !pending || Boolean(status?.canReturnOfficial && pendingImport?.kind === "official");
-  const autoPreviewId = pendingImport?.previewOnOpen && pendingImport.kind === "official" && client === "codex"
+  const savedPortalReady = status?.slot === "Official" && status.hasSavedProvider && !statusError;
+  const allowPreview = pending ? Boolean(status?.canReturnOfficial && pendingImport?.kind === "official")
+    : !savedPortal || savedPortalReady;
+  const automaticPortal = savedPortal ? client === "codex" || client === "claude-desktop"
+    : pendingImport?.kind === "official" && client === "codex";
+  const autoPreviewId = pendingImport?.previewOnOpen && automaticPortal
     && status && !statusError && allowPreview ? pendingImport.id : null;
   useEffect(() => {
     if (!autoPreviewId || importStage.current !== "new") return;
@@ -337,7 +326,11 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
       {pendingImport.providerHost && !preview && <span>目标主机　{privacyMode ? "已隐藏" : pendingImport.providerHost}</span>}
       {pendingImport.kind === "provider" && !pendingImport.providerHost && !preview &&
         <span>请在变更预览中核对目标主机。预览只读取本机配置。</span>}
-      {!allowPreview && <p>请关闭导入，先处理上次未完成的切换。</p>}
+      {!allowPreview && pending && <p>请关闭导入，先处理上次未完成的切换。</p>}
+      {savedPortal && !pending && !statusError && status && !savedPortalReady &&
+        <p>{status.slot === "Provider" ? "当前已使用服务商 API 线路。" : !status.hasSavedProvider
+          ? "此客户端没有已保存的 API 线路。可在接口配置中添加线路。"
+          : "请先核对当前槽位，再预览已保存的 API 线路。"}</p>}
       {allowPreview && pendingImport.kind === "provider" && !preview && !mutating &&
         <ApiKeyField password={password} onKeyInput={enteredKey} disabled={phase === "preview"} />}
       {!preview && <button type="button" className="btn" disabled={mutating} onClick={() => finishImport()}>关闭导入</button>}
@@ -367,17 +360,7 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
     </>}
     {preview ? <div className="connection-diff banner" aria-label="变更预览">
         <h3>变更预览</h3>
-        <div>{clientNames[client]} · {slotNames[preview.from]} → {slotNames[preview.to]}</div>
-        {preview.providerHost && <div>目标主机　{privacyMode ? "已隐藏" : preview.providerHost}</div>}
-        {preview.files.length > 0 ? <table className="audit-table">
-          <thead><tr><th>文件</th><th>变更</th><th>影响字段</th></tr></thead>
-          <tbody>{preview.files.map(([file, action]) => <tr key={file}>
-            <td className="mono">{file}</td><td>{actions[action]}</td>
-            <td className="mono">{preview.fields.filter((change) => change.file === file).map((change) => change.field).join("、") || "—"}</td>
-          </tr>)}</tbody>
-        </table> : <p className="brand-sub">配置文件无需改动。</p>}
-        {preview.synchronizeHistory && <div>将同步本机 Codex 会话与归档历史。</div>}
-        <p className="brand-sub">请完全退出目标客户端后确认切换。</p>
+        <ConnectionPreviewDetails clientName={clientNames[client]} preview={preview} privacyMode={privacyMode} />
         <div className="card-actions">
           <BusyButton busyKey={busyKey} className="btn btn-primary" onAction={() => apply("confirm")}>确认切换</BusyButton>
           <button type="button" className="btn" onClick={() => pendingImport ? finishImport() : edit(true)}>取消预览</button>

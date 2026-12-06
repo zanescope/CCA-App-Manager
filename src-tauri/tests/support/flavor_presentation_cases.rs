@@ -30,23 +30,202 @@ fn project(s: &Value) -> Result<super::flavor_schema::BuildFlavor, &'static str>
 #[test]
 fn codex_in_process_sidebar_requires_explicit_opt_in_and_approved_same_origin_probes() {
     let mut source = configured();
-    assert!(!project(&source).unwrap().client_portal.unwrap().codex_in_process_sidebar);
+    assert!(
+        !project(&source)
+            .unwrap()
+            .client_portal
+            .unwrap()
+            .codex_in_process_sidebar
+    );
     source["allowedEndpointHosts"] = json!(["portal.example"]);
     source["clientPortal"]["codexInProcessSidebar"] = json!(true);
     source["clientPortal"]["clients"]["codex"]["presentation"] = json!("sidebar");
-    assert!(project(&source).unwrap().client_portal.unwrap().codex_in_process_sidebar);
+    assert!(
+        project(&source)
+            .unwrap()
+            .client_portal
+            .unwrap()
+            .codex_in_process_sidebar
+    );
     for (pointer, replacement) in [
         ("/flavorId", json!("community")),
         ("/allowedEndpointHosts", json!([])),
         ("/clientPortal/clients/codex/enabled", json!(false)),
-        ("/clientPortal/liveBalance/enabled", json!(false)),
+        (
+            "/clientPortal/liveBalance/endpointUrl",
+            json!("https://portal.example:444/balance"),
+        ),
         ("/clientPortal/keyValidation/enabled", json!(false)),
-        ("/clientPortal/keyValidation/endpointUrl", json!("https://portal.example:444/models")),
-        ("/clientPortal/keyValidation/endpointUrl", json!("https://x:y@portal.example/models")),
+        (
+            "/clientPortal/keyValidation/endpointUrl",
+            json!("https://portal.example:444/models"),
+        ),
+        (
+            "/clientPortal/keyValidation/endpointUrl",
+            json!("https://x:y@portal.example/models"),
+        ),
     ] {
         let mut invalid = source.clone();
         *invalid.pointer_mut(pointer).unwrap() = replacement;
         assert!(project(&invalid).is_err(), "{pointer}");
+    }
+}
+
+#[test]
+fn codex_native_sidebar_can_use_only_an_authorized_key_probe() {
+    let mut source = configured();
+    source["allowedEndpointHosts"] = json!(["portal.example"]);
+    source["clientPortal"]["codexInProcessSidebar"] = json!(true);
+    source["clientPortal"]["clients"]["codex"]["presentation"] = json!("sidebar");
+    let compile = |source: &Value| {
+        flavor_config::compile(Some(&serde_json::to_vec(source).unwrap()), None, |_| {
+            Err("fixture has no image")
+        })
+    };
+    let full = compile(&source).unwrap();
+    source["clientPortal"]["liveBalance"]["enabled"] = json!(false);
+    let disabled = compile(&source).unwrap();
+    source["clientPortal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("liveBalance");
+    let absent = compile(&source).unwrap();
+    for compiled in [disabled, absent] {
+        assert_eq!(compiled.public, full.public);
+        assert!(compiled.account.balance.is_none());
+        assert!(compiled.account.codex_in_process_balance.is_none());
+        assert_eq!(
+            compiled.account.validation.unwrap().url,
+            "https://portal.example/models"
+        );
+    }
+    source["clientPortal"]["keyValidation"]["enabled"] = json!(false);
+    assert!(compile(&source).is_err());
+}
+
+#[test]
+fn codex_balance_endpoint_has_a_separate_explicit_credential_destination() {
+    let mut source = configured();
+    source["allowedEndpointHosts"] = json!(["portal.example"]);
+    source["clientPortal"]["allowedPortalHosts"] = json!(["portal.example", "balance.example"]);
+    source["clientPortal"]["codexInProcessSidebar"] = json!(true);
+    source["clientPortal"]["clients"]["codex"]["presentation"] = json!("sidebar");
+    source["clientPortal"]["liveBalance"]["enabled"] = json!(false);
+    source["clientPortal"]["codexInProcessBalance"] = json!({
+        "endpointUrl": "https://balance.example/remaining",
+        "format": "usdKeyBudget",
+        "allowModelKeyOnBalanceOrigin": true
+    });
+    let compile = |source: &Value| {
+        flavor_config::compile(Some(&serde_json::to_vec(source).unwrap()), None, |_| {
+            Err("fixture has no image")
+        })
+    };
+    let compiled = compile(&source).unwrap();
+    assert!(compiled.account.balance.is_none());
+    let approved = compiled.account.codex_in_process_balance.unwrap();
+    assert_eq!(approved.endpoint.url, "https://balance.example/remaining");
+    for format in [
+        "reportedBalance",
+        "usdKeyBudget",
+        "usdKeyLimit",
+        "sub2ApiUsage",
+    ] {
+        let mut configured = source.clone();
+        configured["clientPortal"]["codexInProcessBalance"]["format"] = json!(format);
+        let policy = compile(&configured)
+            .unwrap()
+            .account
+            .codex_in_process_balance
+            .unwrap();
+        assert_eq!(serde_json::to_value(policy.format).unwrap(), json!(format));
+    }
+    assert!(compiled
+        .public
+        .allowed_endpoint_hosts
+        .iter()
+        .any(|host| host == "portal.example"));
+    assert!(!compiled
+        .public
+        .allowed_endpoint_hosts
+        .iter()
+        .any(|host| host == "balance.example"));
+    for (pointer, replacement) in [
+        (
+            "/clientPortal/codexInProcessBalance/allowModelKeyOnBalanceOrigin",
+            json!(false),
+        ),
+        (
+            "/clientPortal/codexInProcessBalance/endpointUrl",
+            json!("https://outside.example/balance"),
+        ),
+        (
+            "/clientPortal/codexInProcessBalance/endpointUrl",
+            json!("https://balance.example/remaining?key=x"),
+        ),
+        (
+            "/clientPortal/codexInProcessBalance/format",
+            json!("undefinedFormat"),
+        ),
+        ("/clientPortal/codexInProcessSidebar", json!(false)),
+        ("/allowedEndpointHosts", json!(["balance.example"])),
+    ] {
+        let mut invalid = source.clone();
+        *invalid.pointer_mut(pointer).unwrap() = replacement;
+        assert!(compile(&invalid).is_err(), "{pointer}");
+    }
+}
+
+#[test]
+fn new_api_quota_requires_an_explicit_currency_scope_and_conversion() {
+    let mut source = configured();
+    source["allowedEndpointHosts"] = json!(["portal.example"]);
+    source["clientPortal"]["codexInProcessSidebar"] = json!(true);
+    source["clientPortal"]["clients"]["codex"]["presentation"] = json!("sidebar");
+    let quota = json!({
+        "scope": "wallet",
+        "currency": "CNY",
+        "quotaUnitsPerCurrencyUnit": 500000.0 / 7.3
+    });
+    let format = json!({ "newApiTokenUsage": quota });
+    source["clientPortal"]["codexInProcessBalance"] = json!({
+        "endpointUrl": "https://portal.example/api/usage/token/",
+        "format": format
+    });
+    let compile = |source: &Value| {
+        flavor_config::compile(Some(&serde_json::to_vec(source).unwrap()), None, |_| {
+            Err("fixture has no image")
+        })
+    };
+    let compiled = compile(&source).unwrap();
+    let balance = compiled.account.codex_in_process_balance.unwrap();
+    assert_eq!(serde_json::to_value(balance.format).unwrap(), format);
+    let public = serde_json::to_string(&compiled.public).unwrap();
+    assert!(!public.contains("newApiTokenUsage"));
+    assert!(!public.contains("/api/usage/token/"));
+
+    let mut invalid = vec![json!("newApiTokenUsage")];
+    for field in ["scope", "currency", "quotaUnitsPerCurrencyUnit"] {
+        let mut incomplete = quota.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        invalid.push(json!({ "newApiTokenUsage": incomplete }));
+    }
+    for (field, value) in [
+        ("scope", json!("subscription")),
+        ("currency", json!("EUR")),
+        ("quotaUnitsPerCurrencyUnit", json!(0)),
+        ("quotaUnitsPerCurrencyUnit", json!(-1)),
+        ("quotaUnitsPerCurrencyUnit", json!("500000")),
+        ("unexpected", json!(true)),
+    ] {
+        let mut incompatible = quota.clone();
+        incompatible[field] = value;
+        invalid.push(json!({ "newApiTokenUsage": incompatible }));
+    }
+    for format in invalid {
+        let mut rejected = source.clone();
+        rejected["clientPortal"]["codexInProcessBalance"]["format"] = format;
+        assert!(compile(&rejected).is_err());
     }
 }
 
@@ -89,6 +268,37 @@ fn only_public_branding_and_unconditional_static_actions_reach_the_runtime() {
     ] {
         assert!(!wire.contains(private));
     }
+}
+
+#[test]
+fn saved_provider_action_is_optional_and_cannot_replace_the_official_action() {
+    let mut source = configured();
+    let action = json!({"kind":"manager_deep_link","id":"switch_saved_provider","label":"Saved API","route":"switch-mode"});
+    source["clientPortal"]["actions"]
+        .as_array_mut()
+        .unwrap()
+        .push(action.clone());
+    let portal = project(&source).unwrap().client_portal.unwrap();
+    assert!(
+        matches!(portal.actions.last(), Some(PortalAction::ManagerDeepLink { id, .. }) if id == "switch_saved_provider")
+    );
+    for (field, value) in [
+        ("route", "confirm"),
+        ("visibleWhen", "key_invalid"),
+        ("mode", "provider"),
+        ("baseUrl", "https://portal.example"),
+        ("apiKey", "private-fixture"),
+        ("confirmation", "private-fixture"),
+    ] {
+        let mut invalid = source.clone();
+        invalid["clientPortal"]["actions"][3][field] = json!(value);
+        assert!(!project(&invalid).unwrap_err().contains("private-fixture"));
+    }
+    source["clientPortal"]["actions"]
+        .as_array_mut()
+        .unwrap()
+        .remove(2);
+    assert!(project(&source).is_err());
 }
 
 #[test]
@@ -304,6 +514,103 @@ fn antigravity_account_panel_only_is_a_usable_portal() {
 }
 
 #[test]
+fn claude_account_connector_defaults_to_sidebar_and_requires_approved_public_443() {
+    use super::flavor_schema::PortalPresentation;
+
+    let mut source = configured();
+    source["clientPortal"]["clients"]["claude"] = json!({"enabled":true});
+    source["clientPortal"]["allowedPortalHosts"] =
+        json!(["portal.example", "test.local", "loop.localhost"]);
+    source["clientPortal"]["claudeAppMcpUrl"] = json!("https://PORTAL.example:443/read/mcp");
+    let portal = project(&source).unwrap().client_portal.unwrap();
+    assert_eq!(
+        portal.presentations.claude,
+        Some(PortalPresentation::Sidebar)
+    );
+    assert_eq!(
+        portal.claude_app_mcp_url.as_deref(),
+        Some("https://portal.example/read/mcp")
+    );
+
+    for url in [
+        "http://portal.example/mcp",
+        "https://another.example/mcp",
+        "https://portal.example:8443/mcp",
+        "https://user:secret@portal.example/mcp",
+        "https://portal.example/mcp?token=secret",
+        "https://portal.example/mcp#secret",
+        "https://test.local/mcp",
+        "https://loop.localhost/mcp",
+    ] {
+        let mut rejected = source.clone();
+        rejected["clientPortal"]["claudeAppMcpUrl"] = json!(url);
+        assert!(project(&rejected).is_err(), "unexpectedly accepted {url}");
+    }
+    source["clientPortal"]["clients"]["claude"]["enabled"] = json!(false);
+    assert!(project(&source).is_err());
+}
+
+#[test]
+fn claude_account_oauth_keeps_the_public_registration_and_rejects_unsafe_input() {
+    let mut source = configured();
+    source["clientPortal"]["clients"]["claude"] = json!({"enabled":true});
+    source["clientPortal"]["allowedPortalHosts"] =
+        json!(["portal.example", "id.example", "id.local", "127.0.0.1"]);
+    source["clientPortal"]["claudeAppMcpUrl"] = json!("https://portal.example/mcp");
+    let oauth = json!({
+        "clientId": "registered-desktop-client",
+        "scope": "account:read offline_access",
+        "authorizationServer": ["https://id.example", "https://id.example/provider"]
+    });
+    source["clientPortal"]["claudeAppOAuth"] = oauth.clone();
+    let portal = project(&source).unwrap().client_portal.unwrap();
+    assert_eq!(
+        serde_json::to_value(portal).unwrap()["claudeAppOAuth"],
+        oauth
+    );
+
+    let mut without_connector = source.clone();
+    without_connector["clientPortal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("claudeAppMcpUrl");
+    assert!(project(&without_connector).is_err());
+
+    for invalid in [
+        json!({"scope":"account:read"}),
+        json!({"clientId":""}),
+        json!({"clientId":"public", "scope":""}),
+        json!({"clientId":"public", "scope":"account:read\tprofile:read"}),
+        json!({"clientId":"public", "scope":"account:\"read\""}),
+        json!({"clientId":"public", "authorizationServer":[]}),
+        json!({"clientId":"public", "clientSecret":"fixture-only"}),
+        json!({"clientId":"public", "omitResource":true}),
+        json!({"clientId":"public", "headers":{"authorization":"fixture-only"}}),
+    ] {
+        let mut rejected = source.clone();
+        rejected["clientPortal"]["claudeAppOAuth"] = invalid;
+        assert!(project(&rejected).is_err());
+    }
+    for issuer in [
+        "http://id.example",
+        "https://unlisted.example",
+        "https://id.example:8443",
+        "https://user@id.example",
+        "https://id.example/?token=fixture-only",
+        "https://id.example/#fragment",
+        "https://id.local",
+        "https://127.0.0.1",
+    ] {
+        let mut rejected = source.clone();
+        rejected["clientPortal"]["claudeAppOAuth"]["authorizationServer"] = json!([issuer]);
+        assert!(
+            project(&rejected).is_err(),
+            "unexpectedly accepted {issuer}"
+        );
+    }
+}
+
+#[test]
 fn antigravity_app_connector_requires_an_enabled_app_and_public_https_address() {
     let mut source = configured();
     source["clientPortal"]["clients"]["antigravity"] = json!({"enabled":true});
@@ -330,6 +637,48 @@ fn antigravity_app_connector_requires_an_enabled_app_and_public_https_address() 
     }
     source["clientPortal"]["clients"]["antigravity"]["enabled"] = json!(false);
     assert!(project(&source).is_err());
+}
+
+#[test]
+fn antigravity_app_oauth_preserves_only_the_public_client_id() {
+    let mut source = configured();
+    source["clientPortal"]["clients"]["antigravity"] = json!({"enabled":true});
+    source["clientPortal"]["antigravityAppMcpUrl"] = json!("https://portal.example/mcp");
+    let portal = project(&source).unwrap().client_portal.unwrap();
+    assert!(serde_json::to_value(portal)
+        .unwrap()
+        .get("antigravityAppOAuth")
+        .is_none());
+
+    let registration = json!({"clientId":"registered-antigravity-client"});
+    source["clientPortal"]["antigravityAppOAuth"] = registration.clone();
+    let portal = project(&source).unwrap().client_portal.unwrap();
+    assert_eq!(
+        serde_json::to_value(portal).unwrap()["antigravityAppOAuth"],
+        registration
+    );
+
+    let mut without_endpoint = source.clone();
+    without_endpoint["clientPortal"]["antigravityAppMcpUrl"] = json!(null);
+    assert!(project(&without_endpoint).is_err());
+    let mut disabled = source.clone();
+    disabled["clientPortal"]["clients"]["antigravity"]["enabled"] = json!(false);
+    assert!(project(&disabled).is_err());
+    let mut unapproved = source.clone();
+    unapproved["clientPortal"]["antigravityAppMcpUrl"] = json!("https://unapproved.example/mcp");
+    assert!(project(&unapproved).is_err());
+
+    for invalid in [
+        json!({}),
+        json!({"clientId":""}),
+        json!({"clientId":"test\nregistration"}),
+        json!({"clientId":"部门"}),
+        json!({"clientId":"client", "clientSecret":"fixture-only"}),
+        json!({"clientId":"client", "headers":{"Authorization":"fixture-only"}}),
+    ] {
+        source["clientPortal"]["antigravityAppOAuth"] = invalid;
+        assert!(project(&source).is_err());
+    }
 }
 
 #[test]

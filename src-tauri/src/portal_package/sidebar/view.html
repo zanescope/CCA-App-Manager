@@ -5,7 +5,7 @@
 <title>服务目录</title>
 <style>
   :root { color-scheme: light dark; font: 100% system-ui, sans-serif; }
-  :root:has(#account-open, #official-preview) { scrollbar-gutter: stable; }
+  :root:has(#account-open, #official-preview, #saved-provider-preview) { scrollbar-gutter: stable; }
   body { margin: 1.5rem; max-width: 46rem; }
   h1 { font-size: 1.35rem; }
   ul { list-style: none; padding: 0; }
@@ -27,7 +27,7 @@
     window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
   }
   function explain() {
-    status.textContent = '请在管理器中查看服务入口。切回官方请在「接口配置」页预览并确认。';
+    status.textContent = '宿主未能打开入口。请检查扩展和本机入口组件的安装，再重新打开面板。线路切换须在本机预览并确认。';
   }
   const portalNavigation = /*portal-navigation*/null;
   const accountView = /*account-view*/null;

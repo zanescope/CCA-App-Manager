@@ -19,8 +19,9 @@ function mount() {
   });
   const buttons = links.map(control);
   const preview = isCodex ? control() : null;
+  const savedPreview = isCodex ? control() : null;
   const document = {
-    getElementById(id) { return id === 'official-preview' ? preview : status; },
+    getElementById(id) { return ({ 'official-preview': preview, 'saved-provider-preview': savedPreview, status })[id]; },
     querySelectorAll: () => buttons,
   };
   let receive, time = 100;
@@ -34,10 +35,10 @@ function mount() {
     deliver({ id: 1, result: { protocolVersion: '2026-01-26', hostCapabilities } }, peer);
   }
   const gesture = (detail = 1) => preview.click({ isTrusted: true, detail });
-  return { calls, buttons, status, preview, deliver, init, gesture, timers, advance: ms => { time += ms; } };
+  return { calls, buttons, status, preview, savedPreview, deliver, init, gesture, timers, advance: ms => { time += ms; } };
 }
 
-const { calls, buttons, status, preview, deliver, init, gesture, timers, advance } = mount();
+const { calls, buttons, status, preview, savedPreview, deliver, init, gesture, timers, advance } = mount();
 assert.deepEqual(calls.map(m => m.method), ['ui/initialize']);
 const web = buttons.find(button => button.dataset.url.startsWith('https://'));
 init({ serverTools: {} }, {});
@@ -56,14 +57,16 @@ assert.equal(calls[2].method, 'ui/open-link');
 assert.equal(calls[2].params.url, web.dataset.url);
 
 if (isCodex) {
-  // This export has a switch action and no account-status UI.
+  // Both switch actions operate independently of the account-status UI.
   assert.match(page, /<button type="button" id="official-preview">/);
-  assert.doesNotMatch(page, /action=switch_official|id="account-status"/);
+  assert.match(page, /<button type="button" id="saved-provider-preview">/);
+  assert.doesNotMatch(page, /action=switch_(official|saved_provider)|id="account-status"/);
   assert.match(catalog.officialPreviewUrl, /&app=codex&action=switch_official$/);
-  function lastPreview() {
+  assert.match(catalog.savedProviderPreviewUrl, /&app=codex&action=switch_saved_provider$/);
+  function lastPreview(name = 'open_codex_official_preview') {
     const { method, params, id } = calls.at(-1);
     assert.equal(method, 'tools/call');
-    assert.deepEqual(JSON.parse(JSON.stringify(params)), { name: 'open_codex_official_preview', arguments: {} });
+    assert.deepEqual(JSON.parse(JSON.stringify(params)), { name, arguments: {} });
     return id;
   }
   const dispatched = { _meta: { 'cca/officialPreview': 'dispatched' } };
@@ -71,6 +74,8 @@ if (isCodex) {
   assert.equal(calls.length, 3);
   gesture();
   const first = lastPreview();
+  savedPreview.click({ isTrusted: true, detail: 1 });
+  assert.equal(calls.length, 4); // A saved-provider request cannot replace an in-flight official request.
   deliver({ id: first, result: dispatched }, {});
   gesture();
   assert.equal(calls.length, 4);
@@ -95,21 +100,36 @@ if (isCodex) {
   assert.match(status.textContent, /已请求打开.*预览.*确认/);
   gesture(2); // A second pointer click may arrive after its first response.
   assert.equal(calls.filter(x => x.method === 'tools/call').length, 5);
+  savedPreview.click({ isTrusted: false, detail: 0 });
+  assert.equal(calls.filter(x => x.method === 'tools/call').length, 5);
+  savedPreview.click({ isTrusted: true, detail: 0 }); // Keyboard activation.
+  const savedId = lastPreview('open_codex_saved_provider_preview');
+  deliver({ id: savedId, result: dispatched });
+  assert.match(status.textContent, /未能打开.*已保存/);
+  savedPreview.click({ isTrusted: true, detail: 1 });
+  deliver({ id: lastPreview('open_codex_saved_provider_preview'), result: { _meta: { 'cca/savedProviderPreview': 'dispatched' } } });
+  assert.match(status.textContent, /已请求打开.*已保存.*预览.*确认/);
   assert.equal(calls.filter(x => x.method === 'ui/open-link').length, 1); // HTTPS only.
 
   const unsupported = mount();
   unsupported.init({});
   unsupported.gesture();
   assert.equal(unsupported.calls.length, 2);
-  assert.match(unsupported.status.textContent, /接口配置/);
+  assert.match(unsupported.status.textContent, /检查扩展和本机入口组件/);
 } else {
-  assert.doesNotMatch(page, /open_codex_official_preview|id="official-preview"/);
+  assert.doesNotMatch(page, /open_codex_(official|saved_provider)_preview|id="(official|saved-provider)-preview"/);
   const official = buttons.find(button => button.dataset.url.includes('action=switch_official'));
   official.click();
   assert.equal(calls.at(-1).method, 'ui/open-link');
-  assert.match(calls.at(-1).params.url, /^cca:\/\/portal\?flavor=North_1&portal=my-portal&app=claude&action=switch_official$/);
+  assert.match(calls.at(-1).params.url, /^cca-portal:\/\/portal\?flavor=North_1&portal=my-portal&app=claude&action=switch_official$/);
   deliver({ id: calls.at(-1).id, result: { isError: true } });
-  assert.match(status.textContent, /接口配置/);
+  assert.match(status.textContent, /检查扩展和本机入口组件/);
+  const saved = buttons.find(button => button.dataset.url.endsWith('action=switch_saved_provider'));
+  saved.click();
+  assert.equal(calls.at(-1).method, 'ui/open-link');
+  assert.equal(calls.at(-1).params.url, 'cca-portal://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_saved_provider');
+  deliver({ id: calls.at(-1).id, result: { isError: true } });
+  assert.match(status.textContent, /在本机预览并确认/);
 }
 
 // Verify both generations against the protocol module shipped next to each view.

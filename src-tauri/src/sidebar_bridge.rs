@@ -9,7 +9,7 @@ use crate::{
     commands::read_portal_account,
     connections::ConnectionIpcState,
     flavor::{BuildFlavor, ClientPortal, PortalPresentation},
-    portal::{enabled_portal, official_link, PortalClient},
+    portal::{enabled_portal, official_link, saved_provider_link, PortalClient},
     portal_account::{PortalAccountMode, PortalAccountStatus, Read},
     portal_package::package_name,
 };
@@ -185,7 +185,9 @@ impl Drop for Bridge {
 fn bridge_portal(flavor: &BuildFlavor) -> Option<&ClientPortal> {
     let portal = enabled_portal(flavor, PortalClient::Codex)?;
     (portal.presentations.codex == Some(PortalPresentation::Sidebar)
-        && (portal.status_enabled || official_link(flavor, PortalClient::Codex).is_some()))
+        && (portal.status_enabled
+            || official_link(flavor, PortalClient::Codex).is_some()
+            || saved_provider_link(flavor, PortalClient::Codex).is_some()))
     .then_some(portal)
 }
 

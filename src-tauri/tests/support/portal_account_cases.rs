@@ -13,6 +13,39 @@ const BALANCE: &str = "https://gateway.fixture.test/v1/balance";
 const MODELS: &str = "https://gateway.fixture.test/v1/models";
 const HOME: &str = "https://account.example.org/home";
 const ROTATED: &str = "fixture-rotated-provider-key";
+
+#[test]
+fn reopening_a_portal_window_honors_pending_probes_and_backoff_without_storing_accounts() {
+    use workbench::PortalProbeCooldown;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let scope = "fixture/codex";
+    let start = |manual| PortalProbeCooldown::start(dir, scope, manual).unwrap();
+    let first = start(false).unwrap();
+    assert!(start(true).is_none(), "parallel windows share one probe");
+    drop(first); // The reservation also survives a terminated writer.
+    assert!(start(false).is_none());
+    for failures in 1..=3 {
+        start(true).unwrap().finish(5, true).unwrap();
+        assert!(start(false).is_none());
+        let record = dir
+            .join("portal-probe-schedule")
+            .join(format!("{}.json", workbench::sha256_hex(scope.as_bytes())));
+        let (next, count): (u64, u8) = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(count, failures);
+        assert!(next.saturating_sub(now) >= (60 << (failures - 1)) - 2);
+    }
+    start(true).unwrap().finish(0, false).unwrap();
+    assert!(start(false).is_some());
+    assert!(PortalProbeCooldown::start(dir, "fixture/claude", false)
+        .unwrap()
+        .is_some());
+}
+
 type View = tauri::WebviewWindow<MockRuntime>;
 
 fn flavor() -> BuildFlavor {
@@ -37,6 +70,7 @@ fn policy() -> PortalAccountPolicy {
             label: "Fixture account help".into(),
             url: HOME.into(),
         }),
+        ..PortalAccountPolicy::default()
     }
 }
 
@@ -94,8 +128,18 @@ fn get(view: &View, refresh: bool) -> Value {
 }
 
 fn expected(mode: &str) -> Value {
-    json!({"mode":mode, "lowBalance":false, "balanceCny":null,
-        "homepageLabel": if mode=="invalidKey" { Some("Fixture account help") } else { None }})
+    let mut status = json!({"mode":mode, "lowBalance":false, "balanceCny":null,
+        "homepageLabel": if mode=="invalidKey" { Some("Fixture account help") } else { None }});
+    if mode == "invalidKey" {
+        status["keyStatus"] = json!("invalid");
+    }
+    status
+}
+
+fn valid_key_without_balance() -> Value {
+    let mut status = expected("direct");
+    status["keyStatus"] = json!("valid");
+    status
 }
 
 fn home(view: &View) -> Result<Value, Value> {
@@ -150,7 +194,7 @@ fn live_balance_threshold_transient_cooldown_and_manual_recovery_never_expose_th
     f.memory.fail_slot.store(true, Ordering::SeqCst);
     assert!(home(&view).is_err());
     assert_calls(&upstream.calls, &[]);
-    let low = json!({"mode":"live","lowBalance":true,"balanceCny":4.5,"homepageLabel":null});
+    let low = json!({"mode":"live","keyStatus":"valid","lowBalance":true,"balanceCny":4.5,"homepageLabel":null});
     assert_eq!(get(&view, false), low);
     assert_eq!(get(&view, false), low);
     assert!(home(&view).is_err());
@@ -161,7 +205,7 @@ fn live_balance_threshold_transient_cooldown_and_manual_recovery_never_expose_th
     assert_calls(&upstream.calls, &[Kind::Balance, Kind::Balance]);
     assert_eq!(
         get(&view, true),
-        json!({"mode":"live","lowBalance":false,"balanceCny":10.0,"homepageLabel":null})
+        json!({"mode":"live","keyStatus":"valid","lowBalance":false,"balanceCny":10.0,"homepageLabel":null})
     );
     assert_calls(
         &upstream.calls,
@@ -191,7 +235,7 @@ fn restricted_balance_requires_independent_key_rejection_and_old_homepage_access
     );
     let (_app, view) = f.with_portal_account(flavor(), Some(upstream.account));
     select_provider(&view, KEY);
-    assert_eq!(get(&view, false), expected("direct"));
+    assert_eq!(get(&view, false), valid_key_without_balance());
     assert!(home(&view).is_err());
     assert_calls(&upstream.calls, &[Kind::Balance, Kind::KeyValidation]);
     // This provider allows API usage without access to the balance route.
@@ -241,7 +285,7 @@ fn unsupported_balance_stays_open_circuit_and_unknown_key_responses_stay_direct(
     assert!(home(&view).is_err());
     assert_eq!(get(&view, true), expected("invalidKey"));
     assert!(home(&view).is_ok());
-    assert_eq!(get(&view, true), expected("direct"));
+    assert_eq!(get(&view, true), valid_key_without_balance());
     assert!(home(&view).is_err());
     assert_calls(
         &upstream.calls,
@@ -285,7 +329,12 @@ fn missing_or_cross_origin_evidence_never_grants_a_forged_homepage() {
         let upstream = Upstream::new(p, [outcome]);
         let (_app, view) = f.with_portal_account(flavor(), Some(upstream.account));
         select_provider(&view, KEY);
-        assert_eq!(get(&view, false), expected("direct"));
+        let expected_direct = if expected_requests == [Kind::KeyValidation] {
+            valid_key_without_balance()
+        } else {
+            expected("direct")
+        };
+        assert_eq!(get(&view, false), expected_direct);
         assert!(home(&view).is_err());
         assert_calls(&upstream.calls, &expected_requests);
         let config = f.home.join("config.toml");

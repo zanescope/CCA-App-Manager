@@ -6,10 +6,19 @@ use std::{
     time::{Duration, Instant},
 };
 use workbench::{
-    AccountSidebarAssets, AccountSidebarPolicy, CodexAccountSidebarAction, WorkbenchError,
+    AccountSidebarAssets, AccountSidebarBalanceCurrency, AccountSidebarBalanceFormat,
+    AccountSidebarNewApiBalanceScope, AccountSidebarPolicy, CodexAccountSidebarAction,
+    WorkbenchError,
 };
 
-use crate::{connections::ConnectionIpcState, flavor::PortalPresentation};
+use crate::{
+    connections::ConnectionIpcState,
+    flavor::{
+        CodexBalanceCurrency, CodexBalanceResponseFormat, CodexNewApiBalanceScope, PortalAction,
+        PortalHostPlacement, PortalPresentation,
+    },
+    portal::{account_website, PortalClient},
+};
 
 pub(crate) fn installation_assets() -> Option<AccountSidebarAssets<'static>> {
     #[cfg(all(windows, cca_codex_account_sidebar))]
@@ -43,32 +52,106 @@ pub(crate) fn installation_policy(
     let Some(assets) = installation_assets() else {
         return Ok(None);
     };
-    if flavor.flavor_id.eq_ignore_ascii_case("community")
-        || !flavor.client_portal.as_ref().is_some_and(|portal| {
-            portal.codex_in_process_sidebar
-                && portal.clients.codex
-                && portal.presentations.codex == Some(PortalPresentation::Sidebar)
-        })
-    {
+    if flavor.flavor_id.eq_ignore_ascii_case("community") {
         return Ok(None);
     }
+    let Some(portal) = flavor.client_portal.as_ref().filter(|portal| {
+        portal.codex_in_process_sidebar
+            && portal.clients.codex
+            && portal.presentations.codex == Some(PortalPresentation::Sidebar)
+    }) else {
+        return Ok(None);
+    };
     let policy = &connections.account.policy;
-    let balance = policy
-        .balance
-        .as_ref()
-        .ok_or_else(|| WorkbenchError::precondition("此发行版缺少 Codex 余额核验策略。"))?;
     let validation = policy
         .validation
         .as_ref()
         .ok_or_else(|| WorkbenchError::precondition("此发行版缺少 Codex 密钥核验策略。"))?;
     let endpoints = flavor.endpoint_policy();
-    endpoints.validated_endpoint(&balance.endpoint.url)?;
-    let sidebar = AccountSidebarPolicy::configured(
-        &balance.endpoint.url,
-        &validation.url,
-        balance.endpoint.cooldown_secs,
-        validation.cooldown_secs,
-    )?;
+    endpoints.validated_endpoint(&validation.url)?;
+    let sidebar = if let Some(balance) = &policy.codex_in_process_balance {
+        let approved = url::Url::parse(&balance.endpoint.url).is_ok_and(|target| {
+            target
+                .host_str()
+                .is_some_and(|host| portal.allowed_portal_hosts.iter().any(|name| name == host))
+        });
+        if !approved {
+            return Err(WorkbenchError::precondition(
+                "此发行版未授权 Codex 余额端点。",
+            ));
+        }
+        let format = match balance.format {
+            CodexBalanceResponseFormat::ReportedBalance => {
+                AccountSidebarBalanceFormat::ReportedBalance
+            }
+            CodexBalanceResponseFormat::UsdKeyBudget => AccountSidebarBalanceFormat::UsdKeyBudget,
+            CodexBalanceResponseFormat::UsdKeyLimit => AccountSidebarBalanceFormat::UsdKeyLimit,
+            CodexBalanceResponseFormat::Sub2ApiUsage => AccountSidebarBalanceFormat::Sub2ApiUsage,
+            CodexBalanceResponseFormat::NewApiTokenUsage {
+                scope,
+                currency,
+                quota_units_per_currency_unit,
+            } => AccountSidebarBalanceFormat::NewApiTokenUsage {
+                scope: match scope {
+                    CodexNewApiBalanceScope::KeyBudget => {
+                        AccountSidebarNewApiBalanceScope::KeyBudget
+                    }
+                    CodexNewApiBalanceScope::Wallet => AccountSidebarNewApiBalanceScope::Wallet,
+                },
+                currency: match currency {
+                    CodexBalanceCurrency::Cny => AccountSidebarBalanceCurrency::Cny,
+                    CodexBalanceCurrency::Usd => AccountSidebarBalanceCurrency::Usd,
+                },
+                quota_units_per_currency_unit,
+            },
+        };
+        AccountSidebarPolicy::configured_balance(
+            &balance.endpoint.url,
+            &validation.url,
+            balance.endpoint.cooldown_secs,
+            validation.cooldown_secs,
+            format,
+            balance.allow_model_key_on_balance_origin,
+        )?
+    } else if let Some(balance) = &policy.balance {
+        AccountSidebarPolicy::configured(
+            &balance.endpoint.url,
+            &validation.url,
+            balance.endpoint.cooldown_secs,
+            validation.cooldown_secs,
+        )?
+    } else {
+        AccountSidebarPolicy::validation_only(&validation.url, validation.cooldown_secs)?
+    };
+    let web_actions = portal
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            PortalAction::OpenUrl { id, label, url } => {
+                Some((id.as_str(), label.as_str(), url.as_str()))
+            }
+            PortalAction::ManagerDeepLink { .. } => None,
+        })
+        .chain(
+            policy
+                .homepage
+                .iter()
+                .map(|home| ("homepage", home.label.as_str(), home.url.as_str())),
+        )
+        .collect::<Vec<_>>();
+    for (_, _, url) in &web_actions {
+        account_website(flavor, PortalClient::Codex, url)
+            .map_err(|_| WorkbenchError::precondition("此发行版未授权 Codex 网页入口。"))?;
+    }
+    let sidebar = sidebar.with_web_actions(web_actions)?;
+    let sidebar = if portal
+        .requested_host_placements
+        .contains(&PortalHostPlacement::CodexNativeMenu)
+    {
+        sidebar.with_windows_menu()
+    } else {
+        sidebar
+    };
     Ok(Some(if assets.route_switch.is_some() {
         sidebar.with_route_switch(
             &flavor.flavor_id,

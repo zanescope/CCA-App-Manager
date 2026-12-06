@@ -11,6 +11,48 @@ fn compile(source: Option<&[u8]>) -> Result<flavor_schema::BuildFlavor, &'static
     flavor_config::compile(source, None, |_| Err("fixture has no image"))
         .map(|compiled| compiled.public)
 }
+
+#[test]
+fn installers_register_the_runtime_protocol_only_for_supported_portal_builds() {
+    use std::process::Command;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("../scripts/check-portal-bundle.mjs");
+    let fixture = root.join("tests/fixtures/portal-locked.json");
+    let tmp = tempfile::tempdir().unwrap();
+    let ide_only = tmp.path().join("ide-only.json");
+    let mut source: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&fixture).unwrap()).unwrap();
+    source["clientPortal"]["clients"]["codex"]["enabled"] = false.into();
+    source["clientPortal"]["clients"]["claude"]["enabled"] = false.into();
+    std::fs::write(&ide_only, serde_json::to_vec(&source).unwrap()).unwrap();
+
+    for (platform, mode, flavor, expected) in [
+        ("windows", "default", None, true),
+        ("windows", "portal", None, false),
+        ("windows", "default", Some(&fixture), false),
+        ("windows", "portal", Some(&fixture), true),
+        ("linux", "portal", Some(&fixture), true),
+        ("darwin", "portal", Some(&fixture), false),
+        ("windows", "portal", Some(&ide_only), false),
+        ("windows", "default", Some(&ide_only), true),
+    ] {
+        let mut command = Command::new("node");
+        command
+            .arg(&script)
+            .arg(mode)
+            .env("TAURI_ENV_PLATFORM", platform);
+        command.env_remove("CCA_FLAVOR_CONFIG");
+        if let Some(path) = flavor {
+            command.env("CCA_FLAVOR_CONFIG", path);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            expected,
+            "{platform} {mode} {flavor:?}"
+        );
+    }
+}
 use serde_json::{json, Value};
 
 fn locked_source() -> Value {

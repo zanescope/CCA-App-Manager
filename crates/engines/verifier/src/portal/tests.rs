@@ -87,6 +87,81 @@ async fn redirects_never_receive_credentials_and_non_success_does_not_read_error
 }
 
 #[tokio::test]
+async fn key_rejection_requires_a_complete_typed_credential_error() {
+    for (status, body, expected) in [
+        (
+            401,
+            r#"{"error":{"code":"invalid_api_key"}}"#,
+            PortalProbeResult::AuthRejected,
+        ),
+        (
+            401,
+            r#"{"code":"INVALID_API_KEY"}"#,
+            PortalProbeResult::AuthRejected,
+        ),
+        (
+            401,
+            r#"{"code":"API_KEY_DISABLED"}"#,
+            PortalProbeResult::AuthRejected,
+        ),
+        (
+            403,
+            r#"{"code":"API_KEY_EXPIRED"}"#,
+            PortalProbeResult::AuthRejected,
+        ),
+        (
+            401,
+            r#"{"error":{"message":"invalid token or exhausted quota"}}"#,
+            PortalProbeResult::Unavailable,
+        ),
+        (
+            403,
+            r#"{"code":"INSUFFICIENT_BALANCE"}"#,
+            PortalProbeResult::Unavailable,
+        ),
+        (
+            403,
+            r#"{"code":"GROUP_DISABLED"}"#,
+            PortalProbeResult::Unavailable,
+        ),
+        (
+            429,
+            r#"{"code":"API_KEY_QUOTA_EXHAUSTED"}"#,
+            PortalProbeResult::Unavailable,
+        ),
+        (
+            401,
+            r#"{"code":403,"error":{"code":"invalid_api_key"}}"#,
+            PortalProbeResult::Unavailable,
+        ),
+        (
+            401,
+            r#"{"code":"INVALID_API_KEY","error":{"code":"insufficient_quota"}}"#,
+            PortalProbeResult::Unavailable,
+        ),
+        (
+            401,
+            "<html>single sign-on</html>",
+            PortalProbeResult::Unavailable,
+        ),
+    ] {
+        let response = json_response(body).replace("200 OK", &format!("{status} Fixture"));
+        assert_eq!(
+            request_fixture(response, PortalProbeKind::KeyValidation).await,
+            expected,
+            "{status} {body}"
+        );
+    }
+    let response = json_response(r#"{"error":{"code":"invalid_api_key"}}"#)
+        .replace("200 OK", "401 Fixture")
+        .replace("application/json", "text/html");
+    assert_eq!(
+        request_fixture(response, PortalProbeKind::KeyValidation).await,
+        PortalProbeResult::Unavailable
+    );
+}
+
+#[tokio::test]
 async fn even_a_redirect_to_a_valid_same_origin_balance_is_never_followed() {
     let (origin, pool, server) = tls_origin(vec![
         redirect("/unapproved-destination"),

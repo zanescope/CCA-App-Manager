@@ -1,0 +1,134 @@
+use secret_service::{
+    blocking::{Item, SecretService},
+    EncryptionType, Error,
+};
+use std::{collections::HashMap, path::Path};
+
+use super::{
+    bank::{NativeEntries, BLOCK_SIZE},
+    ConnectionError, SecretBytes,
+};
+
+const APPLICATION: &str = "org.cca-app-manager.connections";
+const CONTENT_TYPE: &str = "application/octet-stream";
+
+struct NativeStore<'a> {
+    service: &'a SecretService<'a>,
+    session_collection: Option<String>,
+}
+
+pub(super) fn with_store<T>(
+    action: impl FnOnce(&dyn NativeEntries) -> Result<T, ConnectionError>,
+) -> Result<T, ConnectionError> {
+    let service = SecretService::connect(EncryptionType::Dh).map_err(service_error)?;
+    let session_collection = match service.get_collection_by_alias("session") {
+        Ok(collection) => Some(collection.collection_path.as_str().to_owned()),
+        Err(Error::NoResult) => None,
+        Err(error) => return Err(service_error(error)),
+    };
+    action(&NativeStore {
+        service: &service,
+        session_collection,
+    })
+}
+
+fn service_error(error: Error) -> ConnectionError {
+    match error {
+        Error::Locked => locked(),
+        _ => ConnectionError::Vault("无法访问 Linux 系统凭据库。".into()),
+    }
+}
+
+fn locked() -> ConnectionError {
+    ConnectionError::Vault("Linux 系统凭据库已锁定，请解锁后重试。".into())
+}
+
+fn requires_persistent_collection() -> ConnectionError {
+    ConnectionError::Vault("Linux 系统凭据库需要一个默认的持久集合。".into())
+}
+
+fn attributes(key: &str) -> HashMap<&str, &str> {
+    HashMap::from([("application", APPLICATION), ("cca-connection-record", key)])
+}
+
+impl<'a> NativeStore<'a> {
+    fn is_session_path(&self, path: &str) -> bool {
+        self.session_collection
+            .as_deref()
+            .is_some_and(|session| Path::new(path).starts_with(session))
+    }
+
+    fn item(&self, key: &str) -> Result<Option<Item<'a>>, ConnectionError> {
+        // Keep existing items reachable if the user changes the default collection.
+        let mut found = self
+            .service
+            .search_items(attributes(key))
+            .map_err(service_error)?;
+        match (found.unlocked.len(), found.locked.len()) {
+            (0, 0) => Ok(None),
+            (0, 1) => Err(locked()),
+            (1, 0) => {
+                let item = found.unlocked.pop().expect("one matching item");
+                if self.is_session_path(item.item_path.as_str()) {
+                    return Err(requires_persistent_collection());
+                }
+                Ok(Some(item))
+            }
+            _ => Err(ConnectionError::Vault(
+                "Linux 系统凭据库中存在重复的连接条目。".into(),
+            )),
+        }
+    }
+}
+
+impl NativeEntries for NativeStore<'_> {
+    fn read(&self, key: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+        let Some(item) = self.item(key)? else {
+            return Ok(None);
+        };
+        let value = SecretBytes::new(item.get_secret().map_err(service_error)?);
+        if value.as_slice().len() > BLOCK_SIZE {
+            return Err(ConnectionError::Vault("凭据条目长度无效。".into()));
+        }
+        Ok(Some(value))
+    }
+
+    fn write(&self, key: &str, value: &[u8]) -> Result<(), ConnectionError> {
+        if value.len() > BLOCK_SIZE {
+            return Err(ConnectionError::Vault("凭据条目长度无效。".into()));
+        }
+        if let Some(item) = self.item(key)? {
+            return item.set_secret(value, CONTENT_TYPE).map_err(service_error);
+        }
+        let collection = self.service.get_default_collection().map_err(|error| {
+            if matches!(error, Error::NoResult) {
+                requires_persistent_collection()
+            } else {
+                service_error(error)
+            }
+        })?;
+        if self.is_session_path(collection.collection_path.as_str()) {
+            return Err(requires_persistent_collection());
+        }
+        if collection.is_locked().map_err(service_error)? {
+            return Err(locked());
+        }
+        collection
+            .create_item(
+                "CCA App Manager connections",
+                attributes(key),
+                value,
+                false,
+                CONTENT_TYPE,
+            )
+            .map(|_| ())
+            .map_err(service_error)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ConnectionError> {
+        if let Some(item) = self.item(key)? {
+            item.delete().map_err(service_error)?;
+        }
+        Ok(())
+    }
+}

@@ -137,9 +137,11 @@ pub fn preview_codex_account_sidebar(
 ) -> IpcResult<CodexAccountSidebarPreview> {
     let policy = installation_policy(&connections, action)?;
     let receipt = reviews.start(&asar_path, action)?;
-    let mut preview = state
-        .coordinator
-        .preview_codex_account_sidebar(&PathBuf::from(asar_path), action, policy.as_ref())?;
+    let mut preview = state.coordinator.preview_codex_account_sidebar(
+        &PathBuf::from(asar_path),
+        action,
+        policy.as_ref(),
+    )?;
     reviews.publish(&receipt, std::mem::take(&mut preview.confirmation))?;
     preview.confirmation = receipt;
     Ok(preview)
@@ -797,7 +799,7 @@ pub async fn activate_client_portal_action<R: tauri::Runtime>(
     }
     match portal::destination(&connections.flavor, client, &action_id)? {
         Destination::Website(url) => desktop.open_website(&url),
-        Destination::OfficialPreview(link) => {
+        Destination::SwitchPreview(link) => {
             connections.receive_connection_link(&link);
             crate::protocol_activation::wake_main(webview.app_handle());
             Ok(())
@@ -871,10 +873,11 @@ pub fn preview_connection_import(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<SwitchPreview> {
     let (client, receipt, selection) = connections.begin_import(&import_id, api_key)?;
-    let require_visible_host = matches!(
-        selection.selection(),
-        workbench::ConnectionSelection::Provider(..)
-    );
+    let require_visible_host = selection.is_portal_restore()
+        || matches!(
+            selection.selection(),
+            workbench::ConnectionSelection::Provider(..)
+        );
     finish_connection_preview(
         client,
         selection,
@@ -909,20 +912,22 @@ fn finish_connection_preview(
             &connections.flavor.endpoint_policy(),
             connections.vault.as_ref(),
         )
-        .map_err(public_error);
-    let mut preview = match result {
-        Ok(preview) if require_visible_host && preview.provider_host.is_none() => {
-            connections.preview_failed(&receipt);
-            return Err(
-                WorkbenchError::precondition("无法安全显示导入目标主机，请核对来源。").into(),
-            );
-        }
-        Ok(preview) => preview,
-        Err(error) => {
-            connections.preview_failed(&receipt);
-            return Err(error);
-        }
-    };
+        .map_err(public_error)
+        .and_then(|preview| {
+            if selection.is_portal_restore() && preview.from != ConnectionSlot::Official {
+                return Err(WorkbenchError::precondition(
+                    "此入口只适用于从官方订阅切回已保存的线路。",
+                )
+                .into());
+            }
+            if require_visible_host && preview.provider_host.is_none() {
+                return Err(
+                    WorkbenchError::precondition("无法安全显示导入目标主机，请核对来源。").into(),
+                );
+            }
+            Ok(preview)
+        });
+    let mut preview = result.inspect_err(|_| connections.preview_failed(&receipt))?;
     let digest = std::mem::replace(&mut preview.confirmation, receipt.clone());
     connections.finish(client, &receipt, selection, digest)?;
     Ok(preview)

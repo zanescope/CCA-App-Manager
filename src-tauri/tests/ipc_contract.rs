@@ -36,7 +36,10 @@ const LEGACY: &[(&str, &str)] = &[
     ("restore_asar_backup", "app asarPath"),
     ("prepare_codex_portable_copy", "sourceRoot destRoot?"),
     ("preview_codex_account_sidebar", "asarPath action"),
-    ("apply_codex_account_sidebar", "asarPath action confirmation"),
+    (
+        "apply_codex_account_sidebar",
+        "asarPath action confirmation",
+    ),
     (
         "localize_codex",
         "asarPath locale? forceLocaleOverride? patchConfigToml? overridePackDir?",

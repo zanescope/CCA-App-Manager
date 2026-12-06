@@ -4,7 +4,7 @@
   const homepage = document.getElementById('account-home');
   const openButton = document.getElementById('account-open');
   const focusButton = document.getElementById('account-focus');
-  const fallback = '可在管理器查看账户状态。';
+  const fallback = '可打开本机窗口查看账户状态。';
   const currency = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' });
   const heartbeatMs = 1000;
   const privacyLeaseMs = 3500;

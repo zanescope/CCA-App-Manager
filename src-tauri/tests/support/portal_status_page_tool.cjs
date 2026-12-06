@@ -11,18 +11,21 @@ const api = require(join(server, 'navigation.cjs'));
 const { createNavigation } = api;
 const status = { field: 'accountStatusUrl', action: 'account_status', name: 'open_codex_status_page', receipt: 'cca/statusPage' };
 const official = { field: 'officialPreviewUrl', action: 'switch_official', name: 'open_codex_official_preview', receipt: 'cca/officialPreview' };
+const saved = { field: 'savedProviderPreviewUrl', action: 'switch_saved_provider', name: 'open_codex_saved_provider_preview', receipt: 'cca/savedProviderPreview' };
+const targets = [status, official, saved];
 
-function route(spec, target, check, dispatch, platform = 'win32') {
-  return createNavigation(spec, check, dispatch, platform).find(r => r.tool.name === target.name);
+function route(spec, target, dispatch, platform = 'win32') {
+  return createNavigation(spec, dispatch, platform).find(r => r.tool.name === target.name);
 }
 
 async function fixedRoute(target) {
-  const other = target === status ? official : status;
+  const others = targets.filter(candidate => candidate !== target);
   const url = catalog[target.field];
   assert.ok(url.endsWith('&app=codex&action=' + target.action));
   for (const invalid of [
-    url.replace('app=codex', 'app=claude'), url.replace(target.action, other.action),
-    url + '&extra=1', url + '\n', url.replace('cca://', 'https://'),
+    url.replace('app=codex', 'app=claude'), ...others.map(other => url.replace(target.action, other.action)),
+    url + '&extra=1', url + '\n', url.replace('cca-portal://', 'https://'),
+    url.replace('cca-portal://', 'cca://'), url.replace('portal?', 'switch-mode?'),
     url.replace('portal=', 'portal=other'), url.replace('flavor=', 'flavor=x%26'),
     url.replace('flavor=', 'flavor=other'), null,
   ]) {
@@ -33,56 +36,47 @@ async function fixedRoute(target) {
   }
   const bridgeId = 'cca-portal-' + createHash('sha256').update('Community\0a').digest('hex').slice(0, 24);
   assert.equal(route({ ...catalog, bridgeId, name: bridgeId + '-sidebar',
-    [target.field]: 'cca://portal?flavor=Community&portal=a&app=codex&action=' + target.action }, target), undefined);
-  assert.equal(route(catalog, target, null, null, 'unknown'), undefined);
+    [target.field]: 'cca-portal://portal?flavor=Community&portal=a&app=codex&action=' + target.action }, target), undefined);
+  assert.equal(route(catalog, target, null, 'unknown'), undefined);
   for (const platform of ['darwin', 'linux']) {
     const calls = [];
-    const local = route(catalog, target, async () => true, (...args) => calls.push(args), platform);
-    if (target === official) {
+    const local = route(catalog, target, (...args) => calls.push(args), platform);
+    if (target !== status) {
       assert.equal(await local.open(), 'dispatched');
       assert.deepEqual(calls, [[url, platform]]);
     } else assert.equal(local, undefined);
   }
 
   // A partially configured portal exposes exactly the one permitted route.
-  assert.deepEqual(createNavigation({ ...catalog, [other.field]: null }, null, null, 'win32')
+  const single = { ...catalog };
+  for (const other of others) delete single[other.field];
+  assert.deepEqual(createNavigation(single, null, 'win32')
     .map(r => r.tool.name), [target.name]);
-  let finishPairing;
-  const authenticated = new Promise(resolvePairing => { finishPairing = resolvePairing; });
+  let finishLaunch;
+  const launched = new Promise(resolveLaunch => { finishLaunch = resolveLaunch; });
   const called = [];
-  const page = route(catalog, target, async id => { called.push(id); await authenticated; return true; },
-    async fixed => { called.push(fixed); });
+  const page = route(catalog, target, async fixed => { called.push(fixed); await launched; });
   const first = page.open();
   assert.equal(await page.open(), 'busy');
-  assert.deepEqual(called, [catalog.bridgeId]);
-  finishPairing();
+  assert.deepEqual(called, [url]);
+  finishLaunch();
   assert.equal(await first, 'dispatched');
   assert.equal(await page.open(), 'busy');
-  assert.deepEqual(called, [catalog.bridgeId, url]);
-  for (const check of [async () => false, async () => { throw Error('private filesystem message'); }]) {
-    let dispatchCount = 0;
-    assert.equal(await route(catalog, target, check, () => { dispatchCount++; }).open(), 'unavailable');
-    assert.equal(dispatchCount, 0);
-  }
-  let paired = 0;
-  const failure = route(catalog, target, () => { paired++; return true; }, () => { throw Error('private shell error'); });
+  assert.deepEqual(called, [url]);
+  const attempted = [];
+  const failure = route(catalog, target, fixed => { attempted.push(fixed); throw Error('missing handler'); });
   assert.equal(await failure.open(), 'unavailable');
   assert.equal(await failure.open(), 'unavailable');
-  assert.equal(paired, 2);
+  assert.deepEqual(attempted, [url, url]); // Old cca: handlers are never tried.
 }
 
 function instrumentedServer(target) {
-  let checks = 0, dispatches = 0;
-  api.createNavigation = spec => createNavigation(spec, async id => {
-    assert.equal(id, catalog.bridgeId);
-    checks++;
-    return true;
-  }, async fixed => {
+  let dispatches = 0;
+  api.createNavigation = spec => createNavigation(spec, async fixed => {
     assert.equal(fixed, catalog[target.field]);
     dispatches++;
   }, 'win32');
   process.once('beforeExit', () => {
-    assert.equal(checks, 1);
     assert.equal(dispatches, 1);
   });
   require(join(server, 'stdio.cjs'));
@@ -100,9 +94,10 @@ function stdio(target) {
   const preinit = frame('tools/call', { name, arguments: {} });
   const list = frame('tools/list', { _meta: meta });
   const invalid = [{ url: catalog[target.field] }, { command: 'open' }, { client: 'claude' }, { intent: 'refresh' },
+    { apiKey: 'fixture-key' }, { baseUrl: 'https://unconfigured.invalid' }, { model: 'fixture' },
     { action: 'confirm' }, { confirmation: 'fixture-ticket' }, false, null, [], '']
     .map(args => frame('tools/call', { name, arguments: args, _meta: meta }));
-  const rejected = ['switch_official', 'confirm_connection_switch', 'discard_connection_import']
+  const rejected = ['switch_official', 'switch_saved_provider', 'confirm_connection_switch', 'discard_connection_import']
     .map(name => frame('tools/call', { name, arguments: {}, _meta: meta }));
   const first = frame('tools/call', { name, _meta: meta });
   const second = frame('tools/call', { name, arguments: {}, _meta: meta });
@@ -129,21 +124,68 @@ function stdio(target) {
   assert.equal(responses.get(second).result.isError, true);
 }
 
-// Pair over the production authenticated pipe. Only the final OS operation is replaced.
+// Account projection still uses the real authenticated pipe. Navigation records
+// only the OS dispatch in the isolated fixture, independent of that pipe.
 function signedPipeServer(receipt) {
-  api.createNavigation = (spec, hasLiveManager) => createNavigation(spec, hasLiveManager, async url => {
-    assert.ok(url === catalog.accountStatusUrl || url === catalog.officialPreviewUrl);
-    appendFileSync(receipt, url === catalog.accountStatusUrl ? 'dispatched\n' : 'preview\n');
-  }, 'win32');
+  api.createNavigation = spec => createNavigation(spec, async url => {
+    const marker = new Map([[catalog.accountStatusUrl, 'dispatched\n'], [catalog.officialPreviewUrl, 'preview\n'],
+      [catalog.savedProviderPreviewUrl, 'saved-preview\n']]).get(url);
+    assert.ok(marker);
+    appendFileSync(receipt, marker);
+  });
   require(join(server, 'stdio.cjs'));
 }
 
+async function windowsShellDispatch() {
+  // Exercise the actual command builder. Only the OS call is replaced; the
+  // test must never open a host window or inspect its installed associations.
+  const childProcess = require('node:child_process');
+  const oldExecFile = childProcess.execFile;
+  const originalRoot = process.env.SystemRoot;
+  const shellCalls = [];
+  let installed = false;
+  process.env.SystemRoot = 'C:\\Windows';
+  childProcess.execFile = (program, args, options, callback) => {
+    shellCalls.push({ program, args, options });
+    callback(installed ? null : Error('No registered handler'));
+  };
+  const modulePath = require.resolve(join(server, 'navigation.cjs'));
+  delete require.cache[modulePath];
+  try {
+    const routes = require(modulePath).createNavigation(catalog, undefined, 'win32');
+    for (const [index, target] of targets.entries()) {
+      const page = routes.find(route => route.tool.name === target.name);
+      installed = false;
+      assert.equal(await page.open(), 'unavailable');
+      installed = true;
+      assert.equal(await page.open(), 'dispatched');
+      assert.equal(shellCalls.length, (index + 1) * 2);
+      for (const { program, args, options } of shellCalls.slice(-2)) {
+        assert.equal(program, join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'));
+        assert.deepEqual(args.slice(0, -1), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']);
+        const script = args.at(-1);
+        assert.match(script, /OpenSubKey\('cca-portal'\)/);
+        assert.match(script, /GetValue\('URL Protocol'\)\) \{ exit 1 \}/);
+        assert.match(script, /Start-Process -FilePath \$env:CCA_PORTAL_URI -ErrorAction Stop$/);
+        assert.ok(!script.includes(catalog[target.field]));
+        assert.equal(options.env.CCA_PORTAL_URI, catalog[target.field]);
+        assert.equal(options.windowsHide, true);
+      }
+    }
+  } finally {
+    childProcess.execFile = oldExecFile;
+    if (originalRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = originalRoot;
+  }
+}
+
 async function run() {
-  for (const target of [status, official]) {
+  for (const target of targets) {
     await fixedRoute(target);
     stdio(target);
   }
+  await windowsShellDispatch();
 }
 if (process.argv[3] === 'signed-pipe-stdio') signedPipeServer(process.argv[4]);
-else if (process.argv[3] === 'instrumented-stdio') instrumentedServer(process.argv[4] === official.name ? official : status);
+else if (process.argv[3] === 'instrumented-stdio') instrumentedServer(targets.find(t => t.name === process.argv[4]));
 else run().catch(err => { console.error(err); process.exitCode = 1; });

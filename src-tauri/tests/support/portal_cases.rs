@@ -75,7 +75,8 @@ fn portal_click_and_exported_link_require_new_explicit_consent_before_restoring_
     let link =
         "cca://portal?flavor=test-distribution&portal=account&app=codex&action=switch_official";
     #[cfg(cca_client_portal)]
-    let exported = exported_sidebar_link(&f, &view, "codex", "switch_official");
+    let exported =
+        legacy_equivalent_of_exported_sidebar_link(&f, &view, "codex", "switch_official");
     #[cfg(cca_client_portal)]
     let link = {
         assert_eq!(exported, link);
@@ -130,7 +131,8 @@ fn claude_shortcut_selects_desktop_and_leaves_other_slots_untouched() {
     let link =
         "cca://portal?flavor=test-distribution&portal=account&app=claude&action=switch_official";
     #[cfg(cca_client_portal)]
-    let exported = exported_sidebar_link(&f, &view, "claude", "switch_official");
+    let exported =
+        legacy_equivalent_of_exported_sidebar_link(&f, &view, "claude", "switch_official");
     #[cfg(cca_client_portal)]
     let link = {
         assert_eq!(exported, link);
@@ -322,13 +324,19 @@ fn verify_antigravity_plugin_install(account_panel_only: bool) {
         portal.clients.codex = false;
         portal.clients.claude = false;
         portal.actions.clear();
+        portal.antigravity_app_oauth = Some(cca_app_manager_lib::flavor::AntigravityAppOAuth {
+            client_id: "fixture-registered-connector".into(),
+        });
     }
     let (_app, view) = f.with_flavor(flavor.clone());
-    let request = json!({"path":f.root.join("injected"), "url":"https://outside.invalid/mcp"});
+    let request = json!({
+        "path":f.root.join("injected"), "url":"https://outside.invalid/mcp",
+        "oauth":{"clientId":"injected-registration"}
+    });
     let plugins = f.home.join(".gemini/config/plugins");
     assert!(!plugins.exists());
     let result = invoke(&view, "install_antigravity_app_plugin", request);
-    if cfg!(all(windows, cca_client_portal)) {
+    if cfg!(all(any(windows, target_os = "linux"), cca_client_portal)) {
         assert_eq!(result.unwrap(), "installed");
         let mut entries = fs::read_dir(&plugins).unwrap();
         let installed = entries.next().unwrap().unwrap().path();
@@ -358,6 +366,18 @@ fn verify_antigravity_plugin_install(account_panel_only: bool) {
                 fs::read(exported.join(name)).unwrap(),
                 "{name}"
             );
+        }
+        let config: Value =
+            serde_json::from_slice(&fs::read(installed.join("mcp_config.json")).unwrap()).unwrap();
+        let account = &config["mcpServers"]["account"];
+        assert_eq!(account["serverUrl"], "https://account.example.org/mcp");
+        if account_panel_only {
+            assert_eq!(
+                account["oauth"],
+                json!({"clientId":"fixture-registered-connector"})
+            );
+        } else {
+            assert!(account.get("oauth").is_none());
         }
         assert_eq!(installed.join("skills").exists(), !account_panel_only);
         let manifest = installed.join("plugin.json");
@@ -404,7 +424,7 @@ fn verify_antigravity_plugin_install(account_panel_only: bool) {
 }
 
 #[cfg(cca_client_portal)]
-fn exported_sidebar_link(
+fn legacy_equivalent_of_exported_sidebar_link(
     f: &Fixture,
     view: &tauri::WebviewWindow<MockRuntime>,
     client: &str,
@@ -441,12 +461,13 @@ fn exported_sidebar_link(
                 rest.split_once('"')
                     .map(|(link, _)| link.replace("&amp;", "&"))
             })
-            .find(|link| link.starts_with("cca://portal?") && link.ends_with(&action_suffix))
+            .find(|link| link.starts_with("cca-portal://portal?") && link.ends_with(&action_suffix))
     };
-    if client == "codex" {
+    let exported = if client == "codex" {
         let (button, route_field) = match action {
             "account_status" => ("account-open", "accountStatusUrl"),
             "switch_official" => ("official-preview", "officialPreviewUrl"),
+            "switch_saved_provider" => ("saved-provider-preview", "savedProviderPreviewUrl"),
             _ => panic!("Unexpected local sidebar action {action}"),
         };
         assert!(html.contains(&format!("id=\"{button}\"")));
@@ -458,9 +479,224 @@ fn exported_sidebar_link(
         if action == "account_status" {
             assert_eq!(find_link("data-manager=\"").as_deref(), Some(fixed_route));
         }
-        return fixed_route.to_owned();
+        fixed_route.to_owned()
+    } else {
+        find_link("data-url=\"").expect("exported sidebar action")
+    };
+    let flavor =
+        serde_json::from_value(invoke(view, "get_build_flavor", json!({})).unwrap()).unwrap();
+    assert!(cca_app_manager_lib::local_portal::LocalPortal::from_uri(&exported, &flavor).is_some());
+    // These tests exercise the full manager's historical Tab 3 contract. Its
+    // links bind the same action but are delivered to the original scheme.
+    format!("cca:{}", exported.strip_prefix("cca-portal:").unwrap())
+}
+
+#[cfg(cca_client_portal)]
+fn saved_provider_fixture() -> BuildFlavor {
+    let mut flavor = locked_fixture();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    portal.clients.claude = true;
+    portal
+        .actions
+        .push(cca_app_manager_lib::flavor::PortalAction::ManagerDeepLink {
+            id: "switch_saved_provider".into(),
+            label: "Restore saved provider".into(),
+        });
+    flavor
+}
+
+#[cfg(cca_client_portal)]
+#[test]
+fn exported_saved_provider_shortcut_restores_codex_only_after_confirming_the_current_preview() {
+    use super::connection_import_cases::{import_preview, receive};
+    let f = Fixture::new();
+    let (app, view) = f.with_flavor(saved_provider_fixture());
+    let link =
+        legacy_equivalent_of_exported_sidebar_link(&f, &view, "codex", "switch_saved_provider");
+    let link = link.replacen('?', "/?", 1); // Windows protocol dispatch may add a root slash.
+    let history = f.home.join("sessions/rollout-portal.jsonl");
+    fs::create_dir(history.parent().unwrap()).unwrap();
+    let original = concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"portal\",\"model_provider\":\"openai\"}}\r\n",
+        "{\"type\":\"response_item\",\"payload\":\"preserve this chat\"}\r\n",
+    );
+    fs::write(&history, original).unwrap();
+    let files = || {
+        [
+            fs::read(f.home.join("config.toml")).unwrap(),
+            fs::read(f.home.join("auth.json")).unwrap(),
+            fs::read(&history).unwrap(),
+        ]
+    };
+    let official_files = files();
+    let missing = receive(&app, &view, &link);
+    assert!(import_preview(&view, &missing, None).is_err());
+    assert_eq!(files(), official_files);
+    assert!(f.memory.values.lock().unwrap().is_empty());
+
+    let initial = preview(&view, selection("gateway.fixture.test"));
+    assert_eq!(confirm(&view, &initial).unwrap(), "Provider");
+    let provider_files = files();
+    assert_eq!(
+        provider_files[2],
+        original.replace("openai", "cca_managed").as_bytes()
+    );
+    let already_active = receive(&app, &view, &link);
+    assert!(import_preview(&view, &already_active, None).is_err());
+    assert_eq!(files(), provider_files);
+    let official = preview(&view, json!({"kind":"official"}));
+    assert_eq!(confirm(&view, &official).unwrap(), "Official");
+    assert_eq!(files(), official_files);
+    let stored = f.memory.values.lock().unwrap().clone();
+
+    invoke(
+        &view,
+        "activate_client_portal_action",
+        json!({
+            "client":"codex", "actionId":"switch_saved_provider"
+        }),
+    )
+    .unwrap();
+    let draft = invoke(&view, "get_pending_connection_import", json!({})).unwrap();
+    assert_eq!(draft["kind"], "savedProvider");
+    assert_eq!(draft["previewOnOpen"], true);
+    let cancelled = import_preview(&view, &draft, None).unwrap();
+    assert_eq!(
+        invoke(
+            &view,
+            "discard_connection_import",
+            json!({"importId": draft["id"]})
+        )
+        .unwrap(),
+        true
+    );
+    assert!(confirm(&view, &cancelled).is_err());
+    let superseded = receive(&app, &view, &link);
+    let stale = import_preview(&view, &superseded, None).unwrap();
+    let current = receive(&app, &view, &link);
+    assert!(confirm(&view, &stale).is_err());
+    assert!(invoke(
+        &view,
+        "confirm_connection_switch",
+        json!({
+            "client":"codex", "confirmation":current["id"]
+        })
+    )
+    .is_err());
+    let receipt = import_preview(&view, &current, None).unwrap();
+    assert_eq!(receipt["from"], "Official");
+    assert_eq!(receipt["to"], "Provider");
+    assert_eq!(receipt["providerHost"], "gateway.fixture.test");
+    assert_eq!(files(), official_files);
+    assert_eq!(*f.memory.values.lock().unwrap(), stored);
+    assert_eq!(confirm(&view, &receipt).unwrap(), "Provider");
+    assert!(confirm(&view, &receipt).is_err());
+    assert_eq!(files(), provider_files);
+    clean_logs(&view);
+}
+
+#[cfg(cca_client_portal)]
+#[test]
+fn exported_saved_provider_links_are_client_bound_opt_in_and_recheck_the_receiving_policy() {
+    use super::connection_import_cases::{import_preview, receive};
+    let f = Fixture::new();
+    let mut flavor = saved_provider_fixture();
+    let (app, view) = f.with_flavor(flavor.clone());
+    let codex =
+        legacy_equivalent_of_exported_sidebar_link(&f, &view, "codex", "switch_saved_provider");
+    let claude =
+        legacy_equivalent_of_exported_sidebar_link(&f, &view, "claude", "switch_saved_provider");
+    let draft = receive(&app, &view, &claude);
+    assert_eq!(draft["client"], "claude-desktop");
+    assert_eq!(draft["kind"], "savedProvider");
+    assert_eq!(draft["previewOnOpen"], true);
+    for invalid in [
+        codex.replace("app=codex", "app=antigravity"),
+        codex.replace("portal=account", "portal=other"),
+        codex.replace("test-distribution", "other-distribution"),
+        format!("{claude}&confirm=true"),
+    ] {
+        assert_eq!(receive(&app, &view, &invalid)["kind"], "rejected");
     }
-    find_link("data-url=\"").expect("exported sidebar action")
+    let provider = preview(&view, selection("gateway.fixture.test"));
+    assert_eq!(confirm(&view, &provider).unwrap(), "Provider");
+    let official = preview(&view, json!({"kind":"official"}));
+    assert_eq!(confirm(&view, &official).unwrap(), "Official");
+    let stored = f.memory.values.lock().unwrap().clone();
+    drop(view);
+    drop(app);
+
+    // Same distribution and portal IDs, but the saved endpoint is no longer authorized.
+    flavor.presets.clear();
+    flavor.allowed_endpoint_hosts = vec!["new-gateway.fixture.test".into()];
+    let (app, view) = f.with_flavor(flavor);
+    let denied = receive(&app, &view, &codex);
+    assert_eq!(denied["kind"], "savedProvider");
+    assert!(import_preview(&view, &denied, None).is_err());
+    let (old_app, old_view) = f.with_flavor(locked_fixture());
+    assert_eq!(receive(&old_app, &old_view, &codex)["kind"], "rejected");
+    assert!(invoke(
+        &old_view,
+        "activate_client_portal_action",
+        json!({
+            "client":"codex", "actionId":"switch_saved_provider"
+        })
+    )
+    .is_err());
+    assert_eq!(
+        fs::read(f.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+    assert_eq!(*f.memory.values.lock().unwrap(), stored);
+    assert!(f.opened.lock().unwrap().is_empty());
+}
+
+#[cfg(cca_client_portal)]
+#[test]
+fn portal_saved_provider_requires_a_displayable_host_before_issuing_a_receipt() {
+    use super::connection_import_cases::{import_preview, receive};
+    let f = Fixture::new();
+    let (app, view) = f.with_flavor(saved_provider_fixture());
+    let mut route = selection("gateway.fixture.test");
+    // A previously saved credential can overlap an otherwise permitted host label.
+    route["apiKey"] = json!("GATEWAY.FIXTURE");
+    let initial = preview(&view, route);
+    assert!(initial["providerHost"].is_null());
+    assert_eq!(confirm(&view, &initial).unwrap(), "Provider");
+    let official = preview(&view, json!({"kind":"official"}));
+    assert_eq!(confirm(&view, &official).unwrap(), "Official");
+    let stored = f.memory.values.lock().unwrap().clone();
+
+    let link =
+        legacy_equivalent_of_exported_sidebar_link(&f, &view, "codex", "switch_saved_provider");
+    let draft = receive(&app, &view, &link);
+    let error = import_preview(&view, &draft, None).unwrap_err();
+    assert_eq!(error["code"], "precondition_failed");
+    assert!(!error.to_string().to_lowercase().contains("gateway.fixture"));
+    assert!(error.get("confirmation").is_none());
+    assert!(invoke(
+        &view,
+        "confirm_connection_switch",
+        json!({
+            "client":"codex", "confirmation":draft["id"]
+        })
+    )
+    .is_err());
+    assert_eq!(
+        fs::read(f.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+    assert_eq!(*f.memory.values.lock().unwrap(), stored);
+
+    let local = preview(&view, json!({"kind":"savedProvider"}));
+    assert!(local["providerHost"].is_null());
+    let generic = receive(&app, &view, "cca://switch-mode?app=codex&mode=provider");
+    assert!(generic.get("previewOnOpen").is_none());
+    let generic_preview = import_preview(&view, &generic, None).unwrap();
+    assert!(generic_preview["providerHost"].is_null());
+    assert_eq!(confirm(&view, &generic_preview).unwrap(), "Provider");
 }
 
 #[cfg(cca_client_portal)]
@@ -583,7 +819,8 @@ fn exported_account_links_open_only_the_enabled_clients_read_only_view() {
     let receiver = app.state::<ConnectionIpcState>();
     let pending = || invoke(&view, "get_pending_connection_import", json!({})).unwrap();
     for (client, wire) in [("codex", "codex"), ("claude", "claude-desktop")] {
-        let link = exported_sidebar_link(&fixture, &view, client, "account_status");
+        let link =
+            legacy_equivalent_of_exported_sidebar_link(&fixture, &view, client, "account_status");
         assert!(receiver.receive_connection_link(&link));
         let request = pending();
         assert_eq!(request["kind"], "portalStatus");

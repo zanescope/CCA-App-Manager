@@ -10,12 +10,27 @@ pub enum AntigravityAppPluginInstallResult {
     AlreadyExists,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::{fs, OperationCoordinator, OperationPhase, Path, WorkbenchError};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use crate::ErrorCode;
 #[cfg(windows)]
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
+#[cfg(any(windows, target_os = "linux"))]
+use std::io::Read;
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(any(windows, target_os = "linux"))]
+fn validate_package_name(name: &str) -> Result<(), WorkbenchError> {
+    if !name.strip_prefix("cca-portal-").is_some_and(|id| {
+        id.len() == 24 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(WorkbenchError::precondition("插件标识无效。"));
+    }
+    Ok(())
+}
 
 #[cfg(windows)]
 fn real_directory(path: &Path) -> Result<bool, WorkbenchError> {
@@ -59,6 +74,16 @@ fn manifest_name(path: &Path) -> Option<String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    read_manifest_name(file)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn read_manifest_name(file: fs::File) -> Option<String> {
     #[derive(Deserialize)]
     struct Manifest {
         name: String,
@@ -66,11 +91,6 @@ fn manifest_name(path: &Path) -> Option<String> {
 
     // The built-in manifests are small. Bound inspection of other installed packages.
     const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file()
         || fs_guard::metadata_is_link(&metadata)
@@ -124,11 +144,7 @@ impl OperationCoordinator {
     ) -> Result<AntigravityAppPluginInstallResult, WorkbenchError> {
         use AntigravityAppPluginInstallResult::{AlreadyExists, Installed};
 
-        if !name.strip_prefix("cca-portal-").is_some_and(|id| {
-            id.len() == 24 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        }) {
-            return Err(WorkbenchError::precondition("插件标识无效。"));
-        }
+        validate_package_name(name)?;
         let home = tx_engine::checked_path(home)?;
         if !real_directory(&home)? {
             return Err(WorkbenchError::precondition("无法定位当前用户目录。"));
@@ -199,7 +215,7 @@ impl OperationCoordinator {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
     use crate::{audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot};
@@ -329,21 +345,30 @@ mod tests {
         let config = home.path().join(".gemini").join("config");
         fs::create_dir_all(&config).unwrap();
         let plugins = config.join("plugins");
-        let result = std::process::Command::new("cmd.exe")
-            .args(["/C", "mklink", "/J"])
-            .arg(&plugins)
-            .arg(outside.path())
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{:?}", result.stderr);
+        #[cfg(windows)]
+        {
+            let result = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&plugins)
+                .arg(outside.path())
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result.stderr);
+        }
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::symlink(outside.path(), &plugins).unwrap();
         let error = coordinator(home.path())
             .install_antigravity_app_plugin(home.path(), NAME, &package(NAME))
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsafePath);
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        #[cfg(windows)]
         fs::remove_dir(&plugins).unwrap();
+        #[cfg(target_os = "linux")]
+        fs::remove_file(&plugins).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn pinned_parent_cannot_be_renamed_during_publication() {
         let root = tempfile::tempdir().unwrap();

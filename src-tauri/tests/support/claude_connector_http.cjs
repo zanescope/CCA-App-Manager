@@ -26,6 +26,7 @@ async function main() {
   const rpc = (method, params = {}) => ({ jsonrpc: '2.0', id: 4, method, params });
   const modern = '2026-07-28';
   const meta = { 'io.modelcontextprotocol/protocolVersion': modern, 'io.modelcontextprotocol/clientCapabilities': {} };
+  const cachedCatalogMethods = new Set(['tools/list', 'resources/list', 'resources/read', 'resources/templates/list']);
   const modernPost = (method, params, headers = {}) => post(rpc(method, { _meta: meta, ...params }),
     { 'mcp-protocol-version': modern, 'mcp-method': method, ...headers });
   const encodedName = name => '=?base64?' + Buffer.from(name).toString('base64') + '?=';
@@ -42,19 +43,34 @@ async function main() {
         assert.equal(reply.status, 200);
         const data = await reply.json();
         assert.ok(data.result, JSON.stringify(data));
+        if (version === modern && cachedCatalogMethods.has(method)) {
+          assert.equal(data.result.ttlMs, 60_000);
+          assert.equal(data.result.cacheScope, 'public');
+        } else {
+          assert.equal(data.result.ttlMs, undefined);
+          assert.equal(data.result.cacheScope, undefined);
+        }
         return data.result;
       }
       const list = await ask('tools/list');
       assert.deepEqual(list.tools.map(t => t.name), ['open_portal']);
+      assert.equal((await ask('resources/list')).resources.length, 1);
+      assert.deepEqual((await ask('resources/templates/list')).resourceTemplates, []);
       const toolMeta = list.tools[0]._meta;
       assert.deepEqual(toolMeta['openai/ui'].entrypoints, [{ type: 'global' }]);
       assert.equal(toolMeta.ui.resourceUri, 'ui://cca-portal/catalog.html');
+      assert.equal(toolMeta['ui/resourceUri'], toolMeta.ui.resourceUri);
       assert.ok(toolMeta.ui.visibility === undefined || toolMeta.ui.visibility.includes('model'));
       await ask('tools/call', { name: 'open_portal', arguments: {} }, 'open_portal');
       const uri = 'ui://cca-portal/catalog.html';
       const entry = await ask('resources/read', { uri }, uri);
       assert.equal(entry.contents[0].uri, uri);
-      assert.match(entry.contents[0].text, /cca:\/\/portal/);
+      const portalButtons = [...entry.contents[0].text.matchAll(/data-url="([^"]+)"/g)]
+        .map(match => match[1].replaceAll('&amp;', '&'))
+        .filter(url => url.startsWith('cca'));
+      assert.deepEqual(portalButtons, [
+        'cca-portal://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official',
+      ]);
       assert.ok(!entry.contents[0].text.includes('private.invalid'));
     }
     assert.equal((await fetch(url)).status, 405);

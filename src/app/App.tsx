@@ -47,6 +47,7 @@ function Workbench() {
     return () => { document.title = previous; };
   }, [brandedTitle]);
   const [tab, setTab] = useState<TabKey>("localize");
+  const [focusCodexSetup, setFocusCodexSetup] = useState(false);
   const [verificationVisited, setVerificationVisited] = useState(false);
   const [portalEntry, setPortalEntry] = useState<{ id: string; client: PortalClient } | null>(null);
   const openConnections = useCallback(() => { setPortalEntry(null); setTab("connect"); }, []);
@@ -58,12 +59,13 @@ function Workbench() {
     }
   }, [portal]);
   const connectionImport = useConnectionImport(openConnections, flavor || flavorFailed ? openPortal : null);
-  function navigate(next: TabKey) {
+  function navigate(next: TabKey, focusCodex = false) {
     if (connectionImport.pending && (next !== "connect" || connectionImport.pending.kind === "portalStatus")) {
       connectionImport.dismiss(connectionImport.pending.id);
     }
     if (next !== "portal") setPortalEntry(null);
     if (next === "audit") setVerificationVisited(true);
+    setFocusCodexSetup(focusCodex);
     setTab(next);
   }
   const privacy = usePrivacyMode();
@@ -94,6 +96,7 @@ function Workbench() {
           scan={lifecycle.scan}
           privacyMode={privacyMode}
           actions={localization}
+          focusCodex={focusCodexSetup}
           handleCodexPortableClone={lifecycle.handleCodexPortableClone}
         />
       )}
@@ -103,7 +106,9 @@ function Workbench() {
         onApplied={() => { void audit.refreshAuditLogs(); }} />}
       {tab === "portal" && portal && portalClients.length > 0 && <ClientPortalPage key={portalEntry?.id}
         initialClient={portalEntry?.client} portal={portal} available={portalClients} privacyMode={privacyMode}
-        canInstallAntigravityApp={lifecycle.scan?.os === "windows"}
+        canInstallAntigravityApp={lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux"}
+        canConfigureCodexSidebar={portal.codexInProcessSidebar && lifecycle.scan?.os === "windows" && lifecycle.scan.arch === "x86_64"}
+        onConfigureCodexSidebar={() => navigate("localize", true)}
         onSwitchQueued={connectionImport.refreshPending} />}
       {verificationVisited && (
         <div hidden={tab !== "audit"} style={{ display: tab === "audit" ? "grid" : "none", gap: 14 }}>

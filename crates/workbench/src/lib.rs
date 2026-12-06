@@ -15,6 +15,7 @@ pub mod error;
 pub mod operation_guard;
 pub mod path_guard;
 mod privacy_mode;
+mod probe_cooldown;
 pub mod process_guard;
 pub mod queries;
 pub mod redaction;
@@ -23,7 +24,10 @@ pub mod signature_registry;
 pub mod verification;
 
 pub use adapter_antigravity::BrandTitleMode;
-pub use adapter_codex::account_portal::{AccountSidebarAssets, AccountSidebarPolicy};
+pub use adapter_codex::account_portal::{
+    AccountSidebarAssets, AccountSidebarBalanceCurrency, AccountSidebarBalanceFormat,
+    AccountSidebarNewApiBalanceScope, AccountSidebarPolicy,
+};
 pub use adapter_codex::{
     default_codex_config_path, default_codex_portable_dir, read_current_locale_override,
     CodexPortableCloneReport, CodexPortableLaunchSpec, I18nGateStatus,
@@ -37,6 +41,9 @@ pub use connections::{
     Client as ConnectionClient, ConnectionError, ConnectionStatus, EndpointPolicy, OfficialProfile,
     PortalProbeContext, PortalProbeCredential, ProviderProfile, SecretBytes,
     Selection as ConnectionSelection, Slot as ConnectionSlot, SwitchPreview,
+};
+pub use coordinator::{
+    AntigravityAppPluginInstallResult, CodexAccountSidebarAction, CodexAccountSidebarPreview,
 };
 pub use diagnostics::{
     collect_diagnostics, export_diagnostics_json, scrub_diagnostics_text, DiagnosticReport,
@@ -57,12 +64,10 @@ pub use operation_guard::{
     OperationStateTracker, QuitPolicy,
 };
 pub use privacy_mode::PrivacyMode;
+pub use probe_cooldown::PortalProbeCooldown;
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
 pub use tx_engine::{
     next_tx_id, sha256_hex, AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal,
-};
-pub use coordinator::{
-    AntigravityAppPluginInstallResult, CodexAccountSidebarAction, CodexAccountSidebarPreview,
 };
 pub use verifier::evidence::{VerificationEstimate, VerificationEvidence, VerificationSelection};
 pub use verifier::{probe_portal_account, ModelsCheckReport, PortalProbeKind, PortalProbeResult};

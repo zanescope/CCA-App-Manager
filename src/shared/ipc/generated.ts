@@ -6,6 +6,8 @@ export type ActiveOperationSnapshot = { busy: boolean, phase: OperationPhase, op
 
 export type AllAppsScanReport = { scannedAt: string, os: string, arch: string, codex: CodexInstallation, claude: ClaudeInstallation, antigravity: AntigravityInstallation, };
 
+export type AntigravityAppOAuth = { clientId: string, };
+
 export type AntigravityAppPluginInstallResult = "installed" | "already-exists";
 
 export type AntigravityInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, hasBackup: boolean, cacheDirsFound: number, notes: Array<string>, };
@@ -42,15 +44,17 @@ export type CancelOutcome = "accepted" | "past-boundary" | "not-active";
 
 export type CatalogAppKind = "desktop" | "cli";
 
+export type ClaudeAppOAuth = { clientId: string, scope?: string, authorizationServer?: Array<string>, };
+
 export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, hasBackup: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
 
-export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, antigravityAppMcpUrl: string | null, actions: Array<PortalAction>, };
+export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, claudeAppMcpUrl: string | null, claudeAppOAuth?: ClaudeAppOAuth, antigravityAppMcpUrl: string | null, antigravityAppOAuth?: AntigravityAppOAuth, actions: Array<PortalAction>, };
 
 export type CodexAccountSidebarAction = "install" | "remove";
 
-export type CodexAccountSidebarPreview = { action: CodexAccountSidebarAction, version: string, installRoot: string, providerOrigin: string | null, confirmation: string, };
+export type CodexAccountSidebarPreview = { action: CodexAccountSidebarAction, version: string, installRoot: string, providerOrigin: string | null, balanceOrigin: string | null, confirmation: string, };
 
 export type CodexArchiveInstallResult = { publish: DirPublishOutcome, installRoot: string, asarPath: string, exePath: string, detectedVersion: string, baselineStateAfterPublish: InstallBaselineState, relocalizeStatus: RelocalizeHandoffStatus, relocalizeDetail: string, localizeResult: CodexLocalizeResult | null, };
 
@@ -141,7 +145,7 @@ export type PendingTransactionSummary = { app: string, installRoot: string, txId
 
 export type PortalAccountMode = "official" | "direct" | "live" | "invalidKey";
 
-export type PortalAccountStatus = { mode: PortalAccountMode, balanceCny: number | null, lowBalance: boolean, homepageLabel: string | null, };
+export type PortalAccountStatus = { mode: PortalAccountMode, keyStatus?: PortalKeyStatus, balanceCny: number | null, lowBalance: boolean, homepageLabel: string | null, };
 
 export type PortalAction = { "kind": "open_url", id: string, label: string, url: string, } | { "kind": "manager_deep_link", id: string, label: string, };
 
@@ -150,6 +154,8 @@ export type PortalClient = "codex" | "claude" | "antigravity";
 export type PortalClients = { codex: boolean, claude: boolean, antigravity: boolean, };
 
 export type PortalHostPlacement = "codexNativeMenu" | "claudeNativeMenu" | "claudeTray" | "antigravityDesktopStatusBar";
+
+export type PortalKeyStatus = "valid" | "invalid";
 
 export type PortalPresentation = "sidebar" | "ideStatusBar" | "macServicesMenu";
 

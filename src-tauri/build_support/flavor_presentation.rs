@@ -1,6 +1,8 @@
 use super::super::flavor_schema::{
-    BalanceEndpoint, Branding, ClientPortal, PortalAccountPolicy, PortalAction, PortalClients,
-    PortalHostPlacement, PortalPresentation, PortalPresentations, ProbeEndpoint, SupportLink,
+    AntigravityAppOAuth, BalanceEndpoint, Branding, ClaudeAppOAuth, ClientPortal,
+    CodexBalanceEndpoint, CodexBalanceResponseFormat, PortalAccountPolicy, PortalAction,
+    PortalClients, PortalHostPlacement, PortalPresentation, PortalPresentations, ProbeEndpoint,
+    SupportLink,
 };
 use super::{canonical_host, images, preset_host, valid_id};
 use serde::Deserialize;
@@ -51,6 +53,11 @@ fn public_url(raw: &str) -> Result<(String, String), &'static str> {
     let host = preset_host(raw).map_err(|_| "invalid public HTTPS URL")?;
     let url = url::Url::parse(raw).map_err(|_| "invalid public HTTPS URL")?;
     Ok((url.to_string(), host))
+}
+
+fn public_dns_host(url: &url::Url) -> bool {
+    matches!(url.host(), Some(url::Host::Domain(host))
+        if host.contains('.') && !host.ends_with(".localhost") && !host.ends_with(".local"))
 }
 
 pub(super) fn branding(
@@ -122,7 +129,13 @@ pub(super) struct PortalSource {
     actions: Vec<ActionSource>,
     #[serde(default)]
     codex_in_process_sidebar: bool,
+    codex_in_process_balance: Option<CodexBalanceSource>,
+    claude_app_mcp_url: Option<String>,
+    #[serde(rename = "claudeAppOAuth")]
+    claude_app_oauth: Option<ClaudeAppOAuth>,
     antigravity_app_mcp_url: Option<String>,
+    #[serde(rename = "antigravityAppOAuth")]
+    antigravity_app_oauth: Option<AntigravityAppOAuth>,
     live_balance: Option<BalanceSource>,
     key_validation: Option<KeySource>,
 }
@@ -214,6 +227,16 @@ struct BalanceSource {
     refresh_cooldown_sec: Option<u32>,
     low_balance_warn_cny: Option<f64>,
     fallback_to_direct_portal: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CodexBalanceSource {
+    endpoint_url: String,
+    format: CodexBalanceResponseFormat,
+    refresh_cooldown_sec: Option<u32>,
+    #[serde(default)]
+    allow_model_key_on_balance_origin: bool,
 }
 
 #[derive(Deserialize, Default, PartialEq, Eq)]
@@ -313,6 +336,27 @@ pub(super) fn portal(
             });
         }
     }
+    if let Some(balance) = p.codex_in_process_balance {
+        if !p.codex_in_process_sidebar
+            || balance.refresh_cooldown_sec == Some(0)
+            || matches!(
+                balance.format,
+                CodexBalanceResponseFormat::NewApiTokenUsage {
+                    quota_units_per_currency_unit, ..
+                } if !quota_units_per_currency_unit.is_finite() || quota_units_per_currency_unit <= 0.0
+            )
+        {
+            return Err("invalid codexInProcessBalance configuration");
+        }
+        account.codex_in_process_balance = Some(CodexBalanceEndpoint {
+            endpoint: ProbeEndpoint {
+                url: approved(&balance.endpoint_url)?,
+                cooldown_secs: balance.refresh_cooldown_sec.unwrap_or(60),
+            },
+            format: balance.format,
+            allow_model_key_on_balance_origin: balance.allow_model_key_on_balance_origin,
+        });
+    }
     let presentation =
         |entry: Option<&Placement>, supported| match entry.and_then(|p| p.presentation) {
             Some(value) if value != supported => Err("unsupported client presentation"),
@@ -347,6 +391,56 @@ pub(super) fn portal(
         return Err("portal requires an enabled client");
     }
     let has_switch_client = clients.codex || clients.claude;
+    let claude_app_mcp_url = p
+        .claude_app_mcp_url
+        .as_deref()
+        .map(|raw| {
+            let url = approved(raw)?;
+            let endpoint = url::Url::parse(&url).map_err(|_| "invalid Claude MCP URL")?;
+            if !clients.claude || endpoint.port().is_some() || !public_dns_host(&endpoint) {
+                return Err(
+                    "Claude MCP requires an enabled Claude client and public HTTPS on port 443",
+                );
+            }
+            Ok(url)
+        })
+        .transpose()?;
+    if claude_app_mcp_url.is_some() {
+        presentations.claude = Some(PortalPresentation::Sidebar);
+    }
+    if let Some(oauth) = &p.claude_app_oauth {
+        if claude_app_mcp_url.is_none() {
+            return Err("claudeAppOAuth requires claudeAppMcpUrl");
+        }
+        if !text(&oauth.client_id, 2048) || !oauth.client_id.is_ascii() {
+            return Err("invalid Claude OAuth client ID");
+        }
+        // OAuth scope tokens allow visible ASCII except double quote and backslash.
+        if oauth.scope.as_deref().is_some_and(|scope| {
+            scope.split(' ').any(|token| {
+                token.is_empty()
+                    || !token
+                        .bytes()
+                        .all(|b| matches!(b, b'!' | b'#'..=b'[' | b']'..=b'~'))
+            })
+        }) {
+            return Err("invalid Claude OAuth scope");
+        }
+        if let Some(issuers) = &oauth.authorization_server {
+            if issuers.is_empty() {
+                return Err("Claude OAuth requires at least one issuer when configured");
+            }
+            for issuer in issuers {
+                // Validate the origin but keep the issuer string exactly as advertised by discovery.
+                let validated = approved(issuer)?;
+                let endpoint =
+                    url::Url::parse(&validated).map_err(|_| "invalid Claude OAuth issuer")?;
+                if endpoint.port().is_some() || !public_dns_host(&endpoint) {
+                    return Err("Claude OAuth issuers require public HTTPS on port 443");
+                }
+            }
+        }
+    }
     let antigravity_app_mcp_url = p
         .antigravity_app_mcp_url
         .as_deref()
@@ -359,23 +453,44 @@ pub(super) fn portal(
             Ok(url)
         })
         .transpose()?;
+    if let Some(oauth) = &p.antigravity_app_oauth {
+        if antigravity_app_mcp_url.is_none() {
+            return Err("antigravityAppOAuth requires antigravityAppMcpUrl");
+        }
+        if !text(&oauth.client_id, 2048) || !oauth.client_id.is_ascii() {
+            return Err("invalid Antigravity OAuth client ID");
+        }
+    }
     if p.codex_in_process_sidebar {
         if presentations.codex != Some(PortalPresentation::Sidebar) {
             return Err("codexInProcessSidebar requires an enabled Codex sidebar");
         }
-        let balance = account.balance.as_ref().ok_or("codexInProcessSidebar requires liveBalance")?;
-        let validation = account.validation.as_ref().ok_or("codexInProcessSidebar requires keyValidation")?;
+        let validation = account
+            .validation
+            .as_ref()
+            .ok_or("codexInProcessSidebar requires keyValidation")?;
         let probe_url = |url: &str| {
             let url = url::Url::parse(url).map_err(|_| "invalid Codex sidebar endpoint")?;
-            if !matches!(url.host(), Some(url::Host::Domain(host)) if host.contains('.') && !host.ends_with(".localhost") && !host.ends_with(".local"))
-                || url.port() == Some(0)
-            {
+            if !public_dns_host(&url) || url.port() == Some(0) {
                 return Err("Codex sidebar requires a public DNS hostname");
             }
             Ok(url)
         };
-        if probe_url(&balance.endpoint.url)?.origin() != probe_url(&validation.url)?.origin() {
-            return Err("Codex sidebar endpoints must have the same origin");
+        let validation = probe_url(&validation.url)?;
+        let balance = account
+            .codex_in_process_balance
+            .as_ref()
+            .map(|balance| &balance.endpoint)
+            .or_else(|| account.balance.as_ref().map(|balance| &balance.endpoint))
+            .map(|balance| probe_url(&balance.url))
+            .transpose()?;
+        if balance.is_some_and(|balance| balance.origin() != validation.origin())
+            && !account
+                .codex_in_process_balance
+                .as_ref()
+                .is_some_and(|balance| balance.allow_model_key_on_balance_origin)
+        {
+            return Err("Codex sidebar balance origin requires explicit model key authorization");
         }
     }
     let mut actions = Vec::new();
@@ -415,11 +530,11 @@ pub(super) fn portal(
                 route,
                 visibility,
             } => {
-                if id != "switch_official"
+                if !matches!(id.as_str(), "switch_official" | "switch_saved_provider")
                     || route != "switch-mode"
                     || visibility != Visibility::Always
                 {
-                    return Err("invalid official switch action");
+                    return Err("invalid portal switch action");
                 }
                 if has_switch_client {
                     actions.push(PortalAction::ManagerDeepLink { id, label });
@@ -457,7 +572,10 @@ pub(super) fn portal(
             requested_host_placements: p.clients.requested_host_placements(),
             status_enabled: account.balance.is_some() || account.validation.is_some(),
             codex_in_process_sidebar: p.codex_in_process_sidebar,
+            claude_app_mcp_url,
+            claude_app_oauth: p.claude_app_oauth,
             antigravity_app_mcp_url,
+            antigravity_app_oauth: p.antigravity_app_oauth,
             actions,
         }),
         account,

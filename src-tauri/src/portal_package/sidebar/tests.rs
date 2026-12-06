@@ -1,5 +1,5 @@
 use super::*;
-use crate::portal_package::tests::{assert_public_files, flavor};
+use crate::portal_package::tests::{assert_public_files, flavor, flavor_with_saved_provider};
 use installer::{extract_zip_bytes_safely, ExtractLimits};
 use std::fs;
 use std::io::Write;
@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 use tempfile::tempdir;
 
 fn unpack(root: &Path, client: PortalClient) {
-    let package = export(&flavor(), client).unwrap();
-    assert_eq!(package.bytes, export(&flavor(), client).unwrap().bytes);
+    let flavor = flavor_with_saved_provider();
+    let package = export(&flavor, client).unwrap();
+    assert_eq!(package.bytes, export(&flavor, client).unwrap().bytes);
     extract_zip_bytes_safely(&package.bytes, root, ExtractLimits::default()).unwrap();
     assert_public_files(root);
 }
@@ -26,6 +27,92 @@ fn check_view(path: &Path) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn configured_claude_account_package_only_contains_public_connector_setup() {
+    let mut flavor = flavor();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    let endpoint = "https://service.example/readonly/mcp";
+    portal.claude_app_mcp_url = Some(endpoint.into());
+    let package = export(&flavor, PortalClient::Claude).unwrap();
+    assert_eq!(
+        package.bytes,
+        export(&flavor, PortalClient::Claude).unwrap().bytes
+    );
+    assert!(package.filename.ends_with("claude-account-connector.zip"));
+    let root = tempdir().unwrap();
+    extract_zip_bytes_safely(&package.bytes, root.path(), ExtractLimits::default()).unwrap();
+    let instructions = fs::read_to_string(root.path().join("README.md")).unwrap();
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    assert_public_files(root.path());
+    assert!(instructions.contains(endpoint));
+    assert!(instructions.contains("Add custom connector"));
+    assert!(instructions.contains("Artifacts"));
+    assert!(instructions.contains("Test this connection"));
+    let (_, third_party_setup) = instructions
+        .split_once("## Claude Desktop 第三方 API（3P）")
+        .expect("The exported guide includes third-party setup");
+    assert!(third_party_setup.contains("Pin（固定）"));
+    assert!(third_party_setup.contains("Pinned（已固定）点击同一会话"));
+    assert!(third_party_setup.contains("Expand view（展开视图）"));
+    assert!(third_party_setup.contains("若重启后未看到面板，在原会话重新请 Claude 打开账户面板"));
+    assert!(third_party_setup.contains("disableNonessentialServices: true"));
+    assert!(third_party_setup.contains("*.claudemcpcontent.com"));
+    assert!(third_party_setup.contains("请由部署管理员核对 MCP Apps 渲染策略和网络访问"));
+    assert!(instructions.contains("`managedMcpServers` 数组"));
+    assert!(!instructions.contains("cca-portal://"));
+    assert_eq!(
+        json_file(&root.path().join("managed-mcp-server.json")),
+        json!({
+            "name": package.filename.strip_suffix("-claude-account-connector.zip").unwrap(),
+            "transport": "http",
+            "url": endpoint,
+        }),
+    );
+}
+
+#[test]
+fn claude_account_package_exports_pre_registered_oauth_only_for_the_managed_connector() {
+    let mut flavor = flavor();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    let endpoint = "https://service.example/account/mcp";
+    portal.claude_app_mcp_url = Some(endpoint.into());
+    portal.claude_app_oauth = Some(crate::flavor::ClaudeAppOAuth {
+        client_id: "registered-desktop-client".into(),
+        scope: Some("account:read".into()),
+        authorization_server: Some(vec!["https://id.example".into()]),
+    });
+    let package = export(&flavor, PortalClient::Claude).unwrap();
+    assert_eq!(
+        package.bytes,
+        export(&flavor, PortalClient::Claude).unwrap().bytes
+    );
+    let root = tempdir().unwrap();
+    extract_zip_bytes_safely(&package.bytes, root.path(), ExtractLimits::default()).unwrap();
+    assert_public_files(root.path());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    assert_eq!(
+        json_file(&root.path().join("managed-mcp-server.json")),
+        json!({
+            "name": package.filename.strip_suffix("-claude-account-connector.zip").unwrap(),
+            "transport": "http",
+            "url": endpoint,
+            "oauth": {
+                "clientId": "registered-desktop-client",
+                "scope": "account:read",
+                "authorizationServer": ["https://id.example"]
+            }
+        }),
+    );
+    let readme = fs::read_to_string(root.path().join("README.md")).unwrap();
+    let (standard, third_party) = readme
+        .split_once("## Claude Desktop 第三方 API（3P）")
+        .unwrap();
+    assert!(!standard.contains("Bring your own client"));
+    assert!(third_party.contains("Bring your own client"));
+    assert!(!standard.contains("Customize → Connectors"));
+    assert!(third_party.contains("「Customize → Connectors」，在该连接器右侧点「Connect」"));
 }
 
 #[test]
@@ -56,6 +143,7 @@ fn sidebar_packages_have_distinct_identities_transports_and_explicit_global_entr
         let catalog = json_file(&root.join("server/catalog.json"));
         assert!(catalog["bridgeId"].is_string());
         assert!(catalog["officialPreviewUrl"].is_string());
+        assert!(catalog["savedProviderPreviewUrl"].is_string());
         assert!(catalog.get("accountStatusUrl").is_none());
         assert!(!root.join("server/account.cjs").exists());
         assert!(root.join("skills/cca-portal/SKILL.md").is_file());
@@ -135,25 +223,36 @@ fn sidebar_packages_have_distinct_identities_transports_and_explicit_global_entr
         assert!(view.contains("id=\"official-preview\""));
         assert!(view.contains(&format!("确认后切换 · Codex 侧栏 {CODEX_PLUGIN_VERSION}")));
         assert!(!view.contains("action=switch_official"));
+        assert!(view.contains("id=\"saved-provider-preview\""));
+        assert!(!view.contains("action=switch_saved_provider"));
         assert!(view.contains("https://service.example/reports/(current)"));
         assert_eq!(replies[9]["result"]["supportedVersions"][0], "2026-07-28");
         assert_eq!(&replies[10]["result"]["tools"][0], tool);
         let tools = replies[10]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 3);
         assert_eq!(tools[1]["name"], "open_codex_official_preview");
         assert_eq!(tools[1]["_meta"]["ui"]["visibility"], json!(["app"]));
+        assert_eq!(tools[2]["name"], "open_codex_saved_provider_preview");
+        assert_eq!(tools[2]["_meta"]["ui"]["visibility"], json!(["app"]));
     }
 }
 
 #[test]
-fn disabling_the_official_action_removes_its_button_and_route_independently_of_status() {
-    for status_enabled in [true, false] {
-        let mut flavor = flavor();
+fn preview_buttons_and_routes_follow_the_enabled_actions_independently_of_account_status() {
+    for (official, saved, status_enabled) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let mut flavor = flavor_with_saved_provider();
         let portal = flavor.client_portal.as_mut().unwrap();
         portal.status_enabled = status_enabled;
-        portal
-            .actions
-            .retain(|action| matches!(action, PortalAction::OpenUrl { .. }));
+        portal.actions.retain(|action| match action {
+            PortalAction::ManagerDeepLink { id, .. } if id == "switch_official" => official,
+            PortalAction::ManagerDeepLink { id, .. } if id == "switch_saved_provider" => saved,
+            _ => true,
+        });
         let pkg = export(&flavor, PortalClient::Codex).unwrap();
         let tmp = tempdir().unwrap();
         extract_zip_bytes_safely(&pkg.bytes, tmp.path(), ExtractLimits::default()).unwrap();
@@ -163,14 +262,18 @@ fn disabling_the_official_action_removes_its_button_and_route_independently_of_s
             .join(market["plugins"][0]["source"]["path"].as_str().unwrap())
             .join("server");
         let catalog = json_file(&server.join("catalog.json"));
-        assert!(catalog.get("officialPreviewUrl").is_none());
-        assert_eq!(catalog.get("bridgeId").is_some(), status_enabled);
+        assert_eq!(catalog.get("officialPreviewUrl").is_some(), official);
+        assert_eq!(catalog.get("savedProviderPreviewUrl").is_some(), saved);
+        let has_bridge = official || saved || status_enabled;
+        assert_eq!(catalog.get("bridgeId").is_some(), has_bridge);
         assert_eq!(catalog.get("accountStatusUrl").is_some(), status_enabled);
-        assert_eq!(server.join("navigation.cjs").exists(), status_enabled);
+        assert_eq!(server.join("navigation.cjs").exists(), has_bridge);
         assert_eq!(server.join("manager-peer.cjs").exists(), status_enabled);
+        assert_eq!(server.join("locator-acl.ps1").exists(), status_enabled);
         assert_eq!(server.join("account.cjs").exists(), status_enabled);
         let view = fs::read_to_string(server.join("view.html")).unwrap();
-        assert!(!view.contains("id=\"official-preview\""));
+        assert_eq!(view.contains("id=\"official-preview\""), official);
+        assert_eq!(view.contains("id=\"saved-provider-preview\""), saved);
         assert_eq!(view.contains("id=\"account-open\""), status_enabled);
     }
 }
@@ -185,6 +288,7 @@ fn labels_remain_html_text_and_cannot_create_controls_or_replace_template_slots(
         )],
         None,
         None,
+        None,
     );
     assert!(rendered.contains("&lt;i&gt; &lt;!--links--&gt;"));
     assert!(rendered.contains("&lt;/button&gt;&lt;script&gt;&#39;&quot;&amp;"));
@@ -194,7 +298,7 @@ fn labels_remain_html_text_and_cannot_create_controls_or_replace_template_slots(
 
 #[test]
 fn account_tool_and_privacy_lifecycle_are_local_to_the_enabled_codex_sidebar() {
-    let mut flavor = flavor();
+    let mut flavor = flavor_with_saved_provider();
     flavor.client_portal.as_mut().unwrap().status_enabled = true;
     let tmp = tempdir().unwrap();
     let mut servers = Vec::new();
@@ -239,7 +343,7 @@ fn account_tool_and_privacy_lifecycle_are_local_to_the_enabled_codex_sidebar() {
 #[cfg(windows)]
 #[ignore = "runs separately in Windows CI with headless Edge"]
 fn codex_sidebar_pointer_keeps_its_target_across_focus_and_account_replies() {
-    let mut flavor = flavor();
+    let mut flavor = flavor_with_saved_provider();
     flavor.client_portal.as_mut().unwrap().status_enabled = true;
     let pkg = export(&flavor, PortalClient::Codex).unwrap();
     let tmp = tempdir().unwrap();
@@ -267,7 +371,7 @@ fn codex_sidebar_pointer_keeps_its_target_across_focus_and_account_replies() {
 
 #[test]
 fn local_status_navigation_dispatches_only_the_paired_packages_fixed_action() {
-    let mut flavor = flavor();
+    let mut flavor = flavor_with_saved_provider();
     flavor.client_portal.as_mut().unwrap().status_enabled = true;
     let pkg = export(&flavor, PortalClient::Codex).unwrap();
     let tmp = tempdir().unwrap();

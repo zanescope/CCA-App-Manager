@@ -24,6 +24,8 @@ use workbench::{ConnectionError, CredentialVault, SecretBytes};
 
 #[path = "support/connection_import_cases.rs"]
 mod connection_import_cases;
+#[path = "support/local_portal_cases.rs"]
+mod local_portal_cases;
 #[path = "support/localization_portal_cases.rs"]
 mod localization_portal_cases;
 #[path = "support/portal_account_cases.rs"]
@@ -145,6 +147,15 @@ impl Fixture {
         flavor: BuildFlavor,
         account: Option<cca_app_manager_lib::portal_account::PortalAccount>,
     ) -> (tauri::App<MockRuntime>, tauri::WebviewWindow<MockRuntime>) {
+        self.surface(flavor, account, None)
+    }
+
+    fn surface(
+        &self,
+        flavor: BuildFlavor,
+        account: Option<cca_app_manager_lib::portal_account::PortalAccount>,
+        component: Option<cca_app_manager_lib::local_portal::LocalPortal>,
+    ) -> (tauri::App<MockRuntime>, tauri::WebviewWindow<MockRuntime>) {
         let guard = PathGuard::empty();
         guard.allow_root(&self.home).unwrap();
         let state = AppState {
@@ -165,14 +176,24 @@ impl Fixture {
                 Ok(())
             },
         );
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let desktop = desktop.with_user_home(Some(self.home.clone()));
         let services = ConnectionIpcState::new(flavor, Box::new(Vault(Arc::clone(&self.memory))));
         let services = match account {
             Some(account) => services.with_portal_account(account),
             None => services,
         };
-        let app = configure_with_connections(mock_builder().manage(desktop), state, services)
+        let builder = mock_builder().manage(desktop);
+        if let Some(target) = component {
+            let app = cca_app_manager_lib::local_portal::configure_local_portal(
+                builder, state, services, target,
+            )
+            .build(mock_context(noop_assets()))
+            .unwrap();
+            let view = cca_app_manager_lib::local_portal::create_window(app.handle()).unwrap();
+            return (app, view);
+        }
+        let app = configure_with_connections(builder, state, services)
             .build(mock_context(noop_assets()))
             .unwrap();
         let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())

@@ -83,8 +83,44 @@ pub struct ClientPortal {
     #[serde(default)]
     pub codex_in_process_sidebar: bool,
     #[serde(default)]
+    pub claude_app_mcp_url: Option<String>,
+    #[serde(
+        default,
+        rename = "claudeAppOAuth",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub claude_app_oauth: Option<ClaudeAppOAuth>,
+    #[serde(default)]
     pub antigravity_app_mcp_url: Option<String>,
+    #[serde(
+        default,
+        rename = "antigravityAppOAuth",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub antigravity_app_oauth: Option<AntigravityAppOAuth>,
     pub actions: Vec<PortalAction>,
+}
+
+/// Public registration settings for a managed Claude 3P connector.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClaudeAppOAuth {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub authorization_server: Option<Vec<String>>,
+}
+
+/// Public PKCE registration for an Antigravity App account connector.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AntigravityAppOAuth {
+    pub client_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
@@ -122,7 +158,7 @@ pub enum PortalHostPlacement {
 impl std::fmt::Display for PortalHostPlacement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::CodexNativeMenu => "Codex native menu: macOS Services package available; direct application menu pending",
+            Self::CodexNativeMenu => "Codex native menu: pinned Windows portable build with in-process sidebar opt-in; macOS Services package available",
             Self::ClaudeNativeMenu => "Claude native menu: macOS Services package available; direct application menu pending",
             Self::ClaudeTray => "Claude Desktop tray menu: no supported registration found",
             Self::AntigravityDesktopStatusBar => "Antigravity Desktop status bar: no supported registration found; IDE VSIX is separate",
@@ -149,6 +185,47 @@ pub struct PortalAccountPolicy {
     pub balance: Option<BalanceEndpoint>,
     pub validation: Option<ProbeEndpoint>,
     pub homepage: Option<SupportLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_in_process_balance: Option<CodexBalanceEndpoint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct CodexBalanceEndpoint {
+    pub endpoint: ProbeEndpoint,
+    pub format: CodexBalanceResponseFormat,
+    pub allow_model_key_on_balance_origin: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum CodexBalanceResponseFormat {
+    ReportedBalance,
+    UsdKeyBudget,
+    UsdKeyLimit,
+    Sub2ApiUsage,
+    NewApiTokenUsage {
+        scope: CodexNewApiBalanceScope,
+        currency: CodexBalanceCurrency,
+        quota_units_per_currency_unit: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CodexNewApiBalanceScope {
+    KeyBudget,
+    Wallet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum CodexBalanceCurrency {
+    Cny,
+    Usd,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -157,7 +234,7 @@ pub struct BalanceEndpoint {
     pub low_cny: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ProbeEndpoint {
     pub url: String,
     pub cooldown_secs: u32,

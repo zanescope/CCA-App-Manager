@@ -15,10 +15,13 @@ use std::{
 };
 use tx_engine::{AuditRecord, AuditSink, SharedStateRoot};
 
-#[path = "switch/portal_probe.rs"]
-mod portal_probe;
 #[path = "switch/codex_live.rs"]
 mod codex_live;
+#[cfg(target_os = "linux")]
+#[path = "switch/linux_vault.rs"]
+mod linux_vault;
+#[path = "switch/portal_probe.rs"]
+mod portal_probe;
 
 const KEY: &str = "synthetic-api-key-not-for-network-use";
 const AUTH: &[u8] =

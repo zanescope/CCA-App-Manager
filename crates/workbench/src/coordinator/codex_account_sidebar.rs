@@ -3,8 +3,8 @@
 
 use super::{mutation::InstallMutation, *};
 use adapter_codex::account_portal::{
-    has_account_sidebar, is_stock_sidebar_build, plan_account_sidebar, AccountSidebarAssets,
-    AccountSidebarPolicy, SidebarError, STOCK_VERSION,
+    installed_sidebar_build, plan_account_sidebar, sidebar_webview_sha256, stock_sidebar_build,
+    AccountSidebarAssets, AccountSidebarPolicy, SidebarError,
 };
 use ts_rs::TS;
 
@@ -22,7 +22,14 @@ pub struct CodexAccountSidebarPreview {
     pub version: String,
     pub install_root: String,
     pub provider_origin: Option<String>,
+    pub balance_origin: Option<String>,
     pub confirmation: String,
+}
+
+struct SidebarReview {
+    preview: CodexAccountSidebarPreview,
+    expected: BTreeMap<String, Option<String>>,
+    webview: Option<String>,
 }
 
 impl From<SidebarError> for WorkbenchError {
@@ -98,39 +105,41 @@ impl OperationCoordinator {
         target: &InstallTargetFiles,
         action: CodexAccountSidebarAction,
         policy: Option<&AccountSidebarPolicy>,
-    ) -> Result<(CodexAccountSidebarPreview, BTreeMap<String, Option<String>>), WorkbenchError>
-    {
+    ) -> Result<SidebarReview, WorkbenchError> {
         let launcher = self.check_sidebar_target(target)?;
         let archive = asar_core::file_sha256_hex(&target.primary_asar)?;
         let exe = asar_core::file_sha256_hex(launcher)?;
-        match action {
-            CodexAccountSidebarAction::Install if !is_stock_sidebar_build(&archive, &exe) => {
-                return Err(SidebarError::UnsupportedBuild.into());
+        let webview = sidebar_webview_sha256(&target.primary_asar)?;
+        let build = match action {
+            CodexAccountSidebarAction::Install => {
+                stock_sidebar_build(&archive, &exe, webview.as_deref())?
             }
-            CodexAccountSidebarAction::Remove if !has_account_sidebar(&target.primary_asar)? => {
-                return Err(WorkbenchError::precondition(
-                    "未检测到管理器安装的 Codex 账户侧栏。",
-                ));
+            CodexAccountSidebarAction::Remove => {
+                installed_sidebar_build(&target.primary_asar, webview.as_deref())?.ok_or_else(
+                    || WorkbenchError::precondition("未检测到管理器安装的 Codex 账户侧栏。"),
+                )?
             }
-            _ => {}
-        }
+        };
         let root_id = tx_engine::canonical_install_root_id(&target.install_root)?.1;
         let policy_digest = policy.map(AccountSidebarPolicy::signature).transpose()?;
-        let review = serde_json::to_vec(&(action, root_id, &archive, &exe, policy_digest))?;
+        let review =
+            serde_json::to_vec(&(action, root_id, &archive, &exe, &webview, policy_digest))?;
         let expected = BTreeMap::from([
             ("primary_asar".into(), Some(archive)),
             ("exe".into(), Some(exe)),
         ]);
-        Ok((
-            CodexAccountSidebarPreview {
+        Ok(SidebarReview {
+            preview: CodexAccountSidebarPreview {
                 action,
-                version: STOCK_VERSION.into(),
+                version: build.version.into(),
                 install_root: target.install_root.display().to_string(),
                 provider_origin: policy.map(AccountSidebarPolicy::origin),
+                balance_origin: policy.and_then(AccountSidebarPolicy::separate_balance_origin),
                 confirmation: sha256_hex(&review),
             },
             expected,
-        ))
+            webview,
+        })
     }
 
     pub fn preview_codex_account_sidebar(
@@ -142,7 +151,7 @@ impl OperationCoordinator {
         require_policy(action, policy)?;
         let target = self.resolve_install_target_from_asar("codex", asar)?;
         self.review_account_sidebar(&target, action, policy)
-            .map(|review| review.0)
+            .map(|review| review.preview)
     }
 
     pub fn apply_codex_account_sidebar(
@@ -168,13 +177,24 @@ impl OperationCoordinator {
         let tx_id = tx_engine::next_tx_id(label);
         let verifier = self.signature_verifier_for("codex");
         let session = self.begin_mutation(&target, kind, &tx_id, [], verifier.as_ref(), probe)?;
-        let (review, expected) = self.review_account_sidebar(&session.target, action, policy)?;
-        if review.confirmation != confirmation {
+        let review = self.review_account_sidebar(&session.target, action, policy)?;
+        if review.preview.confirmation != confirmation {
             return Err(WorkbenchError::precondition(
                 "安装文件或发行策略已变化，请重新预览。",
             ));
         }
         let lock = &session.locks.install;
+        let mut enter_commit = || {
+            let current = sidebar_webview_sha256(&session.target.primary_asar)
+                .map_err(WorkbenchError::from)
+                .map_err(|err| tx_engine::TxError::CommitGate(Box::new(err)))?;
+            if current != review.webview {
+                return Err(tx_engine::TxError::CommitGate(Box::new(
+                    WorkbenchError::precondition("Codex 界面归档已变化，请重新预览。"),
+                )));
+            }
+            session.enter_wal_commit()
+        };
         let result = match action {
             CodexAccountSidebarAction::Install => {
                 let launcher = self.check_sidebar_target(&session.target)?;
@@ -187,7 +207,7 @@ impl OperationCoordinator {
                     &spec,
                     None,
                     &[],
-                    Some(&expected),
+                    Some(&review.expected),
                     session.adapter.bundle_sync,
                     &tx_id,
                     &self.flavor_id,
@@ -195,7 +215,7 @@ impl OperationCoordinator {
                     verifier.as_ref(),
                     &self.audit_store,
                     self.bundle_signer.as_ref(),
-                    &mut || session.enter_wal_commit(),
+                    &mut enter_commit,
                 )
                 .map(|patch| patch.journal)
             }
@@ -213,7 +233,13 @@ impl OperationCoordinator {
                         .map(|file| file.original_sha256.as_str())
                         .unwrap_or_default()
                 };
-                if !is_stock_sidebar_build(original("primary_asar"), original("exe")) {
+                if !stock_sidebar_build(
+                    original("primary_asar"),
+                    original("exe"),
+                    review.webview.as_deref(),
+                )
+                .is_ok_and(|build| build.version == review.preview.version)
+                {
                     return Err(WorkbenchError::precondition(
                         "账户侧栏的原版备份与固定构建不匹配。",
                     ));
@@ -222,12 +248,12 @@ impl OperationCoordinator {
                     lock,
                     &session.target,
                     &[],
-                    Some(&expected),
+                    Some(&review.expected),
                     &tx_id,
                     &self.flavor_id,
                     verifier.as_ref(),
                     &self.audit_store,
-                    &mut || session.enter_wal_commit(),
+                    &mut enter_commit,
                 )
             }
         }

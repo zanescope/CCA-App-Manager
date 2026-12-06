@@ -55,6 +55,8 @@ test("Antigravity snapshots project private metadata and honor the mask on both 
   };
   const hidden = await antigravityAccountResult({ action: "snapshot", showBalance: false }, antigravityAppCapabilities, reader);
   const visible = await antigravityAccountResult({ action: "snapshot", showBalance: true }, antigravityAppCapabilities, reader);
+  const nextRequestWithoutUi = await antigravityAccountResult({ action: "snapshot", showBalance: true }, {}, reader);
+  assert.deepEqual(nextRequestWithoutUi, antigravityPublicResult);
   assert.deepEqual(calls, [{ showBalance: false }, { showBalance: true }]);
   assert.deepEqual(hidden, {
     ...antigravityPublicResult, _meta: { "org.cca-app-manager/account": { keyStatus: "valid" } },
@@ -139,6 +141,8 @@ test("Antigravity cached panels clear the balance and invalidate replies before 
   assert.equal(disconnected, true);
   reveal();
   view.dispatchEvent(new Event("blur"));
+  view.innerWidth = 0;
+  view.dispatchEvent(new Event("resize"));
   assert.equal(amount, "12.35");
 });
 

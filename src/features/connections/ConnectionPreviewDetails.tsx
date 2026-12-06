@@ -1,0 +1,22 @@
+import type { SwitchPreview } from "../../shared/ipc/generated";
+
+export const slotNames = { Official: "官方订阅", Provider: "第三方 API" };
+const actions = { Create: "新建", Update: "修改", Remove: "删除" };
+
+export function ConnectionPreviewDetails({ clientName, preview, privacyMode }: {
+  clientName: string; preview: SwitchPreview; privacyMode: boolean;
+}) {
+  return <>
+    <div>{clientName} · {slotNames[preview.from]} → {slotNames[preview.to]}</div>
+    {preview.providerHost && <div>目标主机　{privacyMode ? "已隐藏" : preview.providerHost}</div>}
+    {preview.files.length > 0 ? <table className="audit-table">
+      <thead><tr><th>文件</th><th>变更</th><th>影响字段</th></tr></thead>
+      <tbody>{preview.files.map(([file, action]) => <tr key={file}>
+        <td className="mono">{file}</td><td>{actions[action]}</td>
+        <td className="mono">{preview.fields.filter((change) => change.file === file).map((change) => change.field).join("、") || "—"}</td>
+      </tr>)}</tbody>
+    </table> : <p className="brand-sub">配置文件无需改动。</p>}
+    {preview.synchronizeHistory && <div>将同步本机 Codex 会话与归档历史。</div>}
+    <p className="brand-sub">请完全退出目标客户端后确认切换。</p>
+  </>;
+}

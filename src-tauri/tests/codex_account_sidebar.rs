@@ -15,6 +15,7 @@ use cca_app_manager_lib::{
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -69,7 +70,7 @@ impl ProcessProbe for Probe {
     }
 }
 
-fn edition() -> ConnectionIpcState {
+fn edition(validation_only: bool) -> ConnectionIpcState {
     let mut flavor = BuildFlavor::embedded().clone();
     flavor.flavor_id = "codex-sidebar-fixture".into();
     flavor.allow_custom_endpoints = false;
@@ -77,19 +78,27 @@ fn edition() -> ConnectionIpcState {
     flavor.client_portal = Some(serde_json::from_value(json!({
         "portalId": "codex-sidebar", "displayName": "Fixture", "allowedPortalHosts": ["api.example.com"],
         "defaultOptIn": false, "clients": {"codex":true,"claude":false,"antigravity":false},
-        "presentations": {"codex":"sidebar"}, "codexInProcessSidebar":true, "statusEnabled":true, "actions":[]
+        "presentations": {"codex":"sidebar"}, "codexInProcessSidebar":true, "statusEnabled":true,
+        "actions":[{"kind":"open_url","id":"balance","label":"查看余额","url":"https://api.example.com/account"}],
+        "requestedHostPlacements":["codexNativeMenu"]
     })).unwrap());
     let probe = |path: &str| ProbeEndpoint {
         url: format!("https://api.example.com{path}"),
         cooldown_secs: 15,
     };
     let policy = PortalAccountPolicy {
-        balance: Some(BalanceEndpoint {
+        balance: (!validation_only).then(|| BalanceEndpoint {
             endpoint: probe("/balance"),
             low_cny: 0.0,
         }),
         validation: Some(probe("/v1/models")),
-        homepage: None,
+        homepage: Some(
+            serde_json::from_value(json!({
+                "id":"homepage", "label":"访问官网", "url":"https://api.example.com/"
+            }))
+            .unwrap(),
+        ),
+        ..PortalAccountPolicy::default()
     };
     ConnectionIpcState::new(flavor, Box::new(SystemVault))
         .with_portal_account(PortalAccount::new(policy, |_, _, _| {
@@ -169,9 +178,25 @@ fn hashes(root: &Path) -> [String; 2] {
     ]
 }
 
+fn webview_hash(root: &Path) -> Option<String> {
+    let path = root.join("resources/webview.asar");
+    path.is_file()
+        .then(|| asar_core::file_sha256_hex(&path).unwrap())
+}
+
 #[test]
 #[ignore = "requires the pinned registered Windows Store source and opted-in fixture build"]
 fn windows_stock_sidebar_install_query_fixture_and_restore() {
+    exercise_stock_sidebar(false);
+}
+
+#[test]
+#[ignore = "requires the pinned registered Windows Store source and opted-in fixture build"]
+fn windows_stock_sidebar_validation_only_install_and_restore() {
+    exercise_stock_sidebar(true);
+}
+
+fn exercise_stock_sidebar(validation_only: bool) {
     let lab = std::env::var_os("CCA_CODEX_SIDEBAR_LAB")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -179,14 +204,24 @@ fn windows_stock_sidebar_install_query_fixture_and_restore() {
         })
         .canonicalize()
         .unwrap();
-    assert!(lab.ends_with("target/m3a-codex-in-process"));
+    let version = if lab.ends_with("target/m3a-codex-26.1123") {
+        "26.1123.13983.0"
+    } else {
+        assert!(lab.ends_with("target/m3a-codex-in-process"));
+        "26.1120.6357.0"
+    };
     let source = PathBuf::from(
         std::env::var_os("CCA_CODEX_SIDEBAR_STORE_ROOT")
             .expect("set the read-only registered Store source"),
     );
     let source_payload = source.join("app");
-    let dest = lab.join("candidate-managed");
-    let state = lab.join("manager-acceptance-state");
+    let (dest_name, state_name) = if validation_only {
+        ("candidate-validation-only", "manager-validation-only-state")
+    } else {
+        ("candidate-managed", "manager-acceptance-state")
+    };
+    let dest = lab.join(dest_name);
+    let state = lab.join(state_name);
     let home = state.join("codex");
     let remove = std::env::var("CCA_CODEX_SIDEBAR_TEST_PHASE").as_deref() == Ok("remove");
     assert!(source.is_dir());
@@ -241,7 +276,7 @@ fn windows_stock_sidebar_install_query_fixture_and_restore() {
                 portable: dest.clone(),
             }),
         },
-        edition(),
+        edition(validation_only),
     )
     .build(mock_context(noop_assets()))
     .unwrap();
@@ -250,8 +285,14 @@ fn windows_stock_sidebar_install_query_fixture_and_restore() {
         .unwrap();
     let asar = target(&dest).primary_asar;
     let original = hashes(&source_payload);
+    let webview = webview_hash(&source_payload);
+    assert_eq!(webview.is_some(), version == "26.1123.13983.0");
     if remove {
+        if validation_only {
+            assert_sidebar_payload(&asar, true);
+        }
         let removal = review(&view, &asar, "remove");
+        assert_eq!(removal["version"], version);
         assert!(removal["providerOrigin"].is_null());
         assert_commit(apply(&view, &asar, "remove", &removal["confirmation"]).unwrap());
         assert_eq!(hashes(&dest), original);
@@ -278,9 +319,11 @@ fn windows_stock_sidebar_install_query_fixture_and_restore() {
         .unwrap();
         assert_eq!(cloned["asarSha256"], original[0]);
         assert_eq!(cloned["exeSha256"], original[1]);
+        assert_eq!(webview_hash(&dest), webview);
         let stale = review(&view, &asar, "install");
         let latest = review(&view, &asar, "install");
         assert_ne!(latest["confirmation"], stale["confirmation"]);
+        assert_eq!(latest["version"], version);
         assert_eq!(latest["providerOrigin"], "https://api.example.com");
         for error in [
             apply(&view, &asar, "install", &stale["confirmation"]).unwrap_err(),
@@ -294,52 +337,45 @@ fn windows_stock_sidebar_install_query_fixture_and_restore() {
         running.store(false, Ordering::SeqCst);
         assert_eq!(hashes(&dest), original);
         let latest = review(&view, &asar, "install");
+        if webview.is_some() {
+            let renderer = dest.join("resources/webview.asar");
+            let mut changed = fs::OpenOptions::new().append(true).open(&renderer).unwrap();
+            let size = changed.metadata().unwrap().len();
+            changed.write_all(&[0]).unwrap();
+            drop(changed);
+            let refused = apply(&view, &asar, "install", &latest["confirmation"]).unwrap_err();
+            assert_eq!(refused["code"], "precondition_failed", "{refused}");
+            assert_eq!(hashes(&dest), original);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&renderer)
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+            assert_eq!(webview_hash(&dest), webview);
+        }
+        let latest = review(&view, &asar, "install");
         assert_commit(apply(&view, &asar, "install", &latest["confirmation"]).unwrap());
+        assert_sidebar_payload(&asar, validation_only);
         assert!(apply(&view, &asar, "install", &latest["confirmation"]).is_err());
         assert_ne!(hashes(&dest), original);
         assert!(invoke(&view, "localize_codex", json!({"asarPath":asar})).is_err());
         // The HTTPS release policy was exercised above. Use the same engine with an isolated
         // synthetic loopback service for real host UI and process measurements.
         let removal = review(&view, &asar, "remove");
+        assert_eq!(removal["version"], version);
         assert_commit(apply(&view, &asar, "remove", &removal["confirmation"]).unwrap());
         assert_eq!(hashes(&dest), original);
-        let state = app.state::<AppState>();
-        let policy = AccountSidebarPolicy::fixture(61913).unwrap();
-        let preview = state
-            .coordinator
-            .preview_codex_account_sidebar(&asar, Action::Install, Some(&policy))
-            .unwrap();
-        assert_commit(
-            serde_json::to_value(
-                state
-                    .coordinator
-                    .apply_codex_account_sidebar(
-                        &asar,
-                        Action::Install,
-                        &preview.confirmation,
-                        Some((
-                            &policy,
-                            AccountSidebarAssets {
-                                main: include_bytes!(
-                                    "../../crates/adapters/codex/src/account_portal/main.cjs"
-                                ),
-                                preload: include_bytes!(
-                                    "../../crates/adapters/codex/src/account_portal/preload.js"
-                                ),
-                                route_switch: None,
-                            },
-                        )),
-                        state.process_probe.as_ref(),
-                    )
-                    .unwrap(),
-            )
-            .unwrap(),
-        );
-        let patched = hashes(&dest);
-        assert_ne!(patched, original);
-        println!("fixture ASAR {} and launcher {}", patched[0], patched[1]);
+        if !validation_only {
+            stage_loopback_fixture(&app.state::<AppState>(), &asar);
+            let patched = hashes(&dest);
+            assert_ne!(patched, original);
+            println!("fixture ASAR {} and launcher {}", patched[0], patched[1]);
+        }
     }
     assert_eq!(hashes(&source_payload), original);
+    assert_eq!(webview_hash(&source_payload), webview);
+    assert_eq!(webview_hash(&dest), webview);
     assert_eq!(
         fs::read_to_string(home.join("config.toml")).unwrap(),
         CONFIG
@@ -351,4 +387,77 @@ fn windows_stock_sidebar_install_query_fixture_and_restore() {
     assert!(!fs::read_to_string(state.join("audit.jsonl"))
         .unwrap()
         .contains("experimental_bearer_token"));
+}
+
+fn assert_sidebar_payload(asar: &Path, validation_only: bool) {
+    let parsed = asar_core::open_header(asar).unwrap();
+    let preload = parsed.read_entry_utf8(".vite/build/preload.js").unwrap();
+    assert!(
+        preload.contains(r#"const webActions = [["balance","查看余额"],["homepage","访问官网"]];"#)
+    );
+    assert!(!preload.contains("https://api.example.com/account"));
+    assert!(preload.contains(if validation_only {
+        "const balanceEnabled = false;"
+    } else {
+        "const balanceEnabled = true;"
+    }));
+    if validation_only {
+        let binding = r#"require("./cca-account-portal.cjs").install("#;
+        let policy = parsed
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry
+                    .relative_path
+                    .starts_with(".vite/build/early-bootstrap-")
+                    && entry.relative_path.ends_with(".js")
+            })
+            .find_map(|entry| {
+                let source = parsed.read_entry_utf8(&entry.relative_path).unwrap();
+                let (_, arguments) = source.split_once(binding)?;
+                let json_start = arguments.find(",{")? + 1;
+                serde_json::Deserializer::from_str(&arguments[json_start..])
+                    .into_iter::<Value>()
+                    .next()
+                    .map(Result::unwrap)
+            })
+            .expect("the patched bootstrap must pass the policy to the portal module");
+        assert_eq!(policy["fixture"], false);
+        assert_eq!(policy["validation"], "https://api.example.com/v1/models");
+        assert_eq!(policy["validationCooldownMs"], 15_000);
+        for key in [
+            "balance",
+            "balanceCooldownMs",
+            "balanceFormat",
+            "allowModelKeyOnBalanceOrigin",
+        ] {
+            assert!(policy.get(key).is_none(), "unexpected policy field {key}");
+        }
+    }
+}
+
+fn stage_loopback_fixture(state: &AppState, asar: &Path) {
+    let policy = AccountSidebarPolicy::fixture(61913)
+        .unwrap()
+        .with_windows_menu();
+    let preview = state
+        .coordinator
+        .preview_codex_account_sidebar(asar, Action::Install, Some(&policy))
+        .unwrap();
+    let assets = AccountSidebarAssets {
+        main: include_bytes!("../../crates/adapters/codex/src/account_portal/main.cjs"),
+        preload: include_bytes!("../../crates/adapters/codex/src/account_portal/preload.js"),
+        route_switch: None,
+    };
+    let journal = state
+        .coordinator
+        .apply_codex_account_sidebar(
+            asar,
+            Action::Install,
+            &preview.confirmation,
+            Some((&policy, assets)),
+            state.process_probe.as_ref(),
+        )
+        .unwrap();
+    assert_commit(serde_json::to_value(journal).unwrap());
 }

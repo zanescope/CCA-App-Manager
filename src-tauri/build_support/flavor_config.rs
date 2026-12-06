@@ -163,10 +163,12 @@ pub fn compile(
         presentation::branding(source.branding.unwrap_or_default(), logo, &mut asset)?;
     let (portal, account) =
         presentation::portal(source.client_portal, &flavor.flavor_id, &mut asset)?;
-    if portal.as_ref().is_some_and(|p| p.codex_in_process_sidebar)
-        && !flavor.allow_custom_endpoints
+    if portal.as_ref().is_some_and(|p| p.codex_in_process_sidebar) && !flavor.allow_custom_endpoints
     {
-        let endpoint = &account.balance.as_ref().expect("sidebar balance validated").endpoint;
+        let endpoint = account
+            .validation
+            .as_ref()
+            .expect("sidebar validation validated");
         let host = preset_host(&endpoint.url)?;
         if !flavor.allowed_endpoint_hosts.contains(&host) {
             return Err("Codex sidebar origin is not allowed by the locked endpoint policy");

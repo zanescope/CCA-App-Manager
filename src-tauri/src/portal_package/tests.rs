@@ -18,6 +18,20 @@ pub(super) fn flavor() -> BuildFlavor {
     })).unwrap()
 }
 
+pub(super) fn flavor_with_saved_provider() -> BuildFlavor {
+    let mut fixture = flavor();
+    fixture
+        .client_portal
+        .as_mut()
+        .unwrap()
+        .actions
+        .push(PortalAction::ManagerDeepLink {
+            id: "switch_saved_provider".into(),
+            label: "切至已保存的 API 线路".into(),
+        });
+    fixture
+}
+
 fn unpack(flavor: &BuildFlavor, client: PortalClient, suffix: &str) -> TempDir {
     let package = export(flavor, client).unwrap();
     assert!(package.filename.starts_with("cca-portal-"));
@@ -64,9 +78,11 @@ fn codex_marketplace_resolves_optional_local_plugin_and_explicit_only_skill() {
         "policy:\n  allow_implicit_invocation: false\n"
     );
     let text = fs::read_to_string(skill.join("SKILL.md")).unwrap();
+    assert!(!text.contains("switch_saved_provider"));
     assert!(text.contains("[对账 \\[明细\\]](<https://service.example/reports/(current)>)"));
-    assert!(text
-        .contains("cca://portal?flavor=North_1&portal=my-portal&app=codex&action=switch_official"));
+    assert!(text.contains(
+        "cca-portal://portal?flavor=North_1&portal=my-portal&app=codex&action=switch_official"
+    ));
     assert!(!text.contains("private-"));
     assert_eq!(fs::read_dir(root).unwrap().count(), 3);
 }
@@ -115,6 +131,8 @@ fn antigravity_app_account_panel_exports_only_the_approved_remote_server() {
     let readme = fs::read_to_string(dir.path().join("README.md")).unwrap();
     assert!(readme.contains("~/.gemini/config/plugins/"));
     assert!(readme.contains("账户面板"));
+    assert!(readme.contains("Accounts（账户）"));
+    assert!(readme.contains("Go to Accounts"));
     assert!(readme.contains("服务商启用右侧面板后"));
     assert!(readme.contains("右上角「⋯ → 插件」"));
     assert!(readme.contains("移除（Remove）"));
@@ -124,13 +142,41 @@ fn antigravity_app_account_panel_exports_only_the_approved_remote_server() {
     assert!(connector.contains("\"type\": \"aux_pane\""));
     assert!(connector.contains("使在途请求失效"));
     assert!(connector.contains("Antigravity CLI"));
+    assert!(connector.contains("Windows App 挂载与线路"));
+    assert!(connector.contains("Google AI Studio 密钥"));
     assert!(connector.contains("Windows 冷启动与 MCP 会话"));
     assert!(connector.contains("Mcp-Session-Id"));
+    assert!(connector.contains("`2026-07-28`"));
+    assert!(connector.contains("params._meta[\"io.modelcontextprotocol/clientCapabilities\"]"));
+    assert!(connector.contains("发现请求的能力只用于那一次请求"));
     assert!(connector.contains(include_str!("antigravity-account-protocol.js")));
     assert!(connector.contains(include_str!("antigravity-account-visibility.js")));
     assert!(!connector.contains(url));
     let manifest = read_json(&dir.path().join("plugin.json"));
     assert_eq!(manifest["version"], ANTIGRAVITY_APP_PLUGIN_VERSION);
+}
+
+#[test]
+fn antigravity_app_package_exports_the_public_pkce_registration() {
+    let mut flavor = flavor();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    let url = "https://service.example/mcp";
+    let client_id = "fixture-antigravity-public-registration";
+    portal.antigravity_app_mcp_url = Some(url.into());
+    portal.antigravity_app_oauth = Some(crate::flavor::AntigravityAppOAuth {
+        client_id: client_id.into(),
+    });
+    let dir = unpack(&flavor, PortalClient::Antigravity, "antigravity.zip");
+    assert_eq!(
+        read_json(&dir.path().join("mcp_config.json")),
+        json!({"mcpServers":{"account":{
+            "serverUrl":url, "enabledTools":["account_status"], "timeoutSeconds":15,
+            "oauth":{"clientId":client_id}
+        }}})
+    );
+    let connector = fs::read_to_string(dir.path().join("CONNECTOR.md")).unwrap();
+    assert!(connector.contains("https://antigravity.google/oauth-callback"));
+    assert!(!connector.contains(client_id));
 }
 
 #[test]
@@ -155,7 +201,26 @@ fn antigravity_account_panel_only_exports_a_read_only_app_package() {
     assert!(!dir.path().join("skills").exists());
     let readme = fs::read_to_string(dir.path().join("README.md")).unwrap();
     assert!(readme.contains("在左侧「插件」打开账户面板"));
-    assert!(readme.contains("停用后重新启用，再打开账户面板"));
+    let connector = fs::read_to_string(dir.path().join("CONNECTOR.md")).unwrap();
+    let first_install_recovery = concat!(
+        "首次安装后，若「已安装」列出插件但左侧账户入口尚未出现，",
+        "从插件的「⋯」菜单停用后重新启用。"
+    );
+    let restart_server = concat!(
+        "进入「MCP」，从账户服务的「⋯」菜单选择「Restart（重启）」。",
+        "重启后，从左侧重新打开全页面板。右侧面板需先关闭旧标签再打开。"
+    );
+    let recovery = concat!(
+        "从插件的「⋯」菜单停用后重新启用，再打开面板。",
+        "入口仍未出现、连接一直显示 Starting… 或重试后仍无法查询时，请完全退出 Antigravity App 再打开。"
+    );
+    for guide in [&readme, &connector] {
+        let (before_restart, after_restart) = guide
+            .split_once(restart_server)
+            .expect("The App guide includes server restart and panel reopen steps");
+        assert!(before_restart.contains(first_install_recovery));
+        assert!(after_restart.contains(recovery));
+    }
     assert!(!readme.contains("切回官方") && !readme.contains("cca-portal://"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     assert!(super::statusbar::export_statusbar(&flavor).is_err());
@@ -190,11 +255,50 @@ fn claude_bundle_serves_only_a_user_selected_mcp_prompt_over_stdio() {
     );
     assert_eq!(manifest["version"], CLAUDE_MCPB_VERSION);
     let text = manifest["prompts"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("switch_saved_provider"));
     assert!(text.contains(
-        "cca://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official"
+        "cca-portal://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official"
     ));
     assert!(text.contains("https://service.example/reports/(current)"));
     assert!(!text.contains("private-"));
+}
+
+#[test]
+fn saved_provider_directory_entries_bind_the_client_and_describe_the_matching_fallback() {
+    let fixture = flavor_with_saved_provider();
+    let codex = unpack(&fixture, PortalClient::Codex, "codex.zip");
+    let market = read_json(&codex.path().join(".agents/plugins/marketplace.json"));
+    let plugin = codex
+        .path()
+        .join(market["plugins"][0]["source"]["path"].as_str().unwrap());
+    assert_eq!(
+        read_json(&plugin.join(".codex-plugin/plugin.json"))["version"],
+        CODEX_DIRECTORY_VERSION
+    );
+    let skill = fs::read_to_string(plugin.join("skills/cca-portal/SKILL.md")).unwrap();
+    let claude = unpack(&fixture, PortalClient::Claude, "claude.mcpb");
+    let manifest = read_json(&claude.path().join("manifest.json"));
+    assert_eq!(manifest["version"], CLAUDE_MCPB_VERSION);
+    assert_eq!(manifest["prompts"].as_array().unwrap().len(), 1);
+    assert!(manifest.get("tools").is_none());
+    for (app, text) in [
+        ("codex", skill.as_str()),
+        ("claude", manifest["prompts"][0]["text"].as_str().unwrap()),
+    ] {
+        let url = format!(
+            "cca-portal://portal?flavor=North_1&portal=my-portal&app={app}&action=switch_saved_provider"
+        );
+        let (_, fallback) = text.split_once(&url).unwrap();
+        assert!(fallback
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("「已保存的 API 线路」，点击「预览变更」"));
+    }
+    assert_eq!(
+        export(&fixture, PortalClient::Antigravity).unwrap().bytes,
+        export(&flavor(), PortalClient::Antigravity).unwrap().bytes
+    );
 }
 
 #[test]

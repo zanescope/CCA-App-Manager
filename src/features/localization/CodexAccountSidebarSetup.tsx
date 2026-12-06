@@ -42,6 +42,9 @@ export function CodexAccountSidebarSetup({ asarPath, privacyMode, actions }: Pro
             <br />
             {privacyMode ? "安装路径已隐藏" : preview.installRoot}
             {preview.providerOrigin && <><br />服务商 {maskSensitive(preview.providerOrigin, privacyMode)}</>}
+            {preview.balanceOrigin && (
+              <><br />只读余额查询将向 {maskSensitive(preview.balanceOrigin, privacyMode)} 发送当前线路的 API Key。</>
+            )}
           </p>
           <p>请先退出此便携副本。{preview.action === "install" ? "安装会修改应用资源和启动器，并建立版本绑定备份。" : "移除会从版本绑定备份恢复原版应用资源和启动器。"}</p>
           <div className="card-actions">

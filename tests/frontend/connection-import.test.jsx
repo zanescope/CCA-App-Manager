@@ -342,6 +342,73 @@ test("the Codex portal opens a read-only diff on arrival and only confirms the c
 });
 
 const returnable = { slot: null, hasSavedProvider: false, recoveryPending: true, canReturnOfficial: true };
+const savedPortalRequest = { id: "saved-portal", kind: "savedProvider", client: "codex", providerHost: null, previewOnOpen: true };
+const savedRouteReady = { slot: "Official", hasSavedProvider: true, recoveryPending: false, canReturnOfficial: false };
+
+test.each([["codex", "codex"], ["claude", "claude-desktop"]])(
+  "the %s manager portal opens the saved route privately and only applies the current preview on confirmation",
+  async (portalClient, client) => {
+    const action = { kind: "manager_deep_link", id: "switch_saved_provider", label: "预览已保存的 API 线路" };
+    ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal, actions: [...portal.actions, action] } });
+    ipc.getConnectionStatus.mockResolvedValue(savedRouteReady);
+    ipc.getPrivacyMode.mockResolvedValue(true);
+    ipc.activateClientPortalAction.mockImplementation(async () => {
+      latest = { ...savedPortalRequest, client, id: "saved-" + ipc.activateClientPortalAction.mock.calls.length };
+    });
+    await render();
+    for (const choice of ["取消预览", "确认切换"]) {
+      await click(portal.displayName);
+      await choosePortalClient("antigravity");
+      expect(button(action.label)).toBeUndefined();
+      await choosePortalClient(portalClient);
+      await click(action.label);
+      expect(ipc.activateClientPortalAction).toHaveBeenLastCalledWith(portalClient, action.id);
+      expect(diff().textContent).toContain("官方订阅 → 第三方 API");
+      expect(password()).toBeNull();
+      for (const value of [host, apiKey, preview.confirmation]) expect(element.innerHTML).not.toContain(value);
+      expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+      await click(choice);
+    }
+    expect(ipc.previewConnectionImport.mock.calls).toEqual([["saved-1"], ["saved-2"]]);
+    expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([[client, preview.confirmation]]);
+  }
+);
+
+test.each([
+  [{ ...savedRouteReady, hasSavedProvider: false }, "没有已保存"],
+  [{ ...savedRouteReady, slot: "Provider" }, "当前已使用"],
+  [{ ...savedRouteReady, recoveryPending: true, canReturnOfficial: true }, "上次未完成"],
+  [{ ...savedRouteReady, slot: null }, "核对当前槽位"],
+])("the saved portal checks local eligibility before requesting a preview", async (unavailable, reason) => {
+  ipc.getConnectionStatus.mockResolvedValue(unavailable);
+  latest = savedPortalRequest;
+  await render();
+  expect(external().textContent).toContain(reason);
+  expect(button("预览变更")).toBeUndefined();
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  ipc.getConnectionStatus.mockResolvedValue(savedRouteReady);
+  await click("刷新状态");
+  expect(diff().textContent).toContain("官方订阅 → 第三方 API");
+  expect(ipc.previewConnectionImport).toHaveBeenCalledTimes(1);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("an unreadable saved route discards its late portal receipt", async () => {
+  ipc.getConnectionStatus.mockResolvedValue(savedRouteReady);
+  const delayed = Promise.withResolvers();
+  ipc.previewConnectionImport.mockReturnValueOnce(delayed.promise);
+  latest = savedPortalRequest;
+  await render();
+  expect(ipc.previewConnectionImport).toHaveBeenCalledTimes(1);
+  ipc.getConnectionStatus.mockRejectedValueOnce(new Error(apiKey));
+  await click("刷新状态");
+  expect(external()).toBeNull();
+  await act(async () => delayed.resolve(preview));
+  expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
+  expect(button("确认切换")).toBeUndefined();
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
 const blockedReturn = { ...returnable, canReturnOfficial: false };
 const officialReturnDiff = {
   from: "Provider", to: "Official", confirmation: "pending-official-return", providerHost: null,
@@ -577,6 +644,177 @@ test("host packages require build opt-in and a fresh explicit export for the sel
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
+const codexSidebarPortal = {
+  ...portal, codexInProcessSidebar: true, statusEnabled: true, presentations: { codex: "sidebar" },
+};
+const codexSidebarAsar = "D:/portable-fixture/resources/app.asar";
+const windowsCodexScan = {
+  os: "windows", arch: "x86_64",
+  codex: { detected: true, installKind: "portable", asarPath: codexSidebarAsar, notes: [] },
+  claude: { notes: [] }, antigravity: { notes: [] },
+};
+
+test("the Windows Codex portal goes to the existing review without starting installation", async () => {
+  const base = useWorkbench.getMockImplementation()();
+  const review = vi.fn().mockResolvedValue({
+    action: "install", version: "26.1123.13983.0", confirmation: "native-sidebar-receipt",
+    installRoot: "D:/portable-fixture", providerOrigin: null, balanceOrigin: null,
+  });
+  const apply = vi.fn().mockResolvedValue(undefined);
+  const clone = vi.fn();
+  const workbench = {
+    ...base,
+    lifecycle: { ...base.lifecycle, handleCodexPortableClone: clone },
+    localization: { handlePreviewCodexAccountSidebar: review, handleApplyCodexAccountSidebar: apply },
+  };
+  useWorkbench.mockReturnValue(workbench);
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: codexSidebarPortal });
+  ipc.getClientPortalStatus.mockResolvedValue({ mode: "official" });
+  await render();
+  await click(portal.displayName);
+  expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
+
+  useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan: windowsCodexScan } });
+  await render();
+  expect(element.querySelector("#portal-presentation").selectedOptions[0].textContent).toBe("Codex 原侧栏");
+  expect(element.textContent).toContain("完成后可关闭管理器");
+  expect(button("保存入口安装包")).toBeUndefined();
+  await click("前往设置 Codex 原侧栏");
+  expect(element.querySelector(".client-portal")).toBeNull();
+  expect(document.activeElement.textContent).toBe("Codex Desktop / CLI");
+  expect(button("预览安装账户侧栏")).toBeTruthy();
+  expect(button("确认安装")).toBeUndefined();
+  expect(clone).not.toHaveBeenCalled();
+  expect(review).not.toHaveBeenCalled();
+  expect(apply).not.toHaveBeenCalled();
+  expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
+
+  await click("预览安装账户侧栏");
+  expect(review).toHaveBeenCalledExactlyOnceWith(codexSidebarAsar, "install");
+  expect(apply).not.toHaveBeenCalled();
+  await click("取消");
+  expect(apply).not.toHaveBeenCalled();
+  await click("预览安装账户侧栏");
+  await click("确认安装");
+  expect(apply).toHaveBeenCalledExactlyOnceWith(codexSidebarAsar, expect.objectContaining({
+    action: "install", confirmation: "native-sidebar-receipt",
+  }));
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("an explicit Codex compatibility package choice survives delayed platform discovery", async () => {
+  const workbench = useWorkbench.getMockImplementation()();
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: codexSidebarPortal });
+  ipc.getClientPortalStatus.mockResolvedValue({ mode: "official" });
+  ipc.exportClientPortalPackage.mockResolvedValue("codex-sidebar.zip");
+  await render();
+  await click(portal.displayName);
+  const select = element.querySelector("#portal-presentation");
+  await act(async () => { select.value = "sidebar"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+
+  useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan: windowsCodexScan } });
+  await render();
+  expect(select.selectedOptions[0].textContent).toBe("Codex 全局侧栏（兼容包）");
+  expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
+  expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
+  await click("保存入口安装包");
+  expect(ipc.exportClientPortalPackage).toHaveBeenCalledExactlyOnceWith("codex", "sidebar");
+  await choosePortalClient("antigravity");
+  expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
+  expect(button("安装到 Antigravity App")).toBeTruthy();
+  await choosePortalClient("codex");
+  expect(button("前往设置 Codex 原侧栏")).toBeTruthy();
+  expect(element.textContent).not.toContain("codex-sidebar.zip");
+});
+
+test("a Codex static export keeps its chosen package when the Windows scan arrives during export", async () => {
+  const workbench = useWorkbench.getMockImplementation()();
+  const exporting = Promise.withResolvers();
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: codexSidebarPortal });
+  ipc.getClientPortalStatus.mockResolvedValue({ mode: "official" });
+  ipc.exportClientPortalPackage.mockReturnValueOnce(exporting.promise);
+  await render();
+  await click(portal.displayName);
+  await click("保存入口安装包");
+  expect(ipc.exportClientPortalPackage).toHaveBeenCalledExactlyOnceWith("codex");
+
+  useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan: windowsCodexScan } });
+  await render();
+  expect(element.querySelector("#portal-presentation").selectedOptions[0].textContent).toBe("静态快捷入口");
+  expect(button("保存入口安装包").disabled).toBe(true);
+  await act(async () => exporting.resolve("codex-static.zip"));
+  expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
+  expect(element.textContent).toContain("codex-static.zip");
+});
+
+test.each([
+  ["linux", "x86_64", true],
+  ["windows", "aarch64", true],
+  ["windows", "x86_64", false],
+])("the Codex portal keeps its package flow on %s/%s with native opt-in %s", async (os, arch, codexInProcessSidebar) => {
+  const workbench = useWorkbench.getMockImplementation()();
+  useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan: { ...windowsCodexScan, os, arch } } });
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...codexSidebarPortal, codexInProcessSidebar } });
+  ipc.getClientPortalStatus.mockResolvedValue({ mode: "official" });
+  await render();
+  await click(portal.displayName);
+  expect(element.querySelector("#portal-presentation").selectedOptions[0].textContent).toBe("静态快捷入口");
+  expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
+  expect(button("保存入口安装包")).toBeTruthy();
+});
+
+test.each([false, true])("Claude account panel copies only the approved address with registered OAuth %s", async (registeredOAuth) => {
+  const endpoint = "https://service.example/readonly/mcp";
+  const clientId = "registered-desktop-client";
+  ipc.getPrivacyMode.mockResolvedValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal,
+    claudeAppMcpUrl: endpoint, statusEnabled: true,
+    claudeAppOAuth: registeredOAuth ? { clientId, scope: "account:read" } : undefined,
+    presentations: { claude: "sidebar" },
+  } });
+  ipc.exportClientPortalPackage.mockResolvedValue("claude-account-connector.zip");
+  const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  try {
+    await render();
+    await click(portal.displayName);
+    await choosePortalClient("claude");
+    expect(element.querySelector("#portal-presentation").value).toBe("sidebar");
+    expect(element.textContent).toContain("Claude 账户面板");
+    expect(element.textContent).toContain("Add custom connector");
+    expect(element.textContent).toContain("Artifacts");
+    const thirdPartySetup = [...element.querySelectorAll("details")].find(
+      details => details.querySelector("summary")?.textContent.includes("Claude 第三方 API"),
+    );
+    expect(thirdPartySetup.open).toBe(false);
+    expect(thirdPartySetup.textContent).toContain("Streamable HTTP");
+    expect(thirdPartySetup.textContent).toContain("Test this connection");
+    expect(thirdPartySetup.textContent.includes("Bring your own client")).toBe(registeredOAuth);
+    expect(thirdPartySetup.textContent.includes("「Customize → Connectors」，在该连接器右侧点「Connect」")).toBe(registeredOAuth);
+    expect(thirdPartySetup.textContent).toContain("Pin（固定）");
+    expect(thirdPartySetup.textContent).toContain("Pinned（已固定）点击同一会话");
+    expect(thirdPartySetup.textContent).toContain("Expand view（展开视图）");
+    expect(thirdPartySetup.textContent).toContain("若重启后未看到面板，在原会话重新请 Claude 打开账户面板");
+    expect(thirdPartySetup.textContent).toContain("请让部署管理员核对 Claude 的 MCP Apps 渲染策略");
+    expect(element.textContent).toContain("连接器地址已隐藏");
+    expect(element.innerHTML).not.toContain(endpoint);
+    expect(element.innerHTML).not.toContain(clientId);
+    expect(element.textContent).not.toContain("在管理器查看余额");
+    expect(copy).not.toHaveBeenCalled();
+    await click("复制连接器地址");
+    expect(copy).toHaveBeenCalledExactlyOnceWith(endpoint);
+    expect(element.textContent).toContain("已复制连接器地址");
+    await click("保存连接器说明");
+    expect(ipc.exportClientPortalPackage).toHaveBeenCalledExactlyOnceWith("claude", "sidebar");
+    expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    await choosePortalClient("codex");
+    expect(button("复制连接器地址")).toBeUndefined();
+    expect(element.textContent).not.toContain("Claude 第三方 API");
+  } finally {
+    copy.mockRestore();
+  }
+});
+
 test("Antigravity App is the default export when an IDE statusbar is also available", async () => {
   ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal,
     antigravityAppMcpUrl: "https://service.example/mcp",
@@ -627,9 +865,9 @@ test("an Antigravity App account panel without website or switch actions is avai
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
-test("Windows installs only the App package after an explicit action and preserves the ZIP option", async () => {
+test.each(["windows", "linux"])("%s installs only the App package after an explicit action and preserves the ZIP option", async (os) => {
   const workbench = useWorkbench.getMockImplementation()();
-  const scan = { os: "windows", codex: { notes: [] }, claude: { notes: [] }, antigravity: { notes: [] } };
+  const scan = { os, codex: { notes: [] }, claude: { notes: [] }, antigravity: { notes: [] } };
   useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan } });
   ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal,
     antigravityAppMcpUrl: "https://service.example/mcp",
@@ -642,14 +880,24 @@ test("Windows installs only the App package after an explicit action and preserv
   await choosePortalClient("antigravity");
   expect(ipc.installAntigravityAppPlugin).not.toHaveBeenCalled();
   expect(button("保存入口安装包")).toBeTruthy();
+  const firstInstallRecovery = "首次安装后，若「已安装」列出插件但左侧账户入口尚未出现，从插件的「⋯」菜单停用后重新启用。";
+  const restartServer = "进入「MCP」，从账户服务的「⋯」菜单选择「Restart（重启）」。重启后，从左侧重新打开全页面板。右侧面板需先关闭旧标签再打开。";
+  const reopenPanel = "从插件的「⋯」菜单停用后重新启用，再打开面板。";
+  const restartApp = "重试后仍无法查询时，请完全退出 Antigravity App 再打开。";
+  const textWithAppHelp = element.textContent;
+  expect(textWithAppHelp).toContain(firstInstallRecovery);
+  expect(textWithAppHelp).toContain(restartServer);
+  expect(textWithAppHelp.indexOf(firstInstallRecovery)).toBeLessThan(textWithAppHelp.indexOf(restartServer));
+  expect(textWithAppHelp.indexOf(restartServer)).toBeLessThan(textWithAppHelp.indexOf(reopenPanel));
+  expect(element.textContent).toContain(reopenPanel + "入口仍未出现、连接一直显示 Starting… 或" + restartApp);
   await click("安装到 Antigravity App");
   expect(ipc.installAntigravityAppPlugin).toHaveBeenCalledExactlyOnceWith();
   expect(button("安装到 Antigravity App").disabled).toBe(true);
   await act(async () => installing.resolve("installed"));
   expect(element.textContent).toContain("插件已安装");
-  expect(element.textContent).toContain("连接持续显示 Starting…");
-  expect(element.textContent).toContain("重启后面板无法查询");
-  expect(element.textContent).toContain("停用后重新启用，再打开账户面板");
+  expect(element.textContent).toContain(firstInstallRecovery);
+  expect(element.textContent).toContain(restartServer);
+  expect(element.textContent).toContain(reopenPanel);
   await click("安装到 Antigravity App");
   expect(element.textContent).toContain("插件已存在或安装位置已占用");
 
@@ -657,6 +905,9 @@ test("Windows installs only the App package after an explicit action and preserv
   await act(async () => { select.value = "ideStatusBar"; select.dispatchEvent(new Event("change", { bubbles: true })); });
   expect(button("安装到 Antigravity App")).toBeUndefined();
   expect(element.textContent).not.toContain("插件已存在或安装位置已占用");
+  expect(element.textContent).not.toContain(firstInstallRecovery);
+  expect(element.textContent).not.toContain(restartServer);
+  expect(element.textContent).not.toContain(reopenPanel);
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
   expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();

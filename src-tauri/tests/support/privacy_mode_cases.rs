@@ -71,6 +71,11 @@ fn privacy_fails_closed_on_external_change_corrupt_data_or_failed_save_and_can_b
     assert!(privacy.sidebar_hidden());
     fs::remove_dir(&file).unwrap();
     fs::rename(previous, &file).unwrap();
+    // The independent portal may start after the original writer has gone.
+    // Restoring an old opt-out cannot clear the interrupted save marker.
+    let separate_window = PrivacyMode::new(&dir);
+    assert!(separate_window.read().unwrap());
+    assert!(separate_window.sidebar_hidden());
     privacy.reset_sidebar();
     assert!(invoke(&view, "get_privacy_mode", json!({})).is_err());
     assert!(privacy.sidebar_hidden());

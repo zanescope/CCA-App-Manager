@@ -83,6 +83,26 @@ mod tests {
     const OFFICIAL: &str = "cca://switch-mode?app=codex&mode=official";
 
     #[test]
+    fn linux_bundles_forward_one_url_and_use_the_edition_mime_types() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        for format in ["deb", "rpm"] {
+            assert_eq!(
+                config["bundle"]["linux"][format]["desktopTemplate"],
+                "linux/cca-app-manager.desktop"
+            );
+        }
+        let desktop_entry = include_str!("../linux/cca-app-manager.desktop");
+        assert_eq!(
+            desktop_entry.lines().find(|line| line.starts_with("Exec=")),
+            Some("Exec={{exec}} %u")
+        );
+        assert!(desktop_entry
+            .lines()
+            .any(|line| line == "MimeType={{mime_type}};"));
+    }
+
+    #[test]
     fn packaged_scheme_and_opened_event_deliver_one_native_request_and_a_payload_free_main_wakeup()
     {
         let config: serde_json::Value =
@@ -90,6 +110,12 @@ mod tests {
         assert_eq!(
             config["plugins"]["deep-link"]["desktop"]["schemes"],
             serde_json::json!(["cca"])
+        );
+        let portal: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.portal.conf.json")).unwrap();
+        assert_eq!(
+            portal["plugins"]["deep-link"]["desktop"]["schemes"],
+            serde_json::json!(["cca", "cca-portal"])
         );
         let app = mock_builder()
             .manage(ConnectionIpcState::production())

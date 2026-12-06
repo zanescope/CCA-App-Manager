@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AllAppsScanReport, BrandTitleMode } from "../../shared/ipc";
 import { maskSensitive } from "../../shared/privacy";
@@ -9,11 +10,16 @@ interface LocalizationPageProps {
   scan: AllAppsScanReport | null;
   privacyMode: boolean;
   actions: LocalizationController;
+  focusCodex?: boolean;
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
 }
 
-export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortableClone }: LocalizationPageProps) {
+export function LocalizationPage({ scan, privacyMode, actions, focusCodex, handleCodexPortableClone }: LocalizationPageProps) {
   const { flavor } = useFlavor();
+  const codexHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (focusCodex) codexHeading.current?.focus();
+  }, [focusCodex]);
   const {
     asarPreview,
     antigravityBrandMode,
@@ -33,7 +39,7 @@ export function LocalizationPage({ scan, privacyMode, actions, handleCodexPortab
         {/* Codex Card */}
         <section className="card">
           <div className="card-header">
-            <h2 className="card-title">Codex Desktop / CLI</h2>
+            <h2 className="card-title" tabIndex={-1} ref={codexHeading}>Codex Desktop / CLI</h2>
             <span className={`status-badge ${scan?.codex.detected ? "status-ok" : "status-missing"}`}>
               {scan?.codex.detected ? `已检测到（${scan.codex.installKind}）` : "未检测到"}
             </span>

@@ -180,7 +180,7 @@ fn missing_empty_and_raw_bytes_stay_distinct_and_damaged_or_rebound_snapshots_fa
     assert!(store.items.borrow().is_empty());
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[test]
 #[ignore = "requires an unlocked native user credential store; uses a unique, disposable application entry"]
 fn native_credential_store_roundtrips_binary_overwrites_and_deletes_disposable_entry() {

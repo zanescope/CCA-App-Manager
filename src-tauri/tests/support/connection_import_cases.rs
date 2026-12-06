@@ -120,7 +120,7 @@ fn shell_root_path_preserves_the_existing_route_and_exact_portal_authorization()
     assert!(fixture.memory.values.lock().unwrap().is_empty());
     assert!(fixture.opened.lock().unwrap().is_empty());
 }
-fn receive(
+pub(super) fn receive(
     app: &tauri::App<MockRuntime>,
     view: &tauri::WebviewWindow<MockRuntime>,
     raw: &str,
@@ -130,7 +130,7 @@ fn receive(
         .receive_connection_link(raw));
     pending(view)
 }
-fn import_preview(
+pub(super) fn import_preview(
     view: &tauri::WebviewWindow<MockRuntime>,
     draft: &Value,
     key: Option<&str>,

@@ -4,7 +4,7 @@ const { createSession } = require('./catalog.cjs');
 const catalog = require('./catalog.json');
 const local = catalog.client === 'codex' && catalog.bridgeId;
 const account = local && catalog.accountStatusUrl ? require('./account.cjs') : null;
-const routes = local ? require('./navigation.cjs').createNavigation(catalog, require('./manager-peer.cjs').hasLiveManager) : [];
+const routes = local ? require('./navigation.cjs').createNavigation(catalog) : [];
 const dispatch = createSession(undefined, account, routes);
 const write = response => process.stdout.write(JSON.stringify(response) + '\n');
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {

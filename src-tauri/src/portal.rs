@@ -1,5 +1,6 @@
 //! Desktop shortcuts resolve against the receiving distribution. No URL, file path,
 //! connection request or confirmation ticket is accepted from the renderer.
+use crate::connections::connection_import::ConnectionImportKind;
 use crate::flavor::{
     BuildFlavor, ClientPortal, PortalAction, PortalHostPlacement, PortalPresentation,
 };
@@ -58,11 +59,20 @@ pub(crate) fn native_menu_requested(portal: &ClientPortal, client: PortalClient)
 }
 
 pub(crate) fn official_link(flavor: &BuildFlavor, client: PortalClient) -> Option<String> {
+    switch_link(flavor, client, "switch_official")
+}
+
+pub(crate) fn saved_provider_link(flavor: &BuildFlavor, client: PortalClient) -> Option<String> {
+    switch_link(flavor, client, "switch_saved_provider")
+}
+
+fn switch_link(flavor: &BuildFlavor, client: PortalClient, action_id: &str) -> Option<String> {
     client.connection()?;
     let portal = enabled_portal(flavor, client)?;
-    let has_switch = portal.actions.iter().any(|action|
-        matches!(action, PortalAction::ManagerDeepLink { id, .. } if id == "switch_official"));
-    has_switch.then(|| portal_link(flavor, portal, client, "switch_official"))
+    let has_switch = portal.actions.iter().any(
+        |action| matches!(action, PortalAction::ManagerDeepLink { id, .. } if id == action_id),
+    );
+    has_switch.then(|| portal_link(flavor, portal, client, action_id))
 }
 
 const PORTAL_PREFIX: &str = "cca://portal?";
@@ -95,23 +105,31 @@ fn matches_issued_query(link: Option<String>, query: &str) -> bool {
     link.as_deref().and_then(|s| s.strip_prefix(PORTAL_PREFIX)) == Some(query)
 }
 
-pub(crate) fn account_query_target(query: &str, flavor: &BuildFlavor) -> Option<ConnectionClient> {
-    [PortalClient::Codex, PortalClient::Claude]
-        .into_iter()
-        .find(|&client| matches_issued_query(account_link(flavor, client), query))
-        .and_then(PortalClient::connection)
-}
-
-pub(crate) fn official_query_target(query: &str, flavor: &BuildFlavor) -> Option<ConnectionClient> {
-    [PortalClient::Codex, PortalClient::Claude]
-        .into_iter()
-        .find(|&client| matches_issued_query(official_link(flavor, client), query))
-        .and_then(PortalClient::connection)
+pub(crate) fn query_target(
+    query: &str,
+    flavor: &BuildFlavor,
+) -> Option<(ConnectionClient, ConnectionImportKind)> {
+    use ConnectionImportKind::{Official, PortalStatus, SavedProvider};
+    for (client, target) in [
+        (PortalClient::Codex, ConnectionClient::Codex),
+        (PortalClient::Claude, ConnectionClient::ClaudeDesktop),
+    ] {
+        for (kind, link) in [
+            (PortalStatus, account_link(flavor, client)),
+            (Official, official_link(flavor, client)),
+            (SavedProvider, saved_provider_link(flavor, client)),
+        ] {
+            if matches_issued_query(link, query) {
+                return Some((target, kind));
+            }
+        }
+    }
+    None
 }
 
 pub(crate) enum Destination {
     Website(Url),
-    OfficialPreview(String),
+    SwitchPreview(String),
 }
 
 pub(crate) fn destination(
@@ -129,11 +147,13 @@ pub(crate) fn destination(
                 return account_website(flavor, client, url).map(Destination::Website);
             }
             PortalAction::ManagerDeepLink { id, .. }
-                if id == action_id && id == "switch_official" =>
+                if id == action_id
+                    && matches!(id.as_str(), "switch_official" | "switch_saved_provider") =>
             {
-                return official_link(flavor, client)
-                    .map(Destination::OfficialPreview)
-                    .ok_or_else(unavailable);
+                client.connection().ok_or_else(unavailable)?;
+                return Ok(Destination::SwitchPreview(portal_link(
+                    flavor, portal, client, id,
+                )));
             }
             _ => {}
         }
@@ -187,7 +207,7 @@ type OpenWebsite = dyn Fn(&Url) -> std::io::Result<()> + Send + Sync;
 /// Native services supplied by the desktop shell. IPC callers can only choose configured IDs.
 pub struct PortalDesktop {
     downloads: Option<std::path::PathBuf>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     user_home: Option<std::path::PathBuf>,
     open: Box<OpenWebsite>,
 }
@@ -199,13 +219,13 @@ impl PortalDesktop {
     ) -> Self {
         Self {
             downloads,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             user_home: None,
             open: Box::new(open),
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn with_user_home(mut self, home: Option<std::path::PathBuf>) -> Self {
         self.user_home = home;
         self
@@ -214,7 +234,7 @@ impl PortalDesktop {
     pub(crate) fn system<R: tauri::Runtime>(app: &tauri::App<R>) -> Self {
         use tauri::Manager;
         let desktop = Self::new(app.path().download_dir().ok(), system_open);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let desktop = desktop.with_user_home(app.path().home_dir().ok());
         desktop
     }
@@ -373,7 +393,7 @@ pub(crate) fn install_antigravity_app_plugin(
     flavor: &BuildFlavor,
     coordinator: &workbench::coordinator::OperationCoordinator,
 ) -> Result<AntigravityAppPluginInstallResult, IpcError> {
-    #[cfg(all(windows, any(cca_client_portal, test)))]
+    #[cfg(all(any(windows, target_os = "linux"), any(cca_client_portal, test)))]
     {
         let client = PortalClient::Antigravity;
         let portal = enabled_portal(flavor, client).ok_or_else(unavailable)?;
@@ -389,10 +409,10 @@ pub(crate) fn install_antigravity_app_plugin(
                     .into()
             })
     }
-    #[cfg(not(all(windows, any(cca_client_portal, test))))]
+    #[cfg(not(all(any(windows, target_os = "linux"), any(cca_client_portal, test))))]
     {
         let _ = (&desktop, flavor, coordinator);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let _ = &desktop.user_home;
         Err(unavailable())
     }

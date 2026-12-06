@@ -15,6 +15,7 @@ const secondKey = "cca-test-key-two";
 const publicV4 = { address: "93.184.215.14", family: 4 };
 const publicV6 = { address: "2606:4700::1111", family: 6 };
 const unavailable = { mode: "unavailable", keyStatus: "unknown" };
+const invalidApiKey = { error: { code: "invalid_api_key" } };
 const status = (keyStatus, balanceCny) => ({
   mode: "provider", keyStatus, hidden: false, ...(balanceCny === undefined ? {} : { balanceCny }),
 });
@@ -24,7 +25,7 @@ function json(res, payload, code = 200) {
   res.end(JSON.stringify(payload));
 }
 
-async function fixture(t) {
+async function fixture(t, { separateBalanceOrigin = false } = {}) {
   const root = path.join(__dirname, "..");
   // This isolated certificate and key are fixtures shared only by the TLS test origin.
   const [key, cert, source] = await Promise.all([
@@ -39,6 +40,8 @@ async function fixture(t) {
   await fs.writeFile(path.join(shared, "privacy-mode.json"), "false");
 
   const requests = [];
+  const separateRequests = [];
+  const opened = [];
   const pinning = [];
   const wire = {
     answers: [publicV4],
@@ -52,17 +55,33 @@ async function fixture(t) {
     wire.respond(req, res);
   });
   await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  let balanceServer;
+  if (separateBalanceOrigin) {
+    balanceServer = https.createServer({ key, cert }, (req, res) => {
+      separateRequests.push({ method: req.method, url: req.url, auth: req.headers.authorization });
+      wire.respond(req, res);
+    });
+    await new Promise((resolve, reject) => {
+      balanceServer.once("error", reject).listen(0, "127.0.0.1", resolve);
+    });
+  }
   t.after(async () => {
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
+    for (const listener of [server, balanceServer].filter(Boolean)) {
+      listener.closeAllConnections();
+      await new Promise(resolve => listener.close(resolve));
+    }
     const resolved = await fs.realpath(appData);
     assert.equal(path.dirname(resolved), tempRoot);
     assert.ok(path.basename(resolved).startsWith("cca-account-https-"));
     await fs.rm(resolved, { recursive: true });
   });
 
-  function client({ serverHost = host, trustFixture = true, timeout = AbortSignal.timeout } = {}) {
+  function client({
+    serverHost = host, trustFixture = true, timeout = AbortSignal.timeout,
+    balanceFormat, allowModelKeyOnBalanceOrigin, webActions, validationOnly = false,
+  } = {}) {
     const origin = `https://${serverHost}:${server.address().port}`;
+    const balanceOrigin = balanceServer ? `https://${serverHost}:${balanceServer.address().port}` : origin;
     const provider = {
       base_url: origin + "/v1", wire_api: "responses", requires_openai_auth: false,
       experimental_bearer_token: firstKey,
@@ -85,6 +104,7 @@ async function fixture(t) {
     const requireFixture = id => {
       if (id === "electron") return {
         BrowserWindow: { fromWebContents: () => ({}) },
+        shell: { async openExternal(url) { opened.push(url); } },
         ipcMain: { handle(channel, read) {
           assert.equal(channel, "cca:codex-account:read");
           handler = read;
@@ -129,25 +149,34 @@ async function fixture(t) {
       AbortSignal: { timeout }, performance: { now: () => now }, process: { env: { LOCALAPPDATA: appData } },
     });
     module.exports.install(() => connection, {
-      balance: origin + "/balance", validation: origin + "/v1/models",
-      balanceCooldownMs: 1000, validationCooldownMs: 60_000,
+      ...(validationOnly ? {} : { balance: balanceOrigin + "/balance", balanceCooldownMs: 1000 }),
+      validation: origin + "/v1/models", validationCooldownMs: 60_000,
+      balanceFormat, allowModelKeyOnBalanceOrigin, webActions,
     });
-    const frame = { url: "app://-/index.html" };
-    const sender = { mainFrame: frame, getType: () => "window", isDestroyed: () => false };
+    function openWindow() {
+      const frame = { url: "app://-/index.html" };
+      const sender = { mainFrame: frame, getType: () => "window", isDestroyed: () => false };
+      return {
+        frame,
+        async read(action = "account", ...args) {
+          const serialized = JSON.stringify(await handler({ sender, senderFrame: frame }, action, ...args));
+          assert.ok(!serialized.includes(firstKey) && !serialized.includes(secondKey));
+          assert.ok(!serialized.includes("synthetic-model"));
+          return JSON.parse(serialized);
+        },
+      };
+    }
     return {
-      origin, provider, frame,
+      origin, provider, openWindow, ...openWindow(),
       advance(ms) { now += ms; },
       connected(value) { connected = value; },
       replaceConnection() { connection = makeConnection(); },
-      async read() {
-        const serialized = JSON.stringify(await handler({ sender, senderFrame: frame }, "account"));
-        assert.ok(!serialized.includes(firstKey) && !serialized.includes(secondKey));
-        assert.ok(!serialized.includes("synthetic-model"));
-        return JSON.parse(serialized);
-      },
     };
   }
-  return { wire, requests, pinning, client };
+  return {
+    wire, requests, separateRequests, opened, pinning, client,
+    setPrivacy: hidden => fs.writeFile(path.join(shared, "privacy-mode.json"), JSON.stringify(hidden)),
+  };
 }
 
 test("production requests use the pinned HTTPS origin and reject untrusted or mismatched certificates", async t => {
@@ -190,7 +219,7 @@ test("independent key evidence and cooldowns belong to the active credential and
   const { client, requests, wire } = await fixture(t);
   wire.respond = (req, res) => {
     if (req.url === "/balance" || req.headers.authorization === "Bearer " + firstKey) {
-      json(res, { error: "rejected" }, 401);
+      json(res, invalidApiKey, 401);
     } else {
       json(res, { data: [{ id: "synthetic-model" }] });
     }
@@ -243,7 +272,7 @@ test("balance and validation redirects end at their first response", async t => 
 test("new balance evidence supersedes an earlier independent key rejection", async t => {
   const { client, requests, wire } = await fixture(t);
   const sidebar = client();
-  wire.respond = (_, res) => json(res, {}, 401);
+  wire.respond = (_, res) => json(res, invalidApiKey, 401);
   assert.deepEqual(await sidebar.read(), status("invalid"));
 
   sidebar.advance(1000);
@@ -273,7 +302,7 @@ test("a successful subscription response verifies the key without exposing a bal
       return json(res, { object: "billing_subscription", hard_limit_usd: 42 });
     }
     if (validationCode === 200) return json(res, { data: [{ id: "synthetic-model" }] });
-    json(res, { error: "key verification unavailable" }, validationCode);
+    json(res, validationCode === 401 ? invalidApiKey : {}, validationCode);
   };
 
   assert.deepEqual(await sidebar.read(), status("valid"));
@@ -289,6 +318,321 @@ test("a successful subscription response verifies the key without exposing a bal
   validationCode = 401;
   assert.deepEqual(await sidebar.read(), status("invalid"));
   assert.equal(requests.filter(req => req.url === "/v1/models").length, 3);
+});
+
+test("a separate balance origin requires explicit approval and independent model key validation", async t => {
+  const { client, wire, requests, separateRequests, setPrivacy } = await fixture(t, { separateBalanceOrigin: true });
+  assert.throws(() => client({ balanceFormat: "usdKeyBudget" }));
+  assert.throws(() => client({ allowModelKeyOnBalanceOrigin: true }));
+  const sidebar = client({ balanceFormat: "usdKeyBudget", allowModelKeyOnBalanceOrigin: true });
+  let valid = false;
+  let available = true;
+  wire.respond = (req, res) => {
+    if (req.url === "/v1/models") {
+      return valid ? json(res, { data: [{ id: "synthetic-model" }] }) : json(res, invalidApiKey, 401);
+    }
+    return available ? json(res, { budget: 20, remaining: 12.375, label: secondKey }) : json(res, {}, 503);
+  };
+
+  assert.deepEqual(await sidebar.read(), status("invalid"));
+  assert.deepEqual(separateRequests, []);
+  assert.equal(requests.length, 1);
+
+  valid = true;
+  sidebar.provider.experimental_bearer_token = secondKey;
+  const amount = { balance: { amount: 12.375, scope: "keyBudget", currency: "USD" } };
+  assert.deepEqual(await sidebar.read(), { ...status("valid"), ...amount });
+  assert.deepEqual(requests.map(req => req.url), ["/v1/models", "/v1/models"]);
+  assert.deepEqual(separateRequests, [{ method: "GET", url: "/balance", auth: "Bearer " + secondKey }]);
+
+  sidebar.advance(1000);
+  available = false;
+  assert.deepEqual(await sidebar.read(), status("valid"));
+  sidebar.advance(1000);
+  available = true;
+  await setPrivacy(true);
+  assert.deepEqual(await sidebar.read(), { ...status("valid"), hidden: true });
+  assert.equal(separateRequests.length, 3);
+
+  sidebar.provider.base_url = sidebar.origin.replace(host, "outside.example.test") + "/v1";
+  assert.deepEqual(await sidebar.read(), unavailable);
+  assert.equal(separateRequests.length, 3);
+});
+
+test("explicit formats keep the reported balance scope and USD key limit distinct", async t => {
+  const { client, wire } = await fixture(t);
+  const models = (req, res) => {
+    if (req.url !== "/v1/models") return false;
+    json(res, { data: [{ id: "synthetic-model" }] });
+    return true;
+  };
+  const reported = client({ balanceFormat: "reportedBalance" });
+  for (const scope of ["accountAvailable", "wallet", "subscription", "rebate"]) {
+    wire.respond = (req, res) => {
+      if (!models(req, res)) json(res, { data: { balance: 8.85, currency: "CNY", scope } });
+    };
+    assert.deepEqual(await reported.read(), {
+      ...status("valid"), balance: { amount: 8.85, currency: "CNY", scope },
+    });
+    reported.advance(1000);
+  }
+  wire.respond = (req, res) => {
+    if (!models(req, res)) json(res, { data: { balance: 8.85, currency: "CNY" } });
+  };
+  assert.deepEqual(await reported.read(), status("valid"));
+
+  const limited = client({ balanceFormat: "usdKeyLimit" });
+  wire.respond = (req, res) => {
+    if (!models(req, res)) json(res, { data: { limit: 100, limit_remaining: 74.5, label: firstKey } });
+  };
+  assert.deepEqual(await limited.read(), {
+    ...status("valid"), balance: { amount: 74.5, scope: "keyBudget", currency: "USD" },
+  });
+  const incompatible = [
+    { limit: null, limit_remaining: null },
+    { limit: 100, limit_remaining: 74.5, is_management_key: true },
+    { budget: 100, remaining: 74.5 },
+    { limit: 100, limit_remaining: 74.5, currency: "CNY" },
+  ];
+  for (const data of incompatible) {
+    limited.advance(1000);
+    wire.respond = (req, res) => {
+      if (!models(req, res)) json(res, { data });
+    };
+    assert.deepEqual(await limited.read(), status("valid"));
+  }
+});
+
+test("Sub2API usage scopes remain distinct from independent model key validation", async t => {
+  const { client, requests, setPrivacy, wire } = await fixture(t);
+  const sidebar = client({ balanceFormat: "sub2ApiUsage" });
+  const wallet = { mode: "unrestricted", isValid: true, unit: "USD", balance: 8.85, remaining: 8.85 };
+  const subscription = {
+    mode: "unrestricted", isValid: true, unit: "USD", remaining: 2,
+    subscription: { daily_limit_usd: null, weekly_limit_usd: 10, monthly_limit_usd: 25 },
+  };
+  const quota = {
+    mode: "quota_limited", isValid: true, status: "active", unit: "USD", remaining: 4,
+    quota: { limit: 10, remaining: 4, unit: "USD" },
+  };
+  const exhausted = {
+    ...quota, status: "quota_exhausted", remaining: 0, quota: { ...quota.quota, remaining: 0 },
+  };
+  let modelCode = 200;
+  let balanceCode = 200;
+  let modelError = "INVALID_API_KEY";
+  let payload = wallet;
+  wire.respond = (req, res) => {
+    if (req.url === "/v1/models") {
+      json(res, modelCode === 200 ? { data: [{ id: "synthetic-model" }] } : { code: modelError }, modelCode);
+    } else {
+      json(res, { ...payload, planName: firstKey }, balanceCode);
+    }
+  };
+  for (const [response, amount, scope] of [
+    [wallet, 8.85, "wallet"], [subscription, 2, "subscription"],
+    [quota, 4, "keyBudget"], [exhausted, 0, "keyBudget"],
+  ]) {
+    payload = response;
+    assert.deepEqual(await sidebar.read(), { ...status("valid"), balance: { amount, scope, currency: "USD" } });
+    sidebar.advance(1000);
+  }
+  assert.deepEqual(requests.map(({ url }) => url), ["/v1/models", "/balance", "/balance", "/balance", "/balance"]);
+
+  for (const response of [
+    { ...wallet, unit: "CNY" }, { ...wallet, isValid: false }, { ...wallet, code: 500 },
+    { ...wallet, balance: 9 }, { ...wallet, subscription: subscription.subscription },
+    { ...subscription, remaining: -1 }, { ...subscription, remaining: 11 },
+    { ...subscription, subscription: {} }, { ...quota, status: "expired" },
+    { ...quota, quota: { ...quota.quota, remaining: 9 } },
+    { ...quota, quota: undefined, rate_limits: [{ remaining: 3 }] },
+  ]) {
+    payload = response;
+    assert.deepEqual(await sidebar.read(), status("valid"));
+    sidebar.advance(1000);
+  }
+
+  payload = wallet;
+  balanceCode = 503;
+  assert.deepEqual(await sidebar.read(), status("valid"));
+  sidebar.advance(1000);
+  balanceCode = 200;
+  await setPrivacy(true);
+  assert.deepEqual(await sidebar.read(), { ...status("valid"), hidden: true });
+
+  modelCode = 401;
+  sidebar.replaceConnection();
+  const checksBefore = requests.length;
+  assert.deepEqual(await sidebar.read(), { ...status("invalid"), hidden: true });
+  assert.deepEqual(requests.slice(checksBefore).map(({ url }) => url), ["/v1/models"]);
+  modelCode = 403;
+  for (const [code, keyStatus] of [["SUBSCRIPTION_NOT_FOUND", "unknown"], ["API_KEY_EXPIRED", "invalid"]]) {
+    modelError = code;
+    sidebar.replaceConnection();
+    const before = requests.length;
+    assert.deepEqual(await sidebar.read(), { ...status(keyStatus), hidden: true });
+    assert.deepEqual(requests.slice(before).map(({ url }) => url), ["/v1/models"]);
+  }
+  modelCode = 200;
+  sidebar.replaceConnection();
+  assert.deepEqual(await sidebar.read(), { ...status("valid"), hidden: true });
+});
+
+test("Sub2API billing refusals still show the same-origin balance and leave the key unverified", async t => {
+  const { client, requests, setPrivacy, wire } = await fixture(t);
+  const sidebar = client({ balanceFormat: "sub2ApiUsage" });
+  const emptyWallet = { mode: "unrestricted", isValid: true, unit: "USD", balance: 0, remaining: 0 };
+  const exhaustedKey = {
+    mode: "quota_limited", isValid: true, status: "quota_exhausted", unit: "USD", remaining: 0,
+    quota: { limit: 10, remaining: 0, unit: "USD" },
+  };
+  let modelStatus, modelCode, usage, usageStatus = 200;
+  wire.respond = (req, res) => {
+    if (req.url === "/v1/models") json(res, { code: modelCode }, modelStatus);
+    else json(res, usage, usageStatus);
+  };
+  for (const [httpStatus, code, response, scope] of [
+    [403, "INSUFFICIENT_BALANCE", emptyWallet, "wallet"],
+    [429, "API_KEY_QUOTA_EXHAUSTED", exhaustedKey, "keyBudget"],
+  ]) {
+    [modelStatus, modelCode, usage] = [httpStatus, code, response];
+    await setPrivacy(false);
+    sidebar.replaceConnection();
+    const before = requests.length;
+    assert.deepEqual(await sidebar.read(), { ...status("unknown"), balance: { amount: 0, scope, currency: "USD" } });
+    assert.deepEqual(requests.slice(before).map(({ url }) => url), ["/v1/models", "/balance"]);
+    await setPrivacy(true);
+    sidebar.connected(false);
+    assert.deepEqual(await sidebar.read(), unavailable);
+    sidebar.connected(true);
+    sidebar.replaceConnection();
+    assert.deepEqual(await sidebar.read(), { ...status("unknown"), hidden: true });
+  }
+
+  await setPrivacy(false);
+  usageStatus = 503;
+  sidebar.replaceConnection();
+  assert.deepEqual(await sidebar.read(), status("unknown"));
+  usageStatus = 200;
+  for (const [httpStatus, code] of [
+    [403, "SUBSCRIPTION_NOT_FOUND"], [429, "RATE_LIMIT_EXCEEDED"],
+    [403, "API_KEY_QUOTA_EXHAUSTED"], [429, "INSUFFICIENT_BALANCE"],
+  ]) {
+    [modelStatus, modelCode] = [httpStatus, code];
+    sidebar.replaceConnection();
+    const before = requests.length;
+    assert.deepEqual(await sidebar.read(), status("unknown"));
+    assert.deepEqual(requests.slice(before).map(({ url }) => url), ["/v1/models"]);
+  }
+});
+
+test("Sub2API never sends a key to a separate balance origin after a billing refusal", async t => {
+  const { client, requests, separateRequests, wire } = await fixture(t, { separateBalanceOrigin: true });
+  const sidebar = client({ balanceFormat: "sub2ApiUsage", allowModelKeyOnBalanceOrigin: true });
+  for (const [httpStatus, code] of [[403, "INSUFFICIENT_BALANCE"], [429, "API_KEY_QUOTA_EXHAUSTED"]]) {
+    wire.respond = (_req, res) => json(res, { code }, httpStatus);
+    sidebar.replaceConnection();
+    assert.deepEqual(await sidebar.read(), status("unknown"));
+  }
+  assert.deepEqual(requests.map(({ url }) => url), ["/v1/models", "/v1/models"]);
+  assert.deepEqual(separateRequests, []);
+});
+
+test("New API converts explicitly scoped raw quotas after independent key validation", async t => {
+  const { client, requests, setPrivacy, wire } = await fixture(t);
+  const format = (scope, currency, quotaUnitsPerCurrencyUnit) => ({
+    newApiTokenUsage: { scope, currency, quotaUnitsPerCurrencyUnit },
+  });
+  assert.throws(() => client({ balanceFormat: "newApiTokenUsage" }));
+  assert.throws(() => client({ balanceFormat: format("wallet", "CNY", 0) }));
+  const wallet = client({ balanceFormat: format("wallet", "CNY", 100_000) });
+  const key = client({ balanceFormat: format("keyBudget", "USD", 500_000) });
+  const raw = {
+    object: "token_usage", name: firstKey,
+    total_granted: 2_500_000, total_used: 500_000, total_available: 2_000_000,
+    unlimited_quota: false, expires_at: 0,
+    user_quota: { total_available: 885_000, total_used: 175_000 },
+  };
+  let payload = { code: true, data: raw };
+  let modelsCode = 200;
+  let balanceCode = 200;
+  wire.respond = (req, res) => {
+    if (req.url === "/v1/models") {
+      json(res, modelsCode === 200 ? { data: [{ id: "synthetic-model" }] } : { error: "rejected" }, modelsCode);
+    } else {
+      json(res, payload, balanceCode);
+    }
+  };
+  const walletAmount = { ...status("valid"), balance: { amount: 8.85, scope: "wallet", currency: "CNY" } };
+  assert.deepEqual(await wallet.read(), walletAmount);
+  assert.deepEqual(await key.read(), {
+    ...status("valid"), balance: { amount: 4, scope: "keyBudget", currency: "USD" },
+  });
+  assert.deepEqual(requests.map(({ url }) => url), ["/v1/models", "/balance", "/v1/models", "/balance"]);
+
+  for (const data of [
+    { ...raw, user_quota: undefined },
+    { ...raw, user_quota: { ...raw.user_quota, total_available: "885000" } },
+    { ...raw, user_quota: { ...raw.user_quota, total_available: -1 } },
+    { ...raw, user_quota: { ...raw.user_quota, total_available: 2 ** 53 } },
+    { ...raw, expires_at: 1 },
+    { ...raw, object: "credit_summary" },
+  ]) {
+    payload = { code: true, data };
+    wallet.advance(1000);
+    assert.deepEqual(await wallet.read(), status("valid"));
+  }
+  payload = { code: false, data: raw };
+  wallet.advance(1000);
+  assert.deepEqual(await wallet.read(), status("valid"));
+
+  for (const data of [{ ...raw, unlimited_quota: true }, { ...raw, total_granted: 2_000_000 }]) {
+    payload = { code: true, data };
+    key.advance(1000);
+    assert.deepEqual(await key.read(), status("valid"));
+  }
+  payload = { code: true, data: { ...raw, unlimited_quota: true } };
+  wallet.advance(1000);
+  assert.deepEqual(await wallet.read(), walletAmount);
+
+  modelsCode = 401;
+  wallet.replaceConnection();
+  assert.deepEqual(await wallet.read(), status("unknown"), "exhausted keys can still read account quota");
+  assert.deepEqual(requests.slice(-2).map(({ url }) => url), ["/v1/models", "/balance"]);
+  balanceCode = 401;
+  wallet.replaceConnection();
+  assert.deepEqual(await wallet.read(), status("invalid"), "both same-origin endpoints rejected the key");
+  assert.deepEqual(requests.slice(-2).map(({ url }) => url), ["/v1/models", "/balance"]);
+
+  modelsCode = 403;
+  const before = requests.length;
+  wallet.replaceConnection();
+  assert.deepEqual(await wallet.read(), status("unknown"), "a group or IP restriction leaves key status unknown");
+  assert.deepEqual(requests.slice(before).map(({ url }) => url), ["/v1/models"]);
+
+  modelsCode = 200;
+  balanceCode = 503;
+  wallet.replaceConnection();
+  assert.deepEqual(await wallet.read(), status("valid"));
+  balanceCode = 200;
+  await setPrivacy(true);
+  wallet.replaceConnection();
+  assert.deepEqual(await wallet.read(), { ...status("valid"), hidden: true });
+  await setPrivacy(false);
+  wallet.replaceConnection();
+  assert.deepEqual(await wallet.read(), walletAmount);
+});
+
+test("New API never sends a rejected model key to a separate quota origin for confirmation", async t => {
+  const { client, requests, separateRequests, wire } = await fixture(t, { separateBalanceOrigin: true });
+  const sidebar = client({
+    balanceFormat: { newApiTokenUsage: { scope: "wallet", currency: "CNY", quotaUnitsPerCurrencyUnit: 100_000 } },
+    allowModelKeyOnBalanceOrigin: true,
+  });
+  wire.respond = (_, res) => json(res, {}, 401);
+  assert.deepEqual(await sidebar.read(), status("unknown"));
+  assert.deepEqual(requests.map(({ url }) => url), ["/v1/models"]);
+  assert.deepEqual(separateRequests, []);
 });
 
 test("malformed or ambiguous balance responses and routes stay out of the renderer", async t => {
@@ -366,4 +710,229 @@ test("route changes, navigation and cancellation stop pending account requests",
   abort.abort();
   assert.deepEqual(await pending, unavailable);
   assert.deepEqual(requests.map(req => req.url), ["/balance", "/balance", "/balance", "/balance"]);
+});
+
+test("native web actions keep L1 available and require fresh same-route evidence to open the homepage", async t => {
+  const { client, requests, opened, wire } = await fixture(t);
+  const homepage = "https://account.example.test/";
+  const balanceUrl = homepage + "balance";
+  const sidebar = client({
+    balanceFormat: "sub2ApiUsage",
+    webActions: [
+      { id: "homepage", label: "访问官网", url: homepage },
+      { id: "balance", label: "查看余额", url: balanceUrl },
+    ],
+  });
+  let modelStatus = 503;
+  wire.respond = (req, res) => {
+    if (req.url === "/v1/models") {
+      json(res, modelStatus === 401 ? { code: "INVALID_API_KEY" } : { data: [{ id: "fixture-model" }] }, modelStatus);
+    }
+    else json(res, {}, 404);
+  };
+  assert.equal(await sidebar.read("open-link", "homepage"), false);
+  assert.deepEqual(await sidebar.read(), status("unknown"));
+  sidebar.connected(false);
+  assert.equal(await sidebar.read("open-link", "balance"), true);
+  assert.equal(await sidebar.read("open-link", "https://other.example.test/"), false);
+  assert.deepEqual(opened, [balanceUrl]);
+  assert.deepEqual(requests.map(({ url }) => url), ["/v1/models"]);
+  sidebar.frame.url = "https://other.example.test/";
+  assert.deepEqual(await sidebar.read("open-link", "balance"), unavailable);
+  sidebar.frame.url = "app://-/index.html";
+  sidebar.connected(true);
+  sidebar.replaceConnection();
+
+  modelStatus = 401;
+  assert.deepEqual(await sidebar.read(), { ...status("invalid"), homepageAvailable: true });
+  assert.deepEqual(await sidebar.read("display"), { active: true, hidden: false });
+  const beforeClick = requests.length;
+  assert.equal(await sidebar.read("open-link", "homepage"), true);
+  assert.deepEqual(requests.slice(beforeClick).map(({ url }) => url), ["/v1/models"]);
+  assert.deepEqual(opened, [balanceUrl, homepage]);
+
+  modelStatus = 200;
+  assert.equal(await sidebar.read("open-link", "homepage"), false);
+  assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
+  assert.deepEqual(await sidebar.read(), status("valid"));
+  assert.deepEqual(opened, [balanceUrl, homepage]);
+
+  sidebar.provider.experimental_bearer_token = null;
+  assert.deepEqual(await sidebar.read(), { ...status("missing"), hidden: true, homepageAvailable: true });
+  sidebar.provider.experimental_bearer_token = secondKey;
+  const afterKeyChange = requests.length;
+  assert.equal(await sidebar.read("open-link", "homepage"), false);
+  assert.equal(requests.length, afterKeyChange);
+  assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
+  assert.deepEqual(opened, [balanceUrl, homepage]);
+});
+
+test("a displayed amount expires with privacy changes, reconnection and key changes without another provider request", async t => {
+  const { client, requests, setPrivacy } = await fixture(t);
+  const sidebar = client();
+  assert.deepEqual(await sidebar.read(), status("valid", 42));
+  assert.deepEqual(await sidebar.read("display"), { active: true, hidden: false });
+  await setPrivacy(true);
+  assert.deepEqual(await sidebar.read("display"), { active: true, hidden: true });
+  assert.equal(requests.length, 1);
+  sidebar.connected(false);
+  assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
+  sidebar.connected(true);
+  sidebar.replaceConnection();
+  assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
+  assert.equal(requests.length, 1);
+  await setPrivacy(false);
+  assert.deepEqual(await sidebar.read(), status("valid", 42));
+  sidebar.provider.experimental_bearer_token = secondKey;
+  assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
+  assert.equal(requests.length, 2);
+});
+
+test("validation-only sidebars use one scoped endpoint and discard stale route evidence", async t => {
+  const { client, requests, opened, setPrivacy, wire } = await fixture(t);
+  const portal = "https://account.example.test/";
+  const sidebar = client({ validationOnly: true, webActions: [
+    { id: "balance", label: "查看网页余额", url: portal + "balance" },
+    { id: "homepage", label: "访问官网", url: portal },
+  ] });
+  assert.throws(() => client({ validationOnly: true, balanceFormat: "usdKeyBudget" }));
+  assert.throws(() => client({ validationOnly: true, allowModelKeyOnBalanceOrigin: true }));
+  assert.equal(await sidebar.read("open-link", "balance"), true);
+  assert.deepEqual(opened, [portal + "balance"]);
+  assert.equal(requests.length, 0);
+
+  const models = { data: [{ id: "synthetic-model" }], balance: 42, currency: "CNY" };
+  wire.respond = (_, res) => json(res, models);
+  assert.deepEqual(await sidebar.read(), status("valid"));
+  await setPrivacy(true);
+  assert.deepEqual(await sidebar.read(), { ...status("valid"), hidden: true });
+  assert.equal(requests.length, 1);
+  sidebar.advance(60_000);
+  wire.respond = (_, res) => res.destroy();
+  assert.deepEqual(await sidebar.read(), { ...status("unknown"), hidden: true });
+  sidebar.connected(false);
+  assert.deepEqual(await sidebar.read(), unavailable);
+  sidebar.connected(true);
+  wire.respond = (_, res) => json(res, models);
+  assert.deepEqual(await sidebar.read(), { ...status("valid"), hidden: true });
+  assert.equal(requests.length, 3);
+
+  sidebar.advance(60_000);
+  wire.respond = (_, res) => {
+    sidebar.provider.experimental_bearer_token = secondKey;
+    json(res, invalidApiKey, 401);
+  };
+  assert.deepEqual(await sidebar.read(), unavailable);
+  assert.equal(await sidebar.read("open-link", "homepage"), false);
+  wire.respond = (_, res) => json(res, models);
+  assert.deepEqual(await sidebar.read(), { ...status("valid"), hidden: true });
+  assert.deepEqual(requests.map(({ method, url, auth }) => [method, url, auth]), [
+    ...Array.from({length:4}, () => ["GET", "/v1/models", "Bearer " + firstKey]),
+    ["GET", "/v1/models", "Bearer " + secondKey],
+  ]);
+});
+
+test("native homepage requires typed credential rejection even when L2 is unavailable", async t => {
+  const { client, requests, wire, opened } = await fixture(t);
+  const homepage = "https://account.example.test/";
+  for (const validationOnly of [true, false]) {
+    const sidebar = client({ validationOnly, webActions: [{ id: "homepage", label: "访问官网", url: homepage }] });
+    const respond = (code, body) => {
+      wire.respond = (req, res) => req.url === "/balance" ? json(res, {}, 404) : json(res, body, code);
+    };
+    for (const [code, body] of [
+      [401, { error: { message: "invalid token or exhausted quota" } }],
+      [403, { code: "INSUFFICIENT_BALANCE" }],
+      [403, { code: "GROUP_DISABLED" }],
+      [429, { code: "API_KEY_QUOTA_EXHAUSTED" }],
+      [401, { code: 403, ...invalidApiKey }],
+    ]) {
+      sidebar.replaceConnection();
+      respond(code, body);
+      assert.deepEqual(await sidebar.read(), status("unknown"));
+      assert.equal(await sidebar.read("open-link", "homepage"), false);
+    }
+
+    for (const [code, body] of [
+      [401, invalidApiKey], [401, { code: "INVALID_API_KEY" }],
+      [401, { code: "API_KEY_DISABLED" }], [403, { code: "API_KEY_EXPIRED" }],
+    ]) {
+      sidebar.replaceConnection();
+      respond(code, body);
+      assert.deepEqual(await sidebar.read(), { ...status("invalid"), homepageAvailable: true });
+    }
+    const prior = requests.length;
+    respond(200, { data: [{ id: "synthetic-model" }] });
+    assert.equal(await sidebar.read("open-link", "homepage"), false);
+    assert.deepEqual(requests.slice(prior).map(req => req.url), ["/v1/models"]);
+    assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
+    assert.deepEqual(await sidebar.read(), status("valid"));
+  }
+  assert.deepEqual(opened, []);
+});
+
+test("one window's fresh key status revokes older homepage and balance displays in other windows", async t => {
+  const { client, wire, requests, opened } = await fixture(t);
+  const sidebar = client({ validationOnly: true, webActions: [
+    { id: "homepage", label: "访问官网", url: "https://account.example.test/" },
+  ] });
+  const peer = sidebar.openWindow();
+  const valid = (_, res) => json(res, { data: [{ id: "synthetic-model" }] });
+  const invalid = (_, res) => json(res, invalidApiKey, 401);
+  const cleared = { active: false, hidden: true };
+
+  wire.respond = invalid;
+  assert.equal((await sidebar.read()).homepageAvailable, true);
+  assert.equal((await peer.read()).homepageAvailable, true);
+  assert.deepEqual(await peer.read("display"), { active: true, hidden: false });
+  sidebar.advance(60_000);
+  wire.respond = valid;
+  assert.deepEqual(await sidebar.read(), status("valid"));
+  const refreshRequests = requests.length;
+  assert.deepEqual(await peer.read("display"), cleared);
+  assert.equal(await peer.read("open-link", "homepage"), false);
+  assert.equal(requests.length, refreshRequests);
+
+  sidebar.advance(60_000);
+  wire.respond = invalid;
+  assert.equal((await sidebar.read()).homepageAvailable, true);
+  assert.equal((await peer.read()).homepageAvailable, true);
+  wire.respond = valid;
+  const beforeClick = requests.length;
+  assert.equal(await sidebar.read("open-link", "homepage"), false);
+  assert.deepEqual(await peer.read("display"), cleared);
+  assert.equal(await peer.read("open-link", "homepage"), false);
+  assert.equal(requests.length, beforeClick + 1);
+  assert.deepEqual(opened, []);
+
+  const balanceSidebar = client();
+  const other = balanceSidebar.openWindow();
+  wire.respond = (_, res) => json(res, { balance: 42, currency: "CNY" });
+  assert.deepEqual(await balanceSidebar.read(), status("valid", 42));
+  assert.deepEqual(await balanceSidebar.read("display"), { active: true, hidden: false });
+  balanceSidebar.advance(1000);
+  wire.respond = (req, res) => req.url === "/balance" ? json(res, {}, 404) : invalid(req, res);
+  assert.deepEqual(await other.read(), status("invalid"));
+  const otherRequests = requests.length;
+  assert.deepEqual(await balanceSidebar.read("display"), cleared);
+  assert.equal(requests.length, otherRequests);
+});
+
+test("native New API homepage rechecks both same-origin endpoints before opening", async t => {
+  const { client, requests, opened, wire } = await fixture(t);
+  const sidebar = client({
+    balanceFormat: { newApiTokenUsage: { scope: "wallet", currency: "CNY", quotaUnitsPerCurrencyUnit: 1000 } },
+    webActions: [{ id: "homepage", label: "访问官网", url: "https://account.example.test/" }],
+  });
+  let usageStatus = 401;
+  wire.respond = (req, res) => json(res, {}, req.url === "/v1/models" ? 401 : usageStatus);
+  assert.deepEqual(await sidebar.read(), { ...status("invalid"), homepageAvailable: true });
+  assert.equal(await sidebar.read("open-link", "homepage"), true);
+  assert.equal(opened.length, 1);
+  usageStatus = 200;
+  assert.equal(await sidebar.read("open-link", "homepage"), false);
+  assert.deepEqual(requests.map(({ url }) => url),
+    ["/v1/models", "/balance", "/v1/models", "/balance", "/v1/models", "/balance"]);
+  assert.equal(opened.length, 1);
+  assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
 });

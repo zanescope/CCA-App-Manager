@@ -68,12 +68,12 @@ pub use antigravity::{
     AntigravityLocalizeOptions, AntigravityLocalizeResult, AntigravityRestoreResult,
 };
 pub use antigravity_plugin::AntigravityAppPluginInstallResult;
-pub use codex_account_sidebar::{CodexAccountSidebarAction, CodexAccountSidebarPreview};
 pub use claude::{ClaudeLocalizeOptions, ClaudeLocalizeResult};
 pub use codex::{
     CodexLocaleRevertStatus, CodexLocaleUpdateStatus, CodexLocalizeOptions, CodexLocalizeResult,
     CodexRestoreResult,
 };
+pub use codex_account_sidebar::{CodexAccountSidebarAction, CodexAccountSidebarPreview};
 pub use lifecycle::{
     default_managed_app_dir, CodexArchiveInstallOptions, CodexArchiveInstallResult,
     RelocalizeHandoffStatus,

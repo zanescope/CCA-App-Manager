@@ -1,25 +1,68 @@
-//! Host-owned sidebar entries. Codex loads a local stdio plugin; Claude requires
-//! a remote connector that the publisher deploys and the user explicitly adds.
+//! Host-owned sidebar entries. Codex loads a local stdio plugin; Claude uses
+//! remote connectors configured through its standard or third-party API mode.
 use super::*;
 
 // Codex stores installed plugins by manifest version. Bump when its bundled reader or UI changes.
-pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.5";
+pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.7";
 
 pub(crate) fn export(
     flavor: &BuildFlavor,
     client: PortalClient,
 ) -> Result<ClientPortalPackage, &'static str> {
     let portal = enabled_portal(flavor, client).ok_or("此客户端未启用快捷入口")?;
+    if let (PortalClient::Claude, Some(url)) = (client, &portal.claude_app_mcp_url) {
+        let name = package_name(flavor, &portal.portal_id);
+        let mut managed = json!({ "name": name, "transport": "http", "url": url });
+        let (oauth_setup, connector_sign_in) = if let Some(oauth) = &portal.claude_app_oauth {
+            managed["oauth"] = json!(oauth);
+            (
+                " 在 OAuth 设置里选择「Bring your own client」，按 `managed-mcp-server.json` 填写公开的客户端 ID，以及包中提供的授权范围和签发者。",
+                " 重启后打开「Customize → Connectors」，在该连接器右侧点「Connect」，在浏览器完成授权。",
+            )
+        } else {
+            ("", " 服务商要求授权时，在 Claude 中按提示完成。")
+        };
+        let readme = format!(
+            "# Claude 账户面板\n\n\
+            ## Claude Desktop 标准版\n\n\
+            在 Claude Desktop 的「Plugins → Add → Add custom connector」中粘贴以下地址，按服务商提示完成授权。\n\n\
+            ```text\n{url}\n```\n\n\
+            从 Artifacts 打开账户面板。支持固定的 Claude 账户可将面板固定到侧栏。\n\n\
+            移除时取消固定，再在连接器列表断开并移除这个连接器。\n\n\
+            ## Claude Desktop 第三方 API（3P）\n\n\
+            1. 在 Claude 的「Configure Third-Party Inference…」中打开当前配置，在 Connectors 添加连接器。选择 Streamable HTTP，填入上面的地址。{oauth_setup}\n\
+            2. 点击「Test this connection」验证连接，再在 Claude 中应用并重启。{connector_sign_in}\n\
+            3. 在这个配置的统一 Claude 会话中启用连接器，请 Claude 打开账户面板。提示使用账户工具时选择「Allow once」。\n\
+            4. 若左栏会话的「⋯」菜单提供 Pin（固定），将账户会话固定起来。Claude 仍在运行时，从 Pinned（已固定）点击同一会话返回面板，需要时点 Expand view（展开视图）再刷新。若重启后未看到面板，在原会话重新请 Claude 打开账户面板。\n\n\
+            移除时，在同一配置删除该连接器，再应用变更。\n\n\
+            部署人员也可以将 `managed-mcp-server.json` 作为一项追加到已有配置的 `managedMcpServers` 数组。\n\n\
+            连接器测试通过后，若面板仍显示加载错误，请由部署管理员核对 MCP Apps 渲染策略和网络访问。\
+            Claude 3P 设置 `disableNonessentialServices: true` 会阻止在 `*.claudemcpcontent.com` 加载面板。\
+            [Claude MCP Apps 渲染条件](https://claude.com/docs/third-party/claude-desktop/extensions#supported-mcp-servers)\n\n\
+            日常查询在 Claude 内完成，管理器可以关闭。\n\n\
+            [Claude 3P 连接器配置](https://claude.com/docs/third-party/claude-desktop/extensions#managed-mcp-servers-admin)\n"
+        );
+        let mut files = Files::from([("README.md".into(), readme.into_bytes())]);
+        put_json(&mut files, "managed-mcp-server.json", &managed);
+        return archive(files, &name, "claude-account-connector.zip");
+    }
     let links = public_links(flavor, client)?;
     if links.is_empty() {
         return Err("此客户端没有可导出的快捷入口");
     }
     let account = (client == PortalClient::Codex)
         .then(|| crate::portal::account_link(flavor, client))
-        .flatten();
+        .flatten()
+        .map(runtime_link);
     let official = (client == PortalClient::Codex)
         .then(|| crate::portal::official_link(flavor, client))
-        .flatten();
+        .flatten()
+        .map(runtime_link);
+    let saved = (client == PortalClient::Codex)
+        .then(|| saved_provider_link(flavor, client))
+        .flatten()
+        .map(runtime_link);
+    let has_local_navigation = account.is_some() || official.is_some() || saved.is_some();
     let (mut files, name, server_dir, suffix, host) = match client {
         PortalClient::Codex => {
             let (mut files, name, _) = static_files(flavor, client, true)?;
@@ -43,22 +86,22 @@ pub(crate) fn export(
                     format!("{root}/server/account.cjs"),
                     include_bytes!("sidebar/account.cjs").to_vec(),
                 );
-            }
-            if account.is_some() || official.is_some() {
                 files.insert(
                     format!("{root}/server/manager-peer.cjs"),
                     include_bytes!("sidebar/manager-peer.cjs").to_vec(),
-                );
-                files.insert(
-                    format!("{root}/server/navigation.cjs"),
-                    include_bytes!("sidebar/navigation.cjs").to_vec(),
                 );
                 files.insert(
                     format!("{root}/server/locator-acl.ps1"),
                     include_bytes!("sidebar/locator-acl.ps1").to_vec(),
                 );
             }
-            let readme = format!("解压后在此目录运行 `codex plugin marketplace add .`。在 Codex 桌面版的插件目录中选择并安装 {name}。本地 MCP 服务需要 Node.js。打开侧栏的服务入口，在目录中选择链接。若发行版提供「切回官方订阅」，点击后由已运行的管理器展示请求；请核对预览，确认后才会切换。\n\n在已安装插件中卸载，然后运行 `codex plugin marketplace remove {name}`。原有静态入口可单独保留。\n");
+            if has_local_navigation {
+                files.insert(
+                    format!("{root}/server/navigation.cjs"),
+                    include_bytes!("sidebar/navigation.cjs").to_vec(),
+                );
+            }
+            let readme = format!("解压后在此目录运行 `codex plugin marketplace add .`。在 Codex 桌面版的插件目录中选择并安装 {name}。本地 MCP 服务需要 Node.js。打开侧栏的服务入口，在目录中选择链接。Windows 用户安装支持本机状态与预览的发行版后，可关闭管理器。点击入口将按需打开本机窗口；订阅或线路仅在核对变更并确认后切换。\n\n在已安装插件中卸载，然后运行 `codex plugin marketplace remove {name}` 移除这个本地市场。\n");
             files.insert("README.md".into(), readme.into_bytes());
             (files, name, format!("{root}/server/"), "codex.zip", "codex")
         }
@@ -85,11 +128,14 @@ pub(crate) fn export(
     let mut catalog = json!({
         "name": name, "title": portal.display_name, "client": host, "version": version
     });
-    if account.is_some() || official.is_some() {
+    if has_local_navigation {
         catalog["bridgeId"] = json!(package_name(flavor, &portal.portal_id));
     }
     if let Some(url) = &official {
         catalog["officialPreviewUrl"] = json!(url);
+    }
+    if let Some(url) = &saved {
+        catalog["savedProviderPreviewUrl"] = json!(url);
     }
     if let Some(url) = &account {
         catalog["accountStatusUrl"] = json!(url);
@@ -106,6 +152,7 @@ pub(crate) fn export(
             &links,
             account.as_deref(),
             official.as_deref(),
+            saved.as_deref(),
         )
         .into_bytes(),
     );
@@ -125,13 +172,21 @@ fn page(
     links: &[(&str, String)],
     account_link: Option<&str>,
     official_link: Option<&str>,
+    saved_link: Option<&str>,
 ) -> String {
     let buttons = links
         .iter()
         .map(|(label, url)| {
-            if official_link == Some(url.as_str()) {
+            let preview_id = if official_link == Some(url.as_str()) {
+                Some("official-preview")
+            } else if saved_link == Some(url.as_str()) {
+                Some("saved-provider-preview")
+            } else {
+                None
+            };
+            if let Some(id) = preview_id {
                 return format!(
-                    "<li><button type=\"button\" id=\"official-preview\">{}</button><small>在管理器中预览，确认后切换 · Codex 侧栏 {CODEX_PLUGIN_VERSION}</small></li>",
+                    "<li><button type=\"button\" id=\"{id}\">{}</button><small>在本机窗口预览，确认后切换 · Codex 侧栏 {CODEX_PLUGIN_VERSION}</small></li>",
                     html(label)
                 );
             }
@@ -161,7 +216,7 @@ fn page(
         include_str!("sidebar/account-panel.html").replace("<!--manager-->", &html(link))
     });
     let script = account_link.map_or("null", |_| include_str!("sidebar/account-view.js"));
-    let navigation = if account_link.is_some() || official_link.is_some() {
+    let navigation = if account_link.is_some() || official_link.is_some() || saved_link.is_some() {
         include_str!("sidebar/portal-navigation.js")
     } else {
         "null"

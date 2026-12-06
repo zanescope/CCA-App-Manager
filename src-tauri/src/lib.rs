@@ -6,6 +6,7 @@ mod codex_sidebar;
 pub mod commands;
 pub mod connections;
 pub mod flavor;
+pub mod local_portal;
 pub mod portal;
 pub mod portal_account;
 #[cfg(any(cca_client_portal, test))]
@@ -160,6 +161,19 @@ pub fn configure_with_connections<R: tauri::Runtime>(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    match local_portal::launch_target(std::env::args_os().skip(1), flavor::BuildFlavor::embedded())
+    {
+        local_portal::Launch::Manager => {}
+        local_portal::Launch::Denied => return,
+        local_portal::Launch::Component(target) => {
+            #[cfg(any(windows, target_os = "linux"))]
+            local_portal::run(context, target);
+            #[cfg(not(any(windows, target_os = "linux")))]
+            drop(target);
+            return;
+        }
+    }
     let state = AppState::production().expect("unable to locate persistent CCA state directories");
     let connections = connections::ConnectionIpcState::production();
     let builder = with_desktop_protocol(tauri::Builder::default(), &connections);
@@ -170,7 +184,7 @@ pub fn run() {
         }
     });
     let app = configure_with_connections(builder, state, connections)
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building CCA-App-Manager");
     #[cfg(cca_client_portal)]
     let mut sidebar = sidebar_bridge::start(app.handle());

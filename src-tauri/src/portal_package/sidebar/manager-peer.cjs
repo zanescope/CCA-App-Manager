@@ -126,14 +126,7 @@ function query(peer, operation) {
     });
   });
 }
-// A click requires a fresh signed round trip, independent of the visible panel's
-// periodic heartbeat. Neither request reads provider credentials.
-async function hasLiveManager(id) {
-  const peer = await rendezvous(id);
-  if (!peer) return false;
-  return validPrivacy(await query(peer, 'privacy'));
-}
 function validPrivacy(raw) {
   return raw != null && Object.keys(raw).length === 1 && typeof raw.hidden === 'boolean';
 }
-module.exports = { rendezvous, query, validPrivacy, hasLiveManager };
+module.exports = { rendezvous, query, validPrivacy };
