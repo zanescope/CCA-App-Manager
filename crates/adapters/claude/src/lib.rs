@@ -20,10 +20,12 @@ pub use asar_patch::{
     ClaudeDualAsarPatchPlan, JsLiteralPatchStats,
 };
 pub use portal_patch::{
-    build_claude_portal_patch_plan, inspect_claude_portal_surfaces,
-    strip_claude_portal_from_preload, ClaudePortalConfig, ClaudePortalPatchPlan,
-    ClaudePortalSurfaceReport, CCA_CLAUDE_PORTAL_BEGIN, CCA_CLAUDE_PORTAL_END,
-    CLAUDE_MAIN_VIEW_PRELOAD,
+    build_claude_portal_patch_plan, inspect_claude_portal_installed,
+    inspect_claude_portal_surfaces, plan_claude_portal_file, plan_claude_portal_strip_file,
+    strip_claude_portal_from_launcher, strip_claude_portal_from_preload, ClaudePortalConfig,
+    ClaudePortalPatchPlan, ClaudePortalSurfaceReport, CCA_CLAUDE_PORTAL_BEGIN,
+    CCA_CLAUDE_PORTAL_END, CLAUDE_LAUNCHER_ENTRY, CLAUDE_MAIN_VIEW_PRELOAD,
+    CLAUDE_PORTAL_CONFIG_ENTRY, CLAUDE_PORTAL_MAIN_MODULE_ENTRY,
 };
 pub use statusline::{
     format_claude_statusline, plan_claude_code_statusline_patch,

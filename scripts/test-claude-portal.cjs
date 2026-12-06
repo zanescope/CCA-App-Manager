@@ -1,0 +1,256 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const test = require("node:test");
+
+const portal = require("../crates/adapters/claude/src/portal/main.cjs");
+
+function createMockElectron({ confirmResponse = 1 } = {}) {
+  const handlers = new Map();
+  const openedUrls = [];
+  const relaunchCalls = [];
+  let quitCount = 0;
+  let lastAppMenu = null;
+  let lastWindowMenu = null;
+  let lastTrayMenu = null;
+  let lastDialog = null;
+
+  class MockMenu {
+    constructor(template) {
+      this.template = template;
+    }
+    static buildFromTemplate(template) {
+      return new MockMenu(template);
+    }
+    static setApplicationMenu(menu) {
+      lastAppMenu = menu;
+    }
+  }
+
+  class MockBrowserWindow {
+    setMenu(menu) {
+      lastWindowMenu = menu;
+    }
+  }
+
+  class MockTray {
+    setContextMenu(menu) {
+      lastTrayMenu = menu;
+    }
+  }
+
+  return {
+    electron: {
+      app: {
+        getPath: (key) => (key === "userData" ? "/mock/Claude" : "/mock"),
+        relaunch: (opts) => {
+          relaunchCalls.push(opts);
+        },
+        quit: () => {
+          quitCount += 1;
+        },
+      },
+      Menu: MockMenu,
+      BrowserWindow: MockBrowserWindow,
+      Tray: MockTray,
+      ipcMain: {
+        handle: (channel, fn) => handlers.set(channel, fn),
+        removeHandler: (channel) => handlers.delete(channel),
+      },
+      dialog: {
+        showMessageBox: async (opts) => {
+          lastDialog = opts;
+          return { response: confirmResponse };
+        },
+      },
+      shell: {
+        openExternal: async (url) => {
+          openedUrls.push(url);
+        },
+      },
+    },
+    inspect: () => ({
+      handlers,
+      openedUrls,
+      relaunchCalls,
+      quitCount,
+      lastAppMenu,
+      lastWindowMenu,
+      lastTrayMenu,
+      lastDialog,
+    }),
+  };
+}
+
+test("Claude portal augments tray & application menus idempotently without hardcoding locale", () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-portal-menu-"));
+  try {
+    fs.mkdirSync(path.join(rootDir, "configLibrary"), { recursive: true });
+    fs.writeFileSync(
+      path.join(rootDir, "configLibrary", "_meta.json"),
+      JSON.stringify({ appliedId: "prof-1", entries: [{ id: "prof-1", name: "Provider" }] }),
+    );
+    fs.writeFileSync(
+      path.join(rootDir, "claude_desktop_config.json"),
+      JSON.stringify({ deploymentMode: "3p", mcpServers: { demo: { command: "echo" } } }),
+    );
+
+    const { electron, inspect } = createMockElectron();
+    const res = portal.installClaudePortalMain(electron, {
+      force: true,
+      rootDir,
+      config: {
+        brandName: "CCA Fixture",
+        websiteUrl: "https://portal.example.com/account",
+        allowModeRelaunch: true,
+      },
+    });
+    assert.equal(res.installed, true);
+
+    // 1. System tray augmentation inserts right before Exit/退出 regardless of locale
+    const tray = new electron.Tray();
+    const stockTrayMenu = electron.Menu.buildFromTemplate([
+      { label: "显示窗口" },
+      { label: "重置窗口位置" },
+      { label: "退出" },
+    ]);
+    tray.setContextMenu(stockTrayMenu);
+    const augmentedTray = inspect().lastTrayMenu;
+    assert.ok(augmentedTray);
+    const trayLabels = augmentedTray.template.map((i) => i.id || i.label || i.type);
+    assert.equal(trayLabels.at(-1), "退出");
+    assert.ok(trayLabels.includes(portal.CCA_CLAUDE_TRAY_ID));
+    const ccaTrayItem = augmentedTray.template.find((i) => i.id === portal.CCA_CLAUDE_TRAY_ID);
+    assert.match(ccaTrayItem.label, /\*\*\*\*/);
+    assert.equal(ccaTrayItem.submenu[0].label, "当前模式：3P 服务商线路（****）");
+
+    // Re-applying augmented tray menu does NOT duplicate the item
+    tray.setContextMenu(augmentedTray);
+    assert.equal(
+      inspect().lastTrayMenu.template.filter((i) => i.id === portal.CCA_CLAUDE_TRAY_ID).length,
+      1,
+    );
+
+    // 2. Application menu & BrowserWindow.setMenu augmentation
+    const stockAppMenu = electron.Menu.buildFromTemplate([
+      { label: "文件", submenu: [{ label: "关闭" }] },
+      { label: "视图", submenu: [{ label: "重新加载" }] },
+    ]);
+    electron.Menu.setApplicationMenu(stockAppMenu);
+    const appMenu = inspect().lastAppMenu;
+    assert.equal(appMenu.template.at(-1).id, portal.CCA_CLAUDE_MENU_ID);
+    assert.equal(appMenu.template.at(-1).label, "CCA Fixture");
+
+    const win = new electron.BrowserWindow();
+    win.setMenu(stockAppMenu);
+    assert.equal(inspect().lastWindowMenu.template.at(-1).id, portal.CCA_CLAUDE_MENU_ID);
+
+    // 3. Website button opens validated HTTPS URL
+    const webItem = appMenu.template.at(-1).submenu.find((i) => i.label && i.label.includes("门户"));
+    assert.ok(webItem);
+    webItem.click();
+    assert.deepEqual(inspect().openedUrls, ["https://portal.example.com/account"]);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch preserving config & bounds", async () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-portal-switch-"));
+  try {
+    const windowStatePath = path.join(rootDir, "window-state.json");
+    const windowStateBytes = JSON.stringify({ x: 120, y: 80, width: 1280, height: 840 });
+    fs.writeFileSync(windowStatePath, windowStateBytes);
+    fs.mkdirSync(path.join(rootDir, "configLibrary"), { recursive: true });
+    fs.writeFileSync(
+      path.join(rootDir, "configLibrary", "_meta.json"),
+      JSON.stringify({ appliedId: "prof-3p", entries: [{ id: "prof-3p" }] }),
+    );
+    fs.writeFileSync(
+      path.join(rootDir, "claude_desktop_config.json"),
+      JSON.stringify({ deploymentMode: "3p", mcpServers: { keep: { command: "demo" } } }),
+    );
+
+    // Cancel path leaves config untouched and never relaunches
+    const cancelMock = createMockElectron({ confirmResponse: 0 });
+    portal.installClaudePortalMain(cancelMock.electron, {
+      force: true,
+      rootDir,
+      argv: ["Claude.exe", "--startup", "--some-flag"],
+      config: { brandName: "CCA", websiteUrl: null, allowModeRelaunch: true },
+    });
+    const switchHandlerCancel = cancelMock.inspect().handlers.get("cca-claude-portal:switch-mode");
+    const cancelled = await switchHandlerCancel({}, { targetMode: "1p" });
+    assert.equal(cancelled.ok, false);
+    assert.equal(cancelled.reason, "cancelled");
+    assert.equal(cancelMock.inspect().relaunchCalls.length, 0);
+    assert.equal(portal.readCurrentClaudeMode(rootDir), "3p");
+
+    // Confirmed 3P -> 1P switch sets deploymentMode='1p', passes --claude-first-party-sign-in + --restarted-by-app
+    const okMock = createMockElectron({ confirmResponse: 1 });
+    portal.installClaudePortalMain(okMock.electron, {
+      force: true,
+      rootDir,
+      argv: ["Claude.exe", "--startup", "--keep-me"],
+      config: { brandName: "CCA", websiteUrl: null, allowModeRelaunch: true },
+    });
+    const getState = okMock.inspect().handlers.get("cca-claude-portal:get-state");
+    const stateBefore = await getState({});
+    assert.equal(stateBefore.mode, "3p");
+    assert.equal(stateBefore.maskedBalance, "****");
+    assert.equal("apiKey" in stateBefore, false);
+
+    const switchHandler = okMock.inspect().handlers.get("cca-claude-portal:switch-mode");
+    const sw1p = await switchHandler({}, { targetMode: "1p" });
+    assert.equal(sw1p.ok, true);
+    assert.deepEqual(okMock.inspect().relaunchCalls[0].args, [
+      "--keep-me",
+      "--claude-first-party-sign-in",
+      "--restarted-by-app",
+    ]);
+    assert.equal(okMock.inspect().quitCount, 1);
+
+    const savedCfg = JSON.parse(fs.readFileSync(path.join(rootDir, "claude_desktop_config.json"), "utf8"));
+    assert.equal(savedCfg.deploymentMode, "1p");
+    assert.deepEqual(savedCfg.mcpServers, { keep: { command: "demo" } });
+    // Window bounds file is 100% untouched!
+    assert.equal(fs.readFileSync(windowStatePath, "utf8"), windowStateBytes);
+
+    // Confirmed 1P -> 3P switch strips --claude-first-party-sign-in
+    const sw3p = await switchHandler({}, { targetMode: "3p" });
+    assert.equal(sw3p.ok, true);
+    assert.deepEqual(okMock.inspect().relaunchCalls[1].args, [
+      "--keep-me",
+      "--restarted-by-app",
+    ]);
+    assert.equal(portal.readCurrentClaudeMode(rootDir), "3p");
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Claude portal refuses switching to 3P when no saved 3P profile exists and rejects non-HTTPS URLs", async () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-portal-guard-"));
+  try {
+    const { electron, inspect } = createMockElectron({ confirmResponse: 1 });
+    portal.installClaudePortalMain(electron, {
+      force: true,
+      rootDir,
+      config: { brandName: "CCA", websiteUrl: "http://insecure.example.com", allowModeRelaunch: true },
+    });
+    const sw = inspect().handlers.get("cca-claude-portal:switch-mode");
+    const blocked = await sw({}, { targetMode: "3p" });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, "no-saved-3p-profile");
+    assert.equal(inspect().relaunchCalls.length, 0);
+
+    const openWeb = inspect().handlers.get("cca-claude-portal:open-website");
+    await openWeb({});
+    assert.equal(inspect().openedUrls.length, 0);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
