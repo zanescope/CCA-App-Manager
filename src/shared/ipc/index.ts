@@ -4,14 +4,22 @@ import type {
   AllAppsScanReport as WireScanReport,
   ActiveOperationSnapshot,
   AntigravityLocalizeResult,
+  AntigravityPortalApplyResult,
+  AntigravityPortalRemoveResult,
   AntigravityRestoreResult,
   AsarSummary,
   AuditRecord,
   BrandTitleMode,
   CancelOutcome,
   ClaudeLocalizeResult,
+  ClaudePortalApplyResult,
+  ClaudePortalRemoveResult,
+  ClaudePortableCloneReport,
+  ClaudeStatusLineApplyResult,
+  ClaudeStatusLineRemoveResult,
   CodexArchiveInstallResult,
   CodexLocalizeResult,
+  CodexNativeMcpInstallReport,
   CodexPortableCloneReport,
   CodexPortableLaunchSpec,
   CodexRestoreResult,
@@ -83,6 +91,10 @@ export function exportClientPortalPackage(client: PortalClient, presentation?: P
 
 export function installAntigravityAppPlugin() {
   return invokeCommand("install_antigravity_app_plugin");
+}
+
+export function installCodexNativeMcpPlugin(): Promise<CodexNativeMcpInstallReport> {
+  return invokeCommand("install_codex_native_mcp_plugin");
 }
 
 export function getPendingConnectionImport() {
@@ -201,6 +213,56 @@ export async function prepareCodexPortableCopy(
     sourceRoot,
     destRoot: destRoot ?? null,
   });
+}
+
+export async function prepareClaudePortableCopy(
+  sourceRoot: string,
+  destRoot?: string,
+): Promise<ClaudePortableCloneReport> {
+  return invokeCommand("prepare_claude_portable_copy", {
+    sourceRoot,
+    destRoot: destRoot ?? null,
+  });
+}
+
+export async function applyClaudeCodeStatusline(): Promise<ClaudeStatusLineApplyResult> {
+  return invokeCommand("apply_claude_code_statusline");
+}
+
+export async function removeClaudeCodeStatusline(): Promise<ClaudeStatusLineRemoveResult> {
+  return invokeCommand("remove_claude_code_statusline");
+}
+
+export async function applyClaudeInProcessPortal(
+  asarPath: string,
+  allowModeRelaunch = true,
+): Promise<ClaudePortalApplyResult> {
+  return invokeCommand("apply_claude_in_process_portal", {
+    asarPath,
+    allowModeRelaunch,
+  });
+}
+
+export async function removeClaudeInProcessPortal(
+  asarPath: string,
+): Promise<ClaudePortalRemoveResult> {
+  return invokeCommand("remove_claude_in_process_portal", { asarPath });
+}
+
+export async function applyAntigravityInProcessPortal(
+  asarPath: string,
+  allowRouteSwitch = true,
+): Promise<AntigravityPortalApplyResult> {
+  return invokeCommand("apply_antigravity_in_process_portal", {
+    asarPath,
+    allowRouteSwitch,
+  });
+}
+
+export async function removeAntigravityInProcessPortal(
+  asarPath: string,
+): Promise<AntigravityPortalRemoveResult> {
+  return invokeCommand("remove_antigravity_in_process_portal", { asarPath });
 }
 
 export async function localizeCodex(

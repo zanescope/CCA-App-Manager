@@ -465,6 +465,48 @@ fn codex_sidebar_cli_installs_and_removes_without_editing_the_source_package() {
     assert_eq!(before, snapshot(root.path()));
 }
 
+#[test]
+fn codex_native_mcp_plugin_installs_zero_node_command_and_blocks_community() {
+    let tmp = tempdir().unwrap();
+    let coordinator = workbench::coordinator::OperationCoordinator::new(
+        workbench::SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        workbench::path_guard::PathGuard::empty(),
+        workbench::audit_store::AuditStore::open(tmp.path().join("audit.jsonl")),
+        "fixture",
+    );
+
+    let mut community = flavor_with_saved_provider();
+    community.flavor_id = "community".into();
+    community
+        .client_portal
+        .as_mut()
+        .unwrap()
+        .presentations
+        .codex = Some(crate::flavor::PortalPresentation::Sidebar);
+    assert!(crate::portal::install_codex_native_mcp_plugin(&community, &coordinator).is_err());
+
+    let without_sidebar = flavor_with_saved_provider();
+    assert!(crate::portal::install_codex_native_mcp_plugin(&without_sidebar, &coordinator).is_err());
+
+    let mut locked = flavor_with_saved_provider();
+    locked.client_portal.as_mut().unwrap().presentations.codex =
+        Some(crate::flavor::PortalPresentation::Sidebar);
+    let report1 = crate::portal::install_codex_native_mcp_plugin(&locked, &coordinator).unwrap();
+    assert!(!report1.already_installed);
+    assert!(report1.plugin_name.ends_with("-sidebar"));
+    let mcp_path = Path::new(&report1.install_dir)
+        .join("plugins")
+        .join(&report1.plugin_name)
+        .join(".mcp.json");
+    let mcp = json_file(&mcp_path);
+    let entry = &mcp["mcpServers"]["cca_portal"];
+    assert_ne!(entry["command"], "node");
+    assert_eq!(entry["args"], json!(["--cca-codex-mcp-stdio", "./server"]));
+
+    let report2 = crate::portal::install_codex_native_mcp_plugin(&locked, &coordinator).unwrap();
+    assert!(report2.already_installed);
+}
+
 fn tree(root: &Path, dir: &Path) -> Files {
     let mut files = Files::new();
     for entry in fs::read_dir(dir).unwrap() {

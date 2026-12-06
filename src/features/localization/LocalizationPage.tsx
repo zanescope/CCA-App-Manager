@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AllAppsScanReport, BrandTitleMode } from "../../shared/ipc";
 import { maskSensitive } from "../../shared/privacy";
@@ -12,11 +12,21 @@ interface LocalizationPageProps {
   actions: LocalizationController;
   focusCodex?: boolean;
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
+  handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
 }
 
-export function LocalizationPage({ scan, privacyMode, actions, focusCodex, handleCodexPortableClone }: LocalizationPageProps) {
+export function LocalizationPage({
+  scan,
+  privacyMode,
+  actions,
+  focusCodex,
+  handleCodexPortableClone,
+  handleClaudePortableClone,
+}: LocalizationPageProps) {
   const { flavor } = useFlavor();
   const codexHeading = useRef<HTMLHeadingElement>(null);
+  const [confirmClaudePortal, setConfirmClaudePortal] = useState<"install" | "remove" | null>(null);
+  const [confirmAgPortal, setConfirmAgPortal] = useState<"install" | "remove" | null>(null);
   useEffect(() => {
     if (focusCodex) codexHeading.current?.focus();
   }, [focusCodex]);
@@ -31,6 +41,12 @@ export function LocalizationPage({ scan, privacyMode, actions, focusCodex, handl
     handleLocalizeClaude,
     handleLocalizeAntigravity,
     handleLaunchCodexPortable,
+    handleApplyClaudeCodeStatusline,
+    handleRemoveClaudeCodeStatusline,
+    handleApplyClaudeInProcessPortal,
+    handleRemoveClaudeInProcessPortal,
+    handleApplyAntigravityInProcessPortal,
+    handleRemoveAntigravityInProcessPortal,
   } = actions;
 
   return (
@@ -158,34 +174,103 @@ export function LocalizationPage({ scan, privacyMode, actions, focusCodex, handl
             >
               检查 ASAR 信息
             </BusyButton>
-            <BusyButton busyKey="claude:LocalizeClaude"
-              className="btn btn-primary"
-              disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
-              onAction={() =>
-                handleLocalizeClaude(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-              }
-            >
-              一键汉化
-            </BusyButton>
-            <BusyButton busyKey="claude:Backup"
-              className="btn"
-              disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
-              onAction={() =>
-                handleBackup("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-              }
-            >
-              备份当前版本
-            </BusyButton>
-            <BusyButton busyKey="claude:Restore"
-              className="btn"
-              disabled={!scan?.claude.hasBackup || scan.claude.installKind === "msix-store"}
-              onAction={() =>
-                handleRestore("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-              }
-            >
-              一键还原
-            </BusyButton>
+            {scan?.os === "windows" && scan.claude.installKind === "msix-store" && handleClaudePortableClone ? (
+              <BusyButton busyKey="claude:ClaudePortableClone"
+                className="btn btn-primary"
+                disabled={!scan.claude.installRoot}
+                onAction={() => handleClaudePortableClone(scan.claude.installRoot ?? null)}
+              >
+                创建便携副本
+              </BusyButton>
+            ) : (
+              <>
+                <BusyButton busyKey="claude:LocalizeClaude"
+                  className="btn btn-primary"
+                  disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
+                  onAction={() =>
+                    handleLocalizeClaude(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+                  }
+                >
+                  一键汉化
+                </BusyButton>
+                <BusyButton busyKey="claude:Backup"
+                  className="btn"
+                  disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
+                  onAction={() =>
+                    handleBackup("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+                  }
+                >
+                  备份当前版本
+                </BusyButton>
+                <BusyButton busyKey="claude:Restore"
+                  className="btn"
+                  disabled={!scan?.claude.hasBackup || scan.claude.installKind === "msix-store"}
+                  onAction={() =>
+                    handleRestore("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+                  }
+                >
+                  一键还原
+                </BusyButton>
+              </>
+            )}
           </div>
+          {scan?.claude.cliDetected && (
+            <div className="note-box" role="group" aria-label="Claude Code 原生状态栏">
+              <p>Claude Code 官方 statusLine（零侵入状态栏，支持隐私遮罩）</p>
+              <div className="card-actions">
+                <BusyButton busyKey="claude:StatusLine" className="btn" onAction={handleApplyClaudeCodeStatusline}>
+                  启用原生状态栏
+                </BusyButton>
+                <BusyButton busyKey="claude:StatusLine" className="btn" onAction={handleRemoveClaudeCodeStatusline}>
+                  移除原生状态栏
+                </BusyButton>
+              </div>
+            </div>
+          )}
+          {flavor?.flavorId !== "community" && flavor?.clientPortal?.clients?.claude &&
+            scan?.os === "windows" && scan.claude.installKind !== "msix-store" && scan.claude.appAsarPath && (
+              <div className="note-box" role="group" aria-label="Claude Desktop 进程内入口">
+                {confirmClaudePortal ? (
+                  <>
+                    <p>
+                      {confirmClaudePortal === "install"
+                        ? "确认安装 Claude Desktop 进程内入口（系统托盘、应用菜单、3P 底栏与同窗口 1P/3P 切线）？"
+                        : "确认移除 Claude Desktop 进程内入口？"}
+                      <br />
+                      {privacyMode ? "安装路径已隐藏" : scan.claude.installRoot}
+                    </p>
+                    <p>请先退出 Claude Desktop。操作会自动同步 Claude.exe 完整性哈希并保留版本绑定备份。</p>
+                    <div className="card-actions">
+                      <BusyButton
+                        busyKey="claude:InProcessPortal"
+                        className="btn btn-primary"
+                        onAction={async () => {
+                          const action = confirmClaudePortal;
+                          setConfirmClaudePortal(null);
+                          if (action === "install") {
+                            await handleApplyClaudeInProcessPortal(scan.claude.appAsarPath);
+                          } else {
+                            await handleRemoveClaudeInProcessPortal(scan.claude.appAsarPath);
+                          }
+                        }}
+                      >
+                        {confirmClaudePortal === "install" ? "确认安装" : "确认移除"}
+                      </BusyButton>
+                      <button type="button" className="btn" onClick={() => setConfirmClaudePortal(null)}>取消</button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="card-actions">
+                    <button type="button" className="btn" onClick={() => setConfirmClaudePortal("install")}>
+                      安装进程内托盘与底栏
+                    </button>
+                    <button type="button" className="btn" onClick={() => setConfirmClaudePortal("remove")}>
+                      移除进程内入口
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           {scan?.claude.notes.map((n, i) => (
             <div className="note-box" key={i}>
               {maskSensitive(n, privacyMode)}
@@ -258,6 +343,50 @@ export function LocalizationPage({ scan, privacyMode, actions, focusCodex, handl
               一键还原
             </BusyButton>
           </div>
+          {flavor?.flavorId !== "community" && flavor?.clientPortal?.clients?.antigravity &&
+            scan?.os === "windows" && scan.antigravity.asarPath && (
+              <div className="note-box" role="group" aria-label="Antigravity 进程内底栏与原生网关">
+                {confirmAgPortal ? (
+                  <>
+                    <p>
+                      {confirmAgPortal === "install"
+                        ? "确认安装 Antigravity 进程内固定底栏与原生网关切线（纯 ASAR，不改 Antigravity.exe）？"
+                        : "确认移除 Antigravity 进程内固定底栏？"}
+                      <br />
+                      {privacyMode ? "安装路径已隐藏" : scan.antigravity.installRoot}
+                    </p>
+                    <p>请先退出 Antigravity Desktop。移除时若存在汉化将自动保留汉化，否则字节级还原原包。</p>
+                    <div className="card-actions">
+                      <BusyButton
+                        busyKey="antigravity:InProcessPortal"
+                        className="btn btn-primary"
+                        onAction={async () => {
+                          const action = confirmAgPortal;
+                          setConfirmAgPortal(null);
+                          if (action === "install") {
+                            await handleApplyAntigravityInProcessPortal(scan.antigravity.asarPath);
+                          } else {
+                            await handleRemoveAntigravityInProcessPortal(scan.antigravity.asarPath);
+                          }
+                        }}
+                      >
+                        {confirmAgPortal === "install" ? "确认安装" : "确认移除"}
+                      </BusyButton>
+                      <button type="button" className="btn" onClick={() => setConfirmAgPortal(null)}>取消</button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="card-actions">
+                    <button type="button" className="btn" onClick={() => setConfirmAgPortal("install")}>
+                      安装进程内底栏与网关
+                    </button>
+                    <button type="button" className="btn" onClick={() => setConfirmAgPortal("remove")}>
+                      移除进程内底栏
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           {scan?.antigravity.notes.map((n, i) => (
             <div className="note-box" key={i}>
               {maskSensitive(n, privacyMode)}

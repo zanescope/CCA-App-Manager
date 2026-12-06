@@ -10,6 +10,7 @@ import {
   getConfigHealth,
   importLocalCodexArchive,
   listManagedInstallations,
+  prepareClaudePortableCopy,
   prepareCodexPortableCopy,
   previewUninstallPlan,
   scanAllApps,
@@ -190,6 +191,23 @@ export function useLifecycle({
     }
   }
 
+  async function handleClaudePortableClone(sourceRoot: string | null) {
+    if (!sourceRoot) return;
+    setBusyAction(true);
+    try {
+      const report = await prepareClaudePortableCopy(sourceRoot);
+      const dualDetail = report.secondaryAsarPath ? "含 app.asar + ion-dist.asar 双包" : "含 app.asar";
+      setStatusMessage(
+        `已创建 Claude Desktop 便携副本（版本 ${report.appVersion}，${dualDetail}，共 ${report.copiedFileCount} 个文件校验通过）。`,
+      );
+      await refreshAll();
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("创建 Claude Desktop 便携副本失败", err));
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
   async function handleImportCodexArchive() {
     if (!archivePath.trim()) {
       setStatusMessage("请先填写本地 Codex 便携压缩包（.zip）路径。");
@@ -289,6 +307,7 @@ export function useLifecycle({
     lastUninstallReport,
     refreshAll,
     handleCodexPortableClone,
+    handleClaudePortableClone,
     handleImportCodexArchive,
     handlePreviewUninstall,
     handleToggleL4Confirm,

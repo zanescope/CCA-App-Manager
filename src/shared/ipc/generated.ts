@@ -56,6 +56,10 @@ export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: 
 
 export type ClaudePortableCloneReport = { sourceRoot: string, payloadRoot: string, destRoot: string, primaryAsarPath: string, secondaryAsarPath: string | null, exePath: string, appVersion: string, copiedFileCount: number, primaryAsarSha256: string, secondaryAsarSha256: string | null, exeSha256: string, storeProvenanceVerified: boolean, };
 
+export type ClaudePortalApplyResult = { txId: string, alreadyUpToDate: boolean, mainProcessChunk: string, touchedEntries: Array<string>, };
+
+export type ClaudePortalRemoveResult = { txId: string, preservedLocalization: boolean, alreadyClean: boolean, };
+
 export type ClaudeStatusLineApplyResult = { settingsPath: string, command: string, alreadyUpToDate: boolean, };
 
 export type ClaudeStatusLineRemoveResult = { settingsPath: string, removed: boolean, };
@@ -75,6 +79,8 @@ export type CodexLocaleRevertStatus = "reverted" | "already-absent" | "conflict-
 export type CodexLocaleUpdateStatus = "applied" | "already-applied" | "skipped-user-modified" | "disabled";
 
 export type CodexLocalizeResult = { patch: VersionedPatchResult, i18nGate: I18nGateResult, menuStats: JsLiteralPatchStats, packVersion: string, packSourceKind: string, localeStatus: CodexLocaleUpdateStatus, localeDetail: string, };
+
+export type CodexNativeMcpInstallReport = { pluginName: string, installDir: string, marketplaceCommand: string, alreadyInstalled: boolean, };
 
 export type CodexPortableCloneReport = { sourceRoot: string, payloadRoot: string, destRoot: string, asarPath: string, exePath: string | null, appVersion: string, copiedFileCount: number, asarSha256: string, exeSha256: string | null, unpackedTreeDigest: string | null, };
 
@@ -263,6 +269,7 @@ export interface IpcCommands {
   activate_client_portal_action: { args: { client: PortalClient; actionId: string }; result: null };
   apply_antigravity_in_process_portal: { args: { asarPath: string; allowRouteSwitch?: boolean | null }; result: AntigravityPortalApplyResult };
   apply_claude_code_statusline: { args: Record<string, never>; result: ClaudeStatusLineApplyResult };
+  apply_claude_in_process_portal: { args: { asarPath: string; allowModeRelaunch?: boolean | null }; result: ClaudePortalApplyResult };
   apply_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction; confirmation: string }; result: TxJournal };
   cancel_operation: { args: { operationId: string }; result: CancelOutcome };
   check_app_processes: { args: { app: string }; result: ProcessCheckReport };
@@ -290,6 +297,7 @@ export interface IpcCommands {
   import_local_codex_archive: { args: { archivePath: string; destRoot?: string | null; expectedSha256?: string | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; locale?: string | null }; result: CodexArchiveInstallResult };
   inspect_asar_summary: { args: { asarPath: string }; result: AsarSummary };
   install_antigravity_app_plugin: { args: Record<string, never>; result: AntigravityAppPluginInstallResult };
+  install_codex_native_mcp_plugin: { args: Record<string, never>; result: CodexNativeMcpInstallReport };
   launch_codex_portable: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   list_managed_installations: { args: Record<string, never>; result: Array<ManagedInstallRecord> };
   localize_antigravity: { args: { asarPath: string; locale?: string | null; brandTitleMode?: BrandTitleMode | null; clearCaches?: boolean | null; overridePackDir?: string | null }; result: AntigravityLocalizeResult };
@@ -307,6 +315,7 @@ export interface IpcCommands {
   recover_pending_transaction: { args: { app: string; installRoot: string; txId: string }; result: RecoveryOutcome };
   remove_antigravity_in_process_portal: { args: { asarPath: string }; result: AntigravityPortalRemoveResult };
   remove_claude_code_statusline: { args: Record<string, never>; result: ClaudeStatusLineRemoveResult };
+  remove_claude_in_process_portal: { args: { asarPath: string }; result: ClaudePortalRemoveResult };
   resolve_blocked_transaction: { args: { installRoot: string; txId: string; resolutionNote: string }; result: TxJournal };
   resolve_codex_locale_conflict: { args: { installRoot: string; resolutionNote: string }; result: AuditRecord };
   restore_antigravity_localization: { args: { asarPath: string; clearCaches?: boolean | null }; result: AntigravityRestoreResult };

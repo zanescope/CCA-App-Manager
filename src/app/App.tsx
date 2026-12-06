@@ -98,6 +98,7 @@ function Workbench() {
           actions={localization}
           focusCodex={focusCodexSetup}
           handleCodexPortableClone={lifecycle.handleCodexPortableClone}
+          handleClaudePortableClone={lifecycle.handleClaudePortableClone}
         />
       )}
       {tab === "install" && <InstallationPage privacyMode={privacyMode} lifecycle={lifecycle} />}
@@ -107,6 +108,7 @@ function Workbench() {
       {tab === "portal" && portal && portalClients.length > 0 && <ClientPortalPage key={portalEntry?.id}
         initialClient={portalEntry?.client} portal={portal} available={portalClients} privacyMode={privacyMode}
         canInstallAntigravityApp={lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux"}
+        canInstallCodexNativeMcp={Boolean(lifecycle.scan?.os && lifecycle.scan.os !== "browser-preview")}
         canConfigureCodexSidebar={portal.codexInProcessSidebar && lifecycle.scan?.os === "windows" && lifecycle.scan.arch === "x86_64"}
         onConfigureCodexSidebar={() => navigate("localize", true)}
         onSwitchQueued={connectionImport.refreshPending} />}

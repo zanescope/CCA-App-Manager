@@ -7,7 +7,10 @@ use crate::flavor::{
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use url::Url;
-use workbench::{AntigravityAppPluginInstallResult, ConnectionClient, IpcError, WorkbenchError};
+use workbench::{
+    AntigravityAppPluginInstallResult, CodexNativeMcpInstallReport, ConnectionClient, IpcError,
+    WorkbenchError,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -414,6 +417,37 @@ pub(crate) fn install_antigravity_app_plugin(
         let _ = (&desktop, flavor, coordinator);
         #[cfg(any(windows, target_os = "linux"))]
         let _ = &desktop.user_home;
+        Err(unavailable())
+    }
+}
+
+pub(crate) fn install_codex_native_mcp_plugin(
+    flavor: &BuildFlavor,
+    coordinator: &workbench::coordinator::OperationCoordinator,
+) -> Result<CodexNativeMcpInstallReport, IpcError> {
+    #[cfg(any(cca_client_portal, test))]
+    {
+        let client = PortalClient::Codex;
+        let portal = enabled_portal(flavor, client).ok_or_else(unavailable)?;
+        if portal.presentations.codex != Some(PortalPresentation::Sidebar) {
+            return Err(unavailable());
+        }
+        let package =
+            crate::portal_package::sidebar::export(flavor, client).map_err(|_| unavailable())?;
+        let name = format!(
+            "{}-sidebar",
+            crate::portal_package::package_name(flavor, &portal.portal_id)
+        );
+        let cca_exe = std::env::current_exe().map_err(|e| {
+            WorkbenchError::precondition(format!("无法定位当前 CCA 可执行文件：{e}"))
+        })?;
+        coordinator
+            .install_codex_native_mcp_plugin(&name, &package.bytes, &cca_exe)
+            .map_err(Into::into)
+    }
+    #[cfg(not(any(cca_client_portal, test)))]
+    {
+        let _ = (flavor, coordinator);
         Err(unavailable())
     }
 }

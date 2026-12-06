@@ -92,6 +92,12 @@ const LEGACY: &[(&str, &str)] = &[
         "asarPath allowRouteSwitch?",
     ),
     ("remove_antigravity_in_process_portal", "asarPath"),
+    (
+        "apply_claude_in_process_portal",
+        "asarPath allowModeRelaunch?",
+    ),
+    ("remove_claude_in_process_portal", "asarPath"),
+    ("install_codex_native_mcp_plugin", ""),
     ("get_config_health", ""),
     ("collect_diagnostics", ""),
 ];

@@ -218,3 +218,13 @@ Windows Antigravity IDE `2.9.0` 原宿主状态栏通过隔离配置验收。右
 3. **Codex 零依赖原生 Rust stdio MCP 服务**：
    - `cca-app-manager` 内置零 GUI 入口 `--cca-codex-mcp-stdio <server-dir>`，无需 Node.js 且不要求 CCA 主程序常驻，兼容 MCP `2026-07-28` 与 `2025-11-25..2024-11-05` 握手及 `_meta["openai/ui"]` 全局侧栏入口，结合 `adapter-codex::read_local_codex_route_summary` 实现离线零明文密钥只读查询与默认隐私遮罩。
 - **本轮全量验收结果**：社区版全工作区 Rust **466 通过 / 0 失败**（含新增 `suite_f_portal_and_claude_portable` 3/3）、锁定发行版桌面专项 **109 通过 / 0 失败**（lib 48 + `build_flavor` 28 + `connections_ipc` 31 + `ipc_contract` 2）、双发行 `cargo clippy -D warnings` 与 `cargo fmt --check`、Node 专项 **5/5**、前端生产构建与 Vitest **123/123**、真实原版 `Antigravity 2.38.0` 与 `Claude 18.35363.2.0` 内存级往返测试均通过。
+
+### Claude Desktop 托盘/菜单/同窗口切线运行时与前端 Tab 1/Tab 3 接线（2026-12-06）
+
+1. **Claude Desktop `18.35363+` 进程内托盘、应用菜单、3P 底栏与同窗口无损切线**：
+   - 在 `.vite/build/launcher.js`（位于 V8 `.jsc` 编译缓存边界外、无 chunk 哈希）注入受管主进程运行时 `.vite/build/cca-claude-portal-main.cjs`，跨语种与跨版本稳定拦截 `Tray.prototype.setContextMenu`、`Menu.setApplicationMenu` 与 `BrowserWindow.prototype.setMenu`，并在原窗口位置保留 `window-state.json` 与 1P 会话 Cookie、通过更新 `<Claude-3p>/claude_desktop_config.json` 的 `deploymentMode` 与官方 `--claude-first-party-sign-in` / `--restarted-by-app` 参数完成显式确认后的同窗口 1P/3P 切线（零密钥读写）；`.vite/build/mainView.js` 仅在本地 3P 非 `https:` 渲染器挂载 Shadow DOM 底栏并与主进程 IPC 联动。
+   - `workbench` 新增 `apply_claude_in_process_portal` / `remove_claude_in_process_portal`（仅限 Windows 可写安装或商店便携副本，严禁 macOS），通过 WAL 事务自动同步 `Claude.exe` PE 完整性哈希，移除时若并存双 ASAR 汉化则仅剥离门户哨兵并保留汉化，否则字节级还原原包；已通过本机原版 `Claude_18.35363.2.0`（117.5 MB `app.asar` + 250.9 MB `Claude.exe`）内存级双轮往返与剥离复核。
+2. **Codex 免 Node 原生 stdio MCP 本机部署与前端 Tab 1 / Tab 3 全接线**：
+   - 新增 `install_codex_native_mcp_plugin`（仅定制/锁定且启用 Codex 侧栏的发行版可用，社区版拒收），保留导出 ZIP 的公共确定性，同时在本机一键生成指向 `<cca-app-manager> --cca-codex-mcp-stdio ./server` 的免 Node.js、免 CCA 常驻插件目录。
+   - Tab 1 接通 Claude Desktop 商店版「创建便携副本」、Claude Code 官方「启用/移除原生状态栏」，以及按发行版与平台双门控（社区版与 macOS 自动隐藏、Windows 定制版二次确认且隐私遮罩路径）的 Claude 与 Antigravity 进程内入口控制；Tab 3 接通 Codex「本机免 Node 部署原生 MCP 侧栏」。
+- **本轮全量验收结果**：社区版全工作区 Rust **469 通过 / 0 失败**（含 `suite_f` 4/4）、锁定发行版桌面专项 **110 通过 / 0 失败**（lib 49 + `build_flavor` 28 + `connections_ipc` 31 + `ipc_contract` 2）、双发行 `cargo clippy -D warnings` 与 `cargo fmt --check`、Node 专项 **8/8**（含 `scripts/test-claude-portal.cjs` 3/3）、前端生产构建与 Vitest **125/125**（7 个文件）、真实原版 `Claude_18.35363.2.0` 升级版内存级验证 **1/1** 全部通过。

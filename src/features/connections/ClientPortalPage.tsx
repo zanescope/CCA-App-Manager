@@ -2,9 +2,11 @@ import { useState, type ReactNode } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { ClientPortalStatus } from "./ClientPortalStatus";
 import {
-  activateClientPortalAction, exportClientPortalPackage, installAntigravityAppPlugin, type AntigravityAppPluginInstallResult,
-  type ClientPortal, type PortalAction, type PortalClient, type PortalPresentation,
+  activateClientPortalAction, exportClientPortalPackage, installAntigravityAppPlugin, installCodexNativeMcpPlugin,
+  type AntigravityAppPluginInstallResult, type ClientPortal, type CodexNativeMcpInstallReport,
+  type PortalAction, type PortalClient, type PortalPresentation,
 } from "../../shared/ipc";
+import { maskSensitive } from "../../shared/privacy";
 
 const clients = {
   codex: { name: "Codex Desktop", install: <>解压后进入保留目录，运行 <code>codex plugin marketplace add .</code>，然后从 Codex 插件目录选择该本地市场中的插件并安装。</> },
@@ -47,18 +49,20 @@ type Props = {
   initialClient?: PortalClient;
   privacyMode: boolean;
   canInstallAntigravityApp: boolean;
+  canInstallCodexNativeMcp?: boolean;
   canConfigureCodexSidebar: boolean;
   onConfigureCodexSidebar: () => void;
   onSwitchQueued: () => void;
 };
 export function ClientPortalPage({
-  portal, available, initialClient, privacyMode, canInstallAntigravityApp,
+  portal, available, initialClient, privacyMode, canInstallAntigravityApp, canInstallCodexNativeMcp,
   canConfigureCodexSidebar, onConfigureCodexSidebar, onSwitchQueued,
 }: Props) {
   const [client, setClient] = useState(initialClient ?? available[0]);
   const [packageChoice, setPackageChoice] = useState<PortalPresentation | "" | null>(null);
   const [saved, setSaved] = useState("");
   const [installed, setInstalled] = useState<AntigravityAppPluginInstallResult | null>(null);
+  const [codexNativeMcp, setCodexNativeMcp] = useState<CodexNativeMcpInstallReport | null>(null);
   const [copied, setCopied] = useState(false);
   const [failed, setFailed] = useState(false);
   const [working, setWorking] = useState(false);
@@ -117,6 +121,7 @@ export function ClientPortalPage({
             setPackageChoice(null);
             setSaved("");
             setInstalled(null);
+            setCodexNativeMcp(null);
             setCopied(false);
             setFailed(false);
           }}>
@@ -147,7 +152,7 @@ export function ClientPortalPage({
           onChange={event => {
             const value = event.target.value;
             setPackageChoice(value === codexSetupOption ? null : value as PortalPresentation | "");
-            setSaved(""); setInstalled(null); setCopied(false); setFailed(false);
+            setSaved(""); setInstalled(null); setCodexNativeMcp(null); setCopied(false); setFailed(false);
           }}>
           {codexSetupAvailable && <option value={codexSetupOption}>Codex 原侧栏</option>}
           <option value="">{client === "antigravity" ? "Antigravity App 插件" : "静态快捷入口"}</option>
@@ -216,6 +221,28 @@ export function ClientPortalPage({
         ? "保持本发行版管理器运行，在 Codex 侧栏打开插件即可查看本机余额与密钥状态。隐私模式会隐藏余额。"
         : "在侧栏选择「在管理器查看余额与密钥状态」，即可查看这台设备上的 Claude 线路。"}</p>}
       {notices.length > 0 && <p>{notices.join("")}</p>}
+      {!showCodexSetup && client === "codex" && presentation === "sidebar" && canInstallCodexNativeMcp && (
+        <div style={{ marginBottom: 8 }}>
+          <BusyButton
+            className="btn btn-primary"
+            busyKey="client-portal-action"
+            disabled={working}
+            onAction={() => run(async () => {
+              setCodexNativeMcp(null);
+              setCodexNativeMcp(await installCodexNativeMcpPlugin());
+            })}
+          >
+            本机免 Node 部署原生 MCP 侧栏
+          </BusyButton>
+          {codexNativeMcp && (
+            <p role="status">
+              {codexNativeMcp.alreadyInstalled ? "免 Node 原生 MCP 侧栏插件已就绪。" : "已部署免 Node 原生 MCP 侧栏插件（无需 Node.js 与 CCA 常驻）。"}
+              <br />
+              <code>{maskSensitive(codexNativeMcp.marketplaceCommand, privacyMode)}</code>
+            </p>
+          )}
+        </div>
+      )}
       {!showCodexSetup && <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(save)}>
         {claudeAppMcp ? "保存连接器说明" : "保存入口安装包"}
       </BusyButton>}

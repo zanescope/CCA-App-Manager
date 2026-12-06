@@ -12,8 +12,9 @@ use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
     default_codex_portable_dir, ActiveOperationSnapshot, AntigravityAppPluginInstallResult,
     AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AuditRecord, BrandTitleMode,
-    ClaudePortableCloneReport, ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult,
-    CodexAccountSidebarAction, CodexAccountSidebarPreview, CodexPortableCloneReport,
+    ClaudePortableCloneReport, ClaudePortalApplyResult, ClaudePortalRemoveResult,
+    ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, CodexAccountSidebarAction,
+    CodexAccountSidebarPreview, CodexNativeMcpInstallReport, CodexPortableCloneReport,
     CodexPortableLaunchSpec, ConfigHealthReport, IpcError, ManagedInstallRecord, ModelsCheckReport,
     PackLocale, QuitPolicy, RecoveryOutcome, TxJournal, UninstallExecutionReport, UninstallPlan,
     UninstallSelection, CCA_STATUSLINE_MARKER,
@@ -1078,4 +1079,58 @@ pub fn remove_claude_code_statusline(
         .coordinator
         .remove_claude_code_statusline()
         .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn apply_claude_in_process_portal(
+    asar_path: String,
+    allow_mode_relaunch: Option<bool>,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<ClaudePortalApplyResult> {
+    let flavor = &connections.flavor;
+    let Some(portal) = flavor
+        .client_portal
+        .as_ref()
+        .filter(|p| !flavor.flavor_id.eq_ignore_ascii_case("community") && p.clients.claude)
+    else {
+        return Err(
+            WorkbenchError::precondition("此发行版未启用 Claude Desktop 进程内入口。").into(),
+        );
+    };
+    let website_url = connections
+        .account
+        .policy
+        .homepage
+        .as_ref()
+        .map(|h| h.url.clone());
+    state
+        .coordinator
+        .apply_claude_in_process_portal(
+            &PathBuf::from(&asar_path),
+            &portal.display_name,
+            website_url,
+            allow_mode_relaunch.unwrap_or(true),
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn remove_claude_in_process_portal(
+    asar_path: String,
+    state: State<'_, AppState>,
+) -> IpcResult<ClaudePortalRemoveResult> {
+    state
+        .coordinator
+        .remove_claude_in_process_portal(&PathBuf::from(&asar_path), state.process_probe.as_ref())
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn install_codex_native_mcp_plugin(
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<CodexNativeMcpInstallReport> {
+    portal::install_codex_native_mcp_plugin(&connections.flavor, &state.coordinator)
 }

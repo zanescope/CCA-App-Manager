@@ -3,6 +3,9 @@ import { formatFailureBanner } from "../../shared/errorCopy";
 import {
   AsarSummary,
   BrandTitleMode,
+  applyAntigravityInProcessPortal,
+  applyClaudeCodeStatusline,
+  applyClaudeInProcessPortal,
   createAsarBackup,
   inspectAsarSummary,
   invokeCommand,
@@ -13,6 +16,9 @@ import {
   localizeClaude,
   localizeCodex,
   recoverPendingTransaction,
+  removeAntigravityInProcessPortal,
+  removeClaudeCodeStatusline,
+  removeClaudeInProcessPortal,
   resolveBlockedTransaction,
   restoreAsarBackup,
 } from "../../shared/ipc";
@@ -137,6 +143,98 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
     await refreshAll(true);
   }
 
+  async function handleApplyClaudeCodeStatusline() {
+    try {
+      const res = await applyClaudeCodeStatusline();
+      setStatusMessage(
+        res.alreadyUpToDate
+          ? "Claude Code 原生状态栏已处于最新配置。"
+          : "已启用 Claude Code 原生状态栏（不改写客户端程序文件）。",
+      );
+      await refreshAll();
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("启用 Claude Code 状态栏失败", err));
+    }
+  }
+
+  async function handleRemoveClaudeCodeStatusline() {
+    try {
+      const res = await removeClaudeCodeStatusline();
+      setStatusMessage(
+        res.removed
+          ? "已移除 CCA 托管的 Claude Code 原生状态栏。"
+          : "未发现 CCA 托管的状态栏配置（保留用户自定义配置）。",
+      );
+      await refreshAll();
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("移除 Claude Code 状态栏失败", err));
+    }
+  }
+
+  async function handleApplyClaudeInProcessPortal(asarPath: string | null) {
+    if (!asarPath) return;
+    try {
+      const res = await applyClaudeInProcessPortal(asarPath, true);
+      setStatusMessage(
+        res.alreadyUpToDate
+          ? "Claude Desktop 进程内入口（托盘/菜单/底栏/同窗口切线）已是最新版本。"
+          : `已安装 Claude Desktop 进程内入口并同步 Claude.exe 完整性哈希（更新 ${res.touchedEntries.length} 项）。`,
+      );
+      await refreshAll(true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("安装 Claude 进程内入口失败", err));
+    }
+  }
+
+  async function handleRemoveClaudeInProcessPortal(asarPath: string | null) {
+    if (!asarPath) return;
+    try {
+      const res = await removeClaudeInProcessPortal(asarPath);
+      setStatusMessage(
+        res.alreadyClean
+          ? "当前 Claude Desktop 未安装进程内入口。"
+          : res.preservedLocalization
+            ? "已移除 Claude Desktop 进程内入口并保留既有汉化。"
+            : "已移除 Claude Desktop 进程内入口并还原原版文件。",
+      );
+      await refreshAll(true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("移除 Claude 进程内入口失败", err));
+    }
+  }
+
+  async function handleApplyAntigravityInProcessPortal(asarPath: string | null) {
+    if (!asarPath) return;
+    try {
+      const res = await applyAntigravityInProcessPortal(asarPath, true);
+      setStatusMessage(
+        res.alreadyUpToDate
+          ? "Antigravity 进程内固定底栏与原生网关已是最新版本。"
+          : `已安装 Antigravity 进程内固定底栏与原生网关（纯 ASAR，更新 ${res.touchedEntries.length} 项）。`,
+      );
+      await refreshAll(true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("安装 Antigravity 进程内底栏失败", err));
+    }
+  }
+
+  async function handleRemoveAntigravityInProcessPortal(asarPath: string | null) {
+    if (!asarPath) return;
+    try {
+      const res = await removeAntigravityInProcessPortal(asarPath);
+      setStatusMessage(
+        res.alreadyClean
+          ? "当前 Antigravity 未安装进程内固定底栏。"
+          : res.preservedLocalization
+            ? "已移除 Antigravity 进程内固定底栏并保留既有汉化。"
+            : "已移除 Antigravity 进程内固定底栏并还原原版 ASAR。",
+      );
+      await refreshAll(true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("移除 Antigravity 进程内底栏失败", err));
+    }
+  }
+
   async function handleRecoverPending(app: string, installRoot: string, txId: string) {
     try {
       const outcome = await recoverPendingTransaction(app, installRoot, txId);
@@ -170,6 +268,12 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
     handleLaunchCodexPortable,
     handlePreviewCodexAccountSidebar,
     handleApplyCodexAccountSidebar,
+    handleApplyClaudeCodeStatusline,
+    handleRemoveClaudeCodeStatusline,
+    handleApplyClaudeInProcessPortal,
+    handleRemoveClaudeInProcessPortal,
+    handleApplyAntigravityInProcessPortal,
+    handleRemoveAntigravityInProcessPortal,
     handleRecoverPending,
     handleResolveBlocked,
   };

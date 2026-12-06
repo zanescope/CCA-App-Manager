@@ -7,6 +7,7 @@ import { WorkbenchHeader } from "../../src/app/WorkbenchHeader";
 import { OperationProgressBar } from "../../src/app/OperationProgressBar";
 import { LocalizationPage } from "../../src/features/localization/LocalizationPage";
 import { useLocalization } from "../../src/features/localization/useLocalization";
+import { ClientPortalPage } from "../../src/features/connections/ClientPortalPage";
 import * as ipc from "../../src/shared/ipc";
 
 vi.mock("../../src/shared/ipc");
@@ -151,5 +152,157 @@ test("a remounted workbench attaches to progress, rejects stale snapshots, and h
   ipc.getOperationSnapshot.mockResolvedValue({ busy: false, phase: "idle", activeCount: 0 });
   await act(async () => window.dispatchEvent(new Event("focus")));
   expect(container.textContent).toBe("");
+});
+
+test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-process portals follow safety rules", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  const onStatus = vi.fn();
+  const refreshAll = vi.fn(async () => {});
+  const cloneClaude = vi.fn(async () => {});
+
+  function Harness({ os = "windows", claudeKind = "portable" }) {
+    const scan = {
+      os,
+      codex: { detected: false, notes: [] },
+      claude: {
+        detected: true,
+        installKind: claudeKind,
+        installRoot: "C:/Users/secret-user/ClaudePortable",
+        appAsarPath: "C:/Users/secret-user/ClaudePortable/resources/app.asar",
+        frontendAsarPath: "C:/Users/secret-user/ClaudePortable/resources/ion-dist.asar",
+        hasBackup: false,
+        cliDetected: true,
+        notes: [],
+      },
+      antigravity: {
+        detected: true,
+        installKind: "official-installer",
+        installRoot: "C:/Users/secret-user/Antigravity",
+        asarPath: "C:/Users/secret-user/Antigravity/resources/app.asar",
+        hasBackup: false,
+        cacheDirsFound: 0,
+        notes: [],
+      },
+    };
+    const actions = useLocalization({ onStatus, refreshAll });
+    return (
+      <LocalizationPage
+        scan={scan}
+        privacyMode={true}
+        actions={actions}
+        handleCodexPortableClone={vi.fn()}
+        handleClaudePortableClone={cloneClaude}
+      />
+    );
+  }
+
+  // 1. Community build: zero-implant hides BOTH Claude & Antigravity in-process portal controls,
+  // while still exposing official Claude Code statusLine & Windows Store portable clone!
+  ipc.getBuildFlavor.mockResolvedValue({
+    flavorId: "community",
+    clientPortal: { clients: { codex: true, claude: true, antigravity: true } },
+  });
+  await act(async () => root.render(
+    <FlavorProvider key="comm-store"><BusyProvider><Harness claudeKind="msix-store" /></BusyProvider></FlavorProvider>,
+  ));
+  expect(container.textContent).toContain("创建便携副本");
+  expect(container.textContent).toContain("启用原生状态栏");
+  expect(container.textContent).not.toContain("安装进程内托盘与底栏");
+  expect(container.textContent).not.toContain("安装进程内底栏与网关");
+
+  const cloneBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "创建便携副本");
+  await act(async () => cloneBtn.click());
+  expect(cloneClaude).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable");
+
+  ipc.applyClaudeCodeStatusline.mockResolvedValue({ alreadyUpToDate: false, settingsPath: "~/.claude/settings.json" });
+  const slBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "启用原生状态栏");
+  await act(async () => slBtn.click());
+  expect(ipc.applyClaudeCodeStatusline).toHaveBeenCalledTimes(1);
+
+  // 2. macOS custom build: MUST hide Windows-only ASAR in-process portals!
+  ipc.getBuildFlavor.mockResolvedValue({
+    flavorId: "locked-fixture",
+    clientPortal: { clients: { codex: true, claude: true, antigravity: true } },
+  });
+  await act(async () => root.render(
+    <FlavorProvider key="mac-custom"><BusyProvider><Harness os="macos" claudeKind="macos-app" /></BusyProvider></FlavorProvider>,
+  ));
+  expect(container.textContent).not.toContain("安装进程内托盘与底栏");
+  expect(container.textContent).not.toContain("安装进程内底栏与网关");
+
+  // 3. Windows custom build on portable Claude & Antigravity: requires 2-step confirmation & masks paths
+  await act(async () => root.render(
+    <FlavorProvider key="win-custom"><BusyProvider><Harness os="windows" claudeKind="portable" /></BusyProvider></FlavorProvider>,
+  ));
+  expect(container.textContent).toContain("安装进程内托盘与底栏");
+  expect(container.textContent).toContain("安装进程内底栏与网关");
+
+  ipc.applyClaudeInProcessPortal.mockResolvedValue({
+    txId: "tx-cl-1", alreadyUpToDate: false, mainProcessChunk: ".vite/build/index.chunk-X.js", touchedEntries: ["a", "b"],
+  });
+  const clInit = [...container.querySelectorAll("button")].find((b) => b.textContent === "安装进程内托盘与底栏");
+  await act(async () => clInit.click());
+  const clGroup = container.querySelector('[aria-label="Claude Desktop 进程内入口"]');
+  expect(clGroup.textContent).toContain("安装路径已隐藏");
+  expect(clGroup.textContent).not.toContain("secret-user");
+  const clConfirm = [...clGroup.querySelectorAll("button")].find((b) => b.textContent === "确认安装");
+  await act(async () => clConfirm.click());
+  expect(ipc.applyClaudeInProcessPortal).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable/resources/app.asar", true);
+
+  ipc.applyAntigravityInProcessPortal.mockResolvedValue({
+    txId: "tx-ag-1", alreadyUpToDate: false, touchedEntries: ["a", "b", "c", "d"], routeStatePath: "state/ag.json",
+  });
+  const agInit = [...container.querySelectorAll("button")].find((b) => b.textContent === "安装进程内底栏与网关");
+  await act(async () => agInit.click());
+  const agGroup = container.querySelector('[aria-label="Antigravity 进程内底栏与原生网关"]');
+  expect(agGroup.textContent).not.toContain("secret-user");
+  const agConfirm = [...agGroup.querySelectorAll("button")].find((b) => b.textContent === "确认安装");
+  await act(async () => agConfirm.click());
+  expect(ipc.applyAntigravityInProcessPortal).toHaveBeenCalledWith("C:/Users/secret-user/Antigravity/resources/app.asar", true);
+});
+
+test("ClientPortalPage offers zero-Node native MCP local deployment for Codex sidebar and respects privacy mode", async () => {
+  ipc.installCodexNativeMcpPlugin.mockResolvedValue({
+    pluginName: "cca-portal-0123456789abcdef01234567-sidebar",
+    installDir: "C:/Users/secret-user/cca/codex-native-mcp/cca-portal-sidebar",
+    marketplaceCommand: 'codex plugin marketplace add "C:/Users/secret-user/cca/codex-native-mcp/cca-portal-sidebar"',
+    alreadyInstalled: false,
+  });
+  const portal = {
+    portalId: "demo",
+    displayName: "Demo Portal",
+    statusEnabled: false,
+    codexInProcessSidebar: false,
+    clients: { codex: true, claude: false, antigravity: false },
+    presentations: { codex: "sidebar", claude: null, antigravity: null },
+    actions: [{ id: "switch_official", kind: "manager_deep_link", label: "切回官方" }],
+    requestedHostPlacements: [],
+    allowedPortalHosts: [],
+  };
+  await act(async () => root.render(
+    <BusyProvider>
+      <ClientPortalPage
+        portal={portal}
+        available={["codex"]}
+        privacyMode={true}
+        canInstallAntigravityApp={false}
+        canInstallCodexNativeMcp={true}
+        canConfigureCodexSidebar={false}
+        onConfigureCodexSidebar={vi.fn()}
+        onSwitchQueued={vi.fn()}
+      />
+    </BusyProvider>,
+  ));
+  const select = container.querySelector("#portal-presentation");
+  await act(async () => {
+    select.value = "sidebar";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const deployBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "本机免 Node 部署原生 MCP 侧栏");
+  expect(deployBtn).toBeDefined();
+  await act(async () => deployBtn.click());
+  expect(ipc.installCodexNativeMcpPlugin).toHaveBeenCalledTimes(1);
+  expect(container.textContent).toContain("已部署免 Node 原生 MCP 侧栏插件");
+  expect(container.textContent).not.toContain("secret-user");
 });
 
