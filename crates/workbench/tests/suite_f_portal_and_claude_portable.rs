@@ -256,13 +256,14 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
 #[test]
 fn claude_code_statusline_roundtrip_and_conflict_guard() {
     let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
     let coordinator = OperationCoordinator::new(
-        SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        SharedStateRoot::with_base_dir(root.join("state")),
         PathGuard::empty(),
-        AuditStore::open(tmp.path().join("audit.jsonl")),
+        AuditStore::open(root.join("audit.jsonl")),
         "community",
     );
-    let settings = tmp.path().join(".claude").join("settings.json");
+    let settings = root.join(".claude").join("settings.json");
     let cmd = format!("\"C:/Apps/cca.exe\" {CCA_STATUSLINE_MARKER}");
 
     let r1 = coordinator

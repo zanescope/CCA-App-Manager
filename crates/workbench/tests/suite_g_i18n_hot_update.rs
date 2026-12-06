@@ -101,7 +101,8 @@ fn make_coordinator(
 #[tokio::test]
 async fn production_sync_rejects_non_https_loopback_and_invalid_pin_before_network() {
     let tmp = tempfile::tempdir().unwrap();
-    let coord = make_coordinator(tmp.path(), Vec::new());
+    let root = tmp.path().canonicalize().unwrap();
+    let coord = make_coordinator(&root, Vec::new());
     let fake_pin = "a".repeat(64);
 
     assert!(coord
@@ -128,7 +129,8 @@ async fn production_sync_rejects_non_https_loopback_and_invalid_pin_before_netwo
 #[tokio::test]
 async fn remote_pack_hot_update_verifies_sha256_lint_redirects_applies_and_reverts_cleanly() {
     let tmp = tempfile::tempdir().unwrap();
-    let claude_root = tmp.path().join("mock-claude");
+    let root = tmp.path().canonicalize().unwrap();
+    let claude_root = root.join("mock-claude");
     let resources_dir = claude_root.join("resources");
     fs::create_dir_all(&resources_dir).unwrap();
 
@@ -149,7 +151,7 @@ async fn remote_pack_hot_update_verifies_sha256_lint_redirects_applies_and_rever
     );
     fs::write(&exe_path, &fake_exe).unwrap();
 
-    let coord = make_coordinator(tmp.path(), vec![claude_root.clone()]);
+    let coord = make_coordinator(&root, vec![claude_root.clone()]);
 
     // Baseline summaries are all builtin.
     let before = coord.get_active_pack_summaries().unwrap();
