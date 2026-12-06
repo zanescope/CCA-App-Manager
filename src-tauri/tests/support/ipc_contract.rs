@@ -207,6 +207,8 @@ pub fn generated() -> String {
         VerificationEvidence,
         ProcessCheckReport,
         PackSummary,
+        RemotePackSyncReport,
+        ClearOverridePacksReport,
         ManagedInstallRecord,
         CodexArchiveInstallResult,
         UninstallSelection,

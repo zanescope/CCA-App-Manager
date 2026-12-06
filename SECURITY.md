@@ -4,7 +4,7 @@
 
 - **所有联网行为均由用户主动触发**：程序启动时不会静默发起网络请求，也不会上传任何遥测数据。
 - **严格保护 API 密钥**：执行模型核验时，用户输入的 API Key 仅在本次请求中使用，通过请求头发送给用户明确指定的接口地址，绝不写入本地客户端配置文件。核验器默认禁止 HTTP 重定向，避免密钥在跨域名跳转时泄露给第三方服务器，并对响应体格式做严格校验。
-- **系统钥匙串与日志脱敏**：后续接入配置（M3A）将统一使用系统钥匙串保存凭据。写入本地审计日志的接口地址会自动去除用户信息、查询参数与锚点片段；前端也提供直播隐私模式，在展示和导出时隐藏敏感路径与网址。详情见[模型核验设计](docs/design/verification.md)与[路线图与验收标准](docs/roadmap.md)。
+- **系统钥匙串与日志脱敏**：服务商配置（M3A）与 Antigravity 进程内网关统一通过系统钥匙串（Windows Credential Manager / Linux Secret Service / macOS Keychain）读写凭据，绝不明文落盘。写入本地审计日志的接口地址会自动去除用户信息、查询参数与锚点片段；前端也提供直播隐私模式，在展示和导出时隐藏敏感路径、网址与金额。远程词库热更新仅在用户主动触发时发起公网 HTTPS 请求，强制要求 64 位清单 SHA-256 钉扎、禁止 3xx 重定向，并逐包校验哈希与 `lint_pack` 质检后原子替换。详情见[模型核验设计](docs/design/verification.md)、[客户端适配与词库管理](docs/design/localization.md)与[路线图与验收标准](docs/roadmap.md)。
 
 ## 文件安全、备份与崩溃恢复
 
@@ -14,7 +14,7 @@
 
 ## 构建可验证性
 
-仓库持续集成（CI）会自动执行前端生产构建，以及 Windows 与 macOS 双平台的 Rust 全工作区编译检查和自动化测试。面向用户的正式安装包、SHA-256 校验清单与构建来源证明将在 M4 阶段交付。开发者可随时参照 [README.md](README.md) 在本地复现全部构建与测试结果。[查看 CI 配置](.github/workflows/ci.yml)
+仓库持续集成（CI）会自动执行前端生产构建、隐私与副作用回归、三端门户 Node 单测，以及 Windows、macOS 与 Linux 三平台的 Rust 全工作区编译检查和自动化测试；正式发布流水线（`release.yml`）覆盖 Windows x64、macOS arm64/x64 与 Linux x64（含 `umask 077` 权限校验），并自动生成 `SHA256SUMS.txt` 与 SLSA 构建来源证明（`actions/attest-build-provenance`）。开发者可随时参照 [README.md](README.md) 在本地复现全部构建与测试结果。[查看 CI 配置](.github/workflows/ci.yml) · [查看发布配置](.github/workflows/release.yml)
 
 ## 漏洞反馈
 

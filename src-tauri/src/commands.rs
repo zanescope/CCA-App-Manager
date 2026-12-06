@@ -13,11 +13,12 @@ use workbench::{
     default_codex_portable_dir, ActiveOperationSnapshot, AntigravityAppPluginInstallResult,
     AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AuditRecord, BrandTitleMode,
     ClaudePortableCloneReport, ClaudePortalApplyResult, ClaudePortalRemoveResult,
-    ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, CodexAccountSidebarAction,
-    CodexAccountSidebarPreview, CodexNativeMcpInstallReport, CodexPortableCloneReport,
-    CodexPortableLaunchSpec, ConfigHealthReport, IpcError, ManagedInstallRecord, ModelsCheckReport,
-    PackLocale, QuitPolicy, RecoveryOutcome, TxJournal, UninstallExecutionReport, UninstallPlan,
-    UninstallSelection, CCA_STATUSLINE_MARKER,
+    ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, ClearOverridePacksReport,
+    CodexAccountSidebarAction, CodexAccountSidebarPreview, CodexNativeMcpInstallReport,
+    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, IpcError,
+    ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome,
+    RemotePackSyncReport, TxJournal, UninstallExecutionReport, UninstallPlan, UninstallSelection,
+    CCA_STATUSLINE_MARKER,
 };
 
 use crate::codex_sidebar::{installation_assets, installation_policy, CodexSidebarReviews};
@@ -375,6 +376,37 @@ pub fn check_app_processes(app: String) -> ProcessCheckReport {
 #[tauri::command]
 pub fn get_builtin_pack_summaries() -> IpcResult<Vec<PackSummary>> {
     workbench::queries::get_builtin_pack_summaries().map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn get_active_pack_summaries(state: State<'_, AppState>) -> IpcResult<Vec<PackSummary>> {
+    state
+        .coordinator
+        .get_active_pack_summaries()
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn sync_remote_i18n_packs(
+    manifest_url: String,
+    expected_manifest_sha256: String,
+    state: State<'_, AppState>,
+) -> IpcResult<RemotePackSyncReport> {
+    state
+        .coordinator
+        .sync_remote_i18n_packs(&manifest_url, &expected_manifest_sha256)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn clear_override_i18n_packs(
+    state: State<'_, AppState>,
+) -> IpcResult<ClearOverridePacksReport> {
+    state
+        .coordinator
+        .clear_override_i18n_packs()
+        .map_err(Into::into)
 }
 
 #[tauri::command(async)]

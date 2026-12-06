@@ -64,6 +64,8 @@ export type ClaudeStatusLineApplyResult = { settingsPath: string, command: strin
 
 export type ClaudeStatusLineRemoveResult = { settingsPath: string, removed: boolean, };
 
+export type ClearOverridePacksReport = { removedFiles: number, activePacks: Array<PackSummary>, };
+
 export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, claudeAppMcpUrl: string | null, claudeAppOAuth?: ClaudeAppOAuth, antigravityAppMcpUrl: string | null, antigravityAppOAuth?: AntigravityAppOAuth, actions: Array<PortalAction>, };
 
 export type CodexAccountSidebarAction = "install" | "remove";
@@ -199,6 +201,8 @@ export type RecoveryOutcome = { txId: string, finalState: TxState, rolledBackFil
 
 export type RelocalizeHandoffStatus = "not-requested" | "applied" | "awaiting-baseline-confirmation" | "skipped-incompatible-client";
 
+export type RemotePackSyncReport = { manifestSource: string, publishedAt: string, manifestSha256: string, updatedPacks: Array<PackSummary>, };
+
 export type SupportLink = { id: string, label: string, url: string, };
 
 export type SwitchPreview = { from: ConnectionSlot, to: ConnectionSlot, files: Array<[string, FileChange]>, fields: Array<FieldChange>, providerHost: string | null, synchronizeHistory: boolean, confirmation: string, };
@@ -273,6 +277,7 @@ export interface IpcCommands {
   apply_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction; confirmation: string }; result: TxJournal };
   cancel_operation: { args: { operationId: string }; result: CancelOutcome };
   check_app_processes: { args: { app: string }; result: ProcessCheckReport };
+  clear_override_i18n_packs: { args: Record<string, never>; result: ClearOverridePacksReport };
   collect_diagnostics: { args: Record<string, never>; result: string };
   confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionSlot };
   create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
@@ -285,6 +290,7 @@ export interface IpcCommands {
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
   export_client_portal_package: { args: { client: PortalClient; presentation?: PortalPresentation | null }; result: string };
+  get_active_pack_summaries: { args: Record<string, never>; result: Array<PackSummary> };
   get_audit_logs: { args: { privacyMode?: boolean | null }; result: Array<AuditRecord> };
   get_build_flavor: { args: Record<string, never>; result: BuildFlavor };
   get_builtin_pack_summaries: { args: Record<string, never>; result: Array<PackSummary> };
@@ -326,5 +332,6 @@ export interface IpcCommands {
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };
   set_privacy_mode: { args: { privacyMode: boolean }; result: null };
+  sync_remote_i18n_packs: { args: { manifestUrl: string; expectedManifestSha256: string }; result: RemotePackSyncReport };
   verify_endpoint_models: { args: { baseUrl: string; apiKey: string; protocol: string; allowSameOriginRedirects?: boolean | null }; result: ModelsCheckReport };
 }

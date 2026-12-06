@@ -99,18 +99,19 @@ jobs:
         shell: bash
         run: |
           python3 scripts/verify-linux-package-modes.py \
-            "src-tauri/target/${{ matrix.target }}/release/bundle"/deb/*.deb \
-            "src-tauri/target/${{ matrix.target }}/release/bundle"/rpm/*.rpm \
-            "src-tauri/target/${{ matrix.target }}/release/bundle"/appimage/*.AppImage
+            "target/${{ matrix.target }}/release/bundle"/deb/*.deb \
+            "target/${{ matrix.target }}/release/bundle"/rpm/*.rpm \
+            "target/${{ matrix.target }}/release/bundle"/appimage/*.AppImage
       - name: Collect release artifacts
         shell: bash
         run: |
           mkdir -p dist-release
-          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          BUNDLE_DIR="target/${{ matrix.target }}/release/bundle"
           find "$BUNDLE_DIR" -maxdepth 2 -type f \( \
             -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o \
             -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \
           \) -exec cp -v {} dist-release/ \;
+          test -n "$(ls -A dist-release)"
           ls -la dist-release/
       - uses: actions/upload-artifact@v4
         with:

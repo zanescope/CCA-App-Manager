@@ -13,6 +13,7 @@ pub mod diagnostics;
 mod download;
 pub mod error;
 pub mod operation_guard;
+pub mod pack_updates;
 pub mod path_guard;
 mod privacy_mode;
 mod probe_cooldown;
@@ -77,6 +78,7 @@ pub use operation_guard::{
     ActiveOperationSnapshot, CancelOutcome, OperationPhase, OperationProgress,
     OperationStateTracker, QuitPolicy,
 };
+pub use pack_updates::{ClearOverridePacksReport, RemotePackSyncReport};
 pub use privacy_mode::PrivacyMode;
 pub use probe_cooldown::PortalProbeCooldown;
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};

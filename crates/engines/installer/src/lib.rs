@@ -25,12 +25,13 @@ pub use cli_manager::{
     CliInstallFault, CliInstallOutcome, FilePathEnvStore, PathEnvStore,
 };
 pub use downloader::{
-    download_verified_artifact, download_verified_artifact_controlled, import_local_package,
+    download_verified_artifact, download_verified_artifact_controlled,
+    fetch_bounded_bytes_controlled, fetch_bounded_bytes_with_policy, import_local_package,
     import_local_package_controlled, import_local_package_with_limit, rank_sources,
     validate_download_url, DownloadOptions, DownloadedArtifact, DEFAULT_MAX_ARTIFACT_BYTES,
 };
 pub use error::{InstallerError, Result};
-pub use http_transport::CancellationToken;
+pub use http_transport::{AddressPolicy, CancellationToken};
 pub use manifest::{
     validate_manifest_structure, verify_and_parse_manifest, CatalogAppEntry, CatalogAppKind,
     CatalogManifest, CatalogSource, CatalogTrustPolicy, InstallerKind, ManifestProvenance,

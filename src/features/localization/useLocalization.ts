@@ -3,10 +3,13 @@ import { formatFailureBanner } from "../../shared/errorCopy";
 import {
   AsarSummary,
   BrandTitleMode,
+  PackSummary,
   applyAntigravityInProcessPortal,
   applyClaudeCodeStatusline,
   applyClaudeInProcessPortal,
+  clearOverrideI18nPacks,
   createAsarBackup,
+  getActivePackSummaries,
   inspectAsarSummary,
   invokeCommand,
   type CodexAccountSidebarAction,
@@ -21,6 +24,7 @@ import {
   removeClaudeInProcessPortal,
   resolveBlockedTransaction,
   restoreAsarBackup,
+  syncRemoteI18nPacks,
 } from "../../shared/ipc";
 
 interface LocalizationDependencies {
@@ -31,6 +35,7 @@ interface LocalizationDependencies {
 export function useLocalization({ onStatus: setStatusMessage, refreshAll }: LocalizationDependencies) {
   const [asarPreview, setAsarPreview] = useState<AsarSummary | null>(null);
   const [antigravityBrandMode, setAntigravityBrandMode] = useState<BrandTitleMode>("english");
+  const [activePacks, setActivePacks] = useState<PackSummary[] | null>(null);
 
   async function handleInspectAsar(asarPath: string | null) {
     if (!asarPath) return;
@@ -255,8 +260,47 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
     }
   }
 
+  async function handleRefreshActivePacks() {
+    try {
+      const packs = await getActivePackSummaries();
+      setActivePacks(packs);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("读取词库版本失败", err));
+    }
+  }
+
+  async function handleSyncRemotePacks(manifestUrl: string, expectedManifestSha256: string) {
+    try {
+      const res = await syncRemoteI18nPacks(manifestUrl, expectedManifestSha256);
+      const packs = await getActivePackSummaries();
+      setActivePacks(packs);
+      setStatusMessage(
+        `已核验并同步 ${res.updatedPacks.length} 份远程词库（清单发布时间 ${res.publishedAt}，SHA-256 ${res.manifestSha256.slice(0, 16)}…）。`,
+      );
+      await refreshAll();
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("远程词库热更新失败", err));
+    }
+  }
+
+  async function handleClearOverridePacks() {
+    try {
+      const res = await clearOverrideI18nPacks();
+      setActivePacks(res.activePacks);
+      setStatusMessage(
+        res.removedFiles > 0
+          ? `已清理 ${res.removedFiles} 个覆盖词库文件，恢复使用内置离线词库。`
+          : "当前已在使用内置离线词库。",
+      );
+      await refreshAll();
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("恢复内置离线词库失败", err));
+    }
+  }
+
   return {
     asarPreview,
+    activePacks,
     antigravityBrandMode,
     setAntigravityBrandMode,
     handleInspectAsar,
@@ -274,6 +318,9 @@ export function useLocalization({ onStatus: setStatusMessage, refreshAll }: Loca
     handleRemoveClaudeInProcessPortal,
     handleApplyAntigravityInProcessPortal,
     handleRemoveAntigravityInProcessPortal,
+    handleRefreshActivePacks,
+    handleSyncRemotePacks,
+    handleClearOverridePacks,
     handleRecoverPending,
     handleResolveBlocked,
   };

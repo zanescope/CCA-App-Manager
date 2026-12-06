@@ -17,6 +17,7 @@ import type {
   ClaudePortableCloneReport,
   ClaudeStatusLineApplyResult,
   ClaudeStatusLineRemoveResult,
+  ClearOverridePacksReport,
   CodexArchiveInstallResult,
   CodexLocalizeResult,
   CodexNativeMcpInstallReport,
@@ -28,10 +29,12 @@ import type {
   ManagedInstallRecord,
   ModelsCheckReport,
   OperationProgress,
+  PackSummary,
   PortalClient,
   PortalPresentation,
   QuitPolicy,
   RecoveryOutcome,
+  RemotePackSyncReport,
   TxJournal,
   UninstallExecutionReport,
   UninstallPlan,
@@ -263,6 +266,24 @@ export async function removeAntigravityInProcessPortal(
   asarPath: string,
 ): Promise<AntigravityPortalRemoveResult> {
   return invokeCommand("remove_antigravity_in_process_portal", { asarPath });
+}
+
+export async function getActivePackSummaries(): Promise<PackSummary[]> {
+  return invokeCommand("get_active_pack_summaries");
+}
+
+export async function syncRemoteI18nPacks(
+  manifestUrl: string,
+  expectedManifestSha256: string,
+): Promise<RemotePackSyncReport> {
+  return invokeCommand("sync_remote_i18n_packs", {
+    manifestUrl,
+    expectedManifestSha256,
+  });
+}
+
+export async function clearOverrideI18nPacks(): Promise<ClearOverridePacksReport> {
+  return invokeCommand("clear_override_i18n_packs");
 }
 
 export async function localizeCodex(

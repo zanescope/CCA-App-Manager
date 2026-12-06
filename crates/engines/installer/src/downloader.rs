@@ -726,5 +726,93 @@ fn import_with_limit(
     })
 }
 
+/// Fetch a bounded response body over strict public HTTPS with zero redirects and cancellation.
+/// Used by manifest-pinned hot-update flows (such as remote i18n localization packs).
+pub async fn fetch_bounded_bytes_controlled(
+    raw_url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, String)> {
+    fetch_bounded_bytes_with_policy(
+        raw_url,
+        max_bytes,
+        timeout_secs,
+        AddressPolicy::PublicHttps,
+        cancel,
+    )
+    .await
+}
+
+/// Fetch a bounded response body using an explicit `AddressPolicy` (zero redirects, cancellable).
+pub async fn fetch_bounded_bytes_with_policy(
+    raw_url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    address_policy: AddressPolicy,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, String)> {
+    check_cancelled(cancel)?;
+    let url = Url::parse(raw_url.trim()).map_err(|e| InstallerError::InvalidUrl(e.to_string()))?;
+    address_policy
+        .validate(&url)
+        .map_err(|e| InstallerError::InvalidUrl(e.into()))?;
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let request = PinnedClients::shared().get(address_policy, &url, HeaderMap::new(), timeout);
+    let mut response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
+        res = request => res.map_err(|e| match e {
+            http_transport::TransportError::Http(e) => InstallerError::Http(e),
+            http_transport::TransportError::Policy(msg) => InstallerError::InvalidUrl(msg.into()),
+            http_transport::TransportError::Dns => InstallerError::Dns,
+        })?,
+    };
+    let status = response.status();
+    if status.is_redirection() {
+        let loc = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(sanitize_location_for_error)
+            .unwrap_or_else(|| "unknown".into());
+        return Err(InstallerError::RedirectBlocked(format!(
+            "HTTP {} -> {loc}",
+            status.as_u16()
+        )));
+    }
+    if status != StatusCode::OK {
+        return Err(InstallerError::BadResponse(format!(
+            "HTTP {}",
+            status.as_u16()
+        )));
+    }
+    if let Some(declared) = response.content_length() {
+        if declared > max_bytes as u64 {
+            return Err(InstallerError::PreconditionFailed(format!(
+                "响应声明大小（{declared} 字节）超过允许上限（{max_bytes} 字节）。"
+            )));
+        }
+    }
+    let mut out = Vec::new();
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
+            chunk = response.chunk() => chunk?,
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(InstallerError::PreconditionFailed(format!(
+                "响应体实际大小超过允许上限（{max_bytes} 字节）。"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok((out, source_provenance(&url)))
+}
+
 #[cfg(test)]
 mod network_tests;

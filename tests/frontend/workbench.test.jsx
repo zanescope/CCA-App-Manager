@@ -306,3 +306,72 @@ test("ClientPortalPage offers zero-Node native MCP local deployment for Codex si
   expect(container.textContent).not.toContain("secret-user");
 });
 
+test("LocalizationPage keeps remote i18n pack updates strictly user-initiated and supports sync + clear", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  const builtinSummaries = [
+    { app: "codex", locale: "zh-CN", packVersion: "0.1.0", sourceKind: "builtin", entryCount: 12, sha256: "a".repeat(64) },
+    { app: "claude", locale: "zh-CN", packVersion: "0.1.0", sourceKind: "builtin", entryCount: 34, sha256: "b".repeat(64) },
+    { app: "antigravity", locale: "zh-CN", packVersion: "0.1.0", sourceKind: "builtin", entryCount: 56, sha256: "c".repeat(64) },
+  ];
+  const updatedSummaries = [
+    builtinSummaries[0],
+    { app: "claude", locale: "zh-CN", packVersion: "0.2.0-hotfix", sourceKind: "verified-override", entryCount: 38, sha256: "d".repeat(64) },
+    builtinSummaries[2],
+  ];
+  ipc.getActivePackSummaries
+    .mockResolvedValueOnce(builtinSummaries)
+    .mockResolvedValueOnce(updatedSummaries);
+  ipc.syncRemoteI18nPacks.mockResolvedValue({
+    manifestSource: "https://packs.example.com/manifest.json",
+    publishedAt: "2026-12-06T12:00:00Z",
+    manifestSha256: "e".repeat(64),
+    updatedPacks: [updatedSummaries[1]],
+  });
+  ipc.clearOverrideI18nPacks.mockResolvedValue({
+    removedFiles: 2,
+    activePacks: builtinSummaries,
+  });
+
+  const onStatus = vi.fn();
+  const refreshAll = vi.fn(async () => {});
+  await act(async () => root.render(
+    <BusyProvider>
+      <FlavorProvider>
+        <SidebarSetupFixture onStatus={onStatus} refreshAll={refreshAll} />
+      </FlavorProvider>
+    </BusyProvider>,
+  ));
+
+  // Zero network or pack queries on initial mount
+  expect(ipc.getActivePackSummaries).not.toHaveBeenCalled();
+  expect(ipc.syncRemoteI18nPacks).not.toHaveBeenCalled();
+
+  const checkBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "检查词库状态");
+  expect(checkBtn).toBeDefined();
+  await act(async () => checkBtn.click());
+  expect(ipc.getActivePackSummaries).toHaveBeenCalledTimes(1);
+  expect(container.textContent).toContain("内置离线基线");
+
+  const packSection = container.querySelector('[aria-label="词库版本与 SHA-256 远程热更新"]');
+  const urlInput = packSection.querySelector('input[type="url"]');
+  const shaInput = packSection.querySelector('input[type="text"]');
+  const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  await act(async () => {
+    setInput.call(urlInput, "https://packs.example.com/manifest.json");
+    urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    setInput.call(shaInput, "e".repeat(64));
+    shaInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  const syncBtn = [...packSection.querySelectorAll("button")].find((b) => b.textContent === "下载并核验词库");
+  await act(async () => syncBtn.click());
+  expect(ipc.syncRemoteI18nPacks).toHaveBeenCalledWith("https://packs.example.com/manifest.json", "e".repeat(64));
+  expect(container.textContent).toContain("远程已校验覆盖");
+
+  const clearBtn = [...packSection.querySelectorAll("button")].find((b) => b.textContent === "恢复内置离线词库");
+  await act(async () => clearBtn.click());
+  expect(ipc.clearOverrideI18nPacks).toHaveBeenCalledTimes(1);
+  expect(container.textContent).not.toContain("远程已校验覆盖");
+});
+

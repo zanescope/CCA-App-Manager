@@ -221,8 +221,10 @@ impl OperationCoordinator {
         let lock = &session.locks.install;
         let pure_target = &session.target;
 
+        let effective_pack_dir =
+            self.resolve_effective_pack_dir(options.override_pack_dir.as_deref());
         let (pack, pack_source_kind) = resolve_pack(
-            options.override_pack_dir.as_deref(),
+            effective_pack_dir.as_deref(),
             session.adapter.kind,
             options.locale,
         )?;

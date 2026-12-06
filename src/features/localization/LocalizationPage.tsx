@@ -27,11 +27,15 @@ export function LocalizationPage({
   const codexHeading = useRef<HTMLHeadingElement>(null);
   const [confirmClaudePortal, setConfirmClaudePortal] = useState<"install" | "remove" | null>(null);
   const [confirmAgPortal, setConfirmAgPortal] = useState<"install" | "remove" | null>(null);
+  const [showPackUpdater, setShowPackUpdater] = useState(false);
+  const [manifestUrlInput, setManifestUrlInput] = useState("");
+  const [manifestShaInput, setManifestShaInput] = useState("");
   useEffect(() => {
     if (focusCodex) codexHeading.current?.focus();
   }, [focusCodex]);
   const {
     asarPreview,
+    activePacks,
     antigravityBrandMode,
     setAntigravityBrandMode,
     handleInspectAsar,
@@ -47,6 +51,9 @@ export function LocalizationPage({
     handleRemoveClaudeInProcessPortal,
     handleApplyAntigravityInProcessPortal,
     handleRemoveAntigravityInProcessPortal,
+    handleRefreshActivePacks,
+    handleSyncRemotePacks,
+    handleClearOverridePacks,
   } = actions;
 
   return (
@@ -406,6 +413,86 @@ export function LocalizationPage({
           文件头 SHA-256：<span className="mono">{asarPreview.headerSha256}</span>
         </div>
       )}
+
+      <section className="card" style={{ marginTop: "1rem" }} aria-label="词库版本与 SHA-256 远程热更新">
+        <div className="card-header">
+          <h3 className="card-title">离线词库与 SHA-256 远程热更新</h3>
+          <div className="card-actions">
+            <BusyButton
+              busyKey="packs:Refresh"
+              className="btn"
+              onAction={async () => {
+                setShowPackUpdater(true);
+                await handleRefreshActivePacks();
+              }}
+            >
+              检查词库状态
+            </BusyButton>
+            {showPackUpdater && (
+              <button type="button" className="btn" onClick={() => setShowPackUpdater(false)}>
+                收起
+              </button>
+            )}
+          </div>
+        </div>
+        {showPackUpdater && (
+          <div style={{ marginTop: "0.75rem" }}>
+            {activePacks && activePacks.length > 0 && (
+              <ul className="meta-list">
+                {activePacks.map((p) => (
+                  <li key={`${p.app}-${p.locale}`}>
+                    <strong>{p.app}</strong>（{p.locale}）：v{p.packVersion} ·{" "}
+                    {p.sourceKind === "verified-override" ? "远程已校验覆盖" : "内置离线基线"} ·{" "}
+                    {p.entryCount} 条 · <span className="mono">{p.sha256.slice(0, 12)}…</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="note-box">
+              仅在手动点击下方按钮时发起 HTTPS 请求；下载前强制校验清单 64 位 SHA-256 摘要，并逐包复核哈希与词库质检（占位符与受保护标识）后原子替换。
+            </div>
+            <div style={{ display: "grid", gap: "0.5rem", marginTop: "0.5rem" }}>
+              <label>
+                清单 HTTPS 地址（manifest.json）：
+                <input
+                  type="url"
+                  className="input"
+                  value={manifestUrlInput}
+                  placeholder="https://example.com/i18n-packs/manifest.json"
+                  onChange={(e) => setManifestUrlInput(e.target.value)}
+                />
+              </label>
+              <label>
+                清单 SHA-256 钉扎摘要（64 位十六进制）：
+                <input
+                  type="text"
+                  className="input mono"
+                  value={manifestShaInput}
+                  placeholder="64 位小写或大写 SHA-256 摘要"
+                  onChange={(e) => setManifestShaInput(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="card-actions" style={{ marginTop: "0.75rem" }}>
+              <BusyButton
+                busyKey="packs:SyncRemote"
+                className="btn btn-primary"
+                disabled={!manifestUrlInput.trim() || !manifestShaInput.trim()}
+                onAction={() => handleSyncRemotePacks(manifestUrlInput.trim(), manifestShaInput.trim())}
+              >
+                下载并核验词库
+              </BusyButton>
+              <BusyButton
+                busyKey="packs:ClearOverride"
+                className="btn"
+                onAction={() => handleClearOverridePacks()}
+              >
+                恢复内置离线词库
+              </BusyButton>
+            </div>
+          </div>
+        )}
+      </section>
     </>
   );
 }

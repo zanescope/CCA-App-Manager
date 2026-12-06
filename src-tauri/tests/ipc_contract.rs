@@ -64,6 +64,12 @@ const LEGACY: &[(&str, &str)] = &[
     ("export_audit_logs", "privacyMode"),
     ("check_app_processes", "app"),
     ("get_builtin_pack_summaries", ""),
+    ("get_active_pack_summaries", ""),
+    (
+        "sync_remote_i18n_packs",
+        "manifestUrl expectedManifestSha256",
+    ),
+    ("clear_override_i18n_packs", ""),
     ("list_managed_installations", ""),
     (
         "import_local_codex_archive",

@@ -63,9 +63,11 @@ impl OperationCoordinator {
         let lock = &session.locks.install;
         let target = &session.target;
 
-        // Load verified i18n pack (builtin or SHA-256 verified override + lint gate).
+        // Load verified i18n pack (explicit override, managed hot-update override, or builtin).
+        let effective_pack_dir =
+            self.resolve_effective_pack_dir(options.override_pack_dir.as_deref());
         let (pack, pack_source_kind) = resolve_pack(
-            options.override_pack_dir.as_deref(),
+            effective_pack_dir.as_deref(),
             session.adapter.kind,
             options.locale,
         )?;
