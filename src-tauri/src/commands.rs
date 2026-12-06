@@ -11,10 +11,12 @@ use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
     default_codex_portable_dir, ActiveOperationSnapshot, AntigravityAppPluginInstallResult,
-    AuditRecord, BrandTitleMode, CodexAccountSidebarAction, CodexAccountSidebarPreview,
-    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, IpcError,
-    ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome, TxJournal,
-    UninstallExecutionReport, UninstallPlan, UninstallSelection,
+    AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AuditRecord, BrandTitleMode,
+    ClaudePortableCloneReport, ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult,
+    CodexAccountSidebarAction, CodexAccountSidebarPreview, CodexPortableCloneReport,
+    CodexPortableLaunchSpec, ConfigHealthReport, IpcError, ManagedInstallRecord, ModelsCheckReport,
+    PackLocale, QuitPolicy, RecoveryOutcome, TxJournal, UninstallExecutionReport, UninstallPlan,
+    UninstallSelection, CCA_STATUSLINE_MARKER,
 };
 
 use crate::codex_sidebar::{installation_assets, installation_policy, CodexSidebarReviews};
@@ -977,4 +979,103 @@ pub fn recover_connection_switch(
             state.process_probe.as_ref(),
         )
         .map_err(public_error)
+}
+
+#[tauri::command(async)]
+pub fn prepare_claude_portable_copy(
+    source_root: String,
+    dest_root: Option<String>,
+    state: State<'_, AppState>,
+) -> IpcResult<ClaudePortableCloneReport> {
+    let dest = dest_root
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    state
+        .coordinator
+        .prepare_claude_portable_copy(
+            &PathBuf::from(&source_root),
+            dest.as_deref(),
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn apply_antigravity_in_process_portal(
+    asar_path: String,
+    allow_route_switch: Option<bool>,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<AntigravityPortalApplyResult> {
+    let flavor = &connections.flavor;
+    let Some(portal) = flavor
+        .client_portal
+        .as_ref()
+        .filter(|p| !flavor.flavor_id.eq_ignore_ascii_case("community") && p.clients.antigravity)
+    else {
+        return Err(
+            WorkbenchError::precondition("此发行版未启用 Antigravity 进程内固定底栏。").into(),
+        );
+    };
+    let balance_endpoint_url = connections
+        .account
+        .policy
+        .balance
+        .as_ref()
+        .map(|b| b.endpoint.url.clone());
+    let website_url = connections
+        .account
+        .policy
+        .homepage
+        .as_ref()
+        .map(|h| h.url.clone());
+    state
+        .coordinator
+        .apply_antigravity_in_process_portal(
+            &PathBuf::from(&asar_path),
+            &portal.display_name,
+            balance_endpoint_url,
+            website_url,
+            allow_route_switch.unwrap_or(true),
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn remove_antigravity_in_process_portal(
+    asar_path: String,
+    state: State<'_, AppState>,
+) -> IpcResult<AntigravityPortalRemoveResult> {
+    state
+        .coordinator
+        .remove_antigravity_in_process_portal(
+            &PathBuf::from(&asar_path),
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn apply_claude_code_statusline(
+    state: State<'_, AppState>,
+) -> IpcResult<ClaudeStatusLineApplyResult> {
+    let exe = std::env::current_exe().map_err(|e| {
+        WorkbenchError::precondition(format!("无法确定当前 CCA 可执行文件路径：{e}"))
+    })?;
+    let cmd = format!("\"{}\" {CCA_STATUSLINE_MARKER}", exe.display());
+    state
+        .coordinator
+        .apply_claude_code_statusline(&cmd)
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn remove_claude_code_statusline(
+    state: State<'_, AppState>,
+) -> IpcResult<ClaudeStatusLineRemoveResult> {
+    state
+        .coordinator
+        .remove_claude_code_statusline()
+        .map_err(Into::into)
 }

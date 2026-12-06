@@ -2,6 +2,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod cli_helpers;
 mod codex_sidebar;
 pub mod commands;
 pub mod connections;
@@ -108,6 +109,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::create_asar_backup,
             commands::restore_asar_backup,
             commands::prepare_codex_portable_copy,
+            commands::prepare_claude_portable_copy,
             commands::preview_codex_account_sidebar,
             commands::apply_codex_account_sidebar,
             commands::localize_codex,
@@ -137,6 +139,10 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::restore_claude_localization,
             commands::localize_antigravity,
             commands::restore_antigravity_localization,
+            commands::apply_antigravity_in_process_portal,
+            commands::remove_antigravity_in_process_portal,
+            commands::apply_claude_code_statusline,
+            commands::remove_claude_code_statusline,
             commands::get_build_flavor,
             commands::open_brand_support_link,
             commands::activate_client_portal_action,
@@ -161,6 +167,9 @@ pub fn configure_with_connections<R: tauri::Runtime>(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if cli_helpers::maybe_run_cli_helper(std::env::args_os().skip(1)) {
+        return;
+    }
     let context = tauri::generate_context!();
     match local_portal::launch_target(std::env::args_os().skip(1), flavor::BuildFlavor::embedded())
     {

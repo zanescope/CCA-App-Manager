@@ -14,6 +14,10 @@ export type AntigravityInstallation = { detected: boolean, installKind: string, 
 
 export type AntigravityLocalizeResult = { patch: VersionedPatchResult, preloadEntryPath: string, brandTitleMode: BrandTitleMode, entryCount: number, skipSelectorCount: number, clearedCacheDirs: Array<string>, skippedCacheDirs: Array<string>, packVersion: string, packSourceKind: string, };
 
+export type AntigravityPortalApplyResult = { txId: string, alreadyUpToDate: boolean, touchedEntries: Array<string>, routeStatePath: string, };
+
+export type AntigravityPortalRemoveResult = { txId: string, preservedLocalization: boolean, alreadyClean: boolean, };
+
 export type AntigravityRestoreResult = { journal: TxJournal, clearedCacheDirs: Array<string>, skippedCacheDirs: Array<string>, };
 
 export type ApiProtocol = "open-ai" | "anthropic" | "gemini";
@@ -49,6 +53,12 @@ export type ClaudeAppOAuth = { clientId: string, scope?: string, authorizationSe
 export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, hasBackup: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
+
+export type ClaudePortableCloneReport = { sourceRoot: string, payloadRoot: string, destRoot: string, primaryAsarPath: string, secondaryAsarPath: string | null, exePath: string, appVersion: string, copiedFileCount: number, primaryAsarSha256: string, secondaryAsarSha256: string | null, exeSha256: string, storeProvenanceVerified: boolean, };
+
+export type ClaudeStatusLineApplyResult = { settingsPath: string, command: string, alreadyUpToDate: boolean, };
+
+export type ClaudeStatusLineRemoveResult = { settingsPath: string, removed: boolean, };
 
 export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, claudeAppMcpUrl: string | null, claudeAppOAuth?: ClaudeAppOAuth, antigravityAppMcpUrl: string | null, antigravityAppOAuth?: AntigravityAppOAuth, actions: Array<PortalAction>, };
 
@@ -251,6 +261,8 @@ export type UninstallPlanInput = Omit<UninstallPlan, DefaultedPlanKeys> & Partia
 
 export interface IpcCommands {
   activate_client_portal_action: { args: { client: PortalClient; actionId: string }; result: null };
+  apply_antigravity_in_process_portal: { args: { asarPath: string; allowRouteSwitch?: boolean | null }; result: AntigravityPortalApplyResult };
+  apply_claude_code_statusline: { args: Record<string, never>; result: ClaudeStatusLineApplyResult };
   apply_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction; confirmation: string }; result: TxJournal };
   cancel_operation: { args: { operationId: string }; result: CancelOutcome };
   check_app_processes: { args: { app: string }; result: ProcessCheckReport };
@@ -285,6 +297,7 @@ export interface IpcCommands {
   localize_codex: { args: { asarPath: string; locale?: string | null; forceLocaleOverride?: boolean | null; patchConfigToml?: boolean | null; overridePackDir?: string | null }; result: CodexLocalizeResult };
   open_brand_support_link: { args: { id: string }; result: null };
   plan_codex_portable_launch: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
+  prepare_claude_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: ClaudePortableCloneReport };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };
   preview_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction }; result: CodexAccountSidebarPreview };
   preview_connection_import: { args: { importId: string; apiKey?: string | null }; result: SwitchPreview };
@@ -292,6 +305,8 @@ export interface IpcCommands {
   preview_uninstall_plan: { args: { installId: string; selection: UninstallSelection }; result: UninstallPlan };
   recover_connection_switch: { args: { client: ConnectionClient }; result: ConnectionSlot };
   recover_pending_transaction: { args: { app: string; installRoot: string; txId: string }; result: RecoveryOutcome };
+  remove_antigravity_in_process_portal: { args: { asarPath: string }; result: AntigravityPortalRemoveResult };
+  remove_claude_code_statusline: { args: Record<string, never>; result: ClaudeStatusLineRemoveResult };
   resolve_blocked_transaction: { args: { installRoot: string; txId: string; resolutionNote: string }; result: TxJournal };
   resolve_codex_locale_conflict: { args: { installRoot: string; resolutionNote: string }; result: AuditRecord };
   restore_antigravity_localization: { args: { asarPath: string; clearCaches?: boolean | null }; result: AntigravityRestoreResult };

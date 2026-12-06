@@ -35,6 +35,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("create_asar_backup", "app asarPath"),
     ("restore_asar_backup", "app asarPath"),
     ("prepare_codex_portable_copy", "sourceRoot destRoot?"),
+    ("prepare_claude_portable_copy", "sourceRoot destRoot?"),
     ("preview_codex_account_sidebar", "asarPath action"),
     (
         "apply_codex_account_sidebar",
@@ -86,6 +87,11 @@ const LEGACY: &[(&str, &str)] = &[
         "asarPath locale? brandTitleMode? overridePackDir? clearCaches?",
     ),
     ("restore_antigravity_localization", "asarPath clearCaches?"),
+    (
+        "apply_antigravity_in_process_portal",
+        "asarPath allowRouteSwitch?",
+    ),
+    ("remove_antigravity_in_process_portal", "asarPath"),
     ("get_config_health", ""),
     ("collect_diagnostics", ""),
 ];
@@ -224,6 +230,8 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         "confirm_connection_switch",
         "discard_connection_preview",
         "recover_connection_switch",
+        "apply_claude_code_statusline",
+        "remove_claude_code_statusline",
     ];
     let legacy_names = LEGACY
         .iter()

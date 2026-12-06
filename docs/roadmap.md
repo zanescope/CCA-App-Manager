@@ -206,3 +206,15 @@ Windows Antigravity IDE `2.9.0` 原宿主状态栏通过隔离配置验收。右
   2. **CLI 零补丁补强**：为 Claude Code 新增官方原生 `statusLine` 受管规划，为 Antigravity/Gemini CLI 新增官方端点配置规划。
   3. **Codex 抗升级路线**：长期保留「自包含原生 stdio MCP 插件（去 Node、去 CCA 常驻）」作为抗发版默认层，进程内注入向 AST 结构锚点与汉化合流演进。
   4. **默认坚持零常驻**：不默认引入本地回环代理或任何 TLS MITM；多服务商 429 自动故障转移与跨协议转译仅在后续强需求时作为显式 opt-in 模块评估。
+
+### M3A 后置三大架构切片落地（2026-12-06）
+
+在上述实测基础上，已完成三项核心架构切片的 Rust 底座、编排事务、桌面 IPC 契约与端到端回归：
+
+1. **Antigravity 原生网关/固定底栏 + Claude Code 原生 `statusLine` 接入**：
+   - `adapter-antigravity` 新增文件级纯 ASAR 门户规划/剥离（与既有 `CCA_I18N` 汉化哨兵安全共存，已通过本机原版 `Antigravity 2.38.0` `app.asar` 内存级双轮往返与回滚核验，不改 `Antigravity.exe`）；`workbench` 接入 `apply_antigravity_in_process_portal` / `remove_antigravity_in_process_portal` / `save_antigravity_gateway_route_state`（零明文密钥落盘）与 `apply_claude_code_statusline` / `remove_claude_code_statusline`（防符号链接与防覆盖用户自定义 `statusLine`），并同步开放 `cca-app-manager` 零 GUI 命令行入口 `--cca-claude-statusline`。
+2. **Claude Desktop Windows Store MSIX 便携克隆泛化 + `18.35363+` 抗哈希表面锚点**：
+   - `workbench` 新增 `prepare_claude_portable_copy`（校验商店 `AppxManifest.xml` 与包级溯源、`Claude.exe`、双归档 `app.asar` + `ion-dist.asar`、防越界/符号链接、进程守卫与 SHA-256 原子发布），并在 `scan_all_apps` 优先呈现便携副本及双 ASAR 注册；`adapter-claude` 新增无哈希依赖表面锚点规划器 `portal_patch`（明确拒绝 macOS），已通过本机原版 `Claude_18.35363.2.0`（117.5 MB `app.asar` + 250.9 MB `Claude.exe`）内存级表面锚点定位、ASAR 重打包、`Claude.exe` PE 完整性同步（保留 `ion-dist.asar` 哈希不变）与二次规划幂等验证。
+3. **Codex 零依赖原生 Rust stdio MCP 服务**：
+   - `cca-app-manager` 内置零 GUI 入口 `--cca-codex-mcp-stdio <server-dir>`，无需 Node.js 且不要求 CCA 主程序常驻，兼容 MCP `2026-07-28` 与 `2025-11-25..2024-11-05` 握手及 `_meta["openai/ui"]` 全局侧栏入口，结合 `adapter-codex::read_local_codex_route_summary` 实现离线零明文密钥只读查询与默认隐私遮罩。
+- **本轮全量验收结果**：社区版全工作区 Rust **466 通过 / 0 失败**（含新增 `suite_f_portal_and_claude_portable` 3/3）、锁定发行版桌面专项 **109 通过 / 0 失败**（lib 48 + `build_flavor` 28 + `connections_ipc` 31 + `ipc_contract` 2）、双发行 `cargo clippy -D warnings` 与 `cargo fmt --check`、Node 专项 **5/5**、前端生产构建与 Vitest **123/123**、真实原版 `Antigravity 2.38.0` 与 `Claude 18.35363.2.0` 内存级往返测试均通过。
