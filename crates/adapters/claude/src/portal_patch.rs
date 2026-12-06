@@ -237,6 +237,7 @@ fn render_preload_footer_snippet(config: &ClaudePortalConfig) -> Result<String> 
     Ok(format!(
         r#"(function initCcaClaudeFooter(){{
 if(globalThis.__ccaClaudeFooterMounted)return;
+if(typeof process!=="undefined"&&process.isMainFrame===false)return;
 globalThis.__ccaClaudeFooterMounted=true;
 if(typeof document==="undefined"||typeof window==="undefined")return;
 const isLocal3p=window.location&&window.location.protocol!=="https:";
@@ -288,6 +289,10 @@ const mount=()=>{{
       void ipc.invoke("cca-claude-portal:get-state").then((st)=>{{
         if(st&&typeof st.mode==="string"){{
           statusLine.textContent=(st.mode==="3p"?"3P 服务商线路":"1P 官方订阅")+" · "+(st.maskedBalance||"****");
+          panel.dataset.ccaMode=st.mode;
+          panel.dataset.ccaAppMenuHooks=String(st.appMenuHookCount||0);
+          panel.dataset.ccaTrayMenuHooks=String(st.trayMenuHookCount||0);
+          panel.dataset.ccaSaved3p=st.hasSaved3pProfile?"1":"0";
         }}
       }}).catch(()=>{{}});
     }}
@@ -296,9 +301,22 @@ const mount=()=>{{
   wrap.appendChild(btn);
   root.appendChild(wrap);
   document.body.appendChild(host);
+  if(ipc&&typeof ipc.invoke==="function"){{
+    const r=host.getBoundingClientRect();
+    void ipc.invoke("cca-claude-portal:get-state",{{footerMounted:true,protocol:String(window.location&&window.location.protocol||""),rect:{{x:r.x,y:r.y,width:r.width,height:r.height}}}}).then((st)=>{{
+      if(st&&typeof st.mode==="string"){{
+        statusLine.textContent=(st.mode==="3p"?"3P 服务商线路":"1P 官方订阅")+" · "+(st.maskedBalance||"****");
+        panel.dataset.ccaMode=st.mode;
+        panel.dataset.ccaAppMenuHooks=String(st.appMenuHookCount||0);
+        panel.dataset.ccaTrayMenuHooks=String(st.trayMenuHookCount||0);
+        panel.dataset.ccaSaved3p=st.hasSaved3pProfile?"1":"0";
+      }}
+    }}).catch(()=>{{}});
+  }}
 }};
-if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",mount,{{once:true}});
-else mount();
+if(document.readyState==="loading"){{document.addEventListener("DOMContentLoaded",mount,{{once:true}});window.addEventListener("load",mount,{{once:true}});}}
+else{{mount();window.addEventListener("load",mount,{{once:true}});}}
+setTimeout(mount,400);setTimeout(mount,1500);
 }})();"#
     ))
 }

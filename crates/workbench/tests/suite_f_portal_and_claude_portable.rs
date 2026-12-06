@@ -606,55 +606,74 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
         "Antigravity.exe must remain 100% untouched"
     );
 
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let cdp_port = listener.local_addr().unwrap().port();
-    drop(listener);
-
     let userdata = tmp.path().join("ag-userdata");
-    let appdata = tmp.path().join("ag-appdata");
-    let localappdata = tmp.path().join("ag-localappdata");
     let home = tmp.path().join("ag-home");
-    for d in [&userdata, &appdata, &localappdata, &home] {
-        fs::create_dir_all(d).unwrap();
-    }
+    if let Ok(cdp_script) = std::env::var("CCA_LIVE_AG_CDP_SCRIPT") {
+        let route_state_path = coordinator.antigravity_portal_route_state_path();
+        let out = std::process::Command::new("node")
+            .arg(&cdp_script)
+            .arg(&exe_path)
+            .arg(&route_state_path)
+            .arg(&userdata)
+            .arg(&home)
+            .output()
+            .expect("run live Antigravity CDP interactive script");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        println!("ANTIGRAVITY_CDP_STDOUT:\n{stdout}");
+        assert!(
+            out.status.success(),
+            "live Antigravity CDP interactive check failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
+    } else {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cdp_port = listener.local_addr().unwrap().port();
+        drop(listener);
 
-    let mut child = std::process::Command::new(&exe_path)
-        .arg(format!("--user-data-dir={}", userdata.display()))
-        .arg(format!("--remote-debugging-port={cdp_port}"))
-        .env("APPDATA", &appdata)
-        .env("LOCALAPPDATA", &localappdata)
-        .env("USERPROFILE", &home)
-        .env("GEMINI_CLI_HOME", home.join(".gemini"))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn isolated Antigravity.exe");
-    let pid = child.id();
-
-    let mut cdp_response = None;
-    let mut exited_early = None;
-    for _ in 0..24 {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Ok(Some(status)) = child.try_wait() {
-            exited_early = Some(status);
-            break;
+        let appdata = tmp.path().join("ag-appdata");
+        let localappdata = tmp.path().join("ag-localappdata");
+        for d in [&userdata, &appdata, &localappdata, &home] {
+            fs::create_dir_all(d).unwrap();
         }
-        if let Some(resp) = probe_cdp_targets(cdp_port) {
-            cdp_response = Some(resp);
-            break;
-        }
-    }
-    kill_pid_tree(pid);
-    let _ = child.wait();
 
-    assert!(
-        exited_early.is_none(),
-        "isolated Antigravity.exe exited early: {exited_early:?}"
-    );
-    println!(
-        "ANTIGRAVITY_LIVE_OK pid={pid} cdp_ready={} orig_exe_preserved=true",
-        cdp_response.is_some()
-    );
+        let mut child = std::process::Command::new(&exe_path)
+            .arg(format!("--user-data-dir={}", userdata.display()))
+            .arg(format!("--remote-debugging-port={cdp_port}"))
+            .env("APPDATA", &appdata)
+            .env("LOCALAPPDATA", &localappdata)
+            .env("USERPROFILE", &home)
+            .env("GEMINI_CLI_HOME", home.join(".gemini"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn isolated Antigravity.exe");
+        let pid = child.id();
+
+        let mut cdp_response = None;
+        let mut exited_early = None;
+        for _ in 0..24 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if let Ok(Some(status)) = child.try_wait() {
+                exited_early = Some(status);
+                break;
+            }
+            if let Some(resp) = probe_cdp_targets(cdp_port) {
+                cdp_response = Some(resp);
+                break;
+            }
+        }
+        kill_pid_tree(pid);
+        let _ = child.wait();
+
+        assert!(
+            exited_early.is_none(),
+            "isolated Antigravity.exe exited early: {exited_early:?}"
+        );
+        println!(
+            "ANTIGRAVITY_LIVE_OK pid={pid} cdp_ready={} orig_exe_preserved=true",
+            cdp_response.is_some()
+        );
+    }
 
     // Wait briefly for OS file handles to close before byte-exact restore
     std::thread::sleep(std::time::Duration::from_millis(800));
@@ -740,55 +759,73 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
     );
 
     let userdata = tmp.path().join("claude-userdata");
-    let appdata = tmp.path().join("claude-appdata");
-    let localappdata = tmp.path().join("claude-localappdata");
-    for d in [&userdata, &appdata, &localappdata] {
-        fs::create_dir_all(d).unwrap();
-    }
-
-    let mut child = std::process::Command::new(&exe_path)
-        .arg(format!("--user-data-dir={}", userdata.display()))
-        .env("CLAUDE_USER_DATA_DIR", &userdata)
-        .env("APPDATA", &appdata)
-        .env("LOCALAPPDATA", &localappdata)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn isolated portable Claude.exe");
-    let pid = child.id();
-
-    let mut exited_early = None;
-    for _ in 0..16 {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Ok(Some(status)) = child.try_wait() {
-            exited_early = Some(status);
-            break;
-        }
-    }
-    kill_pid_tree(pid);
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stderr.to_ascii_lowercase().contains("asar integrity"),
-        "Electron ASAR integrity failed: {stderr}"
-    );
-    assert!(
-        exited_early.is_none(),
-        "isolated portable Claude.exe exited early ({exited_early:?}), stderr={stderr}"
-    );
-    let main_log = userdata.join("logs").join("main.log");
-    let log_exists = main_log.is_file();
-    if log_exists {
-        let log_text = fs::read_to_string(&main_log).unwrap_or_default();
+    let home = tmp.path().join("claude-home");
+    if let Ok(cdp_script) = std::env::var("CCA_LIVE_CLAUDE_CDP_SCRIPT") {
+        let out = std::process::Command::new("node")
+            .arg(&cdp_script)
+            .arg(&exe_path)
+            .arg(&userdata)
+            .arg(&home)
+            .output()
+            .expect("run live Claude CDP interactive script");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        println!("CLAUDE_CDP_STDOUT:\n{stdout}");
         assert!(
-            !log_text.contains("cca-claude-portal-main.cjs"),
-            "unexpected error mentioning cca-claude-portal-main.cjs in main.log"
+            out.status.success(),
+            "live Claude CDP interactive check failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
+    } else {
+        let appdata = tmp.path().join("claude-appdata");
+        let localappdata = tmp.path().join("claude-localappdata");
+        for d in [&userdata, &appdata, &localappdata] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let mut child = std::process::Command::new(&exe_path)
+            .arg(format!("--user-data-dir={}", userdata.display()))
+            .env("CLAUDE_USER_DATA_DIR", &userdata)
+            .env("APPDATA", &appdata)
+            .env("LOCALAPPDATA", &localappdata)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn isolated portable Claude.exe");
+        let pid = child.id();
+
+        let mut exited_early = None;
+        for _ in 0..16 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if let Ok(Some(status)) = child.try_wait() {
+                exited_early = Some(status);
+                break;
+            }
+        }
+        kill_pid_tree(pid);
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.to_ascii_lowercase().contains("asar integrity"),
+            "Electron ASAR integrity failed: {stderr}"
+        );
+        assert!(
+            exited_early.is_none(),
+            "isolated portable Claude.exe exited early ({exited_early:?}), stderr={stderr}"
+        );
+        let main_log = userdata.join("logs").join("main.log");
+        let log_exists = main_log.is_file();
+        if log_exists {
+            let log_text = fs::read_to_string(&main_log).unwrap_or_default();
+            assert!(
+                !log_text.contains("cca-claude-portal-main.cjs"),
+                "unexpected error mentioning cca-claude-portal-main.cjs in main.log"
+            );
+        }
+        println!(
+            "CLAUDE_LIVE_OK pid={pid} version={} main_chunk={} main_log_created={log_exists}",
+            clone.app_version, apply.main_process_chunk
         );
     }
-    println!(
-        "CLAUDE_LIVE_OK pid={pid} version={} main_chunk={} main_log_created={log_exists}",
-        clone.app_version, apply.main_process_chunk
-    );
 
     std::thread::sleep(std::time::Duration::from_millis(800));
     let removed = coordinator

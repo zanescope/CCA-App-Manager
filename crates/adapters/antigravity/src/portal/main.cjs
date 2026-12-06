@@ -8,7 +8,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
 const https = require('https');
+const { execFileSync } = require('child_process');
 
 const GATEWAY_ENV_KEYS = Object.freeze([
   'AGY_LLM_GATEWAY_URL',
@@ -33,13 +35,17 @@ const DEFAULT_CONFIG = Object.freeze({
 function createRuntime(deps) {
   const electron = deps.electron;
   const config = Object.assign({}, DEFAULT_CONFIG, deps.config || {});
-  const readSecret = typeof deps.readSecret === 'function' ? deps.readSecret : () => '';
+  const secretCache = new Map();
+  const readSecret = typeof deps.readSecret === 'function'
+    ? deps.readSecret
+    : (ref) => defaultReadSecret(ref, secretCache);
   const fetchJson = typeof deps.fetchJson === 'function' ? deps.fetchJson : defaultFetchJson;
   const languageServer = deps.languageServer || null;
   const tray = deps.tray || null;
 
   let activeRoute = loadRouteState(config.routeStatePath);
   let snapshotSeq = 0;
+  let routeRestartCount = 0;
   let lastState = {
     brandName: config.brandName,
     activeSlot: activeRoute.slot,
@@ -50,6 +56,7 @@ function createRuntime(deps) {
     amountDisplay: null,
     websiteUrl: isSafeHttpsUrl(config.websiteUrl) ? config.websiteUrl : null,
     allowRouteSwitch: Boolean(config.allowRouteSwitch),
+    routeRestartCount: 0,
     lastError: null,
   };
 
@@ -61,7 +68,7 @@ function createRuntime(deps) {
     if (activeRoute.slot !== 'provider') {
       return;
     }
-    if (!isSafeHttpsUrl(activeRoute.gatewayUrl)) {
+    if (!isSafeGatewayUrl(activeRoute.gatewayUrl)) {
       return;
     }
     const apiKey = String(readSecret(activeRoute.secretRef || '') || '').trim();
@@ -91,9 +98,10 @@ function createRuntime(deps) {
       providerLabel: activeRoute.providerLabel || null,
       websiteUrl: isSafeHttpsUrl(config.websiteUrl) ? config.websiteUrl : null,
       allowRouteSwitch: Boolean(config.allowRouteSwitch),
+      routeRestartCount,
     };
 
-    if (!isSafeHttpsUrl(config.balanceEndpointUrl)) {
+    if (!isSafeGatewayUrl(config.balanceEndpointUrl)) {
       lastState = Object.assign({}, base, {
         keyStatus: activeRoute.slot === 'official' ? 'official' : 'unverified',
         amountMasked: !includeAmount,
@@ -139,9 +147,26 @@ function createRuntime(deps) {
     if (!config.allowRouteSwitch) {
       return { ok: false, error: 'route_switch_disabled' };
     }
+    // Re-read route state from disk in case CCA Manager updated provider metadata.
+    const diskRoute = loadRouteState(config.routeStatePath);
+    if (diskRoute.gatewayUrl) {
+      activeRoute = Object.assign({}, activeRoute, {
+        gatewayUrl: diskRoute.gatewayUrl,
+        wireProtocol: diskRoute.wireProtocol,
+        providerLabel: diskRoute.providerLabel,
+        secretRef: diskRoute.secretRef,
+        models: diskRoute.models,
+        tierPro: diskRoute.tierPro,
+        tierFlash: diskRoute.tierFlash,
+        tierFlashLite: diskRoute.tierFlashLite,
+      });
+    }
     const nextSlot = targetSlot === 'provider' ? 'provider' : 'official';
-    if (nextSlot === 'provider' && !isSafeHttpsUrl(activeRoute.gatewayUrl)) {
+    if (nextSlot === 'provider' && !isSafeGatewayUrl(activeRoute.gatewayUrl)) {
       return { ok: false, error: 'provider_not_configured' };
+    }
+    if (nextSlot === 'official') {
+      secretCache.clear();
     }
     activeRoute = Object.assign({}, activeRoute, { slot: nextSlot });
     persistRouteState(config.routeStatePath, activeRoute);
@@ -152,8 +177,10 @@ function createRuntime(deps) {
     });
     if (languageServer && typeof languageServer.ccaRestartForRoute === 'function') {
       await languageServer.ccaRestartForRoute();
+      routeRestartCount += 1;
+      lastState.routeRestartCount = routeRestartCount;
     }
-    return { ok: true, activeSlot: nextSlot };
+    return { ok: true, activeSlot: nextSlot, routeRestartCount };
   }
 
   function install() {
@@ -214,6 +241,99 @@ function isSafeHttpsUrl(raw) {
   }
 }
 
+function isSafeGatewayUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol === 'http:') {
+      const host = parsed.hostname.toLowerCase();
+      return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function defaultReadSecret(secretRef, cache) {
+  const ref = typeof secretRef === 'string' ? secretRef.trim() : '';
+  if (!ref || ref.length > 160 || !/^[A-Za-z0-9._:/-]+$/.test(ref)) {
+    return '';
+  }
+  if (cache && cache.has(ref)) {
+    return cache.get(ref);
+  }
+  let resolved = '';
+  // Explicit isolated-test escape hatch (inactive in production unless opt-in env flag is set).
+  if (
+    ref.startsWith('env-test:') &&
+    process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV === '1'
+  ) {
+    const envName = ref.slice('env-test:'.length);
+    if (/^[A-Z0-9_]+$/.test(envName)) {
+      resolved = String(process.env[envName] || '').trim();
+    }
+  } else if (process.platform === 'win32' && ref.startsWith('cca-app-manager:')) {
+    resolved = readWindowsGenericCredential(ref);
+  }
+  if (resolved && cache) {
+    cache.set(ref, resolved);
+  }
+  return resolved;
+}
+
+function readWindowsGenericCredential(targetName) {
+  try {
+    const windir = process.env.WINDIR || 'C:\\Windows';
+    const psExe = path.join(windir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const escaped = targetName.replace(/'/g, "''");
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      "Add-Type -TypeDefinition @'",
+      'using System;',
+      'using System.Runtime.InteropServices;',
+      'using System.Text;',
+      'public static class CcaCredReader {',
+      '  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]',
+      '  private struct CREDENTIAL {',
+      '    public uint Flags; public uint Type; public IntPtr TargetName; public IntPtr Comment;',
+      '    public long LastWritten; public uint CredentialBlobSize; public IntPtr CredentialBlob;',
+      '    public uint Persist; public uint AttributeCount; public IntPtr Attributes;',
+      '    public IntPtr TargetAlias; public IntPtr UserName;',
+      '  }',
+      '  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]',
+      '  private static extern bool CredRead(string target, uint type, uint flags, out IntPtr credPtr);',
+      '  [DllImport("advapi32.dll", SetLastError = true)]',
+      '  private static extern void CredFree(IntPtr buffer);',
+      '  public static string ReadUtf8(string target) {',
+      '    IntPtr ptr;',
+      '    if (!CredRead(target, 1, 0, out ptr) || ptr == IntPtr.Zero) return "";',
+      '    try {',
+      '      var c = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));',
+      '      if (c.CredentialBlob == IntPtr.Zero || c.CredentialBlobSize == 0) return "";',
+      '      var bytes = new byte[c.CredentialBlobSize];',
+      '      Marshal.Copy(c.CredentialBlob, bytes, 0, bytes.Length);',
+      '      return Encoding.UTF8.GetString(bytes);',
+      '    } finally { CredFree(ptr); }',
+      '  }',
+      '}',
+      "'@",
+      `[Console]::Out.Write([CcaCredReader]::ReadUtf8('${escaped}'))`,
+    ].join('\n');
+    const out = execFileSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8',
+      timeout: 4000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return String(out || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 function loadRouteState(filePath) {
   const fallback = { slot: 'official', gatewayUrl: '', wireProtocol: 'openai', providerLabel: '', secretRef: '', models: [] };
   if (!filePath) return fallback;
@@ -252,7 +372,8 @@ function defaultFetchJson(url, bearerToken) {
   return new Promise((resolve, reject) => {
     const headers = { Accept: 'application/json' };
     if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
-    const req = https.request(url, { method: 'GET', headers, timeout: 6000 }, (res) => {
+    const transport = url.startsWith('http://') ? http : https;
+    const req = transport.request(url, { method: 'GET', headers, timeout: 6000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400) {
         res.resume();
         reject(new Error('redirect_blocked'));
@@ -297,6 +418,8 @@ function install(context) {
 module.exports = {
   GATEWAY_ENV_KEYS,
   createRuntime,
+  defaultReadSecret,
   install,
+  isSafeGatewayUrl,
   isSafeHttpsUrl,
 };

@@ -116,3 +116,90 @@ test('Antigravity portal main runtime discards stale late balance responses', as
   assert.equal(res1.stale, true);
   assert.equal(runtime.getState().amountDisplay, null);
 });
+
+test('Antigravity portal validates gateway URLs and isolates secret resolution + cache clearing', async () => {
+  assert.equal(portalMain.isSafeGatewayUrl('https://gateway.example.com/v1'), true);
+  assert.equal(portalMain.isSafeGatewayUrl('http://127.0.0.1:4312/v1'), true);
+  assert.equal(portalMain.isSafeGatewayUrl('http://localhost:8080/v1'), true);
+  assert.equal(portalMain.isSafeGatewayUrl('http://[::1]:9000/v1'), true);
+  assert.equal(portalMain.isSafeGatewayUrl('http://remote.example.com/v1'), false);
+  assert.equal(portalMain.isSafeGatewayUrl('https://user:pass@gateway.example.com/v1'), false);
+  assert.equal(portalMain.isSafeGatewayUrl('javascript:alert(1)'), false);
+
+  assert.equal(portalMain.isSafeHttpsUrl('https://portal.example.com'), true);
+  assert.equal(portalMain.isSafeHttpsUrl('http://127.0.0.1:4312'), false);
+  assert.equal(portalMain.isSafeHttpsUrl('http://remote.example.com'), false);
+
+  const prevAllow = process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV;
+  const prevSecret = process.env.CCA_TEST_UNIT_KEY;
+  try {
+    delete process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV;
+    process.env.CCA_TEST_UNIT_KEY = 'sk-unit-isolated';
+
+    assert.equal(portalMain.defaultReadSecret('env-test:CCA_TEST_UNIT_KEY'), '');
+    assert.equal(portalMain.defaultReadSecret('unrelated-key-target'), '');
+    assert.equal(portalMain.defaultReadSecret('bad key with spaces'), '');
+
+    process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV = '1';
+    const cache = new Map();
+    assert.equal(portalMain.defaultReadSecret('env-test:CCA_TEST_UNIT_KEY', cache), 'sk-unit-isolated');
+    assert.equal(cache.get('env-test:CCA_TEST_UNIT_KEY'), 'sk-unit-isolated');
+
+    // Runtime re-reads route metadata from disk on switchRoute and tracks restarts
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cca-ag-portal-disk-'));
+    try {
+      const routeFile = path.join(tmpDir, 'route.json');
+      fs.writeFileSync(routeFile, JSON.stringify({ slot: 'official' }));
+      let restarts = 0;
+      const runtime = portalMain.createRuntime({
+        electron: {},
+        languageServer: { ccaRestartForRoute: async () => { restarts += 1; } },
+        config: { routeStatePath: routeFile, allowRouteSwitch: true },
+      });
+
+      const blocked = await runtime.switchRoute('provider');
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.error, 'provider_not_configured');
+
+      fs.writeFileSync(
+        routeFile,
+        JSON.stringify({
+          slot: 'official',
+          gatewayUrl: 'http://127.0.0.1:19876/v1',
+          wireProtocol: 'openai',
+          providerLabel: 'LocalGW',
+          secretRef: 'env-test:CCA_TEST_UNIT_KEY',
+        })
+      );
+      const swProv = await runtime.switchRoute('provider');
+      assert.equal(swProv.ok, true);
+      assert.equal(swProv.activeSlot, 'provider');
+      assert.equal(swProv.routeRestartCount, 1);
+      assert.equal(restarts, 1);
+
+      const envProv = {};
+      runtime.applyLsEnv(envProv);
+      assert.equal(envProv.AGY_LLM_GATEWAY_URL, 'http://127.0.0.1:19876/v1');
+      assert.equal(envProv.AGY_LLM_GATEWAY_API_KEY, 'sk-unit-isolated');
+
+      // Rotate env value & switch to official to confirm in-process secret cache is purged
+      process.env.CCA_TEST_UNIT_KEY = 'sk-unit-rotated';
+      const swOff = await runtime.switchRoute('official');
+      assert.equal(swOff.ok, true);
+      assert.equal(swOff.routeRestartCount, 2);
+
+      const swProv2 = await runtime.switchRoute('provider');
+      assert.equal(swProv2.ok, true);
+      const envProv2 = {};
+      runtime.applyLsEnv(envProv2);
+      assert.equal(envProv2.AGY_LLM_GATEWAY_API_KEY, 'sk-unit-rotated');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevAllow === undefined) delete process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV;
+    else process.env.CCA_AG_PORTAL_ALLOW_TEST_SECRET_ENV = prevAllow;
+    if (prevSecret === undefined) delete process.env.CCA_TEST_UNIT_KEY;
+    else process.env.CCA_TEST_UNIT_KEY = prevSecret;
+  }
+});

@@ -254,3 +254,120 @@ test("Claude portal refuses switching to 3P when no saved 3P profile exists and 
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test("Claude portal preserves Windows Menu identity for hamburger popup and augments Tray.popUpContextMenu", () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-portal-win-"));
+  try {
+    fs.mkdirSync(path.join(rootDir, "configLibrary"), { recursive: true });
+    fs.writeFileSync(
+      path.join(rootDir, "configLibrary", "_meta.json"),
+      JSON.stringify({ appliedId: "prof-1", entries: [{ id: "prof-1", name: "Provider" }] }),
+    );
+    fs.writeFileSync(
+      path.join(rootDir, "claude_desktop_config.json"),
+      JSON.stringify({ deploymentMode: "3p" }),
+    );
+
+    let currentAppMenu = null;
+    let lastPoppedTrayMenu = null;
+    let appPopupCalls = 0;
+
+    class MockMenuItem {
+      constructor(opts) {
+        Object.assign(this, opts);
+      }
+    }
+
+    class WinMockMenu {
+      constructor(template) {
+        this.template = template;
+        this.items = template.map((t) => new MockMenuItem(t));
+      }
+      append(item) {
+        this.items.push(item);
+      }
+      getMenuItemById(id) {
+        return this.items.find((i) => i.id === id) || null;
+      }
+      popup() {
+        appPopupCalls += 1;
+      }
+      static buildFromTemplate(template) {
+        return new WinMockMenu(template);
+      }
+      static setApplicationMenu(menu) {
+        currentAppMenu = menu;
+      }
+      static getApplicationMenu() {
+        return currentAppMenu;
+      }
+    }
+
+    class WinMockTray {
+      setContextMenu() {}
+      popUpContextMenu(menu) {
+        lastPoppedTrayMenu = menu;
+      }
+    }
+
+    const electron = {
+      app: { getPath: () => rootDir, relaunch: () => {}, quit: () => {} },
+      Menu: WinMockMenu,
+      MenuItem: MockMenuItem,
+      BrowserWindow: class { setMenu() {} },
+      Tray: WinMockTray,
+      ipcMain: { handle: () => {}, removeHandler: () => {} },
+      dialog: { showMessageBox: async () => ({ response: 0 }) },
+      shell: { openExternal: async () => {} },
+    };
+
+    portal.installClaudePortalMain(electron, {
+      force: true,
+      rootDir,
+      config: { brandName: "CCA Win", websiteUrl: "https://portal.example.com", allowModeRelaunch: true },
+    });
+
+    // Application menu appended in-place preserves strict object identity (`M9.menu === Menu.getApplicationMenu()`)
+    const stockAppMenu = electron.Menu.buildFromTemplate([
+      { label: "文件", submenu: [{ label: "关闭" }] },
+      { label: "帮助", submenu: [{ label: "关于" }] },
+    ]);
+    electron.Menu.setApplicationMenu(stockAppMenu);
+    assert.equal(electron.Menu.getApplicationMenu(), stockAppMenu);
+    assert.equal(
+      stockAppMenu.items.filter((i) => i.id === portal.CCA_CLAUDE_MENU_ID).length,
+      1,
+    );
+
+    // Windows top-left hamburger menu invokes `Menu.getApplicationMenu().popup(...)`
+    stockAppMenu.popup({});
+    stockAppMenu.popup({});
+    assert.equal(appPopupCalls, 2);
+    assert.equal(
+      stockAppMenu.items.filter((i) => i.id === portal.CCA_CLAUDE_MENU_ID).length,
+      1,
+    );
+
+    // Windows right-click tray invokes `Tray.prototype.popUpContextMenu(menu)`
+    const tray = new electron.Tray();
+    const trayMenu = electron.Menu.buildFromTemplate([
+      { label: "显示应用" },
+      { label: "重启 Claude" },
+      { label: "退出" },
+    ]);
+    tray.popUpContextMenu(trayMenu);
+    assert.ok(lastPoppedTrayMenu);
+    const poppedLabels = lastPoppedTrayMenu.template.map((i) => i.id || i.label || i.type);
+    assert.equal(poppedLabels.at(-1), "退出");
+    assert.ok(poppedLabels.includes(portal.CCA_CLAUDE_TRAY_ID));
+
+    // Re-invoking with already-augmented menu remains idempotent
+    tray.popUpContextMenu(lastPoppedTrayMenu);
+    assert.equal(
+      lastPoppedTrayMenu.template.filter((i) => i.id === portal.CCA_CLAUDE_TRAY_ID).length,
+      1,
+    );
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});

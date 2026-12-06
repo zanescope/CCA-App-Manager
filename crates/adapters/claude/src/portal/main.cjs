@@ -62,9 +62,7 @@ function validateHttpsUrl(raw) {
 
 function resolve3pConfigRoot(app, env = process.env, platform = process.platform) {
   if (env.CLAUDE_USER_DATA_DIR && String(env.CLAUDE_USER_DATA_DIR).trim()) {
-    return app && typeof app.getPath === "function"
-      ? app.getPath("userData")
-      : String(env.CLAUDE_USER_DATA_DIR).trim();
+    return String(env.CLAUDE_USER_DATA_DIR).trim();
   }
   if (platform === "win32" && env.LOCALAPPDATA && String(env.LOCALAPPDATA).trim()) {
     return path.join(String(env.LOCALAPPDATA).trim(), "Claude-3p");
@@ -272,7 +270,10 @@ function installClaudePortalMain(electron, options = {}) {
     if (targetMode === "3p" && !hasSaved3pProfile(rootDir)) {
       return { ok: false, reason: "no-saved-3p-profile" };
     }
-    if (!opts.confirmed && dialog && typeof dialog.showMessageBox === "function") {
+    const autoConfirm =
+      Boolean(opts.confirmed) ||
+      process.env.CCA_CLAUDE_PORTAL_TEST_AUTO_CONFIRM === "1";
+    if (!autoConfirm && dialog && typeof dialog.showMessageBox === "function") {
       const targetName = targetMode === "1p" ? "1P 官方订阅" : "3P 服务商线路";
       const res = await dialog.showMessageBox({
         type: "question",
@@ -303,6 +304,76 @@ function installClaudePortalMain(electron, options = {}) {
 
   const templateByMenu = new WeakMap();
   const augmentedMenus = new WeakSet();
+  let lastBuiltFlatTemplate = null;
+  const runtimeTelemetry = {
+    pid: process.pid,
+    argvFlags: Array.isArray(argv) ? argv.filter((a) => String(a).startsWith("--claude-") || a === RESTARTED_FLAG) : [],
+    appMenuHookCount: 0,
+    trayMenuHookCount: 0,
+    popupHookCount: 0,
+    hasAppMenuEntry: false,
+    hasTrayEntry: false,
+    lastAppMenuLabels: [],
+    lastTrayMenuLabels: [],
+    footerMounted: false,
+    footerRect: null,
+    footerProtocol: null,
+  };
+  globalThis.__ccaClaudePortalRuntimeState = runtimeTelemetry;
+
+  let switchTriggeredForTest = false;
+  let switchTimerForTest = null;
+  const triggerTestSwitchNow = () => {
+    if (switchTriggeredForTest) return;
+    switchTriggeredForTest = true;
+    if (switchTimerForTest) {
+      clearTimeout(switchTimerForTest);
+      switchTimerForTest = null;
+    }
+    setTimeout(() => {
+      void requestModeSwitch("1p", { confirmed: true });
+    }, 500);
+  };
+  const recordTestProbe = () => {
+    const probeFile = process.env.CCA_CLAUDE_PORTAL_TEST_PROBE_FILE;
+    if (!probeFile) return;
+    try {
+      const rootDir = getRootDir();
+      const snapshot = {
+        ts: Date.now(),
+        pid: process.pid,
+        mode: readCurrentClaudeMode(rootDir),
+        hasSaved3pProfile: hasSaved3pProfile(rootDir),
+        argvFlags: runtimeTelemetry.argvFlags,
+        appMenuHookCount: runtimeTelemetry.appMenuHookCount,
+        trayMenuHookCount: runtimeTelemetry.trayMenuHookCount,
+        popupHookCount: runtimeTelemetry.popupHookCount,
+        hasAppMenuEntry: runtimeTelemetry.hasAppMenuEntry,
+        hasTrayEntry: runtimeTelemetry.hasTrayEntry,
+        lastAppMenuLabels: runtimeTelemetry.lastAppMenuLabels,
+        lastTrayMenuLabels: runtimeTelemetry.lastTrayMenuLabels,
+        footerMounted: runtimeTelemetry.footerMounted,
+        footerRect: runtimeTelemetry.footerRect,
+        footerProtocol: runtimeTelemetry.footerProtocol,
+      };
+      fs.appendFileSync(probeFile, `${JSON.stringify(snapshot)}\n`, "utf8");
+      if (
+        !switchTriggeredForTest &&
+        process.env.CCA_CLAUDE_PORTAL_TEST_TRIGGER_SWITCH_TO_1P === "1" &&
+        snapshot.mode === "3p" &&
+        snapshot.hasAppMenuEntry &&
+        snapshot.hasTrayEntry
+      ) {
+        if (snapshot.footerMounted) {
+          triggerTestSwitchNow();
+        } else if (!switchTimerForTest) {
+          switchTimerForTest = setTimeout(triggerTestSwitchNow, 7000);
+        }
+      }
+    } catch {
+      // Never impact Claude Desktop boot.
+    }
+  };
 
   if (Menu && typeof Menu.buildFromTemplate === "function") {
     const origBuild = Menu.buildFromTemplate.bind(Menu);
@@ -311,6 +382,14 @@ function installClaudePortalMain(electron, options = {}) {
       if (built && typeof built === "object") {
         templateByMenu.set(built, template);
         if (isAugmented) augmentedMenus.add(built);
+      }
+      if (
+        !isAugmented &&
+        Array.isArray(template) &&
+        template.length >= 3 &&
+        !template.some((i) => i && Array.isArray(i.submenu))
+      ) {
+        lastBuiltFlatTemplate = template;
       }
       return built;
     };
@@ -328,45 +407,129 @@ function installClaudePortalMain(electron, options = {}) {
       onOpenWebsite: openWebsite,
     });
 
+    const appendInPlaceIfSupported = (menu) => {
+      if (!menu || typeof menu !== "object") return false;
+      const MenuItemCtor = electron.MenuItem;
+      if (
+        typeof MenuItemCtor !== "function" ||
+        typeof menu.append !== "function" ||
+        !Array.isArray(menu.items) ||
+        !menu.items.some((item) => item && item.submenu)
+      ) {
+        return false;
+      }
+      const already =
+        typeof menu.getMenuItemById === "function"
+          ? Boolean(menu.getMenuItemById(CCA_CLAUDE_MENU_ID))
+          : menu.items.some((item) => item && item.id === CCA_CLAUDE_MENU_ID);
+      if (!already) {
+        const sub = origBuild(buildPortalSubmenuItems(makeMenuCtx()));
+        menu.append(
+          new MenuItemCtor({
+            id: CCA_CLAUDE_MENU_ID,
+            label: config.brandName,
+            submenu: sub,
+          }),
+        );
+      }
+      augmentedMenus.add(menu);
+      runtimeTelemetry.appMenuHookCount += 1;
+      runtimeTelemetry.hasAppMenuEntry = true;
+      runtimeTelemetry.lastAppMenuLabels = menu.items.map((item) => (item && (item.id || item.label || item.type)) || "");
+      recordTestProbe();
+      return true;
+    };
+
+    const augmentAppMenuObject = (menu) => {
+      if (!menu) return menu;
+      if (appendInPlaceIfSupported(menu)) {
+        return menu;
+      }
+      if (!augmentedMenus.has(menu) && templateByMenu.has(menu)) {
+        const tpl = templateByMenu.get(menu);
+        const nextTpl = augmentAppMenuTemplate(tpl, makeMenuCtx());
+        if (nextTpl !== tpl) {
+          runtimeTelemetry.appMenuHookCount += 1;
+          runtimeTelemetry.hasAppMenuEntry = true;
+          runtimeTelemetry.lastAppMenuLabels = nextTpl.map((item) => (item && (item.id || item.label || item.type)) || "");
+          recordTestProbe();
+          return buildTagged(nextTpl, true);
+        }
+      }
+      return menu;
+    };
+
     if (typeof Menu.setApplicationMenu === "function") {
       const origSetAppMenu = Menu.setApplicationMenu.bind(Menu);
       Menu.setApplicationMenu = function ccaSetApplicationMenu(menu) {
-        if (menu && !augmentedMenus.has(menu) && templateByMenu.has(menu)) {
-          const tpl = templateByMenu.get(menu);
-          const nextTpl = augmentAppMenuTemplate(tpl, makeMenuCtx());
-          if (nextTpl !== tpl) {
-            return origSetAppMenu(buildTagged(nextTpl, true));
-          }
+        return origSetAppMenu(augmentAppMenuObject(menu));
+      };
+    }
+
+    if (Menu.prototype && typeof Menu.prototype.popup === "function") {
+      const origPopup = Menu.prototype.popup;
+      Menu.prototype.popup = function ccaMenuPopup(...args) {
+        if (
+          typeof Menu.getApplicationMenu === "function" &&
+          this === Menu.getApplicationMenu()
+        ) {
+          appendInPlaceIfSupported(this);
+          runtimeTelemetry.popupHookCount += 1;
         }
-        return origSetAppMenu(menu);
+        return origPopup.apply(this, args);
       };
     }
 
     if (BrowserWindow && BrowserWindow.prototype && typeof BrowserWindow.prototype.setMenu === "function") {
       const origWinSetMenu = BrowserWindow.prototype.setMenu;
       BrowserWindow.prototype.setMenu = function ccaWindowSetMenu(menu) {
-        if (menu && !augmentedMenus.has(menu) && templateByMenu.has(menu)) {
-          const tpl = templateByMenu.get(menu);
-          const nextTpl = augmentAppMenuTemplate(tpl, makeMenuCtx());
-          if (nextTpl !== tpl) {
-            return origWinSetMenu.call(this, buildTagged(nextTpl, true));
-          }
-        }
-        return origWinSetMenu.call(this, menu);
+        return origWinSetMenu.call(this, augmentAppMenuObject(menu));
       };
     }
+
+    const augmentTrayMenuObject = (menu) => {
+      if (menu && !augmentedMenus.has(menu) && templateByMenu.has(menu)) {
+        const tpl = templateByMenu.get(menu);
+        const nextTpl = augmentTrayTemplate(tpl, makeMenuCtx());
+        if (nextTpl !== tpl) {
+          runtimeTelemetry.trayMenuHookCount += 1;
+          runtimeTelemetry.hasTrayEntry = true;
+          runtimeTelemetry.lastTrayMenuLabels = nextTpl.map((item) => (item && (item.id || item.label || item.type)) || "");
+          recordTestProbe();
+          return buildTagged(nextTpl, true);
+        }
+      }
+      return menu;
+    };
 
     if (Tray && Tray.prototype && typeof Tray.prototype.setContextMenu === "function") {
       const origSetContextMenu = Tray.prototype.setContextMenu;
       Tray.prototype.setContextMenu = function ccaTraySetContextMenu(menu) {
-        if (menu && !augmentedMenus.has(menu) && templateByMenu.has(menu)) {
-          const tpl = templateByMenu.get(menu);
-          const nextTpl = augmentTrayTemplate(tpl, makeMenuCtx());
-          if (nextTpl !== tpl) {
-            return origSetContextMenu.call(this, buildTagged(nextTpl, true));
-          }
+        return origSetContextMenu.call(this, augmentTrayMenuObject(menu));
+      };
+    }
+
+    if (Tray && Tray.prototype && typeof Tray.prototype.popUpContextMenu === "function") {
+      const origPopUpContextMenu = Tray.prototype.popUpContextMenu;
+      Tray.prototype.popUpContextMenu = function ccaTrayPopUpContextMenu(menu, position) {
+        if (menu) {
+          return origPopUpContextMenu.call(this, augmentTrayMenuObject(menu), position);
         }
-        return origSetContextMenu.call(this, menu);
+        return origPopUpContextMenu.call(this, menu, position);
+      };
+    }
+
+    if (Tray && Tray.prototype && typeof Tray.prototype.on === "function") {
+      const origTrayOn = Tray.prototype.on;
+      Tray.prototype.on = function ccaTrayOn(eventName, listener) {
+        if (eventName === "right-click" && process.env.CCA_CLAUDE_PORTAL_TEST_PROBE_FILE && lastBuiltFlatTemplate) {
+          const previewTpl = augmentTrayTemplate(lastBuiltFlatTemplate, makeMenuCtx());
+          runtimeTelemetry.trayMenuHookCount += 1;
+          runtimeTelemetry.hasTrayEntry = true;
+          runtimeTelemetry.lastTrayMenuLabels = previewTpl.map((item) => (item && (item.id || item.label || item.type)) || "");
+          recordTestProbe();
+        }
+        return origTrayOn.call(this, eventName, listener);
       };
     }
   }
@@ -383,7 +546,13 @@ function installClaudePortalMain(electron, options = {}) {
       }
     };
 
-    safeRegister("cca-claude-portal:get-state", async () => {
+    safeRegister("cca-claude-portal:get-state", async (_event, report) => {
+      if (report && typeof report === "object" && report.footerMounted) {
+        runtimeTelemetry.footerMounted = true;
+        runtimeTelemetry.footerRect = report.rect || null;
+        runtimeTelemetry.footerProtocol = typeof report.protocol === "string" ? report.protocol : null;
+        recordTestProbe();
+      }
       const rootDir = getRootDir();
       const mode = readCurrentClaudeMode(rootDir);
       return {
@@ -393,6 +562,11 @@ function installClaudePortalMain(electron, options = {}) {
         allowModeRelaunch: config.allowModeRelaunch,
         hasWebsiteUrl: Boolean(config.websiteUrl),
         maskedBalance: "****",
+        appMenuHookCount: runtimeTelemetry.appMenuHookCount,
+        trayMenuHookCount: runtimeTelemetry.trayMenuHookCount,
+        popupHookCount: runtimeTelemetry.popupHookCount,
+        hasAppMenuEntry: runtimeTelemetry.hasAppMenuEntry,
+        hasTrayEntry: runtimeTelemetry.hasTrayEntry,
       };
     });
 

@@ -61,7 +61,31 @@
     "cdpReady": true,
     "earlyExitObserved": false,
     "postRemoveAppAsarByteExactRestore": true,
-    "processTreeCleaned": true
+    "processTreeCleaned": true,
+    "interactiveWindowVerification": {
+      "passed": true,
+      "bootPid": 21928,
+      "sameElectronProcessThroughout": true,
+      "mountedUrl": "https://127.0.0.1:54377/onboarding",
+      "footerBarRect": {
+        "x": 1188.15625,
+        "y": 862,
+        "width": 195.84375,
+        "height": 28
+      },
+      "popoverRect": {
+        "width": 274,
+        "height": 103.14
+      },
+      "initialBadgeText": "CCA Live Probe · Official · ****",
+      "providerBadgeText": "CCA Live Probe · LoopbackGW · ****",
+      "restoredOfficialBadgeText": "CCA Live Probe · Official · ****",
+      "inWindowSwitchToProviderSucceeded": true,
+      "inWindowSwitchBackToOfficialSucceeded": true,
+      "diskRouteStateSyncedBothWays": true,
+      "zeroSecretLeakInDom": true,
+      "note": "Onboarding welcome view does not trigger model RPC before workspace entry; native OpenAI/GenAI loopback inference of language_server.exe is independently verified in windows-antigravity-gateway-and-portal-probe.json."
+    }
   },
   "isolatedClaude1835363LiveBoot": {
     "passed": true,
@@ -76,6 +100,59 @@
     "earlyExitObserved": false,
     "postRemoveAppAsarByteExactRestore": true,
     "postRemoveClaudeExeByteExactRestore": true,
-    "processTreeCleaned": true
+    "processTreeCleaned": true,
+    "interactiveRelaunchVerification": {
+      "passed": true,
+      "zeroDebugFlags": true,
+      "boot1_3p": {
+        "pid": 8228,
+        "mode": "3p",
+        "hasSaved3pProfile": true,
+        "appMenuHookCount": 1,
+        "trayMenuHookCount": 1,
+        "hasAppMenuEntry": true,
+        "hasTrayEntry": true,
+        "appMenuLabels": [
+          "文件",
+          "编辑",
+          "视图",
+          "转到",
+          "帮助",
+          "cca-claude-portal-menu"
+        ],
+        "trayMenuLabels": [
+          "显示应用",
+          "重置窗口位置",
+          "打开快速输入",
+          "separator",
+          "重启 Claude",
+          "separator",
+          "cca-claude-portal-tray",
+          "退出"
+        ],
+        "footerMounted": false
+      },
+      "boot2_1p_relaunched": {
+        "pid": 18008,
+        "mode": "1p",
+        "hasSaved3pProfile": true,
+        "argvFlags": [
+          "--claude-first-party-sign-in",
+          "--restarted-by-app"
+        ],
+        "appMenuHookCount": 1,
+        "trayMenuHookCount": 1,
+        "hasAppMenuEntry": true,
+        "hasTrayEntry": true
+      },
+      "pidChangedOnRelaunch": true,
+      "relaunchedWithFirstPartyFlag": true,
+      "relaunchedWithRestartedFlag": true,
+      "configFlippedTo1p": true,
+      "unrelatedMcpServersPreserved": true,
+      "configLibraryPreserved": true,
+      "windowBoundsPreserved": true,
+      "note": "Unauthenticated cold boot without an active 3P workspace session did not render the local app://localhost chat DOM within the 7s headless wait (and the preload guard intentionally never mounts on remote https://claude.ai). Main-process application menu (including Windows hamburger Menu.getApplicationMenu().popup identity preservation), Windows Tray.prototype.popUpContextMenu + setContextMenu, and real 3P->1P app.relaunch with bounds/config preservation all passed live."
+    }
   }
 }

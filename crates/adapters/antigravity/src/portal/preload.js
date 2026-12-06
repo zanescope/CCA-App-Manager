@@ -78,6 +78,7 @@
     const toggleBtn = document.createElement('button');
     toggleBtn.className = 'btn';
     toggleBtn.setAttribute('data-cca-ag-toggle', '1');
+    toggleBtn.setAttribute('data-cca-ag-slot', 'official');
     toggleBtn.textContent = 'CCA · Official · ****';
     bar.appendChild(toggleBtn);
 
@@ -96,6 +97,7 @@
       const amtLabel = (!snap.amountMasked && snap.amountDisplay) ? snap.amountDisplay : '****';
       routeText.textContent = `Route: ${slotLabel}`;
       balanceText.textContent = `Balance: ${amtLabel}`;
+      toggleBtn.setAttribute('data-cca-ag-slot', snap.activeSlot === 'provider' ? 'provider' : 'official');
       toggleBtn.textContent = `${snap.brandName || 'CCA'} · ${slotLabel} · ${amtLabel}`;
       revealBtn.textContent = snap.amountMasked ? 'Reveal' : 'Hide';
     }
@@ -136,7 +138,9 @@
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', mountBar, { once: true });
+    window.addEventListener('load', mountBar, { once: true });
   } else {
     mountBar();
+    window.addEventListener('load', mountBar, { once: true });
   }
 })();
