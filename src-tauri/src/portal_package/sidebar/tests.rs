@@ -486,7 +486,9 @@ fn codex_native_mcp_plugin_installs_zero_node_command_and_blocks_community() {
     assert!(crate::portal::install_codex_native_mcp_plugin(&community, &coordinator).is_err());
 
     let without_sidebar = flavor_with_saved_provider();
-    assert!(crate::portal::install_codex_native_mcp_plugin(&without_sidebar, &coordinator).is_err());
+    assert!(
+        crate::portal::install_codex_native_mcp_plugin(&without_sidebar, &coordinator).is_err()
+    );
 
     let mut locked = flavor_with_saved_provider();
     locked.client_portal.as_mut().unwrap().presentations.codex =

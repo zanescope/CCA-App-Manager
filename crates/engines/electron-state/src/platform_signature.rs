@@ -51,6 +51,8 @@ pub struct OfficialPublisherPin {
     pub windows_expected_appx_identity: Option<String>,
     #[serde(default)]
     pub windows_expected_package_marker: Option<String>,
+    #[serde(default)]
+    pub windows_allow_developer_msix: bool,
     pub macos_team_id: Option<String>,
     #[serde(default)]
     pub macos_bundle_ids: Vec<String>,
@@ -85,8 +87,32 @@ impl OfficialPublisherPin {
             }],
             windows_expected_appx_identity: Some("OpenAI.Codex".into()),
             windows_expected_package_marker: Some("codex".into()),
+            windows_allow_developer_msix: false,
             macos_team_id: Some("2DC432GLL2".into()),
             macos_bundle_ids: vec!["com.openai.codex".into()],
+        }
+    }
+
+    /// Hardware-verified official publisher anchor for Anthropic Claude Desktop on Windows
+    /// (verified against stock Windows `Claude_18.35363.2.0` Developer-signed MSIX and
+    /// `Claude.exe` signed by `CN="Anthropic, PBC", O="Anthropic, PBC"` via
+    /// `DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1`).
+    pub fn anthropic_claude_windows() -> Self {
+        Self {
+            display_name: "Anthropic Claude Official".into(),
+            windows_subject_exact: vec![],
+            windows_subject_required_components: vec![
+                "cn=anthropic, pbc".into(),
+                "o=anthropic, pbc".into(),
+            ],
+            windows_issuer_required_prefixes: vec!["cn=digicert trusted g4 code signing".into()],
+            windows_issuer_required_exact: vec!["o=digicert, inc.".into()],
+            windows_additional_profiles: vec![],
+            windows_expected_appx_identity: Some("Claude".into()),
+            windows_expected_package_marker: Some("claude".into()),
+            windows_allow_developer_msix: true,
+            macos_team_id: None,
+            macos_bundle_ids: vec!["com.anthropic.claudefordesktop".into()],
         }
     }
 
@@ -107,6 +133,7 @@ impl OfficialPublisherPin {
             windows_additional_profiles: vec![],
             windows_expected_appx_identity: None,
             windows_expected_package_marker: Some("claude".into()),
+            windows_allow_developer_msix: false,
             macos_team_id,
             macos_bundle_ids: vec!["com.anthropic.claudefordesktop".into()],
         }
@@ -129,6 +156,7 @@ impl OfficialPublisherPin {
             windows_additional_profiles: vec![],
             windows_expected_appx_identity: None,
             windows_expected_package_marker: Some("antigravity".into()),
+            windows_allow_developer_msix: false,
             macos_team_id,
             macos_bundle_ids,
         }
@@ -166,6 +194,10 @@ impl PlatformSignatureVerifier {
 
     pub fn for_openai_codex() -> Self {
         Self::new(OfficialPublisherPin::openai_codex())
+    }
+
+    pub fn for_anthropic_claude() -> Self {
+        Self::new(OfficialPublisherPin::anthropic_claude_windows())
     }
 }
 

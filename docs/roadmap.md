@@ -228,3 +228,19 @@ Windows Antigravity IDE `2.9.0` 原宿主状态栏通过隔离配置验收。右
    - 新增 `install_codex_native_mcp_plugin`（仅定制/锁定且启用 Codex 侧栏的发行版可用，社区版拒收），保留导出 ZIP 的公共确定性，同时在本机一键生成指向 `<cca-app-manager> --cca-codex-mcp-stdio ./server` 的免 Node.js、免 CCA 常驻插件目录。
    - Tab 1 接通 Claude Desktop 商店版「创建便携副本」、Claude Code 官方「启用/移除原生状态栏」，以及按发行版与平台双门控（社区版与 macOS 自动隐藏、Windows 定制版二次确认且隐私遮罩路径）的 Claude 与 Antigravity 进程内入口控制；Tab 3 接通 Codex「本机免 Node 部署原生 MCP 侧栏」。
 - **本轮全量验收结果**：社区版全工作区 Rust **469 通过 / 0 失败**（含 `suite_f` 4/4）、锁定发行版桌面专项 **110 通过 / 0 失败**（lib 49 + `build_flavor` 28 + `connections_ipc` 31 + `ipc_contract` 2）、双发行 `cargo clippy -D warnings` 与 `cargo fmt --check`、Node 专项 **8/8**（含 `scripts/test-claude-portal.cjs` 3/3）、前端生产构建与 Vitest **125/125**（7 个文件）、真实原版 `Claude_18.35363.2.0` 升级版内存级验证 **1/1** 全部通过。
+
+### Windows 隔离真机冷启动验收与 M4 发布流水线起步（2026-12-06）
+
+已完成四项 Windows 真机隔离联调并修复实机暴露的 Anthropic Developer MSIX 溯源缺口，详见[Windows 隔离真机验收记录](acceptance/windows-m3a-post-slices-live-verification.json)：
+
+1. **原生零 GUI CLI 与 Codex 免 Node stdio MCP 实机子进程验收**：
+   - 真实 `cca-app-manager.exe --cca-claude-statusline`：**39 ms** 退出码 0、零弹窗、默认隐私遮罩（`CCA: Provider | Claude Opus 4 | Key: Unverified | Bal: ****`）、零密钥泄漏。
+   - 真实 `cca-app-manager.exe --cca-codex-mcp-stdio`：**45 ms** 完成 5 条 JSON-RPC 往返（`2026-07-28` 预握手、`2025-11-25` 握手、`resources/read`、`open_portal` 与离线私有 `_meta["cca/localRoute"]` 状态读取），`content: []` 不泄入模型上下文、零 Node.js、零 CCA 常驻、零密钥泄漏。
+2. **Antigravity `2.38.0` 隔离副本真机冷启动验收**：
+   - 通过生产 `apply_antigravity_in_process_portal` 纯 ASAR 注入，`Antigravity.exe` SHA-256 零变更，隔离 `--user-data-dir` 冷启动正常且 CDP 就绪（`cdp_ready=true`），清理测试进程树后 `remove_antigravity_in_process_portal` 100% 字节级还原 `app.asar`。
+3. **Claude Desktop `18.35363.2.0` Developer MSIX 溯源、PE 完整性同步与真机冷启动验收**：
+   - 实机发现 Anthropic 官方 Windows MSIX 采用 `SignatureKind=Developer`（`CN="Anthropic, PBC"` / `DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1`）且对 `app.asar.unpacked\...\claude-native-binding.node` 打包后追加签名（header `12,818,944` vs 盘上与 `AppxBlockMap.xml` `12,839,760` 字节）。
+   - 已在 `electron-state` 新增硬件验真的 `OfficialPublisherPin::anthropic_claude_windows()`（仅在显式 `windows_allow_developer_msix = true` 时校验系统登记根 + `AppxSignature.p7x` + `Claude.exe` DigiCert 签名，Codex 仍严格限定微软商店 `CodeIntegrity.cat`）并在 `claude_portable.rs` 写入 `store-provenance.json`。
+   - 复测实机通过：171 文件便携克隆 + `store_provenance_verified=true` + 进程内入口注入与 `Claude.exe` PE 完整性同步 + 真实 `Claude.exe` 冷启动通过 Electron `EnableEmbeddedAsarIntegrityValidation` 且正常生成无错 `main.log` + 移除入口后 `app.asar` 与 `Claude.exe` 100% 字节还原。
+4. **M4 跨平台发布与 CI 门禁起步**：
+   - 更新 `.github/workflows/ci.yml` 补齐 `npm run test:effects`、三端门户 Node 回归与 `cargo fmt --check`；新增 `.github/workflows/release.yml` 覆盖 Windows x64、macOS arm64/x64、Linux x64（含 `umask 077` 权限校验）、`SHA256SUMS.txt` 与 SLSA `actions/attest-build-provenance` 构建来源证明。

@@ -277,6 +277,58 @@ fn windows_store_package_provenance_requires_registered_store_root_and_marketpla
         .is_empty());
 }
 
+#[test]
+fn anthropic_claude_windows_developer_msix_provenance_enforces_subject_issuer_and_location() {
+    let pin = OfficialPublisherPin::anthropic_claude_windows();
+    let pkg_root =
+        Path::new(r"C:\Program Files\WindowsApps\Claude_18.35363.2.0_x64__pzs8sxrjxfjjc");
+
+    let valid_dev_probe = parse_windows_store_package_json(
+        r#"{
+          "PackageName":"Claude",
+          "PackagePublisher":"CN=\"Anthropic, PBC\", O=\"Anthropic, PBC\", L=San Francisco, S=California, C=US",
+          "InstallLocation":"C:\\Program Files\\WindowsApps\\Claude_18.35363.2.0_x64__pzs8sxrjxfjjc",
+          "SignatureKind":"Developer",
+          "PackageStatus":"Ok",
+          "CatStatus":"Valid",
+          "CatSubject":"CN=\"Anthropic, PBC\", O=\"Anthropic, PBC\", L=San Francisco, S=California, C=US",
+          "CatIssuer":"CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\", C=US"
+        }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_windows_store_package_provenance(&valid_dev_probe, pkg_root, "Claude", &pin),
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+
+    // Wrong install root MUST fail closed
+    assert!(matches!(
+        evaluate_windows_store_package_provenance(
+            &valid_dev_probe,
+            Path::new(r"C:\Temp\SpoofedClaude"),
+            "Claude",
+            &pin
+        ),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+
+    // Wrong issuer CA MUST fail closed
+    let mut rogue_ca = valid_dev_probe.clone();
+    rogue_ca.cat_issuer = Some("CN=SelfSigned Root, O=Attacker".into());
+    assert!(matches!(
+        evaluate_windows_store_package_provenance(&rogue_ca, pkg_root, "Claude", &pin),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+
+    // Wrong publisher subject MUST fail closed
+    let mut wrong_pub = valid_dev_probe.clone();
+    wrong_pub.package_publisher = Some("CN=Other Vendor, O=Other Vendor".into());
+    assert!(matches!(
+        evaluate_windows_store_package_provenance(&wrong_pub, pkg_root, "Claude", &pin),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_store_and_authenticode_scripts_survive_inherited_ps7_module_path() {

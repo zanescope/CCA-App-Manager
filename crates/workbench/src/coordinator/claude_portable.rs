@@ -173,6 +173,7 @@ impl OperationCoordinator {
         let manifest_path = canonical_source.join("AppxManifest.xml");
         let mut app_version = "portable".to_string();
         let mut store_provenance_verified = false;
+        let mut verified_blockmap: Option<(String, String)> = None;
         if manifest_path.is_file() {
             if is_symlink_or_reparse(&manifest_path)? {
                 return Err(WorkbenchError::new(
@@ -190,11 +191,15 @@ impl OperationCoordinator {
                 app_version = ver;
             }
             let verifier = self.signature_verifier_for("claude");
-            if matches!(
-                verifier.verify_store_package_provenance(&canonical_source, "Claude"),
-                electron_state::CodeSignatureStatus::VerifiedOfficial { .. }
-            ) {
+            if let electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } =
+                verifier.verify_store_package_provenance(&canonical_source, "Claude")
+            {
                 store_provenance_verified = true;
+                let bm_path = canonical_source.join("AppxBlockMap.xml");
+                if bm_path.is_file() && !is_symlink_or_reparse(&bm_path)? {
+                    let bm_sha = file_sha256_hex(&bm_path)?;
+                    verified_blockmap = Some((bm_sha, publisher));
+                }
             }
         }
 
@@ -317,6 +322,26 @@ impl OperationCoordinator {
 
         phase.transition(OperationPhase::Finishing)?;
         let recorded_at = chrono::Utc::now().to_rfc3339();
+        if let Some((expected_bm_sha, publisher)) = verified_blockmap {
+            let dst_bm = canonical_dest.join("AppxBlockMap.xml");
+            if dst_bm.is_file() && !is_symlink_or_reparse(&dst_bm)? {
+                let actual_bm_sha = file_sha256_hex(&dst_bm)?;
+                if actual_bm_sha.eq_ignore_ascii_case(&expected_bm_sha) {
+                    electron_state::write_store_provenance(
+                        &lock,
+                        &electron_state::StoreProvenanceRecord {
+                            schema_version: 1,
+                            root_id: lock.root_id().to_string(),
+                            app: "claude".into(),
+                            source_root: canonical_source.display().to_string(),
+                            blockmap_sha256: expected_bm_sha,
+                            verified_publisher: publisher,
+                            recorded_at: recorded_at.clone(),
+                        },
+                    )?;
+                }
+            }
+        }
         self.persist_registered_portable_installation_at(&portable_target, &recorded_at)?;
         self.path_guard
             .register_writable_installation(portable_target.clone())?;

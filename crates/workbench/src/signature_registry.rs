@@ -147,23 +147,28 @@ mod tests {
         let prod = SignatureVerifierRegistry::production();
         assert_eq!(prod.policy(), SignatureVerifierPolicy::Production);
         assert!(prod.has_active_pin("codex"));
-        assert!(!prod.has_active_pin("claude"));
+        assert!(prod.has_active_pin("claude"));
         assert!(!prod.has_active_pin("antigravity"));
 
         // Unpinned apps remain conservative (`UnsignedOrUnverified`).
-        let claude = prod.verifier_for("claude");
+        let ag = prod.verifier_for("antigravity");
         assert_eq!(
-            claude.verify_installation(std::path::Path::new("."), None),
+            ag.verify_installation(std::path::Path::new("."), None),
             CodeSignatureStatus::UnsignedOrUnverified
         );
-        // Codex routes to PlatformSignatureVerifier; missing exe still fails safely to UnsignedOrUnverified.
+        // Codex & Claude route to PlatformSignatureVerifier; missing exe still fails safely to UnsignedOrUnverified.
         let codex = prod.verifier_for("codex");
         assert_eq!(
             codex.verify_installation(std::path::Path::new("."), None),
             CodeSignatureStatus::UnsignedOrUnverified
         );
+        let claude = prod.verifier_for("claude");
+        assert_eq!(
+            claude.verify_installation(std::path::Path::new("."), None),
+            CodeSignatureStatus::UnsignedOrUnverified
+        );
 
-        // Registering an explicit hardware-verified Anthropic pin activates production verification for Claude!
+        // Registering an explicit hardware-verified pin activates production verification for custom apps!
         let claude_pin = OfficialPublisherPin::anthropic_claude(
             vec!["o=anthropic pbc".into(), "cn=anthropic pbc".into()],
             vec!["o=digicert inc".into()],
@@ -184,8 +189,16 @@ mod tests {
             CodeSignatureStatus::VerifiedOfficial { .. }
         ));
 
-        let with_claude = prod.with_pin("claude", claude_pin);
-        assert!(with_claude.has_active_pin("claude"));
+        let with_ag = prod.with_pin(
+            "antigravity",
+            OfficialPublisherPin::antigravity(
+                vec!["cn=google llc".into(), "o=google llc".into()],
+                vec!["o=digicert, inc.".into()],
+                None,
+                vec![],
+            ),
+        );
+        assert!(with_ag.has_active_pin("antigravity"));
 
         let cons = SignatureVerifierRegistry::conservative();
         assert_eq!(cons.policy(), SignatureVerifierPolicy::Conservative);

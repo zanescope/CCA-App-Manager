@@ -30,7 +30,7 @@ static CLIENTS: [ClientAdapter; 3] = [
     ClientAdapter {
         kind: TargetApp::Claude,
         process_names: &["Claude.exe", "cowork-svc.exe", "Claude"],
-        pinned_verifier: None,
+        pinned_verifier: Some(PlatformSignatureVerifier::for_anthropic_claude),
         alternate_gui: None,
         bundle_sync: MacosBundleSyncMode::PlistAndFramework,
         #[cfg(windows)]

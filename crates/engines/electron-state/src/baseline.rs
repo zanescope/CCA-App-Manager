@@ -179,7 +179,7 @@ pub fn clear_store_provenance_in_state_dir(state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn appx_manifest_confirms_codex_identity(manifest_xml: &str) -> bool {
+fn appx_manifest_confirms_identity(manifest_xml: &str, expected_name: &str) -> bool {
     let lower = manifest_xml.to_ascii_lowercase();
     let Some(pos) = lower.find("<identity") else {
         return false;
@@ -188,7 +188,7 @@ fn appx_manifest_confirms_codex_identity(manifest_xml: &str) -> bool {
         return false;
     };
     let tag = &lower[pos..=pos + end];
-    tag.contains("name=\"openai.codex\"")
+    tag.contains(&format!("name=\"{}\"", expected_name.to_ascii_lowercase()))
 }
 
 /// Load an authenticated Store `AppxBlockMap.xml` ONLY when:
@@ -256,12 +256,17 @@ pub fn load_verified_store_blockmap_for_backups_dir(
         reject_linked_members(install_root, &manifest_path)?;
         reject_linked_members(install_root, &bm_path)?;
         let manifest_xml = fs::read_to_string(&manifest_path)?;
-        if appx_manifest_confirms_codex_identity(&manifest_xml)
+        let verified_direct = (appx_manifest_confirms_identity(&manifest_xml, "OpenAI.Codex")
             && matches!(
                 sig_verifier.verify_store_package_provenance(install_root, "OpenAI.Codex"),
                 CodeSignatureStatus::VerifiedOfficial { .. }
-            )
-        {
+            ))
+            || (appx_manifest_confirms_identity(&manifest_xml, "Claude")
+                && matches!(
+                    sig_verifier.verify_store_package_provenance(install_root, "Claude"),
+                    CodeSignatureStatus::VerifiedOfficial { .. }
+                ));
+        if verified_direct {
             let bm_xml = fs::read_to_string(&bm_path)?;
             return Ok(Some((canonical_root, bm_xml)));
         }

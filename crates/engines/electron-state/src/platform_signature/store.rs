@@ -45,6 +45,10 @@ pub fn build_windows_store_package_ps_script(
     let escaped_root = clean_root.replace('\'', "''");
     let cat_path = format!(r"{clean_root}\AppxMetadata\CodeIntegrity.cat");
     let escaped_cat = cat_path.replace('\'', "''");
+    let app_exe_path = format!(r"{clean_root}\app\{expected_package_name}.exe");
+    let escaped_app_exe = app_exe_path.replace('\'', "''");
+    let root_exe_path = format!(r"{clean_root}\{expected_package_name}.exe");
+    let escaped_root_exe = root_exe_path.replace('\'', "''");
     format!(
         "$ErrorActionPreference = 'Stop'; \
          $securityModule = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1'; \
@@ -54,7 +58,8 @@ pub fn build_windows_store_package_ps_script(
          $target = '{escaped_root}'; \
          $targetSlash = $target + '\\'; \
          $pkg = Get-AppxPackage -Name '{escaped_name}' | Where-Object {{ $_.InstallLocation -and ($_.InstallLocation -ieq $target -or $_.InstallLocation -ieq $targetSlash) }} | Select-Object -First 1; \
-         $catSig = if (Test-Path -LiteralPath '{escaped_cat}') {{ Get-AuthenticodeSignature -LiteralPath '{escaped_cat}' }} else {{ $null }}; \
+         $sigTarget = if (Test-Path -LiteralPath '{escaped_cat}') {{ '{escaped_cat}' }} elseif (Test-Path -LiteralPath '{escaped_app_exe}') {{ '{escaped_app_exe}' }} elseif (Test-Path -LiteralPath '{escaped_root_exe}') {{ '{escaped_root_exe}' }} else {{ $null }}; \
+         $catSig = if ($sigTarget) {{ Get-AuthenticodeSignature -LiteralPath $sigTarget }} else {{ $null }}; \
          $out = @{{ \
            PackageName = if ($pkg) {{ [string]$pkg.Name }} else {{ $null }}; \
            PackagePublisher = if ($pkg) {{ [string]$pkg.Publisher }} else {{ $null }}; \
@@ -138,7 +143,10 @@ pub fn evaluate_windows_store_package_provenance(
     expected_package_name: &str,
     pin: &OfficialPublisherPin,
 ) -> CodeSignatureStatus {
-    if pin.windows_subject_exact.is_empty() {
+    let supports_store = !pin.windows_subject_exact.is_empty();
+    let supports_developer =
+        pin.windows_allow_developer_msix && !pin.windows_subject_required_components.is_empty();
+    if !supports_store && !supports_developer {
         return CodeSignatureStatus::UnsignedOrUnverified;
     }
     let Some(pkg_name) = probe
@@ -158,7 +166,9 @@ pub fn evaluate_windows_store_package_provenance(
     }
 
     let sig_kind = probe.signature_kind.as_deref().unwrap_or("").trim();
-    if !(sig_kind.eq_ignore_ascii_case("Store") || sig_kind == "3") {
+    let is_store_sig = sig_kind.eq_ignore_ascii_case("Store") || sig_kind == "3";
+    let is_dev_sig = sig_kind.eq_ignore_ascii_case("Developer") || sig_kind == "4";
+    if !((is_store_sig && supports_store) || (is_dev_sig && supports_developer)) {
         return CodeSignatureStatus::VerificationFailed {
             reason: format!("包签名类型非官方商店签名（SignatureKind={sig_kind}）"),
         };
@@ -198,10 +208,15 @@ pub fn evaluate_windows_store_package_provenance(
 
     let pkg_pub = probe.package_publisher.as_deref().unwrap_or("").trim();
     let pub_components = normalized_dn_components(pkg_pub);
-    let pub_matches = pin
-        .windows_subject_exact
-        .iter()
-        .any(|expected| pub_components.iter().any(|c| c == expected));
+    let pub_matches = if is_store_sig {
+        pin.windows_subject_exact
+            .iter()
+            .any(|expected| pub_components.iter().any(|c| c == expected))
+    } else {
+        pin.windows_subject_required_components
+            .iter()
+            .all(|req| pub_components.iter().any(|c| c == req))
+    };
     if !pub_matches {
         return CodeSignatureStatus::VerificationFailed {
             reason: format!("商店包注册发布者不匹配预期锚点：{pkg_pub}"),
@@ -218,10 +233,15 @@ pub fn evaluate_windows_store_package_provenance(
     let cat_issuer = probe.cat_issuer.as_deref().unwrap_or("").trim();
     let cat_subj_components = normalized_dn_components(cat_subject);
     let cat_iss_components = normalized_dn_components(cat_issuer);
-    let cat_subj_ok = pin
-        .windows_subject_exact
-        .iter()
-        .any(|expected| cat_subj_components.iter().any(|c| c == expected));
+    let cat_subj_ok = if is_store_sig {
+        pin.windows_subject_exact
+            .iter()
+            .any(|expected| cat_subj_components.iter().any(|c| c == expected))
+    } else {
+        pin.windows_subject_required_components
+            .iter()
+            .all(|req| cat_subj_components.iter().any(|c| c == req))
+    };
     let cat_iss_prefix_ok = pin
         .windows_issuer_required_prefixes
         .iter()
@@ -257,15 +277,20 @@ pub(super) fn verify_windows_store_package_provenance(
     use std::time::Duration;
     use tx_engine::{run_command_captured, ProcessCaptureConfig};
 
-    if pin.windows_subject_exact.is_empty() {
+    let supports_store = !pin.windows_subject_exact.is_empty();
+    let supports_developer =
+        pin.windows_allow_developer_msix && !pin.windows_subject_required_components.is_empty();
+    if !supports_store && !supports_developer {
         return CodeSignatureStatus::UnsignedOrUnverified;
     }
-    let required_files = [
+    let mut required_files = vec![
         package_root.join("AppxManifest.xml"),
         package_root.join("AppxBlockMap.xml"),
         package_root.join("AppxSignature.p7x"),
-        package_root.join("AppxMetadata").join("CodeIntegrity.cat"),
     ];
+    if !supports_developer {
+        required_files.push(package_root.join("AppxMetadata").join("CodeIntegrity.cat"));
+    }
     for req in &required_files {
         if !req.is_file() || is_symlink_or_reparse(req).unwrap_or(true) {
             return CodeSignatureStatus::UnsignedOrUnverified;

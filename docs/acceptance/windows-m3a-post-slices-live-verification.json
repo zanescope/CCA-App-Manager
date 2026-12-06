@@ -1,0 +1,81 @@
+{
+  "testedOn": "2026-12-06",
+  "platform": "Windows x64",
+  "scope": "Isolated live Windows host verification of post-M3A slices: native zero-GUI CLI statusLine, zero-Node native Rust Codex stdio MCP, isolated Antigravity 2.38.0 pure-ASAR portal boot + restore, and isolated Claude Desktop 18.35363.2.0 Developer MSIX provenance + portable clone + PE integrity sync + live Electron boot + restore",
+  "zeroMutationOfInstalledHostsAndProfiles": true,
+  "hardwareVerifiedCertificates": {
+    "claudeDesktop": {
+      "packageVersion": "18.35363.2.0",
+      "appxName": "Claude",
+      "signatureKind": "Developer",
+      "packageStatus": "Ok",
+      "authenticodeStatus": "Valid",
+      "subject": "CN=\"Anthropic, PBC\", O=\"Anthropic, PBC\", L=San Francisco, S=California, C=US, SERIALNUMBER=4860621, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.2=Delaware, OID.1.3.6.1.4.1.311.60.2.1.3=US",
+      "issuer": "CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\", C=US",
+      "unpackedSignedBinaryObservation": "claude-native-binding.node is Authenticode-signed after ASAR packing (header 12,818,944 bytes vs signed disk/AppxBlockMap.xml 12,839,760 bytes); resolved via hardware-pinned Developer MSIX provenance + AppxBlockMap.xml SHA-256 bound in store-provenance.json."
+    },
+    "antigravityDesktop": {
+      "desktopVersion": "2.38.0",
+      "authenticodeStatus": "Valid",
+      "subject": "CN=Google LLC, O=Google LLC, L=Mountain View, S=California, C=US, SERIALNUMBER=3582691, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.2=Delaware, OID.1.3.6.1.4.1.311.60.2.1.3=US",
+      "issuer": "CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\", C=US"
+    }
+  },
+  "liveSubprocessCliAndMcp": {
+    "binary": "target/debug/cca-app-manager.exe",
+    "claudeStatusLine": {
+      "passed": true,
+      "exitCode": 0,
+      "elapsedMs": 39,
+      "output": "CCA: Provider | Claude Opus 4 | Key: Unverified | Bal: ****",
+      "privacyMasked": true,
+      "zeroSecretLeak": true,
+      "zeroGuiPopup": true
+    },
+    "codexNativeStdioMcp": {
+      "passed": true,
+      "exitCode": 0,
+      "elapsedMs": 45,
+      "repliesVerified": 5,
+      "modern2026Discovery": true,
+      "legacy2025Handshake": true,
+      "openaiUiGlobalEntrypoint": true,
+      "llmContextContentEmpty": true,
+      "privateLocalRouteMeta": {
+        "activeSlot": "provider",
+        "modelProvider": "cca_managed",
+        "providerHost": "gw.example.com",
+        "amountMasked": true,
+        "selfContainedNative": true
+      },
+      "zeroNodeJs": true,
+      "zeroResidentCcaGui": true,
+      "zeroSecretLeak": true
+    }
+  },
+  "isolatedAntigravity238LiveBoot": {
+    "passed": true,
+    "testName": "live_isolated_antigravity_238_portal_patch_boot_and_restore",
+    "desktopVersion": "2.38.0",
+    "antigravityExeSha256Unchanged": true,
+    "cdpReady": true,
+    "earlyExitObserved": false,
+    "postRemoveAppAsarByteExactRestore": true,
+    "processTreeCleaned": true
+  },
+  "isolatedClaude1835363LiveBoot": {
+    "passed": true,
+    "testName": "live_isolated_claude_18_store_clone_portal_pe_boot_and_restore",
+    "packageVersion": "18.35363.2.0",
+    "clonedFileCount": 171,
+    "storeProvenanceVerified": true,
+    "mainProcessChunk": ".vite/build/index.chunk-DY4kCHeu.js",
+    "electronAsarIntegrityValidationPassed": true,
+    "ionDistAsarHashPreserved": true,
+    "mainLogCreatedWithoutPortalErrors": true,
+    "earlyExitObserved": false,
+    "postRemoveAppAsarByteExactRestore": true,
+    "postRemoveClaudeExeByteExactRestore": true,
+    "processTreeCleaned": true
+  }
+}

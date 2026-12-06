@@ -512,3 +512,298 @@ fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_res
         stripped_header
     );
 }
+
+#[cfg(windows)]
+fn copy_dir_recursive_isolated(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive_isolated(&src_path, &dst_path);
+        } else if ty.is_file() {
+            fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_pid_tree(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .output();
+}
+
+#[cfg(windows)]
+fn probe_cdp_targets(port: u16) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(800)))
+        .ok()?;
+    stream
+        .write_all(b"GET /json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    resp.contains("HTTP/1.1 200").then_some(resp)
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Launches an isolated copy of Antigravity 2.38.0 when CCA_LIVE_TEST_ANTIGRAVITY_ROOT is set"]
+fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
+    let stock_root = std::path::PathBuf::from(
+        std::env::var("CCA_LIVE_TEST_ANTIGRAVITY_ROOT")
+            .expect("set CCA_LIVE_TEST_ANTIGRAVITY_ROOT"),
+    );
+    let tmp = tempdir().unwrap();
+    let isolated_root = tmp.path().join("Antigravity-isolated");
+    copy_dir_recursive_isolated(&stock_root, &isolated_root);
+
+    let asar_path = isolated_root.join("resources").join("app.asar");
+    let exe_path = isolated_root.join("Antigravity.exe");
+    let orig_asar_sha = asar_core::parser::file_sha256_hex(&asar_path).unwrap();
+    let orig_exe_sha = asar_core::parser::file_sha256_hex(&exe_path).unwrap();
+
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    guard
+        .register_writable_installation(InstallTargetFiles {
+            app: "antigravity".into(),
+            install_root: isolated_root.clone(),
+            primary_asar: asar_path.clone(),
+            secondary_asar: None,
+            exe_path: None,
+            explicit_app_version: Some("2.38.0".into()),
+        })
+        .unwrap();
+
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "locked-live-test",
+    );
+
+    let apply = coordinator
+        .apply_antigravity_in_process_portal(
+            &asar_path,
+            "CCA Live Probe",
+            None,
+            Some("https://portal.example.com".into()),
+            true,
+            &NoProcesses,
+        )
+        .expect("apply_antigravity_in_process_portal must succeed on stock 2.38.0");
+    assert!(!apply.already_up_to_date);
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&exe_path).unwrap(),
+        orig_exe_sha,
+        "Antigravity.exe must remain 100% untouched"
+    );
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let cdp_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let userdata = tmp.path().join("ag-userdata");
+    let appdata = tmp.path().join("ag-appdata");
+    let localappdata = tmp.path().join("ag-localappdata");
+    let home = tmp.path().join("ag-home");
+    for d in [&userdata, &appdata, &localappdata, &home] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let mut child = std::process::Command::new(&exe_path)
+        .arg(format!("--user-data-dir={}", userdata.display()))
+        .arg(format!("--remote-debugging-port={cdp_port}"))
+        .env("APPDATA", &appdata)
+        .env("LOCALAPPDATA", &localappdata)
+        .env("USERPROFILE", &home)
+        .env("GEMINI_CLI_HOME", home.join(".gemini"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn isolated Antigravity.exe");
+    let pid = child.id();
+
+    let mut cdp_response = None;
+    let mut exited_early = None;
+    for _ in 0..24 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let Ok(Some(status)) = child.try_wait() {
+            exited_early = Some(status);
+            break;
+        }
+        if let Some(resp) = probe_cdp_targets(cdp_port) {
+            cdp_response = Some(resp);
+            break;
+        }
+    }
+    kill_pid_tree(pid);
+    let _ = child.wait();
+
+    assert!(
+        exited_early.is_none(),
+        "isolated Antigravity.exe exited early: {exited_early:?}"
+    );
+    println!(
+        "ANTIGRAVITY_LIVE_OK pid={pid} cdp_ready={} orig_exe_preserved=true",
+        cdp_response.is_some()
+    );
+
+    // Wait briefly for OS file handles to close before byte-exact restore
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let removed = coordinator
+        .remove_antigravity_in_process_portal(&asar_path, &NoProcesses)
+        .expect("remove_antigravity_in_process_portal must succeed");
+    assert!(!removed.preserved_localization);
+    assert!(!removed.already_clean);
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&asar_path).unwrap(),
+        orig_asar_sha,
+        "Antigravity app.asar must restore 100% byte-exact"
+    );
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&exe_path).unwrap(),
+        orig_exe_sha
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Clones stock Windows Store Claude 18.35363+, applies portal + PE sync, boots isolated Claude.exe, and restores byte-exact when CCA_LIVE_TEST_CLAUDE_STORE_ROOT is set"]
+fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
+    let store_root = std::path::PathBuf::from(
+        std::env::var("CCA_LIVE_TEST_CLAUDE_STORE_ROOT")
+            .expect("set CCA_LIVE_TEST_CLAUDE_STORE_ROOT"),
+    );
+    let tmp = tempdir().unwrap();
+    let dest_portable = tmp.path().join("claude-portable-live");
+
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    guard.allow_root(&store_root).unwrap();
+
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "locked-live-test",
+    )
+    .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
+
+    let clone = coordinator
+        .prepare_claude_portable_copy(&store_root, Some(&dest_portable), &NoProcesses)
+        .expect("prepare_claude_portable_copy must succeed on real stock Windows Store Claude");
+    assert!(
+        clone.store_provenance_verified,
+        "hardware-verified Anthropic Developer MSIX provenance must pass for real Claude 18.35363"
+    );
+    assert!(clone.secondary_asar_path.is_some());
+    println!(
+        "CLAUDE_CLONE_OK version={} files={} store_provenance_verified={}",
+        clone.app_version, clone.copied_file_count, clone.store_provenance_verified
+    );
+
+    let asar_path = std::path::PathBuf::from(&clone.primary_asar_path);
+    let exe_path = std::path::PathBuf::from(&clone.exe_path);
+    let orig_asar_sha = asar_core::parser::file_sha256_hex(&asar_path).unwrap();
+    let orig_exe_sha = asar_core::parser::file_sha256_hex(&exe_path).unwrap();
+    let orig_ion_hash =
+        asar_core::integrity::read_embedded_asar_hash_file(&exe_path, "ion-dist.asar").unwrap();
+
+    let apply = coordinator
+        .apply_claude_in_process_portal(
+            &asar_path,
+            "CCA Live Claude",
+            Some("https://portal.example.com".into()),
+            true,
+            &NoProcesses,
+        )
+        .expect(
+            "apply_claude_in_process_portal must succeed on real Claude 18.35363 portable copy",
+        );
+    assert!(!apply.already_up_to_date);
+    let patched_header = asar_core::open_header(&asar_path).unwrap().header_sha256();
+    assert_eq!(
+        asar_core::integrity::read_embedded_asar_hash_file(&exe_path, "app.asar").unwrap(),
+        patched_header
+    );
+    assert_eq!(
+        asar_core::integrity::read_embedded_asar_hash_file(&exe_path, "ion-dist.asar").unwrap(),
+        orig_ion_hash
+    );
+
+    let userdata = tmp.path().join("claude-userdata");
+    let appdata = tmp.path().join("claude-appdata");
+    let localappdata = tmp.path().join("claude-localappdata");
+    for d in [&userdata, &appdata, &localappdata] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let mut child = std::process::Command::new(&exe_path)
+        .arg(format!("--user-data-dir={}", userdata.display()))
+        .env("CLAUDE_USER_DATA_DIR", &userdata)
+        .env("APPDATA", &appdata)
+        .env("LOCALAPPDATA", &localappdata)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn isolated portable Claude.exe");
+    let pid = child.id();
+
+    let mut exited_early = None;
+    for _ in 0..16 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let Ok(Some(status)) = child.try_wait() {
+            exited_early = Some(status);
+            break;
+        }
+    }
+    kill_pid_tree(pid);
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.to_ascii_lowercase().contains("asar integrity"),
+        "Electron ASAR integrity failed: {stderr}"
+    );
+    assert!(
+        exited_early.is_none(),
+        "isolated portable Claude.exe exited early ({exited_early:?}), stderr={stderr}"
+    );
+    let main_log = userdata.join("logs").join("main.log");
+    let log_exists = main_log.is_file();
+    if log_exists {
+        let log_text = fs::read_to_string(&main_log).unwrap_or_default();
+        assert!(
+            !log_text.contains("cca-claude-portal-main.cjs"),
+            "unexpected error mentioning cca-claude-portal-main.cjs in main.log"
+        );
+    }
+    println!(
+        "CLAUDE_LIVE_OK pid={pid} version={} main_chunk={} main_log_created={log_exists}",
+        clone.app_version, apply.main_process_chunk
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let removed = coordinator
+        .remove_claude_in_process_portal(&asar_path, &NoProcesses)
+        .expect("remove_claude_in_process_portal must succeed");
+    assert!(!removed.preserved_localization);
+    assert!(!removed.already_clean);
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&asar_path).unwrap(),
+        orig_asar_sha,
+        "Claude app.asar must restore 100% byte-exact"
+    );
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&exe_path).unwrap(),
+        orig_exe_sha,
+        "Claude.exe must restore 100% byte-exact"
+    );
+}
