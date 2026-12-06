@@ -25,9 +25,10 @@ pub use gateway::{
     AntigravityGatewayRoute, AntigravityGatewayWireProtocol, AGY_LLM_GATEWAY_ENV_KEYS,
 };
 pub use portal_patch::{
-    build_antigravity_portal_patch_plan, strip_antigravity_portal_from_sources,
-    AntigravityPortalConfig, AntigravityPortalPatchPlan, CCA_AG_PORTAL_BEGIN, CCA_AG_PORTAL_END,
-    PORTAL_MAIN_MODULE_ENTRY,
+    build_antigravity_portal_patch_plan, inspect_antigravity_portal_state,
+    plan_antigravity_portal_file, plan_antigravity_portal_strip_file,
+    strip_antigravity_portal_from_sources, AntigravityPortalConfig, AntigravityPortalPatchPlan,
+    CCA_AG_PORTAL_BEGIN, CCA_AG_PORTAL_END, PORTAL_MAIN_MODULE_ENTRY,
 };
 pub use preload_resolver::find_primary_preload_entry;
 pub use runtime::{

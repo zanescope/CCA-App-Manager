@@ -30,7 +30,8 @@ pub use launch::{
 };
 pub use locale_toml::{
     default_codex_config_path, plan_apply_locale_override, plan_revert_locale_override,
-    read_current_locale_override, LocaleApplyPlan, LocaleFieldPatch, LocaleRevertPlan,
+    read_current_locale_override, read_local_codex_route_summary, LocalCodexRouteSummary,
+    LocaleApplyPlan, LocaleFieldPatch, LocaleRevertPlan,
 };
 pub use portable::{
     find_codex_exe, parse_appx_manifest_main_executable, resolve_codex_main_exe,

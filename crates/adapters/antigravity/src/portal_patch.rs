@@ -178,6 +178,25 @@ pub fn build_antigravity_portal_patch_plan(
     asar_bytes: &[u8],
     config: &AntigravityPortalConfig,
 ) -> Result<AntigravityPortalPatchPlan> {
+    plan_antigravity_portal_with(config, &asar_core::memory_replacement, || {
+        Ok(asar_core::parse_asar_bytes(asar_bytes.to_vec())?)
+    })
+}
+
+/// File-backed variant using `open_header` + replacement sink to keep memory bounded on large ASARs.
+pub fn plan_antigravity_portal_file(
+    asar_path: &std::path::Path,
+    config: &AntigravityPortalConfig,
+    sink: &asar_core::ReplacementSink<'_>,
+) -> Result<AntigravityPortalPatchPlan> {
+    plan_antigravity_portal_with(config, sink, || Ok(asar_core::open_header(asar_path)?))
+}
+
+fn plan_antigravity_portal_with(
+    config: &AntigravityPortalConfig,
+    sink: &asar_core::ReplacementSink<'_>,
+    open: impl FnOnce() -> Result<ParsedAsar>,
+) -> Result<AntigravityPortalPatchPlan> {
     if config.brand_name.trim().is_empty() {
         return Err(AntigravityError::InvalidGatewayConfig(
             "门户品牌名称不能为空。".into(),
@@ -190,7 +209,7 @@ pub fn build_antigravity_portal_patch_plan(
         crate::gateway::validate_https_endpoint(url)?;
     }
 
-    let parsed = asar_core::parse_asar_bytes(asar_bytes.to_vec())?;
+    let parsed = open()?;
     let tray_src = read_text_entry(&parsed, TRAY_ENTRY)?;
     if !tray_src.contains(TRAY_INSERT_ANCHOR) {
         return Err(AntigravityError::PortalAnchorMissing(format!(
@@ -218,13 +237,16 @@ pub fn build_antigravity_portal_patch_plan(
         && existing_helper.as_deref() == Some(PORTAL_MAIN_JS.as_bytes());
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
-    spec.replace(PRELOAD_ENTRY, preload_next.into_bytes());
-    spec.replace(LANGUAGE_SERVER_ENTRY, ls_next.into_bytes());
-    spec.replace(MAIN_ENTRY, main_next.into_bytes());
+    spec.replace_output(PRELOAD_ENTRY, preload_next.into_bytes(), sink)?;
+    spec.replace_output(LANGUAGE_SERVER_ENTRY, ls_next.into_bytes(), sink)?;
+    spec.replace_output(MAIN_ENTRY, main_next.into_bytes(), sink)?;
+    let helper_payload = sink(PORTAL_MAIN_JS.as_bytes().to_vec())?;
     if helper_exists {
-        spec.replace(PORTAL_MAIN_MODULE_ENTRY, PORTAL_MAIN_JS.as_bytes().to_vec());
+        spec.replacements
+            .insert(PORTAL_MAIN_MODULE_ENTRY.into(), helper_payload);
     } else {
-        spec.insert(PORTAL_MAIN_MODULE_ENTRY, PORTAL_MAIN_JS.as_bytes().to_vec());
+        spec.insertions
+            .insert(PORTAL_MAIN_MODULE_ENTRY.into(), helper_payload);
     }
 
     Ok(AntigravityPortalPatchPlan {
@@ -236,6 +258,71 @@ pub fn build_antigravity_portal_patch_plan(
             MAIN_ENTRY.into(),
             PORTAL_MAIN_MODULE_ENTRY.into(),
         ],
+    })
+}
+
+/// Inspect whether an Antigravity `app.asar` currently contains CCA portal sentinels and/or
+/// CCA localization sentinels.
+pub fn inspect_antigravity_portal_state(asar_path: &std::path::Path) -> Result<(bool, bool)> {
+    let parsed = asar_core::open_header(asar_path)?;
+    let preload = read_text_entry(&parsed, PRELOAD_ENTRY)?;
+    let has_portal =
+        preload.contains(CCA_AG_PORTAL_BEGIN) || parsed.entry(PORTAL_MAIN_MODULE_ENTRY).is_some();
+    let has_i18n = preload.contains(crate::CCA_I18N_BEGIN);
+    Ok((has_portal, has_i18n))
+}
+
+/// Build a strip-only patch plan that removes `CCA_AG_PORTAL` sentinels while keeping any
+/// `CCA_I18N` localization block intact.
+pub fn plan_antigravity_portal_strip_file(
+    asar_path: &std::path::Path,
+    sink: &asar_core::ReplacementSink<'_>,
+) -> Result<AntigravityPortalPatchPlan> {
+    let parsed = asar_core::open_header(asar_path)?;
+    let preload_orig = read_text_entry(&parsed, PRELOAD_ENTRY)?;
+    let ls_orig = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY)?;
+    let main_orig = read_text_entry(&parsed, MAIN_ENTRY)?;
+
+    let (preload_next, ls_next, main_next) =
+        strip_antigravity_portal_from_sources(&preload_orig, &ls_orig, &main_orig)?;
+
+    let stub = b"'use strict';\nmodule.exports = { install() {} };\n";
+    let helper_exists = parsed.entry(PORTAL_MAIN_MODULE_ENTRY).is_some();
+    let helper_already_stub = helper_exists
+        && parsed
+            .read_entry_bytes(PORTAL_MAIN_MODULE_ENTRY)
+            .ok()
+            .as_deref()
+            == Some(stub.as_slice());
+
+    let already_up_to_date = preload_next == preload_orig
+        && ls_next == ls_orig
+        && main_next == main_orig
+        && (!helper_exists || helper_already_stub);
+
+    let mut spec = AsarPatchSpec::for_archive(&parsed);
+    let mut touched = Vec::new();
+    if preload_next != preload_orig {
+        spec.replace_output(PRELOAD_ENTRY, preload_next.into_bytes(), sink)?;
+        touched.push(PRELOAD_ENTRY.into());
+    }
+    if ls_next != ls_orig {
+        spec.replace_output(LANGUAGE_SERVER_ENTRY, ls_next.into_bytes(), sink)?;
+        touched.push(LANGUAGE_SERVER_ENTRY.into());
+    }
+    if main_next != main_orig {
+        spec.replace_output(MAIN_ENTRY, main_next.into_bytes(), sink)?;
+        touched.push(MAIN_ENTRY.into());
+    }
+    if helper_exists && !helper_already_stub {
+        spec.replace_output(PORTAL_MAIN_MODULE_ENTRY, stub.to_vec(), sink)?;
+        touched.push(PORTAL_MAIN_MODULE_ENTRY.into());
+    }
+
+    Ok(AntigravityPortalPatchPlan {
+        spec,
+        already_up_to_date,
+        touched_entries: touched,
     })
 }
 

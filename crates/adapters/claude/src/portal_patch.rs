@@ -1,0 +1,323 @@
+//! Windows-only Claude Desktop (`18.35363+`) in-process portal surface anchor verifier
+//! and pure-ASAR patch planner (3P sidebar footer via `.vite/build/mainView.js`, system tray
+//! + application menu + same-window-bounds 1P/3P relaunch via main process chunk).
+//!
+//! Hard platform safety rule:
+//! - Windows ONLY (Squirrel installer or MSIX portable clone with `Claude.exe` PE Integrity sync).
+//! - Explicitly REFUSED on macOS `.app` because ad-hoc re-signing after ASAR modification strips
+//!   Apple's restricted `com.apple.security.virtualization` entitlement (breaking Cowork VM) and
+//!   Team-ID-bound Keychain access groups.
+//! - Uses chunk-hash-independent structural anchor discovery so Claude Desktop builds that
+//!   rename `.vite/build/index.chunk-<hash>.js` continue to validate cleanly without hardcoding
+//!   chunk filenames.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use asar_core::{AsarPatchSpec, ParsedAsar};
+use serde::{Deserialize, Serialize};
+
+use crate::{ClaudeError, Result};
+
+pub const CCA_CLAUDE_PORTAL_BEGIN: &str = "/* CCA_CLAUDE_PORTAL_BEGIN */";
+pub const CCA_CLAUDE_PORTAL_END: &str = "/* CCA_CLAUDE_PORTAL_END */";
+pub const CLAUDE_MAIN_VIEW_PRELOAD: &str = ".vite/build/mainView.js";
+
+const TRAY_RESET_WINDOW_MARKER: &str = "defaultMessage:\"Reset Window Position\"";
+const TRAY_EXIT_MARKER: &str = "defaultMessage:\"Exit\"";
+const TRAY_BUILD_TEMPLATE_MARKER: &str = ".Menu.buildFromTemplate(";
+const SKIP_WINDOW_BOUNDS_MARKER: &str = "skipWindowBoundsReset";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudePortalConfig {
+    pub brand_name: String,
+    pub website_url: Option<String>,
+    pub allow_mode_relaunch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudePortalSurfaceReport {
+    pub main_view_preload: String,
+    pub main_process_chunk: String,
+    pub has_tray_anchor: bool,
+    pub has_app_menu_anchor: bool,
+    pub has_window_bounds_relaunch_anchor: bool,
+    pub already_installed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaudePortalPatchPlan {
+    pub spec: AsarPatchSpec,
+    pub report: ClaudePortalSurfaceReport,
+    pub already_up_to_date: bool,
+}
+
+fn strip_claude_portal_sentinels(source: &str) -> Result<String> {
+    let mut out = source.to_string();
+    loop {
+        let start = out.find(CCA_CLAUDE_PORTAL_BEGIN);
+        let end = out.find(CCA_CLAUDE_PORTAL_END);
+        match (start, end) {
+            (None, None) => break,
+            (Some(s), Some(e)) if e >= s => {
+                let tail_start = e + CCA_CLAUDE_PORTAL_END.len();
+                let mut remove_start = s;
+                if remove_start > 0 && out.as_bytes()[remove_start - 1] == b'\n' {
+                    remove_start -= 1;
+                }
+                out.replace_range(remove_start..tail_start, "");
+            }
+            _ => {
+                return Err(ClaudeError::InvalidPack(
+                    "检测到损坏的 CCA_CLAUDE_PORTAL 哨兵块。".into(),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Locate the unique main-process chunk inside Claude Desktop `app.asar` containing the
+/// system tray (`Reset Window Position` + `Exit` + `Menu.buildFromTemplate`) and
+/// `skipWindowBoundsReset` relaunch logic without hardcoding Vite chunk hashes.
+pub fn inspect_claude_portal_surfaces(parsed: &ParsedAsar) -> Result<ClaudePortalSurfaceReport> {
+    if parsed.entry(CLAUDE_MAIN_VIEW_PRELOAD).is_none() {
+        return Err(ClaudeError::InvalidPack(format!(
+            "归档缺少 {CLAUDE_MAIN_VIEW_PRELOAD}"
+        )));
+    }
+    let preload = parsed
+        .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
+        .map_err(|_| ClaudeError::InvalidPack("无法读取 mainView.js".into()))?;
+    if !preload.contains("contextBridge") {
+        return Err(ClaudeError::InvalidPack(
+            "mainView.js 缺少 contextBridge 入口特征。".into(),
+        ));
+    }
+
+    let mut matched_chunks = Vec::new();
+    for entry in parsed.entries() {
+        if entry.unpacked || entry.is_symlink {
+            continue;
+        }
+        let rel = entry.relative_path.as_str();
+        if !rel.starts_with(".vite/build/") || !rel.ends_with(".js") {
+            continue;
+        }
+        let Ok(src) = parsed.read_entry_utf8(rel) else {
+            continue;
+        };
+        let has_tray = src.contains(TRAY_RESET_WINDOW_MARKER)
+            && src.contains(TRAY_EXIT_MARKER)
+            && src.contains(TRAY_BUILD_TEMPLATE_MARKER);
+        let has_relaunch = src.contains(SKIP_WINDOW_BOUNDS_MARKER);
+        if has_tray && has_relaunch {
+            matched_chunks.push((rel.to_string(), src.contains("setApplicationMenu")));
+        }
+    }
+
+    if matched_chunks.len() != 1 {
+        return Err(ClaudeError::InvalidPack(format!(
+            "未能唯一锁定 Claude 主进程托盘/切换块（命中 {} 个）",
+            matched_chunks.len()
+        )));
+    }
+    let (main_process_chunk, has_app_menu_anchor) = matched_chunks.remove(0);
+
+    Ok(ClaudePortalSurfaceReport {
+        main_view_preload: CLAUDE_MAIN_VIEW_PRELOAD.into(),
+        main_process_chunk,
+        has_tray_anchor: true,
+        has_app_menu_anchor,
+        has_window_bounds_relaunch_anchor: true,
+        already_installed: preload.contains(CCA_CLAUDE_PORTAL_BEGIN),
+    })
+}
+
+fn render_preload_footer_snippet(config: &ClaudePortalConfig) -> Result<String> {
+    let brand_json = serde_json::to_string(config.brand_name.trim())
+        .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?;
+    let allow_relaunch = if config.allow_mode_relaunch {
+        "true"
+    } else {
+        "false"
+    };
+    Ok(format!(
+        r#"(function initCcaClaudeFooter(){{
+if(globalThis.__ccaClaudeFooterMounted)return;
+globalThis.__ccaClaudeFooterMounted=true;
+if(typeof document==="undefined"||typeof window==="undefined")return;
+const isLocal3p=window.location&&window.location.protocol!=="https:";
+if(!isLocal3p)return;
+const mount=()=>{{
+  if(!document.body||document.getElementById("cca-claude-footer-host"))return;
+  const host=document.createElement("div");
+  host.id="cca-claude-footer-host";
+  host.style.cssText="position:fixed;left:12px;bottom:10px;z-index:2147483000;font-family:system-ui,-apple-system,sans-serif;";
+  const root=host.attachShadow({{mode:"open"}});
+  const btn=document.createElement("button");
+  btn.type="button";
+  btn.textContent={brand_json}+" · ****";
+  btn.style.cssText="padding:4px 10px;border-radius:999px;background:rgba(24,24,27,0.92);color:#f4f4f5;border:1px solid rgba(255,255,255,0.14);font-size:12px;cursor:pointer;";
+  btn.dataset.ccaAllowRelaunch="{allow_relaunch}";
+  root.appendChild(btn);
+  document.body.appendChild(host);
+}};
+if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",mount,{{once:true}});
+else mount();
+}})();"#
+    ))
+}
+
+/// Build an idempotent Windows-only pure-ASAR portal patch plan for Claude Desktop `18.35363+`.
+/// Caller MUST sync `Claude.exe` embedded PE ASAR integrity hash when writing to disk!
+pub fn build_claude_portal_patch_plan(
+    asar_bytes: &[u8],
+    config: &ClaudePortalConfig,
+) -> Result<ClaudePortalPatchPlan> {
+    if cfg!(target_os = "macos") {
+        return Err(ClaudeError::InvalidPack(
+            "macOS Claude.app 禁止 ASAR 重签注入（会破坏 Cowork 虚拟化权限）；请使用 Remote MCP 与 macOS Services。".into(),
+        ));
+    }
+    if config.brand_name.trim().is_empty() {
+        return Err(ClaudeError::InvalidPack("门户品牌名称不能为空。".into()));
+    }
+
+    let parsed = asar_core::parse_asar_bytes(asar_bytes.to_vec())?;
+    let report = inspect_claude_portal_surfaces(&parsed)?;
+    let preload_orig = parsed
+        .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
+        .map_err(|_| ClaudeError::InvalidPack("无法读取 mainView.js".into()))?;
+    let clean_preload = strip_claude_portal_sentinels(&preload_orig)?;
+    let snippet = render_preload_footer_snippet(config)?;
+    let preload_next =
+        format!("{clean_preload}\n{CCA_CLAUDE_PORTAL_BEGIN}\n{snippet}\n{CCA_CLAUDE_PORTAL_END}");
+    let already_up_to_date = preload_next == preload_orig;
+
+    let mut spec = AsarPatchSpec::for_archive(&parsed);
+    spec.replace(CLAUDE_MAIN_VIEW_PRELOAD, preload_next.into_bytes());
+    Ok(ClaudePortalPatchPlan {
+        spec,
+        report,
+        already_up_to_date,
+    })
+}
+
+pub fn strip_claude_portal_from_preload(source: &str) -> Result<String> {
+    strip_claude_portal_sentinels(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asar_core::fixture::AsarFixtureBuilder;
+
+    fn mock_claude_18_asar() -> Vec<u8> {
+        let mut builder = AsarFixtureBuilder::new();
+        builder
+            .add_text(
+                CLAUDE_MAIN_VIEW_PRELOAD,
+                "const c=require('electron');c.contextBridge.exposeInMainWorld('electronIntl',{});",
+            )
+            .add_text(
+                ".vite/build/index.chunk-HASH1234.js",
+                r#"function tray(){let a={defaultMessage:"Reset Window Position"};let b={defaultMessage:"Exit"};return u.Menu.buildFromTemplate([a,b])}function setM(m){u.Menu.setApplicationMenu(m)}async function sw(){await zT("1p",{skipWindowBoundsReset:!0})}"#,
+            );
+        builder.build_bytes().unwrap().0
+    }
+
+    #[test]
+    fn discovers_hash_independent_claude_surfaces_and_patches_idempotently() {
+        let original = mock_claude_18_asar();
+        let cfg = ClaudePortalConfig {
+            brand_name: "CCA Claude".into(),
+            website_url: Some("https://portal.example.com".into()),
+            allow_mode_relaunch: true,
+        };
+        let plan1 = build_claude_portal_patch_plan(&original, &cfg).unwrap();
+        assert!(!plan1.already_up_to_date);
+        assert_eq!(
+            plan1.report.main_process_chunk,
+            ".vite/build/index.chunk-HASH1234.js"
+        );
+        assert!(plan1.report.has_tray_anchor);
+        assert!(plan1.report.has_app_menu_anchor);
+        assert!(plan1.report.has_window_bounds_relaunch_anchor);
+
+        let patched = asar_core::patch_asar_with_spec(original.clone(), &plan1.spec)
+            .unwrap()
+            .bytes;
+        let plan2 = build_claude_portal_patch_plan(&patched, &cfg).unwrap();
+        assert!(plan2.already_up_to_date);
+
+        let parsed = asar_core::parse_asar_bytes(patched).unwrap();
+        let stripped = strip_claude_portal_from_preload(
+            &parsed.read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD).unwrap(),
+        )
+        .unwrap();
+        let orig_parsed = asar_core::parse_asar_bytes(original).unwrap();
+        assert_eq!(
+            stripped,
+            orig_parsed
+                .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "Reads stock Windows Claude app.asar and Claude.exe in memory when CCA_TEST_CLAUDE_ASAR and CCA_TEST_CLAUDE_EXE are set"]
+    fn real_stock_claude_18_in_memory_surfaces_and_pe_sync() {
+        let asar_path = std::env::var("CCA_TEST_CLAUDE_ASAR").expect("set CCA_TEST_CLAUDE_ASAR");
+        let exe_path = std::env::var("CCA_TEST_CLAUDE_EXE").expect("set CCA_TEST_CLAUDE_EXE");
+        let original_asar = std::fs::read(&asar_path).expect("read stock Claude app.asar");
+        let original_exe = std::fs::read(&exe_path).expect("read stock Claude.exe");
+
+        let cfg = ClaudePortalConfig {
+            brand_name: "CCA Claude".into(),
+            website_url: Some("https://portal.example.com".into()),
+            allow_mode_relaunch: true,
+        };
+        let plan1 = build_claude_portal_patch_plan(&original_asar, &cfg)
+            .expect("stock Claude 18.35363 app.asar must satisfy all surface anchors");
+        assert!(plan1.report.has_tray_anchor);
+        assert!(plan1.report.has_app_menu_anchor);
+        assert!(plan1.report.has_window_bounds_relaunch_anchor);
+
+        let outcome = asar_core::patch_asar_with_spec(original_asar.clone(), &plan1.spec)
+            .expect("patch Claude app.asar in memory");
+
+        let old_header = asar_core::parse_asar_bytes(original_asar.clone())
+            .unwrap()
+            .header_sha256();
+        assert_eq!(
+            asar_core::read_embedded_asar_hash_bytes(&original_exe, "app.asar")
+                .expect("stock Claude.exe must expose app.asar integrity hash"),
+            old_header
+        );
+        let orig_ion_hash =
+            asar_core::read_embedded_asar_hash_bytes(&original_exe, "ion-dist.asar")
+                .expect("stock Claude.exe must expose ion-dist.asar integrity hash");
+        let mut exe_buf = original_exe.clone();
+        let replaced = asar_core::sync_embedded_asar_hash_bytes(
+            &mut exe_buf,
+            "app.asar",
+            &outcome.header_sha256,
+        )
+        .expect("Claude.exe PE integrity hash sync must succeed");
+        assert!(replaced);
+        assert_eq!(exe_buf.len(), original_exe.len());
+        assert_eq!(
+            asar_core::read_embedded_asar_hash_bytes(&exe_buf, "app.asar").unwrap(),
+            outcome.header_sha256
+        );
+        assert_eq!(
+            asar_core::read_embedded_asar_hash_bytes(&exe_buf, "ion-dist.asar").unwrap(),
+            orig_ion_hash
+        );
+
+        let plan2 = build_claude_portal_patch_plan(&outcome.bytes, &cfg).unwrap();
+        assert!(plan2.already_up_to_date);
+    }
+}

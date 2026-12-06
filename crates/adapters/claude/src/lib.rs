@@ -13,10 +13,17 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 pub mod asar_patch;
+pub mod portal_patch;
 pub mod statusline;
 pub use asar_patch::{
     build_claude_asar_patch_plan, patch_claude_js_literals, plan_claude_asar_files,
     ClaudeDualAsarPatchPlan, JsLiteralPatchStats,
+};
+pub use portal_patch::{
+    build_claude_portal_patch_plan, inspect_claude_portal_surfaces,
+    strip_claude_portal_from_preload, ClaudePortalConfig, ClaudePortalPatchPlan,
+    ClaudePortalSurfaceReport, CCA_CLAUDE_PORTAL_BEGIN, CCA_CLAUDE_PORTAL_END,
+    CLAUDE_MAIN_VIEW_PRELOAD,
 };
 pub use statusline::{
     format_claude_statusline, plan_claude_code_statusline_patch,

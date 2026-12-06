@@ -25,6 +25,69 @@ use toml_edit::{Document, Item, Value};
 use crate::{CodexError, Result};
 
 /// Immutable first-write field patch record for `config.toml`'s `desktop.localeOverride`.
+/// Read-only, zero-secret summary of the active Codex route parsed from `$CODEX_HOME/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCodexRouteSummary {
+    pub active_slot: String,
+    pub model_provider: String,
+    pub model: Option<String>,
+    pub provider_base_url: Option<String>,
+}
+
+/// Inspect Codex `config.toml` read-only without ever reading or returning API keys or tokens.
+pub fn read_local_codex_route_summary(config_toml_path: Option<&Path>) -> LocalCodexRouteSummary {
+    let fallback = LocalCodexRouteSummary {
+        active_slot: "official".into(),
+        model_provider: "openai".into(),
+        model: None,
+        provider_base_url: None,
+    };
+    let Some(path) = config_toml_path else {
+        return fallback;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return fallback;
+    };
+    let Ok(doc) = Document::parse(raw) else {
+        return fallback;
+    };
+    let model = doc
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let model_provider = doc
+        .get("model_provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("openai")
+        .to_string();
+    let is_provider = model_provider != "openai";
+    let provider_base_url = if is_provider {
+        doc.get("model_providers")
+            .and_then(|t| t.get(&model_provider))
+            .and_then(|p| p.get("base_url"))
+            .and_then(|u| u.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    LocalCodexRouteSummary {
+        active_slot: if is_provider {
+            "provider".into()
+        } else {
+            "official".into()
+        },
+        model_provider,
+        model,
+        provider_base_url,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocaleFieldPatch {
