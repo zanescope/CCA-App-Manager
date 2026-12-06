@@ -361,3 +361,154 @@ fn claude_store_msix_portable_clone_registers_dual_asar_and_localizes() {
     );
     assert_eq!(fs::read(&report.exe_path).unwrap(), fake_exe);
 }
+
+#[test]
+fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_restores_cleanly() {
+    let tmp = tempdir().unwrap();
+    let store_src = tmp.path().join("Claude_18.35363.2.0_x64__pzs8sxrjxfjjc");
+    let src_res = store_src.join("app").join("resources");
+    fs::create_dir_all(&src_res).unwrap();
+    fs::write(
+        store_src.join("AppxManifest.xml"),
+        r#"<?xml version="1.0"?><Package><Identity Name="Claude" Publisher="CN=Anthropic, PBC" Version="18.35363.2.0" /></Package>"#,
+    )
+    .unwrap();
+
+    let mut app_builder = AsarFixtureBuilder::new();
+    app_builder
+        .with_package_version("claude", "18.35363.2")
+        .add_text(
+            ".vite/build/launcher.js",
+            "\"use strict\";require(\"./index.pre.js\");\n",
+        )
+        .add_text(
+            ".vite/build/mainView.js",
+            "const c=require('electron');c.contextBridge.exposeInMainWorld('electronIntl',{});",
+        )
+        .add_text(
+            ".vite/build/index.chunk-ABCD1234.js",
+            r#"function tray(){let a={defaultMessage:"Reset Window Position"};let b={defaultMessage:"Exit"};return u.Menu.buildFromTemplate([a,b])}function setM(m){u.Menu.setApplicationMenu(m)}async function sw(){await zT("1p",{skipWindowBoundsReset:!0})}const menu=[{label:"Quit Claude"}];"#,
+        );
+    let (app_asar_bytes, app_header_sha) = app_builder.build_bytes().unwrap();
+    fs::write(src_res.join("app.asar"), &app_asar_bytes).unwrap();
+
+    let mut ion_builder = AsarFixtureBuilder::new();
+    ion_builder.add_text(
+        "assets/renderer.js",
+        r#"const ui = [{ title: "New Conversation" }, { label: "API Settings" }];"#,
+    );
+    let (ion_asar_bytes, ion_header_sha) = ion_builder.build_bytes().unwrap();
+    fs::write(src_res.join("ion-dist.asar"), &ion_asar_bytes).unwrap();
+
+    let fake_exe = build_synthetic_electron_exe(&[
+        ("app.asar", &app_header_sha),
+        ("ion-dist.asar", &ion_header_sha),
+    ]);
+    fs::write(store_src.join("app").join("Claude.exe"), &fake_exe).unwrap();
+
+    let dest_portable = tmp.path().join("claude-portable-portal");
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "locked-test",
+    )
+    .with_signature_verifiers(
+        workbench::SignatureVerifierRegistry::conservative()
+            .with_verifier_override("claude", std::sync::Arc::new(VerifiedStoreMock)),
+    );
+
+    let report = coordinator
+        .prepare_claude_portable_copy(&store_src, Some(&dest_portable), &NoProcesses)
+        .unwrap();
+    let cloned_asar = Path::new(&report.primary_asar_path);
+    let cloned_exe = Path::new(&report.exe_path);
+
+    // 1. Standalone portal install -> PE hash synced, ion-dist hash untouched, idempotent on 2nd call
+    let apply1 = coordinator
+        .apply_claude_in_process_portal(
+            cloned_asar,
+            "Demo Claude",
+            Some("https://portal.example.com".into()),
+            true,
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(!apply1.already_up_to_date);
+    assert_eq!(
+        apply1.main_process_chunk,
+        ".vite/build/index.chunk-ABCD1234.js"
+    );
+    let patched_header = asar_core::open_header(cloned_asar).unwrap().header_sha256();
+    assert_eq!(
+        asar_core::integrity::read_embedded_asar_hash_file(cloned_exe, "app.asar").unwrap(),
+        patched_header
+    );
+    assert_eq!(
+        asar_core::integrity::read_embedded_asar_hash_file(cloned_exe, "ion-dist.asar").unwrap(),
+        ion_header_sha
+    );
+
+    let apply2 = coordinator
+        .apply_claude_in_process_portal(
+            cloned_asar,
+            "Demo Claude",
+            Some("https://portal.example.com".into()),
+            true,
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(apply2.already_up_to_date);
+
+    // 2. Remove without localization -> restores byte-exact original app.asar & Claude.exe!
+    let rm1 = coordinator
+        .remove_claude_in_process_portal(cloned_asar, &NoProcesses)
+        .unwrap();
+    assert!(!rm1.preserved_localization);
+    assert!(!rm1.already_clean);
+    assert_eq!(fs::read(cloned_asar).unwrap(), app_asar_bytes);
+    assert_eq!(fs::read(cloned_exe).unwrap(), fake_exe);
+
+    // 3. Localize first, THEN install portal, THEN remove portal -> preserves localization + syncs PE!
+    let target = coordinator
+        .resolve_install_target_from_asar("claude", cloned_asar)
+        .unwrap();
+    let verifier = coordinator.signature_verifier_for("claude");
+    coordinator
+        .execute_guarded_claude_localize(
+            &target,
+            &ClaudeLocalizeOptions {
+                locale: PackLocale::ZhCn,
+                override_pack_dir: None,
+            },
+            "tx-claude-portal-loc",
+            verifier.as_ref(),
+            &NoProcesses,
+        )
+        .unwrap();
+    let localized_ion_bytes = fs::read(report.secondary_asar_path.as_ref().unwrap()).unwrap();
+    assert_ne!(localized_ion_bytes, ion_asar_bytes);
+
+    coordinator
+        .apply_claude_in_process_portal(cloned_asar, "Demo Claude", None, true, &NoProcesses)
+        .unwrap();
+    assert!(adapter_claude::inspect_claude_portal_installed(cloned_asar).unwrap());
+
+    let rm_keep = coordinator
+        .remove_claude_in_process_portal(cloned_asar, &NoProcesses)
+        .unwrap();
+    assert!(rm_keep.preserved_localization);
+    assert!(!adapter_claude::inspect_claude_portal_installed(cloned_asar).unwrap());
+    assert_eq!(
+        fs::read(report.secondary_asar_path.as_ref().unwrap()).unwrap(),
+        localized_ion_bytes
+    );
+    let stripped_header = asar_core::open_header(cloned_asar).unwrap().header_sha256();
+    assert_eq!(
+        asar_core::integrity::read_embedded_asar_hash_file(cloned_exe, "app.asar").unwrap(),
+        stripped_header
+    );
+}

@@ -12,6 +12,8 @@ pub(super) enum InstallMutation {
     CodexSidebarRemove,
     AntigravityPortalInstall,
     AntigravityPortalRemove,
+    ClaudePortalInstall,
+    ClaudePortalRemove,
     Backup,
     AcceptBaseline,
 }
@@ -25,6 +27,8 @@ impl InstallMutation {
             Self::CodexSidebarRemove => "sidebar-remove",
             Self::AntigravityPortalInstall => "antigravity-portal-install",
             Self::AntigravityPortalRemove => "antigravity-portal-remove",
+            Self::ClaudePortalInstall => "claude-portal-install",
+            Self::ClaudePortalRemove => "claude-portal-remove",
             Self::Backup => "backup",
             Self::AcceptBaseline => "accept-local-baseline",
         }
@@ -39,6 +43,8 @@ impl InstallMutation {
                 | Self::CodexSidebarRemove
                 | Self::AntigravityPortalInstall
                 | Self::AntigravityPortalRemove
+                | Self::ClaudePortalInstall
+                | Self::ClaudePortalRemove
         )
     }
 }

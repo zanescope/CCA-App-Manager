@@ -54,9 +54,11 @@ mod antigravity_plugin;
 mod antigravity_portal;
 mod claude;
 mod claude_portable;
+mod claude_portal;
 mod claude_statusline;
 mod codex;
 mod codex_account_sidebar;
+mod codex_native_mcp;
 pub(crate) mod connections;
 mod installations;
 mod lifecycle;
@@ -76,12 +78,14 @@ pub use antigravity_portal::{
 };
 pub use claude::{ClaudeLocalizeOptions, ClaudeLocalizeResult};
 pub use claude_portable::{default_claude_portable_dir, ClaudePortableCloneReport};
+pub use claude_portal::{ClaudePortalApplyResult, ClaudePortalRemoveResult};
 pub use claude_statusline::{ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult};
 pub use codex::{
     CodexLocaleRevertStatus, CodexLocaleUpdateStatus, CodexLocalizeOptions, CodexLocalizeResult,
     CodexRestoreResult,
 };
 pub use codex_account_sidebar::{CodexAccountSidebarAction, CodexAccountSidebarPreview};
+pub use codex_native_mcp::CodexNativeMcpInstallReport;
 pub use lifecycle::{
     default_managed_app_dir, CodexArchiveInstallOptions, CodexArchiveInstallResult,
     RelocalizeHandoffStatus,

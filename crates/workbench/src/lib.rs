@@ -55,8 +55,9 @@ pub use connections::{
 pub use coordinator::{
     default_claude_portable_dir, AntigravityAppPluginInstallResult, AntigravityPortalApplyResult,
     AntigravityPortalRemoveResult, AntigravityPortalRouteState, ClaudePortableCloneReport,
-    ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, CodexAccountSidebarAction,
-    CodexAccountSidebarPreview,
+    ClaudePortalApplyResult, ClaudePortalRemoveResult, ClaudeStatusLineApplyResult,
+    ClaudeStatusLineRemoveResult, CodexAccountSidebarAction, CodexAccountSidebarPreview,
+    CodexNativeMcpInstallReport,
 };
 pub use diagnostics::{
     collect_diagnostics, export_diagnostics_json, scrub_diagnostics_text, DiagnosticReport,
