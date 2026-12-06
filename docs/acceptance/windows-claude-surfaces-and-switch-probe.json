@@ -1,0 +1,59 @@
+{
+  "testedOn": "2026-12-06",
+  "platform": "Windows x64",
+  "packageVersion": "18.35363.2.0",
+  "scope": "Read-only inspection of stock Windows Store Claude Desktop 18.35363.2.0 app.asar and ion-dist.asar for sidebar footer, application menu, system tray, and in-window switching mechanics",
+  "archiveLayout": {
+    "mainEntry": ".vite/build/launcher.js",
+    "mainViewPreload": ".vite/build/mainView.js",
+    "mainProcessChunk": ".vite/build/index.chunk-DY4kCHeu.js",
+    "frontend3pArchive": "ion-dist.asar",
+    "frontend3pFileCount": 8148
+  },
+  "verifiedSurfaces": {
+    "systemTray": {
+      "builderSymbol": "uel",
+      "worksInBoth1pAnd3p": true,
+      "nativeUsageRowSlot": "B7c()",
+      "stockItems": [
+        "Show App",
+        "Reset Window Position",
+        "Open Quick Entry",
+        "<usage rows>",
+        "Restart Claude",
+        "Exit"
+      ]
+    },
+    "applicationMenu": {
+      "builderSymbols": ["sel", "lel"],
+      "worksInBoth1pAnd3p": true,
+      "stockGroups": ["File", "Edit", "View", "Go", "Help"]
+    },
+    "sidebarFooter": {
+      "preload": ".vite/build/mainView.js",
+      "hasContextBridge": true,
+      "hasDocumentAccess": true,
+      "mode3pViability": "High on Windows (local ion-dist.asar bundle; requires Windows Store portable clone generalization + Claude.exe PE ASAR integrity hash sync)",
+      "mode1pViability": "Brittle for DOM injection (remote https://claude.ai React deploys & CSP); main-process menu and tray remain stable in 1P"
+    }
+  },
+  "modeSwitchingMechanics": {
+    "officialApiKeySignInHandler": {
+      "symbols": ["R6c", "z6c", "B6c"],
+      "keyRegex": "^sk-ant-[\\w-]+$",
+      "writesTo3pConfigLibrary": true,
+      "callsRelaunchApp": true
+    },
+    "deploymentModeSwitchHandlers": {
+      "to3p": "C6c (persists deploymentMode='3p', calls claude.ai sign-out lUa(), then relaunchApp N8c)",
+      "to1p": "Xtr (persists deploymentMode, clears 3p session creds Ftr(), then relaunchApp)",
+      "switchProfile": "KWa / BWa (persists deploymentMode with skipWindowBoundsReset: true, then relaunchApp)"
+    },
+    "sameWindowHotSwapConclusion": "True zero-relaunch 1P <-> 3P hot-swap does not exist inside stock Claude Desktop because 1P (Claude) and 3P (Claude-3p) initialize distinct storage roots and origins at Electron boot. However, persisting deploymentMode + configLibrary/_meta.json with skipWindowBoundsReset: true (without calling claude.ai sign-out lUa()) enables one-click in-place relaunch in the exact same window bounds while keeping 1P cookies intact.",
+    "windowsPrerequisite": "Generalize MSIX Store portable clone from Codex to Claude Desktop + reuse existing PE Integrity sync (asar-core/src/integrity/pe.rs).",
+    "macosHardConstraint": "Do NOT ad-hoc re-sign Claude.app after ASAR modification: strips restricted com.apple.security.virtualization entitlement (breaks Cowork VM) and Keychain access groups; keep Remote MCP + macOS Services + cca-portal:// on macOS."
+  },
+  "cleanup": {
+    "installedStorePackageUnmodified": true
+  }
+}

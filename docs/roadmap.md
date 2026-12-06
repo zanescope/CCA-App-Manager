@@ -190,3 +190,19 @@ Windows Antigravity IDE `2.9.0` 原宿主状态栏通过隔离配置验收。右
 | **第三方宿主未开放原生接口** | Antigravity App 主窗口固定底部状态栏挂载与 App 级第三方 API 线路切换；Claude Desktop 精确左栏底部入口、Windows 应用菜单/现有托盘直达与同窗口确认切换；Antigravity App 新资料首次冷启动偶发缺失 UI 扩展时的自动恢复 | 纳入后续架构演进专题（按宿主版本开放接口或非插件方案重新评估，见[宿主内切换与账户查询的验收边界](design/client-portal.md#宿主内切换与账户查询的验收边界)） |
 | **具体服务商生产契约** | 已部署服务商人民币账户可用余额只读接口契约、Claude 3P 真实服务商公网 OAuth 与账户钱包实额、Antigravity App 服务商托管公网连接器生产联调 | 随下游定制发行版接入真实服务商时逐项联调验收（通用 New API / Sub2API / OpenAI 兼容探针基线已在 M3A 验通） |
 | **跨平台物理真机验证** | macOS 真机上的三端发现、进程守卫、Services 服务菜单、系统协议、代码签名写入与还原；脱离 WSLg 的原生 Linux 桌面实机及已登录状态下的 Linux Antigravity App 账户面板整链 | 统一转入 **M4 跨平台实机验证与可信发布** 阶段验收 |
+
+### M3A 后置架构核验与演进路线（2026-12-06）
+
+2026-12-06 完成对 Codex / Claude / Antigravity 三端开源生态、宿主源码与本机二进制的独立复核，并针对前期划出边界的两项宿主能力完成隔离实测：
+
+- **Antigravity App `2.38.0` 线路切换与固定底栏实测通过**（[探针记录](acceptance/windows-antigravity-gateway-and-portal-probe.json)）：
+  - 原版 `language_server.exe` 内置 `AUTH_MODE_ENTERPRISE_GATEWAY`（`AGY_LLM_GATEWAY_URL` / `AGY_LLM_GATEWAY_API_KEY` / `AGY_LLM_GATEWAY_WIRE_PROTOCOL` 等环境变量），隔离回环实测 **OpenAI**（`GET /v1/models` + `POST /v1/chat/completions`）与 **GenAI**（`GET /v1beta/models` + `POST /v1beta/models/...:streamGenerateContent?alt=sse`）双协议均端到端通过，无需修改二进制、无需本地代理或 MITM、不触碰用户 Google OAuth。
+  - Windows `Antigravity.exe` 关闭了 `EnableEmbeddedAsarIntegrityValidation` 与 `OnlyLoadAppFromAsar` Fuse，且 `dist/*.js` 为未混淆 CommonJS；可在不改 EXE、不破签名的前提下，将固定底栏（`dist/preload.js` + `wcv:set-portal-overlay-open`）、托盘（`dist/tray.js::insertTrayMenuItem`）与同窗口 `language_server` 重载切线（`dist/languageServer.js` + `dist/main.js::onPortChanged`）与既有汉化合并进单次 `app.asar` 补丁。macOS 继续保留原生插件。
+- **Claude Desktop `18.35363.2.0` 底部/菜单/托盘与同窗口切换核验完成**（[源码核验记录](acceptance/windows-claude-surfaces-and-switch-probe.json)）：
+  - 主进程 `index.chunk-DY4kCHeu.js` 的系统托盘（`uel`，含原生只读用量槽 `B7c()`）与应用菜单（`sel`/`lel`）在 1P/3P 均可用，`.vite/build/mainView.js` 可在 Windows 3P 便携副本上挂载精确侧栏底栏（需先将 Codex 商店便携克隆泛化至 Claude 并复用 PE Integrity 同步）。
+  - 确认即使官方内置的 `signInWithAnthropicApiKey` / `setDeploymentMode` / `switchProfile` 也因 1P（`Claude`）与 3P（`Claude-3p`）启动期隔离而必须重启，但可通过 `skipWindowBoundsReset: true` 且跳过 `claude.ai` 登出实现同窗口位置一键无损重启切换；**macOS 严禁走 ASAR 重签注入**（会剥离 `com.apple.security.virtualization` 破坏 Cowork VM）。
+- **四项既定架构边界确认**：
+  1. **不倒退改槽**：Codex 坚守 `cca_managed` + `config/batchWrite`（拒绝劫持内置 `openai` 防 OAuth 泄漏）；Claude 坚守 CLI `settings.json` env 覆盖与 Desktop 3P 网关；Antigravity 同步补齐 App `AGY_LLM_GATEWAY_*` 与 `agy`/Gemini CLI 方案。
+  2. **CLI 零补丁补强**：为 Claude Code 新增官方原生 `statusLine` 受管规划，为 Antigravity/Gemini CLI 新增官方端点配置规划。
+  3. **Codex 抗升级路线**：长期保留「自包含原生 stdio MCP 插件（去 Node、去 CCA 常驻）」作为抗发版默认层，进程内注入向 AST 结构锚点与汉化合流演进。
+  4. **默认坚持零常驻**：不默认引入本地回环代理或任何 TLS MITM；多服务商 429 自动故障转移与跨协议转译仅在后续强需求时作为显式 opt-in 模块评估。

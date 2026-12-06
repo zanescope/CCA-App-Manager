@@ -1,0 +1,96 @@
+{
+  "testedOn": "2026-12-06",
+  "platform": "Windows x64",
+  "desktopVersion": "2.38.0",
+  "scope": "Read-only archive/binary inspection of stock Windows Antigravity App 2.38.0 plus isolated language_server.exe loopback inference verification (zero mutation of installed app or user profile)",
+  "binaryFuses": {
+    "executable": "Antigravity.exe",
+    "enableEmbeddedAsarIntegrityValidation": false,
+    "onlyLoadAppFromAsar": false,
+    "runAsNode": true,
+    "implication": "Windows app.asar patching preserves Antigravity.exe Authenticode signature with zero launcher modification."
+  },
+  "nativeGatewayMode": {
+    "authMode": "AUTH_MODE_ENTERPRISE_GATEWAY",
+    "requiresGoogleSignIn": false,
+    "touchesUserGoogleOAuth": false,
+    "supportedWireProtocols": ["openai", "genai"],
+    "envVars": [
+      "AGY_LLM_GATEWAY_URL",
+      "AGY_LLM_GATEWAY_API_KEY",
+      "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+      "AGY_LLM_GATEWAY_MODELS",
+      "AGY_LLM_GATEWAY_EXTRA_MODELS",
+      "AGY_LLM_GATEWAY_HEADERS",
+      "AGY_LLM_GATEWAY_TIER_PRO",
+      "AGY_LLM_GATEWAY_TIER_FLASH",
+      "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
+      "AGY_LLM_GATEWAY_CA_CERT",
+      "AGY_LLM_GATEWAY_PROXY_URL"
+    ],
+    "adminSettingsFilePaths": {
+      "windows": "Antigravity\\admin_settings.json",
+      "macos": "/Library/Application Support/Antigravity/admin_settings.json",
+      "linux": "/etc/antigravity/admin_settings.json"
+    },
+    "liveLoopbackProof": {
+      "isolatedGeminiDir": true,
+      "isolatedAppData": true,
+      "invalidWireProtocolRejectedWithExactEnum": "must be \"genai\" or \"openai\"",
+      "openai": {
+        "authStatusHttp": 200,
+        "hasValidAuth": true,
+        "authMode": "AUTH_MODE_ENTERPRISE_GATEWAY",
+        "teamsTier": "TEAMS_TIER_PRO",
+        "disableTelemetry": true,
+        "discoveryRequest": "GET /v1/models",
+        "discoveryAuthHeader": "Bearer sk-probe-openai",
+        "inferenceRequest": "POST /v1/chat/completions",
+        "inferenceResponseHttp": 200,
+        "inferenceReply": "HELLO_FROM_OPENAI_GATEWAY",
+        "servedModel": "probe-gpt-5"
+      },
+      "genai": {
+        "authStatusHttp": 200,
+        "hasValidAuth": true,
+        "authMode": "AUTH_MODE_ENTERPRISE_GATEWAY",
+        "teamsTier": "TEAMS_TIER_PRO",
+        "disableTelemetry": true,
+        "discoveryRequest": "GET /v1beta/models?pageSize=1000",
+        "discoveryAuthHeader": "Bearer sk-probe-genai",
+        "inferenceRequest": "POST /v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        "inferenceResponseHttp": 200,
+        "inferenceReply": "HELLO_FROM_GENAI_GATEWAY",
+        "discoveredModelEnum": "MODEL_GOOGLE_GEMINI_2_5_PRO"
+      }
+    }
+  },
+  "inProcessPortalAndRouteSwitchAnchors": {
+    "unminifiedCommonJsModules": [
+      "dist/preload.js",
+      "dist/main.js",
+      "dist/tray.js",
+      "dist/menu.js",
+      "dist/languageServer.js",
+      "dist/lsDefaults.js"
+    ],
+    "fixedBottomBarPreload": {
+      "entry": "dist/preload.js",
+      "sandboxedIsolatedWorld": true,
+      "zOrderOverlayIpc": "wcv:set-portal-overlay-open",
+      "coexistsWithLocalizationAsarPatch": true
+    },
+    "nativeTrayHook": "dist/tray.js::insertTrayMenuItem",
+    "nativeMenuHook": "dist/menu.js::setupApplicationMenu",
+    "inWindowLanguageServerReload": {
+      "envInheritance": "dist/languageServer.js constructs env = { ...process.env, ...loginShellEnv }",
+      "autoRestartExitCode": 42,
+      "windowReloadHook": "dist/main.js::onPortChanged reloads all local Hub windows in-place without closing the Electron window"
+    }
+  },
+  "cleanup": {
+    "installedAppUnmodified": true,
+    "liveAntigravityWindowPreserved": true,
+    "temporaryProbeDirsRemoved": true
+  }
+}
