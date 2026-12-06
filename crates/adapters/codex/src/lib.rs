@@ -12,7 +12,7 @@ pub mod portable;
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +104,48 @@ fn find_on_path(binary: &str) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// Read the product identity for discovery. Mutation still requires signature verification.
+pub fn has_macos_codex_bundle_id(bundle: &Path) -> bool {
+    asar_core::macos_plist_file_has_bundle_id(
+        &bundle.join("Contents/Info.plist"),
+        "com.openai.codex",
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_codex_bundles_in(
+    directories: impl IntoIterator<Item = PathBuf>,
+) -> impl Iterator<Item = PathBuf> {
+    directories
+        .into_iter()
+        .flat_map(|dir| [dir.join("Codex.app"), dir.join("ChatGPT.app")])
+        .filter(|bundle| has_macos_codex_bundle_id(bundle))
+}
+
+#[cfg(target_os = "macos")]
+pub fn discover_macos_codex_bundles() -> impl Iterator<Item = PathBuf> {
+    let user_applications =
+        directories::UserDirs::new().map(|user| user.home_dir().join("Applications"));
+    macos_codex_bundles_in(std::iter::once(PathBuf::from("/Applications")).chain(user_applications))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn select_macos_codex_bundle(
+    bundles: impl Iterator<Item = PathBuf>,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    let mut incomplete = None;
+    for bundle in bundles {
+        let asar = bundle.join("Contents/Resources/app.asar");
+        if asar.is_file() {
+            return Some((bundle, Some(asar)));
+        }
+        if incomplete.is_none() {
+            incomplete = Some((bundle, None));
+        }
+    }
+    incomplete
 }
 
 /// Discover valid Windows Microsoft Store (MSIX) `OpenAI.Codex_*` package roots from BOTH:
@@ -215,6 +257,8 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
     codex_home: Option<&std::path::Path>,
     registered_store_roots: &[PathBuf],
 ) -> CodexInstallation {
+    #[cfg(not(target_os = "windows"))]
+    let _ = registered_store_roots;
     let cli_detected = find_on_path("codex");
     let mut notes = Vec::new();
 
@@ -303,23 +347,19 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
     }
 
     #[cfg(target_os = "macos")]
-    {
-        let app = PathBuf::from("/Applications/Codex.app");
-        let asar = app.join("Contents/Resources/app.asar");
-        if asar.is_file() || app.join("Contents/Info.plist").is_file() {
-            notes.push("macOS 版修改 app.asar 后需同步 Info.plist 与本地重签名。".into());
-            return CodexInstallation {
-                detected: true,
-                install_kind: "macos-app".into(),
-                install_root: Some(app.display().to_string()),
-                asar_path: asar.is_file().then(|| asar.display().to_string()),
-                exe_path: None,
-                has_backup: false,
-                cli_detected,
-                portable_recommended: false,
-                notes,
-            };
-        }
+    if let Some((app, asar)) = select_macos_codex_bundle(discover_macos_codex_bundles()) {
+        notes.push("macOS 版修改 app.asar 后需同步 Info.plist 与本地重签名。".into());
+        return CodexInstallation {
+            detected: true,
+            install_kind: "macos-app".into(),
+            install_root: Some(app.display().to_string()),
+            asar_path: asar.map(|path| path.display().to_string()),
+            exe_path: None,
+            has_backup: false,
+            cli_detected,
+            portable_recommended: false,
+            notes,
+        };
     }
 
     notes.push("未在本机默认目录检测到 Codex Desktop，可先通过安装向导下载或手动选择目录。".into());
@@ -339,6 +379,56 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_discovery_checks_identity_for_both_names_and_prefers_a_complete_installation() {
+        let root = std::env::temp_dir().join(format!(
+            "cca-codex-mac-bundles-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let system = root.join("system/Applications");
+        let user = root.join("user/Applications");
+        let write_bundle = |bundle: &Path, id: &str, complete| {
+            fs::create_dir_all(bundle.join("Contents/Resources")).unwrap();
+            fs::write(
+                bundle.join("Contents/Info.plist"),
+                format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"),
+            )
+            .unwrap();
+            if complete {
+                fs::write(bundle.join("Contents/Resources/app.asar"), b"fixture").unwrap();
+            }
+        };
+        let current = user.join("ChatGPT.app");
+        write_bundle(&system.join("ChatGPT.app"), "com.openai.chat", true);
+        let discover = || macos_codex_bundles_in([system.clone(), user.clone()]);
+        assert_eq!(select_macos_codex_bundle(discover()), None);
+
+        write_bundle(&current, "com.openai.codex", true);
+        let current_asar = current.join("Contents/Resources/app.asar");
+        assert_eq!(
+            select_macos_codex_bundle(discover()),
+            Some((current.clone(), Some(current_asar.clone())))
+        );
+
+        let legacy = system.join("Codex.app");
+        write_bundle(&legacy, "com.openai.codex", false);
+        assert_eq!(
+            select_macos_codex_bundle(discover()),
+            Some((current, Some(current_asar)))
+        );
+        let legacy_asar = legacy.join("Contents/Resources/app.asar");
+        fs::write(&legacy_asar, b"fixture").unwrap();
+        assert_eq!(
+            select_macos_codex_bundle(discover()),
+            Some((legacy, Some(legacy_asar)))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn patch_i18n_gate_handles_safe_and_ambiguous_cases() {

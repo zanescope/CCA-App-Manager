@@ -150,6 +150,26 @@ fn target_uses_alternate_gui(
     false
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_codex_chatgpt_process(process: &ActiveProcessInfo, install_root: Option<&Path>) -> bool {
+    const EXECUTABLE: &str = "Contents/MacOS/ChatGPT";
+    if !process.name.eq_ignore_ascii_case("ChatGPT") {
+        return false;
+    }
+    match process.executable_path.as_deref() {
+        Some(path) => {
+            path.ends_with(EXECUTABLE)
+                && path
+                    .ancestors()
+                    .nth(3)
+                    .is_some_and(adapter_codex::has_macos_codex_bundle_id)
+        }
+        None => install_root.is_some_and(|root| {
+            root.join(EXECUTABLE).is_file() && adapter_codex::has_macos_codex_bundle_id(root)
+        }),
+    }
+}
+
 pub fn evaluate_running_processes(app: &str, active_names: &[String]) -> ProcessCheckReport {
     let active: Vec<ActiveProcessInfo> = active_names
         .iter()
@@ -221,6 +241,17 @@ pub fn evaluate_running_processes_for_target(
             if proc_info.name.eq_ignore_ascii_case(gui) && proc_info.executable_path.is_none() {
                 push_unique(&mut running, gui.to_string());
             }
+        }
+    }
+
+    // The renamed macOS bundle and ChatGPT Classic use the same executable name.
+    #[cfg(any(target_os = "macos", test))]
+    if app == "codex" {
+        for process in active
+            .iter()
+            .filter(|process| macos_codex_chatgpt_process(process, install_root))
+        {
+            push_unique(&mut running, process.name.clone());
         }
     }
 
@@ -477,6 +508,59 @@ pub fn check_app_processes(app: &str) -> ProcessCheckReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renamed_macos_codex_blocks_shared_writes_and_classic_is_ignored() {
+        let root = std::env::temp_dir().join(format!(
+            "cca-codex-mac-processes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bundle = |subdir: &str, id: &str| {
+            let app = root.join(subdir).join("ChatGPT.app");
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::write(
+                app.join("Contents/Info.plist"),
+                format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"),
+            )
+            .unwrap();
+            let executable = app.join("Contents/MacOS/ChatGPT");
+            std::fs::write(&executable, b"fixture").unwrap();
+            (
+                app,
+                ActiveProcessInfo {
+                    name: "ChatGPT".into(),
+                    executable_path: Some(executable),
+                },
+            )
+        };
+        let (codex, codex_process) = bundle("current", "com.openai.codex");
+        let (classic, classic_process) = bundle("classic", "com.openai.chat");
+        assert!(
+            evaluate_running_processes_for_target("codex", None, None, &[codex_process]).blocking
+        );
+        assert!(
+            !evaluate_running_processes_for_target("codex", Some(&codex), None, &[classic_process])
+                .blocking
+        );
+
+        let unknown_path = [ActiveProcessInfo {
+            name: "ChatGPT".into(),
+            executable_path: None,
+        }];
+        assert!(
+            evaluate_running_processes_for_target("codex", Some(&codex), None, &unknown_path)
+                .blocking
+        );
+        assert!(
+            !evaluate_running_processes_for_target("codex", Some(&classic), None, &unknown_path)
+                .blocking
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn detects_claude_and_cowork_svc_from_tasklist_csv() {

@@ -9,6 +9,11 @@
       "clientVersion": "2.37.0",
       "asarSha256": "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f",
       "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "clientVersion": "2.38.0",
+      "asarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+      "preloadEntryPath": "dist/preload.js"
     }
   ],
   "contentSkipSelectors": [

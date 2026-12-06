@@ -213,9 +213,32 @@ pub fn default_antigravity_userdata_roots() -> Vec<PathBuf> {
     roots
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_APP_ASAR: &str = "Contents/Resources/app.asar";
+
+#[cfg(any(target_os = "macos", test))]
+fn select_macos_antigravity_app(directories: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut apps = directories
+        .into_iter()
+        .map(|directory| directory.join("Antigravity.app"))
+        .filter(|app| {
+            is_real_non_link_dir(app)
+                && asar_core::macos_plist_file_has_bundle_id(
+                    &app.join("Contents/Info.plist"),
+                    "com.google.antigravity",
+                )
+        });
+    let first = apps.next()?;
+    let has_asar = |app: &PathBuf| app.join(MACOS_APP_ASAR).is_file();
+    if has_asar(&first) {
+        Some(first)
+    } else {
+        apps.find(has_asar).or(Some(first))
+    }
+}
+
 pub fn detect_antigravity_installation() -> AntigravityInstallation {
     let cache_dirs_found = discover_cache_dirs(&default_antigravity_userdata_roots()).len();
-    let mut notes = Vec::new();
 
     #[cfg(target_os = "windows")]
     {
@@ -230,10 +253,6 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
         for root in candidates {
             let asar = root.join("resources").join("app.asar");
             if asar.is_file() || root.join("Antigravity.exe").is_file() {
-                notes.push(
-                    "检测到 Windows 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记，不修改主程序文件。"
-                        .into(),
-                );
                 return AntigravityInstallation {
                     detected: true,
                     install_kind: "windows-user".into(),
@@ -241,35 +260,29 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
                     asar_path: asar.is_file().then(|| asar.display().to_string()),
                     has_backup: false,
                     cache_dirs_found,
-                    notes,
+                    notes: vec!["检测到 Windows 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记，不修改主程序文件。".into()],
                 };
             }
         }
     }
 
     #[cfg(target_os = "macos")]
-    {
-        let app = PathBuf::from("/Applications/Antigravity.app");
-        let asar = app.join("Contents/Resources/app.asar");
-        if asar.is_file() || app.join("Contents/Info.plist").is_file() {
-            notes.push(
-                "检测到 macOS 版 Antigravity.app；汉化后将同步 Info.plist 校验值并清理字节码缓存。"
-                    .into(),
-            );
-            return AntigravityInstallation {
-                detected: true,
-                install_kind: "macos-app".into(),
-                install_root: Some(app.display().to_string()),
-                asar_path: asar.is_file().then(|| asar.display().to_string()),
-                has_backup: false,
-                cache_dirs_found,
-                notes,
-            };
-        }
+    if let Some(app) = select_macos_antigravity_app(
+        std::iter::once(PathBuf::from("/Applications"))
+            .chain(directories::UserDirs::new().map(|user| user.home_dir().join("Applications"))),
+    ) {
+        let asar = app.join(MACOS_APP_ASAR);
+        return AntigravityInstallation {
+            detected: true,
+            install_kind: "macos-app".into(),
+            install_root: Some(app.display().to_string()),
+            asar_path: asar.is_file().then(|| asar.display().to_string()),
+            has_backup: false,
+            cache_dirs_found,
+            notes: vec!["检测到 macOS 版 Antigravity App。写入前须通过代码签名校验。".into()],
+        };
     }
 
-    notes
-        .push("未在本机默认目录检测到 Antigravity Desktop，可手动指定安装目录或 app.asar。".into());
     AntigravityInstallation {
         detected: false,
         install_kind: "not-found".into(),
@@ -277,7 +290,9 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
         asar_path: None,
         has_backup: false,
         cache_dirs_found,
-        notes,
+        notes: vec![
+            "未在本机默认目录检测到 Antigravity Desktop，可手动指定安装目录或 app.asar。".into(),
+        ],
     }
 }
 
@@ -285,6 +300,45 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn macos_discovery_prefers_an_app_with_asar_and_excludes_ide_bundles() {
+        let temp = tempfile::tempdir().unwrap();
+        let system_dir = temp.path().join("system/Applications");
+        let user_dir = temp.path().join("user/Applications");
+        let select = || select_macos_antigravity_app([system_dir.clone(), user_dir.clone()]);
+        let add_bundle = |bundle: &Path, id: &str| {
+            fs::create_dir_all(bundle.join("Contents/Resources")).unwrap();
+            fs::write(
+                bundle.join("Contents/Info.plist"),
+                format!(
+                    "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"
+                ),
+            )
+            .unwrap();
+        };
+
+        let ide_id = "com.google.antigravity-ide";
+        let app_id = "com.google.antigravity";
+        let system_app = system_dir.join("Antigravity.app");
+        let user_app = user_dir.join("Antigravity.app");
+
+        add_bundle(&system_dir.join("Antigravity IDE.app"), ide_id);
+        add_bundle(&system_app, ide_id);
+        fs::write(system_app.join(MACOS_APP_ASAR), b"not an App archive").unwrap();
+        assert_eq!(select(), None);
+
+        add_bundle(&user_app, app_id);
+        fs::write(user_app.join(MACOS_APP_ASAR), b"user App archive").unwrap();
+        assert_eq!(select(), Some(user_app.clone()));
+
+        add_bundle(&system_app, app_id);
+        fs::remove_file(system_app.join(MACOS_APP_ASAR)).unwrap();
+        assert_eq!(select(), Some(user_app));
+
+        fs::write(system_app.join(MACOS_APP_ASAR), b"system App archive").unwrap();
+        assert_eq!(select(), Some(system_app));
+    }
 
     #[test]
     fn probe_detects_preload_and_menu_entries() {

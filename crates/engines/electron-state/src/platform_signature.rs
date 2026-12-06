@@ -191,7 +191,7 @@ impl SignatureVerifier for PlatformSignatureVerifier {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let _ = (install_root, exe_path);
+            let _ = (install_root, exe_path, &self.pin);
             CodeSignatureStatus::UnsignedOrUnverified
         }
     }

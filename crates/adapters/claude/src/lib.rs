@@ -355,27 +355,27 @@ pub fn detect_claude_installation() -> ClaudeInstallation {
     }
 
     #[cfg(target_os = "macos")]
-    {
-        let app = PathBuf::from("/Applications/Claude.app");
+    if let Some(app) = select_macos_claude_bundle(
+        std::iter::once(PathBuf::from("/Applications"))
+            .chain(directories::UserDirs::new().map(|user| user.home_dir().join("Applications"))),
+    ) {
         let resources = app.join("Contents/Resources");
         let app_asar = resources.join("app.asar");
         let ion_asar = resources.join("ion-dist.asar");
-        if app_asar.is_file() || ion_asar.is_file() || app.join("Contents/Info.plist").is_file() {
-            notes.push("检测到 macOS 版 Claude.app；Electron 37+ 汉化后需同步 Electron Framework 摘要槽位并保留虚拟化权限。".into());
-            return ClaudeInstallation {
-                detected: true,
-                install_kind: "macos-app".into(),
-                install_root: Some(app.display().to_string()),
-                app_asar_path: app_asar.is_file().then(|| app_asar.display().to_string()),
-                frontend_asar_path: ion_asar.is_file().then(|| ion_asar.display().to_string()),
-                exe_path: None,
-                has_backup: false,
-                cli_detected,
-                settings_path,
-                has_stale_api_key_helper,
-                notes,
-            };
-        }
+        notes.push("检测到 macOS 版 Claude.app；Electron 37+ 汉化后需同步 Electron Framework 摘要槽位并保留虚拟化权限。".into());
+        return ClaudeInstallation {
+            detected: true,
+            install_kind: "macos-app".into(),
+            install_root: Some(app.display().to_string()),
+            app_asar_path: app_asar.is_file().then(|| app_asar.display().to_string()),
+            frontend_asar_path: ion_asar.is_file().then(|| ion_asar.display().to_string()),
+            exe_path: None,
+            has_backup: false,
+            cli_detected,
+            settings_path,
+            has_stale_api_key_helper,
+            notes,
+        };
     }
 
     notes.push("未在本机默认目录检测到 Claude Desktop（第三方 API 模式汉化目标）。".into());
@@ -394,10 +394,78 @@ pub fn detect_claude_installation() -> ClaudeInstallation {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn select_macos_claude_bundle(directories: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut bundles = directories
+        .into_iter()
+        .map(|directory| directory.join("Claude.app"))
+        .filter(|app| {
+            asar_core::macos_plist_file_has_bundle_id(
+                &app.join("Contents/Info.plist"),
+                "com.anthropic.claudefordesktop",
+            )
+        });
+    let first = bundles.next()?;
+    let has_asar = |app: &PathBuf| {
+        let resources = app.join("Contents/Resources");
+        resources.join("app.asar").is_file() || resources.join("ion-dist.asar").is_file()
+    };
+    if has_asar(&first) {
+        Some(first)
+    } else {
+        bundles.find(has_asar).or(Some(first))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn macos_discovery_checks_bundle_identity_and_prefers_patchable_installations() {
+        let root = std::env::temp_dir().join(format!(
+            "cca-claude-mac-bundles-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let system = root.join("system/Applications");
+        let user = root.join("user/Applications");
+        let system_app = system.join("Claude.app");
+        let user_app = user.join("Claude.app");
+        let write_identity = |app: &Path, id: &str| {
+            fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+            fs::write(
+                app.join("Contents/Info.plist"),
+                format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"),
+            )
+            .unwrap();
+        };
+        let select = || select_macos_claude_bundle([system.clone(), user.clone()]);
+        let system_archive = system_app.join("Contents/Resources/app.asar");
+        write_identity(&system_app, "com.example.claude");
+        fs::write(&system_archive, b"fixture").unwrap();
+        assert_eq!(select(), None);
+
+        write_identity(&user_app, "com.anthropic.claudefordesktop");
+        assert_eq!(select(), Some(user_app.clone()));
+        fs::write(
+            user_app.join("Contents/Resources/ion-dist.asar"),
+            b"fixture",
+        )
+        .unwrap();
+        assert_eq!(select(), Some(user_app.clone()));
+
+        fs::remove_file(&system_archive).unwrap();
+        write_identity(&system_app, "com.anthropic.claudefordesktop");
+        assert_eq!(select(), Some(user_app));
+        fs::write(&system_archive, b"fixture").unwrap();
+        assert_eq!(select(), Some(system_app));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn structural_js_guard_protects_keys_and_icons() {

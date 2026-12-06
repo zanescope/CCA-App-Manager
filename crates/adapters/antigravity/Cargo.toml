@@ -20,3 +20,6 @@ thiserror.workspace = true
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 directories.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

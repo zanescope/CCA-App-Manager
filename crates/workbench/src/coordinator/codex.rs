@@ -80,11 +80,9 @@ impl OperationCoordinator {
     /// first-write `LocaleFieldPatch` record (`<shared_state>/codex-locale/<sha256>.json`).
     pub fn codex_locale_patch_path(&self, config_path: &Path) -> Result<PathBuf, WorkbenchError> {
         let normalized_cfg = self.path_guard.validate_allowed(config_path)?;
-        let mut key = normalized_cfg.to_string_lossy().replace('\\', "/");
+        let key = normalized_cfg.to_string_lossy().replace('\\', "/");
         #[cfg(target_os = "windows")]
-        {
-            key = key.to_ascii_lowercase();
-        }
+        let key = key.to_ascii_lowercase();
         let cfg_id = sha256_hex(key.as_bytes());
         let base = tx_engine::checked_path(self.shared_state.base_dir())?;
         Ok(base.join("codex-locale").join(format!("{cfg_id}.json")))
@@ -184,6 +182,10 @@ impl OperationCoordinator {
         };
         if let Some(root) = extra_root {
             push_root(root.to_path_buf());
+        }
+        #[cfg(target_os = "macos")]
+        for bundle in adapter_codex::discover_macos_codex_bundles() {
+            push_root(bundle);
         }
         for det in self.path_guard.snapshot_roots() {
             if det.app == "codex" {

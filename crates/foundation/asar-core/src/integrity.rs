@@ -242,6 +242,25 @@ pub fn read_macos_plist_bundle_id(bytes: &[u8]) -> Result<Option<String>> {
         .map(str::to_string))
 }
 
+/// Match a bundle identifier from a bounded `Info.plist` read for discovery.
+pub fn macos_plist_file_has_bundle_id(path: &std::path::Path, expected: &str) -> bool {
+    use std::io::Read;
+
+    const MAX_PLIST_BYTES: u64 = 1024 * 1024;
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_PLIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && bytes.len() as u64 <= MAX_PLIST_BYTES
+        && read_macos_plist_bundle_id(&bytes).ok().flatten().as_deref() == Some(expected)
+}
+
 pub type MacIntegrityEntries = BTreeMap<String, (String, String)>;
 
 /// Update one or more `ElectronAsarIntegrity` SHA-256 entries inside either a binary (`bplist00`)

@@ -9,8 +9,9 @@ pub mod parser;
 pub mod patcher;
 
 pub use integrity::{
-    compute_macos_integrity_dictionary_digest, parse_macos_plist_asar_integrity,
-    plist_integrity_entries, read_electron_framework_active_digests, read_embedded_asar_hash_bytes,
+    compute_macos_integrity_dictionary_digest, macos_plist_file_has_bundle_id,
+    parse_macos_plist_asar_integrity, plist_integrity_entries,
+    read_electron_framework_active_digests, read_embedded_asar_hash_bytes,
     read_framework_digests_file, read_macos_plist_bundle_id, sync_electron_framework_digest_slots,
     sync_embedded_asar_hash_bytes, sync_framework_slots_file, sync_macos_plist_asar_hash,
     sync_macos_plist_bytes_asar_integrity, ELECTRON_37_MACOS_SENTINEL,

@@ -654,7 +654,71 @@ async function main() {
       { label: "restore App chrome text moved into user content" });
     console.log("PASS standalone App: pinned chrome translates, with content and closed slots protected");
 
-    console.log("ALL 8 REAL-BROWSER ANTIGRAVITY DOM REGRESSION SUITES PASSED.");
+    // A host can collapse the panel by clipping it while leaving the iframe alive.
+    const visibilityPath = path.join(REPO_ROOT, "src-tauri/src/portal_package/antigravity-account-visibility.js");
+    const visibilityModule = "data:text/javascript;base64," + fs.readFileSync(visibilityPath).toString("base64");
+    await send("Page.bringToFront", {}, appSessionId);
+    await appEval(`(async () => {
+      const { watchAntigravityBalanceVisibility } = await import(${JSON.stringify(visibilityModule)});
+      const clip = document.createElement("section");
+      clip.style.cssText = "width:360px;height:200px;overflow:hidden";
+      const frame = document.createElement("iframe");
+      frame.style.cssText = "display:block;width:360px;height:200px;border:0";
+      clip.append(frame);
+      document.body.replaceChildren(clip);
+      const view = frame.contentWindow;
+      const root = view.document.documentElement;
+      root.style.height = "100%";
+      const amount = view.document.createElement("output");
+      view.document.body.append(amount);
+
+      let revision = 0;
+      let replyRevision;
+      const panel = window.accountPanel = {
+        clip,
+        frame,
+        amount,
+        view,
+        reveal() {
+          amount.textContent = "12.35";
+          replyRevision = ++revision;
+        },
+        deliverDelayedReply() {
+          if (replyRevision === revision) amount.textContent = "98.76";
+        },
+      };
+      watchAntigravityBalanceVisibility(() => {
+        revision++;
+        amount.textContent = "";
+      }, view);
+      new view.IntersectionObserver(([entry]) => {
+        panel.intersectionWidth = entry.intersectionRect.width;
+      }, { threshold: 0.01 }).observe(root);
+    })()`);
+    await waitForCondition(() => appEval("accountPanel.intersectionWidth > 0"), { label: "visible account panel" });
+    await appEval("accountPanel.reveal()");
+    assert.equal(await appEval("accountPanel.amount.textContent"), "12.35");
+    await appEval('accountPanel.clip.style.width = "0"');
+    await waitForCondition(() => appEval("accountPanel.intersectionWidth === 0"), { label: "fully clipped panel" });
+    assert.equal(await appEval("accountPanel.view.document.hidden"), false);
+    await waitForCondition(() => appEval('accountPanel.amount.textContent === ""'), { label: "clear a fully clipped balance" });
+    await appEval('accountPanel.deliverDelayedReply(); accountPanel.clip.style.width = "360px"');
+    await waitForCondition(() => appEval("accountPanel.intersectionWidth > 0"), { label: "reopened account panel" });
+    assert.equal(await appEval("accountPanel.amount.textContent"), "");
+
+    for (const [dimension, viewportSize, size] of [["width", "innerWidth", 360], ["height", "innerHeight", 200]]) {
+      await appEval("accountPanel.reveal()");
+      assert.equal(await appEval("accountPanel.amount.textContent"), "12.35");
+      await appEval(`accountPanel.frame.style.${dimension} = "0"`);
+      await waitForCondition(() => appEval(`accountPanel.view.${viewportSize} === 0`), { label: `zero-${dimension} panel viewport` });
+      await waitForCondition(() => appEval('accountPanel.amount.textContent === ""'), { label: `clear the zero-${dimension} panel balance` });
+      await appEval(`accountPanel.deliverDelayedReply(); accountPanel.frame.style.${dimension} = "${size}px"`);
+      await waitForCondition(() => appEval(`accountPanel.view.${viewportSize} === ${size}`), { label: `restored panel ${dimension}` });
+      assert.equal(await appEval("accountPanel.amount.textContent"), "");
+    }
+    console.log("PASS standalone App account panel: collapsing clears balance and discards delayed replies");
+
+    console.log("ALL 9 REAL-BROWSER ANTIGRAVITY DOM REGRESSION SUITES PASSED.");
   } finally {
     clearTimeout(guardTimer);
     try {
