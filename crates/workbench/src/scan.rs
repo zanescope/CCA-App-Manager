@@ -141,9 +141,34 @@ fn scan_results(
     // Merge persisted custom portable installations (strictly read-only on scan!)
     // so custom portable copies created via IPC survive refreshes and restarts.
     let mut persisted_codex_targets: Vec<InstallTargetFiles> = Vec::new();
+    let mut persisted_claude_targets: Vec<InstallTargetFiles> = Vec::new();
     match coordinator.load_registered_portable_installations_checked() {
         Ok(entries) => {
             for entry in entries {
+                if entry.app == "claude" {
+                    let root = PathBuf::from(&entry.install_root);
+                    let asar = PathBuf::from(&entry.primary_asar);
+                    let secondary = entry.secondary_asar.as_deref().map(PathBuf::from);
+                    let exe = entry.exe_path.as_deref().map(PathBuf::from);
+                    if !root.is_dir()
+                        || !asar.is_file()
+                        || exe.as_ref().is_none_or(|p| !p.is_file())
+                    {
+                        continue;
+                    }
+                    if coordinator.path_guard.validate_allowed(&root).is_err() {
+                        continue;
+                    }
+                    persisted_claude_targets.push(InstallTargetFiles {
+                        app: "claude".into(),
+                        install_root: root,
+                        primary_asar: asar,
+                        secondary_asar: secondary.filter(|p| p.is_file()),
+                        exe_path: exe,
+                        explicit_app_version: None,
+                    });
+                    continue;
+                }
                 if entry.app != "codex" {
                     continue;
                 }
@@ -330,6 +355,26 @@ fn scan_results(
         }
     }
 
+    if let Some(latest_claude_portable) = persisted_claude_targets.last() {
+        if !claude.detected || claude.install_kind == "msix-store" {
+            claude.detected = true;
+            claude.install_kind = "portable".into();
+            claude.install_root = Some(latest_claude_portable.install_root.display().to_string());
+            claude.app_asar_path = Some(latest_claude_portable.primary_asar.display().to_string());
+            claude.frontend_asar_path = latest_claude_portable
+                .secondary_asar
+                .as_ref()
+                .map(|p| p.display().to_string());
+            claude.exe_path = latest_claude_portable
+                .exe_path
+                .as_ref()
+                .map(|p| p.display().to_string());
+            claude.notes.push(
+                "已加载本机登记的 Claude Desktop 便携副本，可进行双 ASAR 汉化与一键还原。".into(),
+            );
+        }
+    }
+
     let targets = [
         scan_target(
             "codex",
@@ -389,6 +434,7 @@ fn scan_results(
         .collect();
     for custom in persisted_codex_targets
         .into_iter()
+        .chain(persisted_claude_targets)
         .chain(originally_detected_codex)
     {
         let p = tx_engine::checked_path(&custom.install_root)

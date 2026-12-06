@@ -10,6 +10,8 @@ pub(super) enum InstallMutation {
     CodexRestore,
     CodexSidebarInstall,
     CodexSidebarRemove,
+    AntigravityPortalInstall,
+    AntigravityPortalRemove,
     Backup,
     AcceptBaseline,
 }
@@ -21,6 +23,8 @@ impl InstallMutation {
             Self::Restore | Self::CodexRestore => "restore",
             Self::CodexSidebarInstall => "sidebar-install",
             Self::CodexSidebarRemove => "sidebar-remove",
+            Self::AntigravityPortalInstall => "antigravity-portal-install",
+            Self::AntigravityPortalRemove => "antigravity-portal-remove",
             Self::Backup => "backup",
             Self::AcceptBaseline => "accept-local-baseline",
         }
@@ -33,6 +37,8 @@ impl InstallMutation {
                 | Self::CodexRestore
                 | Self::CodexSidebarInstall
                 | Self::CodexSidebarRemove
+                | Self::AntigravityPortalInstall
+                | Self::AntigravityPortalRemove
         )
     }
 }
@@ -139,6 +145,8 @@ impl OperationCoordinator {
             InstallMutation::CodexRestore
             | InstallMutation::CodexSidebarInstall
             | InstallMutation::CodexSidebarRemove => Some(TargetApp::Codex),
+            InstallMutation::AntigravityPortalInstall
+            | InstallMutation::AntigravityPortalRemove => Some(TargetApp::Antigravity),
             _ => None,
         };
         if expected.is_some_and(|kind| kind != adapter.kind) {

@@ -165,6 +165,8 @@ pub struct RegisteredPortableEntry {
     pub app: String,
     pub install_root: String,
     pub primary_asar: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_asar: Option<String>,
     pub exe_path: Option<String>,
     pub registered_at: String,
 }
@@ -355,7 +357,7 @@ impl OperationCoordinator {
         self.persist_registered_portable_installation_at(target, &chrono::Utc::now().to_rfc3339())
     }
 
-    fn persist_registered_portable_installation_at(
+    pub(super) fn persist_registered_portable_installation_at(
         &self,
         target: &InstallTargetFiles,
         registered_at: &str,
@@ -392,6 +394,10 @@ impl OperationCoordinator {
 
         let canonical_root = checked_path(&target.install_root)?.display().to_string();
         let canonical_asar = checked_path(&target.primary_asar)?.display().to_string();
+        let canonical_secondary = match &target.secondary_asar {
+            Some(p) => Some(checked_path(p)?.display().to_string()),
+            None => None,
+        };
         let canonical_exe = match &target.exe_path {
             Some(p) => Some(checked_path(p)?.display().to_string()),
             None => None,
@@ -403,6 +409,7 @@ impl OperationCoordinator {
             app: target.app.clone(),
             install_root: canonical_root,
             primary_asar: canonical_asar,
+            secondary_asar: canonical_secondary,
             exe_path: canonical_exe,
             registered_at: registered_at.to_owned(),
         });

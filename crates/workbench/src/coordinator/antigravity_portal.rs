@@ -1,0 +1,350 @@
+//! Guarded Windows pure-ASAR coordinator for Antigravity App's in-process fixed bottom bar,
+//! tray route switcher, and non-secret gateway route state persistence.
+//!
+//! Enforces:
+//! - Pure-ASAR zero-binary-mutation invariant (`exe_path = None` — `Antigravity.exe` untouched).
+//! - Refuses macOS `.app` bundles (modifying `app.asar` breaks notarization/`CodeResources`).
+//! - Composes cleanly with `CCA_I18N` localization: removing the portal restores byte-exact
+//!   stock `app.asar` when localization is absent, or strips ONLY `CCA_AG_PORTAL` sentinels
+//!   when localization is present.
+//! - Route state JSON on disk stores ONLY non-secret routing metadata (`secretRef`, HTTPS URL,
+//!   wire protocol, models/tiers) — never raw API keys.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use adapter_antigravity::portal_patch::{
+    inspect_antigravity_portal_state, plan_antigravity_portal_file,
+    plan_antigravity_portal_strip_file, AntigravityPortalConfig,
+};
+use adapter_antigravity::{
+    validate_https_endpoint, AntigravityGatewayRoute, AntigravityGatewayWireProtocol,
+};
+use fs_guard::is_symlink_or_reparse;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use super::antigravity::ReadOnlyExeFallbackVerifier;
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityPortalApplyResult {
+    pub tx_id: String,
+    pub already_up_to_date: bool,
+    pub touched_entries: Vec<String>,
+    pub route_state_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityPortalRemoveResult {
+    pub tx_id: String,
+    pub preserved_localization: bool,
+    pub already_clean: bool,
+}
+
+/// Non-secret route state file consumed by Antigravity App's `dist/cca-ag-portal.cjs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityPortalRouteState {
+    pub slot: String,
+    pub gateway_url: String,
+    pub wire_protocol: String,
+    pub provider_label: String,
+    pub secret_ref: String,
+    pub models: Vec<String>,
+    pub tier_pro: String,
+    pub tier_flash: String,
+    pub tier_flash_lite: String,
+}
+
+impl OperationCoordinator {
+    /// Default non-secret route state JSON file stored under CCA's own `SharedStateRoot`.
+    pub fn antigravity_portal_route_state_path(&self) -> PathBuf {
+        self.shared_state
+            .base_dir()
+            .join("antigravity-portal-route.json")
+    }
+
+    /// Atomically persist non-secret Antigravity App gateway route metadata (either `"official"`
+    /// or `"provider"` with OpenAI/GenAI wire protocol). Never stores plaintext API keys.
+    pub fn save_antigravity_gateway_route_state(
+        &self,
+        route: Option<&AntigravityGatewayRoute>,
+        provider_label: &str,
+        secret_ref: &str,
+    ) -> Result<PathBuf, WorkbenchError> {
+        let state_path = self.antigravity_portal_route_state_path();
+        if state_path.exists() && is_symlink_or_reparse(&state_path).unwrap_or(true) {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "Antigravity 路由状态文件为符号链接或重解析点，已拒绝写入。",
+            ));
+        }
+        let state = match route {
+            None => AntigravityPortalRouteState {
+                slot: "official".into(),
+                gateway_url: String::new(),
+                wire_protocol: "openai".into(),
+                provider_label: String::new(),
+                secret_ref: String::new(),
+                models: Vec::new(),
+                tier_pro: String::new(),
+                tier_flash: String::new(),
+                tier_flash_lite: String::new(),
+            },
+            Some(r) => {
+                let clean_url = validate_https_endpoint(&r.base_url)?;
+                let normalized_url = match r.wire_protocol {
+                    AntigravityGatewayWireProtocol::OpenAi => {
+                        let after = clean_url.split_once("://").map(|(_, s)| s).unwrap_or("");
+                        if after.contains('/') {
+                            clean_url
+                        } else {
+                            format!("{clean_url}/v1")
+                        }
+                    }
+                    AntigravityGatewayWireProtocol::GenAi => clean_url
+                        .strip_suffix("/v1beta")
+                        .map(|s| s.trim_end_matches('/').to_string())
+                        .unwrap_or(clean_url),
+                };
+                if secret_ref.trim().is_empty() || secret_ref.chars().any(char::is_control) {
+                    return Err(WorkbenchError::precondition(
+                        "网关密钥引用不能为空或包含控制字符。",
+                    ));
+                }
+                AntigravityPortalRouteState {
+                    slot: "provider".into(),
+                    gateway_url: normalized_url,
+                    wire_protocol: r.wire_protocol.as_str().into(),
+                    provider_label: provider_label.trim().to_string(),
+                    secret_ref: secret_ref.trim().to_string(),
+                    models: r.models.clone(),
+                    tier_pro: r.tier_pro.clone().unwrap_or_default(),
+                    tier_flash: r.tier_flash.clone().unwrap_or_default(),
+                    tier_flash_lite: r.tier_flash_lite.clone().unwrap_or_default(),
+                }
+            }
+        };
+        if let Some(parent) = state_path.parent() {
+            tx_engine::create_synced_directories(parent)?;
+        }
+        let tx_id = tx_engine::next_tx_id("ag-route");
+        tx_engine::write_atomic_json(&state_path, &state, &tx_id)?;
+        Ok(state_path)
+    }
+
+    /// Install or idempotently update Antigravity App's in-process fixed bottom bar, tray
+    /// switcher, and in-window `language_server` gateway reload hooks via pure-ASAR WAL commit.
+    pub fn apply_antigravity_in_process_portal(
+        &self,
+        asar_path: &Path,
+        brand_name: &str,
+        balance_endpoint_url: Option<String>,
+        website_url: Option<String>,
+        allow_route_switch: bool,
+        probe: &dyn ProcessProbe,
+    ) -> Result<AntigravityPortalApplyResult, WorkbenchError> {
+        if !cfg!(any(windows, test)) {
+            return Err(WorkbenchError::precondition(
+                "Antigravity 进程内固定底栏仅支持 Windows（macOS 请使用原生插件以保留公证签名）。",
+            ));
+        }
+        let target = self.resolve_install_target_from_asar("antigravity", asar_path)?;
+        let pure_target = InstallTargetFiles {
+            app: "antigravity".into(),
+            install_root: target.install_root.clone(),
+            primary_asar: target.primary_asar.clone(),
+            secondary_asar: None,
+            exe_path: None,
+            explicit_app_version: target.explicit_app_version.clone(),
+        };
+        let tx_id = tx_engine::next_tx_id("ag-portal-install");
+        let base_verifier = self.signature_verifier_for("antigravity");
+        let sig_verifier_owned =
+            ReadOnlyExeFallbackVerifier::for_target(&target, base_verifier.as_ref());
+        let sig_verifier: &dyn SignatureVerifier = &sig_verifier_owned;
+
+        let session = self.begin_mutation(
+            &pure_target,
+            InstallMutation::AntigravityPortalInstall,
+            &tx_id,
+            [],
+            sig_verifier,
+            probe,
+        )?;
+        let lock = &session.locks.install;
+        let pure_target = &session.target;
+
+        let route_state_path = self.antigravity_portal_route_state_path();
+        let config = AntigravityPortalConfig {
+            brand_name: brand_name.trim().to_string(),
+            route_state_path: route_state_path.display().to_string(),
+            balance_endpoint_url,
+            website_url,
+            allow_route_switch,
+        };
+
+        session.phase.checkpoint()?;
+        let scratch = electron_state::PatchScratch::planning(lock)?;
+        let plan = plan_antigravity_portal_file(
+            &pure_target.primary_asar,
+            &config,
+            &asar_core::spooled_replacements(scratch.path()),
+        )?;
+
+        if plan.already_up_to_date && tx_engine::fault_injection::current() == CrashPoint::None {
+            session.enter_finishing()?;
+            self.audit_store.try_push(AuditRecord {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                app: "antigravity".into(),
+                action: "antigravity-portal-install".into(),
+                root_id: Some(lock.root_id().to_string()),
+                tx_id: Some(tx_id.clone()),
+                target_path: pure_target.primary_asar.display().to_string(),
+                before_sha256: None,
+                after_sha256: None,
+                backup_path: None,
+                files: vec![],
+                note: "Antigravity 进程内固定底栏幂等复核通过（零字节重写）".into(),
+            })?;
+            return Ok(AntigravityPortalApplyResult {
+                tx_id,
+                already_up_to_date: true,
+                touched_entries: plan.touched_entries,
+                route_state_path: route_state_path.display().to_string(),
+            });
+        }
+
+        let note = format!(
+            "安装 Antigravity 进程内固定底栏与原生网关切线（{}，修改 {} 项）",
+            config.brand_name,
+            plan.touched_entries.len()
+        );
+        let _patch = execute_versioned_asar_patch_with_precommit(
+            lock,
+            pure_target,
+            &plan.spec,
+            None,
+            &[],
+            None,
+            session.adapter.bundle_sync,
+            &tx_id,
+            &self.flavor_id,
+            &note,
+            sig_verifier,
+            &self.audit_store,
+            self.bundle_signer.as_ref(),
+            &mut || session.enter_wal_commit(),
+        )
+        .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
+
+        session.enter_finishing()?;
+        Ok(AntigravityPortalApplyResult {
+            tx_id,
+            already_up_to_date: false,
+            touched_entries: plan.touched_entries,
+            route_state_path: route_state_path.display().to_string(),
+        })
+    }
+
+    /// Remove Antigravity App's in-process portal cleanly:
+    /// - If `CCA_I18N` localization is also installed, strips ONLY `CCA_AG_PORTAL` sentinels
+    ///   so localization stays active.
+    /// - Otherwise restores the exact original stock `app.asar` from the versioned backup.
+    pub fn remove_antigravity_in_process_portal(
+        &self,
+        asar_path: &Path,
+        probe: &dyn ProcessProbe,
+    ) -> Result<AntigravityPortalRemoveResult, WorkbenchError> {
+        let target = self.resolve_install_target_from_asar("antigravity", asar_path)?;
+        let pure_target = InstallTargetFiles {
+            app: "antigravity".into(),
+            install_root: target.install_root.clone(),
+            primary_asar: target.primary_asar.clone(),
+            secondary_asar: None,
+            exe_path: None,
+            explicit_app_version: target.explicit_app_version.clone(),
+        };
+        let tx_id = tx_engine::next_tx_id("ag-portal-remove");
+        let base_verifier = self.signature_verifier_for("antigravity");
+        let sig_verifier_owned =
+            ReadOnlyExeFallbackVerifier::for_target(&target, base_verifier.as_ref());
+        let sig_verifier: &dyn SignatureVerifier = &sig_verifier_owned;
+
+        let session = self.begin_mutation(
+            &pure_target,
+            InstallMutation::AntigravityPortalRemove,
+            &tx_id,
+            [],
+            sig_verifier,
+            probe,
+        )?;
+        let lock = &session.locks.install;
+        let pure_target = &session.target;
+
+        let (has_portal, has_i18n) = inspect_antigravity_portal_state(&pure_target.primary_asar)?;
+        if !has_portal {
+            session.enter_finishing()?;
+            return Ok(AntigravityPortalRemoveResult {
+                tx_id,
+                preserved_localization: has_i18n,
+                already_clean: true,
+            });
+        }
+
+        if has_i18n {
+            let scratch = electron_state::PatchScratch::planning(lock)?;
+            let plan = plan_antigravity_portal_strip_file(
+                &pure_target.primary_asar,
+                &asar_core::spooled_replacements(scratch.path()),
+            )?;
+            if !plan.already_up_to_date {
+                let _patch = execute_versioned_asar_patch_with_precommit(
+                    lock,
+                    pure_target,
+                    &plan.spec,
+                    None,
+                    &[],
+                    None,
+                    session.adapter.bundle_sync,
+                    &tx_id,
+                    &self.flavor_id,
+                    "移除 Antigravity 进程内固定底栏（保留既有汉化）",
+                    sig_verifier,
+                    &self.audit_store,
+                    self.bundle_signer.as_ref(),
+                    &mut || session.enter_wal_commit(),
+                )
+                .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
+            }
+            session.enter_finishing()?;
+            return Ok(AntigravityPortalRemoveResult {
+                tx_id,
+                preserved_localization: true,
+                already_clean: false,
+            });
+        }
+
+        let _journal = execute_versioned_restore_with_precommit(
+            lock,
+            pure_target,
+            &[],
+            None,
+            &tx_id,
+            &self.flavor_id,
+            sig_verifier,
+            &self.audit_store,
+            &mut || session.enter_wal_commit(),
+        )
+        .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
+
+        session.enter_finishing()?;
+        Ok(AntigravityPortalRemoveResult {
+            tx_id,
+            preserved_localization: false,
+            already_clean: false,
+        })
+    }
+}

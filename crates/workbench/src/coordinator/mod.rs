@@ -51,7 +51,10 @@ use crate::{ErrorCode, WorkbenchError};
 
 mod antigravity;
 mod antigravity_plugin;
+mod antigravity_portal;
 mod claude;
+mod claude_portable;
+mod claude_statusline;
 mod codex;
 mod codex_account_sidebar;
 pub(crate) mod connections;
@@ -68,7 +71,12 @@ pub use antigravity::{
     AntigravityLocalizeOptions, AntigravityLocalizeResult, AntigravityRestoreResult,
 };
 pub use antigravity_plugin::AntigravityAppPluginInstallResult;
+pub use antigravity_portal::{
+    AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AntigravityPortalRouteState,
+};
 pub use claude::{ClaudeLocalizeOptions, ClaudeLocalizeResult};
+pub use claude_portable::{default_claude_portable_dir, ClaudePortableCloneReport};
+pub use claude_statusline::{ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult};
 pub use codex::{
     CodexLocaleRevertStatus, CodexLocaleUpdateStatus, CodexLocalizeOptions, CodexLocalizeResult,
     CodexRestoreResult,

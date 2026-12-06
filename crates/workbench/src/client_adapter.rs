@@ -22,7 +22,7 @@ impl ClientAdapter {
     }
 
     pub fn handles_store_publish(&self) -> bool {
-        self.kind == TargetApp::Codex
+        matches!(self.kind, TargetApp::Codex | TargetApp::Claude)
     }
 }
 

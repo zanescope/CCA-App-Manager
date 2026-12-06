@@ -23,15 +23,25 @@ pub mod scan;
 pub mod signature_registry;
 pub mod verification;
 
-pub use adapter_antigravity::BrandTitleMode;
+pub use adapter_antigravity::{
+    AntigravityGatewayRoute, AntigravityGatewayWireProtocol, BrandTitleMode,
+};
+pub use adapter_claude::{format_claude_statusline, ClaudeStatusLineInput, CCA_STATUSLINE_MARKER};
 pub use adapter_codex::account_portal::{
     AccountSidebarAssets, AccountSidebarBalanceCurrency, AccountSidebarBalanceFormat,
     AccountSidebarNewApiBalanceScope, AccountSidebarPolicy,
 };
 pub use adapter_codex::{
     default_codex_config_path, default_codex_portable_dir, read_current_locale_override,
-    CodexPortableCloneReport, CodexPortableLaunchSpec, I18nGateStatus,
+    read_local_codex_route_summary, CodexPortableCloneReport, CodexPortableLaunchSpec,
+    I18nGateStatus, LocalCodexRouteSummary,
 };
+pub use fs_guard::is_symlink_or_reparse;
+
+/// Resolve `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) read-only.
+pub fn claude_code_settings_path_readonly() -> Option<std::path::PathBuf> {
+    coordinator::connections::claude_code_home().map(|dir| dir.join("settings.json"))
+}
 pub use config_health::{
     inspect_config_health, ConfigHealthIssue, ConfigHealthReport, ConfigHealthStatus,
     PendingTransactionSummary,
@@ -43,7 +53,10 @@ pub use connections::{
     Selection as ConnectionSelection, Slot as ConnectionSlot, SwitchPreview,
 };
 pub use coordinator::{
-    AntigravityAppPluginInstallResult, CodexAccountSidebarAction, CodexAccountSidebarPreview,
+    default_claude_portable_dir, AntigravityAppPluginInstallResult, AntigravityPortalApplyResult,
+    AntigravityPortalRemoveResult, AntigravityPortalRouteState, ClaudePortableCloneReport,
+    ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, CodexAccountSidebarAction,
+    CodexAccountSidebarPreview,
 };
 pub use diagnostics::{
     collect_diagnostics, export_diagnostics_json, scrub_diagnostics_text, DiagnosticReport,
