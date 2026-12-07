@@ -470,6 +470,7 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     await act(async () => auditTabBtn.click());
     expect(container.textContent).toContain("本地操作审计日志");
     expect(container.textContent).toContain("离线词库与 SHA-256 远程热更新");
+    expect(container.textContent.indexOf("离线词库与 SHA-256 远程热更新")).toBeLessThan(container.textContent.indexOf("本地操作审计日志"));
 
     const localizeTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("汉化与备份"));
     await act(async () => localizeTabBtn.click());
@@ -518,6 +519,7 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     await act(async () => vendorAuditTab.click());
     expect(container.textContent).toContain("本地操作审计日志");
     expect(container.textContent).toContain("离线词库与 SHA-256 远程热更新");
+    expect(container.textContent.indexOf("离线词库与 SHA-256 远程热更新")).toBeLessThan(container.textContent.indexOf("本地操作审计日志"));
 
     // Toggle theme to light and back, and switch back to sidebar layout
     const lightBtn = container.querySelector('[aria-label="切换浅色主题"]');

@@ -360,6 +360,7 @@ export function VendorWorkspace({
 
           {vendorTab === "audit" && (
             <>
+              <PackUpdaterCard privacyMode={privacyMode} actions={localization} />
               <AuditLogPanel
                 auditLogs={audit.auditLogs}
                 privacyMode={privacyMode}
@@ -367,7 +368,6 @@ export function VendorWorkspace({
                 onExportAuditLogs={audit.handleExportAuditLogs}
                 onCollectDiagnostics={audit.handleCollectDiagnostics}
               />
-              <PackUpdaterCard privacyMode={privacyMode} actions={localization} />
             </>
           )}
         </div>

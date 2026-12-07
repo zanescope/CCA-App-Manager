@@ -364,6 +364,7 @@ function Workbench() {
                 )}
                 {tab === "audit" && (
                   <>
+                    <PackUpdaterCard privacyMode={privacyMode} actions={localization} />
                     <AuditLogPanel
                       auditLogs={audit.auditLogs}
                       privacyMode={privacyMode}
@@ -371,7 +372,6 @@ function Workbench() {
                       onExportAuditLogs={audit.handleExportAuditLogs}
                       onCollectDiagnostics={audit.handleCollectDiagnostics}
                     />
-                    <PackUpdaterCard privacyMode={privacyMode} actions={localization} />
                   </>
                 )}
               </div>
