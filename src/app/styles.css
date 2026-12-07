@@ -512,26 +512,6 @@ body {
   min-width: 0;
 }
 
-.status-bar-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 2px 6px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.status-bar-link:hover {
-  background: var(--surface-alt);
-  color: var(--text);
-}
-
 /* -----------------------------------------------------------------------------
    Scrollable Workspace Canvas
    ----------------------------------------------------------------------------- */
@@ -677,7 +657,6 @@ body {
 .client-switcher-card:focus-visible,
 .utility-icon-btn:focus-visible,
 .status-icon-btn:focus-visible,
-.status-bar-link:focus-visible,
 .notice-dismiss:focus-visible,
 .seg button:focus-visible {
   outline: 2px solid var(--accent);
@@ -1384,30 +1363,6 @@ label.field {
     opacity: 1;
     transform: translateY(0);
   }
-}
-
-/* Modal / Pack Updater Drawer */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 50;
-  background: rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(2px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-}
-
-.modal-panel {
-  width: min(580px, 100%);
-  max-height: 85vh;
-  overflow-y: auto;
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-radius: 14px;
-  padding: 16px 18px;
-  box-shadow: var(--shadow-lg);
 }
 
 /* =============================================================================

@@ -1,6 +1,6 @@
-import { ActivityIcon, LayersIcon, PackageIcon, PlugIcon, SparklesIcon } from "../ui/Icons";
+import { ActivityIcon, FileTextIcon, LayersIcon, PackageIcon, PlugIcon, SparklesIcon } from "../ui/Icons";
 
-export type TabKey = "localize" | "install" | "connect" | "audit" | "portal";
+export type TabKey = "localize" | "install" | "connect" | "verify" | "audit" | "portal";
 
 interface WorkbenchNavigationProps {
   tab: TabKey;
@@ -49,12 +49,22 @@ export function WorkbenchNavigation({
       </button>
       <button
         type="button"
+        className={`tab ${tab === "verify" ? "active" : ""}`}
+        onClick={() => setTab("verify")}
+      >
+        <span className="tab-main">
+          <ActivityIcon size={15} />
+          <span>模型核验</span>
+        </span>
+      </button>
+      <button
+        type="button"
         className={`tab ${tab === "audit" ? "active" : ""}`}
         onClick={() => setTab("audit")}
       >
         <span className="tab-main">
-          <ActivityIcon size={15} />
-          <span>核验与日志</span>
+          <FileTextIcon size={15} />
+          <span>日志与词库</span>
         </span>
         {auditCount > 0 && <span className="nav-badge">{auditCount > 99 ? "99+" : auditCount}</span>}
       </button>

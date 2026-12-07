@@ -5,7 +5,7 @@ import { BusyButton, BusyProvider } from "../../src/shared/BusyButton";
 import { FlavorProvider } from "../../src/app/FlavorContext";
 import { WorkbenchHeader } from "../../src/app/WorkbenchHeader";
 import { OperationProgressBar } from "../../src/app/OperationProgressBar";
-import { LocalizationPage } from "../../src/features/localization/LocalizationPage";
+import { LocalizationPage, PackUpdaterCard } from "../../src/features/localization/LocalizationPage";
 import { useLocalization } from "../../src/features/localization/useLocalization";
 import { ClientPortalPage } from "../../src/features/connections/ClientPortalPage";
 import * as ipc from "../../src/shared/ipc";
@@ -312,7 +312,12 @@ test("ClientPortalPage offers zero-Node native MCP local deployment for Codex si
   expect(container.textContent).not.toContain("secret-user");
 });
 
-test("LocalizationPage keeps remote i18n pack updates strictly user-initiated and supports sync + clear", async () => {
+function PackUpdaterFixture({ privacyMode = true, onStatus, refreshAll }) {
+  const actions = useLocalization({ onStatus, refreshAll });
+  return <PackUpdaterCard privacyMode={privacyMode} actions={actions} />;
+}
+
+test("PackUpdaterCard keeps remote i18n pack updates strictly user-initiated and supports sync + clear", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
   const builtinSummaries = [
@@ -345,7 +350,7 @@ test("LocalizationPage keeps remote i18n pack updates strictly user-initiated an
   await act(async () => root.render(
     <BusyProvider>
       <FlavorProvider>
-        <SidebarSetupFixture privacyMode={true} onStatus={onStatus} refreshAll={refreshAll} />
+        <PackUpdaterFixture privacyMode={true} onStatus={onStatus} refreshAll={refreshAll} />
       </FlavorProvider>
     </BusyProvider>,
   ));
@@ -368,7 +373,7 @@ test("LocalizationPage keeps remote i18n pack updates strictly user-initiated an
   await act(async () => root.render(
     <BusyProvider>
       <FlavorProvider>
-        <SidebarSetupFixture privacyMode={false} onStatus={onStatus} refreshAll={refreshAll} />
+        <PackUpdaterFixture privacyMode={false} onStatus={onStatus} refreshAll={refreshAll} />
       </FlavorProvider>
     </BusyProvider>,
   ));
@@ -452,25 +457,43 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     expect(container.querySelectorAll(".note-box")).toHaveLength(0);
     expect(container.querySelector(".hint-callout").textContent).not.toContain("进程内入口");
 
-    // Layout, theme, and GitHub controls live in sidebar bottom (not topbar)
+    // Localization page no longer renders PackUpdaterCard; Verify and Audit+Packs are separate tabs
+    expect(container.querySelector('[aria-label="词库版本与 SHA-256 远程热更新"]')).toBeNull();
+    expect(container.querySelector(".tabs").children).toHaveLength(5);
+
+    const verifyTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("模型核验"));
+    await act(async () => verifyTabBtn.click());
+    expect(container.textContent).toContain("L0 接口连通性与模型列表核验");
+    expect(container.textContent).not.toContain("本地操作审计日志");
+
+    const auditTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("日志与词库"));
+    await act(async () => auditTabBtn.click());
+    expect(container.textContent).toContain("本地操作审计日志");
+    expect(container.textContent).toContain("离线词库与 SHA-256 远程热更新");
+
+    const localizeTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("汉化与备份"));
+    await act(async () => localizeTabBtn.click());
+
+    // Layout, theme, and GitHub controls live in sidebar bottom (not topbar), with clear user-facing labels
     const sidebarBottom = container.querySelector(".sidebar-bottom");
-    expect(container.querySelector('.topbar [aria-label="切换至三厂商顶栏布局"]')).toBeNull();
+    expect(container.querySelector('.topbar [aria-label="切换为顶栏布局"]')).toBeNull();
     expect(container.querySelector('.topbar [aria-label="切换浅色主题"]')).toBeNull();
     const githubBtn = sidebarBottom.querySelector('[aria-label="打开 GitHub 开源仓库"]');
     expect(githubBtn).toBeTruthy();
     await act(async () => githubBtn.click());
     expect(ipc.openRepositoryUrl).toHaveBeenCalledTimes(1);
 
-    // Switch to Scheme V (vendor-first topbar) from sidebar bottom
-    const toVendor = sidebarBottom.querySelector('[aria-label="切换至三厂商顶栏布局"]');
+    // Switch to topbar layout from sidebar bottom (no internal "方案 B/V" jargon)
+    const toVendor = sidebarBottom.querySelector('[aria-label="切换为顶栏布局"]');
     expect(toVendor).toBeTruthy();
+    expect(toVendor.getAttribute("title")).not.toMatch(/方案\s*[BV]/);
     await act(async () => toVendor.click());
     expect(container.querySelector(".app-shell").dataset.layout).toBe("vendor");
     expect(window.localStorage.getItem("cca.ui.layout")).toBe("vendor");
     expect(container.querySelector('[aria-label="三大客户端入口"]')).toBeTruthy();
     expect(container.querySelector("footer")).toBeNull();
 
-    // Navigate across vendor tabs (Claude -> Antigravity -> Gemini Verify jump)
+    // Navigate across vendor tabs (Claude -> Antigravity -> Gemini Verify jump -> Audit+Packs)
     const claudeTab = [...container.querySelectorAll(".vendor-tab")].find((b) => b.textContent === "Claude");
     await act(async () => claudeTab.click());
     expect(container.textContent).toContain("Claude Desktop / Code");
@@ -488,19 +511,22 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     const verifyInputs = [...container.querySelectorAll("input")];
     expect(verifyInputs.some((input) => input.value === "https://generativelanguage.googleapis.com")).toBe(true);
 
-    // Pack updater modal in Scheme V closes on Escape key
-    const packLink = [...container.querySelectorAll(".status-bar-link")].find((b) => b.textContent.includes("词库热更新"));
-    await act(async () => packLink.click());
-    expect(container.querySelector('[role="dialog"]')).toBeTruthy();
-    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
-    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    // Topbar layout shares the same "日志与词库" page and drops duplicate status-bar link
+    expect(container.querySelector(".status-bar-link")).toBeNull();
+    const vendorAuditTab = [...container.querySelectorAll(".tool-tab")].find((b) => b.textContent.includes("日志与词库"));
+    expect(vendorAuditTab).toBeTruthy();
+    await act(async () => vendorAuditTab.click());
+    expect(container.textContent).toContain("本地操作审计日志");
+    expect(container.textContent).toContain("离线词库与 SHA-256 远程热更新");
 
-    // Toggle theme to light and back, and switch back to Scheme B
+    // Toggle theme to light and back, and switch back to sidebar layout
     const lightBtn = container.querySelector('[aria-label="切换浅色主题"]');
     await act(async () => lightBtn.click());
     expect(document.documentElement.dataset.theme).toBe("light");
 
-    const toSidebar = container.querySelector('[aria-label="切换至左侧导航栏布局"]');
+    const toSidebar = container.querySelector('[aria-label="切换为侧栏布局"]');
+    expect(toSidebar).toBeTruthy();
+    expect(toSidebar.getAttribute("title")).not.toMatch(/方案\s*[BV]/);
     await act(async () => toSidebar.click());
     expect(container.querySelector(".app-shell").dataset.layout).toBe("sidebar");
     expect(window.localStorage.getItem("cca.ui.layout")).toBe("sidebar");

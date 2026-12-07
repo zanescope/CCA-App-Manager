@@ -265,7 +265,7 @@ test("community, missing policy and a failed read expose no portal entry or pack
   const read = Promise.withResolvers();
   ipc.getBuildFlavor.mockReturnValueOnce(read.promise);
   await render();
-  expect(element.querySelector(".tabs").children).toHaveLength(4);
+  expect(element.querySelector(".tabs").children).toHaveLength(5);
   expect(element.querySelector("footer")).toBeNull();
   await act(async () => read.reject(new Error(apiKey)));
   expect(element.textContent).not.toContain(apiKey);
@@ -273,7 +273,7 @@ test("community, missing policy and a failed read expose no portal entry or pack
   ipc.getBuildFlavor.mockResolvedValue({ ...locked, flavorId: "community", clientPortal: null,
     branding: { ...brand, appName: "CCA-App-Manager", supportLinks: [], logoDataUrl: null, footerText: "" } });
   await click("重新读取线路");
-  expect(element.querySelector(".tabs").children).toHaveLength(4);
+  expect(element.querySelector(".tabs").children).toHaveLength(5);
   expect(element.querySelector("footer")).toBeNull();
   expect(element.querySelector("#portal-client")).toBeNull();
   expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
@@ -612,7 +612,7 @@ test.each([
   if (!enabled.length) {
     expect(button(portal.displayName)).toBeUndefined();
     expect(button("保存入口安装包")).toBeUndefined();
-    expect(element.querySelector(".tabs").children).toHaveLength(4);
+    expect(element.querySelector(".tabs").children).toHaveLength(5);
   } else {
     await click(portal.displayName);
     expect([...element.querySelector("#portal-client").options].map(option => option.value)).toEqual(enabled);

@@ -66,8 +66,8 @@ export function UtilityIconBar({
         type="button"
         className={btnClass}
         onClick={onToggleLayout}
-        aria-label={layout === "sidebar" ? "切换至三厂商顶栏布局" : "切换至左侧导航栏布局"}
-        title={layout === "sidebar" ? "切换至轻量三厂商顶栏（方案 V）" : "切换至左侧栏聚焦模式（方案 B）"}
+        aria-label={layout === "sidebar" ? "切换为顶栏布局" : "切换为侧栏布局"}
+        title={layout === "sidebar" ? "切换为顶栏布局（按客户端切换）" : "切换为侧栏布局（按功能导航）"}
       >
         {layout === "sidebar" ? <LayoutTopbarIcon size={15} /> : <LayoutSidebarIcon size={15} />}
       </button>

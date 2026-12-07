@@ -7,7 +7,7 @@ import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import { InstallationPage } from "../features/lifecycle/InstallationPage";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
-import { LocalizationPage } from "../features/localization/LocalizationPage";
+import { LocalizationPage, PackUpdaterCard } from "../features/localization/LocalizationPage";
 import { VerificationPanel } from "../features/verification/VerificationPanel";
 import { parseStatusBanner } from "../shared/errorCopy";
 import { maskSensitive } from "../shared/privacy";
@@ -100,7 +100,8 @@ const PAGE_HEADINGS: Record<TabKey, [string, string]> = {
   localize: ["汉化与备份管理", "选择单个客户端聚焦查看路径、纯 ASAR 汉化、版本绑定备份与字节级还原"],
   install: ["安装与分级卸载", "受管应用 L1–L4 安全卸载与 Codex 便携版离线更新"],
   connect: ["接口配置与槽位切换", "官方订阅与第三方 API 无损互切，凭据仅写入系统钥匙串"],
-  audit: ["模型核验与本地审计", "L0–L3 协议与模型真伪核验，本地 SHA-256 操作留痕与脱敏诊断包"],
+  verify: ["模型与协议核验", "L0 接口连通性与 L1–L3 协议真伪、Token 计量与长上下文核验（不保存 API Key）"],
+  audit: ["操作日志与词库管理", "本地 SHA-256 操作留痕、脱敏诊断包与离线 / 远程词库热更新"],
   portal: ["客户端快捷入口", "构建期授权的快捷入口、只读账户余额查看与安全切线"],
 };
 
@@ -153,7 +154,7 @@ function Workbench() {
       connectionImport.dismiss(connectionImport.pending.id);
     }
     if (next !== "portal") setPortalEntry(null);
-    if (next === "audit") setVerificationVisited(true);
+    if (next === "verify") setVerificationVisited(true);
     setFocusCodexSetup(focusCodex);
     setTab(next);
   }
@@ -353,12 +354,16 @@ function Workbench() {
                   />
                 )}
                 {verificationVisited && (
-                  <div hidden={tab !== "audit"} style={{ display: tab === "audit" ? "flex" : "none", flexDirection: "column", gap: 14 }}>
+                  <div hidden={tab !== "verify"} style={{ display: tab === "verify" ? "flex" : "none", flexDirection: "column", gap: 14 }}>
                     <VerificationPanel
                       privacyMode={privacyMode}
                       verification={verification}
                       onAuditUpdated={() => { void audit.refreshAuditLogs(); }}
                     />
+                  </div>
+                )}
+                {tab === "audit" && (
+                  <>
                     <AuditLogPanel
                       auditLogs={audit.auditLogs}
                       privacyMode={privacyMode}
@@ -366,7 +371,8 @@ function Workbench() {
                       onExportAuditLogs={audit.handleExportAuditLogs}
                       onCollectDiagnostics={audit.handleCollectDiagnostics}
                     />
-                  </div>
+                    <PackUpdaterCard privacyMode={privacyMode} actions={localization} />
+                  </>
                 )}
               </div>
             </main>

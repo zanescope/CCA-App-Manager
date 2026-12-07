@@ -903,9 +903,6 @@ export function LocalizationPage({
         handleClaudePortableClone={handleClaudePortableClone}
         codexHeadingRef={codexHeading}
       />
-
-      {/* Offline Packs & Remote SHA-256 Hot Updater */}
-      <PackUpdaterCard privacyMode={privacyMode} actions={actions} />
     </div>
   );
 }

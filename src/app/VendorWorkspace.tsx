@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { ClientPortalPage } from "../features/connections/ClientPortalPage";
 import { ConnectionsPage } from "../features/connections/ConnectionsPage";
@@ -19,7 +19,6 @@ import {
   ActivityIcon,
   ArrowRightIcon,
   ChevronDownIcon,
-  DownloadIcon,
   FileTextIcon,
   PackageIcon,
 } from "../ui/Icons";
@@ -77,16 +76,6 @@ export function VendorWorkspace({
   const codexHeading = useRef<HTMLHeadingElement>(null);
   const [codexMaintOpen, setCodexMaintOpen] = useState(false);
   const [claudeMaintOpen, setClaudeMaintOpen] = useState(false);
-  const [packModalOpen, setPackModalOpen] = useState(false);
-
-  useEffect(() => {
-    if (!packModalOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPackModalOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [packModalOpen]);
 
   const detectedCount = [scan?.codex.detected, scan?.claude.detected, scan?.antigravity.detected].filter(Boolean).length;
   const codexManagedCount = lifecycle.managedInstalls.filter((r) => r.appId.toLowerCase().includes("codex")).length;
@@ -174,7 +163,7 @@ export function VendorWorkspace({
               onClick={() => onSelectVendorTab("audit")}
             >
               <FileTextIcon size={14} />
-              <span>审计</span>
+              <span>日志与词库</span>
               {audit.auditLogs.length > 0 && (
                 <span className="nav-badge">{audit.auditLogs.length > 99 ? "99+" : audit.auditLogs.length}</span>
               )}
@@ -392,14 +381,6 @@ export function VendorWorkspace({
           <span>· 已检测 {detectedCount}/3 端</span>
         </div>
         <div className="status-bar-group">
-          <button
-            type="button"
-            className="status-bar-link"
-            onClick={() => setPackModalOpen(true)}
-          >
-            <DownloadIcon size={12} />
-            <span>词库热更新</span>
-          </button>
           <UtilityIconBar
             layout={layout}
             onToggleLayout={onToggleLayout}
@@ -410,28 +391,6 @@ export function VendorWorkspace({
           {branding ? <WorkbenchFooter branding={branding} /> : <span>AGPL-3.0-only</span>}
         </div>
       </div>
-
-      {/* Quick Pack Updater Modal */}
-      {packModalOpen && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="词库热更新"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setPackModalOpen(false);
-          }}
-        >
-          <div className="modal-panel">
-            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPackModalOpen(false)}>
-                关闭 ×
-              </button>
-            </div>
-            <PackUpdaterCard privacyMode={privacyMode} actions={localization} defaultExpanded={true} />
-          </div>
-        </div>
-      )}
     </>
   );
 }
