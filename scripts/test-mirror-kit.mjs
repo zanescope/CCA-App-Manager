@@ -437,7 +437,8 @@ test("End-to-end probe -> dedupe -> catalog build -> S3 upload with SHA-256 skip
     }
 
     // S3 uploader uploads once, then skips identical immutable object via HEAD x-amz-meta-sha256
-    const localClaude = first.state.entries["claude-desktop:windows-x64"].localPath;
+    assert.equal(first.state.entries["claude-desktop:windows-x64"].localPath, undefined);
+    const localClaude = first.changed.find((item) => item.slotKey === "claude-desktop:windows-x64").localPath;
     const up1 = await uploadFileToS3({
       filePath: localClaude,
       objectKey: first.state.entries["claude-desktop:windows-x64"].objectKey,

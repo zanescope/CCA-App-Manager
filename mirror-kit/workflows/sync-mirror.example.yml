@@ -26,6 +26,11 @@ on:
         description: "Optional single app id to probe (leave empty for all)"
         required: false
         default: ""
+      rebuild_catalog:
+        description: "Force rebuild catalog.json & sync metadata even if binaries are unchanged"
+        type: boolean
+        required: false
+        default: false
   schedule:
     # Fallback schedule; for exact 15/30-min cadence deploy `worker/github-dispatcher.mjs`
     - cron: "*/30 * * * *"
@@ -62,7 +67,7 @@ jobs:
             --out-dir staging/downloads \
             $FILTER_ARGS > probe-result.json
           cat probe-result.json
-          CHANGED=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("probe-result.json","utf8")).changedCount)')
+          CHANGED=$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("probe-result.json","utf8")).changedCount)')
           echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
 
       - name: Publish changed installers to GitHub Releases (Track 1)
@@ -70,7 +75,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          node - <<'EOF'
+          node --input-type=module - <<'EOF'
           import fs from "node:fs";
           import { execFileSync } from "node:child_process";
 
@@ -112,7 +117,7 @@ jobs:
           EOF
 
       - name: Build canonical catalog.json and SHA256SUMS.txt
-        if: steps.probe.outputs.changed != '0' || !hashFiles('catalog/catalog.json')
+        if: steps.probe.outputs.changed != '0' || inputs.rebuild_catalog == true || hashFiles('catalog/catalog.json') == ''
         env:
           MIRROR_WORKER_BASE_URL: ${{ vars.MIRROR_WORKER_BASE_URL }}
           MIRROR_GITHUB_REPO: ${{ github.repository }}
@@ -125,7 +130,7 @@ jobs:
             --out-dir catalog
 
       - name: Sync binaries & catalog to Cloudflare R2 (Track 2 - Phase 1, $0 egress)
-        if: steps.probe.outputs.changed != '0' && vars.R2_ENDPOINT != '' && vars.R2_BUCKET != ''
+        if: (steps.probe.outputs.changed != '0' || inputs.rebuild_catalog == true) && vars.R2_ENDPOINT != '' && vars.R2_BUCKET != ''
         env:
           S3_ENDPOINT: ${{ vars.R2_ENDPOINT }}
           S3_BUCKET: ${{ vars.R2_BUCKET }}
@@ -135,7 +140,7 @@ jobs:
           S3_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           S3_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          node - <<'EOF'
+          node --input-type=module - <<'EOF'
           import fs from "node:fs";
           import { execFileSync } from "node:child_process";
 
@@ -165,7 +170,7 @@ jobs:
           S3_ACCESS_KEY_ID: ${{ secrets.CN_S3_ACCESS_KEY_ID }}
           S3_SECRET_ACCESS_KEY: ${{ secrets.CN_S3_SECRET_ACCESS_KEY }}
         run: |
-          node - <<'EOF'
+          node --input-type=module - <<'EOF'
           import fs from "node:fs";
           import { execFileSync } from "node:child_process";
 
@@ -182,12 +187,13 @@ jobs:
           EOF
 
       - name: Commit updated manifest state and catalog
-        if: steps.probe.outputs.changed != '0'
+        if: steps.probe.outputs.changed != '0' || inputs.rebuild_catalog == true || hashFiles('catalog/catalog.json') == ''
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state/manifest-state.json catalog/catalog.json catalog/SHA256SUMS.txt catalog/catalog.sha256
           if ! git diff --cached --quiet; then
             git commit -m "chore(mirror): sync catalog manifest"
+            git pull --rebase
             git push
           fi

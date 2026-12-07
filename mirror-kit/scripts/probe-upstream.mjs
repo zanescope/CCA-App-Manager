@@ -113,20 +113,26 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
     let current = validateUpstreamUrl(target.probeUrl, { allowLocalTest }).toString();
     let finalResp = null;
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+      // Initial redirect endpoints (such as Anthropic's latest/redirect) may reject HEAD with 405,
+      // while the resolved CDN asset URL should always be probed via HEAD to avoid downloading twice.
+      const method = hop === 0 ? target.probeMethod || "GET" : "HEAD";
       const resp = await fetchImpl(current, {
-        method: target.probeMethod || "HEAD",
+        method,
         redirect: "manual",
         headers: { "User-Agent": "cca-mirror-prober/1.0" },
       });
       if (resp.status >= 300 && resp.status < 400) {
         const location = resp.headers.get("location");
+        await resp.body?.cancel?.().catch(() => {});
         if (!location) throw new Error(`Redirect response ${resp.status} missing Location header.`);
         current = validateUpstreamUrl(new URL(location, current).toString(), { allowLocalTest }).toString();
         continue;
       }
       if (!resp.ok) {
+        await resp.body?.cancel?.().catch(() => {});
         throw new Error(`Upstream probe returned HTTP ${resp.status} for ${target.id}`);
       }
+      await resp.body?.cancel?.().catch(() => {});
       finalResp = resp;
       break;
     }
@@ -176,11 +182,11 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
   if (strategy === "json-feed") {
     const rawText = await fetchBoundedText(target.feedUrl, { fetchImpl, allowLocalTest });
     const json = JSON.parse(rawText);
-    const urlValue = getByDotPath(json, target.urlPath);
+    const urlValue = target.urlPath ? getByDotPath(json, target.urlPath) : target.staticUrl;
     const versionValue = getByDotPath(json, target.versionPath);
     const shaValue = target.sha256Path ? getByDotPath(json, target.sha256Path) : null;
     if (!urlValue || !versionValue) {
-      throw new Error(`JSON feed missing url (${target.urlPath}) or version (${target.versionPath}) for ${target.id}`);
+      throw new Error(`JSON feed missing url (${target.urlPath || "staticUrl"}) or version (${target.versionPath}) for ${target.id}`);
     }
     const validUrl = validateUpstreamUrl(String(urlValue), { allowLocalTest }).toString();
     return {
@@ -293,6 +299,7 @@ export async function runProbeCycle({
   outDir,
   dryRun = false,
   filterId = "",
+  filterPlatform = "",
   fetchImpl = globalThis.fetch,
   allowLocalTest = false,
 }) {
@@ -307,6 +314,9 @@ export async function runProbeCycle({
       continue;
     }
     if (filterId && target.id !== filterId) {
+      continue;
+    }
+    if (filterPlatform && target.platform !== filterPlatform) {
       continue;
     }
 
@@ -359,7 +369,7 @@ export async function runProbeCycle({
       );
     }
 
-    const record = {
+    const stateRecord = {
       id: target.id,
       kind: target.kind,
       platform: target.platform,
@@ -371,14 +381,13 @@ export async function runProbeCycle({
       objectKey,
       releaseTag,
       upstreamUrl: downloaded.finalUrl,
-      localPath,
       ...(candidate.releaseNotesUrl ? { releaseNotesUrl: candidate.releaseNotesUrl } : {}),
       ...(target.systemProductId ? { systemProductId: target.systemProductId } : {}),
       ...(target.binaryName ? { binaryName: target.binaryName } : {}),
       syncedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
     };
-    nextEntries[slotKey] = record;
-    changed.push({ slotKey, ...record });
+    nextEntries[slotKey] = stateRecord;
+    changed.push({ slotKey, ...stateRecord, localPath });
   }
 
   return {
@@ -394,13 +403,22 @@ export async function runProbeCycle({
 }
 
 function parseCliArgs(argv) {
-  const args = { config: "", state: "", outDir: "staging/downloads", dryRun: false, filter: "", allowLocalTest: false };
+  const args = {
+    config: "",
+    state: "",
+    outDir: "staging/downloads",
+    dryRun: false,
+    filter: "",
+    platform: "",
+    allowLocalTest: false,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === "--config") args.config = argv[++i];
     else if (token === "--state") args.state = argv[++i];
     else if (token === "--out-dir") args.outDir = argv[++i];
     else if (token === "--filter") args.filter = argv[++i];
+    else if (token === "--platform") args.platform = argv[++i];
     else if (token === "--dry-run") args.dryRun = true;
     else if (token === "--allow-local-test") args.allowLocalTest = true;
   }
@@ -411,7 +429,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const args = parseCliArgs(process.argv.slice(2));
   if (!args.config || !args.state) {
     console.error(
-      "Usage: node probe-upstream.mjs --config <upstream-sources.json> --state <state.json> [--out-dir <dir>] [--dry-run]",
+      "Usage: node probe-upstream.mjs --config <upstream-sources.json> --state <state.json> [--out-dir <dir>] [--platform <plat>] [--dry-run]",
     );
     process.exit(1);
   }
@@ -424,6 +442,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     outDir: path.resolve(args.outDir),
     dryRun: args.dryRun,
     filterId: args.filter,
+    filterPlatform: args.platform,
     allowLocalTest: args.allowLocalTest,
   });
   if (!args.dryRun && result.changed.length > 0) {

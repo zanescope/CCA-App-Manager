@@ -1,7 +1,7 @@
 import type { AllAppsScanReport, BuildFlavor } from "../../shared/ipc";
 
 export const DEFAULT_GITHUB_CATALOG_URL =
-  "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/catalog/catalog.json";
+  "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json";
 
 export const SUPPORTED_CATALOG_PLATFORMS = [
   "windows-x64",
