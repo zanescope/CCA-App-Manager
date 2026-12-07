@@ -233,7 +233,7 @@ test("Tab 1, ConfigHealthBanner, and AuditLogPanel enforce privacy masking and w
   );
   assert.equal(locSource.includes("handleLocalizeClaude"), true);
   assert.equal(locSource.includes("handleLocalizeAntigravity"), true);
-  assert.equal(locSource.includes("antigravityBrandMode"), true);
+  assert.equal(locSource.includes("品牌标题策略"), false);
 
   const bannerSource = fs.readFileSync(
     path.resolve("src/features/localization/ConfigHealthBanner.tsx"),

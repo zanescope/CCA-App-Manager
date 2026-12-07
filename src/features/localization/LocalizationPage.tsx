@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { BusyButton } from "../../shared/BusyButton";
-import { AllAppsScanReport, BrandTitleMode } from "../../shared/ipc";
+import { AllAppsScanReport } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { useFlavor } from "../../app/FlavorContext";
 import { ChevronDownIcon, CopyIcon, ShieldIcon } from "../../ui/Icons";
@@ -172,7 +172,10 @@ export function ClientExtensionsBlock({
   scan,
   privacyMode,
   actions,
-}: Pick<ClientLocalizationHeaderProps, "client" | "scan" | "privacyMode" | "actions">) {
+  marginTop,
+}: Pick<ClientLocalizationHeaderProps, "client" | "scan" | "privacyMode" | "actions"> & {
+  marginTop?: number;
+}) {
   const { flavor } = useFlavor();
   const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
   const [confirmClaudePortal, setConfirmClaudePortal] = useState<"install" | "remove" | null>(null);
@@ -187,8 +190,6 @@ export function ClientExtensionsBlock({
   }, [scan?.antigravity.asarPath]);
 
   const {
-    antigravityBrandMode,
-    setAntigravityBrandMode,
     handleApplyClaudeCodeStatusline,
     handleRemoveClaudeCodeStatusline,
     handleApplyClaudeInProcessPortal,
@@ -234,38 +235,11 @@ export function ClientExtensionsBlock({
       scan.antigravity.asarPath,
   );
 
-  const hasContent = isAg || hasCodexSidebar || hasClaudeStatusline || hasClaudePortal || hasAgPortal || notes.length > 0;
+  const hasContent = hasCodexSidebar || hasClaudeStatusline || hasClaudePortal || hasAgPortal || notes.length > 0;
   if (!hasContent) return null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      {isAg && (
-        <div className="extension-row">
-          <div>
-            <div style={{ fontWeight: 600, fontSize: 13 }}>品牌标题策略</div>
-            <div className="brand-sub">控制汉化后 Antigravity 左上角品牌标题展示方式</div>
-          </div>
-          <div className="seg" role="group" aria-label="品牌标题策略">
-            {(
-              [
-                ["english", "保持英文（默认）"],
-                ["hidden", "隐藏标题"],
-                ["translated", "显示中文"],
-              ] as Array<[BrandTitleMode, string]>
-            ).map(([mode, label]) => (
-              <button
-                key={mode}
-                type="button"
-                className={antigravityBrandMode === mode ? "active" : ""}
-                onClick={() => setAntigravityBrandMode(mode)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
+    <div style={{ display: "flex", flexDirection: "column", gap: 10, ...(marginTop ? { marginTop } : {}) }}>
       {hasCodexSidebar && scan?.codex.asarPath && (
         <CodexAccountSidebarSetup
           key={scan.codex.asarPath}
@@ -754,9 +728,13 @@ export function ClientLocalizationCard({
       )}
 
       {!headerOnly && (
-        <div style={{ marginTop: 12 }}>
-          <ClientExtensionsBlock client={client} scan={scan} privacyMode={privacyMode} actions={actions} />
-        </div>
+        <ClientExtensionsBlock
+          client={client}
+          scan={scan}
+          privacyMode={privacyMode}
+          actions={actions}
+          marginTop={12}
+        />
       )}
     </section>
   );

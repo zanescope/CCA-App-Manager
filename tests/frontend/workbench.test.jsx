@@ -455,7 +455,9 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
 
     const agTab = [...container.querySelectorAll(".vendor-tab")].find((b) => b.textContent === "Antigravity");
     await act(async () => agTab.click());
-    expect(container.textContent).toContain("外观策略与客户端增强");
+    expect(container.textContent).toContain("Antigravity Desktop");
+    expect(container.textContent).toContain("Gemini / Antigravity 协议与模型核验");
+    expect(container.textContent).not.toContain("品牌标题策略");
     const jumpBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("前往模型核验"));
     await act(async () => jumpBtn.click());
     expect(container.textContent).toContain("L0 接口连通性与模型列表核验");

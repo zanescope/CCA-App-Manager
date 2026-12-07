@@ -320,13 +320,8 @@ export function VendorWorkspace({
                 headerOnly={true}
               />
 
-              {/* Tier 2: Appearance Strategy, Native Bottom Bar / Gateway & Portal */}
-              <section className="card">
-                <div className="card-header">
-                  <h3 className="card-title">外观策略与客户端增强</h3>
-                </div>
-                <ClientExtensionsBlock client="antigravity" scan={scan} privacyMode={privacyMode} actions={localization} />
-              </section>
+              {/* Tier 2: Client Notes, Native Bottom Bar / Gateway & Branded Portal */}
+              <ClientExtensionsBlock client="antigravity" scan={scan} privacyMode={privacyMode} actions={localization} />
               {renderEmbeddedPortal("antigravity")}
 
               {/* Tier 3: Quick Companion Link to Gemini Verification */}

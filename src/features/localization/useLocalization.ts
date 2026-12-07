@@ -2,7 +2,6 @@ import { useState } from "react";
 import { formatFailureBanner } from "../../shared/errorCopy";
 import {
   AsarSummary,
-  BrandTitleMode,
   PackSummary,
   applyAntigravityInProcessPortal,
   applyClaudeCodeStatusline,
@@ -39,7 +38,6 @@ export function useLocalization({
   refreshAuditLogs,
 }: LocalizationDependencies) {
   const [asarPreview, setAsarPreview] = useState<AsarSummary | null>(null);
-  const [antigravityBrandMode, setAntigravityBrandMode] = useState<BrandTitleMode>("english");
   const [activePacks, setActivePacks] = useState<PackSummary[] | null>(null);
 
   async function handleInspectAsar(asarPath: string | null) {
@@ -105,7 +103,7 @@ export function useLocalization({
     if (!asarPath) return;
     try {
       const res = await localizeAntigravity(asarPath, {
-        brandTitleMode: antigravityBrandMode,
+        brandTitleMode: "english",
         clearCaches: true,
       });
       setStatusMessage(
@@ -313,8 +311,6 @@ export function useLocalization({
   return {
     asarPreview,
     activePacks,
-    antigravityBrandMode,
-    setAntigravityBrandMode,
     handleInspectAsar,
     handleBackup,
     handleRestore,
