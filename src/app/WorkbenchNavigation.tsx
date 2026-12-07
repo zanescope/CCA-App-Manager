@@ -56,7 +56,7 @@ export function WorkbenchNavigation({
           <ActivityIcon size={15} />
           <span>核验与日志</span>
         </span>
-        <span className="nav-badge">{auditCount}</span>
+        {auditCount > 0 && <span className="nav-badge">{auditCount > 99 ? "99+" : auditCount}</span>}
       </button>
       {portalLabel && (
         <button

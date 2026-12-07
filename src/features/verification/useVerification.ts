@@ -11,6 +11,12 @@ interface VerificationDependencies {
 
 export type VerificationProtocol = "openai" | "anthropic" | "gemini";
 
+export const DEFAULT_VERIFICATION_URLS: Record<VerificationProtocol, string> = {
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com",
+};
+
 /**
  * Comparison token for re-entered credentials. Clearing the input leaves no raw key in mounted state.
  */
@@ -32,7 +38,7 @@ export function useVerification({
   refreshAuditLogs,
 }: VerificationDependencies) {
   const [protocol, setProtocolRaw] = useState<VerificationProtocol>("openai");
-  const [baseUrl, setBaseUrlRaw] = useState("https://api.openai.com/v1");
+  const [baseUrl, setBaseUrlRaw] = useState(DEFAULT_VERIFICATION_URLS.openai);
   const [apiKey, setApiKeyRaw] = useState("");
   const [checking, setChecking] = useState(false);
   const [allowSameOriginRedirects, setAllowSameOriginRedirects] = useState(false);
@@ -68,6 +74,11 @@ export function useVerification({
 
   function setProtocol(next: VerificationProtocol) {
     if (next !== protocol) {
+      const trimmedUrl = baseUrl.trim();
+      if (trimmedUrl === "" || trimmedUrl === DEFAULT_VERIFICATION_URLS[protocol]) {
+        setBaseUrlRaw(DEFAULT_VERIFICATION_URLS[next]);
+        setAllowSameOriginRedirects(false);
+      }
       tracker.requestSeq += 1;
       tracker.activeKeyDigest = null;
       setVerifyReport(null);

@@ -34,6 +34,12 @@ const protocolNames: Record<ApiProtocol, string> = {
   gemini: "Gemini",
 };
 
+const modelPlaceholders: Record<ApiProtocol, string> = {
+  "open-ai": "例如：gpt-5.4 / gpt-5.3-codex",
+  anthropic: "例如：claude-sonnet-4-6 / claude-opus-4-6",
+  gemini: "例如：gemini-2.5-pro / gemini-2.5-flash",
+};
+
 const number = (value: number | null) => value === null ? "待核验" : value.toLocaleString("zh-CN");
 
 function details(detail: ProbeDetails) {
@@ -170,13 +176,19 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
         <span className="status-badge status-missing">已选 {selection.checks.length} 项</span>
       </div>
 
+      {privacyMode && (
+        <p className="brand-sub" style={{ marginBottom: 10 }}>
+          隐私模式已开启：关闭隐私模式后可编辑模型标识与基线地址。
+        </p>
+      )}
+
       <fieldset disabled={busy || blocked} className="clean-fieldset">
         <label className="field">
           模型标识
           <input
             value={privacyMode ? "***" : model}
             disabled={privacyMode}
-            placeholder="例如：claude-sonnet-4-5 / gpt-5.3-codex"
+            placeholder={modelPlaceholders[protocol]}
             onChange={e => edit(() => setModel(e.target.value))}
           />
         </label>
@@ -246,7 +258,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
           </div>
         )}
 
-        <div>
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
           <button
             type="button"
             className="btn"
@@ -255,6 +267,15 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
           >
             查看请求预算
           </button>
+          {(!selection.model || !selection.checks.length) && (
+            <span className="brand-sub">
+              {!selection.model && !selection.checks.length
+                ? "请先填写模型标识并至少勾选 1 项探针"
+                : !selection.model
+                  ? "请先填写模型标识"
+                  : "请至少勾选 1 项探针"}
+            </span>
+          )}
         </div>
       </fieldset>
 
@@ -280,6 +301,11 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
               确认预算并核验
             </button>
             <button type="button" className="btn" onClick={() => setQuote(null)}>取消预算</button>
+            {(!apiKey.trim() || (usesBaseline && !baselineApiKey.trim())) && (
+              <span className="brand-sub">
+                {!apiKey.trim() ? "请先在上方填写 API Key" : "请先填写基线 API Key"}
+              </span>
+            )}
           </div>
         </section>
       )}

@@ -3,7 +3,7 @@ import { BusyButton } from "../../shared/BusyButton";
 import { AllAppsScanReport } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { useFlavor } from "../../app/FlavorContext";
-import { ChevronDownIcon, CopyIcon, ShieldIcon } from "../../ui/Icons";
+import { CheckIcon, ChevronDownIcon, CopyIcon, ShieldIcon } from "../../ui/Icons";
 import { CodexAccountSidebarSetup } from "./CodexAccountSidebarSetup";
 import { LocalizationController } from "./useLocalization";
 
@@ -40,9 +40,24 @@ function firstDetectedClient(scan: AllAppsScanReport | null): ClientKey {
   return "codex";
 }
 
-function copyText(text: string) {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    void navigator.clipboard.writeText(text).catch(() => {});
+function needsPortableCopy(client: ClientKey, scan: AllAppsScanReport | null): boolean {
+  if (!scan) return false;
+  if (client === "codex") return Boolean(scan.codex.portableRecommended);
+  if (client === "claude") return scan.os === "windows" && scan.claude.installKind === "msix-store";
+  return false;
+}
+
+function isRedundantMsixNote(note: string): boolean {
+  return /(?:MSIX|AppX|WindowsApps).*(?:便携副本|副本模式)/i.test(note);
+}
+
+async function copyText(text: string): Promise<boolean> {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return false;
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -108,6 +123,11 @@ export function PackUpdaterCard({
           <div className="note-box" style={{ marginTop: 0 }}>
             仅在手动点击下方按钮时发起 HTTPS 请求；下载前强制校验清单 64 位 SHA-256 摘要，并逐包复核哈希与词库质检（占位符与受保护标识）后原子替换。
           </div>
+          {privacyMode && (
+            <p className="brand-sub" style={{ margin: 0 }}>
+              隐私模式已开启：关闭隐私模式后可填写远程词库清单地址并触发同步。
+            </p>
+          )}
           <div className="form-grid" style={{ marginBottom: 0 }}>
             <label className="field">
               清单 HTTPS 地址（manifest.json）：
@@ -202,11 +222,13 @@ export function ClientExtensionsBlock({
   const isClaude = client === "claude";
   const isAg = client === "antigravity";
 
-  const notes = isCodex
+  const rawNotes = isCodex
     ? (scan?.codex.notes ?? [])
     : isClaude
       ? (scan?.claude.notes ?? [])
       : (scan?.antigravity.notes ?? []);
+  const portableHintActive = needsPortableCopy(client, scan);
+  const notes = portableHintActive ? rawNotes.filter((n) => !isRedundantMsixNote(n)) : rawNotes;
 
   const hasCodexSidebar = Boolean(
     isCodex &&
@@ -395,7 +417,29 @@ export function ClientLocalizationCard({
   codexHeadingRef,
   headerOnly = false,
 }: ClientLocalizationHeaderProps) {
+  const { flavor } = useFlavor();
+  const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
   const [pathsOpen, setPathsOpen] = useState(false);
+  const [copiedField, setCopiedField] = useState<"root" | "asar" | null>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setPathsOpen(false);
+    setCopiedField(null);
+  }, [client]);
+
+  useEffect(() => () => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+  }, []);
+
+  async function handleCopyPath(field: "root" | "asar", value: string) {
+    if (privacyMode) return;
+    if (await copyText(value)) {
+      setCopiedField(field);
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopiedField(null), 1500);
+    }
+  }
 
   const {
     asarPreview,
@@ -457,7 +501,12 @@ export function ClientLocalizationCard({
     ? "校验中"
     : hasBackup
       ? "备份已就绪"
-      : "无可用备份";
+      : "暂无备份";
+  const showPortableHint = needsPortableCopy(client, scan);
+  const portableHintText =
+    isClaude && !isCommunityFlavor && flavor?.clientPortal?.clients?.claude
+      ? "微软商店（MSIX）目录受系统保护，建议先点击右上角「创建便携副本」后再执行汉化或安装进程内入口。"
+      : "微软商店（MSIX）目录受系统保护，建议先点击右上角「创建便携副本」再执行汉化。";
 
   return (
     <section className="card card-compact">
@@ -476,21 +525,24 @@ export function ClientLocalizationCard({
               >
                 {title}
               </h2>
-              <span className={`status-badge ${detected ? "status-ok" : "status-missing"}`}>
-                {detected ? `${formatInstallKind(installKind)}（${installKind}）` : "未检测到"}
+              <span
+                className={`status-badge ${detected ? "status-ok" : "status-missing"}`}
+                title={detected && installKind ? `安装形态：${installKind}` : undefined}
+              >
+                {detected ? formatInstallKind(installKind) : "未检测到"}
               </span>
             </div>
             <div className="client-hero-sub">
               {isCodex && (
                 <>
-                  <span>Codex CLI：{scan?.codex.cliDetected ? "已在 PATH 检测到" : "未检测到"}</span>
+                  <span>Codex CLI：{scan?.codex.cliDetected ? "已就绪" : "未检测到"}</span>
                   <span>·</span>
                   <span>{backupLabel}</span>
                 </>
               )}
               {isClaude && (
                 <>
-                  <span>Claude Code：{scan?.claude.cliDetected ? "已检测到" : "未检测到"}</span>
+                  <span>Claude Code：{scan?.claude.cliDetected ? "已就绪" : "未检测到"}</span>
                   <span>·</span>
                   <span>残留检查：{scan?.claude.hasStaleApiKeyHelper ? "发现 apiKeyHelper 残留" : "正常"}</span>
                   <span>·</span>
@@ -642,11 +694,11 @@ export function ClientLocalizationCard({
         </div>
       </div>
 
-      {/* Actionable MSIX hint when collapsed */}
-      {isCodex && scan?.codex.portableRecommended && !pathsOpen && (
-        <div className="hint-callout">
+      {/* Unified actionable MSIX portable-copy callout for both Codex and Claude */}
+      {showPortableHint && (
+        <div className="hint-callout" role="note">
           <ShieldIcon size={14} />
-          <span>微软商店（MSIX）目录受系统保护，建议先点击右上角「创建便携副本」再执行汉化。</span>
+          <span>{portableHintText}</span>
         </div>
       )}
 
@@ -663,11 +715,12 @@ export function ClientLocalizationCard({
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm btn-icon"
-                  title="复制安装路径"
-                  aria-label="复制安装路径"
-                  onClick={() => copyText(maskedRoot)}
+                  disabled={privacyMode}
+                  title={privacyMode ? "隐私模式下已禁用复制路径" : copiedField === "root" ? "已复制安装路径" : "复制安装路径"}
+                  aria-label={copiedField === "root" ? "已复制安装路径" : "复制安装路径"}
+                  onClick={() => { void handleCopyPath("root", installRoot); }}
                 >
-                  <CopyIcon size={13} />
+                  {copiedField === "root" ? <CheckIcon size={13} style={{ color: "var(--ok-text)" }} /> : <CopyIcon size={13} />}
                 </button>
               )}
             </div>
@@ -680,11 +733,12 @@ export function ClientLocalizationCard({
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm btn-icon"
-                  title="复制 ASAR 路径"
-                  aria-label="复制 ASAR 路径"
-                  onClick={() => copyText(maskedAsar)}
+                  disabled={privacyMode}
+                  title={privacyMode ? "隐私模式下已禁用复制路径" : copiedField === "asar" ? "已复制 ASAR 路径" : "复制 ASAR 路径"}
+                  aria-label={copiedField === "asar" ? "已复制 ASAR 路径" : "复制 ASAR 路径"}
+                  onClick={() => { void handleCopyPath("asar", asarPath); }}
                 >
-                  <CopyIcon size={13} />
+                  {copiedField === "asar" ? <CheckIcon size={13} style={{ color: "var(--ok-text)" }} /> : <CopyIcon size={13} />}
                 </button>
               )}
             </div>
@@ -780,7 +834,7 @@ export function LocalizationPage({
       detected: Boolean(scan?.codex.detected),
       kindLabel: scan?.codex.detected ? formatInstallKind(scan.codex.installKind) : "未检测到",
       subLeft: scan?.codex.cliDetected ? "CLI 已就绪" : "CLI 未检测",
-      subRight: scan?.backupCheckPending && scan.codex.detected ? "校验中" : scan?.codex.hasBackup ? "备份就绪" : "无备份",
+      subRight: scan?.backupCheckPending && scan.codex.detected ? "校验中" : scan?.codex.hasBackup ? "备份已就绪" : "暂无备份",
     },
     {
       id: "claude",
@@ -789,7 +843,7 @@ export function LocalizationPage({
       detected: Boolean(scan?.claude.detected),
       kindLabel: scan?.claude.detected ? formatInstallKind(scan.claude.installKind) : "未检测到",
       subLeft: scan?.claude.cliDetected ? "Code 已就绪" : "Code 未检测",
-      subRight: scan?.backupCheckPending && scan.claude.detected ? "校验中" : scan?.claude.hasBackup ? "备份就绪" : "无备份",
+      subRight: scan?.backupCheckPending && scan.claude.detected ? "校验中" : scan?.claude.hasBackup ? "备份已就绪" : "暂无备份",
     },
     {
       id: "antigravity",
@@ -798,7 +852,7 @@ export function LocalizationPage({
       detected: Boolean(scan?.antigravity.detected),
       kindLabel: scan?.antigravity.detected ? formatInstallKind(scan.antigravity.installKind) : "未检测到",
       subLeft: `缓存 ${scan?.antigravity.cacheDirsFound ?? 0} 处`,
-      subRight: scan?.backupCheckPending && scan.antigravity.detected ? "校验中" : scan?.antigravity.hasBackup ? "备份就绪" : "无备份",
+      subRight: scan?.backupCheckPending && scan.antigravity.detected ? "校验中" : scan?.antigravity.hasBackup ? "备份已就绪" : "暂无备份",
     },
   ];
 
@@ -840,6 +894,7 @@ export function LocalizationPage({
 
       {/* Focused Single-Client Detail Workspace */}
       <ClientLocalizationCard
+        key={focusedClient}
         client={focusedClient}
         scan={scan}
         privacyMode={privacyMode}

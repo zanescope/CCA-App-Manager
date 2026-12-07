@@ -153,6 +153,14 @@ export function CopyIcon(props: IconProps) {
   );
 }
 
+export function CheckIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <polyline points="20 6 9 17 4 12" />
+    </BaseIcon>
+  );
+}
+
 export function LayoutSidebarIcon(props: IconProps) {
   return (
     <BaseIcon {...props}>

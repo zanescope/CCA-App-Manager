@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { FlavorProvider, useFlavor } from "./FlavorContext";
 import { WorkbenchFooter } from "./WorkbenchFooter";
 import { availablePortalClients, ClientPortalPage } from "../features/connections/ClientPortalPage";
@@ -19,6 +19,63 @@ import { usePrivacyMode } from "./usePrivacyMode";
 import { UtilityIconBar, WorkbenchHeader } from "./WorkbenchHeader";
 import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
 import { VendorWorkspace, type VendorTabKey } from "./VendorWorkspace";
+
+interface ToastNotificationProps {
+  source: string;
+  message: string;
+  level: "error" | "warning" | "info";
+  privacyMode: boolean;
+  extraSecrets: string[];
+  onDismiss: (source: string, message: string) => void;
+}
+
+function ToastNotification({
+  source,
+  message,
+  level,
+  privacyMode,
+  extraSecrets,
+  onDismiss,
+}: ToastNotificationProps) {
+  const [hovered, setHovered] = useState(false);
+  const dismissRef = useRef(onDismiss);
+  dismissRef.current = onDismiss;
+
+  useEffect(() => {
+    if (level !== "info" || hovered) return;
+    const timer = setTimeout(() => dismissRef.current(source, message), 5000);
+    return () => clearTimeout(timer);
+  }, [level, hovered, source, message]);
+
+  const parsedBanner = parseStatusBanner(message);
+  return (
+    <div
+      className="banner toast-item"
+      data-level={level}
+      role={level === "error" ? "alert" : "status"}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+    >
+      <button
+        type="button"
+        className="notice-dismiss"
+        onClick={() => dismissRef.current(source, message)}
+        aria-label="关闭通知"
+      >
+        ×
+      </button>
+      <div>{maskSensitive(parsedBanner.primary, privacyMode, extraSecrets)}</div>
+      {parsedBanner.detail && (
+        <details style={{ marginTop: 6 }}>
+          <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
+          <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
+            {maskSensitive(parsedBanner.detail, privacyMode, extraSecrets)}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
 
 export default function App() {
   return <FlavorProvider><Workbench /></FlavorProvider>;
@@ -146,35 +203,17 @@ function Workbench() {
 
   const floatingToasts = notifications.length > 0 && (
     <div className="toast-stack" aria-label="系统通知">
-      {notifications.map(({ source, message, level }) => {
-        const parsedBanner = parseStatusBanner(message);
-        return (
-          <div
-            key={source}
-            className="banner toast-item"
-            data-level={level}
-            role={level === "error" ? "alert" : "status"}
-          >
-            <button
-              type="button"
-              className="notice-dismiss"
-              onClick={() => dismissNotice(source, message)}
-              aria-label="关闭通知"
-            >
-              ×
-            </button>
-            <div>{maskSensitive(parsedBanner.primary, privacyMode, extraSecrets)}</div>
-            {parsedBanner.detail && (
-              <details style={{ marginTop: 6 }}>
-                <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
-                <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
-                  {maskSensitive(parsedBanner.detail, privacyMode, extraSecrets)}
-                </div>
-              </details>
-            )}
-          </div>
-        );
-      })}
+      {notifications.map(({ source, message, level }) => (
+        <ToastNotification
+          key={`${source}:${message}`}
+          source={source}
+          message={message}
+          level={level}
+          privacyMode={privacyMode}
+          extraSecrets={extraSecrets}
+          onDismiss={dismissNotice}
+        />
+      ))}
     </div>
   );
 

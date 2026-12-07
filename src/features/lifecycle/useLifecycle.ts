@@ -23,6 +23,7 @@ import {
   applyUninstallPreviewResult,
   beginUninstallPreview,
   canExecuteUninstall,
+  clearUninstallPreview,
   createInitialUninstallState,
   setL4Confirmation,
 } from "./uninstallState";
@@ -256,6 +257,10 @@ export function useLifecycle({
     commitUninstallState(setL4Confirmation(uninstallStateRef.current, confirmed));
   }
 
+  function handleCloseUninstallPreview() {
+    commitUninstallState(clearUninstallPreview(uninstallStateRef.current));
+  }
+
   async function handleExecuteUninstall() {
     const current = uninstallStateRef.current;
     if (!canExecuteUninstall(current, busyAction) || !current.plan) return;
@@ -310,6 +315,7 @@ export function useLifecycle({
     handleClaudePortableClone,
     handleImportCodexArchive,
     handlePreviewUninstall,
+    handleCloseUninstallPreview,
     handleToggleL4Confirm,
     handleExecuteUninstall,
   };

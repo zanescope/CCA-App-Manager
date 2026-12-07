@@ -406,8 +406,8 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
-    codex: { detected: true, installKind: "msix-store", portableRecommended: true, installRoot: "C:/WindowsApps/Codex", asarPath: "C:/WindowsApps/Codex/app.asar", cliDetected: true, hasBackup: false, notes: [] },
-    claude: { detected: false, cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+    codex: { detected: true, installKind: "msix-store", portableRecommended: true, installRoot: "C:/WindowsApps/Codex", asarPath: "C:/WindowsApps/Codex/app.asar", cliDetected: true, hasBackup: false, notes: ["检测到微软商店 (MSIX) 版 Codex：WindowsApps 受系统保护，建议采用副本模式解包至用户目录再汉化。"] },
+    claude: { detected: true, installKind: "msix-store", installRoot: "C:/WindowsApps/Claude", appAsarPath: "C:/WindowsApps/Claude/app.asar", cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: ["检测到 MSIX / AppX 布局的 Claude Desktop，WindowsApps 受系统 ACL 保护，建议点击「创建便携副本」后再汉化或安装进程内入口。"] },
     antigravity: { detected: true, installKind: "windows-user", installRoot: "C:/Users/demo/Antigravity", asarPath: "C:/Users/demo/Antigravity/app.asar", cacheDirsFound: 2, hasBackup: true, notes: [] },
   });
   ipc.listManagedInstallations.mockResolvedValue([]);
@@ -433,6 +433,24 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     expect(container.querySelector(".sidebar .license-pill")).toBeNull();
     expect(container.querySelector(".sidebar .brand-sub")).toBeNull();
     expect(container.querySelector(".sidebar .brand-block")?.getAttribute("title")).toContain("AGPL-3.0-only");
+    // Zero-count audit badge is hidden
+    expect(container.querySelector(".sidebar .nav-badge")).toBeNull();
+
+    // Codex MSIX shows exactly ONE orange callout and deduplicates the redundant grey note-box
+    expect(container.querySelectorAll(".hint-callout")).toHaveLength(1);
+    expect(container.querySelectorAll(".note-box")).toHaveLength(0);
+    // Expanding path drawer keeps MSIX hint visible, and switching client collapses path drawer
+    const pathToggle = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("路径与 ASAR"));
+    await act(async () => pathToggle.click());
+    expect(container.querySelector(".path-drawer")).toBeTruthy();
+    expect(container.querySelectorAll(".hint-callout")).toHaveLength(1);
+    const claudeCard = container.querySelector('[data-client-switch="claude"]');
+    await act(async () => claudeCard.click());
+    expect(container.querySelector(".path-drawer")).toBeNull();
+    // Claude MSIX also shows the exact same single orange callout with zero duplicate note-box
+    expect(container.querySelectorAll(".hint-callout")).toHaveLength(1);
+    expect(container.querySelectorAll(".note-box")).toHaveLength(0);
+    expect(container.querySelector(".hint-callout").textContent).not.toContain("进程内入口");
 
     // Layout, theme, and GitHub controls live in sidebar bottom (not topbar)
     const sidebarBottom = container.querySelector(".sidebar-bottom");
@@ -466,6 +484,16 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     const jumpBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("前往模型核验"));
     await act(async () => jumpBtn.click());
     expect(container.textContent).toContain("L0 接口连通性与模型列表核验");
+    // Jumping from Antigravity switches protocol to gemini AND updates default Base URL automatically
+    const verifyInputs = [...container.querySelectorAll("input")];
+    expect(verifyInputs.some((input) => input.value === "https://generativelanguage.googleapis.com")).toBe(true);
+
+    // Pack updater modal in Scheme V closes on Escape key
+    const packLink = [...container.querySelectorAll(".status-bar-link")].find((b) => b.textContent.includes("词库热更新"));
+    await act(async () => packLink.click());
+    expect(container.querySelector('[role="dialog"]')).toBeTruthy();
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
 
     // Toggle theme to light and back, and switch back to Scheme B
     const lightBtn = container.querySelector('[aria-label="切换浅色主题"]');

@@ -103,14 +103,14 @@ export function GlobalToolbarActions({
     <div className="topbar-actions">
       <PrivacyToggleButton privacy={privacy} />
       <BusyButton
-        className="btn btn-primary"
+        className={`btn btn-primary ${compactScan ? "btn-scan-compact" : "btn-scan"}`}
         busyKey="manual-scan"
         onAction={onRescan}
         disabled={scanning}
         title="重新扫描本机三端安装与配置状态"
       >
         <RefreshIcon size={14} />
-        {scanning ? "正在扫描…" : compactScan ? "扫描" : "重新扫描本机"}
+        {scanning ? (compactScan ? "扫描中…" : "正在扫描…") : compactScan ? "扫描" : "重新扫描本机"}
       </BusyButton>
     </div>
   );

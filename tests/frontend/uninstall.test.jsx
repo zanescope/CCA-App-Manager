@@ -8,6 +8,7 @@ import {
   applyUninstallPreviewResult,
   beginUninstallPreview,
   canExecuteUninstall,
+  clearUninstallPreview,
   createInitialUninstallState,
   setL4Confirmation,
 } from "../../src/features/lifecycle/uninstallState.ts";
@@ -234,4 +235,17 @@ test("Tab 2 renders persisted interrupted L4 plan on fresh default preview and k
   assert.equal(htmlOnError.includes("清理 L3 缓存目录"), true);
   assert.equal(htmlOnError.includes("一并删除 L4 个人配置与聊天记录"), true);
   assert.match(htmlOnError, /<button[^>]*disabled=""[^>]*>确认执行卸载<\/button>/);
+
+  // Dismissing preview invalidates in-flight responses and clears selection
+  const inFlight = beginUninstallPreview(createInitialUninstallState(), "codex-a");
+  const dismissed = clearUninstallPreview(inFlight.state);
+  assert.equal(dismissed.selectedInstallId, null);
+  assert.equal(dismissed.loading, false);
+  const afterStaleResolve = applyUninstallPreviewResult(
+    dismissed,
+    inFlight.requestSeq,
+    makePlan("codex-a", "1.4.0"),
+  );
+  assert.equal(afterStaleResolve.plan, null);
+  assert.equal(afterStaleResolve.selectedInstallId, null);
 });

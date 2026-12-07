@@ -16,6 +16,22 @@ interface AuditLogPanelProps {
 const APP_FILTERS = ["all", "codex", "claude", "antigravity"] as const;
 type AppFilter = (typeof APP_FILTERS)[number];
 
+const APP_FILTER_LABELS: Record<AppFilter, string> = {
+  all: "全部",
+  codex: "Codex",
+  claude: "Claude",
+  antigravity: "Antigravity",
+};
+
+function formatAuditTime(timestamp: string): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    return timestamp.slice(11, 19) || timestamp;
+  }
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 export function AuditLogPanel({
   auditLogs,
   privacyMode,
@@ -50,7 +66,7 @@ export function AuditLogPanel({
                   className={filter === key ? "active" : ""}
                   onClick={() => setFilter(key)}
                 >
-                  {key === "all" ? "全部" : key}
+                  {APP_FILTER_LABELS[key]}
                 </button>
               ))}
             </div>
@@ -113,8 +129,8 @@ export function AuditLogPanel({
             </thead>
             <tbody>
               {visibleRows.map((rec, idx) => (
-                <tr key={idx}>
-                  <td className="mono">{rec.timestamp.slice(11, 19)}</td>
+                <tr key={`${rec.timestamp}-${rec.app}-${rec.action}-${idx}`}>
+                  <td className="mono" title={rec.timestamp}>{formatAuditTime(rec.timestamp)}</td>
                   <td>
                     <span className="status-badge status-missing">{rec.app}</span>
                   </td>

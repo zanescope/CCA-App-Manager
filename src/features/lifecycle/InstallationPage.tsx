@@ -40,6 +40,7 @@ export function ManagedUninstallSection({
     canConfirmUninstall,
     lastUninstallReport,
     handlePreviewUninstall,
+    handleCloseUninstallPreview,
     handleToggleL4Confirm,
     handleExecuteUninstall,
   } = lifecycle;
@@ -259,6 +260,16 @@ export function ManagedUninstallSection({
                   ? "继续完成上次卸载"
                   : "确认执行卸载"}
             </BusyButton>
+            {handleCloseUninstallPreview && (
+              <button
+                type="button"
+                className="btn"
+                disabled={busyAction}
+                onClick={() => handleCloseUninstallPreview()}
+              >
+                收起预览
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -311,6 +322,11 @@ export function CodexArchiveImportSection({
         </div>
       )}
 
+      {privacyMode && (
+        <p className="brand-sub" style={{ marginBottom: 10 }}>
+          隐私模式已开启：关闭隐私模式后可编辑压缩包路径与安装目录并导入。
+        </p>
+      )}
       <div className="form-grid">
         <div className="field">
           <label>本地 Codex 便携压缩包路径（.zip）</label>

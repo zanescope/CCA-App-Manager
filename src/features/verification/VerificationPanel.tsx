@@ -3,7 +3,7 @@ import { BusyButton } from "../../shared/BusyButton";
 import { AuthEvidence } from "../../shared/ipc";
 import { formatVerifyReportForDisplay } from "../../shared/privacy";
 import { ActivityIcon } from "../../ui/Icons";
-import { VerificationController, VerificationProtocol } from "./useVerification";
+import { DEFAULT_VERIFICATION_URLS, VerificationController, VerificationProtocol } from "./useVerification";
 import { DeepVerificationPanel } from "./DeepVerificationPanel";
 
 interface VerificationPanelProps {
@@ -45,6 +45,12 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
           </div>
         </div>
 
+        {privacyMode && (
+          <p className="brand-sub" style={{ marginBottom: 10 }}>
+            隐私模式已开启：关闭隐私模式后可编辑接口根地址。
+          </p>
+        )}
+
         <div className="form-grid">
           <div className="field">
             <label>协议类型</label>
@@ -64,7 +70,7 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
               value={privacyMode ? "https://***" : baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               disabled={privacyMode || deepBusy}
-              placeholder="https://api.openai.com/v1"
+              placeholder={DEFAULT_VERIFICATION_URLS[protocol]}
             />
           </div>
         </div>

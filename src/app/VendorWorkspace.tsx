@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { ClientPortalPage } from "../features/connections/ClientPortalPage";
 import { ConnectionsPage } from "../features/connections/ConnectionsPage";
@@ -78,6 +78,15 @@ export function VendorWorkspace({
   const [codexMaintOpen, setCodexMaintOpen] = useState(false);
   const [claudeMaintOpen, setClaudeMaintOpen] = useState(false);
   const [packModalOpen, setPackModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!packModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPackModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [packModalOpen]);
 
   const detectedCount = [scan?.codex.detected, scan?.claude.detected, scan?.antigravity.detected].filter(Boolean).length;
   const codexManagedCount = lifecycle.managedInstalls.filter((r) => r.appId.toLowerCase().includes("codex")).length;
@@ -166,7 +175,9 @@ export function VendorWorkspace({
             >
               <FileTextIcon size={14} />
               <span>审计</span>
-              <span className="nav-badge">{audit.auditLogs.length}</span>
+              {audit.auditLogs.length > 0 && (
+                <span className="nav-badge">{audit.auditLogs.length > 99 ? "99+" : audit.auditLogs.length}</span>
+              )}
             </button>
           </nav>
         </div>
@@ -402,7 +413,15 @@ export function VendorWorkspace({
 
       {/* Quick Pack Updater Modal */}
       {packModalOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="词库热更新">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="词库热更新"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPackModalOpen(false);
+          }}
+        >
           <div className="modal-panel">
             <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPackModalOpen(false)}>

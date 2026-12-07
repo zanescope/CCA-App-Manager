@@ -28,6 +28,21 @@ export function createInitialUninstallState(): UninstallPreviewState {
 }
 
 /**
+ * Dismiss the active uninstall preview while incrementing `activeRequestSeq` so any
+ * still in-flight preview response is cleanly discarded.
+ */
+export function clearUninstallPreview(prev: UninstallPreviewState): UninstallPreviewState {
+  return {
+    selectedInstallId: null,
+    selection: { ...DEFAULT_UNINSTALL_SELECTION },
+    plan: null,
+    previewError: null,
+    activeRequestSeq: prev.activeRequestSeq + 1,
+    loading: false,
+  };
+}
+
+/**
  * Start a preview request for `installId`.
  * - Switching to a different `installId` immediately clears any previous target's plan AND resets
  *   all tier toggles (including L4 selection and L4 second confirmation) to safe defaults.
