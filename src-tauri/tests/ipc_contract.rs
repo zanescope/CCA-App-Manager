@@ -84,6 +84,15 @@ const LEGACY: &[(&str, &str)] = &[
         "download_catalog_artifact",
         "catalog manifestSha256 appId version platform",
     ),
+    (
+        "fetch_catalog_manifest",
+        "manifestUrl expectedManifestSha256? mirrorPrefix?",
+    ),
+    (
+        "download_and_stage_catalog_artifact",
+        "catalog manifestSha256 appId version platform selectedSourceUrl? mirrorPrefix? exportToDownloads?",
+    ),
+    ("reveal_downloaded_artifact", "fileName expectedSha256"),
     ("evaluate_quit_policy", "forceQuit? confirmClose?"),
     ("plan_codex_portable_launch", "installRoot"),
     ("launch_codex_portable", "installRoot"),

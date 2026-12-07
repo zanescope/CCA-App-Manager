@@ -12,13 +12,13 @@ use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
     default_codex_portable_dir, ActiveOperationSnapshot, AntigravityAppPluginInstallResult,
     AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AuditRecord, BrandTitleMode,
-    ClaudePortableCloneReport, ClaudePortalApplyResult, ClaudePortalRemoveResult,
-    ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, ClearOverridePacksReport,
-    CodexAccountSidebarAction, CodexAccountSidebarPreview, CodexNativeMcpInstallReport,
-    CodexPortableCloneReport, CodexPortableLaunchSpec, ConfigHealthReport, IpcError,
-    ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome,
-    RemotePackSyncReport, TxJournal, UninstallExecutionReport, UninstallPlan, UninstallSelection,
-    CCA_STATUSLINE_MARKER,
+    CatalogDownloadResult, ClaudePortableCloneReport, ClaudePortalApplyResult,
+    ClaudePortalRemoveResult, ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult,
+    ClearOverridePacksReport, CodexAccountSidebarAction, CodexAccountSidebarPreview,
+    CodexNativeMcpInstallReport, CodexPortableCloneReport, CodexPortableLaunchSpec,
+    ConfigHealthReport, FetchedCatalogManifest, IpcError, ManagedInstallRecord, ModelsCheckReport,
+    PackLocale, QuitPolicy, RecoveryOutcome, RemotePackSyncReport, TxJournal,
+    UninstallExecutionReport, UninstallPlan, UninstallSelection, CCA_STATUSLINE_MARKER,
 };
 
 use crate::codex_sidebar::{installation_assets, installation_policy, CodexSidebarReviews};
@@ -519,6 +519,68 @@ pub async fn download_catalog_artifact(
         .download_catalog_artifact(&catalog, &manifest_sha256, &app_id, &version, &platform)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn fetch_catalog_manifest(
+    manifest_url: String,
+    expected_manifest_sha256: Option<String>,
+    mirror_prefix: Option<String>,
+    state: State<'_, AppState>,
+) -> IpcResult<FetchedCatalogManifest> {
+    state
+        .coordinator
+        .fetch_catalog_manifest(
+            &manifest_url,
+            expected_manifest_sha256.as_deref(),
+            mirror_prefix.as_deref(),
+        )
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn download_and_stage_catalog_artifact(
+    catalog: String,
+    manifest_sha256: String,
+    app_id: String,
+    version: String,
+    platform: String,
+    selected_source_url: Option<String>,
+    mirror_prefix: Option<String>,
+    export_to_downloads: Option<bool>,
+    state: State<'_, AppState>,
+    desktop: State<'_, PortalDesktop>,
+) -> IpcResult<CatalogDownloadResult> {
+    let downloads_dir = if export_to_downloads.unwrap_or(true) {
+        desktop.downloads_dir()
+    } else {
+        None
+    };
+    state
+        .coordinator
+        .download_and_stage_catalog_artifact(
+            &catalog,
+            &manifest_sha256,
+            &app_id,
+            &version,
+            &platform,
+            selected_source_url.as_deref(),
+            mirror_prefix.as_deref(),
+            downloads_dir,
+        )
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn reveal_downloaded_artifact(
+    file_name: String,
+    expected_sha256: String,
+    desktop: State<'_, PortalDesktop>,
+) -> IpcResult<()> {
+    desktop.reveal_in_downloads(&file_name, &expected_sha256)
 }
 
 #[tauri::command]

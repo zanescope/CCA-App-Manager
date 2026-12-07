@@ -31,6 +31,12 @@ struct Source {
     default_preset_id: Option<String>,
     #[serde(default)]
     presets: Vec<ConnectionPreset>,
+    #[serde(default)]
+    catalog_manifest_url: Option<String>,
+    #[serde(default)]
+    catalog_verify_sha256: Option<String>,
+    #[serde(default)]
+    mirror_base_urls: Vec<String>,
     branding: Option<presentation::BrandingSource>,
     client_portal: Option<presentation::PortalSource>,
     #[serde(flatten)]
@@ -86,6 +92,9 @@ pub fn compile(
             allowed_endpoint_hosts: Vec::new(),
             default_preset_id: None,
             presets: Vec::new(),
+            catalog_manifest_url: None,
+            catalog_verify_sha256: None,
+            mirror_base_urls: Vec::new(),
             branding: None,
             client_portal: None,
             other: BTreeMap::new(),
@@ -94,14 +103,31 @@ pub fn compile(
     if source.other.keys().any(|field| {
         !matches!(
             field.as_str(),
-            "mirrorBaseUrls"
-                | "catalogManifestUrl"
-                | "catalogVerifySha256"
-                | "remotePresetManifestUrl"
-                | "remotePresetVerifySha256"
+            "remotePresetManifestUrl" | "remotePresetVerifySha256"
         )
     }) {
         return Err("unexpected flavor field");
+    }
+    let catalog_manifest_url = match source.catalog_manifest_url {
+        Some(raw) => {
+            preset_host(&raw)?;
+            Some(raw)
+        }
+        None => None,
+    };
+    let catalog_verify_sha256 = match source.catalog_verify_sha256 {
+        Some(raw) => {
+            if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("catalogVerifySha256 must be a 64-character hex SHA-256 digest");
+            }
+            Some(raw.to_ascii_lowercase())
+        }
+        None => None,
+    };
+    let mut mirror_base_urls = Vec::with_capacity(source.mirror_base_urls.len());
+    for raw in source.mirror_base_urls {
+        preset_host(&raw)?;
+        mirror_base_urls.push(raw);
     }
     let mut flavor = BuildFlavor {
         schema_version: source.schema_version,
@@ -111,6 +137,9 @@ pub fn compile(
         allowed_endpoint_hosts: source.allowed_endpoint_hosts,
         default_preset_id: source.default_preset_id,
         presets: source.presets,
+        catalog_manifest_url,
+        catalog_verify_sha256,
+        mirror_base_urls,
         branding: Default::default(),
         client_portal: None,
     };

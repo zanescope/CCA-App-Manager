@@ -1243,6 +1243,112 @@ label.field {
   color: var(--danger-text);
 }
 
+/* Download Source Switcher & Installer Catalog */
+.catalog-source-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.catalog-source-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.catalog-source-select,
+.catalog-platform-select,
+.catalog-node-select {
+  height: 32px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0 10px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 120ms ease;
+}
+
+.catalog-source-select {
+  min-width: 176px;
+}
+
+.catalog-platform-select,
+.catalog-node-select {
+  height: 28px;
+  font-size: 12px;
+  padding: 0 8px;
+}
+
+.catalog-source-select:focus,
+.catalog-platform-select:focus,
+.catalog-node-select:focus {
+  border-color: var(--accent);
+}
+
+.catalog-source-select:disabled,
+.catalog-platform-select:disabled,
+.catalog-node-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.catalog-add-box {
+  padding: 13px 14px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.catalog-list-section {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.catalog-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.catalog-item-card {
+  padding: 11px 13px;
+  border-radius: 9px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.catalog-download-result {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--ok-bg);
+  border: 1px solid color-mix(in srgb, var(--ok) 32%, transparent);
+  font-size: 12px;
+}
+
 .table-wrap {
   width: 100%;
   overflow-x: auto;

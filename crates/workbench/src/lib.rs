@@ -63,6 +63,9 @@ pub use coordinator::{
 pub use diagnostics::{
     collect_diagnostics, export_diagnostics_json, scrub_diagnostics_text, DiagnosticReport,
 };
+pub use download::{
+    CatalogArtifactSummary, CatalogDownloadResult, CatalogSourceInfo, FetchedCatalogManifest,
+};
 pub use electron_state::{
     ConservativeDefaultSignatureVerifier, InstallTargetFiles, OfficialPublisherPin,
     PlatformSignatureVerifier,
@@ -70,9 +73,9 @@ pub use electron_state::{
 pub use error::{ErrorCode, IpcError, WorkbenchError};
 pub use i18n_pack::PackLocale;
 pub use installer::{
-    build_zip_from_files, DirPublishFault, DirPublishOutcome, ManagedInstallRecord,
-    ManifestProvenance, UninstallExecutionReport, UninstallFault, UninstallPlan,
-    UninstallSelection, UninstallTier, OWNED_FILES_MANIFEST_NAME,
+    build_zip_from_files, CatalogAppKind, DirPublishFault, DirPublishOutcome, InstallerKind,
+    ManagedInstallRecord, ManifestProvenance, UninstallExecutionReport, UninstallFault,
+    UninstallPlan, UninstallSelection, UninstallTier, OWNED_FILES_MANIFEST_NAME,
 };
 pub use operation_guard::{
     ActiveOperationSnapshot, CancelOutcome, OperationPhase, OperationProgress,
@@ -83,7 +86,8 @@ pub use privacy_mode::PrivacyMode;
 pub use probe_cooldown::PortalProbeCooldown;
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
 pub use tx_engine::{
-    next_tx_id, sha256_hex, AuditRecord, CrashPoint, RecoveryOutcome, SharedStateRoot, TxJournal,
+    file_sha256_hex, next_tx_id, sha256_hex, AuditRecord, CrashPoint, RecoveryOutcome,
+    SharedStateRoot, TxJournal,
 };
 pub use verifier::evidence::{VerificationEstimate, VerificationEvidence, VerificationSelection};
 pub use verifier::{probe_portal_account, ModelsCheckReport, PortalProbeKind, PortalProbeResult};

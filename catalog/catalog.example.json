@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "publishedAt": "2026-12-07T00:00:00Z",
+  "allowedRedirectHosts": [
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com"
+  ],
+  "apps": [
+    {
+      "id": "codex-desktop",
+      "kind": "desktop",
+      "platform": "windows-x64",
+      "version": "1.0.0-example",
+      "installerKind": "portable-zip",
+      "sizeBytes": 125829120,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sources": [
+        {
+          "kind": "official",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://example.invalid/codex/codex-desktop-windows-x64.zip"
+        },
+        {
+          "kind": "mirror",
+          "regionHint": "cn",
+          "priority": 2,
+          "url": "https://mirror.example.invalid/codex/codex-desktop-windows-x64.zip"
+        }
+      ]
+    },
+    {
+      "id": "claude-desktop",
+      "kind": "desktop",
+      "platform": "windows-x64",
+      "version": "1.0.0-example",
+      "installerKind": "native-installer",
+      "sizeBytes": 115343360,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "sources": [
+        {
+          "kind": "official",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://example.invalid/claude/Claude-Setup-x64.exe"
+        },
+        {
+          "kind": "mirror",
+          "regionHint": "cn",
+          "priority": 2,
+          "url": "https://mirror.example.invalid/claude/Claude-Setup-x64.exe"
+        }
+      ]
+    },
+    {
+      "id": "antigravity-desktop",
+      "kind": "desktop",
+      "platform": "windows-x64",
+      "version": "2.38.0-example",
+      "installerKind": "native-installer",
+      "sizeBytes": 188743680,
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "sources": [
+        {
+          "kind": "official",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://example.invalid/antigravity/Antigravity-Setup-x64.exe"
+        },
+        {
+          "kind": "mirror",
+          "regionHint": "cn",
+          "priority": 2,
+          "url": "https://mirror.example.invalid/antigravity/Antigravity-Setup-x64.exe"
+        }
+      ]
+    }
+  ]
+}

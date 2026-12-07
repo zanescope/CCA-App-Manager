@@ -42,11 +42,17 @@ export type BrandTitleMode = "english" | "hidden" | "translated";
 
 export type Branding = { appName: string, subtitle: string, badgeText: string, footerText: string, themeAccent: string | null, logoDataUrl: string | null, supportLinks: Array<SupportLink>, };
 
-export type BuildFlavor = { schemaVersion: number, flavorId: string, allowCustomEndpoints: boolean, alwaysAllowOfficialSubscription: boolean, allowedEndpointHosts: Array<string>, defaultPresetId: string | null, presets: Array<ConnectionPreset>, branding: Branding, clientPortal: ClientPortal | null, };
+export type BuildFlavor = { schemaVersion: number, flavorId: string, allowCustomEndpoints: boolean, alwaysAllowOfficialSubscription: boolean, allowedEndpointHosts: Array<string>, defaultPresetId: string | null, presets: Array<ConnectionPreset>, catalogManifestUrl?: string, catalogVerifySha256?: string, mirrorBaseUrls?: Array<string>, branding: Branding, clientPortal: ClientPortal | null, };
 
 export type CancelOutcome = "accepted" | "past-boundary" | "not-active";
 
 export type CatalogAppKind = "desktop" | "cli";
+
+export type CatalogArtifactSummary = { id: string, kind: CatalogAppKind, platform: string, version: string, installerKind: InstallerKind, sizeBytes: number, sha256: string, releaseNotesUrl: string | null, binaryName: string | null, sources: Array<CatalogSourceInfo>, };
+
+export type CatalogDownloadResult = { appId: string, version: string, platform: string, installerKind: InstallerKind, verifiedPath: string, exportedPath: string | null, fileName: string, sourceUrl: string, sizeBytes: number, sha256: string, resumedFromBytes: number, };
+
+export type CatalogSourceInfo = { kind: string, regionHint: string | null, priority: number, host: string, url: string, };
 
 export type ClaudeAppOAuth = { clientId: string, scope?: string, authorizationServer?: Array<string>, };
 
@@ -117,6 +123,8 @@ export type ContextLength = "standard" | "long" | "extended";
 export type DirPublishOutcome = { txId: string, installId: string, destRoot: string, version: string, artifactSha256: string, newFingerprint: string, recoveredFromInterruptedPublish: boolean, rolledBackToPrevious: boolean, preservedUserFilesDir?: string, };
 
 export type ErrorCode = "process_running" | "operation_busy" | "install_id_conflict" | "l4_confirmation_required" | "manual_review_required" | "signature_failed" | "integrity_mismatch" | "unsafe_path" | "permission" | "timeout" | "network" | "precondition_failed" | "operation_cancelled" | "unknown";
+
+export type FetchedCatalogManifest = { manifestSource: string, publishedAt: string, manifestSha256: string, pinned: boolean, rawCatalog: string, apps: Array<CatalogArtifactSummary>, };
 
 export type FieldChange = { file: string, field: string, };
 
@@ -284,12 +292,14 @@ export interface IpcCommands {
   discard_connection_import: { args: { importId: string }; result: boolean };
   discard_connection_preview: { args: { confirmation: string }; result: boolean };
   discover_pending_transactions: { args: { installRoot: string }; result: Array<TxJournal> };
+  download_and_stage_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string; selectedSourceUrl?: string | null; mirrorPrefix?: string | null; exportToDownloads?: boolean | null }; result: CatalogDownloadResult };
   download_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string }; result: string };
   estimate_model_verification: { args: { selection: VerificationSelection }; result: VerificationEstimate };
   evaluate_quit_policy: { args: { forceQuit?: boolean | null; confirmClose?: boolean | null }; result: QuitPolicy };
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
   export_client_portal_package: { args: { client: PortalClient; presentation?: PortalPresentation | null }; result: string };
+  fetch_catalog_manifest: { args: { manifestUrl: string; expectedManifestSha256?: string | null; mirrorPrefix?: string | null }; result: FetchedCatalogManifest };
   get_active_pack_summaries: { args: Record<string, never>; result: Array<PackSummary> };
   get_audit_logs: { args: { privacyMode?: boolean | null }; result: Array<AuditRecord> };
   get_build_flavor: { args: Record<string, never>; result: BuildFlavor };
@@ -329,6 +339,7 @@ export interface IpcCommands {
   restore_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
   restore_claude_localization: { args: { asarPath: string }; result: TxJournal };
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
+  reveal_downloaded_artifact: { args: { fileName: string; expectedSha256: string }; result: null };
   run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string }; result: VerificationEvidence };
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };

@@ -1,18 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AllAppsScanReport,
+  CatalogDownloadResult,
   CodexArchiveInstallResult,
   ConfigHealthReport,
+  FetchedCatalogManifest,
   ManagedInstallRecord,
   UninstallExecutionReport,
   UninstallSelection,
+  downloadAndStageCatalogArtifact,
   executeUninstallPlan,
+  fetchCatalogManifest,
   getConfigHealth,
   importLocalCodexArchive,
   listManagedInstallations,
   prepareClaudePortableCopy,
   prepareCodexPortableCopy,
   previewUninstallPlan,
+  revealDownloadedArtifact,
   scanAllApps,
 } from "../../shared/ipc";
 import { formatFailureBanner, serializeErrorForBanner } from "../../shared/errorCopy";
@@ -128,6 +133,8 @@ export function useLifecycle({
   );
   const uninstallStateRef = useRef<UninstallPreviewState>(uninstallState);
   const [lastUninstallReport, setLastUninstallReport] = useState<UninstallExecutionReport | null>(null);
+  const [fetchedCatalog, setFetchedCatalog] = useState<FetchedCatalogManifest | null>(null);
+  const [downloadedArtifacts, setDownloadedArtifacts] = useState<Record<string, CatalogDownloadResult>>({});
 
   function commitUninstallState(next: UninstallPreviewState) {
     uninstallStateRef.current = next;
@@ -209,17 +216,19 @@ export function useLifecycle({
     }
   }
 
-  async function handleImportCodexArchive() {
-    if (!archivePath.trim()) {
+  async function handleImportCodexArchive(override?: { archivePath: string; expectedSha256?: string }) {
+    const effectivePath = (override?.archivePath ?? archivePath).trim();
+    const effectiveSha = (override?.expectedSha256 ?? expectedSha256).trim();
+    if (!effectivePath) {
       setStatusMessage("请先填写本地 Codex 便携压缩包（.zip）路径。");
       return;
     }
     setBusyAction(true);
     try {
       const res = await importLocalCodexArchive({
-        archivePath: archivePath.trim(),
+        archivePath: effectivePath,
         destRoot: destRoot.trim() || undefined,
-        expectedSha256: expectedSha256.trim() || undefined,
+        expectedSha256: effectiveSha || undefined,
         autoRelocalize,
         acceptUnverifiedUpgrade,
       });
@@ -232,6 +241,58 @@ export function useLifecycle({
       setStatusMessage(formatFailureBanner("导入并安装 Codex 便携包失败", err));
     } finally {
       setBusyAction(false);
+    }
+  }
+
+  async function handleFetchCatalogManifest(
+    manifestUrl: string,
+    options?: { expectedManifestSha256?: string | null; mirrorPrefix?: string | null },
+  ) {
+    try {
+      const manifest = await fetchCatalogManifest(manifestUrl, options);
+      setFetchedCatalog(manifest);
+      setStatusMessage(
+        `已拉取软件清单（共 ${manifest.apps.length} 项，${manifest.pinned ? "已通过 SHA-256 钉扎校验" : "下载安装包时仍强制校验 SHA-256"}）。`,
+      );
+      await refreshAuditLogs(() => true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("拉取软件清单失败", err));
+    }
+  }
+
+  async function handleDownloadCatalogArtifact(params: {
+    catalog: string;
+    manifestSha256: string;
+    appId: string;
+    version: string;
+    platform: string;
+    selectedSourceUrl?: string | null;
+    mirrorPrefix?: string | null;
+  }) {
+    setBusyAction(true);
+    try {
+      const result = await downloadAndStageCatalogArtifact({
+        ...params,
+        exportToDownloads: true,
+      });
+      const key = `${result.appId}:${result.version}:${result.platform}`;
+      setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
+      setStatusMessage(
+        `已下载并校验 ${result.appId} ${result.version}（SHA-256 校验通过，已保存为 ${result.fileName}）。`,
+      );
+      await refreshAuditLogs(() => true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("下载安装包失败", err));
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleRevealDownloadedArtifact(fileName: string, expectedSha256: string) {
+    try {
+      await revealDownloadedArtifact(fileName, expectedSha256);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("打开下载目录失败", err));
     }
   }
 
@@ -310,10 +371,15 @@ export function useLifecycle({
     uninstallPreviewLoading: uninstallState.loading,
     canConfirmUninstall: canExecuteUninstall(uninstallState, busyAction),
     lastUninstallReport,
+    fetchedCatalog,
+    downloadedArtifacts,
     refreshAll,
     handleCodexPortableClone,
     handleClaudePortableClone,
     handleImportCodexArchive,
+    handleFetchCatalogManifest,
+    handleDownloadCatalogArtifact,
+    handleRevealDownloadedArtifact,
     handlePreviewUninstall,
     handleCloseUninstallPreview,
     handleToggleL4Confirm,

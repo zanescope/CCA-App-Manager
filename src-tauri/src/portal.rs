@@ -246,6 +246,98 @@ impl PortalDesktop {
         (self.open)(url)
             .map_err(|_| WorkbenchError::precondition("系统浏览器未能打开该链接。").into())
     }
+
+    pub(crate) fn downloads_dir(&self) -> Option<&std::path::Path> {
+        self.downloads.as_deref()
+    }
+
+    pub(crate) fn reveal_in_downloads(
+        &self,
+        file_name: &str,
+        expected_sha256: &str,
+    ) -> Result<(), IpcError> {
+        if file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains(['/', '\\', ':', '\0'])
+            || !file_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(WorkbenchError::precondition("无效的下载文件名。").into());
+        }
+        let expected = expected_sha256.trim().to_ascii_lowercase();
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(WorkbenchError::precondition("无效的安装包 SHA-256 摘要。").into());
+        }
+        let dir = self
+            .downloads
+            .as_deref()
+            .ok_or_else(|| WorkbenchError::precondition("无法定位系统下载目录。"))?;
+        let target = dir.join(file_name);
+        let meta = std::fs::symlink_metadata(&target).map_err(|_| {
+            WorkbenchError::precondition("在下载目录中未找到该安装包文件（可能已被移动或删除）。")
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(WorkbenchError::precondition("拒绝打开符号链接或非普通文件。").into());
+        }
+        let actual = workbench::file_sha256_hex(&target)
+            .map_err(|_| WorkbenchError::precondition("无法校验下载文件完整性。"))?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(WorkbenchError::precondition(
+                "下载目录中的文件摘要与已校验结果不一致，已拒绝打开。",
+            )
+            .into());
+        }
+        system_reveal_file(&target, dir).map_err(|_| {
+            WorkbenchError::precondition("未能打开系统文件管理器定位该安装包。").into()
+        })
+    }
+}
+
+#[cfg(windows)]
+fn system_reveal_file(file: &std::path::Path, _dir: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut arg = std::ffi::OsString::from("/select,");
+    arg.push(file.as_os_str());
+    Command::new("explorer.exe")
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(target_os = "macos")]
+fn system_reveal_file(file: &std::path::Path, _dir: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let status = Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("reveal failed"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn system_reveal_file(_file: &std::path::Path, dir: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let status = Command::new("/usr/bin/xdg-open")
+        .arg(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("reveal failed"));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -1,0 +1,511 @@
+import { useEffect, useMemo, useState } from "react";
+import { useFlavor } from "../../app/FlavorContext";
+import { BusyButton } from "../../shared/BusyButton";
+import type { CatalogArtifactSummary, InstallerKind } from "../../shared/ipc";
+import { DownloadIcon } from "../../ui/Icons";
+import {
+  SUPPORTED_CATALOG_PLATFORMS,
+  buildDefaultDownloadSources,
+  detectCurrentPlatform,
+  extractUrlHost,
+  loadCustomDownloadSources,
+  loadSelectedDownloadSourceId,
+  saveCustomDownloadSources,
+  saveSelectedDownloadSourceId,
+  validateCustomSourceInput,
+  type CatalogPlatform,
+  type DownloadSourceProfile,
+} from "./catalogSources";
+import type { LifecycleController } from "./useLifecycle";
+
+interface InstallerCatalogSectionProps {
+  privacyMode: boolean;
+  lifecycle: LifecycleController;
+  filterAppId?: string;
+  embedded?: boolean;
+}
+
+const INSTALLER_KIND_LABELS: Record<InstallerKind, string> = {
+  "portable-zip": "便携压缩包",
+  "native-installer": "官方安装程序",
+  "cli-binary": "独立 CLI",
+};
+
+const APP_DISPLAY_NAMES: Record<string, string> = {
+  "codex-desktop": "Codex Desktop",
+  codex: "Codex Desktop",
+  "codex-cli": "Codex CLI",
+  "claude-desktop": "Claude Desktop",
+  claude: "Claude Desktop",
+  "claude-code": "Claude Code",
+  "antigravity-desktop": "Antigravity Desktop",
+  antigravity: "Antigravity Desktop",
+};
+
+const PLATFORM_LABELS: Record<CatalogPlatform, string> = {
+  "windows-x64": "Windows x64",
+  "macos-arm64": "macOS Apple Silicon",
+  "macos-x64": "macOS Intel",
+  "linux-x64": "Linux x64",
+};
+
+function formatAppName(id: string): string {
+  return APP_DISPLAY_NAMES[id.toLowerCase()] ?? id;
+}
+
+function appGlyph(id: string): { glyph: string; tone: "codex" | "claude" | "antigravity" } {
+  const lower = id.toLowerCase();
+  if (lower.includes("claude")) return { glyph: "CL", tone: "claude" };
+  if (lower.includes("antigravity")) return { glyph: "AG", tone: "antigravity" };
+  return { glyph: "CX", tone: "codex" };
+}
+
+function appSortRank(id: string): number {
+  const lower = id.toLowerCase();
+  if (lower.includes("codex")) return lower.includes("cli") ? 1 : 0;
+  if (lower.includes("claude")) return lower.includes("code") ? 3 : 2;
+  if (lower.includes("antigravity")) return 4;
+  return 5;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function InstallerCatalogSection({
+  privacyMode,
+  lifecycle,
+  filterAppId,
+  embedded = false,
+}: InstallerCatalogSectionProps) {
+  const { flavor } = useFlavor();
+  const {
+    scan,
+    busyAction,
+    fetchedCatalog,
+    downloadedArtifacts,
+    handleFetchCatalogManifest,
+    handleDownloadCatalogArtifact,
+    handleRevealDownloadedArtifact,
+    handleImportCodexArchive,
+  } = lifecycle;
+
+  const defaultSources = useMemo(() => buildDefaultDownloadSources(flavor), [flavor]);
+  const [customSources, setCustomSources] = useState<DownloadSourceProfile[]>(() => loadCustomDownloadSources());
+  const allSources = useMemo(() => [...defaultSources, ...customSources], [defaultSources, customSources]);
+
+  const [selectedSourceId, setSelectedSourceId] = useState<string>(
+    () => loadSelectedDownloadSourceId() ?? defaultSources[0]?.id ?? "github-official",
+  );
+  const activeSource = useMemo(
+    () => allSources.find((src) => src.id === selectedSourceId) ?? allSources[0],
+    [allSources, selectedSourceId],
+  );
+
+  const detectedPlatform = detectCurrentPlatform(scan);
+  const [selectedPlatform, setSelectedPlatform] = useState<CatalogPlatform>(detectedPlatform);
+  const [userChangedPlatform, setUserChangedPlatform] = useState(false);
+
+  useEffect(() => {
+    if (!userChangedPlatform) {
+      setSelectedPlatform(detectedPlatform);
+    }
+  }, [detectedPlatform, userChangedPlatform]);
+
+  const [addingCustom, setAddingCustom] = useState(false);
+  const [customMode, setCustomMode] = useState<"mirror-proxy" | "custom-manifest">("mirror-proxy");
+  const [customLabel, setCustomLabel] = useState("");
+  const [customUrl, setCustomUrl] = useState("");
+  const [customSha, setCustomSha] = useState("");
+  const [customError, setCustomError] = useState<string | null>(null);
+  const [selectedEntrySources, setSelectedEntrySources] = useState<Record<string, string>>({});
+
+  function handleSelectSource(id: string) {
+    setSelectedSourceId(id);
+    saveSelectedDownloadSourceId(id);
+  }
+
+  function handleSaveCustomSource() {
+    const base = defaultSources[0];
+    const result = validateCustomSourceInput({
+      label: customLabel,
+      mode: customMode,
+      url: customUrl,
+      sha256: customSha,
+      baseManifestUrl: base.manifestUrl,
+      baseManifestSha256: base.expectedManifestSha256,
+    });
+    if (!result.ok) {
+      setCustomError(result.error);
+      return;
+    }
+    const next = [...customSources, result.profile];
+    setCustomSources(next);
+    saveCustomDownloadSources(next);
+    handleSelectSource(result.profile.id);
+    setAddingCustom(false);
+    setCustomLabel("");
+    setCustomUrl("");
+    setCustomSha("");
+    setCustomError(null);
+  }
+
+  function handleRemoveActiveCustomSource() {
+    if (!activeSource || activeSource.kind !== "custom") return;
+    const next = customSources.filter((item) => item.id !== activeSource.id);
+    setCustomSources(next);
+    saveCustomDownloadSources(next);
+    const fallbackId = defaultSources[0]?.id ?? "github-official";
+    handleSelectSource(fallbackId);
+  }
+
+  const visibleApps = useMemo<CatalogArtifactSummary[]>(() => {
+    if (!fetchedCatalog) return [];
+    return fetchedCatalog.apps
+      .filter((app) => app.platform === selectedPlatform)
+      .filter((app) => !filterAppId || app.id.toLowerCase().includes(filterAppId.toLowerCase()))
+      .sort((a, b) => appSortRank(a.id) - appSortRank(b.id) || a.id.localeCompare(b.id));
+  }, [fetchedCatalog, selectedPlatform, filterAppId]);
+
+  function resolveEntrySourceUrl(app: CatalogArtifactSummary): string | null {
+    const key = `${app.id}:${app.version}:${app.platform}`;
+    const chosen = selectedEntrySources[key];
+    if (chosen && app.sources.some((src) => src.url === chosen)) {
+      return chosen;
+    }
+    const ordered = [...app.sources].sort((a, b) => a.priority - b.priority);
+    return ordered[0]?.url ?? null;
+  }
+
+  const content = (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* Top Download Source Selector Bar (matching user's switch-source reference) */}
+      <div className="catalog-source-bar">
+        <div style={{ minWidth: 0, flex: "1 1 320px" }}>
+          <h2 className="card-title">切换下载源</h2>
+          <p className="brand-sub" style={{ marginTop: 3 }}>
+            检测和下载仅使用所选来源；失败或超时不会自动切换，请手动选择其他来源重试。镜像代理由第三方提供。
+          </p>
+        </div>
+        <div className="catalog-source-controls">
+          <select
+            aria-label="选择下载源"
+            className="catalog-source-select"
+            value={activeSource?.id ?? ""}
+            disabled={privacyMode || busyAction}
+            onChange={(e) => handleSelectSource(e.target.value)}
+          >
+            {allSources.map((src) => (
+              <option key={src.id} value={src.id}>
+                {privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={privacyMode || busyAction}
+            onClick={() => {
+              setAddingCustom((prev) => !prev);
+              setCustomError(null);
+            }}
+          >
+            {addingCustom ? "收起表单" : "添加自定义源"}
+          </button>
+          {activeSource?.kind === "custom" && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={privacyMode || busyAction}
+              onClick={handleRemoveActiveCustomSource}
+            >
+              删除此源
+            </button>
+          )}
+        </div>
+      </div>
+
+      {privacyMode && (
+        <p className="brand-sub" style={{ margin: 0 }}>
+          隐私模式已开启：关闭隐私模式后可切换自定义源、拉取清单并下载安装包。
+        </p>
+      )}
+
+      {/* Inline Add Custom Source Form */}
+      {addingCustom && !privacyMode && (
+        <div className="catalog-add-box" role="region" aria-label="添加自定义下载源">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <strong style={{ fontSize: 13 }}>添加自定义下载源</strong>
+            <div className="seg" role="group" aria-label="自定义源类型">
+              <button
+                type="button"
+                className={customMode === "mirror-proxy" ? "active" : ""}
+                onClick={() => { setCustomMode("mirror-proxy"); setCustomError(null); }}
+              >
+                镜像代理前缀（推荐）
+              </button>
+              <button
+                type="button"
+                className={customMode === "custom-manifest" ? "active" : ""}
+                onClick={() => { setCustomMode("custom-manifest"); setCustomError(null); }}
+              >
+                完整清单 URL
+              </button>
+            </div>
+          </div>
+
+          <div className="form-grid" style={{ marginBottom: 0 }}>
+            <label className="field">
+              来源名称
+              <input
+                value={customLabel}
+                onChange={(e) => { setCustomLabel(e.target.value); setCustomError(null); }}
+                placeholder={customMode === "mirror-proxy" ? "例如：国内加速代理" : "例如：自建 R2 / OSS 镜像"}
+              />
+            </label>
+            <label className="field">
+              {customMode === "mirror-proxy" ? "镜像代理 HTTPS 前缀" : "软件清单 HTTPS 地址（catalog.json）"}
+              <input
+                type="url"
+                value={customUrl}
+                onChange={(e) => { setCustomUrl(e.target.value); setCustomError(null); }}
+                placeholder={
+                  customMode === "mirror-proxy"
+                    ? "例如：https://mirror.example.cn/"
+                    : "例如：https://dl.example.cn/cca/catalog.json"
+                }
+              />
+            </label>
+          </div>
+
+          {customMode === "custom-manifest" && (
+            <label className="field">
+              清单 SHA-256 钉扎摘要（可选，64 位十六进制；填写后严格防止清单被镜像站篡改）
+              <input
+                className="mono"
+                value={customSha}
+                onChange={(e) => { setCustomSha(e.target.value); setCustomError(null); }}
+                placeholder="可留空；下载安装包时仍强制校验体积与 SHA-256"
+              />
+            </label>
+          )}
+
+          {customError && (
+            <div className="banner" data-level="error" role="alert" style={{ padding: "8px 12px" }}>
+              {customError}
+            </div>
+          )}
+
+          <div className="card-actions" style={{ marginTop: 0 }}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveCustomSource}>
+              保存并切换至此源
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => { setAddingCustom(false); setCustomError(null); }}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Client Installer Download Toolbar & List */}
+      <div className="catalog-list-section">
+        <div className="catalog-toolbar">
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <strong style={{ fontSize: 13.5, display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <DownloadIcon size={14} />
+              <span>客户端安装包下载（Codex / Claude / Antigravity）</span>
+            </strong>
+            <select
+              aria-label="目标平台"
+              className="catalog-platform-select"
+              value={selectedPlatform}
+              onChange={(e) => {
+                setUserChangedPlatform(true);
+                setSelectedPlatform(e.target.value as CatalogPlatform);
+              }}
+            >
+              {SUPPORTED_CATALOG_PLATFORMS.map((plat) => (
+                <option key={plat} value={plat}>
+                  {PLATFORM_LABELS[plat]}
+                </option>
+              ))}
+            </select>
+            {fetchedCatalog && (
+              <span className={`status-badge ${fetchedCatalog.pinned ? "status-ok" : "status-missing"}`}>
+                {fetchedCatalog.pinned ? "清单 SHA-256 已钉扎" : "未钉扎清单 · 仍校验包 SHA-256"}
+              </span>
+            )}
+          </div>
+          <BusyButton
+            busyKey="catalog:Fetch"
+            className="btn btn-primary btn-sm"
+            disabled={privacyMode || busyAction || !activeSource || !handleFetchCatalogManifest}
+            onAction={async () => {
+              if (!activeSource || !handleFetchCatalogManifest) return;
+              await handleFetchCatalogManifest(activeSource.manifestUrl, {
+                expectedManifestSha256: activeSource.expectedManifestSha256 ?? null,
+                mirrorPrefix: activeSource.mirrorPrefix ?? null,
+              });
+            }}
+          >
+            检测并拉取安装包列表
+          </BusyButton>
+        </div>
+
+        {!privacyMode && activeSource && (
+          <div className="brand-sub" style={{ fontSize: 11.5 }}>
+            当前来源：
+            <span className="mono">
+              {activeSource.mirrorPrefix
+                ? `${extractUrlHost(activeSource.mirrorPrefix)} → ${extractUrlHost(activeSource.manifestUrl)}`
+                : extractUrlHost(activeSource.manifestUrl)}
+            </span>
+            {fetchedCatalog && <span> · 清单发布于 {fetchedCatalog.publishedAt}</span>}
+          </div>
+        )}
+
+        {!fetchedCatalog ? (
+          <div className="note-box" style={{ marginTop: 0 }}>
+            默认不发起任何后台联网。请选择适合当前网络的下载源后点击「检测并拉取安装包列表」，即可断点续传下载 Codex、Claude 与 Antigravity 对应平台的安装包（全部强制校验 SHA-256）。
+          </div>
+        ) : visibleApps.length === 0 ? (
+          <div className="note-box" style={{ marginTop: 0 }}>
+            当前清单中暂无匹配 {PLATFORM_LABELS[selectedPlatform]}
+            {filterAppId ? `（${filterAppId}）` : ""} 的安装包条目，可切换目标平台或更换下载源后重新检测。
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {visibleApps.map((app) => {
+              const itemKey = `${app.id}:${app.version}:${app.platform}`;
+              const { glyph, tone } = appGlyph(app.id);
+              const chosenSourceUrl = resolveEntrySourceUrl(app);
+              const downloaded = downloadedArtifacts?.[itemKey];
+              const isCodexZip = app.installerKind === "portable-zip" && app.id.toLowerCase().includes("codex");
+              return (
+                <div key={itemKey} className="catalog-item-card">
+                  <div className="extension-row" style={{ background: "transparent", border: 0, padding: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: "1 1 280px" }}>
+                      <span className={`client-emblem ${tone}`} aria-hidden="true">{glyph}</span>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                          <strong style={{ fontSize: 13.5 }}>{formatAppName(app.id)}</strong>
+                          <span className="status-badge status-ok">v{app.version}</span>
+                          <span className="status-badge status-missing">{INSTALLER_KIND_LABELS[app.installerKind]}</span>
+                        </div>
+                        <div className="client-hero-sub">
+                          <span>{formatBytes(app.sizeBytes)}</span>
+                          <span>·</span>
+                          <span className="mono" title={`SHA-256: ${app.sha256}`}>
+                            SHA-256 {app.sha256.slice(0, 12)}…
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="card-actions" style={{ marginTop: 0 }}>
+                      {!activeSource?.mirrorPrefix && app.sources.length > 1 && (
+                        <select
+                          aria-label={`选择 ${formatAppName(app.id)} 节点`}
+                          className="catalog-node-select"
+                          disabled={privacyMode || busyAction}
+                          value={chosenSourceUrl ?? ""}
+                          onChange={(e) =>
+                            setSelectedEntrySources((prev) => ({ ...prev, [itemKey]: e.target.value }))
+                          }
+                        >
+                          {[...app.sources]
+                            .sort((a, b) => a.priority - b.priority)
+                            .map((src) => (
+                              <option key={src.url} value={src.url}>
+                                {src.regionHint?.toLowerCase() === "cn" ? "CN 镜像" : src.kind === "mirror" ? "镜像源" : "官方源"}
+                                {privacyMode ? "" : ` · ${src.host}`}
+                              </option>
+                            ))}
+                        </select>
+                      )}
+
+                      <BusyButton
+                        busyKey={`catalog:Download:${itemKey}`}
+                        className="btn btn-primary btn-sm"
+                        disabled={privacyMode || busyAction || !chosenSourceUrl || !handleDownloadCatalogArtifact}
+                        onAction={async () => {
+                          if (!handleDownloadCatalogArtifact) return;
+                          await handleDownloadCatalogArtifact({
+                            catalog: fetchedCatalog.rawCatalog,
+                            manifestSha256: fetchedCatalog.manifestSha256,
+                            appId: app.id,
+                            version: app.version,
+                            platform: app.platform,
+                            selectedSourceUrl: chosenSourceUrl,
+                            mirrorPrefix: activeSource?.mirrorPrefix ?? null,
+                          });
+                        }}
+                      >
+                        <DownloadIcon size={13} />
+                        {downloaded ? "重新下载" : "下载安装包"}
+                      </BusyButton>
+                    </div>
+                  </div>
+
+                  {downloaded && (
+                    <div className="catalog-download-result" role="status">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <strong style={{ color: "var(--ok-text)" }}>SHA-256 校验通过</strong>
+                        <span className="mono" style={{ marginLeft: 8 }}>
+                          {privacyMode ? "文件名已隐藏" : downloaded.fileName}
+                        </span>
+                        {!isCodexZip && (
+                          <div className="brand-sub" style={{ marginTop: 2 }}>
+                            双击安装包完成安装后，点击右上角「重新扫描本机」即可识别并汉化。
+                          </div>
+                        )}
+                      </div>
+                      <div className="card-actions" style={{ marginTop: 0 }}>
+                        {isCodexZip && (
+                          <BusyButton
+                            busyKey={`catalog:InstallCodex:${itemKey}`}
+                            className="btn btn-primary btn-sm"
+                            disabled={busyAction}
+                            onAction={() =>
+                              handleImportCodexArchive({
+                                archivePath: downloaded.verifiedPath,
+                                expectedSha256: downloaded.sha256,
+                              })
+                            }
+                          >
+                            一键导入并汉化
+                          </BusyButton>
+                        )}
+                        {downloaded.exportedPath && handleRevealDownloadedArtifact && (
+                          <BusyButton
+                            busyKey={`catalog:Reveal:${itemKey}`}
+                            className="btn btn-sm"
+                            disabled={privacyMode}
+                            onAction={() =>
+                              handleRevealDownloadedArtifact(downloaded.fileName, downloaded.sha256)
+                            }
+                          >
+                            打开所在目录
+                          </BusyButton>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  if (embedded) return content;
+  return <section className="card" aria-label="切换下载源与安装包下载">{content}</section>;
+}

@@ -210,6 +210,8 @@ pub fn generated() -> String {
         RemotePackSyncReport,
         ClearOverridePacksReport,
         ManagedInstallRecord,
+        FetchedCatalogManifest,
+        CatalogDownloadResult,
         CodexArchiveInstallResult,
         UninstallSelection,
         UninstallPlan,

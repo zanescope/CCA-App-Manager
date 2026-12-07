@@ -14,6 +14,14 @@ pub struct BuildFlavor {
     pub default_preset_id: Option<String>,
     #[serde(default)]
     pub presets: Vec<ConnectionPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub catalog_manifest_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub catalog_verify_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_base_urls: Vec<String>,
     pub branding: Branding,
     pub client_portal: Option<ClientPortal>,
 }

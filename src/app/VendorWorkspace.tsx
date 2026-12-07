@@ -6,6 +6,7 @@ import type { Client } from "../features/connections/ProviderFields";
 
 const CLAUDE_SLOT_CLIENTS: Client[] = ["claude-code", "claude-desktop"];
 import { CodexArchiveImportSection, ManagedUninstallSection } from "../features/lifecycle/InstallationPage";
+import { InstallerCatalogSection } from "../features/lifecycle/InstallerCatalogSection";
 import {
   ClientExtensionsBlock,
   ClientLocalizationCard,
@@ -19,6 +20,7 @@ import {
   ActivityIcon,
   ArrowRightIcon,
   ChevronDownIcon,
+  DownloadIcon,
   FileTextIcon,
   PackageIcon,
 } from "../ui/Icons";
@@ -76,6 +78,48 @@ export function VendorWorkspace({
   const codexHeading = useRef<HTMLHeadingElement>(null);
   const [codexMaintOpen, setCodexMaintOpen] = useState(false);
   const [claudeMaintOpen, setClaudeMaintOpen] = useState(false);
+  const [downloadOpenByClient, setDownloadOpenByClient] = useState<Partial<Record<ClientKey, boolean>>>({});
+
+  const isDownloadOpen = (client: ClientKey, detected: boolean) =>
+    downloadOpenByClient[client] ?? !detected;
+
+  const renderClientDownloadCard = (client: ClientKey, label: string, detected: boolean) => {
+    const open = isDownloadOpen(client, detected);
+    return (
+      <section className="card card-compact">
+        <div className={`card-header ${open ? "" : "card-header-tight"}`}>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <DownloadIcon size={15} />
+            <strong style={{ fontSize: 13.5 }}>{label} 安装包下载与下载源切换</strong>
+            {!detected && <span className="status-badge status-warn">未安装 · 可通过镜像源下载</span>}
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-expanded={open}
+            onClick={() =>
+              setDownloadOpenByClient((prev) => ({ ...prev, [client]: !open }))
+            }
+          >
+            {open ? "收起" : "展开下载"}
+            <span className={`chevron-icon ${open ? "rotated" : ""}`}>
+              <ChevronDownIcon size={14} />
+            </span>
+          </button>
+        </div>
+        {open && (
+          <div style={{ paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+            <InstallerCatalogSection
+              privacyMode={privacyMode}
+              lifecycle={lifecycle}
+              filterAppId={client}
+              embedded={true}
+            />
+          </div>
+        )}
+      </section>
+    );
+  };
 
   const detectedCount = [scan?.codex.detected, scan?.claude.detected, scan?.antigravity.detected].filter(Boolean).length;
   const codexManagedCount = lifecycle.managedInstalls.filter((r) => r.appId.toLowerCase().includes("codex")).length;
@@ -215,6 +259,7 @@ export function VendorWorkspace({
               {/* Tier 3: Codex Extensions & Branded Portal */}
               <ClientExtensionsBlock client="codex" scan={scan} privacyMode={privacyMode} actions={localization} />
               {renderEmbeddedPortal("codex")}
+              {renderClientDownloadCard("codex", "Codex", Boolean(scan?.codex.detected))}
 
               {/* Tier 4: Low-Frequency Maintenance & Destructive Uninstall (Collapsed by Default) */}
               <section className="card card-compact">
@@ -278,6 +323,7 @@ export function VendorWorkspace({
               {/* Tier 3: Unified Client Extensions & Branded Portal */}
               <ClientExtensionsBlock client="claude" scan={scan} privacyMode={privacyMode} actions={localization} />
               {renderEmbeddedPortal("claude")}
+              {renderClientDownloadCard("claude", "Claude", Boolean(scan?.claude.detected))}
 
               {/* Tier 4: Managed Portable Uninstall (Shown when Claude managed installs exist) */}
               {claudeManagedCount > 0 && (
@@ -323,6 +369,7 @@ export function VendorWorkspace({
               {/* Tier 2: Client Notes, Native Bottom Bar / Gateway & Branded Portal */}
               <ClientExtensionsBlock client="antigravity" scan={scan} privacyMode={privacyMode} actions={localization} />
               {renderEmbeddedPortal("antigravity")}
+              {renderClientDownloadCard("antigravity", "Antigravity", Boolean(scan?.antigravity.detected))}
 
               {/* Tier 3: Quick Companion Link to Gemini Verification */}
               <section className="card card-compact">

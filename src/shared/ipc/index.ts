@@ -11,6 +11,7 @@ import type {
   AuditRecord,
   BrandTitleMode,
   CancelOutcome,
+  CatalogDownloadResult,
   ClaudeLocalizeResult,
   ClaudePortalApplyResult,
   ClaudePortalRemoveResult,
@@ -25,6 +26,7 @@ import type {
   CodexPortableLaunchSpec,
   CodexRestoreResult,
   ConfigHealthReport,
+  FetchedCatalogManifest,
   IpcCommands,
   ManagedInstallRecord,
   ModelsCheckReport,
@@ -536,6 +538,46 @@ export async function launchCodexPortable(
   installRoot: string,
 ): Promise<CodexPortableLaunchSpec> {
   return invokeCommand("launch_codex_portable", { installRoot });
+}
+
+export async function fetchCatalogManifest(
+  manifestUrl: string,
+  options?: { expectedManifestSha256?: string | null; mirrorPrefix?: string | null },
+): Promise<FetchedCatalogManifest> {
+  return invokeCommand("fetch_catalog_manifest", {
+    manifestUrl,
+    expectedManifestSha256: options?.expectedManifestSha256 ?? null,
+    mirrorPrefix: options?.mirrorPrefix ?? null,
+  });
+}
+
+export async function downloadAndStageCatalogArtifact(params: {
+  catalog: string;
+  manifestSha256: string;
+  appId: string;
+  version: string;
+  platform: string;
+  selectedSourceUrl?: string | null;
+  mirrorPrefix?: string | null;
+  exportToDownloads?: boolean;
+}): Promise<CatalogDownloadResult> {
+  return invokeCommand("download_and_stage_catalog_artifact", {
+    catalog: params.catalog,
+    manifestSha256: params.manifestSha256,
+    appId: params.appId,
+    version: params.version,
+    platform: params.platform,
+    selectedSourceUrl: params.selectedSourceUrl ?? null,
+    mirrorPrefix: params.mirrorPrefix ?? null,
+    exportToDownloads: params.exportToDownloads ?? true,
+  });
+}
+
+export async function revealDownloadedArtifact(
+  fileName: string,
+  expectedSha256: string,
+): Promise<void> {
+  await invokeCommand("reveal_downloaded_artifact", { fileName, expectedSha256 });
 }
 
 export type BlockedQuitPolicy = Extract<QuitPolicy, { decision: "block" }>;

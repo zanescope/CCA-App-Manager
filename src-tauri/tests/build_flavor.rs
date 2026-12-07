@@ -338,3 +338,37 @@ fn installed_invoke_handler_reads_compiled_policy_for_custom_endpoint_and_offici
     .is_err());
     assert!(std::fs::read_dir(home).unwrap().next().is_none());
 }
+
+#[test]
+fn build_flavor_validates_and_projects_optional_catalog_and_mirror_urls() {
+    let mut source = locked_source();
+    source["catalogManifestUrl"] = json!("https://catalog.example/cca/catalog.json");
+    source["catalogVerifySha256"] = json!("A".repeat(64));
+    source["mirrorBaseUrls"] = json!(["https://mirror1.example/", "https://mirror2.example/proxy"]);
+    let compiled = compile(Some(&serde_json::to_vec(&source).unwrap())).unwrap();
+    assert_eq!(
+        compiled.catalog_manifest_url.as_deref(),
+        Some("https://catalog.example/cca/catalog.json")
+    );
+    assert_eq!(
+        compiled.catalog_verify_sha256.as_deref(),
+        Some("a".repeat(64).as_str())
+    );
+    assert_eq!(
+        compiled.mirror_base_urls,
+        vec![
+            "https://mirror1.example/".to_string(),
+            "https://mirror2.example/proxy".to_string()
+        ]
+    );
+
+    // Rejects insecure HTTP or invalid SHA-256
+    source["catalogManifestUrl"] = json!("http://catalog.example/catalog.json");
+    assert!(compile(Some(&serde_json::to_vec(&source).unwrap())).is_err());
+    source["catalogManifestUrl"] = json!("https://catalog.example/catalog.json");
+    source["catalogVerifySha256"] = json!("not-a-sha256");
+    assert!(compile(Some(&serde_json::to_vec(&source).unwrap())).is_err());
+    source["catalogVerifySha256"] = json!("a".repeat(64));
+    source["mirrorBaseUrls"] = json!(["https://user:pass@mirror.example/"]);
+    assert!(compile(Some(&serde_json::to_vec(&source).unwrap())).is_err());
+}
