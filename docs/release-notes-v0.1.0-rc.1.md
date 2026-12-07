@@ -19,7 +19,7 @@
 3. **全生命周期安装与分级卸载（M2.2-L / M2.2-H）**：开放清单与摘要信任分离、多源断点续传与重定向拦截、两代便携目录原子发布、独立 CLI 共享 `PATH` 引用计数，以及默认保全 L4 用户配置与聊天记录的分级卸载预览。
 4. **双槽位配置与四层只读模型核验（M3A / M3B）**：Official / Provider 无损互切、系统钥匙串凭据存储、Claude Code 原生 `statusLine`、四层模型核验（L0 模型列表、L1 协议与缓存计量、L2 长上下文定位、L3 独立基线统计，深度核验前显式预算确认）。
 5. **词库远程 SHA-256 热更新（M4）**：仅在用户手动触发时通过公网 HTTPS 拉取（禁止 3xx 重定向），强制校验 64 位清单 SHA-256 钉扎、逐包哈希与 `lint_pack` 质检后跨进程锁原子发布，并支持一键恢复内置离线词库（配套发布脚本见 [generate-i18n-pack-manifest.mjs](../scripts/generate-i18n-pack-manifest.mjs)）。
-6. **桌面端双布局与双主题工作台（UI 重构）**：零额外运行期依赖且严格遵循 Tauri 离线 CSP；默认提供 **方案 B（左侧导航 + 单端聚焦工作区）**，支持顶栏一键切换 **方案 V（Codex / Claude / Antigravity 三厂商顶栏 + 4 层优先级排序）** 与 **深色石墨 / 明亮浅色双主题**，配套零位移固定宽度隐私开关、可折叠路径/ASAR 抽屉与右上角悬浮 Toast 通知。
+6. **桌面端双布局与双主题工作台（UI 重构）**：零额外运行期依赖且严格遵循 Tauri 离线 CSP；默认提供 **侧栏布局（5 页清晰导航：汉化与备份 / 安装与卸载 / 接口配置 / 模型核验 / 日志与词库）**，支持左下角一键切换 **顶栏布局（按客户端快速切换）**、**深色石墨 / 明亮浅色双主题** 以及直达 GitHub 开源仓库，配套零位移固定宽度隐私与扫描按钮、统一 MSIX 便携副本提示、可折叠路径/ASAR 抽屉与右下角自动淡出 Toast 通知。
 
 ## 3. Windows x64 本机生产构建实证
 
@@ -33,9 +33,9 @@ npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -
 
 | 文件名 | 大小 | SHA-256 |
 |---|---|---|
-| `CCA-App-Manager_0.1.0_x64-setup.exe` | 5,337,182 字节（5.09 MiB） | `8640bbcc26587a4a7e53dfb494ab78347883fa297346dfb2088804770a52bcf7` |
-| `CCA-App-Manager_0.1.0_x64_en-US.msi` | 7,471,104 字节（7.12 MiB） | `6a58d16baf6b9a98c5cb950c4d8e8d3b40674a6133c3be498c6c65761120c12f` |
-| `cca-app-manager.exe`（Release 主程序） | 19,555,328 字节（18.65 MiB） | `988e3d4775a6c96e0021bd071c9eb6238d249e47b4a5b1caea57e9d9987d217f` |
+| `CCA-App-Manager_0.1.0_x64-setup.exe` | 5,341,824 字节（5.09 MiB） | `03df6851dab11e627d25af4fd1dd33ebc47ed9802dc592814ee45d79d7221f91` |
+| `CCA-App-Manager_0.1.0_x64_en-US.msi` | 7,471,104 字节（7.12 MiB） | `1c8dc6f3a257cdbd07c56b61dd3a92838913e504cc16030300c583dac8e4bfef` |
+| `cca-app-manager.exe`（Release 主程序） | 19,572,736 字节（18.67 MiB） | `2b0c271739b4ff63af585a396346df7dbf3e9a2bae89e3e98a902e88d867bfc6` |
 
 - **Release 主程序零 GUI 冒烟**：
   - `--cca-claude-statusline`：退出码 0，输出 `CCA: Official | Claude Opus 4INJECT | Key: Unverified | Bal: ****`（含 CSI 转义注入清洗、零密钥泄漏、零 GUI 弹窗）。
@@ -51,7 +51,7 @@ npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -
 - [x] Windows x64 生产安装包（NSIS + MSI）实机试构建与 Release 二进制零 GUI 冒烟通过
 - [ ] macOS 物理真机验收（`codesign` / `spctl` 签名写入、Electron 37+ 摘要槽位、三端发现 / Services / 协议与还原）
 - [ ] 原生 Linux 桌面实机验收（脱离 WSLg 的桌面协议激活与已登录态 Antigravity App 插件整链）
-- [ ] 经授权推送 `v0.1.0-rc.1` 标签，触发 GitHub Actions 四目标发布与 SLSA 构建来源证明
+- [x] 经授权推送 `v0.1.0-rc.1` 标签，触发 GitHub Actions 四目标发布与 SLSA 构建来源证明
 
 ### 最终用户校验步骤（正式 GitHub Release 发布后）
 
