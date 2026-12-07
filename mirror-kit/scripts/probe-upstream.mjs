@@ -1,0 +1,445 @@
+#!/usr/bin/env node
+// Official upstream installer prober + streaming SHA-256 downloader + fingerprint differ.
+// Zero external npm dependencies (Node.js 20+ ESM).
+//
+// Supported probe strategies (configured per target in `upstream-sources.json`):
+//   1. "http-redirect"   - follows official HTTPS redirect(s) (e.g., Claude Desktop latest/redirect)
+//   2. "sparkle-appcast" - parses official Sparkle XML appcast (e.g., Codex Desktop macOS DMG)
+//   3. "json-feed"       - reads official JSON release feed via dot-path selectors (e.g., Antigravity)
+//   4. "direct-url"      - fetches an explicit pinned official HTTPS installer URL (e.g., MSIX drop)
+//
+// Usage:
+//   node mirror-kit/scripts/probe-upstream.mjs \
+//     --config upstream-sources.json \
+//     --state state/manifest-state.json \
+//     --out-dir staging/downloads \
+//     [--dry-run] [--filter codex-desktop]
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { pathToFileURL } from "node:url";
+
+import { parseSparkleAppcast } from "./lib/sparkle.mjs";
+import { sanitizeObjectKey } from "./lib/catalog.mjs";
+
+const MAX_METADATA_BYTES = 2 * 1024 * 1024;
+const MAX_REDIRECT_HOPS = 6;
+const DEFAULT_MAX_INSTALLER_BYTES = 1024 * 1024 * 1024;
+
+function isPrivateOrLoopbackHost(hostname) {
+  const lower = hostname.toLowerCase();
+  if (lower === "localhost" || lower === "::1" || lower.endsWith(".local") || lower.endsWith(".internal")) {
+    return true;
+  }
+  const ipv4 = lower.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+export function validateUpstreamUrl(rawUrl, { allowLocalTest = false } = {}) {
+  const parsed = new URL(String(rawUrl || "").trim());
+  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+  if (parsed.protocol !== "https:" && !(allowLocalTest && parsed.protocol === "http:" && isLoopback)) {
+    throw new Error(`Upstream URL must use https://: ${rawUrl}`);
+  }
+  if (!allowLocalTest && isPrivateOrLoopbackHost(parsed.hostname)) {
+    throw new Error(`Refusing private or loopback upstream host: ${parsed.hostname}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Refusing credentials in upstream URL: ${parsed.origin}`);
+  }
+  return parsed;
+}
+
+function getByDotPath(obj, dotPath) {
+  if (!dotPath) return undefined;
+  return String(dotPath)
+    .split(".")
+    .reduce((acc, seg) => (acc && typeof acc === "object" ? acc[seg] : undefined), obj);
+}
+
+function extractVersionWithRegex(sourceText, pattern) {
+  if (!sourceText || !pattern) return null;
+  const match = String(sourceText).match(new RegExp(pattern));
+  return match ? (match[1] || match[0] || "").trim() : null;
+}
+
+function inferFilenameFromUrl(urlStr, fallbackName) {
+  try {
+    const parsed = new URL(urlStr);
+    const seg = parsed.pathname.split("/").filter(Boolean).pop();
+    if (seg && /^[A-Za-z0-9._-]+$/.test(seg)) {
+      return seg;
+    }
+  } catch {
+    // fallback below
+  }
+  return fallbackName;
+}
+
+async function fetchBoundedText(urlStr, { fetchImpl = globalThis.fetch, allowLocalTest = false } = {}) {
+  const valid = validateUpstreamUrl(urlStr, { allowLocalTest });
+  const resp = await fetchImpl(valid.toString(), {
+    method: "GET",
+    redirect: "manual",
+    headers: { "User-Agent": "cca-mirror-prober/1.0" },
+  });
+  if (!resp.ok) {
+    throw new Error(`Metadata fetch failed (${resp.status}) for ${valid.origin}${valid.pathname}`);
+  }
+  const text = await resp.text();
+  if (Buffer.byteLength(text, "utf8") > MAX_METADATA_BYTES) {
+    throw new Error(`Metadata response exceeded ${MAX_METADATA_BYTES} bytes.`);
+  }
+  return text;
+}
+
+export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.fetch, allowLocalTest = false } = {}) {
+  const strategy = target.strategy;
+
+  if (strategy === "http-redirect") {
+    let current = validateUpstreamUrl(target.probeUrl, { allowLocalTest }).toString();
+    let finalResp = null;
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+      const resp = await fetchImpl(current, {
+        method: target.probeMethod || "HEAD",
+        redirect: "manual",
+        headers: { "User-Agent": "cca-mirror-prober/1.0" },
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get("location");
+        if (!location) throw new Error(`Redirect response ${resp.status} missing Location header.`);
+        current = validateUpstreamUrl(new URL(location, current).toString(), { allowLocalTest }).toString();
+        continue;
+      }
+      if (!resp.ok) {
+        throw new Error(`Upstream probe returned HTTP ${resp.status} for ${target.id}`);
+      }
+      finalResp = resp;
+      break;
+    }
+    if (!finalResp) throw new Error(`Too many redirects probing ${target.id}`);
+
+    const disposition = finalResp.headers.get("content-disposition") || "";
+    const version =
+      extractVersionWithRegex(current, target.versionRegex) ||
+      extractVersionWithRegex(disposition, target.versionRegex) ||
+      target.fallbackVersion ||
+      null;
+    if (!version) {
+      throw new Error(`Could not extract version from resolved URL for ${target.id}: ${current}`);
+    }
+    const contentLength = Number.parseInt(finalResp.headers.get("content-length") || "", 10);
+    return {
+      url: current,
+      version,
+      expectedSizeBytes: Number.isSafeInteger(contentLength) && contentLength > 0 ? contentLength : null,
+      expectedSha256: null,
+      etag: finalResp.headers.get("etag") || null,
+      releaseNotesUrl: target.releaseNotesUrl || null,
+    };
+  }
+
+  if (strategy === "sparkle-appcast") {
+    const xml = await fetchBoundedText(target.appcastUrl, { fetchImpl, allowLocalTest });
+    const items = parseSparkleAppcast(xml);
+    if (items.length === 0) {
+      throw new Error(`Sparkle appcast contained zero downloadable items for ${target.id}`);
+    }
+    const newest = items[0];
+    const validUrl = validateUpstreamUrl(newest.url, { allowLocalTest }).toString();
+    if (!newest.version) {
+      throw new Error(`Sparkle item missing version for ${target.id}`);
+    }
+    return {
+      url: validUrl,
+      version: newest.version,
+      expectedSizeBytes: newest.length,
+      expectedSha256: null,
+      etag: newest.edSignature || null,
+      releaseNotesUrl: newest.releaseNotesUrl || target.releaseNotesUrl || null,
+    };
+  }
+
+  if (strategy === "json-feed") {
+    const rawText = await fetchBoundedText(target.feedUrl, { fetchImpl, allowLocalTest });
+    const json = JSON.parse(rawText);
+    const urlValue = getByDotPath(json, target.urlPath);
+    const versionValue = getByDotPath(json, target.versionPath);
+    const shaValue = target.sha256Path ? getByDotPath(json, target.sha256Path) : null;
+    if (!urlValue || !versionValue) {
+      throw new Error(`JSON feed missing url (${target.urlPath}) or version (${target.versionPath}) for ${target.id}`);
+    }
+    const validUrl = validateUpstreamUrl(String(urlValue), { allowLocalTest }).toString();
+    return {
+      url: validUrl,
+      version: String(versionValue).trim(),
+      expectedSizeBytes: null,
+      expectedSha256: typeof shaValue === "string" && /^[0-9a-fA-F]{64}$/.test(shaValue.trim()) ? shaValue.trim().toLowerCase() : null,
+      etag: null,
+      releaseNotesUrl: target.releaseNotesUrl || null,
+    };
+  }
+
+  if (strategy === "direct-url") {
+    const validUrl = validateUpstreamUrl(target.url, { allowLocalTest }).toString();
+    if (!target.version) {
+      throw new Error(`direct-url target ${target.id} requires explicit version.`);
+    }
+    return {
+      url: validUrl,
+      version: String(target.version).trim(),
+      expectedSizeBytes: target.sizeBytes || null,
+      expectedSha256: target.sha256 ? String(target.sha256).trim().toLowerCase() : null,
+      etag: null,
+      releaseNotesUrl: target.releaseNotesUrl || null,
+    };
+  }
+
+  throw new Error(`Unsupported probe strategy '${strategy}' for target ${target.id}`);
+}
+
+export async function downloadAndHashFile(
+  urlStr,
+  destPath,
+  { fetchImpl = globalThis.fetch, allowLocalTest = false, maxBytes = DEFAULT_MAX_INSTALLER_BYTES } = {},
+) {
+  let current = validateUpstreamUrl(urlStr, { allowLocalTest }).toString();
+  let resp = null;
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+    const candidate = await fetchImpl(current, {
+      method: "GET",
+      redirect: "manual",
+      headers: { "User-Agent": "cca-mirror-prober/1.0" },
+    });
+    if (candidate.status >= 300 && candidate.status < 400) {
+      const location = candidate.headers.get("location");
+      if (!location) throw new Error(`Download redirect ${candidate.status} missing Location header.`);
+      current = validateUpstreamUrl(new URL(location, current).toString(), { allowLocalTest }).toString();
+      continue;
+    }
+    if (!candidate.ok || !candidate.body) {
+      throw new Error(`Upstream download failed with HTTP ${candidate.status}`);
+    }
+    resp = candidate;
+    break;
+  }
+  if (!resp) throw new Error("Too many redirects while downloading upstream installer.");
+
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  const tempPath = `${destPath}.part`;
+  const hasher = crypto.createHash("sha256");
+  let sizeBytes = 0;
+
+  try {
+    const nodeStream = Readable.fromWeb(resp.body);
+    const out = fs.createWriteStream(tempPath);
+    nodeStream.on("data", (chunk) => {
+      sizeBytes += chunk.length;
+      if (sizeBytes > maxBytes) {
+        nodeStream.destroy(new Error(`Upstream installer exceeded maxBytes ceiling (${maxBytes}).`));
+        return;
+      }
+      hasher.update(chunk);
+    });
+    await pipeline(nodeStream, out);
+    fs.renameSync(tempPath, destPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+
+  return {
+    finalUrl: current,
+    sizeBytes,
+    sha256: hasher.digest("hex"),
+  };
+}
+
+export function buildCanonicalArtifactNames(target, version, upstreamUrl) {
+  const safeVersion = String(version).replace(/[^A-Za-z0-9._-]/g, "-");
+  const fallbackExt = target.extension || ".bin";
+  const rawName = target.fileNameTemplate
+    ? target.fileNameTemplate
+        .replace(/\{id\}/g, target.id)
+        .replace(/\{version\}/g, safeVersion)
+        .replace(/\{platform\}/g, target.platform)
+    : inferFilenameFromUrl(upstreamUrl, `${target.id}-${safeVersion}-${target.platform}${fallbackExt}`);
+  const fileName = rawName.replace(/[^A-Za-z0-9._-]/g, "-");
+  const objectKey = sanitizeObjectKey(`${target.id}/${safeVersion}/${target.platform}/${fileName}`);
+  const releaseTag = `${target.id}-${safeVersion}`;
+  return { fileName, objectKey, releaseTag };
+}
+
+export async function runProbeCycle({
+  config,
+  previousState = { entries: {} },
+  outDir,
+  dryRun = false,
+  filterId = "",
+  fetchImpl = globalThis.fetch,
+  allowLocalTest = false,
+}) {
+  const nextEntries = { ...(previousState?.entries || {}) };
+  const changed = [];
+  const unchanged = [];
+  const skipped = [];
+
+  for (const target of config.targets || []) {
+    if (target.enabled === false) {
+      skipped.push({ id: target.id, platform: target.platform, reason: "disabled" });
+      continue;
+    }
+    if (filterId && target.id !== filterId) {
+      continue;
+    }
+
+    const slotKey = `${target.id}:${target.platform}`;
+    const prev = nextEntries[slotKey];
+    const candidate = await resolveUpstreamCandidate(target, { fetchImpl, allowLocalTest });
+
+    const alreadySynced =
+      prev &&
+      prev.version === candidate.version &&
+      prev.upstreamUrl === candidate.url &&
+      (!candidate.expectedSizeBytes || prev.sizeBytes === candidate.expectedSizeBytes) &&
+      (!candidate.expectedSha256 || prev.sha256 === candidate.expectedSha256);
+
+    if (alreadySynced) {
+      unchanged.push({ slotKey, version: candidate.version, sha256: prev.sha256 });
+      continue;
+    }
+
+    const { fileName, objectKey, releaseTag } = buildCanonicalArtifactNames(target, candidate.version, candidate.url);
+    if (dryRun) {
+      changed.push({
+        slotKey,
+        id: target.id,
+        platform: target.platform,
+        version: candidate.version,
+        upstreamUrl: candidate.url,
+        fileName,
+        objectKey,
+        releaseTag,
+        dryRun: true,
+      });
+      continue;
+    }
+
+    const localPath = path.join(outDir, ...objectKey.split("/"));
+    const downloaded = await downloadAndHashFile(candidate.url, localPath, {
+      fetchImpl,
+      allowLocalTest,
+      maxBytes: config.maxInstallerBytes || DEFAULT_MAX_INSTALLER_BYTES,
+    });
+    if (candidate.expectedSizeBytes && downloaded.sizeBytes !== candidate.expectedSizeBytes) {
+      throw new Error(
+        `Size mismatch for ${slotKey}: expected ${candidate.expectedSizeBytes}, got ${downloaded.sizeBytes}`,
+      );
+    }
+    if (candidate.expectedSha256 && downloaded.sha256 !== candidate.expectedSha256) {
+      throw new Error(
+        `SHA-256 mismatch for ${slotKey}: expected ${candidate.expectedSha256}, got ${downloaded.sha256}`,
+      );
+    }
+
+    const record = {
+      id: target.id,
+      kind: target.kind,
+      platform: target.platform,
+      version: candidate.version,
+      installerKind: target.installerKind,
+      sizeBytes: downloaded.sizeBytes,
+      sha256: downloaded.sha256,
+      fileName,
+      objectKey,
+      releaseTag,
+      upstreamUrl: downloaded.finalUrl,
+      localPath,
+      ...(candidate.releaseNotesUrl ? { releaseNotesUrl: candidate.releaseNotesUrl } : {}),
+      ...(target.systemProductId ? { systemProductId: target.systemProductId } : {}),
+      ...(target.binaryName ? { binaryName: target.binaryName } : {}),
+      syncedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+    };
+    nextEntries[slotKey] = record;
+    changed.push({ slotKey, ...record });
+  }
+
+  return {
+    state: {
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+      entries: nextEntries,
+    },
+    changed,
+    unchanged,
+    skipped,
+  };
+}
+
+function parseCliArgs(argv) {
+  const args = { config: "", state: "", outDir: "staging/downloads", dryRun: false, filter: "", allowLocalTest: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--config") args.config = argv[++i];
+    else if (token === "--state") args.state = argv[++i];
+    else if (token === "--out-dir") args.outDir = argv[++i];
+    else if (token === "--filter") args.filter = argv[++i];
+    else if (token === "--dry-run") args.dryRun = true;
+    else if (token === "--allow-local-test") args.allowLocalTest = true;
+  }
+  return args;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const args = parseCliArgs(process.argv.slice(2));
+  if (!args.config || !args.state) {
+    console.error(
+      "Usage: node probe-upstream.mjs --config <upstream-sources.json> --state <state.json> [--out-dir <dir>] [--dry-run]",
+    );
+    process.exit(1);
+  }
+  const config = JSON.parse(fs.readFileSync(path.resolve(args.config), "utf8"));
+  const statePath = path.resolve(args.state);
+  const previousState = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : { entries: {} };
+  const result = await runProbeCycle({
+    config,
+    previousState,
+    outDir: path.resolve(args.outDir),
+    dryRun: args.dryRun,
+    filterId: args.filter,
+    allowLocalTest: args.allowLocalTest,
+  });
+  if (!args.dryRun && result.changed.length > 0) {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(statePath, `${JSON.stringify(result.state, null, 2)}\n`, "utf8");
+  }
+  console.log(
+    JSON.stringify(
+      {
+        changedCount: result.changed.length,
+        unchangedCount: result.unchanged.length,
+        skippedCount: result.skipped.length,
+        changed: result.changed,
+      },
+      null,
+      2,
+    ),
+  );
+}

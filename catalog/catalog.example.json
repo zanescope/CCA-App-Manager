@@ -1,9 +1,10 @@
 {
   "schemaVersion": 1,
-  "publishedAt": "2026-12-07T00:00:00Z",
+  "publishedAt": "2026-12-08T00:00:00Z",
   "allowedRedirectHosts": [
     "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com"
+    "release-assets.githubusercontent.com",
+    "cn-mirror-bucket.oss-cn-hangzhou.aliyuncs.com"
   ],
   "apps": [
     {
@@ -11,21 +12,21 @@
       "kind": "desktop",
       "platform": "windows-x64",
       "version": "1.0.0-example",
-      "installerKind": "portable-zip",
+      "installerKind": "native-installer",
       "sizeBytes": 125829120,
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "sources": [
         {
-          "kind": "official",
-          "regionHint": "global",
+          "kind": "mirror",
+          "regionHint": "cn",
           "priority": 1,
-          "url": "https://example.invalid/codex/codex-desktop-windows-x64.zip"
+          "url": "https://mirror.example.invalid/dl/codex-desktop/1.0.0-example/windows-x64/Codex-1.0.0-example-win-x64.msix"
         },
         {
           "kind": "mirror",
-          "regionHint": "cn",
+          "regionHint": "global",
           "priority": 2,
-          "url": "https://mirror.example.invalid/codex/codex-desktop-windows-x64.zip"
+          "url": "https://github.com/example-org/cca-app-mirror/releases/download/codex-desktop-1.0.0-example/Codex-1.0.0-example-win-x64.msix"
         }
       ]
     },
@@ -39,16 +40,16 @@
       "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
       "sources": [
         {
-          "kind": "official",
-          "regionHint": "global",
+          "kind": "mirror",
+          "regionHint": "cn",
           "priority": 1,
-          "url": "https://example.invalid/claude/Claude-Setup-x64.exe"
+          "url": "https://mirror.example.invalid/dl/claude-desktop/1.0.0-example/windows-x64/Claude-1.0.0-example-win-x64.msix"
         },
         {
           "kind": "mirror",
-          "regionHint": "cn",
+          "regionHint": "global",
           "priority": 2,
-          "url": "https://mirror.example.invalid/claude/Claude-Setup-x64.exe"
+          "url": "https://github.com/example-org/cca-app-mirror/releases/download/claude-desktop-1.0.0-example/Claude-1.0.0-example-win-x64.msix"
         }
       ]
     },
@@ -62,16 +63,16 @@
       "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
       "sources": [
         {
-          "kind": "official",
-          "regionHint": "global",
+          "kind": "mirror",
+          "regionHint": "cn",
           "priority": 1,
-          "url": "https://example.invalid/antigravity/Antigravity-Setup-x64.exe"
+          "url": "https://mirror.example.invalid/dl/antigravity-desktop/2.38.0-example/windows-x64/Antigravity-2.38.0-example-win-x64.exe"
         },
         {
           "kind": "mirror",
-          "regionHint": "cn",
+          "regionHint": "global",
           "priority": 2,
-          "url": "https://mirror.example.invalid/antigravity/Antigravity-Setup-x64.exe"
+          "url": "https://github.com/example-org/cca-app-mirror/releases/download/antigravity-desktop-2.38.0-example/Antigravity-2.38.0-example-win-x64.exe"
         }
       ]
     }

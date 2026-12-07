@@ -4,6 +4,11 @@ import { createRoot } from "react-dom/client";
 import { BusyProvider } from "../../src/shared/BusyButton";
 import { FlavorProvider } from "../../src/app/FlavorContext";
 import { InstallerCatalogSection } from "../../src/features/lifecycle/InstallerCatalogSection";
+import {
+  buildDefaultDownloadSources,
+  isGitHubHostedUrl,
+  resolveStandaloneManifestUrl,
+} from "../../src/features/lifecycle/catalogSources";
 import { useLifecycle } from "../../src/features/lifecycle/useLifecycle";
 import * as ipc from "../../src/shared/ipc";
 
@@ -39,7 +44,61 @@ function CatalogHarness({ privacyMode = false, onStatus = vi.fn() }) {
   return <InstallerCatalogSection privacyMode={privacyMode} lifecycle={lifecycle} />;
 }
 
-test("InstallerCatalogSection makes zero startup network calls, lets users add & switch a CN mirror source, fetches catalog, downloads Codex/Claude/Antigravity, and hands off safely", async () => {
+test("buildDefaultDownloadSources treats flavor mirrorBaseUrls as standalone manifests without proxy concatenation", () => {
+  const pin = "e".repeat(64);
+  const sources = buildDefaultDownloadSources({
+    schemaVersion: 2,
+    flavorId: "custom-cn",
+    allowCustomEndpoints: false,
+    alwaysAllowOfficialSubscription: true,
+    allowedEndpointHosts: [],
+    defaultPresetId: null,
+    presets: [],
+    catalogManifestUrl: "https://dl.example.cn/catalog.json",
+    catalogVerifySha256: pin,
+    mirrorBaseUrls: [
+      "https://dl.example.cn",
+      "https://backup-mirror.example.cn",
+      "https://oss-mirror.example.cn/cca/custom.json",
+    ],
+    branding: {
+      appName: "Demo",
+      subtitle: "",
+      badgeText: "",
+      footerText: "",
+      themeAccent: null,
+      logoDataUrl: null,
+      supportLinks: [],
+    },
+    clientPortal: null,
+  });
+
+  // Deduplicates identical dl.example.cn/catalog.json and keeps independent standalone manifests
+  expect(sources).toHaveLength(3);
+  expect(sources[0]).toMatchObject({
+    id: "flavor-official",
+    manifestUrl: "https://dl.example.cn/catalog.json",
+    expectedManifestSha256: pin,
+    mirrorPrefix: null,
+  });
+  expect(sources[1]).toMatchObject({
+    manifestUrl: "https://backup-mirror.example.cn/catalog.json",
+    expectedManifestSha256: pin,
+    mirrorPrefix: null,
+  });
+  expect(sources[2]).toMatchObject({
+    manifestUrl: "https://oss-mirror.example.cn/cca/custom.json",
+    expectedManifestSha256: pin,
+    mirrorPrefix: null,
+  });
+
+  expect(resolveStandaloneManifestUrl("https://dl.example.cn")).toBe("https://dl.example.cn/catalog.json");
+  expect(resolveStandaloneManifestUrl("https://dl.example.cn/sub")).toBe("https://dl.example.cn/sub/catalog.json");
+  expect(isGitHubHostedUrl("https://github.com/org/repo/releases/download/v1/app.msix")).toBe(true);
+  expect(isGitHubHostedUrl("https://downloads.claude.ai/releases/Claude.exe")).toBe(false);
+});
+
+test("InstallerCatalogSection supports both standalone self-hosted mirrors and GitHub proxy prefixes with zero startup fetches", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
@@ -63,11 +122,11 @@ test("InstallerCatalogSection makes zero startup network calls, lets users add &
   const claudeSha = "c".repeat(64);
   const agSha = "d".repeat(64);
   const sampleManifest = {
-    manifestSource: "https://mirror.example.cn/https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/catalog/catalog.json",
-    publishedAt: "2026-12-07T00:00:00Z",
+    manifestSource: "https://dl.example.cn/catalog.json",
+    publishedAt: "2026-12-08T00:00:00Z",
     manifestSha256: manifestSha,
     pinned: false,
-    rawCatalog: JSON.stringify({ schemaVersion: 1, publishedAt: "2026-12-07T00:00:00Z", apps: [] }),
+    rawCatalog: JSON.stringify({ schemaVersion: 1, publishedAt: "2026-12-08T00:00:00Z", apps: [] }),
     apps: [
       {
         id: "codex-desktop",
@@ -79,7 +138,22 @@ test("InstallerCatalogSection makes zero startup network calls, lets users add &
         sha256: codexSha,
         releaseNotesUrl: null,
         binaryName: null,
-        sources: [{ kind: "official", regionHint: "global", priority: 1, host: "example.invalid", url: "https://example.invalid/codex.zip" }],
+        sources: [
+          {
+            kind: "mirror",
+            regionHint: "cn",
+            priority: 1,
+            host: "dl.example.cn",
+            url: "https://dl.example.cn/dl/codex-desktop/1.5.0/windows-x64/codex.zip",
+          },
+          {
+            kind: "mirror",
+            regionHint: "global",
+            priority: 2,
+            host: "github.com",
+            url: "https://github.com/example-org/cca-app-mirror/releases/download/codex-desktop-1.5.0/codex.zip",
+          },
+        ],
       },
       {
         id: "claude-desktop",
@@ -91,7 +165,15 @@ test("InstallerCatalogSection makes zero startup network calls, lets users add &
         sha256: claudeSha,
         releaseNotesUrl: null,
         binaryName: null,
-        sources: [{ kind: "official", regionHint: "global", priority: 1, host: "example.invalid", url: "https://example.invalid/Claude-Setup.exe" }],
+        sources: [
+          {
+            kind: "official",
+            regionHint: "global",
+            priority: 1,
+            host: "downloads.claude.ai",
+            url: "https://downloads.claude.ai/releases/Claude-Setup.exe",
+          },
+        ],
       },
       {
         id: "antigravity-desktop",
@@ -103,7 +185,15 @@ test("InstallerCatalogSection makes zero startup network calls, lets users add &
         sha256: agSha,
         releaseNotesUrl: null,
         binaryName: null,
-        sources: [{ kind: "official", regionHint: "global", priority: 1, host: "example.invalid", url: "https://example.invalid/Antigravity.exe" }],
+        sources: [
+          {
+            kind: "mirror",
+            regionHint: "cn",
+            priority: 1,
+            host: "dl.example.cn",
+            url: "https://dl.example.cn/dl/antigravity-desktop/2.38.0/windows-x64/Antigravity.exe",
+          },
+        ],
       },
     ],
   };
@@ -117,7 +207,7 @@ test("InstallerCatalogSection makes zero startup network calls, lets users add &
     verifiedPath: `C:/state/downloads/${params.appId === "codex-desktop" ? codexSha : claudeSha}.verified`,
     exportedPath: `C:/Users/demo/Downloads/${params.appId}-${params.version}-windows-x64.${params.appId === "codex-desktop" ? "zip" : "exe"}`,
     fileName: `${params.appId}-${params.version}-windows-x64.${params.appId === "codex-desktop" ? "zip" : "exe"}`,
-    sourceUrl: "https://mirror.example.cn/https://example.invalid/pkg",
+    sourceUrl: params.selectedSourceUrl,
     sizeBytes: 1024,
     sha256: params.appId === "codex-desktop" ? codexSha : claudeSha,
     resumedFromBytes: 0,
@@ -147,43 +237,43 @@ test("InstallerCatalogSection makes zero startup network calls, lets users add &
   expect(container.textContent).toContain("切换下载源");
   expect(container.querySelector('[aria-label="选择下载源"]').textContent).toContain("GitHub 官方源");
 
-  // Add a custom CN mirror proxy source
+  const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+
+  // 1) Add a standalone self-hosted R2/Worker mirror (default mode: custom-manifest)
   const addBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "添加自定义源");
   await act(async () => addBtn.click());
   const addBox = container.querySelector('[aria-label="添加自定义下载源"]');
   const inputs = [...addBox.querySelectorAll("input")];
-  const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
   await act(async () => {
-    setInput.call(inputs[0], "国内加速代理");
+    setInput.call(inputs[0], "自建 R2 镜像");
     inputs[0].dispatchEvent(new Event("input", { bubbles: true }));
-    setInput.call(inputs[1], "https://mirror.example.cn/");
+    setInput.call(inputs[1], "https://dl.example.cn/");
     inputs[1].dispatchEvent(new Event("input", { bubbles: true }));
   });
   const saveBtn = [...addBox.querySelectorAll("button")].find((b) => b.textContent === "保存并切换至此源");
   await act(async () => saveBtn.click());
-  expect(container.querySelector('[aria-label="选择下载源"]').selectedOptions[0].textContent).toBe("国内加速代理");
+  expect(container.querySelector('[aria-label="选择下载源"]').selectedOptions[0].textContent).toBe("自建 R2 镜像");
 
-  // Explicitly fetch manifest through the chosen CN mirror proxy
+  // Fetches https://dl.example.cn/catalog.json directly with mirrorPrefix: null
   const fetchBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "检测并拉取安装包列表");
   await act(async () => fetchBtn.click());
-  expect(ipc.fetchCatalogManifest).toHaveBeenCalledWith(
-    "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/catalog/catalog.json",
-    { expectedManifestSha256: null, mirrorPrefix: "https://mirror.example.cn/" },
-  );
+  expect(ipc.fetchCatalogManifest).toHaveBeenCalledWith("https://dl.example.cn/catalog.json", {
+    expectedManifestSha256: null,
+    mirrorPrefix: null,
+  });
   expect(container.textContent).toContain("Codex Desktop");
   expect(container.textContent).toContain("Claude Desktop");
   expect(container.textContent).toContain("Antigravity Desktop");
 
-  // Download Codex portable-zip -> exposes one-click "一键导入并汉化" AND "打开所在目录"
+  // Download Codex from CN mirror (priority 1) and hand off to one-click import
   const downloadBtns = [...container.querySelectorAll("button")].filter((b) => b.textContent.includes("下载安装包"));
   expect(downloadBtns).toHaveLength(3);
   await act(async () => downloadBtns[0].click());
   expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledWith(
     expect.objectContaining({
       appId: "codex-desktop",
-      version: "1.5.0",
-      platform: "windows-x64",
-      mirrorPrefix: "https://mirror.example.cn/",
+      selectedSourceUrl: "https://dl.example.cn/dl/codex-desktop/1.5.0/windows-x64/codex.zip",
+      mirrorPrefix: null,
       exportToDownloads: true,
     }),
   );
@@ -198,8 +288,40 @@ test("InstallerCatalogSection makes zero startup network calls, lets users add &
     }),
   );
 
-  // Download Claude native-installer -> exposes "打开所在目录" and safe reveal IPC
-  await act(async () => downloadBtns[1].click());
+  // 2) Add a GitHub proxy prefix source -> prefers GitHub-hosted artifact source and warns on non-GitHub hosts
+  const addBtn2 = [...container.querySelectorAll("button")].find((b) => b.textContent === "添加自定义源");
+  await act(async () => addBtn2.click());
+  const addBox2 = container.querySelector('[aria-label="添加自定义下载源"]');
+  const proxyTab = [...addBox2.querySelectorAll("button")].find((b) => b.textContent === "GitHub 代理前缀");
+  await act(async () => proxyTab.click());
+  const proxyInputs = [...addBox2.querySelectorAll("input")];
+  await act(async () => {
+    setInput.call(proxyInputs[0], "国内 GitHub 代理");
+    proxyInputs[0].dispatchEvent(new Event("input", { bubbles: true }));
+    setInput.call(proxyInputs[1], "https://proxy.example.cn/");
+    proxyInputs[1].dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const saveBtn2 = [...addBox2.querySelectorAll("button")].find((b) => b.textContent === "保存并切换至此源");
+  await act(async () => saveBtn2.click());
+
+  // Non-GitHub entries (Claude downloads.claude.ai) display a clear warning under proxy prefix mode
+  expect(container.textContent).toContain("当前节点非 GitHub 域名");
+
+  // Codex has both dl.example.cn and github.com -> proxy mode automatically selects github.com!
+  const downloadBtnsAfterProxy = [...container.querySelectorAll("button")].filter(
+    (b) => b.textContent.includes("下载安装包") || b.textContent.includes("重新下载"),
+  );
+  await act(async () => downloadBtnsAfterProxy[0].click());
+  expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      appId: "codex-desktop",
+      selectedSourceUrl: "https://github.com/example-org/cca-app-mirror/releases/download/codex-desktop-1.5.0/codex.zip",
+      mirrorPrefix: "https://proxy.example.cn/",
+    }),
+  );
+
+  // Download Claude native-installer -> exposes safe reveal IPC
+  await act(async () => downloadBtnsAfterProxy[1].click());
   const revealBtns = [...container.querySelectorAll("button")].filter((b) => b.textContent === "打开所在目录");
   expect(revealBtns.length).toBeGreaterThanOrEqual(2);
   await act(async () => revealBtns[1].click());

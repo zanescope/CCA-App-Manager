@@ -133,6 +133,9 @@ fn resolve_with_mirror_prefix(
         return Ok(trimmed_target.to_string());
     };
     let prefix = validate_mirror_prefix(raw_prefix)?;
+    if trimmed_target.starts_with(&prefix) {
+        return Ok(trimmed_target.to_string());
+    }
     let combined = format!("{prefix}{trimmed_target}");
     let parsed_combined = Url::parse(&combined)
         .map_err(|_| WorkbenchError::precondition("拼接镜像代理后的下载地址无效。"))?;
@@ -171,6 +174,8 @@ fn infer_artifact_extension(
             let lower = last.to_ascii_lowercase();
             for ext in [
                 ".tar.gz",
+                ".msixbundle",
+                ".msix",
                 ".zip",
                 ".exe",
                 ".msi",
@@ -828,5 +833,47 @@ mod tests {
             ok,
             "https://mirror.example.invalid/https://github.com/example/app.zip"
         );
+        // Never double-prepend when target URL already begins with the exact mirror prefix
+        let idempotent =
+            resolve_with_mirror_prefix(&ok, Some("https://mirror.example.invalid/")).unwrap();
+        assert_eq!(idempotent, ok);
+    }
+
+    #[test]
+    fn export_filename_preserves_msix_and_example_catalog_passes_manifest_schema() {
+        assert_eq!(
+            build_export_filename(
+                "codex-desktop",
+                "26.1120.0",
+                "windows-x64",
+                "https://mirror.example.invalid/dl/codex-desktop/26.1120.0/Codex-win-x64.msix",
+                InstallerKind::NativeInstaller,
+            ),
+            "codex-desktop-26.1120.0-windows-x64.msix"
+        );
+        assert_eq!(
+            build_export_filename(
+                "claude-desktop",
+                "1.2.0",
+                "windows-x64",
+                "https://mirror.example.invalid/dl/claude-desktop/1.2.0/Claude-win.msixbundle",
+                InstallerKind::NativeInstaller,
+            ),
+            "claude-desktop-1.2.0-windows-x64.msixbundle"
+        );
+        let example_bytes = include_bytes!("../../../catalog/catalog.example.json");
+        let verified = verify_and_parse_manifest(
+            example_bytes,
+            "catalog.example.json",
+            None,
+            &CatalogTrustPolicy::default(),
+        )
+        .expect("catalog.example.json must stay strictly schema-valid");
+        assert!(verified.manifest.apps.len() >= 3);
+        assert!(verified
+            .manifest
+            .allowed_redirect_hosts
+            .iter()
+            .any(|h| h == "release-assets.githubusercontent.com"));
     }
 }

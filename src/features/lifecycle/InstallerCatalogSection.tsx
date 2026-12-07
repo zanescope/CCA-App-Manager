@@ -8,6 +8,7 @@ import {
   buildDefaultDownloadSources,
   detectCurrentPlatform,
   extractUrlHost,
+  isGitHubHostedUrl,
   loadCustomDownloadSources,
   loadSelectedDownloadSourceId,
   saveCustomDownloadSources,
@@ -115,7 +116,7 @@ export function InstallerCatalogSection({
   }, [detectedPlatform, userChangedPlatform]);
 
   const [addingCustom, setAddingCustom] = useState(false);
-  const [customMode, setCustomMode] = useState<"mirror-proxy" | "custom-manifest">("mirror-proxy");
+  const [customMode, setCustomMode] = useState<"custom-manifest" | "mirror-proxy">("custom-manifest");
   const [customLabel, setCustomLabel] = useState("");
   const [customUrl, setCustomUrl] = useState("");
   const [customSha, setCustomSha] = useState("");
@@ -176,6 +177,12 @@ export function InstallerCatalogSection({
       return chosen;
     }
     const ordered = [...app.sources].sort((a, b) => a.priority - b.priority);
+    if (activeSource?.mirrorPrefix) {
+      const githubFirst = ordered.find((src) => isGitHubHostedUrl(src.url));
+      if (githubFirst) {
+        return githubFirst.url;
+      }
+    }
     return ordered[0]?.url ?? null;
   }
 
@@ -241,20 +248,26 @@ export function InstallerCatalogSection({
             <div className="seg" role="group" aria-label="自定义源类型">
               <button
                 type="button"
-                className={customMode === "mirror-proxy" ? "active" : ""}
-                onClick={() => { setCustomMode("mirror-proxy"); setCustomError(null); }}
-              >
-                镜像代理前缀（推荐）
-              </button>
-              <button
-                type="button"
                 className={customMode === "custom-manifest" ? "active" : ""}
                 onClick={() => { setCustomMode("custom-manifest"); setCustomError(null); }}
               >
-                完整清单 URL
+                独立镜像站 / 清单（推荐）
+              </button>
+              <button
+                type="button"
+                className={customMode === "mirror-proxy" ? "active" : ""}
+                onClick={() => { setCustomMode("mirror-proxy"); setCustomError(null); }}
+              >
+                GitHub 代理前缀
               </button>
             </div>
           </div>
+
+          <p className="brand-sub" style={{ margin: 0 }}>
+            {customMode === "custom-manifest"
+              ? "适用于自建 Cloudflare Worker / R2 / 阿里云 OSS / 腾讯云 COS 镜像站：填站点根域名（自动补全 /catalog.json）或完整清单地址。"
+              : "仅适合加速托管在 GitHub（github.com / raw.githubusercontent.com）的清单与发行包；非 GitHub 官方直链请改用「独立镜像站 / 清单」。"}
+          </p>
 
           <div className="form-grid" style={{ marginBottom: 0 }}>
             <label className="field">
@@ -262,19 +275,21 @@ export function InstallerCatalogSection({
               <input
                 value={customLabel}
                 onChange={(e) => { setCustomLabel(e.target.value); setCustomError(null); }}
-                placeholder={customMode === "mirror-proxy" ? "例如：国内加速代理" : "例如：自建 R2 / OSS 镜像"}
+                placeholder={customMode === "custom-manifest" ? "例如：自建 R2 / OSS 镜像" : "例如：GitHub 加速代理"}
               />
             </label>
             <label className="field">
-              {customMode === "mirror-proxy" ? "镜像代理 HTTPS 前缀" : "软件清单 HTTPS 地址（catalog.json）"}
+              {customMode === "custom-manifest"
+                ? "镜像站 HTTPS 地址或清单 URL"
+                : "GitHub 代理 HTTPS 前缀"}
               <input
                 type="url"
                 value={customUrl}
                 onChange={(e) => { setCustomUrl(e.target.value); setCustomError(null); }}
                 placeholder={
-                  customMode === "mirror-proxy"
-                    ? "例如：https://mirror.example.cn/"
-                    : "例如：https://dl.example.cn/cca/catalog.json"
+                  customMode === "custom-manifest"
+                    ? "例如：https://dl.example.cn/ 或 https://dl.example.cn/catalog.json"
+                    : "例如：https://proxy.example.cn/"
                 }
               />
             </label>
@@ -409,7 +424,7 @@ export function InstallerCatalogSection({
                     </div>
 
                     <div className="card-actions" style={{ marginTop: 0 }}>
-                      {!activeSource?.mirrorPrefix && app.sources.length > 1 && (
+                      {app.sources.length > 1 && (
                         <select
                           aria-label={`选择 ${formatAppName(app.id)} 节点`}
                           className="catalog-node-select"
@@ -423,7 +438,13 @@ export function InstallerCatalogSection({
                             .sort((a, b) => a.priority - b.priority)
                             .map((src) => (
                               <option key={src.url} value={src.url}>
-                                {src.regionHint?.toLowerCase() === "cn" ? "CN 镜像" : src.kind === "mirror" ? "镜像源" : "官方源"}
+                                {src.regionHint?.toLowerCase() === "cn"
+                                  ? "CN 镜像"
+                                  : isGitHubHostedUrl(src.url)
+                                    ? "GitHub 镜像"
+                                    : src.kind === "mirror"
+                                      ? "镜像源"
+                                      : "官方源"}
                                 {privacyMode ? "" : ` · ${src.host}`}
                               </option>
                             ))}
@@ -452,6 +473,12 @@ export function InstallerCatalogSection({
                       </BusyButton>
                     </div>
                   </div>
+
+                  {activeSource?.mirrorPrefix && chosenSourceUrl && !isGitHubHostedUrl(chosenSourceUrl) && (
+                    <div className="brand-sub" style={{ color: "var(--warn-text)", fontSize: 11.5 }}>
+                      提示：当前节点非 GitHub 域名，部分公共 GitHub 代理可能拒接；建议切换 GitHub 镜像节点或改用独立镜像站。
+                    </div>
+                  )}
 
                   {downloaded && (
                     <div className="catalog-download-result" role="status">

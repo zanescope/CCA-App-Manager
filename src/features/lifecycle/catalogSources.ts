@@ -24,6 +24,12 @@ export interface DownloadSourceProfile {
 const CUSTOM_SOURCES_STORAGE_KEY = "cca.ui.catalogSources.v1";
 const SELECTED_SOURCE_STORAGE_KEY = "cca.ui.selectedCatalogSource.v1";
 const SHA256_RE = /^[0-9a-fA-F]{64}$/;
+const GITHUB_HOSTS = new Set([
+  "github.com",
+  "raw.githubusercontent.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+]);
 
 export function extractUrlHost(raw: string): string {
   try {
@@ -31,6 +37,32 @@ export function extractUrlHost(raw: string): string {
   } catch {
     return raw;
   }
+}
+
+export function isGitHubHostedUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" && GITHUB_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Normalize a standalone mirror endpoint or manifest URL into a concrete `catalog.json` URL.
+ * - `https://mirror.example.cn` -> `https://mirror.example.cn/catalog.json`
+ * - `https://mirror.example.cn/cca/` -> `https://mirror.example.cn/cca/catalog.json`
+ * - `https://mirror.example.cn/custom-manifest.json` -> unchanged
+ */
+export function resolveStandaloneManifestUrl(raw: string): string {
+  const parsed = new URL(raw.trim());
+  const lowerPath = parsed.pathname.toLowerCase();
+  if (lowerPath.endsWith(".json")) {
+    return parsed.toString();
+  }
+  const basePath = parsed.pathname.endsWith("/") ? parsed.pathname : `${parsed.pathname}/`;
+  parsed.pathname = `${basePath}catalog.json`;
+  return parsed.toString();
 }
 
 export function detectCurrentPlatform(scan: AllAppsScanReport | null): CatalogPlatform {
@@ -47,30 +79,44 @@ export function detectCurrentPlatform(scan: AllAppsScanReport | null): CatalogPl
 
 export function buildDefaultDownloadSources(flavor: BuildFlavor | null): DownloadSourceProfile[] {
   const manifestUrl = flavor?.catalogManifestUrl?.trim();
+  const pin = flavor?.catalogVerifySha256?.trim() || null;
+  const sources: DownloadSourceProfile[] = [];
+  const seenManifestUrls = new Set<string>();
+
   if (manifestUrl) {
-    const pin = flavor?.catalogVerifySha256?.trim() || null;
-    const sources: DownloadSourceProfile[] = [
-      {
-        id: "flavor-official",
-        label: "发行版默认源",
-        kind: "flavor",
-        manifestUrl,
-        expectedManifestSha256: pin,
-        mirrorPrefix: null,
-      },
-    ];
-    for (const [index, mirror] of (flavor?.mirrorBaseUrls ?? []).entries()) {
-      const trimmed = mirror.trim();
-      if (!trimmed) continue;
-      sources.push({
-        id: `flavor-mirror-${index}`,
-        label: `预置镜像源 ${index + 1}（${extractUrlHost(trimmed)}）`,
-        kind: "flavor",
-        manifestUrl,
-        expectedManifestSha256: pin,
-        mirrorPrefix: trimmed,
-      });
+    sources.push({
+      id: "flavor-official",
+      label: `发行版默认源（${extractUrlHost(manifestUrl)}）`,
+      kind: "flavor",
+      manifestUrl,
+      expectedManifestSha256: pin,
+      mirrorPrefix: null,
+    });
+    seenManifestUrls.add(manifestUrl);
+  }
+
+  for (const [index, mirror] of (flavor?.mirrorBaseUrls ?? []).entries()) {
+    const trimmed = mirror.trim();
+    if (!trimmed) continue;
+    let resolvedManifest: string;
+    try {
+      resolvedManifest = resolveStandaloneManifestUrl(trimmed);
+    } catch {
+      continue;
     }
+    if (seenManifestUrls.has(resolvedManifest)) continue;
+    seenManifestUrls.add(resolvedManifest);
+    sources.push({
+      id: `flavor-mirror-${index}`,
+      label: `预置镜像站 ${index + 1}（${extractUrlHost(resolvedManifest)}）`,
+      kind: "flavor",
+      manifestUrl: resolvedManifest,
+      expectedManifestSha256: pin,
+      mirrorPrefix: null,
+    });
+  }
+
+  if (sources.length > 0) {
     return sources;
   }
 
@@ -159,7 +205,7 @@ export function validateCustomSourceInput(params: {
 }): { ok: true; profile: DownloadSourceProfile } | { ok: false; error: string } {
   const label = params.label.trim();
   if (!label) {
-    return { ok: false, error: "请填写下载源名称（例如：国内加速镜像）。" };
+    return { ok: false, error: "请填写下载源名称（例如：自建镜像站或国内加速代理）。" };
   }
   const rawUrl = params.url.trim();
   let parsed: URL;
@@ -199,7 +245,7 @@ export function validateCustomSourceInput(params: {
       id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       label,
       kind: "custom",
-      manifestUrl: parsed.toString(),
+      manifestUrl: resolveStandaloneManifestUrl(parsed.toString()),
       expectedManifestSha256: trimmedSha ? trimmedSha.toLowerCase() : null,
       mirrorPrefix: null,
     },

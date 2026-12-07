@@ -1,0 +1,31 @@
+// Copy to `wrangler.jsonc` in your own mirror repository and fill in your own bucket/domain.
+// Never commit real Access Keys or Secrets — upload them via `wrangler secret put`.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cca-mirror-router",
+  "main": "./worker/download-router.mjs",
+  "compatibility_date": "2026-01-01",
+  "r2_buckets": [
+    {
+      "binding": "R2_BUCKET",
+      "bucket_name": "your-cca-mirror-r2-bucket"
+    }
+  ],
+  "vars": {
+    // Optional key prefix inside R2 and China S3 buckets (leave empty for bucket root)
+    "R2_PREFIX": "",
+    "CN_S3_PREFIX": "",
+
+    // Optional Phase-2 China Mainland S3-compatible mirror (Aliyun OSS / Tencent COS / S3).
+    // Leave CN_S3_ENDPOINT and CN_S3_BUCKET empty during $0 Phase 1 to serve everyone directly from R2.
+    "CN_S3_ENDPOINT": "",
+    "CN_S3_BUCKET": "",
+    "CN_S3_REGION": "oss-cn-hangzhou",
+    // Use "virtual-host" for Aliyun OSS / Tencent COS / AWS S3, or "path" for MinIO/path-style S3.
+    "CN_S3_ADDRESSING_STYLE": "virtual-host",
+    "CN_S3_EXPIRES_SECONDS": "900"
+  }
+  // Upload credentials as Wrangler secrets when enabling Phase-2 China S3 routing:
+  //   wrangler secret put CN_S3_ACCESS_KEY_ID
+  //   wrangler secret put CN_S3_SECRET_ACCESS_KEY
+}

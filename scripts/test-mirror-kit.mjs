@@ -1,0 +1,508 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { buildCatalogArtifacts } from "../mirror-kit/scripts/lib/catalog.mjs";
+import { buildS3TargetUrl, presignS3GetUrl, signS3Request } from "../mirror-kit/scripts/lib/sigv4.mjs";
+import { parseSparkleAppcast } from "../mirror-kit/scripts/lib/sparkle.mjs";
+import { runProbeCycle } from "../mirror-kit/scripts/probe-upstream.mjs";
+import { uploadFileToS3 } from "../mirror-kit/scripts/sync-s3.mjs";
+import { handleRequest, parseSingleByteRange, validateObjectKey } from "../mirror-kit/worker/download-router.mjs";
+import { dispatchAllTargets } from "../mirror-kit/worker/github-dispatcher.mjs";
+
+function sha256(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function createMockR2Bucket(initialObjects = {}) {
+  const store = new Map();
+  for (const [key, value] of Object.entries(initialObjects)) {
+    const bytes = typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value);
+    store.set(key, {
+      bytes,
+      httpEtag: `"${sha256(bytes).slice(0, 16)}"`,
+      httpMetadata: {
+        contentType: key.endsWith(".json") ? "application/json; charset=utf-8" : "application/octet-stream",
+      },
+    });
+  }
+  return {
+    async head(key) {
+      const item = store.get(key);
+      if (!item) return null;
+      return { size: item.bytes.length, httpEtag: item.httpEtag, httpMetadata: item.httpMetadata };
+    },
+    async get(key, options) {
+      const item = store.get(key);
+      if (!item) return null;
+      const slice = options?.range
+        ? item.bytes.subarray(options.range.offset, options.range.offset + options.range.length)
+        : item.bytes;
+      return {
+        size: item.bytes.length,
+        httpEtag: item.httpEtag,
+        httpMetadata: item.httpMetadata,
+        body: new Uint8Array(slice),
+      };
+    },
+  };
+}
+
+test("SigV4 helper supports virtual-host (OSS/COS) and path-style (R2) signing and rejects insecure URLs", async () => {
+  const fixedNow = new Date("2026-12-08T00:00:00Z");
+
+  const ossTarget = buildS3TargetUrl({
+    endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+    bucket: "cca-cn-mirror",
+    key: "codex-desktop/26.1120.0/windows-x64/Codex.msix",
+    addressingStyle: "virtual-host",
+  });
+  assert.equal(
+    ossTarget.url,
+    "https://cca-cn-mirror.oss-cn-hangzhou.aliyuncs.com/codex-desktop/26.1120.0/windows-x64/Codex.msix",
+  );
+
+  const r2Target = buildS3TargetUrl({
+    endpoint: "https://account123.r2.cloudflarestorage.com",
+    bucket: "cca-r2",
+    key: "catalog.json",
+    addressingStyle: "path",
+  });
+  assert.equal(r2Target.url, "https://account123.r2.cloudflarestorage.com/cca-r2/catalog.json");
+
+  const signed1 = await presignS3GetUrl({
+    endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+    bucket: "cca-cn-mirror",
+    key: "codex-desktop/26.1120.0/windows-x64/Codex.msix",
+    region: "oss-cn-hangzhou",
+    accessKeyId: "AKID_FIXTURE",
+    secretAccessKey: "SECRET_FIXTURE",
+    expiresSeconds: 10, // clamped to 60
+    addressingStyle: "virtual-host",
+    now: fixedNow,
+  });
+  const signed2 = await presignS3GetUrl({
+    endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+    bucket: "cca-cn-mirror",
+    key: "codex-desktop/26.1120.0/windows-x64/Codex.msix",
+    region: "oss-cn-hangzhou",
+    accessKeyId: "AKID_FIXTURE",
+    secretAccessKey: "SECRET_FIXTURE",
+    expiresSeconds: 10,
+    addressingStyle: "virtual-host",
+    now: fixedNow,
+  });
+  assert.equal(signed1.url, signed2.url);
+  const parsed = new URL(signed1.url);
+  assert.equal(parsed.hostname, "cca-cn-mirror.oss-cn-hangzhou.aliyuncs.com");
+  assert.equal(parsed.searchParams.get("X-Amz-Algorithm"), "AWS4-HMAC-SHA256");
+  assert.equal(parsed.searchParams.get("X-Amz-Expires"), "60");
+  assert.match(parsed.searchParams.get("X-Amz-Signature") || "", /^[0-9a-f]{64}$/);
+
+  const req = await signS3Request({
+    method: "PUT",
+    endpoint: "https://account123.r2.cloudflarestorage.com",
+    bucket: "cca-r2",
+    key: "catalog.json",
+    region: "auto",
+    accessKeyId: "AKID_FIXTURE",
+    secretAccessKey: "SECRET_FIXTURE",
+    addressingStyle: "path",
+    now: fixedNow,
+  });
+  assert.match(req.headers.authorization, /^AWS4-HMAC-SHA256 Credential=AKID_FIXTURE\/20261208\/auto\/s3\/aws4_request/);
+
+  assert.throws(
+    () =>
+      buildS3TargetUrl({
+        endpoint: "http://oss-cn-hangzhou.aliyuncs.com",
+        bucket: "cca-cn-mirror",
+        key: "a.bin",
+      }),
+    /https:\/\//,
+  );
+});
+
+test("Sparkle appcast parser selects highest version and ignores delta enclosures", () => {
+  const xml = `<?xml version="1.0" encoding="utf-8"?>
+  <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+    <channel>
+      <item>
+        <sparkle:shortVersionString>26.915.0</sparkle:shortVersionString>
+        <enclosure url="https://downloads.example.invalid/Codex-26.915.0.dmg" length="1000" />
+      </item>
+      <item>
+        <sparkle:shortVersionString>26.1120.1</sparkle:shortVersionString>
+        <sparkle:deltas>
+          <enclosure url="https://downloads.example.invalid/Codex-delta.delta" length="50" />
+        </sparkle:deltas>
+        <enclosure url="https://downloads.example.invalid/Codex-26.1120.1.dmg?a=1&amp;b=2" length="2048" sparkle:edSignature="sig123" />
+      </item>
+    </channel>
+  </rss>`;
+
+  const items = parseSparkleAppcast(xml);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].version, "26.1120.1");
+  assert.equal(items[0].url, "https://downloads.example.invalid/Codex-26.1120.1.dmg?a=1&b=2");
+  assert.equal(items[0].length, 2048);
+  assert.equal(items[0].edSignature, "sig123");
+});
+
+test("download-router Worker serves 200 OK metadata, Range/206 from R2, and CN S3 presigned 302 geo-routing", async () => {
+  const payload = Buffer.from("0123456789abcdef-installer-bytes");
+  const catalogBody = JSON.stringify({ schemaVersion: 1, publishedAt: "2026-12-08T00:00:00Z", apps: [] });
+  const r2 = createMockR2Bucket({
+    "catalog.json": catalogBody,
+    "SHA256SUMS.txt": `${sha256(payload)}  codex-desktop/1.0.0/windows-x64/Codex.msix\n`,
+    "codex-desktop/1.0.0/windows-x64/Codex.msix": payload,
+  });
+
+  // Phase 1 ($0 R2-only mode: CN_S3_* unset)
+  const phase1Env = { R2_BUCKET: r2 };
+
+  // Metadata MUST return 200 OK directly (zero 302 redirect!)
+  const metaResp = await handleRequest(new Request("https://dl.example.invalid/catalog.json"), phase1Env);
+  assert.equal(metaResp.status, 200);
+  assert.equal(metaResp.headers.get("X-Mirror-Route"), "r2-metadata");
+  assert.equal(await metaResp.text(), catalogBody);
+
+  // US visitor gets R2 direct 200 + Accept-Ranges
+  const usResp = await handleRequest(
+    new Request("https://dl.example.invalid/dl/codex-desktop/1.0.0/windows-x64/Codex.msix", {
+      headers: { "CF-IPCountry": "US" },
+    }),
+    phase1Env,
+  );
+  assert.equal(usResp.status, 200);
+  assert.equal(usResp.headers.get("X-Mirror-Route"), "r2-direct");
+  assert.equal(usResp.headers.get("Accept-Ranges"), "bytes");
+  assert.deepEqual(Buffer.from(await usResp.arrayBuffer()), payload);
+
+  // Range resume request returns 206 Partial Content with exact slice
+  const rangeResp = await handleRequest(
+    new Request("https://dl.example.invalid/dl/codex-desktop/1.0.0/windows-x64/Codex.msix", {
+      headers: { "CF-IPCountry": "US", Range: "bytes=4-11" },
+    }),
+    phase1Env,
+  );
+  assert.equal(rangeResp.status, 206);
+  assert.equal(rangeResp.headers.get("Content-Range"), `bytes 4-11/${payload.length}`);
+  assert.equal(await rangeResp.text(), "456789ab");
+
+  // Unsatisfiable range returns 416
+  const badRange = await handleRequest(
+    new Request("https://dl.example.invalid/dl/codex-desktop/1.0.0/windows-x64/Codex.msix", {
+      headers: { Range: "bytes=99999-" },
+    }),
+    phase1Env,
+  );
+  assert.equal(badRange.status, 416);
+
+  // CN visitor in Phase 1 (no CN S3 configured yet) falls back cleanly to R2 direct
+  const cnPhase1 = await handleRequest(
+    new Request("https://dl.example.invalid/dl/codex-desktop/1.0.0/windows-x64/Codex.msix", {
+      headers: { "CF-IPCountry": "CN" },
+    }),
+    phase1Env,
+  );
+  assert.equal(cnPhase1.status, 200);
+  assert.equal(cnPhase1.headers.get("X-Mirror-Route"), "r2-direct");
+
+  // Phase 2 (China OSS/COS configured): CN visitor gets 302 SigV4 presigned URL, while /r2 stays R2 direct
+  const phase2Env = {
+    R2_BUCKET: r2,
+    CN_S3_ENDPOINT: "https://oss-cn-hangzhou.aliyuncs.com",
+    CN_S3_BUCKET: "cca-cn-bucket",
+    CN_S3_REGION: "oss-cn-hangzhou",
+    CN_S3_ADDRESSING_STYLE: "virtual-host",
+    CN_S3_ACCESS_KEY_ID: "AKID_CN_TEST",
+    CN_S3_SECRET_ACCESS_KEY: "SUPER_SECRET_NEVER_LEAK",
+  };
+  const cnPhase2 = await handleRequest(
+    new Request("https://dl.example.invalid/dl/codex-desktop/1.0.0/windows-x64/Codex.msix", {
+      headers: { "CF-IPCountry": "CN" },
+    }),
+    phase2Env,
+    new Date("2026-12-08T00:00:00Z"),
+  );
+  assert.equal(cnPhase2.status, 302);
+  assert.equal(cnPhase2.headers.get("X-Mirror-Route"), "cn-s3-presigned");
+  assert.equal(cnPhase2.headers.get("Cache-Control"), "no-store");
+  const redirectLoc = new URL(cnPhase2.headers.get("Location") || "");
+  assert.equal(redirectLoc.hostname, "cca-cn-bucket.oss-cn-hangzhou.aliyuncs.com");
+  assert.equal(redirectLoc.searchParams.get("X-Amz-Algorithm"), "AWS4-HMAC-SHA256");
+
+  // Explicit /r2 route remains R2 direct even for CN visitors
+  const r2Explicit = await handleRequest(
+    new Request("https://dl.example.invalid/r2/codex-desktop/1.0.0/windows-x64/Codex.msix", {
+      headers: { "CF-IPCountry": "CN" },
+    }),
+    phase2Env,
+  );
+  assert.equal(r2Explicit.status, 200);
+  assert.equal(r2Explicit.headers.get("X-Mirror-Route"), "r2-direct");
+
+  // Path traversal & illegal keys rejected (normalized traversal -> 404, invalid segment -> 400) & /health never leaks secrets
+  assert.equal(validateObjectKey("../etc/passwd"), null);
+  assert.equal(validateObjectKey("%2e%2e/secret"), null);
+  const normalizedTraversal = await handleRequest(new Request("https://dl.example.invalid/dl/%2e%2e/secret"), phase2Env);
+  assert.equal(normalizedTraversal.status, 404);
+  const encodedDots = await handleRequest(new Request("https://dl.example.invalid/dl/codex/a..b/file.msix"), phase2Env);
+  assert.equal(encodedDots.status, 400);
+  const encodedBackslash = await handleRequest(new Request("https://dl.example.invalid/dl/codex%5Cevil.msix"), phase2Env);
+  assert.equal(encodedBackslash.status, 400);
+
+  const health = await handleRequest(new Request("https://dl.example.invalid/health"), phase2Env);
+  assert.equal(health.status, 200);
+  const healthText = await health.text();
+  assert.equal(healthText.includes("SUPER_SECRET_NEVER_LEAK"), false);
+  assert.equal(JSON.parse(healthText).cnS3Configured, true);
+
+  assert.equal(parseSingleByteRange("bytes=0-3", 10).length, 4);
+});
+
+test("End-to-end probe -> dedupe -> catalog build -> S3 upload with SHA-256 skip (hermetic in-memory HTTP)", async () => {
+  const claudeBytes = Buffer.from("official-claude-msix-payload");
+  const codexBytes = Buffer.from("official-codex-dmg-payload");
+  const agBytes = Buffer.from("official-antigravity-exe-payload");
+
+  const upstreamBase = "https://upstream.example.invalid";
+  const upstreamFetch = async (urlStr, init = {}) => {
+    const url = new URL(urlStr);
+    const method = (init.method || "GET").toUpperCase();
+    if (url.pathname === "/claude/latest/redirect") {
+      return new Response(null, {
+        status: 302,
+        headers: { Location: `${upstreamBase}/files/Claude-1.4.2-win-x64.msix` },
+      });
+    }
+    if (url.pathname === "/files/Claude-1.4.2-win-x64.msix") {
+      return new Response(method === "HEAD" ? null : claudeBytes, {
+        status: 200,
+        headers: { "Content-Length": String(claudeBytes.length) },
+      });
+    }
+    if (url.pathname === "/codex/appcast.xml") {
+      return new Response(
+        `<rss><channel><item>
+          <sparkle:shortVersionString>26.1120.0</sparkle:shortVersionString>
+          <enclosure url="${upstreamBase}/files/Codex-26.1120.0-macos-arm64.dmg" length="${codexBytes.length}" />
+        </item></channel></rss>`,
+        { status: 200, headers: { "Content-Type": "application/xml" } },
+      );
+    }
+    if (url.pathname === "/files/Codex-26.1120.0-macos-arm64.dmg") {
+      return new Response(method === "HEAD" ? null : codexBytes, {
+        status: 200,
+        headers: { "Content-Length": String(codexBytes.length) },
+      });
+    }
+    if (url.pathname === "/antigravity/releases.json") {
+      return new Response(
+        JSON.stringify({
+          windows: {
+            x64: {
+              version: "2.39.0",
+              url: `${upstreamBase}/files/Antigravity-2.39.0-win-x64.exe`,
+              sha256: sha256(agBytes),
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.pathname === "/files/Antigravity-2.39.0-win-x64.exe") {
+      return new Response(method === "HEAD" ? null : agBytes, {
+        status: 200,
+        headers: { "Content-Length": String(agBytes.length) },
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  const s3Store = new Map();
+  let putCount = 0;
+  const s3Fetch = async (urlStr, init = {}) => {
+    const url = new URL(urlStr);
+    const method = (init.method || "GET").toUpperCase();
+    const key = url.pathname;
+    if (method === "HEAD") {
+      const existing = s3Store.get(key);
+      if (!existing) return new Response(null, { status: 404 });
+      return new Response(null, {
+        status: 200,
+        headers: {
+          "Content-Length": String(existing.body.length),
+          "x-amz-meta-sha256": existing.sha256,
+        },
+      });
+    }
+    if (method === "PUT") {
+      assert.match(init.headers?.authorization || "", /^AWS4-HMAC-SHA256 /);
+      putCount += 1;
+      s3Store.set(key, {
+        body: Buffer.from(init.body),
+        sha256: String(init.headers?.["x-amz-meta-sha256"] || ""),
+      });
+      return new Response(null, { status: 200 });
+    }
+    return new Response("Method Not Allowed", { status: 405 });
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-mirror-kit-"));
+
+  try {
+    const config = {
+      targets: [
+        {
+          id: "claude-desktop",
+          kind: "desktop",
+          platform: "windows-x64",
+          installerKind: "native-installer",
+          strategy: "http-redirect",
+          probeUrl: `${upstreamBase}/claude/latest/redirect`,
+          versionRegex: "([0-9]+\\.[0-9]+\\.[0-9]+)",
+          fileNameTemplate: "Claude-{version}-win-x64.msix",
+        },
+        {
+          id: "codex-desktop",
+          kind: "desktop",
+          platform: "macos-arm64",
+          installerKind: "native-installer",
+          strategy: "sparkle-appcast",
+          appcastUrl: `${upstreamBase}/codex/appcast.xml`,
+          fileNameTemplate: "Codex-{version}-macos-arm64.dmg",
+        },
+        {
+          id: "antigravity-desktop",
+          kind: "desktop",
+          platform: "windows-x64",
+          installerKind: "native-installer",
+          strategy: "json-feed",
+          feedUrl: `${upstreamBase}/antigravity/releases.json`,
+          urlPath: "windows.x64.url",
+          versionPath: "windows.x64.version",
+          sha256Path: "windows.x64.sha256",
+          fileNameTemplate: "Antigravity-{version}-win-x64.exe",
+        },
+      ],
+    };
+
+    // First cycle downloads and hashes all 3 targets (strict HTTPS enforced!)
+    const first = await runProbeCycle({
+      config,
+      previousState: { entries: {} },
+      outDir: path.join(tmpDir, "downloads"),
+      fetchImpl: upstreamFetch,
+    });
+    assert.equal(first.changed.length, 3);
+    assert.equal(first.unchanged.length, 0);
+
+    // Second cycle detects zero upstream changes and skips re-downloading
+    const second = await runProbeCycle({
+      config,
+      previousState: first.state,
+      outDir: path.join(tmpDir, "downloads"),
+      fetchImpl: upstreamFetch,
+    });
+    assert.equal(second.changed.length, 0);
+    assert.equal(second.unchanged.length, 3);
+
+    // Build canonical dual-track catalog.json
+    const built = buildCatalogArtifacts({
+      entries: Object.values(first.state.entries),
+      workerBaseUrl: "https://dl.example.invalid",
+      githubRepo: "example-org/cca-app-mirror",
+      cnS3Endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+      cnS3Bucket: "cca-cn-bucket",
+      cnS3AddressingStyle: "virtual-host",
+    });
+    assert.equal(built.manifest.schemaVersion, 1);
+    assert.equal(built.manifest.apps.length, 3);
+    assert.deepEqual(built.manifest.allowedRedirectHosts, [
+      "cca-cn-bucket.oss-cn-hangzhou.aliyuncs.com",
+      "objects.githubusercontent.com",
+      "release-assets.githubusercontent.com",
+    ]);
+    assert.match(built.catalogSha256, /^[0-9a-f]{64}$/);
+    for (const app of built.manifest.apps) {
+      assert.equal(app.sources.length, 2);
+      assert.equal(app.sources[0].regionHint, "cn");
+      assert.equal(app.sources[0].url.startsWith("https://dl.example.invalid/dl/"), true);
+      assert.equal(app.sources[1].url.startsWith("https://github.com/example-org/cca-app-mirror/releases/download/"), true);
+    }
+
+    // S3 uploader uploads once, then skips identical immutable object via HEAD x-amz-meta-sha256
+    const localClaude = first.state.entries["claude-desktop:windows-x64"].localPath;
+    const up1 = await uploadFileToS3({
+      filePath: localClaude,
+      objectKey: first.state.entries["claude-desktop:windows-x64"].objectKey,
+      endpoint: "https://account123.r2.cloudflarestorage.com",
+      bucket: "cca-r2",
+      accessKeyId: "AKID",
+      secretAccessKey: "SECRET",
+      addressingStyle: "path",
+      skipIfMatched: true,
+      fetchImpl: s3Fetch,
+    });
+    assert.equal(up1.uploaded, true);
+    assert.equal(putCount, 1);
+
+    const up2 = await uploadFileToS3({
+      filePath: localClaude,
+      objectKey: first.state.entries["claude-desktop:windows-x64"].objectKey,
+      endpoint: "https://account123.r2.cloudflarestorage.com",
+      bucket: "cca-r2",
+      accessKeyId: "AKID",
+      secretAccessKey: "SECRET",
+      addressingStyle: "path",
+      skipIfMatched: true,
+      fetchImpl: s3Fetch,
+    });
+    assert.equal(up2.uploaded, false);
+    assert.equal(up2.skipped, true);
+    assert.equal(putCount, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("github-dispatcher fans out workflow_dispatch calls and rejects malformed repo slugs", async () => {
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, method: init.method, body: JSON.parse(init.body) });
+    return new Response(null, { status: 204 });
+  };
+  const results = await dispatchAllTargets(
+    {
+      GITHUB_DISPATCH_TOKEN: "ghp_fixture",
+      DISPATCH_TARGETS: JSON.stringify([
+        { repo: "example-org/cca-app-mirror", workflow: "sync-mirror.yml", ref: "main" },
+      ]),
+    },
+    mockFetch,
+  );
+  assert.equal(results.length, 1);
+  assert.equal(results[0].ok, true);
+  assert.equal(
+    calls[0].url,
+    "https://api.github.com/repos/example-org/cca-app-mirror/actions/workflows/sync-mirror.yml/dispatches",
+  );
+  assert.deepEqual(calls[0].body, { ref: "main" });
+
+  await assert.rejects(
+    () =>
+      dispatchAllTargets(
+        {
+          GITHUB_DISPATCH_TOKEN: "ghp_fixture",
+          DISPATCH_TARGETS: JSON.stringify([{ repo: "../evil", workflow: "sync.yml" }]),
+        },
+        mockFetch,
+      ),
+    /invalid/,
+  );
+});

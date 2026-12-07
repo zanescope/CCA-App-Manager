@@ -1,0 +1,193 @@
+# Copy to `.github/workflows/sync-mirror.yml` inside your PUBLIC mirror repository.
+# Public GitHub repositories receive unlimited free standard GitHub Actions minutes
+# and free GitHub Releases hosting (up to 2 GiB per file).
+#
+# Repository Variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   MIRROR_WORKER_BASE_URL   (optional, e.g. https://dl.example.cn)
+#   R2_ENDPOINT              (optional, e.g. https://<account-id>.r2.cloudflarestorage.com)
+#   R2_BUCKET                (optional, e.g. cca-mirror)
+#   R2_PREFIX                (optional)
+#   CN_S3_ENDPOINT           (optional Phase-2 China S3/OSS/COS endpoint, e.g. https://oss-cn-hangzhou.aliyuncs.com)
+#   CN_S3_BUCKET             (optional Phase-2 China bucket name)
+#   CN_S3_REGION             (optional, e.g. oss-cn-hangzhou)
+#   CN_S3_ADDRESSING_STYLE   (optional, "virtual-host" for OSS/COS or "path" for MinIO)
+#   CN_S3_PREFIX             (optional)
+#
+# Repository Secrets (Settings -> Secrets and variables -> Actions -> Secrets):
+#   R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY
+#   CN_S3_ACCESS_KEY_ID / CN_S3_SECRET_ACCESS_KEY
+
+name: Sync Official Installers Mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      filter_id:
+        description: "Optional single app id to probe (leave empty for all)"
+        required: false
+        default: ""
+  schedule:
+    # Fallback schedule; for exact 15/30-min cadence deploy `worker/github-dispatcher.mjs`
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-mirror
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mirror repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Probe upstream & download changed installers
+        id: probe
+        run: |
+          FILTER_ARGS=""
+          if [ -n "${{ github.event.inputs.filter_id }}" ]; then
+            FILTER_ARGS="--filter ${{ github.event.inputs.filter_id }}"
+          fi
+          node scripts/probe-upstream.mjs \
+            --config upstream-sources.json \
+            --state state/manifest-state.json \
+            --out-dir staging/downloads \
+            $FILTER_ARGS > probe-result.json
+          cat probe-result.json
+          CHANGED=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("probe-result.json","utf8")).changedCount)')
+          echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
+
+      - name: Publish changed installers to GitHub Releases (Track 1)
+        if: steps.probe.outputs.changed != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node - <<'EOF'
+          import fs from "node:fs";
+          import { execFileSync } from "node:child_process";
+
+          const result = JSON.parse(fs.readFileSync("probe-result.json", "utf8"));
+          const byTag = new Map();
+          for (const item of result.changed) {
+            if (!byTag.has(item.releaseTag)) byTag.set(item.releaseTag, []);
+            byTag.get(item.releaseTag).push(item);
+          }
+
+          for (const [tag, items] of byTag.entries()) {
+            const notes = [
+              `Verbatim official installer mirror for \`${tag}\`.`,
+              "",
+              "| App | Platform | Version | SHA-256 |",
+              "|---|---|---|---|",
+              ...items.map((it) => `| ${it.id} | ${it.platform} | ${it.version} | \`${it.sha256}\` |`),
+            ].join("\n");
+
+            let exists = false;
+            try {
+              execFileSync("gh", ["release", "view", tag], { stdio: "ignore" });
+              exists = true;
+            } catch {
+              exists = false;
+            }
+
+            const files = items.map((it) => it.localPath);
+            if (!exists) {
+              execFileSync("gh", ["release", "create", tag, "--title", tag, "--notes", notes, ...files], {
+                stdio: "inherit",
+              });
+            } else {
+              execFileSync("gh", ["release", "upload", tag, "--clobber", ...files], {
+                stdio: "inherit",
+              });
+            }
+          }
+          EOF
+
+      - name: Build canonical catalog.json and SHA256SUMS.txt
+        if: steps.probe.outputs.changed != '0' || !hashFiles('catalog/catalog.json')
+        env:
+          MIRROR_WORKER_BASE_URL: ${{ vars.MIRROR_WORKER_BASE_URL }}
+          MIRROR_GITHUB_REPO: ${{ github.repository }}
+          CN_S3_ENDPOINT: ${{ vars.CN_S3_ENDPOINT }}
+          CN_S3_BUCKET: ${{ vars.CN_S3_BUCKET }}
+          CN_S3_ADDRESSING_STYLE: ${{ vars.CN_S3_ADDRESSING_STYLE || 'virtual-host' }}
+        run: |
+          node scripts/build-catalog.mjs \
+            --state state/manifest-state.json \
+            --out-dir catalog
+
+      - name: Sync binaries & catalog to Cloudflare R2 (Track 2 - Phase 1, $0 egress)
+        if: steps.probe.outputs.changed != '0' && vars.R2_ENDPOINT != '' && vars.R2_BUCKET != ''
+        env:
+          S3_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          S3_BUCKET: ${{ vars.R2_BUCKET }}
+          S3_REGION: auto
+          S3_ADDRESSING_STYLE: path
+          S3_PREFIX: ${{ vars.R2_PREFIX }}
+          S3_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          node - <<'EOF'
+          import fs from "node:fs";
+          import { execFileSync } from "node:child_process";
+
+          const result = JSON.parse(fs.readFileSync("probe-result.json", "utf8"));
+          for (const item of result.changed) {
+            execFileSync("node", [
+              "scripts/sync-s3.mjs",
+              "--file", item.localPath,
+              "--key", item.objectKey,
+              "--disposition", `attachment; filename="${item.fileName}"`,
+              "--immutable",
+            ], { stdio: "inherit" });
+          }
+          EOF
+          node scripts/sync-s3.mjs --file catalog/catalog.json --key catalog.json --content-type "application/json; charset=utf-8" --cache-control "public, max-age=60"
+          node scripts/sync-s3.mjs --file catalog/SHA256SUMS.txt --key SHA256SUMS.txt --content-type "text/plain; charset=utf-8" --cache-control "public, max-age=60"
+          node scripts/sync-s3.mjs --file catalog/catalog.sha256 --key catalog.sha256 --content-type "text/plain; charset=utf-8" --cache-control "public, max-age=60"
+
+      - name: Sync binaries to China Mainland S3 / OSS / COS (Track 2 - Phase 2, optional)
+        if: steps.probe.outputs.changed != '0' && vars.CN_S3_ENDPOINT != '' && vars.CN_S3_BUCKET != ''
+        env:
+          S3_ENDPOINT: ${{ vars.CN_S3_ENDPOINT }}
+          S3_BUCKET: ${{ vars.CN_S3_BUCKET }}
+          S3_REGION: ${{ vars.CN_S3_REGION }}
+          S3_ADDRESSING_STYLE: ${{ vars.CN_S3_ADDRESSING_STYLE || 'virtual-host' }}
+          S3_PREFIX: ${{ vars.CN_S3_PREFIX }}
+          S3_ACCESS_KEY_ID: ${{ secrets.CN_S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.CN_S3_SECRET_ACCESS_KEY }}
+        run: |
+          node - <<'EOF'
+          import fs from "node:fs";
+          import { execFileSync } from "node:child_process";
+
+          const result = JSON.parse(fs.readFileSync("probe-result.json", "utf8"));
+          for (const item of result.changed) {
+            execFileSync("node", [
+              "scripts/sync-s3.mjs",
+              "--file", item.localPath,
+              "--key", item.objectKey,
+              "--disposition", `attachment; filename="${item.fileName}"`,
+              "--immutable",
+            ], { stdio: "inherit" });
+          }
+          EOF
+
+      - name: Commit updated manifest state and catalog
+        if: steps.probe.outputs.changed != '0'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/manifest-state.json catalog/catalog.json catalog/SHA256SUMS.txt catalog/catalog.sha256
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(mirror): sync catalog manifest"
+            git push
+          fi

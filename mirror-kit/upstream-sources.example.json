@@ -1,0 +1,68 @@
+{
+  "maxInstallerBytes": 1073741824,
+  "targets": [
+    {
+      "id": "claude-desktop",
+      "kind": "desktop",
+      "platform": "windows-x64",
+      "installerKind": "native-installer",
+      "enabled": true,
+      "strategy": "http-redirect",
+      "probeUrl": "https://claude.ai/api/desktop/win32/x64/exe/latest/redirect",
+      "probeMethod": "HEAD",
+      "versionRegex": "([0-9]+\\.[0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
+      "fileNameTemplate": "Claude-{version}-win-x64.exe",
+      "extension": ".exe"
+    },
+    {
+      "id": "claude-desktop",
+      "kind": "desktop",
+      "platform": "macos-arm64",
+      "installerKind": "native-installer",
+      "enabled": true,
+      "strategy": "http-redirect",
+      "probeUrl": "https://claude.ai/api/desktop/darwin/universal/dmg/latest/redirect",
+      "probeMethod": "HEAD",
+      "versionRegex": "([0-9]+\\.[0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
+      "fileNameTemplate": "Claude-{version}-macos-universal.dmg",
+      "extension": ".dmg"
+    },
+    {
+      "id": "codex-desktop",
+      "kind": "desktop",
+      "platform": "macos-arm64",
+      "installerKind": "native-installer",
+      "enabled": false,
+      "strategy": "sparkle-appcast",
+      "appcastUrl": "https://persistent.oaistatic.com/codex-app-prod/appcast.xml",
+      "fileNameTemplate": "Codex-{version}-macos-arm64.dmg",
+      "extension": ".dmg"
+    },
+    {
+      "id": "codex-desktop",
+      "kind": "desktop",
+      "platform": "windows-x64",
+      "installerKind": "native-installer",
+      "enabled": false,
+      "strategy": "direct-url",
+      "version": "26.1120.0",
+      "url": "https://replace-with-official-codex-win-x64-msix-or-zip.example.invalid/Codex-win-x64.msix",
+      "fileNameTemplate": "Codex-{version}-win-x64.msix",
+      "extension": ".msix"
+    },
+    {
+      "id": "antigravity-desktop",
+      "kind": "desktop",
+      "platform": "windows-x64",
+      "installerKind": "native-installer",
+      "enabled": false,
+      "strategy": "json-feed",
+      "feedUrl": "https://replace-with-official-antigravity-feed.example.invalid/releases.json",
+      "urlPath": "windows.x64.url",
+      "versionPath": "windows.x64.version",
+      "sha256Path": "windows.x64.sha256",
+      "fileNameTemplate": "Antigravity-{version}-win-x64.exe",
+      "extension": ".exe"
+    }
+  ]
+}

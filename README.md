@@ -33,6 +33,7 @@
   - [installer](crates/engines/installer)：开放软件清单与摘要校验、多源断点续传下载器、防越界 ZIP 解压、两代目录切换发布、命令行工具与共享 `PATH` 引用计数、系统安装程序意图核对与 L1–L4 分级安全卸载；
   - [verifier](crates/engines/verifier)：完全只读的模型与接口核验引擎，与本地配置写入模块物理隔离。
 - **客户端适配器（`crates/adapters`）**：[codex](crates/adapters/codex)、[claude](crates/adapters/claude)、[antigravity](crates/adapters/antigravity) 分别负责各自客户端的安装探测、目录结构校验与内容变换规则，不直接执行持锁写盘操作。
+- **自建双轨镜像套件（`mirror-kit`）**：[mirror-kit/README.md](mirror-kit/README.md) 提供零外部依赖的官方上游定时同步脚本、`catalog.json` / `SHA256SUMS.txt` 生成器、兼容 R2 / OSS / COS 的 AWS SigV4 上传器以及 Cloudflare Worker 地域分流路由模板（\$0 起步、平滑扩容，不绑定任何第三方在线镜像域名）。
 
 ## 本地构建与测试
 
