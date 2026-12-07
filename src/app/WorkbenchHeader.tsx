@@ -85,7 +85,7 @@ export function UtilityIconBar({
         className={btnClass}
         onClick={() => { void openRepositoryUrl().catch(() => {}); }}
         aria-label="打开 GitHub 开源仓库"
-        title={`GitHub 开源仓库（${REPOSITORY_URL}）`}
+        title={`GitHub 开源仓库 · AGPL-3.0-only（${REPOSITORY_URL}）`}
       >
         <GitHubIcon size={15} />
       </button>

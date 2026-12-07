@@ -178,7 +178,12 @@ function Workbench() {
     </div>
   );
 
+  const isCustomBrand = Boolean(flavor?.flavorId && flavor.flavorId.toLowerCase() !== "community");
   const appName = branding?.appName ?? "CCA-App-Manager";
+  const badgeText = branding?.badgeText ?? "AGPL-3.0-only · 开源可审计";
+  const appSubtitle =
+    branding?.subtitle ??
+    "Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无遥测上报，所有文件改动均留存 SHA-256 记录）";
   const monogram = appName.slice(0, 2).toUpperCase();
   const [pageTitle, pageSubtitle] = tab === "portal" && portal?.displayName
     ? [portal.displayName, PAGE_HEADINGS.portal[1]]
@@ -216,7 +221,7 @@ function Workbench() {
           {/* Scheme B (Default): Fixed Left Sidebar */}
           <aside className="sidebar">
             <div className="sidebar-top">
-              <div className="brand-block">
+              <div className="brand-block" title={`${badgeText} — ${appSubtitle}`}>
                 <div className="brand-row">
                   {branding?.logoDataUrl ? (
                     <img className="brand-logo" src={branding.logoDataUrl} alt="" />
@@ -225,12 +230,10 @@ function Workbench() {
                   )}
                   <h1 className="brand-title">
                     <span className="brand-name-text">{appName}</span>
-                    <span className="license-pill">{branding?.badgeText ?? "AGPL-3.0-only · 开源可审计"}</span>
+                    {isCustomBrand && badgeText && <span className="license-pill">{badgeText}</span>}
                   </h1>
                 </div>
-                <p className="brand-sub">
-                  {branding?.subtitle ?? "Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无遥测上报，所有文件改动均留存 SHA-256 记录）"}
-                </p>
+                {isCustomBrand && appSubtitle && <p className="brand-sub">{appSubtitle}</p>}
               </div>
 
               <WorkbenchNavigation

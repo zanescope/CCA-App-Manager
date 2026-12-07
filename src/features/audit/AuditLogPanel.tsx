@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useFlavor } from "../../app/FlavorContext";
 import { BusyButton } from "../../shared/BusyButton";
 import { AuditRecord } from "../../shared/ipc";
 import { maskSensitive, maskSensitiveJson, maskUrlOrPathField } from "../../shared/privacy";
@@ -22,6 +23,11 @@ export function AuditLogPanel({
   onExportAuditLogs,
   onCollectDiagnostics,
 }: AuditLogPanelProps) {
+  const branding = useFlavor().flavor?.branding;
+  const auditFooterNote = `${branding?.badgeText ?? "AGPL-3.0-only · 开源可审计"} · ${
+    branding?.subtitle ??
+    "Codex、Claude 与 Antigravity 桌面端统一管理工具（无遥测上报，所有文件改动均留存 SHA-256 记录）"
+  }`;
   const [filter, setFilter] = useState<AppFilter>("all");
   const visibleRows = filter === "all"
     ? auditLogs
@@ -140,6 +146,18 @@ export function AuditLogPanel({
           </table>
         </div>
       )}
+      <p
+        style={{
+          margin: "12px 0 0",
+          paddingTop: 10,
+          borderTop: "1px solid var(--border)",
+          fontSize: 11.5,
+          color: "var(--muted)",
+          lineHeight: 1.45,
+        }}
+      >
+        {auditFooterNote}
+      </p>
     </section>
   );
 }

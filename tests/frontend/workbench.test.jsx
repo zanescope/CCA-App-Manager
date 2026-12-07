@@ -429,6 +429,11 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     expect(container.querySelector(".client-switcher-grid")).toBeTruthy();
     expect(container.querySelector("footer")).toBeNull();
 
+    // Community sidebar brand header stays clean (no badge/truncated subtitle clutter)
+    expect(container.querySelector(".sidebar .license-pill")).toBeNull();
+    expect(container.querySelector(".sidebar .brand-sub")).toBeNull();
+    expect(container.querySelector(".sidebar .brand-block")?.getAttribute("title")).toContain("AGPL-3.0-only");
+
     // Layout, theme, and GitHub controls live in sidebar bottom (not topbar)
     const sidebarBottom = container.querySelector(".sidebar-bottom");
     expect(container.querySelector('.topbar [aria-label="切换至三厂商顶栏布局"]')).toBeNull();
