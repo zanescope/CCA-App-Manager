@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { ClientPortalStatus } from "./ClientPortalStatus";
 import {
@@ -48,6 +48,8 @@ type Props = {
   portal: ClientPortal;
   available: PortalClient[];
   initialClient?: PortalClient;
+  /** Optional single-client lock for embedding inside Scheme V vendor tabs */
+  lockedClient?: PortalClient;
   privacyMode: boolean;
   canInstallAntigravityApp: boolean;
   canInstallCodexNativeMcp?: boolean;
@@ -57,10 +59,10 @@ type Props = {
   onAuditUpdated?: () => void;
 };
 export function ClientPortalPage({
-  portal, available, initialClient, privacyMode, canInstallAntigravityApp, canInstallCodexNativeMcp,
+  portal, available, initialClient, lockedClient, privacyMode, canInstallAntigravityApp, canInstallCodexNativeMcp,
   canConfigureCodexSidebar, onConfigureCodexSidebar, onSwitchQueued, onAuditUpdated,
 }: Props) {
-  const [client, setClient] = useState(initialClient ?? available[0]);
+  const [client, setClient] = useState(lockedClient ?? initialClient ?? available[0]);
   const [packageChoice, setPackageChoice] = useState<PortalPresentation | "" | null>(null);
   const [saved, setSaved] = useState("");
   const [installed, setInstalled] = useState<AntigravityAppPluginInstallResult | null>(null);
@@ -68,11 +70,25 @@ export function ClientPortalPage({
   const [copied, setCopied] = useState(false);
   const [failure, setFailure] = useState<{ message: string; detail: string | null } | null>(null);
   const [working, setWorking] = useState(false);
-  if (!client) return null;
 
-  const codexSetupAvailable = canConfigureCodexSidebar && client === "codex";
+  useEffect(() => {
+    if (lockedClient && lockedClient !== client) {
+      setClient(lockedClient);
+      setPackageChoice(null);
+      setSaved("");
+      setInstalled(null);
+      setCodexNativeMcp(null);
+      setCopied(false);
+      setFailure(null);
+    }
+  }, [lockedClient, client]);
+
+  const activeClient = lockedClient ?? client;
+  if (!activeClient) return null;
+
+  const codexSetupAvailable = canConfigureCodexSidebar && activeClient === "codex";
   const showCodexSetup = codexSetupAvailable && packageChoice === null;
-  const presentation = packageChoice ?? (client === "claude" && portal.claudeAppMcpUrl ? "sidebar" : "");
+  const presentation = packageChoice ?? (activeClient === "claude" && portal.claudeAppMcpUrl ? "sidebar" : "");
 
   async function run(action: () => Promise<void>) {
     setWorking(true);
@@ -84,174 +100,233 @@ export function ClientPortalPage({
   async function save() {
     setPackageChoice(presentation);
     setSaved("");
-    const filename = presentation ? await exportClientPortalPackage(client, presentation) : await exportClientPortalPackage(client);
+    const filename = presentation
+      ? await exportClientPortalPackage(activeClient, presentation)
+      : await exportClientPortalPackage(activeClient);
     setSaved(filename);
   }
   const requested = portal.requestedHostPlacements ?? [];
-  const menuAvailable = client === "codex" ? requested.includes("codexNativeMenu")
-    : client === "claude" && requested.includes("claudeNativeMenu");
-  const hostPresentation = portal.presentations?.[client];
-  const hostEntry = client === "claude" && portal.claudeAppMcpUrl ? claudeAccountEntry : hostEntries[client];
-  const selected = presentation === "macServicesMenu" ? macServices : presentation ? hostEntry : clients[client];
-  const claudeAppMcp = client === "claude" && presentation === "sidebar" ? portal.claudeAppMcpUrl : null;
-  const antigravityAppMcp = client === "antigravity" && !presentation ? portal.antigravityAppMcpUrl : null;
-  const quickInstall = canInstallAntigravityApp && client === "antigravity" && !presentation;
+  const menuAvailable = activeClient === "codex" ? requested.includes("codexNativeMenu")
+    : activeClient === "claude" && requested.includes("claudeNativeMenu");
+  const hostPresentation = portal.presentations?.[activeClient];
+  const hostEntry = activeClient === "claude" && portal.claudeAppMcpUrl ? claudeAccountEntry : hostEntries[activeClient];
+  const selected = presentation === "macServicesMenu" ? macServices : presentation ? hostEntry : clients[activeClient];
+  const claudeAppMcp = activeClient === "claude" && presentation === "sidebar" ? portal.claudeAppMcpUrl : null;
+  const antigravityAppMcp = activeClient === "antigravity" && !presentation ? portal.antigravityAppMcpUrl : null;
+  const quickInstall = canInstallAntigravityApp && activeClient === "antigravity" && !presentation;
   const notices: string[] = [];
   if (menuAvailable) {
     notices.push("可导出 macOS 服务。");
-    if (client === "codex" && portal.codexInProcessSidebar) {
+    if (activeClient === "codex" && portal.codexInProcessSidebar) {
       notices.push("在受支持的 Windows 便携副本安装原侧栏后，可从「视图」打开账户与线路。");
-    } else if (client === "claude") {
+    } else if (activeClient === "claude") {
       notices.push("Windows 原生应用菜单尚未接入。");
     }
   }
-  if (client === "claude" && requested.includes("claudeTray")) notices.push("Claude 现有系统托盘尚未接入。");
-  if (client === "antigravity" && requested.includes("antigravityDesktopStatusBar")) notices.push("独立 Antigravity Desktop 的状态栏尚未接入。");
-  const actions = portal.actions.filter(action => availableAction(action, client));
-  return <section className="card client-portal" aria-labelledby="portal-title">
-    <header className="card-header">
-      <h2 className="card-title" id="portal-title">
-        {portal.badgeIconDataUrl && <img className="brand-logo" src={portal.badgeIconDataUrl} alt="" />}
-        {portal.displayName}
-      </h2>
-      <div className="field">
-        <label htmlFor="portal-client">目标客户端</label>
-        <select id="portal-client" value={client} disabled={working}
-          onChange={event => {
-            const target = event.target.value as PortalClient;
-            setClient(target);
-            setPackageChoice(null);
-            setSaved("");
-            setInstalled(null);
-            setCodexNativeMcp(null);
-            setCopied(false);
-            setFailure(null);
-          }}>
-          {available.map(id => <option value={id} key={id}>{clients[id].name}</option>)}
-        </select>
-      </div>
-    </header>
-    {portal.statusEnabled && client !== "antigravity" && <ClientPortalStatus key={client}
-      client={client} privacyMode={privacyMode} disabled={working}
-      onHomepage={() => run(() => activateClientPortalAction(client, "homepage"))} />}
-    {actions.length > 0 && <div className="portal-actions" aria-label="服务商操作">
-      {actions.map(action => <div key={action.id}>
-        <BusyButton className="btn" busyKey="client-portal-action" disabled={working}
-          onAction={() => run(async () => {
-            await activateClientPortalAction(client, action.id);
-            if (action.kind === "manager_deep_link") onSwitchQueued();
-          })}>{action.label}</BusyButton>
-        {action.kind === "open_url"
-          ? <small>{privacyMode ? "目标主机已隐藏" : new URL(action.url).host}</small>
-          : <small>在接口配置中预览并确认</small>}
-      </div>)}
-    </div>}
-    <div className="portal-install">
-      <h3>{showCodexSetup ? "Codex 原侧栏" : presentation ? selected.name : `在 ${clients[client].name} 中添加入口`}</h3>
-      {(codexSetupAvailable || hostPresentation || menuAvailable) && <div className="field">
-        <label htmlFor="portal-presentation">入口方式</label>
-        <select id="portal-presentation" value={showCodexSetup ? codexSetupOption : presentation} disabled={working}
-          onChange={event => {
-            const value = event.target.value;
-            setPackageChoice(value === codexSetupOption ? null : value as PortalPresentation | "");
-            setSaved(""); setInstalled(null); setCodexNativeMcp(null); setCopied(false); setFailure(null);
-          }}>
-          {codexSetupAvailable && <option value={codexSetupOption}>Codex 原侧栏</option>}
-          <option value="">{client === "antigravity" ? "Antigravity App 插件" : "静态快捷入口"}</option>
-          {hostPresentation && <option value={hostPresentation}>{codexSetupAvailable ? "Codex 全局侧栏（兼容包）" : hostEntry.name}</option>}
-          {menuAvailable && <option value="macServicesMenu">{macServices.name}</option>}
-        </select>
-      </div>}
-      {showCodexSetup ? <>
-        <p>请使用管理器登记的 Windows Codex 便携副本，预览并确认安装。完成后可关闭管理器，直接在 Codex 内查看余额与密钥状态。</p>
-        <button type="button" className="btn btn-primary" disabled={working} onClick={onConfigureCodexSidebar}>
-          前往设置 Codex 原侧栏
-        </button>
-      </> : quickInstall ? <>
-        <p>安装到当前用户的插件目录。安装后在 App 的「自定义 → 已安装」查看或移除。</p>
-        <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(async () => {
-          setInstalled(null);
-          setInstalled(await installAntigravityAppPlugin());
-          onAuditUpdated?.();
-        })}>安装到 Antigravity App</BusyButton>
-        {installed && <p role="status">{installed === "installed"
-          ? "插件已安装。请在 Antigravity App 的「自定义 → 已安装」核对。"
-          : "插件已存在或安装位置已占用。请在 Antigravity App 的「自定义 → 已安装」核对。"}</p>}
-        <details>
-          <summary>手动安装说明</summary>
-          <p>{selected.install}</p>
-        </details>
-      </> : <p>{selected.install}</p>}
-      {antigravityAppMcp && <>
-        <p>在 App 左侧「插件」打开账户面板。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件」打开。{privacyMode ? "服务商主机已隐藏。" : `服务商主机 ${new URL(antigravityAppMcp).host}。`}</p>
-        <p>若服务需要授权，在 App 中打开「自定义 → 已安装 → 插件详情 → Accounts（账户）」，也可点击「Go to Accounts」。选择对应服务并按 App 提示在浏览器授权，收到授权码后填回 App。</p>
-        <p>首次安装后，若「已安装」列出插件但左侧账户入口尚未出现，从插件的「⋯」菜单停用后重新启用。</p>
-        <p>账户面板加载失败或无法刷新时，请在「插件 → 已安装」打开此插件，进入「MCP」，从账户服务的「⋯」菜单选择「Restart（重启）」。重启后，从左侧重新打开全页面板。右侧面板需先关闭旧标签再打开。</p>
-        <p>找不到重启项或重启后仍无法查询时，从插件的「⋯」菜单停用后重新启用，再打开面板。入口仍未出现、连接一直显示 Starting… 或重试后仍无法查询时，请完全退出 Antigravity App 再打开。</p>
-      </>}
-      {claudeAppMcp && <>
-        <p>{privacyMode ? "连接器地址已隐藏。" : <>服务商主机 <bdi>{new URL(claudeAppMcp).host}</bdi>。</>}</p>
-        <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(async () => {
-          setCopied(false);
-          await navigator.clipboard.writeText(claudeAppMcp);
-          setCopied(true);
-        })}>复制连接器地址</BusyButton>
-        {copied && <p role="status">已复制连接器地址。</p>}
-        <details>
-          <summary>我使用 Claude 第三方 API（3P）</summary>
-          <ol>
-            <li>在 Claude 的「Configure Third-Party Inference…」打开当前配置，在 Connectors 添加连接器。</li>
-            <li>
-              选择 Streamable HTTP，粘贴复制的地址。
-              {portal.claudeAppOAuth && <>在 OAuth 设置中选择「Bring your own client」，按「保存连接器说明」中的配置文件填写公开注册信息。</>}
-              点击「Test this connection」验证连接，再在 Claude 中应用并重启。
-            </li>
-            {portal.claudeAppOAuth && (
-              <li>重启后打开「Customize → Connectors」，在该连接器右侧点「Connect」，在浏览器完成授权。</li>
-            )}
-            <li>
-              在该配置的会话中启用连接器。
-              {!portal.claudeAppOAuth && "如提示授权，按服务商指引完成。"}
-              请 Claude 打开账户面板，提示使用账户工具时选择「Allow once」。
-            </li>
-            <li>若左栏会话的「⋯」菜单提供 Pin（固定），将账户会话固定起来。Claude 仍在运行时，从 Pinned（已固定）点击同一会话返回面板，需要时点 Expand view（展开视图）再刷新。若重启后未看到面板，在原会话重新请 Claude 打开账户面板。</li>
-          </ol>
-          <p>连接器测试通过后，若面板仍显示加载错误，请让部署管理员核对 Claude 的 MCP Apps 渲染策略。</p>
-        </details>
-        <p>连接成功后，关闭管理器也可以在 Claude 内查询。</p>
-      </>}
-      {presentation === "sidebar" && portal.statusEnabled && !claudeAppMcp && <p>{client === "codex"
-        ? "保持本发行版管理器运行，在 Codex 侧栏打开插件即可查看本机余额与密钥状态。隐私模式会隐藏余额。"
-        : "在侧栏选择「在管理器查看余额与密钥状态」，即可查看这台设备上的 Claude 线路。"}</p>}
-      {notices.length > 0 && <p>{notices.join("")}</p>}
-      {!showCodexSetup && client === "codex" && presentation === "sidebar" && canInstallCodexNativeMcp && (
-        <div style={{ marginBottom: 8 }}>
-          <BusyButton
-            className="btn btn-primary"
-            busyKey="client-portal-action"
-            disabled={working}
-            onAction={() => run(async () => {
-              setCodexNativeMcp(null);
-              setCodexNativeMcp(await installCodexNativeMcpPlugin());
-              onAuditUpdated?.();
-            })}
-          >
-            本机免 Node 部署原生 MCP 侧栏
-          </BusyButton>
-          {codexNativeMcp && (
-            <p role="status">
-              {codexNativeMcp.alreadyInstalled ? "免 Node 原生 MCP 侧栏插件已就绪。" : "已部署免 Node 原生 MCP 侧栏插件（无需 Node.js 与 CCA 常驻）。"}
-              <br />
-              <code>{maskSensitive(codexNativeMcp.marketplaceCommand, privacyMode)}</code>
-            </p>
-          )}
+  if (activeClient === "claude" && requested.includes("claudeTray")) notices.push("Claude 现有系统托盘尚未接入。");
+  if (activeClient === "antigravity" && requested.includes("antigravityDesktopStatusBar")) notices.push("独立 Antigravity Desktop 的状态栏尚未接入。");
+  const actions = portal.actions.filter(action => availableAction(action, activeClient));
+
+  return (
+    <section className="card client-portal" aria-labelledby="portal-title">
+      <header className="card-header">
+        <h2 className="card-title" id="portal-title">
+          {portal.badgeIconDataUrl && <img className="brand-logo" src={portal.badgeIconDataUrl} alt="" />}
+          {portal.displayName}
+        </h2>
+        {!lockedClient && (
+          <div className="field" style={{ minWidth: 190 }}>
+            <label htmlFor="portal-client">目标客户端</label>
+            <select
+              id="portal-client"
+              value={activeClient}
+              disabled={working}
+              onChange={event => {
+                const target = event.target.value as PortalClient;
+                setClient(target);
+                setPackageChoice(null);
+                setSaved("");
+                setInstalled(null);
+                setCodexNativeMcp(null);
+                setCopied(false);
+                setFailure(null);
+              }}
+            >
+              {available.map(id => <option value={id} key={id}>{clients[id].name}</option>)}
+            </select>
+          </div>
+        )}
+      </header>
+      {portal.statusEnabled && activeClient !== "antigravity" && (
+        <ClientPortalStatus
+          key={activeClient}
+          client={activeClient}
+          privacyMode={privacyMode}
+          disabled={working}
+          onHomepage={() => run(() => activateClientPortalAction(activeClient, "homepage"))}
+        />
+      )}
+      {actions.length > 0 && (
+        <div className="portal-actions" aria-label="服务商操作">
+          {actions.map(action => (
+            <div key={action.id}>
+              <BusyButton
+                className="btn"
+                busyKey="client-portal-action"
+                disabled={working}
+                onAction={() => run(async () => {
+                  await activateClientPortalAction(activeClient, action.id);
+                  if (action.kind === "manager_deep_link") onSwitchQueued();
+                })}
+              >
+                {action.label}
+              </BusyButton>
+              {action.kind === "open_url"
+                ? <small>{privacyMode ? "目标主机已隐藏" : new URL(action.url).host}</small>
+                : <small>在接口配置中预览并确认</small>}
+            </div>
+          ))}
         </div>
       )}
-      {!showCodexSetup && <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(save)}>
-        {claudeAppMcp ? "保存连接器说明" : "保存入口安装包"}
-      </BusyButton>}
-      {saved && <p role="status">已保存到系统下载目录：{saved}</p>}
-    </div>
-    {failure && <p className="banner" data-level="warning" role="alert">{maskSensitive(failure.message, privacyMode)}</p>}
-  </section>;
+      <div className="portal-install">
+        <h3>{showCodexSetup ? "Codex 原侧栏" : presentation ? selected.name : `在 ${clients[activeClient].name} 中添加入口`}</h3>
+        {(codexSetupAvailable || hostPresentation || menuAvailable) && (
+          <div className="field" style={{ maxWidth: 320 }}>
+            <label htmlFor="portal-presentation">入口方式</label>
+            <select
+              id="portal-presentation"
+              value={showCodexSetup ? codexSetupOption : presentation}
+              disabled={working}
+              onChange={event => {
+                const value = event.target.value;
+                setPackageChoice(value === codexSetupOption ? null : value as PortalPresentation | "");
+                setSaved(""); setInstalled(null); setCodexNativeMcp(null); setCopied(false); setFailure(null);
+              }}
+            >
+              {codexSetupAvailable && <option value={codexSetupOption}>Codex 原侧栏</option>}
+              <option value="">{activeClient === "antigravity" ? "Antigravity App 插件" : "静态快捷入口"}</option>
+              {hostPresentation && <option value={hostPresentation}>{codexSetupAvailable ? "Codex 全局侧栏（兼容包）" : hostEntry.name}</option>}
+              {menuAvailable && <option value="macServicesMenu">{macServices.name}</option>}
+            </select>
+          </div>
+        )}
+        {showCodexSetup ? (
+          <>
+            <p>请使用管理器登记的 Windows Codex 便携副本，预览并确认安装。完成后可关闭管理器，直接在 Codex 内查看余额与密钥状态。</p>
+            <div>
+              <button type="button" className="btn btn-primary" disabled={working} onClick={onConfigureCodexSidebar}>
+                前往设置 Codex 原侧栏
+              </button>
+            </div>
+          </>
+        ) : quickInstall ? (
+          <>
+            <p>安装到当前用户的插件目录。安装后在 App 的「自定义 → 已安装」查看或移除。</p>
+            <div>
+              <BusyButton className="btn btn-primary" busyKey="client-portal-action" disabled={working} onAction={() => run(async () => {
+                setInstalled(null);
+                setInstalled(await installAntigravityAppPlugin());
+                onAuditUpdated?.();
+              })}>安装到 Antigravity App</BusyButton>
+            </div>
+            {installed && (
+              <p role="status">
+                {installed === "installed"
+                  ? "插件已安装。请在 Antigravity App 的「自定义 → 已安装」核对。"
+                  : "插件已存在或安装位置已占用。请在 Antigravity App 的「自定义 → 已安装」核对。"}
+              </p>
+            )}
+            <details className="details-box">
+              <summary>手动安装说明</summary>
+              <p>{selected.install}</p>
+            </details>
+          </>
+        ) : (
+          <p>{selected.install}</p>
+        )}
+        {antigravityAppMcp && (
+          <div className="note-box" style={{ marginTop: 4 }}>
+            <p>在 App 左侧「插件」打开账户面板。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件」打开。{privacyMode ? "服务商主机已隐藏。" : `服务商主机 ${new URL(antigravityAppMcp).host}。`}</p>
+            <p>若服务需要授权，在 App 中打开「自定义 → 已安装 → 插件详情 → Accounts（账户）」，也可点击「Go to Accounts」。选择对应服务并按 App 提示在浏览器授权，收到授权码后填回 App。</p>
+            <p>首次安装后，若「已安装」列出插件但左侧账户入口尚未出现，从插件的「⋯」菜单停用后重新启用。</p>
+            <p>账户面板加载失败或无法刷新时，请在「插件 → 已安装」打开此插件，进入「MCP」，从账户服务的「⋯」菜单选择「Restart（重启）」。重启后，从左侧重新打开全页面板。右侧面板需先关闭旧标签再打开。</p>
+            <p>找不到重启项或重启后仍无法查询时，从插件的「⋯」菜单停用后重新启用，再打开面板。入口仍未出现、连接一直显示 Starting… 或重试后仍无法查询时，请完全退出 Antigravity App 再打开。</p>
+          </div>
+        )}
+        {claudeAppMcp && (
+          <>
+            <p>{privacyMode ? "连接器地址已隐藏。" : <>服务商主机 <bdi>{new URL(claudeAppMcp).host}</bdi>。</>}</p>
+            <div>
+              <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(async () => {
+                setCopied(false);
+                await navigator.clipboard.writeText(claudeAppMcp);
+                setCopied(true);
+              })}>复制连接器地址</BusyButton>
+            </div>
+            {copied && <p role="status">已复制连接器地址。</p>}
+            <details className="details-box">
+              <summary>我使用 Claude 第三方 API（3P）</summary>
+              <ol>
+                <li>在 Claude 的「Configure Third-Party Inference…」打开当前配置，在 Connectors 添加连接器。</li>
+                <li>
+                  选择 Streamable HTTP，粘贴复制的地址。
+                  {portal.claudeAppOAuth && <>在 OAuth 设置中选择「Bring your own client」，按「保存连接器说明」中的配置文件填写公开注册信息。</>}
+                  点击「Test this connection」验证连接，再在 Claude 中应用并重启。
+                </li>
+                {portal.claudeAppOAuth && (
+                  <li>重启后打开「Customize → Connectors」，在该连接器右侧点「Connect」，在浏览器完成授权。</li>
+                )}
+                <li>
+                  在该配置的会话中启用连接器。
+                  {!portal.claudeAppOAuth && "如提示授权，按服务商指引完成。"}
+                  请 Claude 打开账户面板，提示使用账户工具时选择「Allow once」。
+                </li>
+                <li>若左栏会话的「⋯」菜单提供 Pin（固定），将账户会话固定起来。Claude 仍在运行时，从 Pinned（已固定）点击同一会话返回面板，需要时点 Expand view（展开视图）再刷新。若重启后未看到面板，在原会话重新请 Claude 打开账户面板。</li>
+              </ol>
+              <p>连接器测试通过后，若面板仍显示加载错误，请让部署管理员核对 Claude 的 MCP Apps 渲染策略。</p>
+            </details>
+            <p>连接成功后，关闭管理器也可以在 Claude 内查询。</p>
+          </>
+        )}
+        {presentation === "sidebar" && portal.statusEnabled && !claudeAppMcp && (
+          <p>{activeClient === "codex"
+            ? "保持本发行版管理器运行，在 Codex 侧栏打开插件即可查看本机余额与密钥状态。隐私模式会隐藏余额。"
+            : "在侧栏选择「在管理器查看余额与密钥状态」，即可查看这台设备上的 Claude 线路。"}</p>
+        )}
+        {notices.length > 0 && <p>{notices.join("")}</p>}
+        {!showCodexSetup && activeClient === "codex" && presentation === "sidebar" && canInstallCodexNativeMcp && (
+          <div style={{ marginBottom: 4 }}>
+            <BusyButton
+              className="btn btn-primary"
+              busyKey="client-portal-action"
+              disabled={working}
+              onAction={() => run(async () => {
+                setCodexNativeMcp(null);
+                setCodexNativeMcp(await installCodexNativeMcpPlugin());
+                onAuditUpdated?.();
+              })}
+            >
+              本机免 Node 部署原生 MCP 侧栏
+            </BusyButton>
+            {codexNativeMcp && (
+              <p role="status">
+                {codexNativeMcp.alreadyInstalled ? "免 Node 原生 MCP 侧栏插件已就绪。" : "已部署免 Node 原生 MCP 侧栏插件（无需 Node.js 与 CCA 常驻）。"}
+                <br />
+                <code>{maskSensitive(codexNativeMcp.marketplaceCommand, privacyMode)}</code>
+              </p>
+            )}
+          </div>
+        )}
+        {!showCodexSetup && (
+          <div>
+            <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(save)}>
+              {claudeAppMcp ? "保存连接器说明" : "保存入口安装包"}
+            </BusyButton>
+          </div>
+        )}
+        {saved && <p role="status">已保存到系统下载目录：{saved}</p>}
+      </div>
+      {failure && <p className="banner" data-level="warning" role="alert" style={{ marginTop: 12 }}>{maskSensitive(failure.message, privacyMode)}</p>}
+    </section>
+  );
 }

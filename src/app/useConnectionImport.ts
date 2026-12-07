@@ -6,7 +6,7 @@ import {
 type PendingImport = NonNullable<Awaited<ReturnType<typeof getPendingConnectionImport>>>;
 
 /** An OS activation only wakes the renderer. Read the latest safe descriptor from native state. */
-export function useConnectionImport(openConnections: () => void, openPortal: ((request: PendingImport) => void) | null) {
+export function useConnectionImport(openConnections: (request: PendingImport) => void, openPortal: ((request: PendingImport) => void) | null) {
   const [pending, setPending] = useState<PendingImport | null>(null);
   const current = useRef<PendingImport | null>(null);
   const dismissed = useRef<string | null>(null);
@@ -55,7 +55,7 @@ export function useConnectionImport(openConnections: () => void, openPortal: ((r
             confirming.current = null;
             current.current = next;
             setPending(next);
-            if (next && next.kind !== "portalStatus") openConnections();
+            if (next && next.kind !== "portalStatus") openConnections(next);
           }
           if (next?.kind === "portalStatus" && portalHandler.current) {
             // A newer activation can replace this request while the build flavor is loading.

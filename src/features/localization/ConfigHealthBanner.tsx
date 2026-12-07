@@ -23,12 +23,9 @@ export function ConfigHealthBanner({
   return (
     <section
       className="banner"
-      style={{
-        marginBottom: 14,
-        borderColor: isDegraded ? "#dc2626" : "#d97706",
-      }}
+      data-level={isDegraded ? "error" : "warning"}
     >
-      <div style={{ fontWeight: 600 }}>
+      <div style={{ fontWeight: 700 }}>
         {isDegraded
           ? `检测到 ${health.issueCount} 项配置/备份健康异常（已保留现场未自动覆盖）`
           : health.pendingTransactionCount > 0
@@ -36,9 +33,9 @@ export function ConfigHealthBanner({
             : `检测到 ${health.issueCount} 项待收尾的发布/恢复提示`}
       </div>
       {health.issues.map((issue, idx) => (
-        <div key={`${issue.code}-${idx}`} style={{ marginTop: 6, fontSize: 13 }}>
+        <div key={`${issue.code}-${idx}`} style={{ marginTop: 6, fontSize: 12.5 }}>
           <strong>[{issue.component}]</strong> {maskSensitive(issue.summary, privacyMode)}
-          <div style={{ opacity: 0.85, fontSize: 12 }}>
+          <div className="brand-sub" style={{ marginTop: 2 }}>
             {maskSensitive(issue.guidance, privacyMode)}
           </div>
         </div>
@@ -54,8 +51,8 @@ export function ConfigHealthBanner({
                 gap: 8,
                 alignItems: "center",
                 justifyContent: "space-between",
-                paddingTop: 6,
-                borderTop: "1px solid rgba(128,128,128,0.2)",
+                paddingTop: 8,
+                borderTop: "1px solid var(--border)",
               }}
             >
               <div style={{ fontSize: 12 }}>
@@ -66,15 +63,17 @@ export function ConfigHealthBanner({
               </div>
               <div style={{ display: "flex", gap: 8 }}>
                 {!tx.blockedExternalChange ? (
-                  <BusyButton busyKey={"RecoverPending:" + tx.txId}
-                    className="btn btn-primary"
+                  <BusyButton
+                    busyKey={"RecoverPending:" + tx.txId}
+                    className="btn btn-primary btn-sm"
                     onAction={() => onRecoverPending(tx.app, tx.installRoot, tx.txId)}
                   >
                     继续受控恢复
                   </BusyButton>
                 ) : (
-                  <BusyButton busyKey={"ResolveBlocked:" + tx.txId}
-                    className="btn"
+                  <BusyButton
+                    busyKey={"ResolveBlocked:" + tx.txId}
+                    className="btn btn-sm"
                     onAction={() => onResolveBlocked(tx.installRoot, tx.txId)}
                   >
                     标记已人工处理

@@ -120,7 +120,7 @@ test("hot activations coalesce while a descriptor read is outstanding and releas
   await act(async () => wake({ payload: { rawUrl: apiKey, confirm: true } }));
   expect(external()).toBeNull();
   expect(element.innerHTML).not.toContain(apiKey);
-  await click("③ 接口配置");
+  await click("接口配置");
   ipc.previewConnectionSwitch.mockResolvedValue({ ...preview, confirmation: "manual-receipt" });
   await click("预览变更");
   expect(diff()).toBeTruthy();
@@ -170,7 +170,7 @@ test("navigation cancels the import, drops its late receipt and does not reopen 
   const delayed = Promise.withResolvers();
   ipc.previewConnectionImport.mockReturnValueOnce(delayed.promise);
   await click("预览变更");
-  await click("① 汉化与备份管理");
+  await click("汉化与备份");
   expect(ipc.discardConnectionImport).toHaveBeenCalledWith(provider.id);
   await arrive(provider); // A stale native read raced with the cancellation.
   expect(external()).toBeNull();
@@ -231,7 +231,7 @@ test("a browser-only launch reads no link payload and never subscribes to native
   latest = provider;
   ipc.isTauriRuntime.mockReturnValue(false);
   await render();
-  await click("③ 接口配置");
+  await click("接口配置");
   expect(ipc.listenConnectionImport).not.toHaveBeenCalled();
   expect(ipc.getPendingConnectionImport).not.toHaveBeenCalled();
   expect(password()).toBeNull();
@@ -269,7 +269,7 @@ test("community, missing policy and a failed read expose no portal entry or pack
   expect(element.querySelector("footer")).toBeNull();
   await act(async () => read.reject(new Error(apiKey)));
   expect(element.textContent).not.toContain(apiKey);
-  await click("③ 接口配置");
+  await click("接口配置");
   ipc.getBuildFlavor.mockResolvedValue({ ...locked, flavorId: "community", clientPortal: null,
     branding: { ...brand, appName: "CCA-App-Manager", supportLinks: [], logoDataUrl: null, footerText: "" } });
   await click("重新读取线路");
@@ -313,7 +313,7 @@ test("a compiled brand and optional portal share one build read; support and sit
   expect(ipc.activateClientPortalAction.mock.calls).toEqual([["antigravity", "balance"]]);
   expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
-  await click("③ 接口配置");
+  await click("接口配置");
   expect(ipc.getBuildFlavor).toHaveBeenCalledTimes(1);
   expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
 });
@@ -486,7 +486,7 @@ test("revoking official return during recovery also clears a preview opened in t
   ipc.getConnectionStatus.mockResolvedValue(returnable);
   ipc.previewConnectionSwitch.mockResolvedValue(officialReturnDiff);
   await render();
-  await click("③ 接口配置");
+  await click("接口配置");
   await click("预览切回官方");
   expect(diff()).toBeTruthy();
 
@@ -1084,7 +1084,7 @@ test("cold host activation waits for its build policy and opens the requested ac
   await arrive(statusLink("codex", "read-codex-again"));
   expect(element.querySelector("#portal-client").value).toBe("codex");
   await arrive(statusLink("claude-desktop", "read-claude-again"));
-  await click("③ 接口配置");
+  await click("接口配置");
   await click(portal.displayName);
   expect(element.querySelector("#portal-client").value).toBe("codex");
   expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
@@ -1208,7 +1208,7 @@ test("a late status result cannot reveal a previous client's homepage or trigger
   expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false], ["claude", false]]);
   await choosePortalClient("codex");
   expect(ipc.getClientPortalStatus.mock.calls.at(-1)).toEqual(["codex", false]);
-  await click("③ 接口配置");
+  await click("接口配置");
   await focusWindow();
   expect(ipc.getClientPortalStatus).toHaveBeenCalledTimes(3);
 });

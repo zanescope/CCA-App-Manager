@@ -14,10 +14,10 @@
     "windows": [
       {
         "title": "CCA-App-Manager · 三端开源汉化与可审计工作台",
-        "width": 1080,
-        "height": 740,
-        "minWidth": 900,
-        "minHeight": 620,
+        "width": 1140,
+        "height": 760,
+        "minWidth": 940,
+        "minHeight": 640,
         "resizable": true
       }
     ],

@@ -12,27 +12,40 @@ import { VerificationPanel } from "../features/verification/VerificationPanel";
 import { parseStatusBanner } from "../shared/errorCopy";
 import { maskSensitive } from "../shared/privacy";
 import type { PendingConnectionImport, PortalClient } from "../shared/ipc";
+import { useLayoutMode, useThemeMode } from "../ui/usePreferences";
 import { useWorkbench } from "./useWorkbench";
 import { useConnectionImport } from "./useConnectionImport";
 import { usePrivacyMode } from "./usePrivacyMode";
 import { WorkbenchHeader } from "./WorkbenchHeader";
 import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
+import { VendorWorkspace, type VendorTabKey } from "./VendorWorkspace";
 
 export default function App() {
   return <FlavorProvider><Workbench /></FlavorProvider>;
 }
 
-function accentStyle(accent?: string | null): CSSProperties | undefined {
+function accentStyle(accent?: string | null, theme: "dark" | "light" = "dark"): CSSProperties | undefined {
   if (!accent) return;
   const luminance = [1, 3, 5].map(i => Number.parseInt(accent.slice(i, i + 2), 16) / 255)
     .map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
   const dark = 0.2126 * luminance[0] + 0.7152 * luminance[1] + 0.0722 * luminance[2] < 0.18;
+  const label = theme === "light"
+    ? (dark ? accent : "color-mix(in srgb, var(--accent) 72%, black)")
+    : (dark ? "color-mix(in srgb, var(--accent) 40%, white)" : accent);
   return {
     "--accent": accent,
     "--accent-ink": dark ? "#fff" : "#000",
-    "--accent-label": dark ? "color-mix(in srgb, var(--accent) 40%, white)" : accent,
+    "--accent-label": label,
   } as CSSProperties;
 }
+
+const PAGE_HEADINGS: Record<TabKey, [string, string]> = {
+  localize: ["汉化与备份管理", "选择单个客户端聚焦查看路径、纯 ASAR 汉化、版本绑定备份与字节级还原"],
+  install: ["安装与分级卸载", "受管应用 L1–L4 安全卸载与 Codex 便携版离线更新"],
+  connect: ["接口配置与槽位切换", "官方订阅与第三方 API 无损互切，凭据仅写入系统钥匙串"],
+  audit: ["模型核验与本地审计", "L0–L3 协议与模型真伪核验，本地 SHA-256 操作留痕与脱敏诊断包"],
+  portal: ["客户端快捷入口", "构建期授权的快捷入口、只读账户余额查看与安全切线"],
+};
 
 function Workbench() {
   const { flavor, failed: flavorFailed } = useFlavor();
@@ -41,25 +54,43 @@ function Workbench() {
   const portal = isCommunity ? null : flavor.clientPortal;
   const portalClients = availablePortalClients(portal);
   const brandedTitle = !isCommunity ? branding?.appName : undefined;
+
   useEffect(() => {
     if (!brandedTitle) return;
     const previous = document.title;
     document.title = brandedTitle;
     return () => { document.title = previous; };
   }, [brandedTitle]);
+
+  const [theme, toggleTheme] = useThemeMode();
+  const [layout, changeLayout] = useLayoutMode();
   const [tab, setTab] = useState<TabKey>("localize");
+  const [vendorTab, setVendorTab] = useState<VendorTabKey>("codex");
   const [focusCodexSetup, setFocusCodexSetup] = useState(false);
   const [verificationVisited, setVerificationVisited] = useState(false);
   const [portalEntry, setPortalEntry] = useState<{ id: string; client: PortalClient } | null>(null);
-  const openConnections = useCallback(() => { setPortalEntry(null); setTab("connect"); }, []);
+
+  const openConnections = useCallback((request?: PendingConnectionImport) => {
+    setPortalEntry(null);
+    setTab("connect");
+    if (request?.client === "claude-code" || request?.client === "claude-desktop") {
+      setVendorTab("claude");
+    } else {
+      setVendorTab("codex");
+    }
+  }, []);
+
   const openPortal = useCallback((request: PendingConnectionImport) => {
     const client = request.client === "codex" ? "codex" : request.client === "claude-desktop" ? "claude" : null;
     if (client && portal?.statusEnabled && availablePortalClients(portal).includes(client)) {
       setPortalEntry({ id: request.id, client });
       setTab("portal");
+      setVendorTab(client);
     }
   }, [portal]);
+
   const connectionImport = useConnectionImport(openConnections, flavor || flavorFailed ? openPortal : null);
+
   function navigate(next: TabKey, focusCodex = false) {
     if (connectionImport.pending && (next !== "connect" || connectionImport.pending.kind === "portalStatus")) {
       connectionImport.dismiss(connectionImport.pending.id);
@@ -69,21 +100,40 @@ function Workbench() {
     setFocusCodexSetup(focusCodex);
     setTab(next);
   }
+
+  function navigateVendor(next: VendorTabKey) {
+    if (connectionImport.pending) {
+      const targetTabForImport: VendorTabKey =
+        connectionImport.pending.client === "claude-code" || connectionImport.pending.client === "claude-desktop"
+          ? "claude"
+          : "codex";
+      if (next !== targetTabForImport || connectionImport.pending.kind === "portalStatus") {
+        connectionImport.dismiss(connectionImport.pending.id);
+      }
+    }
+    if (next !== "codex" && next !== "claude") setPortalEntry(null);
+    setVendorTab(next);
+  }
+
   const privacy = usePrivacyMode();
   const privacyMode = privacy.hidden;
-  const { notifications, dismissNotice, audit, lifecycle, localization, verification } = useWorkbench(privacyMode);
+  const workbench = useWorkbench(privacyMode);
+  const { notifications, dismissNotice, audit, lifecycle, localization, verification } = workbench;
   const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
 
-  return (
-    <div className="app-shell" style={accentStyle(branding?.themeAccent)}>
-      <WorkbenchHeader
-        privacy={privacy}
-        scanning={lifecycle.scanning}
-        onRescan={() => lifecycle.refreshAll(true)}
-      />
-      <WorkbenchNavigation tab={tab} setTab={navigate} auditCount={audit.auditLogs.length} portalLabel={portalClients.length ? portal?.displayName : undefined} />
-      {privacy.notice && <p className="banner" data-level="warning" role="alert">{privacy.notice}</p>}
+  const detectedCount = [
+    lifecycle.scan?.codex.detected,
+    lifecycle.scan?.claude.detected,
+    lifecycle.scan?.antigravity.detected,
+  ].filter(Boolean).length;
 
+  const statusBanners = (
+    <>
+      {privacy.notice && (
+        <p className="banner" data-level="warning" role="alert" style={{ margin: 0 }}>
+          {privacy.notice}
+        </p>
+      )}
       <OperationProgressBar />
       <ConfigHealthBanner
         health={lifecycle.configHealth}
@@ -91,58 +141,195 @@ function Workbench() {
         onRecoverPending={localization.handleRecoverPending}
         onResolveBlocked={localization.handleResolveBlocked}
       />
+    </>
+  );
 
-      {tab === "localize" && (
-        <LocalizationPage
-          scan={lifecycle.scan}
-          privacyMode={privacyMode}
-          actions={localization}
-          focusCodex={focusCodexSetup}
-          handleCodexPortableClone={lifecycle.handleCodexPortableClone}
-          handleClaudePortableClone={lifecycle.handleClaudePortableClone}
-        />
-      )}
-      {tab === "install" && <InstallationPage privacyMode={privacyMode} lifecycle={lifecycle} />}
-      {tab === "connect" && <ConnectionsPage privacyMode={privacyMode} pendingImport={connectionImport.pending}
-        onBeginImportConfirm={connectionImport.beginConfirm} onDismissImport={connectionImport.dismiss}
-        onApplied={() => { void audit.refreshAuditLogs(); }} />}
-      {tab === "portal" && portal && portalClients.length > 0 && <ClientPortalPage key={portalEntry?.id}
-        initialClient={portalEntry?.client} portal={portal} available={portalClients} privacyMode={privacyMode}
-        canInstallAntigravityApp={lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux"}
-        canInstallCodexNativeMcp={Boolean(lifecycle.scan?.os && lifecycle.scan.os !== "browser-preview")}
-        canConfigureCodexSidebar={portal.codexInProcessSidebar && lifecycle.scan?.os === "windows" && lifecycle.scan.arch === "x86_64"}
-        onConfigureCodexSidebar={() => navigate("localize", true)}
-        onSwitchQueued={connectionImport.refreshPending}
-        onAuditUpdated={() => { void audit.refreshAuditLogs(); }} />}
-      {verificationVisited && (
-        <div hidden={tab !== "audit"} style={{ display: tab === "audit" ? "grid" : "none", gap: 14 }}>
-          <VerificationPanel privacyMode={privacyMode} verification={verification} onAuditUpdated={() => { void audit.refreshAuditLogs(); }} />
-          <AuditLogPanel
-            auditLogs={audit.auditLogs}
-            privacyMode={privacyMode}
-            exportPreview={audit.exportPreview}
-            onExportAuditLogs={audit.handleExportAuditLogs}
-            onCollectDiagnostics={audit.handleCollectDiagnostics}
-          />
-        </div>
-      )}
-
+  const floatingToasts = notifications.length > 0 && (
+    <div className="toast-stack" aria-label="系统通知">
       {notifications.map(({ source, message, level }) => {
         const parsedBanner = parseStatusBanner(message);
-        return <div key={source} className="banner" data-level={level} role={level === "error" ? "alert" : "status"}>
-          <button type="button" className="notice-dismiss" onClick={() => dismissNotice(source, message)} aria-label="关闭通知">×</button>
-          <div>{maskSensitive(parsedBanner.primary, privacyMode, extraSecrets)}</div>
-          {parsedBanner.detail && (
-            <details style={{ marginTop: 6 }}>
-              <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
-              <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
-                {maskSensitive(parsedBanner.detail, privacyMode, extraSecrets)}
-              </div>
-            </details>
-          )}
-        </div>;
+        return (
+          <div
+            key={source}
+            className="banner toast-item"
+            data-level={level}
+            role={level === "error" ? "alert" : "status"}
+          >
+            <button
+              type="button"
+              className="notice-dismiss"
+              onClick={() => dismissNotice(source, message)}
+              aria-label="关闭通知"
+            >
+              ×
+            </button>
+            <div>{maskSensitive(parsedBanner.primary, privacyMode, extraSecrets)}</div>
+            {parsedBanner.detail && (
+              <details style={{ marginTop: 6 }}>
+                <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
+                <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
+                  {maskSensitive(parsedBanner.detail, privacyMode, extraSecrets)}
+                </div>
+              </details>
+            )}
+          </div>
+        );
       })}
-      {branding && <WorkbenchFooter branding={branding} />}
+    </div>
+  );
+
+  const appName = branding?.appName ?? "CCA-App-Manager";
+  const monogram = appName.slice(0, 2).toUpperCase();
+  const [pageTitle, pageSubtitle] = tab === "portal" && portal?.displayName
+    ? [portal.displayName, PAGE_HEADINGS.portal[1]]
+    : PAGE_HEADINGS[tab];
+
+  return (
+    <div
+      className={`app-shell ${layout === "vendor" ? "layout-vendor" : "layout-sidebar"}`}
+      data-layout={layout}
+      style={accentStyle(branding?.themeAccent, theme)}
+    >
+      {layout === "vendor" ? (
+        <VendorWorkspace
+          vendorTab={vendorTab}
+          onSelectVendorTab={navigateVendor}
+          branding={branding}
+          portal={portal}
+          portalClients={portalClients}
+          portalEntry={portalEntry}
+          privacy={privacy}
+          privacyMode={privacyMode}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          layout={layout}
+          onToggleLayout={() => changeLayout("sidebar")}
+          workbench={workbench}
+          pendingImport={connectionImport.pending}
+          onBeginImportConfirm={connectionImport.beginConfirm}
+          onDismissImport={connectionImport.dismiss}
+          onRefreshPendingImport={connectionImport.refreshPending}
+          statusBanners={statusBanners}
+        />
+      ) : (
+        <>
+          {/* Scheme B (Default): Fixed Left Sidebar */}
+          <aside className="sidebar">
+            <div className="sidebar-top">
+              <div className="brand-block">
+                <div className="brand-row">
+                  {branding?.logoDataUrl ? (
+                    <img className="brand-logo" src={branding.logoDataUrl} alt="" />
+                  ) : (
+                    <span className="brand-mark" aria-hidden="true">{monogram}</span>
+                  )}
+                  <h1 className="brand-title">
+                    <span className="brand-name-text">{appName}</span>
+                    <span className="license-pill">{branding?.badgeText ?? "AGPL-3.0-only · 开源可审计"}</span>
+                  </h1>
+                </div>
+                <p className="brand-sub">
+                  {branding?.subtitle ?? "Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无遥测上报，所有文件改动均留存 SHA-256 记录）"}
+                </p>
+              </div>
+
+              <WorkbenchNavigation
+                tab={tab}
+                setTab={navigate}
+                auditCount={audit.auditLogs.length}
+                portalLabel={portalClients.length ? portal?.displayName : undefined}
+              />
+            </div>
+
+            <div className="sidebar-bottom">
+              <div className="sidebar-meta">
+                <span>{lifecycle.scan ? `${lifecycle.scan.os} · ${lifecycle.scan.arch}` : "本地离线"}</span>
+                <span className="telemetry-dot">● 零遥测 · {detectedCount}/3</span>
+              </div>
+              {branding && <WorkbenchFooter branding={branding} />}
+            </div>
+          </aside>
+
+          {/* Scheme B Main Column: Sticky Topbar + Scrollable Canvas */}
+          <div className="main-column">
+            <WorkbenchHeader
+              privacy={privacy}
+              scanning={lifecycle.scanning}
+              onRescan={() => lifecycle.refreshAll(true)}
+              pageTitle={pageTitle}
+              pageSubtitle={pageSubtitle}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              layout={layout}
+              onToggleLayout={() => changeLayout("vendor")}
+            />
+
+            <main className="workspace-scroll">
+              <div className="workspace-inner">
+                {statusBanners}
+
+                {tab === "localize" && (
+                  <LocalizationPage
+                    scan={lifecycle.scan}
+                    privacyMode={privacyMode}
+                    actions={localization}
+                    focusCodex={focusCodexSetup}
+                    handleCodexPortableClone={lifecycle.handleCodexPortableClone}
+                    handleClaudePortableClone={lifecycle.handleClaudePortableClone}
+                  />
+                )}
+                {tab === "install" && <InstallationPage privacyMode={privacyMode} lifecycle={lifecycle} />}
+                {tab === "connect" && (
+                  <ConnectionsPage
+                    privacyMode={privacyMode}
+                    pendingImport={connectionImport.pending}
+                    onBeginImportConfirm={connectionImport.beginConfirm}
+                    onDismissImport={connectionImport.dismiss}
+                    onApplied={() => { void audit.refreshAuditLogs(); }}
+                  />
+                )}
+                {tab === "portal" && portal && portalClients.length > 0 && (
+                  <ClientPortalPage
+                    key={portalEntry?.id}
+                    initialClient={portalEntry?.client}
+                    portal={portal}
+                    available={portalClients}
+                    privacyMode={privacyMode}
+                    canInstallAntigravityApp={lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux"}
+                    canInstallCodexNativeMcp={Boolean(lifecycle.scan?.os && lifecycle.scan.os !== "browser-preview")}
+                    canConfigureCodexSidebar={
+                      portal.codexInProcessSidebar &&
+                      lifecycle.scan?.os === "windows" &&
+                      lifecycle.scan.arch === "x86_64"
+                    }
+                    onConfigureCodexSidebar={() => navigate("localize", true)}
+                    onSwitchQueued={connectionImport.refreshPending}
+                    onAuditUpdated={() => { void audit.refreshAuditLogs(); }}
+                  />
+                )}
+                {verificationVisited && (
+                  <div hidden={tab !== "audit"} style={{ display: tab === "audit" ? "flex" : "none", flexDirection: "column", gap: 14 }}>
+                    <VerificationPanel
+                      privacyMode={privacyMode}
+                      verification={verification}
+                      onAuditUpdated={() => { void audit.refreshAuditLogs(); }}
+                    />
+                    <AuditLogPanel
+                      auditLogs={audit.auditLogs}
+                      privacyMode={privacyMode}
+                      exportPreview={audit.exportPreview}
+                      onExportAuditLogs={audit.handleExportAuditLogs}
+                      onCollectDiagnostics={audit.handleCollectDiagnostics}
+                    />
+                  </div>
+                )}
+              </div>
+            </main>
+          </div>
+        </>
+      )}
+
+      {floatingToasts}
     </div>
   );
 }

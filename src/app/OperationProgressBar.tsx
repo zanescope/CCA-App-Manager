@@ -51,16 +51,29 @@ export function OperationProgressBar() {
       setCancelResult({ id, outcome: "failed" });
     }
   }
-  return <section className="banner" aria-label="操作进度">
-    <div role="status">{label} · {phases[progress?.phase ?? snapshot.phase]} {percent != null && `${percent}%`}</div>
-    <progress aria-label={label} value={percent} max={100} />
-    {progress?.cancellable && id &&
-      <BusyButton busyKey={`cancel:${id}`} className="btn" disabled={outcome !== undefined && outcome !== "failed"} onAction={cancel}>
-        {outcome === "accepted" ? "已请求取消" : "取消此操作"}
-      </BusyButton>}
-    {outcome === "failed" && " 取消请求未送达，请重试。"}
-    {outcome === "past-boundary" && " 操作已越过可取消阶段。"}
-    {outcome === "not-active" && " 此操作已结束。"}
-  </section>;
+  return (
+    <section className="banner" aria-label="操作进度">
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        <div role="status" style={{ fontWeight: 600 }}>
+          {label} · {phases[progress?.phase ?? snapshot.phase]} {percent != null && `${percent}%`}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <progress aria-label={label} value={percent} max={100} />
+          {progress?.cancellable && id && (
+            <BusyButton
+              busyKey={`cancel:${id}`}
+              className="btn btn-sm"
+              disabled={outcome !== undefined && outcome !== "failed"}
+              onAction={cancel}
+            >
+              {outcome === "accepted" ? "已请求取消" : "取消此操作"}
+            </BusyButton>
+          )}
+        </div>
+      </div>
+      {outcome === "failed" && <div style={{ marginTop: 6 }}>取消请求未送达，请重试。</div>}
+      {outcome === "past-boundary" && <div style={{ marginTop: 6 }}>操作已越过可取消阶段。</div>}
+      {outcome === "not-active" && <div style={{ marginTop: 6 }}>此操作已结束。</div>}
+    </section>
+  );
 }
-

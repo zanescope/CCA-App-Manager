@@ -1,12 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AllAppsScanReport, BrandTitleMode } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { useFlavor } from "../../app/FlavorContext";
+import { ChevronDownIcon, CopyIcon, ShieldIcon } from "../../ui/Icons";
 import { CodexAccountSidebarSetup } from "./CodexAccountSidebarSetup";
 import { LocalizationController } from "./useLocalization";
 
-interface LocalizationPageProps {
+export type ClientKey = "codex" | "claude" | "antigravity";
+
+export interface LocalizationPageProps {
   scan: AllAppsScanReport | null;
   privacyMode: boolean;
   actions: LocalizationController;
@@ -15,36 +18,413 @@ interface LocalizationPageProps {
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
 }
 
-export function LocalizationPage({
+const INSTALL_KIND_LABELS: Record<string, string> = {
+  "msix-store": "微软商店版",
+  portable: "受管便携版",
+  "windows-user": "本机用户版",
+  "official-installer": "官方安装版",
+  "macos-app": "macOS 应用",
+  "linux-system": "Linux 系统包",
+};
+
+function formatInstallKind(kind?: string | null): string {
+  if (!kind) return "已检测到";
+  return INSTALL_KIND_LABELS[kind] ?? kind;
+}
+
+function firstDetectedClient(scan: AllAppsScanReport | null): ClientKey {
+  if (!scan) return "codex";
+  if (scan.codex.detected) return "codex";
+  if (scan.claude.detected) return "claude";
+  if (scan.antigravity.detected) return "antigravity";
+  return "codex";
+}
+
+function copyText(text: string) {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(text).catch(() => {});
+  }
+}
+
+export function PackUpdaterCard({
+  privacyMode,
+  actions,
+  defaultExpanded = false,
+}: {
+  privacyMode: boolean;
+  actions: Pick<
+    LocalizationController,
+    "activePacks" | "handleRefreshActivePacks" | "handleSyncRemotePacks" | "handleClearOverridePacks"
+  >;
+  defaultExpanded?: boolean;
+}) {
+  const [showPackUpdater, setShowPackUpdater] = useState(defaultExpanded);
+  const [manifestUrlInput, setManifestUrlInput] = useState("");
+  const [manifestShaInput, setManifestShaInput] = useState("");
+  const { activePacks, handleRefreshActivePacks, handleSyncRemotePacks, handleClearOverridePacks } = actions;
+
+  return (
+    <section className="card" aria-label="词库版本与 SHA-256 远程热更新">
+      <div className={`card-header ${showPackUpdater ? "" : "card-header-tight"}`}>
+        <div>
+          <h3 className="card-title">离线词库与 SHA-256 远程热更新</h3>
+          <p className="brand-sub" style={{ marginTop: 2 }}>
+            默认完全离线内置；仅在手动点击时发起 HTTPS 拉取并校验 64 位 SHA-256 钉扎摘要。
+          </p>
+        </div>
+        <div className="card-actions">
+          <BusyButton
+            busyKey="packs:Refresh"
+            className="btn btn-sm"
+            onAction={async () => {
+              setShowPackUpdater(true);
+              await handleRefreshActivePacks();
+            }}
+          >
+            检查词库状态
+          </BusyButton>
+          {showPackUpdater && !defaultExpanded && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowPackUpdater(false)}>
+              收起
+            </button>
+          )}
+        </div>
+      </div>
+      {showPackUpdater && (
+        <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 10 }}>
+          {activePacks && activePacks.length > 0 && (
+            <ul className="meta-list">
+              {activePacks.map((p) => (
+                <li key={`${p.app}-${p.locale}`}>
+                  <strong>{p.app}</strong>（{p.locale}）：v{p.packVersion} ·{" "}
+                  <span className={`status-badge ${p.sourceKind === "verified-override" ? "status-accent" : "status-missing"}`}>
+                    {p.sourceKind === "verified-override" ? "远程已校验覆盖" : "内置离线基线"}
+                  </span>{" "}
+                  · {p.entryCount} 条 · <span className="mono">{p.sha256.slice(0, 12)}…</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="note-box" style={{ marginTop: 0 }}>
+            仅在手动点击下方按钮时发起 HTTPS 请求；下载前强制校验清单 64 位 SHA-256 摘要，并逐包复核哈希与词库质检（占位符与受保护标识）后原子替换。
+          </div>
+          <div className="form-grid" style={{ marginBottom: 0 }}>
+            <label className="field">
+              清单 HTTPS 地址（manifest.json）：
+              <input
+                type="url"
+                className="input"
+                value={privacyMode ? "https://***" : manifestUrlInput}
+                disabled={privacyMode}
+                placeholder="https://example.com/i18n-packs/manifest.json"
+                onChange={(e) => setManifestUrlInput(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              清单 SHA-256 钉扎摘要（64 位十六进制）：
+              <input
+                type="text"
+                className="input mono"
+                value={manifestShaInput}
+                disabled={privacyMode}
+                placeholder="64 位小写或大写 SHA-256 摘要"
+                onChange={(e) => setManifestShaInput(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="card-actions" style={{ marginTop: 2 }}>
+            <BusyButton
+              busyKey="packs:SyncRemote"
+              className="btn btn-primary btn-sm"
+              disabled={privacyMode || !manifestUrlInput.trim() || !manifestShaInput.trim()}
+              onAction={() => handleSyncRemotePacks(manifestUrlInput.trim(), manifestShaInput.trim())}
+            >
+              下载并核验词库
+            </BusyButton>
+            <BusyButton
+              busyKey="packs:ClearOverride"
+              className="btn btn-sm"
+              onAction={() => handleClearOverridePacks()}
+            >
+              恢复内置离线词库
+            </BusyButton>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export interface ClientLocalizationHeaderProps {
+  client: ClientKey;
+  scan: AllAppsScanReport | null;
+  privacyMode: boolean;
+  actions: LocalizationController;
+  handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
+  handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
+  codexHeadingRef?: RefObject<HTMLHeadingElement | null>;
+  /** When true, hide client-specific extras so Scheme V can place them in Tier 2/3 */
+  headerOnly?: boolean;
+}
+
+export function ClientExtensionsBlock({
+  client,
   scan,
   privacyMode,
   actions,
-  focusCodex,
-  handleCodexPortableClone,
-  handleClaudePortableClone,
-}: LocalizationPageProps) {
+}: Pick<ClientLocalizationHeaderProps, "client" | "scan" | "privacyMode" | "actions">) {
   const { flavor } = useFlavor();
-  const codexHeading = useRef<HTMLHeadingElement>(null);
+  const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
   const [confirmClaudePortal, setConfirmClaudePortal] = useState<"install" | "remove" | null>(null);
   const [confirmAgPortal, setConfirmAgPortal] = useState<"install" | "remove" | null>(null);
-  const [showPackUpdater, setShowPackUpdater] = useState(false);
-  const [manifestUrlInput, setManifestUrlInput] = useState("");
-  const [manifestShaInput, setManifestShaInput] = useState("");
-  useEffect(() => {
-    if (focusCodex) codexHeading.current?.focus();
-  }, [focusCodex]);
+
   useEffect(() => {
     setConfirmClaudePortal(null);
   }, [scan?.claude.appAsarPath]);
+
   useEffect(() => {
     setConfirmAgPortal(null);
   }, [scan?.antigravity.asarPath]);
-  const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
+
   const {
-    asarPreview,
-    activePacks,
     antigravityBrandMode,
     setAntigravityBrandMode,
+    handleApplyClaudeCodeStatusline,
+    handleRemoveClaudeCodeStatusline,
+    handleApplyClaudeInProcessPortal,
+    handleRemoveClaudeInProcessPortal,
+    handleApplyAntigravityInProcessPortal,
+    handleRemoveAntigravityInProcessPortal,
+  } = actions;
+
+  const isCodex = client === "codex";
+  const isClaude = client === "claude";
+  const isAg = client === "antigravity";
+
+  const notes = isCodex
+    ? (scan?.codex.notes ?? [])
+    : isClaude
+      ? (scan?.claude.notes ?? [])
+      : (scan?.antigravity.notes ?? []);
+
+  const hasCodexSidebar = Boolean(
+    isCodex &&
+      !isCommunityFlavor &&
+      flavor?.clientPortal?.codexInProcessSidebar &&
+      scan?.os === "windows" &&
+      scan.codex.installKind === "portable" &&
+      scan.codex.asarPath,
+  );
+
+  const hasClaudeStatusline = Boolean(isClaude && scan?.claude.cliDetected);
+  const hasClaudePortal = Boolean(
+    isClaude &&
+      !isCommunityFlavor &&
+      flavor?.clientPortal?.clients?.claude &&
+      scan?.os === "windows" &&
+      scan.claude.installKind !== "msix-store" &&
+      scan.claude.appAsarPath,
+  );
+
+  const hasAgPortal = Boolean(
+    isAg &&
+      !isCommunityFlavor &&
+      flavor?.clientPortal?.clients?.antigravity &&
+      scan?.os === "windows" &&
+      scan.antigravity.asarPath,
+  );
+
+  const hasContent = isAg || hasCodexSidebar || hasClaudeStatusline || hasClaudePortal || hasAgPortal || notes.length > 0;
+  if (!hasContent) return null;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {isAg && (
+        <div className="extension-row">
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>品牌标题策略</div>
+            <div className="brand-sub">控制汉化后 Antigravity 左上角品牌标题展示方式</div>
+          </div>
+          <div className="seg" role="group" aria-label="品牌标题策略">
+            {(
+              [
+                ["english", "保持英文（默认）"],
+                ["hidden", "隐藏标题"],
+                ["translated", "显示中文"],
+              ] as Array<[BrandTitleMode, string]>
+            ).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                className={antigravityBrandMode === mode ? "active" : ""}
+                onClick={() => setAntigravityBrandMode(mode)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {hasCodexSidebar && scan?.codex.asarPath && (
+        <CodexAccountSidebarSetup
+          key={scan.codex.asarPath}
+          asarPath={scan.codex.asarPath}
+          privacyMode={privacyMode}
+          actions={actions}
+        />
+      )}
+
+      {hasClaudeStatusline && (
+        <div className="extension-row" role="group" aria-label="Claude Code 原生状态栏">
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>Claude Code 原生状态栏（statusLine）</div>
+            <div className="brand-sub">零侵入终端状态输出，自动遵循隐私遮罩</div>
+          </div>
+          <div className="card-actions" style={{ marginTop: 0 }}>
+            <BusyButton busyKey="claude:StatusLine" className="btn btn-sm" onAction={handleApplyClaudeCodeStatusline}>
+              启用原生状态栏
+            </BusyButton>
+            <BusyButton busyKey="claude:StatusLine" className="btn btn-ghost btn-sm" onAction={handleRemoveClaudeCodeStatusline}>
+              移除原生状态栏
+            </BusyButton>
+          </div>
+        </div>
+      )}
+
+      {hasClaudePortal && scan?.claude.appAsarPath && (
+        <div className="extension-row extension-accent" role="group" aria-label="Claude Desktop 进程内入口">
+          {confirmClaudePortal ? (
+            <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 8 }}>
+              <p style={{ margin: 0 }}>
+                {confirmClaudePortal === "install"
+                  ? "确认安装 Claude Desktop 进程内入口（系统托盘、应用菜单、3P 底栏与同窗口 1P/3P 切线）？"
+                  : "确认移除 Claude Desktop 进程内入口？"}
+                <br />
+                <span className="mono">{privacyMode ? "安装路径已隐藏" : scan.claude.installRoot}</span>
+              </p>
+              <p className="brand-sub" style={{ margin: 0 }}>
+                请先退出 Claude Desktop。操作会自动同步 Claude.exe 完整性哈希并保留版本绑定备份。
+              </p>
+              <div className="card-actions" style={{ marginTop: 2 }}>
+                <BusyButton
+                  busyKey="claude:InProcessPortal"
+                  className="btn btn-primary btn-sm"
+                  onAction={async () => {
+                    const action = confirmClaudePortal;
+                    try {
+                      if (action === "install") {
+                        await handleApplyClaudeInProcessPortal(scan.claude.appAsarPath);
+                      } else {
+                        await handleRemoveClaudeInProcessPortal(scan.claude.appAsarPath);
+                      }
+                    } finally {
+                      setConfirmClaudePortal(null);
+                    }
+                  }}
+                >
+                  {confirmClaudePortal === "install" ? "确认安装" : "确认移除"}
+                </BusyButton>
+                <button type="button" className="btn btn-sm" onClick={() => setConfirmClaudePortal(null)}>取消</button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>Claude Desktop 进程内托盘与底栏</div>
+                <div className="brand-sub">同窗口 1P↔3P 快速切线、托盘菜单与余额入口</div>
+              </div>
+              <div className="card-actions" style={{ marginTop: 0 }}>
+                <button type="button" className="btn btn-sm" onClick={() => setConfirmClaudePortal("install")}>
+                  安装进程内托盘与底栏
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmClaudePortal("remove")}>
+                  移除进程内入口
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {hasAgPortal && scan?.antigravity.asarPath && (
+        <div className="extension-row extension-accent" role="group" aria-label="Antigravity 进程内底栏与原生网关">
+          {confirmAgPortal ? (
+            <div style={{ width: "100%", display: "flex", flexDirection: "column", gap: 8 }}>
+              <p style={{ margin: 0 }}>
+                {confirmAgPortal === "install"
+                  ? "确认安装 Antigravity 进程内固定底栏与原生网关切线（纯 ASAR，不改 Antigravity.exe）？"
+                  : "确认移除 Antigravity 进程内固定底栏？"}
+                <br />
+                <span className="mono">{privacyMode ? "安装路径已隐藏" : scan.antigravity.installRoot}</span>
+              </p>
+              <p className="brand-sub" style={{ margin: 0 }}>
+                请先退出 Antigravity Desktop。移除时若存在汉化将自动保留汉化，否则字节级还原原包。
+              </p>
+              <div className="card-actions" style={{ marginTop: 2 }}>
+                <BusyButton
+                  busyKey="antigravity:InProcessPortal"
+                  className="btn btn-primary btn-sm"
+                  onAction={async () => {
+                    const action = confirmAgPortal;
+                    try {
+                      if (action === "install") {
+                        await handleApplyAntigravityInProcessPortal(scan.antigravity.asarPath);
+                      } else {
+                        await handleRemoveAntigravityInProcessPortal(scan.antigravity.asarPath);
+                      }
+                    } finally {
+                      setConfirmAgPortal(null);
+                    }
+                  }}
+                >
+                  {confirmAgPortal === "install" ? "确认安装" : "确认移除"}
+                </BusyButton>
+                <button type="button" className="btn btn-sm" onClick={() => setConfirmAgPortal(null)}>取消</button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>Antigravity 进程内固定底栏与原生网关</div>
+                <div className="brand-sub">纯 ASAR 注入底栏开关与 App 级切线，主程序零改动</div>
+              </div>
+              <div className="card-actions" style={{ marginTop: 0 }}>
+                <button type="button" className="btn btn-sm" onClick={() => setConfirmAgPortal("install")}>
+                  安装进程内底栏与网关
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmAgPortal("remove")}>
+                  移除进程内底栏
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {notes.map((n, i) => (
+        <div className="note-box" style={{ marginTop: 0 }} key={i}>
+          {maskSensitive(n, privacyMode)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function ClientLocalizationCard({
+  client,
+  scan,
+  privacyMode,
+  actions,
+  handleCodexPortableClone,
+  handleClaudePortableClone,
+  codexHeadingRef,
+  headerOnly = false,
+}: ClientLocalizationHeaderProps) {
+  const [pathsOpen, setPathsOpen] = useState(false);
+
+  const {
+    asarPreview,
     handleInspectAsar,
     handleBackup,
     handleRestore,
@@ -52,53 +432,113 @@ export function LocalizationPage({
     handleLocalizeClaude,
     handleLocalizeAntigravity,
     handleLaunchCodexPortable,
-    handleApplyClaudeCodeStatusline,
-    handleRemoveClaudeCodeStatusline,
-    handleApplyClaudeInProcessPortal,
-    handleRemoveClaudeInProcessPortal,
-    handleApplyAntigravityInProcessPortal,
-    handleRemoveAntigravityInProcessPortal,
-    handleRefreshActivePacks,
-    handleSyncRemotePacks,
-    handleClearOverridePacks,
   } = actions;
 
+  const isCodex = client === "codex";
+  const isClaude = client === "claude";
+  const isAg = client === "antigravity";
+
+  const detected = isCodex
+    ? Boolean(scan?.codex.detected)
+    : isClaude
+      ? Boolean(scan?.claude.detected)
+      : Boolean(scan?.antigravity.detected);
+
+  const installKind = isCodex
+    ? scan?.codex.installKind
+    : isClaude
+      ? scan?.claude.installKind
+      : scan?.antigravity.installKind;
+
+  const installRoot = isCodex
+    ? (scan?.codex.installRoot ?? null)
+    : isClaude
+      ? (scan?.claude.installRoot ?? null)
+      : (scan?.antigravity.installRoot ?? null);
+
+  const asarPath = isCodex
+    ? (scan?.codex.asarPath ?? null)
+    : isClaude
+      ? (scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
+      : (scan?.antigravity.asarPath ?? null);
+
+  const hasBackup = isCodex
+    ? Boolean(scan?.codex.hasBackup)
+    : isClaude
+      ? Boolean(scan?.claude.hasBackup)
+      : Boolean(scan?.antigravity.hasBackup);
+
+  const title = isCodex
+    ? "Codex Desktop / CLI"
+    : isClaude
+      ? "Claude Desktop / Code"
+      : "Antigravity Desktop";
+
+  const glyph = isCodex ? "CX" : isClaude ? "CL" : "AG";
+  const maskedRoot = maskUrlOrPathField(installRoot, privacyMode);
+  const maskedAsar = maskUrlOrPathField(asarPath, privacyMode);
+  const previewMatchesClient = Boolean(asarPreview && asarPath && asarPreview.path === asarPath);
+
+  const backupLabel = scan?.backupCheckPending && detected
+    ? "校验中"
+    : hasBackup
+      ? "备份已就绪"
+      : "无可用备份";
+
   return (
-    <>
-      <div className="grid-3">
-        {/* Codex Card */}
-        <section className="card">
-          <div className="card-header">
-            <h2 className="card-title" tabIndex={-1} ref={codexHeading}>Codex Desktop / CLI</h2>
-            <span className={`status-badge ${scan?.codex.detected ? "status-ok" : "status-missing"}`}>
-              {scan?.codex.detected ? `已检测到（${scan.codex.installKind}）` : "未检测到"}
-            </span>
+    <section className="card card-compact">
+      {/* Tier 1: Compact Client Identity + Direct Localization Actions */}
+      <div className="client-hero-row">
+        <div className="client-hero-identity">
+          <div className={`client-emblem ${client} ${detected ? "" : "dimmed"}`} aria-hidden="true">
+            {glyph}
           </div>
-          <ul className="meta-list">
-            <li>
-              <strong>安装路径：</strong>
-              <span className="mono">{maskUrlOrPathField(scan?.codex.installRoot ?? null, privacyMode)}</span>
-            </li>
-            <li>
-              <strong>ASAR 文件：</strong>
-              <span className="mono">{maskUrlOrPathField(scan?.codex.asarPath ?? null, privacyMode)}</span>
-            </li>
-            <li>
-              <strong>Codex CLI：</strong>
-              {scan?.codex.cliDetected ? "已在 PATH 检测到" : "未检测到"} ｜ <strong>版本绑定备份：</strong>
-              {scan?.backupCheckPending && scan.codex.detected ? "校验中" : scan?.codex.hasBackup ? "已就绪" : "无可用备份"}
-            </li>
-          </ul>
-          <div className="card-actions">
-            <BusyButton busyKey="codex:InspectAsar"
-              className="btn"
-              disabled={!scan?.codex.asarPath}
-              onAction={() => handleInspectAsar(scan?.codex.asarPath ?? null)}
-            >
-              检查 ASAR 信息
-            </BusyButton>
-            {scan?.codex.portableRecommended ? (
-              <BusyButton busyKey="codex:CodexPortableClone"
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <h2
+                className="card-title"
+                tabIndex={isCodex ? -1 : undefined}
+                ref={isCodex ? codexHeadingRef : undefined}
+              >
+                {title}
+              </h2>
+              <span className={`status-badge ${detected ? "status-ok" : "status-missing"}`}>
+                {detected ? `${formatInstallKind(installKind)}（${installKind}）` : "未检测到"}
+              </span>
+            </div>
+            <div className="client-hero-sub">
+              {isCodex && (
+                <>
+                  <span>Codex CLI：{scan?.codex.cliDetected ? "已在 PATH 检测到" : "未检测到"}</span>
+                  <span>·</span>
+                  <span>{backupLabel}</span>
+                </>
+              )}
+              {isClaude && (
+                <>
+                  <span>Claude Code：{scan?.claude.cliDetected ? "已检测到" : "未检测到"}</span>
+                  <span>·</span>
+                  <span>残留检查：{scan?.claude.hasStaleApiKeyHelper ? "发现 apiKeyHelper 残留" : "正常"}</span>
+                  <span>·</span>
+                  <span>{backupLabel}</span>
+                </>
+              )}
+              {isAg && (
+                <>
+                  <span>发现缓存目录：{scan?.antigravity.cacheDirsFound ?? 0} 处</span>
+                  <span>·</span>
+                  <span>{backupLabel}</span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="client-hero-actions">
+          {isCodex && (
+            scan?.codex.portableRecommended ? (
+              <BusyButton
+                busyKey="codex:CodexPortableClone"
                 className="btn btn-primary"
                 disabled={!scan.codex.installRoot}
                 onAction={() => handleCodexPortableClone(scan.codex.installRoot ?? null)}
@@ -107,21 +547,24 @@ export function LocalizationPage({
               </BusyButton>
             ) : (
               <>
-                <BusyButton busyKey="codex:LocalizeCodex"
+                <BusyButton
+                  busyKey="codex:LocalizeCodex"
                   className="btn btn-primary"
                   disabled={!scan?.codex.asarPath}
                   onAction={() => handleLocalizeCodex(scan?.codex.asarPath ?? null)}
                 >
                   一键汉化
                 </BusyButton>
-                <BusyButton busyKey="codex:Backup"
+                <BusyButton
+                  busyKey="codex:Backup"
                   className="btn"
                   disabled={!scan?.codex.asarPath}
                   onAction={() => handleBackup("codex", scan?.codex.asarPath ?? null)}
                 >
                   备份当前版本
                 </BusyButton>
-                <BusyButton busyKey="codex:Restore"
+                <BusyButton
+                  busyKey="codex:Restore"
                   className="btn"
                   disabled={!scan?.codex.hasBackup}
                   onAction={() => handleRestore("codex", scan?.codex.asarPath ?? null)}
@@ -129,7 +572,8 @@ export function LocalizationPage({
                   一键还原
                 </BusyButton>
                 {scan?.os === "windows" && scan.codex.installKind === "portable" && (
-                  <BusyButton busyKey="codex:LaunchCodexPortable"
+                  <BusyButton
+                    busyKey="codex:LaunchCodexPortable"
                     className="btn"
                     disabled={!scan.codex.detected || !scan.codex.installRoot}
                     onAction={() => handleLaunchCodexPortable(scan.codex.installRoot ?? null)}
@@ -138,59 +582,13 @@ export function LocalizationPage({
                   </BusyButton>
                 )}
               </>
-            )}
-          </div>
-          {!isCommunityFlavor && flavor?.clientPortal?.codexInProcessSidebar &&
-            scan?.os === "windows" && scan.codex.installKind === "portable" && scan.codex.asarPath && (
-              <CodexAccountSidebarSetup
-                key={scan.codex.asarPath} asarPath={scan.codex.asarPath} privacyMode={privacyMode} actions={actions}
-              />
-            )}
-          {scan?.codex.notes.map((n, i) => (
-            <div className="note-box" key={i}>
-              {maskSensitive(n, privacyMode)}
-            </div>
-          ))}
-        </section>
-    
-        {/* Claude Card */}
-        <section className="card">
-          <div className="card-header">
-            <h2 className="card-title">Claude Desktop / Code</h2>
-            <span className={`status-badge ${scan?.claude.detected ? "status-ok" : "status-missing"}`}>
-              {scan?.claude.detected ? `已检测到（${scan.claude.installKind}）` : "未检测到"}
-            </span>
-          </div>
-          <ul className="meta-list">
-            <li>
-              <strong>安装路径：</strong>
-              <span className="mono">{maskUrlOrPathField(scan?.claude.installRoot ?? null, privacyMode)}</span>
-            </li>
-            <li>
-              <strong>前端包：</strong>
-              <span className="mono">
-                {maskUrlOrPathField(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null, privacyMode)}
-              </span>
-            </li>
-            <li>
-              <strong>Claude Code：</strong>
-              {scan?.claude.cliDetected ? "已检测到" : "未检测到"} ｜ <strong>残留检查：</strong>
-              {scan?.claude.hasStaleApiKeyHelper ? "发现 apiKeyHelper 残留" : "正常"} ｜ <strong>版本绑定备份：</strong>
-              {scan?.backupCheckPending && scan.claude.detected ? "校验中" : scan?.claude.hasBackup ? "已就绪" : "无可用备份"}
-            </li>
-          </ul>
-          <div className="card-actions">
-            <BusyButton busyKey="claude:InspectAsar"
-              className="btn"
-              disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath)}
-              onAction={() =>
-                handleInspectAsar(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-              }
-            >
-              检查 ASAR 信息
-            </BusyButton>
-            {scan?.os === "windows" && scan.claude.installKind === "msix-store" && handleClaudePortableClone ? (
-              <BusyButton busyKey="claude:ClaudePortableClone"
+            )
+          )}
+
+          {isClaude && (
+            scan?.os === "windows" && scan.claude.installKind === "msix-store" && handleClaudePortableClone ? (
+              <BusyButton
+                busyKey="claude:ClaudePortableClone"
                 className="btn btn-primary"
                 disabled={!scan.claude.installRoot}
                 onAction={() => handleClaudePortableClone(scan.claude.installRoot ?? null)}
@@ -199,316 +597,282 @@ export function LocalizationPage({
               </BusyButton>
             ) : (
               <>
-                <BusyButton busyKey="claude:LocalizeClaude"
+                <BusyButton
+                  busyKey="claude:LocalizeClaude"
                   className="btn btn-primary"
-                  disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
-                  onAction={() =>
-                    handleLocalizeClaude(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-                  }
+                  disabled={!asarPath || scan?.claude.installKind === "msix-store"}
+                  onAction={() => handleLocalizeClaude(asarPath)}
                 >
                   一键汉化
                 </BusyButton>
-                <BusyButton busyKey="claude:Backup"
+                <BusyButton
+                  busyKey="claude:Backup"
                   className="btn"
-                  disabled={!(scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath) || scan?.claude.installKind === "msix-store"}
-                  onAction={() =>
-                    handleBackup("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-                  }
+                  disabled={!asarPath || scan?.claude.installKind === "msix-store"}
+                  onAction={() => handleBackup("claude", asarPath)}
                 >
                   备份当前版本
                 </BusyButton>
-                <BusyButton busyKey="claude:Restore"
+                <BusyButton
+                  busyKey="claude:Restore"
                   className="btn"
                   disabled={!scan?.claude.hasBackup || scan.claude.installKind === "msix-store"}
-                  onAction={() =>
-                    handleRestore("claude", scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-                  }
+                  onAction={() => handleRestore("claude", asarPath)}
                 >
                   一键还原
                 </BusyButton>
               </>
-            )}
-          </div>
-          {scan?.claude.cliDetected && (
-            <div className="note-box" role="group" aria-label="Claude Code 原生状态栏">
-              <p>Claude Code 官方 statusLine（零侵入状态栏，支持隐私遮罩）</p>
-              <div className="card-actions">
-                <BusyButton busyKey="claude:StatusLine" className="btn" onAction={handleApplyClaudeCodeStatusline}>
-                  启用原生状态栏
-                </BusyButton>
-                <BusyButton busyKey="claude:StatusLine" className="btn" onAction={handleRemoveClaudeCodeStatusline}>
-                  移除原生状态栏
-                </BusyButton>
-              </div>
-            </div>
+            )
           )}
-          {!isCommunityFlavor && flavor?.clientPortal?.clients?.claude &&
-            scan?.os === "windows" && scan.claude.installKind !== "msix-store" && scan.claude.appAsarPath && (
-              <div className="note-box" role="group" aria-label="Claude Desktop 进程内入口">
-                {confirmClaudePortal ? (
-                  <>
-                    <p>
-                      {confirmClaudePortal === "install"
-                        ? "确认安装 Claude Desktop 进程内入口（系统托盘、应用菜单、3P 底栏与同窗口 1P/3P 切线）？"
-                        : "确认移除 Claude Desktop 进程内入口？"}
-                      <br />
-                      {privacyMode ? "安装路径已隐藏" : scan.claude.installRoot}
-                    </p>
-                    <p>请先退出 Claude Desktop。操作会自动同步 Claude.exe 完整性哈希并保留版本绑定备份。</p>
-                    <div className="card-actions">
-                      <BusyButton
-                        busyKey="claude:InProcessPortal"
-                        className="btn btn-primary"
-                        onAction={async () => {
-                          const action = confirmClaudePortal;
-                          try {
-                            if (action === "install") {
-                              await handleApplyClaudeInProcessPortal(scan.claude.appAsarPath);
-                            } else {
-                              await handleRemoveClaudeInProcessPortal(scan.claude.appAsarPath);
-                            }
-                          } finally {
-                            setConfirmClaudePortal(null);
-                          }
-                        }}
-                      >
-                        {confirmClaudePortal === "install" ? "确认安装" : "确认移除"}
-                      </BusyButton>
-                      <button type="button" className="btn" onClick={() => setConfirmClaudePortal(null)}>取消</button>
-                    </div>
-                  </>
-                ) : (
-                  <div className="card-actions">
-                    <button type="button" className="btn" onClick={() => setConfirmClaudePortal("install")}>
-                      安装进程内托盘与底栏
-                    </button>
-                    <button type="button" className="btn" onClick={() => setConfirmClaudePortal("remove")}>
-                      移除进程内入口
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          {scan?.claude.notes.map((n, i) => (
-            <div className="note-box" key={i}>
-              {maskSensitive(n, privacyMode)}
-            </div>
-          ))}
-        </section>
-    
-        {/* Antigravity Card */}
-        <section className="card">
-          <div className="card-header">
-            <h2 className="card-title">Antigravity Desktop</h2>
-            <span className={`status-badge ${scan?.antigravity.detected ? "status-ok" : "status-missing"}`}>
-              {scan?.antigravity.detected ? `已检测到（${scan.antigravity.installKind}）` : "未检测到"}
-            </span>
-          </div>
-          <ul className="meta-list">
-            <li>
-              <strong>安装路径：</strong>
-              <span className="mono">{maskUrlOrPathField(scan?.antigravity.installRoot ?? null, privacyMode)}</span>
-            </li>
-            <li>
-              <strong>ASAR 文件：</strong>
-              <span className="mono">{maskUrlOrPathField(scan?.antigravity.asarPath ?? null, privacyMode)}</span>
-            </li>
-            <li>
-              <strong>发现缓存目录：</strong>
-              {scan?.antigravity.cacheDirsFound ?? 0} 处 ｜ <strong>版本绑定备份：</strong>
-              {scan?.backupCheckPending && scan.antigravity.detected ? "校验中" : scan?.antigravity.hasBackup ? "已就绪" : "无可用备份"}
-            </li>
-            <li>
-              <strong>品牌标题策略：</strong>
-              <select
-                value={antigravityBrandMode}
-                onChange={(e) => setAntigravityBrandMode(e.target.value as BrandTitleMode)}
-                style={{ marginLeft: 6 }}
+
+          {isAg && (
+            <>
+              <BusyButton
+                busyKey="antigravity:LocalizeAntigravity"
+                className="btn btn-primary"
+                disabled={!scan?.antigravity.asarPath}
+                onAction={() => handleLocalizeAntigravity(scan?.antigravity.asarPath ?? null)}
               >
-                <option value="english">保持英文 Antigravity（默认）</option>
-                <option value="hidden">隐藏左上角品牌标题</option>
-                <option value="translated">显示中文品牌标题</option>
-              </select>
-            </li>
-          </ul>
-          <div className="card-actions">
-            <BusyButton busyKey="antigravity:InspectAsar"
-              className="btn"
-              disabled={!scan?.antigravity.asarPath}
-              onAction={() => handleInspectAsar(scan?.antigravity.asarPath ?? null)}
-            >
-              检查 ASAR 信息
-            </BusyButton>
-            <BusyButton busyKey="antigravity:LocalizeAntigravity"
-              className="btn btn-primary"
-              disabled={!scan?.antigravity.asarPath}
-              onAction={() => handleLocalizeAntigravity(scan?.antigravity.asarPath ?? null)}
-            >
-              一键汉化
-            </BusyButton>
-            <BusyButton busyKey="antigravity:Backup"
-              className="btn"
-              disabled={!scan?.antigravity.asarPath}
-              onAction={() => handleBackup("antigravity", scan?.antigravity.asarPath ?? null)}
-            >
-              备份当前版本
-            </BusyButton>
-            <BusyButton busyKey="antigravity:Restore"
-              className="btn"
-              disabled={!scan?.antigravity.hasBackup}
-              onAction={() => handleRestore("antigravity", scan?.antigravity.asarPath ?? null)}
-            >
-              一键还原
-            </BusyButton>
-          </div>
-          {!isCommunityFlavor && flavor?.clientPortal?.clients?.antigravity &&
-            scan?.os === "windows" && scan.antigravity.asarPath && (
-              <div className="note-box" role="group" aria-label="Antigravity 进程内底栏与原生网关">
-                {confirmAgPortal ? (
-                  <>
-                    <p>
-                      {confirmAgPortal === "install"
-                        ? "确认安装 Antigravity 进程内固定底栏与原生网关切线（纯 ASAR，不改 Antigravity.exe）？"
-                        : "确认移除 Antigravity 进程内固定底栏？"}
-                      <br />
-                      {privacyMode ? "安装路径已隐藏" : scan.antigravity.installRoot}
-                    </p>
-                    <p>请先退出 Antigravity Desktop。移除时若存在汉化将自动保留汉化，否则字节级还原原包。</p>
-                    <div className="card-actions">
-                      <BusyButton
-                        busyKey="antigravity:InProcessPortal"
-                        className="btn btn-primary"
-                        onAction={async () => {
-                          const action = confirmAgPortal;
-                          try {
-                            if (action === "install") {
-                              await handleApplyAntigravityInProcessPortal(scan.antigravity.asarPath);
-                            } else {
-                              await handleRemoveAntigravityInProcessPortal(scan.antigravity.asarPath);
-                            }
-                          } finally {
-                            setConfirmAgPortal(null);
-                          }
-                        }}
-                      >
-                        {confirmAgPortal === "install" ? "确认安装" : "确认移除"}
-                      </BusyButton>
-                      <button type="button" className="btn" onClick={() => setConfirmAgPortal(null)}>取消</button>
-                    </div>
-                  </>
-                ) : (
-                  <div className="card-actions">
-                    <button type="button" className="btn" onClick={() => setConfirmAgPortal("install")}>
-                      安装进程内底栏与网关
-                    </button>
-                    <button type="button" className="btn" onClick={() => setConfirmAgPortal("remove")}>
-                      移除进程内底栏
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          {scan?.antigravity.notes.map((n, i) => (
-            <div className="note-box" key={i}>
-              {maskSensitive(n, privacyMode)}
-            </div>
-          ))}
-        </section>
+                一键汉化
+              </BusyButton>
+              <BusyButton
+                busyKey="antigravity:Backup"
+                className="btn"
+                disabled={!scan?.antigravity.asarPath}
+                onAction={() => handleBackup("antigravity", scan?.antigravity.asarPath ?? null)}
+              >
+                备份当前版本
+              </BusyButton>
+              <BusyButton
+                busyKey="antigravity:Restore"
+                className="btn"
+                disabled={!scan?.antigravity.hasBackup}
+                onAction={() => handleRestore("antigravity", scan?.antigravity.asarPath ?? null)}
+              >
+                一键还原
+              </BusyButton>
+            </>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            aria-expanded={pathsOpen}
+            onClick={() => setPathsOpen((prev) => !prev)}
+          >
+            {pathsOpen ? "收起路径" : "路径与 ASAR"}
+            <span className={`chevron-icon ${pathsOpen ? "rotated" : ""}`}>
+              <ChevronDownIcon size={14} />
+            </span>
+          </button>
+        </div>
       </div>
-    
-      {asarPreview && (
-        <div className="banner">
-          <strong>ASAR 文件信息：</strong>
-          <span className="mono">{maskUrlOrPathField(asarPreview.path, privacyMode)}</span>
-          <br />
-          内嵌文件 <strong>{asarPreview.fileCount}</strong> · 外置解包文件{" "}
-          <strong>{asarPreview.unpackedCount}</strong> · 符号链接 <strong>{asarPreview.symlinkCount}</strong>
-          <br />
-          文件头 SHA-256：<span className="mono">{asarPreview.headerSha256}</span>
+
+      {/* Actionable MSIX hint when collapsed */}
+      {isCodex && scan?.codex.portableRecommended && !pathsOpen && (
+        <div className="hint-callout">
+          <ShieldIcon size={14} />
+          <span>微软商店（MSIX）目录受系统保护，建议先点击右上角「创建便携副本」再执行汉化。</span>
         </div>
       )}
 
-      <section className="card" style={{ marginTop: "1rem" }} aria-label="词库版本与 SHA-256 远程热更新">
-        <div className="card-header">
-          <h3 className="card-title">离线词库与 SHA-256 远程热更新</h3>
-          <div className="card-actions">
+      {/* Collapsible Structured Paths & ASAR Inspection Drawer */}
+      {(pathsOpen || previewMatchesClient) && (
+        <div className="path-drawer">
+          <div className="path-grid">
+            <div className="path-item">
+              <div className="path-item-text">
+                <div className="path-label">安装路径</div>
+                <div className="mono-path" title={maskedRoot}>{maskedRoot}</div>
+              </div>
+              {installRoot && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm btn-icon"
+                  title="复制安装路径"
+                  aria-label="复制安装路径"
+                  onClick={() => copyText(maskedRoot)}
+                >
+                  <CopyIcon size={13} />
+                </button>
+              )}
+            </div>
+            <div className="path-item">
+              <div className="path-item-text">
+                <div className="path-label">{isClaude ? "核心前端包" : "ASAR 文件"}</div>
+                <div className="mono-path" title={maskedAsar}>{maskedAsar}</div>
+              </div>
+              {asarPath && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm btn-icon"
+                  title="复制 ASAR 路径"
+                  aria-label="复制 ASAR 路径"
+                  onClick={() => copyText(maskedAsar)}
+                >
+                  <CopyIcon size={13} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <span className="brand-sub">查看打包结构与文件头 SHA-256 摘要（纯只读检查）</span>
             <BusyButton
-              busyKey="packs:Refresh"
-              className="btn"
-              onAction={async () => {
-                setShowPackUpdater(true);
-                await handleRefreshActivePacks();
-              }}
+              busyKey={`${client}:InspectAsar`}
+              className="btn btn-sm"
+              disabled={!asarPath}
+              onAction={() => handleInspectAsar(asarPath)}
             >
-              检查词库状态
+              检查 ASAR 信息
             </BusyButton>
-            {showPackUpdater && (
-              <button type="button" className="btn" onClick={() => setShowPackUpdater(false)}>
-                收起
-              </button>
-            )}
           </div>
+
+          {previewMatchesClient && asarPreview && (
+            <div className="asar-kpi-grid" aria-label="ASAR 文件信息">
+              <div className="kpi-cell">
+                <span className="kpi-label">内嵌文件</span>
+                <span className="kpi-value">{asarPreview.fileCount}</span>
+              </div>
+              <div className="kpi-cell">
+                <span className="kpi-label">外置解包</span>
+                <span className="kpi-value">{asarPreview.unpackedCount}</span>
+              </div>
+              <div className="kpi-cell">
+                <span className="kpi-label">符号链接</span>
+                <span className="kpi-value">{asarPreview.symlinkCount}</span>
+              </div>
+              <div className="kpi-cell">
+                <span className="kpi-label">文件头 SHA-256</span>
+                <span className="mono-path" style={{ display: "block", marginTop: 3 }} title={asarPreview.headerSha256}>
+                  {asarPreview.headerSha256}
+                </span>
+              </div>
+            </div>
+          )}
         </div>
-        {showPackUpdater && (
-          <div style={{ marginTop: "0.75rem" }}>
-            {activePacks && activePacks.length > 0 && (
-              <ul className="meta-list">
-                {activePacks.map((p) => (
-                  <li key={`${p.app}-${p.locale}`}>
-                    <strong>{p.app}</strong>（{p.locale}）：v{p.packVersion} ·{" "}
-                    {p.sourceKind === "verified-override" ? "远程已校验覆盖" : "内置离线基线"} ·{" "}
-                    {p.entryCount} 条 · <span className="mono">{p.sha256.slice(0, 12)}…</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-            <div className="note-box">
-              仅在手动点击下方按钮时发起 HTTPS 请求；下载前强制校验清单 64 位 SHA-256 摘要，并逐包复核哈希与词库质检（占位符与受保护标识）后原子替换。
-            </div>
-            <div style={{ display: "grid", gap: "0.5rem", marginTop: "0.5rem" }}>
-              <label>
-                清单 HTTPS 地址（manifest.json）：
-                <input
-                  type="url"
-                  className="input"
-                  value={privacyMode ? "https://***" : manifestUrlInput}
-                  disabled={privacyMode}
-                  placeholder="https://example.com/i18n-packs/manifest.json"
-                  onChange={(e) => setManifestUrlInput(e.target.value)}
-                />
-              </label>
-              <label>
-                清单 SHA-256 钉扎摘要（64 位十六进制）：
-                <input
-                  type="text"
-                  className="input mono"
-                  value={manifestShaInput}
-                  disabled={privacyMode}
-                  placeholder="64 位小写或大写 SHA-256 摘要"
-                  onChange={(e) => setManifestShaInput(e.target.value)}
-                />
-              </label>
-            </div>
-            <div className="card-actions" style={{ marginTop: "0.75rem" }}>
-              <BusyButton
-                busyKey="packs:SyncRemote"
-                className="btn btn-primary"
-                disabled={privacyMode || !manifestUrlInput.trim() || !manifestShaInput.trim()}
-                onAction={() => handleSyncRemotePacks(manifestUrlInput.trim(), manifestShaInput.trim())}
-              >
-                下载并核验词库
-              </BusyButton>
-              <BusyButton
-                busyKey="packs:ClearOverride"
-                className="btn"
-                onAction={() => handleClearOverridePacks()}
-              >
-                恢复内置离线词库
-              </BusyButton>
-            </div>
-          </div>
-        )}
-      </section>
-    </>
+      )}
+
+      {!headerOnly && (
+        <div style={{ marginTop: 12 }}>
+          <ClientExtensionsBlock client={client} scan={scan} privacyMode={privacyMode} actions={actions} />
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Scheme B (Default): Top 3 selectable Client Switcher Cards + Single-Client Focused Workspace below.
+ */
+export function LocalizationPage({
+  scan,
+  privacyMode,
+  actions,
+  focusCodex,
+  handleCodexPortableClone,
+  handleClaudePortableClone,
+}: LocalizationPageProps) {
+  const codexHeading = useRef<HTMLHeadingElement>(null);
+  const [userSelected, setUserSelected] = useState<ClientKey | null>(null);
+  const focusedClient: ClientKey = focusCodex
+    ? "codex"
+    : (userSelected ?? firstDetectedClient(scan));
+
+  useEffect(() => {
+    if (focusCodex) {
+      setUserSelected("codex");
+      codexHeading.current?.focus();
+    }
+  }, [focusCodex]);
+
+  const clients: Array<{
+    id: ClientKey;
+    shortName: string;
+    glyph: string;
+    detected: boolean;
+    kindLabel: string;
+    subRight: string;
+    subLeft: string;
+  }> = [
+    {
+      id: "codex",
+      shortName: "Codex",
+      glyph: "CX",
+      detected: Boolean(scan?.codex.detected),
+      kindLabel: scan?.codex.detected ? formatInstallKind(scan.codex.installKind) : "未检测到",
+      subLeft: scan?.codex.cliDetected ? "CLI 已就绪" : "CLI 未检测",
+      subRight: scan?.backupCheckPending && scan.codex.detected ? "校验中" : scan?.codex.hasBackup ? "备份就绪" : "无备份",
+    },
+    {
+      id: "claude",
+      shortName: "Claude",
+      glyph: "CL",
+      detected: Boolean(scan?.claude.detected),
+      kindLabel: scan?.claude.detected ? formatInstallKind(scan.claude.installKind) : "未检测到",
+      subLeft: scan?.claude.cliDetected ? "Code 已就绪" : "Code 未检测",
+      subRight: scan?.backupCheckPending && scan.claude.detected ? "校验中" : scan?.claude.hasBackup ? "备份就绪" : "无备份",
+    },
+    {
+      id: "antigravity",
+      shortName: "Antigravity",
+      glyph: "AG",
+      detected: Boolean(scan?.antigravity.detected),
+      kindLabel: scan?.antigravity.detected ? formatInstallKind(scan.antigravity.installKind) : "未检测到",
+      subLeft: `缓存 ${scan?.antigravity.cacheDirsFound ?? 0} 处`,
+      subRight: scan?.backupCheckPending && scan.antigravity.detected ? "校验中" : scan?.antigravity.hasBackup ? "备份就绪" : "无备份",
+    },
+  ];
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* Top 3-Client Selector Cards (Scheme B Single-Client Focus) */}
+      <div className="client-switcher-grid" role="tablist" aria-label="选择客户端工作区">
+        {clients.map((c) => {
+          const active = c.id === focusedClient;
+          return (
+            <button
+              key={c.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-client-switch={c.id}
+              className={`client-switcher-card ${active ? "active" : ""}`}
+              onClick={() => setUserSelected(c.id)}
+            >
+              <div className="switcher-top">
+                <span className="switcher-identity">
+                  <span className={`client-emblem ${c.id} ${c.detected ? "" : "dimmed"}`} aria-hidden="true">
+                    {c.glyph}
+                  </span>
+                  <span className="switcher-name">{c.shortName}</span>
+                </span>
+                <span className={`status-badge ${c.detected ? "status-ok" : "status-missing"}`}>
+                  {c.kindLabel}
+                </span>
+              </div>
+              <div className="switcher-meta">
+                <span>{c.subLeft}</span>
+                <span>{c.subRight}</span>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Focused Single-Client Detail Workspace */}
+      <ClientLocalizationCard
+        client={focusedClient}
+        scan={scan}
+        privacyMode={privacyMode}
+        actions={actions}
+        handleCodexPortableClone={handleCodexPortableClone}
+        handleClaudePortableClone={handleClaudePortableClone}
+        codexHeadingRef={codexHeading}
+      />
+
+      {/* Offline Packs & Remote SHA-256 Hot Updater */}
+      <PackUpdaterCard privacyMode={privacyMode} actions={actions} />
+    </div>
   );
 }

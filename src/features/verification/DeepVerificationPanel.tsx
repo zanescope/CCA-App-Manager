@@ -158,80 +158,183 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
     }
   }
 
-  return <section className="card">
-    <h2 className="card-title">深度协议与模型核验</h2>
-    <fieldset disabled={busy || blocked}>
-      <label className="field">模型标识<input value={privacyMode ? "***" : model} disabled={privacyMode} onChange={e => edit(() => setModel(e.target.value))} /></label>
-      <div className="form-grid">
-        {(Object.keys(labels) as ProbeCheck[]).map(check => <label key={check}>
-          <input type="checkbox" checked={selection.checks.includes(check)}
-            disabled={check === "thinkingSignature" && protocol !== "anthropic"}
-            onChange={e => edit(() => setChecks(previous => e.target.checked ? [...previous, check] : previous.filter(item => item !== check)))} />
-          {" "}{labels[check]}
-        </label>)}
+  return (
+    <section className="card">
+      <div className="card-header">
+        <div>
+          <h2 className="card-title">深度协议与模型核验</h2>
+          <p className="brand-sub" style={{ marginTop: 3 }}>
+            勾选需要执行的 L1–L3 探针，确认请求预算后再开始发送测试请求。
+          </p>
+        </div>
+        <span className="status-badge status-missing">已选 {selection.checks.length} 项</span>
       </div>
-      {checks.includes("longContext") && <label className="field">长上下文档位
-        <select value={contextLength} onChange={e => edit(() => setContextLength(e.target.value as ContextLength))}>
-          <option value="standard">32K 字符</option>
-          <option value="long">128K 字符</option>
-          <option value="extended">210K 字符</option>
-        </select>
-      </label>}
-      {usesBaseline && <div className="form-grid">
-        <label className="field">可信基线地址
-          <input value={privacyMode ? "https://***" : baselineUrl} disabled={privacyMode}
-            onChange={e => edit(() => setBaselineUrl(e.target.value))} />
+
+      <fieldset disabled={busy || blocked} className="clean-fieldset">
+        <label className="field">
+          模型标识
+          <input
+            value={privacyMode ? "***" : model}
+            disabled={privacyMode}
+            placeholder="例如：claude-sonnet-4-5 / gpt-5.3-codex"
+            onChange={e => edit(() => setModel(e.target.value))}
+          />
         </label>
-        <label className="field">基线模型标识<input value={privacyMode ? "***" : baselineModel} disabled={privacyMode} onChange={e => edit(() => setBaselineModel(e.target.value))} /></label>
-        <label className="field">基线 API Key<input type="password" autoComplete="off" value={baselineApiKey} onChange={e => setBaselineApiKey(e.target.value)} /></label>
-        <label className="field">每组样本数
-          <select value={samplesPerGroup} onChange={e => edit(() => setSamples(Number(e.target.value)))}>
-            {[8, 12, 16, 24].map(size => <option key={size} value={size}>{size}</option>)}
-          </select>
-        </label>
-      </div>}
-      <button type="button" className="btn" disabled={!selection.checks.length || !selection.model} onClick={() => void review()}>查看请求预算</button>
-    </fieldset>
-    {estimate && <section className="banner" aria-label="深度核验请求预算">
-      <h3>确认运行预算</h3>
-      <p>最多 {estimate.maxRequests} 次请求，预估输入 {number(estimate.estimatedInputTokens)} Token，输出上限 {number(estimate.maxOutputTokens)} Token。</p>
-      <p>生成和缓存写入可能产生费用，按服务商实际用量计费。</p>
-      <ul>{estimate.checks.map(check => <li key={check.check}>{labels[check.check]} · {check.maxRequests} 次请求</li>)}</ul>
-      <button type="button" className="btn btn-primary" disabled={blocked || busy || !apiKey.trim() || (usesBaseline && !baselineApiKey.trim())}
-        onClick={() => void run()}>确认预算并核验</button>
-      {" "}<button type="button" className="btn" onClick={() => setQuote(null)}>取消预算</button>
-    </section>}
-    {phase === "running" && <p role="status">正在核验。可从操作进度栏取消。</p>}
-    {parsedError && <div className="banner" data-level="error" role="alert">
-      <div>{maskSensitive(parsedError.primary, privacyMode, activeSecrets)}</div>
-      {parsedError.detail && (
-        <details style={{ marginTop: 6 }}>
-          <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
-          <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
-            {maskSensitive(parsedError.detail, privacyMode, activeSecrets)}
+
+        <div className="probe-grid">
+          {(Object.keys(labels) as ProbeCheck[]).map(check => {
+            const disabledCheck = check === "thinkingSignature" && protocol !== "anthropic";
+            const checked = selection.checks.includes(check);
+            return (
+              <label key={check} className={`probe-option ${checked ? "checked" : ""} ${disabledCheck ? "disabled" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  disabled={disabledCheck}
+                  onChange={e => edit(() => setChecks(previous => e.target.checked ? [...previous, check] : previous.filter(item => item !== check)))}
+                />
+                {" "}{labels[check]}
+              </label>
+            );
+          })}
+        </div>
+
+        {checks.includes("longContext") && (
+          <label className="field" style={{ maxWidth: 260 }}>
+            长上下文档位
+            <select value={contextLength} onChange={e => edit(() => setContextLength(e.target.value as ContextLength))}>
+              <option value="standard">32K 字符</option>
+              <option value="long">128K 字符</option>
+              <option value="extended">210K 字符</option>
+            </select>
+          </label>
+        )}
+
+        {usesBaseline && (
+          <div className="form-grid" style={{ marginBottom: 0 }}>
+            <label className="field">
+              可信基线地址
+              <input
+                value={privacyMode ? "https://***" : baselineUrl}
+                disabled={privacyMode}
+                onChange={e => edit(() => setBaselineUrl(e.target.value))}
+              />
+            </label>
+            <label className="field">
+              基线模型标识
+              <input
+                value={privacyMode ? "***" : baselineModel}
+                disabled={privacyMode}
+                onChange={e => edit(() => setBaselineModel(e.target.value))}
+              />
+            </label>
+            <label className="field">
+              基线 API Key
+              <input
+                type="password"
+                autoComplete="off"
+                value={baselineApiKey}
+                onChange={e => setBaselineApiKey(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              每组样本数
+              <select value={samplesPerGroup} onChange={e => edit(() => setSamples(Number(e.target.value)))}>
+                {[8, 12, 16, 24].map(size => <option key={size} value={size}>{size}</option>)}
+              </select>
+            </label>
           </div>
-        </details>
+        )}
+
+        <div>
+          <button
+            type="button"
+            className="btn"
+            disabled={!selection.checks.length || !selection.model}
+            onClick={() => void review()}
+          >
+            查看请求预算
+          </button>
+        </div>
+      </fieldset>
+
+      {estimate && (
+        <section className="banner" data-level="warning" aria-label="深度核验请求预算" style={{ marginTop: 12 }}>
+          <h3 style={{ margin: "0 0 6px", fontSize: 13.5 }}>确认运行预算</h3>
+          <p style={{ margin: "0 0 4px" }}>
+            最多 {estimate.maxRequests} 次请求，预估输入 {number(estimate.estimatedInputTokens)} Token，输出上限 {number(estimate.maxOutputTokens)} Token。
+          </p>
+          <p className="brand-sub" style={{ margin: "0 0 8px" }}>
+            生成和缓存写入可能产生费用，按服务商实际用量计费。
+          </p>
+          <ul className="meta-list" style={{ marginBottom: 10 }}>
+            {estimate.checks.map(check => <li key={check.check}>{labels[check.check]} · {check.maxRequests} 次请求</li>)}
+          </ul>
+          <div className="card-actions" style={{ marginTop: 0 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={blocked || busy || !apiKey.trim() || (usesBaseline && !baselineApiKey.trim())}
+              onClick={() => void run()}
+            >
+              确认预算并核验
+            </button>
+            <button type="button" className="btn" onClick={() => setQuote(null)}>取消预算</button>
+          </div>
+        </section>
       )}
-    </div>}
-    {report && <section aria-label="深度核验结果">
-      <h3>观测证据</h3>
-      <p>{protocolNames[report.protocol]} · 执行 {report.completedRequests} / {report.plannedRequests} 次计划请求。</p>
-      {!privacyMode && <p>
-        模型 {report.model}
-        {report.baselineOrigin && <span> · 用户指定基线 {report.baselineOrigin} · {report.baselineModel}</span>}
-      </p>}
-      <ul>{report.probeReports.map(probe => <li key={probe.check}>
-        <strong>{labels[probe.check]} · {probe.detail.kind === "baseline" ? conclusions[probe.detail.conclusion] : verdicts[probe.verdict]}</strong>
-        <p>{details(probe.detail)}</p>
-        <details><summary>请求与计量记录</summary>
-          <ol>{probe.requests.map((request, index) => <li key={index}>
-            {request.baseline ? "基线" : "目标"} · {request.statusCode === null ? "无 HTTP 响应" : "HTTP " + request.statusCode} · {request.latencyMs} ms
-            {request.usage ? " · 输入 " + number(request.usage.inputTokens) + "／输出 " + number(request.usage.outputTokens) : ""}
-            {!privacyMode && <><br /><code>{request.requestedUrl}</code></>}
-          </li>)}</ol>
-        </details>
-      </li>)}</ul>
-      <p>同一网关的签名回传反映协议行为。统计结论只适用于本次样本，低比例混用或轻微量化难以通过黑盒测试区分。</p>
-    </section>}
-  </section>;
+
+      {phase === "running" && <p role="status" className="banner" style={{ marginTop: 12 }}>正在核验。可从操作进度栏取消。</p>}
+
+      {parsedError && (
+        <div className="banner" data-level="error" role="alert" style={{ marginTop: 12 }}>
+          <div>{maskSensitive(parsedError.primary, privacyMode, activeSecrets)}</div>
+          {parsedError.detail && (
+            <details style={{ marginTop: 6 }}>
+              <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
+              <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
+                {maskSensitive(parsedError.detail, privacyMode, activeSecrets)}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
+
+      {report && (
+        <section aria-label="深度核验结果" className="banner" style={{ marginTop: 14 }}>
+          <h3 style={{ margin: "0 0 6px", fontSize: 13.5 }}>观测证据</h3>
+          <p style={{ margin: "0 0 4px" }}>{protocolNames[report.protocol]} · 执行 {report.completedRequests} / {report.plannedRequests} 次计划请求。</p>
+          {!privacyMode && (
+            <p className="brand-sub" style={{ margin: "0 0 8px" }}>
+              模型 {report.model}
+              {report.baselineOrigin && <span> · 用户指定基线 {report.baselineOrigin} · {report.baselineModel}</span>}
+            </p>
+          )}
+          <ul className="meta-list" style={{ gap: 10 }}>
+            {report.probeReports.map(probe => (
+              <li key={probe.check} className="note-box" style={{ marginTop: 0 }}>
+                <strong>{labels[probe.check]} · {probe.detail.kind === "baseline" ? conclusions[probe.detail.conclusion] : verdicts[probe.verdict]}</strong>
+                <p style={{ margin: "4px 0" }}>{details(probe.detail)}</p>
+                <details>
+                  <summary style={{ cursor: "pointer" }}>请求与计量记录</summary>
+                  <ol style={{ marginTop: 6, paddingLeft: 18 }}>
+                    {probe.requests.map((request, index) => (
+                      <li key={index} style={{ marginBottom: 4 }}>
+                        {request.baseline ? "基线" : "目标"} · {request.statusCode === null ? "无 HTTP 响应" : "HTTP " + request.statusCode} · {request.latencyMs} ms
+                        {request.usage ? " · 输入 " + number(request.usage.inputTokens) + "／输出 " + number(request.usage.outputTokens) : ""}
+                        {!privacyMode && <><br /><code>{request.requestedUrl}</code></>}
+                      </li>
+                    ))}
+                  </ol>
+                </details>
+              </li>
+            ))}
+          </ul>
+          <p className="brand-sub" style={{ marginTop: 10 }}>
+            同一网关的签名回传反映协议行为。统计结论只适用于本次样本，低比例混用或轻微量化难以通过黑盒测试区分。
+          </p>
+        </section>
+      )}
+    </section>
+  );
 }

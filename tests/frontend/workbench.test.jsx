@@ -234,8 +234,8 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   await act(async () => root.render(
     <FlavorProvider key="win-custom"><BusyProvider><Harness os="windows" claudeKind="portable" /></BusyProvider></FlavorProvider>,
   ));
+  // Scheme B auto-focuses the first detected client (Claude)
   expect(container.textContent).toContain("安装进程内托盘与底栏");
-  expect(container.textContent).toContain("安装进程内底栏与网关");
 
   ipc.applyClaudeInProcessPortal.mockResolvedValue({
     txId: "tx-cl-1", alreadyUpToDate: false, mainProcessChunk: ".vite/build/index.chunk-X.js", touchedEntries: ["a", "b"],
@@ -248,6 +248,12 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   const clConfirm = [...clGroup.querySelectorAll("button")].find((b) => b.textContent === "确认安装");
   await act(async () => clConfirm.click());
   expect(ipc.applyClaudeInProcessPortal).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable/resources/app.asar", true);
+
+  // Switch single-client focus to Antigravity in Scheme B
+  const agSwitch = container.querySelector('[data-client-switch="antigravity"]');
+  expect(agSwitch).toBeTruthy();
+  await act(async () => agSwitch.click());
+  expect(container.textContent).toContain("安装进程内底栏与网关");
 
   ipc.applyAntigravityInProcessPortal.mockResolvedValue({
     txId: "tx-ag-1", alreadyUpToDate: false, touchedEntries: ["a", "b", "c", "d"], routeStatePath: "state/ag.json",
@@ -387,5 +393,76 @@ test("LocalizationPage keeps remote i18n pack updates strictly user-initiated an
   await act(async () => clearBtn.click());
   expect(ipc.clearOverrideI18nPacks).toHaveBeenCalledTimes(1);
   expect(container.textContent).not.toContain("远程已校验覆盖");
+});
+
+test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor topbar), and toggles theme", async () => {
+  window.localStorage.removeItem("cca.ui.layout");
+  window.localStorage.removeItem("cca.ui.theme");
+  const { default: App } = await import("../../src/app/App");
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getPrivacyMode.mockResolvedValue(false);
+  ipc.setPrivacyMode.mockResolvedValue();
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.scanAllApps.mockResolvedValue({
+    os: "windows",
+    arch: "x86_64",
+    codex: { detected: true, installKind: "msix-store", portableRecommended: true, installRoot: "C:/WindowsApps/Codex", asarPath: "C:/WindowsApps/Codex/app.asar", cliDetected: true, hasBackup: false, notes: [] },
+    claude: { detected: false, cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+    antigravity: { detected: true, installKind: "windows-user", installRoot: "C:/Users/demo/Antigravity", asarPath: "C:/Users/demo/Antigravity/app.asar", cacheDirsFound: 2, hasBackup: true, notes: [] },
+  });
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({ status: "healthy", issueCount: 0, pendingTransactionCount: 0, issues: [], pendingTransactions: [] });
+  ipc.getAuditLogs.mockResolvedValue([]);
+  ipc.getConnectionStatus.mockResolvedValue({ slot: "Official", hasSavedProvider: false, recoveryPending: false });
+  ipc.listenOperationProgress.mockResolvedValue(() => {});
+  ipc.getOperationSnapshot.mockResolvedValue({ busy: false, phase: "idle", activeCount: 0 });
+  ipc.listenConnectionImport.mockResolvedValue(() => {});
+  ipc.getPendingConnectionImport.mockResolvedValue(null);
+  ipc.listenQuitBlocked.mockResolvedValue(() => {});
+
+  try {
+    await act(async () => root.render(<BusyProvider><App /></BusyProvider>));
+    const shell = container.querySelector(".app-shell");
+    expect(shell.dataset.layout).toBe("sidebar");
+    expect(container.querySelector(".sidebar")).toBeTruthy();
+    expect(container.querySelector(".client-switcher-grid")).toBeTruthy();
+    expect(container.querySelector("footer")).toBeNull();
+
+    // Switch to Scheme V (vendor-first topbar)
+    const toVendor = container.querySelector('[aria-label="切换至三厂商顶栏布局"]');
+    expect(toVendor).toBeTruthy();
+    await act(async () => toVendor.click());
+    expect(container.querySelector(".app-shell").dataset.layout).toBe("vendor");
+    expect(window.localStorage.getItem("cca.ui.layout")).toBe("vendor");
+    expect(container.querySelector('[aria-label="三大客户端入口"]')).toBeTruthy();
+    expect(container.querySelector("footer")).toBeNull();
+
+    // Navigate across vendor tabs (Claude -> Antigravity -> Gemini Verify jump)
+    const claudeTab = [...container.querySelectorAll(".vendor-tab")].find((b) => b.textContent === "Claude");
+    await act(async () => claudeTab.click());
+    expect(container.textContent).toContain("Claude Desktop / Code");
+    expect(container.textContent).toContain("接口与槽位切换");
+
+    const agTab = [...container.querySelectorAll(".vendor-tab")].find((b) => b.textContent === "Antigravity");
+    await act(async () => agTab.click());
+    expect(container.textContent).toContain("外观策略与客户端增强");
+    const jumpBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("前往模型核验"));
+    await act(async () => jumpBtn.click());
+    expect(container.textContent).toContain("L0 接口连通性与模型列表核验");
+
+    // Toggle theme to light and back, and switch back to Scheme B
+    const lightBtn = container.querySelector('[aria-label="切换浅色主题"]');
+    await act(async () => lightBtn.click());
+    expect(document.documentElement.dataset.theme).toBe("light");
+
+    const toSidebar = container.querySelector('[aria-label="切换至左侧导航栏布局"]');
+    await act(async () => toSidebar.click());
+    expect(container.querySelector(".app-shell").dataset.layout).toBe("sidebar");
+    expect(window.localStorage.getItem("cca.ui.layout")).toBe("sidebar");
+  } finally {
+    window.localStorage.removeItem("cca.ui.layout");
+    window.localStorage.removeItem("cca.ui.theme");
+    document.documentElement.dataset.theme = "dark";
+  }
 });
 

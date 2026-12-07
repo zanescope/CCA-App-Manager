@@ -1,3 +1,5 @@
+import { ActivityIcon, LayersIcon, PackageIcon, PlugIcon, SparklesIcon } from "../ui/Icons";
+
 export type TabKey = "localize" | "install" | "connect" | "audit" | "portal";
 
 interface WorkbenchNavigationProps {
@@ -7,35 +9,67 @@ interface WorkbenchNavigationProps {
   portalLabel?: string;
 }
 
-export function WorkbenchNavigation({ tab, setTab, auditCount, portalLabel }: WorkbenchNavigationProps) {
+export function WorkbenchNavigation({
+  tab,
+  setTab,
+  auditCount,
+  portalLabel,
+}: WorkbenchNavigationProps) {
   return (
-    <nav className="tabs">
+    <nav className="tabs" aria-label="主导航">
       <button
+        type="button"
         className={`tab ${tab === "localize" ? "active" : ""}`}
         onClick={() => setTab("localize")}
       >
-        ① 汉化与备份管理
+        <span className="tab-main">
+          <LayersIcon size={15} />
+          <span>汉化与备份</span>
+        </span>
       </button>
       <button
+        type="button"
         className={`tab ${tab === "install" ? "active" : ""}`}
         onClick={() => setTab("install")}
       >
-        ② 安装与运行环境
+        <span className="tab-main">
+          <PackageIcon size={15} />
+          <span>安装与卸载</span>
+        </span>
       </button>
       <button
+        type="button"
         className={`tab ${tab === "connect" ? "active" : ""}`}
         onClick={() => setTab("connect")}
       >
-        ③ 接口配置
+        <span className="tab-main">
+          <PlugIcon size={15} />
+          <span>接口配置</span>
+        </span>
       </button>
       <button
+        type="button"
         className={`tab ${tab === "audit" ? "active" : ""}`}
         onClick={() => setTab("audit")}
       >
-        ④ 模型核验与审计日志 ({auditCount})
+        <span className="tab-main">
+          <ActivityIcon size={15} />
+          <span>核验与日志</span>
+        </span>
+        <span className="nav-badge">{auditCount}</span>
       </button>
-      {portalLabel && <button className={`tab ${tab === "portal" ? "active" : ""}`}
-        onClick={() => setTab("portal")}>{portalLabel}</button>}
+      {portalLabel && (
+        <button
+          type="button"
+          className={`tab tab-portal ${tab === "portal" ? "active" : ""}`}
+          onClick={() => setTab("portal")}
+        >
+          <span className="tab-main">
+            <SparklesIcon size={15} />
+            <span>{portalLabel}</span>
+          </span>
+        </button>
+      )}
     </nav>
   );
 }

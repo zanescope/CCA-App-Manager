@@ -1,0 +1,420 @@
+import { useRef, useState } from "react";
+import { AuditLogPanel } from "../features/audit/AuditLogPanel";
+import { ClientPortalPage } from "../features/connections/ClientPortalPage";
+import { ConnectionsPage } from "../features/connections/ConnectionsPage";
+import type { Client } from "../features/connections/ProviderFields";
+
+const CLAUDE_SLOT_CLIENTS: Client[] = ["claude-code", "claude-desktop"];
+import { CodexArchiveImportSection, ManagedUninstallSection } from "../features/lifecycle/InstallationPage";
+import {
+  ClientExtensionsBlock,
+  ClientLocalizationCard,
+  PackUpdaterCard,
+  type ClientKey,
+} from "../features/localization/LocalizationPage";
+import { VerificationPanel } from "../features/verification/VerificationPanel";
+import type { Branding, ClientPortal, PendingConnectionImport, PortalClient } from "../shared/ipc";
+import type { LayoutMode, ThemeMode } from "../ui/usePreferences";
+import {
+  ActivityIcon,
+  ArrowRightIcon,
+  ChevronDownIcon,
+  DownloadIcon,
+  FileTextIcon,
+  PackageIcon,
+} from "../ui/Icons";
+import { GlobalToolbarActions, type PrivacyControl } from "./WorkbenchHeader";
+import { WorkbenchFooter } from "./WorkbenchFooter";
+import type { useWorkbench } from "./useWorkbench";
+
+export type VendorTabKey = ClientKey | "verify" | "audit";
+
+type WorkbenchData = ReturnType<typeof useWorkbench>;
+
+interface VendorWorkspaceProps {
+  vendorTab: VendorTabKey;
+  onSelectVendorTab: (tab: VendorTabKey) => void;
+  branding?: Branding | null;
+  portal: ClientPortal | null;
+  portalClients: PortalClient[];
+  portalEntry: { id: string; client: PortalClient } | null;
+  privacy: PrivacyControl;
+  privacyMode: boolean;
+  theme: ThemeMode;
+  onToggleTheme: () => void;
+  layout: LayoutMode;
+  onToggleLayout: () => void;
+  workbench: WorkbenchData;
+  pendingImport: PendingConnectionImport | null;
+  onBeginImportConfirm: (id: string) => void;
+  onDismissImport: (id: string) => void;
+  onRefreshPendingImport: () => void;
+  statusBanners: React.ReactNode;
+}
+
+export function VendorWorkspace({
+  vendorTab,
+  onSelectVendorTab,
+  branding,
+  portal,
+  portalClients,
+  portalEntry,
+  privacy,
+  privacyMode,
+  theme,
+  onToggleTheme,
+  layout,
+  onToggleLayout,
+  workbench,
+  pendingImport,
+  onBeginImportConfirm,
+  onDismissImport,
+  onRefreshPendingImport,
+  statusBanners,
+}: VendorWorkspaceProps) {
+  const { audit, lifecycle, localization, verification } = workbench;
+  const scan = lifecycle.scan;
+  const codexHeading = useRef<HTMLHeadingElement>(null);
+  const [codexMaintOpen, setCodexMaintOpen] = useState(false);
+  const [claudeMaintOpen, setClaudeMaintOpen] = useState(false);
+  const [packModalOpen, setPackModalOpen] = useState(false);
+
+  const detectedCount = [scan?.codex.detected, scan?.claude.detected, scan?.antigravity.detected].filter(Boolean).length;
+  const codexManagedCount = lifecycle.managedInstalls.filter((r) => r.appId.toLowerCase().includes("codex")).length;
+  const claudeManagedCount = lifecycle.managedInstalls.filter((r) => r.appId.toLowerCase().includes("claude")).length;
+
+  const canInstallAntigravityApp = scan?.os === "windows" || scan?.os === "linux";
+  const canInstallCodexNativeMcp = Boolean(scan?.os && scan.os !== "browser-preview");
+  const canConfigureCodexSidebar = Boolean(portal?.codexInProcessSidebar && scan?.os === "windows" && scan.arch === "x86_64");
+
+  const appName = branding?.appName ?? "CCA-App-Manager";
+  const monogram = appName.slice(0, 2).toUpperCase();
+
+  const renderEmbeddedPortal = (client: PortalClient) => {
+    if (!portal || !portalClients.includes(client)) return null;
+    return (
+      <ClientPortalPage
+        key={portalEntry?.client === client ? portalEntry.id : `vendor-portal-${client}`}
+        lockedClient={client}
+        portal={portal}
+        available={portalClients}
+        privacyMode={privacyMode}
+        canInstallAntigravityApp={canInstallAntigravityApp}
+        canInstallCodexNativeMcp={canInstallCodexNativeMcp}
+        canConfigureCodexSidebar={canConfigureCodexSidebar}
+        onConfigureCodexSidebar={() => {
+          onSelectVendorTab("codex");
+          codexHeading.current?.focus();
+        }}
+        onSwitchQueued={onRefreshPendingImport}
+        onAuditUpdated={() => { void audit.refreshAuditLogs(); }}
+      />
+    );
+  };
+
+  return (
+    <>
+      {/* Scheme V Single-Row Lightweight Topbar */}
+      <header className="vendor-topbar">
+        <div className="vendor-topbar-left">
+          <div className="vendor-brand-inline">
+            {branding?.logoDataUrl ? (
+              <img className="brand-logo" src={branding.logoDataUrl} alt="" />
+            ) : (
+              <span className="brand-mark" aria-hidden="true">{monogram}</span>
+            )}
+            <h1 className="brand-title">
+              <span className="brand-name-text">{appName}</span>
+            </h1>
+          </div>
+
+          <nav className="vendor-bar" aria-label="三大客户端入口">
+            {(
+              [
+                ["codex", "Codex", Boolean(scan?.codex.detected)],
+                ["claude", "Claude", Boolean(scan?.claude.detected)],
+                ["antigravity", "Antigravity", Boolean(scan?.antigravity.detected)],
+              ] as Array<[ClientKey, string, boolean]>
+            ).map(([id, label, detected]) => (
+              <button
+                key={id}
+                type="button"
+                className={`vendor-tab ${vendorTab === id ? "active" : ""}`}
+                onClick={() => onSelectVendorTab(id)}
+              >
+                <span className={`status-dot ${detected ? "detected" : "missing"}`} aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </nav>
+
+          <span className="topbar-divider" aria-hidden="true" />
+
+          <nav className="vendor-tools-nav" aria-label="跨端工具">
+            <button
+              type="button"
+              className={`tool-tab ${vendorTab === "verify" ? "active" : ""}`}
+              onClick={() => onSelectVendorTab("verify")}
+            >
+              <ActivityIcon size={14} />
+              <span>模型核验</span>
+            </button>
+            <button
+              type="button"
+              className={`tool-tab ${vendorTab === "audit" ? "active" : ""}`}
+              onClick={() => onSelectVendorTab("audit")}
+            >
+              <FileTextIcon size={14} />
+              <span>审计</span>
+              <span className="nav-badge">{audit.auditLogs.length}</span>
+            </button>
+          </nav>
+        </div>
+
+        <GlobalToolbarActions
+          privacy={privacy}
+          scanning={lifecycle.scanning}
+          onRescan={() => lifecycle.refreshAll(true)}
+          theme={theme}
+          onToggleTheme={onToggleTheme}
+          layout={layout}
+          onToggleLayout={onToggleLayout}
+          compactScan={true}
+        />
+      </header>
+
+      {/* Single-Column Centered Content Canvas with 4-Tier Priority Ordering */}
+      <main className="workspace-scroll">
+        <div className="workspace-inner">
+          {statusBanners}
+
+          {vendorTab === "codex" && (
+            <>
+              {/* Tier 1: Compact Codex Identity & Quick Localization */}
+              <ClientLocalizationCard
+                client="codex"
+                scan={scan}
+                privacyMode={privacyMode}
+                actions={localization}
+                handleCodexPortableClone={lifecycle.handleCodexPortableClone}
+                handleClaudePortableClone={lifecycle.handleClaudePortableClone}
+                codexHeadingRef={codexHeading}
+                headerOnly={true}
+              />
+
+              {/* Tier 2: High-Frequency Daily Workspace — Codex Slot Switch */}
+              <ConnectionsPage
+                lockedClient="codex"
+                privacyMode={privacyMode}
+                pendingImport={
+                  pendingImport && (pendingImport.client === "codex" || pendingImport.kind === "rejected" || !pendingImport.client)
+                    ? pendingImport
+                    : null
+                }
+                onBeginImportConfirm={onBeginImportConfirm}
+                onDismissImport={onDismissImport}
+                onApplied={() => { void audit.refreshAuditLogs(); }}
+              />
+
+              {/* Tier 3: Codex Extensions & Branded Portal */}
+              <ClientExtensionsBlock client="codex" scan={scan} privacyMode={privacyMode} actions={localization} />
+              {renderEmbeddedPortal("codex")}
+
+              {/* Tier 4: Low-Frequency Maintenance & Destructive Uninstall (Collapsed by Default) */}
+              <section className="card card-compact">
+                <div className={`card-header ${codexMaintOpen ? "" : "card-header-tight"}`}>
+                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <PackageIcon size={15} />
+                    <strong style={{ fontSize: 13.5 }}>便携版离线更新与分级卸载（L1–L4）</strong>
+                    <span className="status-badge status-missing">已纳管 {codexManagedCount} 份</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-expanded={codexMaintOpen}
+                    onClick={() => setCodexMaintOpen((v) => !v)}
+                  >
+                    {codexMaintOpen ? "收起" : "展开管理"}
+                    <span className={`chevron-icon ${codexMaintOpen ? "rotated" : ""}`}>
+                      <ChevronDownIcon size={14} />
+                    </span>
+                  </button>
+                </div>
+                {codexMaintOpen && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 16, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                    <CodexArchiveImportSection privacyMode={privacyMode} lifecycle={lifecycle} embedded={true} />
+                    <div style={{ paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+                      <ManagedUninstallSection privacyMode={privacyMode} lifecycle={lifecycle} filterAppId="codex" embedded={true} />
+                    </div>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+
+          {vendorTab === "claude" && (
+            <>
+              {/* Tier 1: Compact Claude Identity & Localization (1-line slim strip when undetected) */}
+              <ClientLocalizationCard
+                client="claude"
+                scan={scan}
+                privacyMode={privacyMode}
+                actions={localization}
+                handleCodexPortableClone={lifecycle.handleCodexPortableClone}
+                handleClaudePortableClone={lifecycle.handleClaudePortableClone}
+                headerOnly={true}
+              />
+
+              {/* Tier 2: High-Frequency Daily Workspace — Claude Code / Claude Desktop Slot Switch */}
+              <ConnectionsPage
+                allowedClients={CLAUDE_SLOT_CLIENTS}
+                privacyMode={privacyMode}
+                pendingImport={
+                  pendingImport && (pendingImport.client === "claude-code" || pendingImport.client === "claude-desktop")
+                    ? pendingImport
+                    : null
+                }
+                onBeginImportConfirm={onBeginImportConfirm}
+                onDismissImport={onDismissImport}
+                onApplied={() => { void audit.refreshAuditLogs(); }}
+              />
+
+              {/* Tier 3: Unified Client Extensions & Branded Portal */}
+              <ClientExtensionsBlock client="claude" scan={scan} privacyMode={privacyMode} actions={localization} />
+              {renderEmbeddedPortal("claude")}
+
+              {/* Tier 4: Managed Portable Uninstall (Shown when Claude managed installs exist) */}
+              {claudeManagedCount > 0 && (
+                <section className="card card-compact">
+                  <div className={`card-header ${claudeMaintOpen ? "" : "card-header-tight"}`}>
+                    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                      <PackageIcon size={15} />
+                      <strong style={{ fontSize: 13.5 }}>受管便携版分级卸载（L1–L4）</strong>
+                      <span className="status-badge status-ok">默认保全聊天记录</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      aria-expanded={claudeMaintOpen}
+                      onClick={() => setClaudeMaintOpen((v) => !v)}
+                    >
+                      {claudeMaintOpen ? "收起" : "展开卸载"}
+                    </button>
+                  </div>
+                  {claudeMaintOpen && (
+                    <div style={{ paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                      <ManagedUninstallSection privacyMode={privacyMode} lifecycle={lifecycle} filterAppId="claude" embedded={true} />
+                    </div>
+                  )}
+                </section>
+              )}
+            </>
+          )}
+
+          {vendorTab === "antigravity" && (
+            <>
+              {/* Tier 1: Compact Antigravity Identity & Quick Localization */}
+              <ClientLocalizationCard
+                client="antigravity"
+                scan={scan}
+                privacyMode={privacyMode}
+                actions={localization}
+                handleCodexPortableClone={lifecycle.handleCodexPortableClone}
+                handleClaudePortableClone={lifecycle.handleClaudePortableClone}
+                headerOnly={true}
+              />
+
+              {/* Tier 2: Appearance Strategy, Native Bottom Bar / Gateway & Portal */}
+              <section className="card">
+                <div className="card-header">
+                  <h3 className="card-title">外观策略与客户端增强</h3>
+                </div>
+                <ClientExtensionsBlock client="antigravity" scan={scan} privacyMode={privacyMode} actions={localization} />
+              </section>
+              {renderEmbeddedPortal("antigravity")}
+
+              {/* Tier 3: Quick Companion Link to Gemini Verification */}
+              <section className="card card-compact">
+                <div className="client-hero-row">
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <ActivityIcon size={16} />
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 13.5 }}>Gemini / Antigravity 协议与模型核验</div>
+                      <div className="brand-sub">测试第三方 Gemini 兼容端点真实性、Token 计量与长上下文召回（不保存 Key）</div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      verification.setProtocol("gemini");
+                      onSelectVendorTab("verify");
+                    }}
+                  >
+                    前往模型核验
+                    <ArrowRightIcon size={13} />
+                  </button>
+                </div>
+              </section>
+            </>
+          )}
+
+          {vendorTab === "verify" && (
+            <VerificationPanel
+              privacyMode={privacyMode}
+              verification={verification}
+              onAuditUpdated={() => { void audit.refreshAuditLogs(); }}
+            />
+          )}
+
+          {vendorTab === "audit" && (
+            <>
+              <AuditLogPanel
+                auditLogs={audit.auditLogs}
+                privacyMode={privacyMode}
+                exportPreview={audit.exportPreview}
+                onExportAuditLogs={audit.handleExportAuditLogs}
+                onCollectDiagnostics={audit.handleCollectDiagnostics}
+              />
+              <PackUpdaterCard privacyMode={privacyMode} actions={localization} />
+            </>
+          )}
+        </div>
+      </main>
+
+      {/* Slim 32px Docked Status Bar (Non-<footer> so community baseline keeps footer === null!) */}
+      <div className="status-bar">
+        <div className="status-bar-group">
+          <span className="telemetry-dot">● 零遥测</span>
+          <span>{scan ? `${scan.os} · ${scan.arch}` : "本地离线模式"}</span>
+          <span>· 已检测 {detectedCount}/3 端</span>
+        </div>
+        <div className="status-bar-group">
+          <button
+            type="button"
+            className="status-bar-link"
+            onClick={() => setPackModalOpen(true)}
+          >
+            <DownloadIcon size={12} />
+            <span>词库热更新</span>
+          </button>
+          {branding ? <WorkbenchFooter branding={branding} /> : <span>AGPL-3.0-only</span>}
+        </div>
+      </div>
+
+      {/* Quick Pack Updater Modal */}
+      {packModalOpen && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="词库热更新">
+          <div className="modal-panel">
+            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPackModalOpen(false)}>
+                关闭 ×
+              </button>
+            </div>
+            <PackUpdaterCard privacyMode={privacyMode} actions={localization} defaultExpanded={true} />
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
