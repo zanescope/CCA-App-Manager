@@ -19,10 +19,11 @@
 3. **全生命周期安装与分级卸载（M2.2-L / M2.2-H）**：开放清单与摘要信任分离、多源断点续传与重定向拦截、两代便携目录原子发布、独立 CLI 共享 `PATH` 引用计数，以及默认保全 L4 用户配置与聊天记录的分级卸载预览。
 4. **双槽位配置与四层只读模型核验（M3A / M3B）**：Official / Provider 无损互切、系统钥匙串凭据存储、Claude Code 原生 `statusLine`、四层模型核验（L0 模型列表、L1 协议与缓存计量、L2 长上下文定位、L3 独立基线统计，深度核验前显式预算确认）。
 5. **词库远程 SHA-256 热更新（M4）**：仅在用户手动触发时通过公网 HTTPS 拉取（禁止 3xx 重定向），强制校验 64 位清单 SHA-256 钉扎、逐包哈希与 `lint_pack` 质检后跨进程锁原子发布，并支持一键恢复内置离线词库（配套发布脚本见 [generate-i18n-pack-manifest.mjs](../scripts/generate-i18n-pack-manifest.mjs)）。
+6. **桌面端双布局与双主题工作台（UI 重构）**：零额外运行期依赖且严格遵循 Tauri 离线 CSP；默认提供 **方案 B（左侧导航 + 单端聚焦工作区）**，支持顶栏一键切换 **方案 V（Codex / Claude / Antigravity 三厂商顶栏 + 4 层优先级排序）** 与 **深色石墨 / 明亮浅色双主题**，配套零位移固定宽度隐私开关、可折叠路径/ASAR 抽屉与右上角悬浮 Toast 通知。
 
 ## 3. Windows x64 本机生产构建实证
 
-在 `2026-12-06` 于 Windows x64 本地执行与 [.github/workflows/release.yml](../.github/workflows/release.yml) 完全一致的社区版构建命令：
+在 `2026-12-07` 于 Windows x64 本地执行与 [.github/workflows/release.yml](../.github/workflows/release.yml) 完全一致的社区版构建命令：
 
 ```powershell
 npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -- --locked --offline
@@ -32,9 +33,9 @@ npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -
 
 | 文件名 | 大小 | SHA-256 |
 |---|---|---|
-| `CCA-App-Manager_0.1.0_x64-setup.exe` | 5,327,799 字节（5.08 MiB） | `880f108eb013a363c7dbf6de8e3f09ab6c6ddb18ef3ff6f22c1cf2c8d28206b9` |
-| `CCA-App-Manager_0.1.0_x64_en-US.msi` | 7,458,816 字节（7.11 MiB） | `2df16a627e5dacb844248cad95f25131380ddd517856b2dfa7ad9cc9ffc4cfa6` |
-| `cca-app-manager.exe`（Release 主程序） | 19,546,112 字节（18.64 MiB） | `2fa61d25583b761d2bff4520370e0ffb7c68d9e45f09d0be05ee5aea6c80926b` |
+| `CCA-App-Manager_0.1.0_x64-setup.exe` | 5,337,182 字节（5.09 MiB） | `8640bbcc26587a4a7e53dfb494ab78347883fa297346dfb2088804770a52bcf7` |
+| `CCA-App-Manager_0.1.0_x64_en-US.msi` | 7,471,104 字节（7.12 MiB） | `6a58d16baf6b9a98c5cb950c4d8e8d3b40674a6133c3be498c6c65761120c12f` |
+| `cca-app-manager.exe`（Release 主程序） | 19,555,328 字节（18.65 MiB） | `988e3d4775a6c96e0021bd071c9eb6238d249e47b4a5b1caea57e9d9987d217f` |
 
 - **Release 主程序零 GUI 冒烟**：
   - `--cca-claude-statusline`：退出码 0，输出 `CCA: Official | Claude Opus 4INJECT | Key: Unverified | Bal: ****`（含 CSI 转义注入清洗、零密钥泄漏、零 GUI 弹窗）。
