@@ -419,6 +419,7 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
   ipc.listenConnectionImport.mockResolvedValue(() => {});
   ipc.getPendingConnectionImport.mockResolvedValue(null);
   ipc.listenQuitBlocked.mockResolvedValue(() => {});
+  ipc.openRepositoryUrl.mockResolvedValue();
 
   try {
     await act(async () => root.render(<BusyProvider><App /></BusyProvider>));
@@ -428,8 +429,17 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     expect(container.querySelector(".client-switcher-grid")).toBeTruthy();
     expect(container.querySelector("footer")).toBeNull();
 
-    // Switch to Scheme V (vendor-first topbar)
-    const toVendor = container.querySelector('[aria-label="切换至三厂商顶栏布局"]');
+    // Layout, theme, and GitHub controls live in sidebar bottom (not topbar)
+    const sidebarBottom = container.querySelector(".sidebar-bottom");
+    expect(container.querySelector('.topbar [aria-label="切换至三厂商顶栏布局"]')).toBeNull();
+    expect(container.querySelector('.topbar [aria-label="切换浅色主题"]')).toBeNull();
+    const githubBtn = sidebarBottom.querySelector('[aria-label="打开 GitHub 开源仓库"]');
+    expect(githubBtn).toBeTruthy();
+    await act(async () => githubBtn.click());
+    expect(ipc.openRepositoryUrl).toHaveBeenCalledTimes(1);
+
+    // Switch to Scheme V (vendor-first topbar) from sidebar bottom
+    const toVendor = sidebarBottom.querySelector('[aria-label="切换至三厂商顶栏布局"]');
     expect(toVendor).toBeTruthy();
     await act(async () => toVendor.click());
     expect(container.querySelector(".app-shell").dataset.layout).toBe("vendor");

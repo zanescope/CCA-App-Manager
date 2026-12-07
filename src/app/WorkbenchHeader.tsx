@@ -1,8 +1,10 @@
 import { useFlavor } from "./FlavorContext";
 import { BusyButton } from "../shared/BusyButton";
+import { openRepositoryUrl, REPOSITORY_URL } from "../shared/ipc";
 import {
   EyeIcon,
   EyeOffIcon,
+  GitHubIcon,
   LayoutSidebarIcon,
   LayoutTopbarIcon,
   MoonIcon,
@@ -25,10 +27,6 @@ interface WorkbenchHeaderProps {
   /** When inside the dual-layout shell, render the current page heading instead of duplicating brand h1 */
   pageTitle?: string;
   pageSubtitle?: string;
-  theme?: ThemeMode;
-  onToggleTheme?: () => void;
-  layout?: LayoutMode;
-  onToggleLayout?: () => void;
 }
 
 export function PrivacyToggleButton({ privacy }: { privacy: PrivacyControl }) {
@@ -48,19 +46,59 @@ export function PrivacyToggleButton({ privacy }: { privacy: PrivacyControl }) {
   );
 }
 
+export function UtilityIconBar({
+  layout,
+  onToggleLayout,
+  theme,
+  onToggleTheme,
+  variant = "sidebar",
+}: {
+  layout: LayoutMode;
+  onToggleLayout: () => void;
+  theme: ThemeMode;
+  onToggleTheme: () => void;
+  variant?: "sidebar" | "statusbar";
+}) {
+  const btnClass = variant === "sidebar" ? "utility-icon-btn" : "status-icon-btn";
+  return (
+    <div className={variant === "sidebar" ? "sidebar-utility-bar" : "statusbar-utility-bar"} role="group" aria-label="视图与仓库快捷操作">
+      <button
+        type="button"
+        className={btnClass}
+        onClick={onToggleLayout}
+        aria-label={layout === "sidebar" ? "切换至三厂商顶栏布局" : "切换至左侧导航栏布局"}
+        title={layout === "sidebar" ? "切换至轻量三厂商顶栏（方案 V）" : "切换至左侧栏聚焦模式（方案 B）"}
+      >
+        {layout === "sidebar" ? <LayoutTopbarIcon size={15} /> : <LayoutSidebarIcon size={15} />}
+      </button>
+      <button
+        type="button"
+        className={btnClass}
+        onClick={onToggleTheme}
+        aria-label={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
+        title={theme === "dark" ? "切换为明亮浅色主题" : "切换为深色石墨主题"}
+      >
+        {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+      </button>
+      <button
+        type="button"
+        className={btnClass}
+        onClick={() => { void openRepositoryUrl().catch(() => {}); }}
+        aria-label="打开 GitHub 开源仓库"
+        title={`GitHub 开源仓库（${REPOSITORY_URL}）`}
+      >
+        <GitHubIcon size={15} />
+      </button>
+    </div>
+  );
+}
+
 export function GlobalToolbarActions({
   privacy,
   scanning,
   onRescan,
-  theme,
-  onToggleTheme,
-  layout,
-  onToggleLayout,
   compactScan = false,
-}: Pick<
-  WorkbenchHeaderProps,
-  "privacy" | "scanning" | "onRescan" | "theme" | "onToggleTheme" | "layout" | "onToggleLayout"
-> & { compactScan?: boolean }) {
+}: Pick<WorkbenchHeaderProps, "privacy" | "scanning" | "onRescan"> & { compactScan?: boolean }) {
   return (
     <div className="topbar-actions">
       <PrivacyToggleButton privacy={privacy} />
@@ -74,28 +112,6 @@ export function GlobalToolbarActions({
         <RefreshIcon size={14} />
         {scanning ? "正在扫描…" : compactScan ? "扫描" : "重新扫描本机"}
       </BusyButton>
-      {onToggleLayout && layout && (
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon"
-          onClick={onToggleLayout}
-          aria-label={layout === "sidebar" ? "切换至三厂商顶栏布局" : "切换至左侧导航栏布局"}
-          title={layout === "sidebar" ? "切换至轻量三厂商顶栏（方案 V）" : "切换至左侧栏聚焦模式（方案 B）"}
-        >
-          {layout === "sidebar" ? <LayoutTopbarIcon size={15} /> : <LayoutSidebarIcon size={15} />}
-        </button>
-      )}
-      {onToggleTheme && theme && (
-        <button
-          type="button"
-          className="btn btn-ghost btn-icon"
-          onClick={onToggleTheme}
-          aria-label={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
-          title={theme === "dark" ? "切换为明亮浅色主题" : "切换为深色石墨主题"}
-        >
-          {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
-        </button>
-      )}
     </div>
   );
 }
@@ -106,10 +122,6 @@ export function WorkbenchHeader({
   onRescan,
   pageTitle,
   pageSubtitle,
-  theme,
-  onToggleTheme,
-  layout,
-  onToggleLayout,
 }: WorkbenchHeaderProps) {
   const branding = useFlavor().flavor?.branding;
   return (
@@ -131,15 +143,7 @@ export function WorkbenchHeader({
           </p>
         </div>
       )}
-      <GlobalToolbarActions
-        privacy={privacy}
-        scanning={scanning}
-        onRescan={onRescan}
-        theme={theme}
-        onToggleTheme={onToggleTheme}
-        layout={layout}
-        onToggleLayout={onToggleLayout}
-      />
+      <GlobalToolbarActions privacy={privacy} scanning={scanning} onRescan={onRescan} />
     </header>
   );
 }

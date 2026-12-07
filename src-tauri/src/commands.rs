@@ -717,6 +717,13 @@ pub fn open_brand_support_link(
     desktop.open_website(&portal::support_url(&connections.flavor, &id)?)
 }
 
+#[tauri::command(async)]
+pub fn open_repository_url(desktop: State<'_, PortalDesktop>) -> IpcResult<()> {
+    let url = url::Url::parse(env!("CARGO_PKG_REPOSITORY"))
+        .map_err(|_| WorkbenchError::precondition("仓库地址配置无效。"))?;
+    desktop.open_website(&url)
+}
+
 pub(crate) async fn read_portal_account<R: tauri::Runtime>(
     client: PortalClient,
     intent: Read,

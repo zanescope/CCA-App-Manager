@@ -310,6 +310,7 @@ export interface IpcCommands {
   localize_claude: { args: { asarPath: string; locale?: string | null; overridePackDir?: string | null }; result: ClaudeLocalizeResult };
   localize_codex: { args: { asarPath: string; locale?: string | null; forceLocaleOverride?: boolean | null; patchConfigToml?: boolean | null; overridePackDir?: string | null }; result: CodexLocalizeResult };
   open_brand_support_link: { args: { id: string }; result: null };
+  open_repository_url: { args: Record<string, never>; result: null };
   plan_codex_portable_launch: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   prepare_claude_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: ClaudePortableCloneReport };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };

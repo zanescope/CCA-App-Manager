@@ -61,8 +61,20 @@ export function getBuildFlavor() {
 type ConnectionClient = IpcCommands["get_connection_status"]["args"]["client"];
 type ConnectionSelection = IpcCommands["preview_connection_switch"]["args"]["selection"];
 
+export const REPOSITORY_URL = "https://github.com/zanescope/CCA-App-Manager";
+
 export async function openBrandSupportLink(id: string): Promise<void> {
   await invokeCommand("open_brand_support_link", { id });
+}
+
+export async function openRepositoryUrl(): Promise<void> {
+  if (!isTauriRuntime()) {
+    if (typeof window !== "undefined") {
+      window.open(REPOSITORY_URL, "_blank", "noopener,noreferrer");
+    }
+    return;
+  }
+  await invokeCommand("open_repository_url");
 }
 
 export async function activateClientPortalAction(client: PortalClient, actionId: string): Promise<void> {

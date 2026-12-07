@@ -20,6 +20,7 @@ use tauri::WebviewWindow;
 // Keep this independent of the generator: a Rust rename must break a real legacy invocation.
 const LEGACY: &[(&str, &str)] = &[
     ("open_brand_support_link", "id"),
+    ("open_repository_url", ""),
     ("activate_client_portal_action", "client actionId"),
     ("get_client_portal_status", "client refresh"),
     ("set_portal_sidebar_privacy", "privacyMode"),

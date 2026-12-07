@@ -151,6 +151,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::install_codex_native_mcp_plugin,
             commands::get_build_flavor,
             commands::open_brand_support_link,
+            commands::open_repository_url,
             commands::activate_client_portal_action,
             commands::get_client_portal_status,
             commands::set_portal_sidebar_privacy,

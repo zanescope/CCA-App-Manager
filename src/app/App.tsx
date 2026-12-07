@@ -16,7 +16,7 @@ import { useLayoutMode, useThemeMode } from "../ui/usePreferences";
 import { useWorkbench } from "./useWorkbench";
 import { useConnectionImport } from "./useConnectionImport";
 import { usePrivacyMode } from "./usePrivacyMode";
-import { WorkbenchHeader } from "./WorkbenchHeader";
+import { UtilityIconBar, WorkbenchHeader } from "./WorkbenchHeader";
 import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
 import { VendorWorkspace, type VendorTabKey } from "./VendorWorkspace";
 
@@ -242,6 +242,13 @@ function Workbench() {
             </div>
 
             <div className="sidebar-bottom">
+              <UtilityIconBar
+                layout={layout}
+                onToggleLayout={() => changeLayout("vendor")}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+                variant="sidebar"
+              />
               <div className="sidebar-meta">
                 <span>{lifecycle.scan ? `${lifecycle.scan.os} · ${lifecycle.scan.arch}` : "本地离线"}</span>
                 <span className="telemetry-dot">● 零遥测 · {detectedCount}/3</span>
@@ -258,10 +265,6 @@ function Workbench() {
               onRescan={() => lifecycle.refreshAll(true)}
               pageTitle={pageTitle}
               pageSubtitle={pageSubtitle}
-              theme={theme}
-              onToggleTheme={toggleTheme}
-              layout={layout}
-              onToggleLayout={() => changeLayout("vendor")}
             />
 
             <main className="workspace-scroll">

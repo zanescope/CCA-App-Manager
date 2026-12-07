@@ -23,7 +23,7 @@ import {
   FileTextIcon,
   PackageIcon,
 } from "../ui/Icons";
-import { GlobalToolbarActions, type PrivacyControl } from "./WorkbenchHeader";
+import { GlobalToolbarActions, UtilityIconBar, type PrivacyControl } from "./WorkbenchHeader";
 import { WorkbenchFooter } from "./WorkbenchFooter";
 import type { useWorkbench } from "./useWorkbench";
 
@@ -175,10 +175,6 @@ export function VendorWorkspace({
           privacy={privacy}
           scanning={lifecycle.scanning}
           onRescan={() => lifecycle.refreshAll(true)}
-          theme={theme}
-          onToggleTheme={onToggleTheme}
-          layout={layout}
-          onToggleLayout={onToggleLayout}
           compactScan={true}
         />
       </header>
@@ -398,6 +394,13 @@ export function VendorWorkspace({
             <DownloadIcon size={12} />
             <span>词库热更新</span>
           </button>
+          <UtilityIconBar
+            layout={layout}
+            onToggleLayout={onToggleLayout}
+            theme={theme}
+            onToggleTheme={onToggleTheme}
+            variant="statusbar"
+          />
           {branding ? <WorkbenchFooter branding={branding} /> : <span>AGPL-3.0-only</span>}
         </div>
       </div>
