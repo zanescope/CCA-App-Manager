@@ -214,6 +214,94 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   await act(async () => cloneBtn.click());
   expect(cloneClaude).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable");
 
+  // Direct one-click localize on Windows Store (MSIX) Claude clones into writable portable copy & localizes in one step
+  ipc.prepareClaudePortableCopy.mockResolvedValue({
+    sourceRoot: "C:/Users/secret-user/ClaudePortable",
+    payloadRoot: "C:/Users/secret-user/.claude/portable-app/app",
+    destRoot: "C:/Users/secret-user/.claude/portable-app",
+    primaryAsarPath: "C:/Users/secret-user/.claude/portable-app/app/resources/app.asar",
+    secondaryAsarPath: "C:/Users/secret-user/.claude/portable-app/app/resources/ion-dist.asar",
+    exePath: "C:/Users/secret-user/.claude/portable-app/app/Claude.exe",
+    appVersion: "18.35363.2",
+    copiedFileCount: 42,
+    primaryAsarSha256: "a".repeat(64),
+    secondaryAsarSha256: "b".repeat(64),
+    exeSha256: "c".repeat(64),
+    storeProvenanceVerified: true,
+  });
+  ipc.localizeClaude.mockResolvedValue({
+    totalStats: { replacedCount: 120, alreadyLocalizedCount: 0, skippedTrapCount: 2 },
+    patchedPrimaryEntries: ["a.js"],
+    patchedSecondaryEntries: ["b.js"],
+  });
+  const directLocalizeBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "一键汉化");
+  expect(directLocalizeBtn).toBeDefined();
+  await act(async () => directLocalizeBtn.click());
+  expect(ipc.prepareClaudePortableCopy).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable");
+  expect(ipc.localizeClaude).toHaveBeenCalledWith("C:/Users/secret-user/.claude/portable-app/app/resources/ion-dist.asar");
+  expect(refreshAll).toHaveBeenCalledWith(true);
+
+  // Also verify Codex Windows Store (MSIX) exposes direct 一键汉化 and refreshes even if localize fails after clone
+  const codexOnStatus = vi.fn();
+  const codexRefresh = vi.fn(async () => {});
+  function CodexMsixHarness() {
+    const scan = {
+      os: "windows",
+      codex: {
+        detected: true,
+        installKind: "msix-store",
+        portableRecommended: true,
+        installRoot: "C:/Program Files/WindowsApps/OpenAI.Codex",
+        asarPath: "C:/Program Files/WindowsApps/OpenAI.Codex/app/resources/app.asar",
+        cliDetected: true,
+        hasBackup: false,
+        notes: [],
+      },
+      claude: { detected: false, notes: [] },
+      antigravity: { detected: false, notes: [] },
+    };
+    const actions = useLocalization({ onStatus: codexOnStatus, refreshAll: codexRefresh });
+    return (
+      <LocalizationPage
+        scan={scan}
+        privacyMode={false}
+        actions={actions}
+        handleCodexPortableClone={vi.fn()}
+      />
+    );
+  }
+  ipc.prepareCodexPortableCopy.mockResolvedValue({
+    sourceRoot: "C:/Program Files/WindowsApps/OpenAI.Codex",
+    payloadRoot: "C:/Users/demo/.codex/zh-cn-patched/app",
+    destRoot: "C:/Users/demo/.codex/zh-cn-patched",
+    asarPath: "C:/Users/demo/.codex/zh-cn-patched/app/resources/app.asar",
+    exePath: "C:/Users/demo/.codex/zh-cn-patched/app/Codex.exe",
+    appVersion: "26.1201.41126",
+    copiedFileCount: 64,
+    asarSha256: "d".repeat(64),
+    exeSha256: "e".repeat(64),
+    unpackedTreeDigest: null,
+  });
+  ipc.localizeCodex.mockResolvedValue({
+    i18nGate: { status: "patched", changedCount: 1, recognizedCount: 1, ambiguousCount: 0 },
+    menuStats: { replacedCount: 25, alreadyLocalizedCount: 0, skippedTrapCount: 0 },
+    localeDetail: "已写入 zh-CN",
+  });
+  await act(async () => root.render(
+    <FlavorProvider key="codex-msix-oneclick"><BusyProvider><CodexMsixHarness /></BusyProvider></FlavorProvider>,
+  ));
+  const codexDirectBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "一键汉化");
+  expect(codexDirectBtn).toBeDefined();
+  await act(async () => codexDirectBtn.click());
+  expect(ipc.prepareCodexPortableCopy).toHaveBeenCalledWith("C:/Program Files/WindowsApps/OpenAI.Codex");
+  expect(ipc.localizeCodex).toHaveBeenCalledWith("C:/Users/demo/.codex/zh-cn-patched/app/resources/app.asar");
+  expect(codexRefresh).toHaveBeenCalledWith(true);
+
+  // Re-render Claude harness before continuing section 2/3 below
+  await act(async () => root.render(
+    <FlavorProvider key="comm-store-after-codex"><BusyProvider><Harness claudeKind="msix-store" /></BusyProvider></FlavorProvider>,
+  ));
+
   ipc.applyClaudeCodeStatusline.mockResolvedValue({ alreadyUpToDate: false, settingsPath: "~/.claude/settings.json" });
   const slBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "启用原生状态栏");
   await act(async () => slBtn.click());

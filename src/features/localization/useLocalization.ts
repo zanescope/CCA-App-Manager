@@ -17,6 +17,8 @@ import {
   localizeAntigravity,
   localizeClaude,
   localizeCodex,
+  prepareClaudePortableCopy,
+  prepareCodexPortableCopy,
   recoverPendingTransaction,
   removeAntigravityInProcessPortal,
   removeClaudeCodeStatusline,
@@ -86,6 +88,31 @@ export function useLocalization({
     }
   }
 
+  async function handleOneClickLocalizeMsixCodex(sourceRoot: string | null) {
+    if (!sourceRoot) return;
+    try {
+      setStatusMessage("正在从微软商店版创建 Codex 便携副本，请稍候…");
+      const report = await prepareCodexPortableCopy(sourceRoot);
+      setStatusMessage(`Codex 便携副本已就绪（v${report.appVersion}），正在自动执行汉化…`);
+      try {
+        const res = await localizeCodex(report.asarPath);
+        setStatusMessage(
+          `已自动创建 Codex 便携副本（v${report.appVersion}）并完成汉化：i18n 开关状态 ${res.i18nGate.status}，菜单文案替换 ${res.menuStats.replacedCount} 处；${res.localeDetail}`,
+        );
+      } catch (locErr) {
+        setStatusMessage(
+          formatFailureBanner(
+            `已创建 Codex 便携副本（v${report.appVersion}），但自动汉化未完成，可点击「一键汉化」重试`,
+            locErr,
+          ),
+        );
+      }
+      await refreshAll(true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("一键创建 Codex 便携副本并汉化失败", err));
+    }
+  }
+
   async function handleLocalizeClaude(asarPath: string | null) {
     if (!asarPath) return;
     try {
@@ -96,6 +123,32 @@ export function useLocalization({
       await refreshAll();
     } catch (err) {
       setStatusMessage(formatFailureBanner("Claude 汉化失败", err));
+    }
+  }
+
+  async function handleOneClickLocalizeMsixClaude(sourceRoot: string | null) {
+    if (!sourceRoot) return;
+    try {
+      setStatusMessage("正在从微软商店版创建 Claude Desktop 便携副本，请稍候…");
+      const report = await prepareClaudePortableCopy(sourceRoot);
+      setStatusMessage(`Claude 便携副本已就绪（v${report.appVersion}），正在自动执行汉化…`);
+      const targetAsar = report.secondaryAsarPath ?? report.primaryAsarPath;
+      try {
+        const res = await localizeClaude(targetAsar);
+        setStatusMessage(
+          `已自动创建 Claude Desktop 便携副本（v${report.appVersion}）并完成汉化：共替换 ${res.totalStats.replacedCount} 处文案，跳过结构陷阱 ${res.totalStats.skippedTrapCount} 处（主包 ${res.patchedPrimaryEntries.length} 文件 / 前端包 ${res.patchedSecondaryEntries.length} 文件）。`,
+        );
+      } catch (locErr) {
+        setStatusMessage(
+          formatFailureBanner(
+            `已创建 Claude Desktop 便携副本（v${report.appVersion}），但自动汉化未完成，可点击「一键汉化」重试`,
+            locErr,
+          ),
+        );
+      }
+      await refreshAll(true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("一键创建 Claude 便携副本并汉化失败", err));
     }
   }
 
@@ -315,7 +368,9 @@ export function useLocalization({
     handleBackup,
     handleRestore,
     handleLocalizeCodex,
+    handleOneClickLocalizeMsixCodex,
     handleLocalizeClaude,
+    handleOneClickLocalizeMsixClaude,
     handleLocalizeAntigravity,
     handleLaunchCodexPortable,
     handlePreviewCodexAccountSidebar,

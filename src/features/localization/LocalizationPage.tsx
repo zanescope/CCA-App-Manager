@@ -451,7 +451,9 @@ export function ClientLocalizationCard({
     handleBackup,
     handleRestore,
     handleLocalizeCodex,
+    handleOneClickLocalizeMsixCodex,
     handleLocalizeClaude,
+    handleOneClickLocalizeMsixClaude,
     handleLocalizeAntigravity,
     handleLaunchCodexPortable,
   } = actions;
@@ -517,8 +519,8 @@ export function ClientLocalizationCard({
   const showPortableHint = needsPortableCopy(client, scan);
   const portableHintText =
     isClaude && !isCommunityFlavor && flavor?.clientPortal?.clients?.claude
-      ? "微软商店（MSIX）目录受系统保护，建议先点击右上角「创建便携副本」后再执行汉化或安装进程内入口。"
-      : "微软商店（MSIX）目录受系统保护，建议先点击右上角「创建便携副本」再执行汉化。";
+      ? "微软商店（MSIX）目录受系统只读保护，无法原地修改；直接点击右上角「一键汉化」将自动创建可写便携副本并完成汉化，随后即可安装进程内入口。"
+      : "微软商店（MSIX）目录受系统只读保护，无法原地修改；直接点击右上角「一键汉化」将自动创建可写便携副本并完成汉化（原商店版不受影响）。";
 
   return (
     <section className="card card-compact">
@@ -588,14 +590,25 @@ export function ClientLocalizationCard({
         <div className="client-hero-actions">
           {isCodex && (
             scan?.codex.portableRecommended ? (
-              <BusyButton
-                busyKey="codex:CodexPortableClone"
-                className="btn btn-primary"
-                disabled={!scan.codex.installRoot}
-                onAction={() => handleCodexPortableClone(scan.codex.installRoot ?? null)}
-              >
-                创建便携副本
-              </BusyButton>
+              <>
+                <BusyButton
+                  busyKey="codex:CodexPortableClone"
+                  className="btn btn-primary"
+                  disabled={!scan.codex.installRoot}
+                  title="自动从微软商店版创建可写便携副本并立即完成汉化"
+                  onAction={() => handleOneClickLocalizeMsixCodex?.(scan.codex.installRoot ?? null)}
+                >
+                  一键汉化
+                </BusyButton>
+                <BusyButton
+                  busyKey="codex:CodexPortableClone"
+                  className="btn"
+                  disabled={!scan.codex.installRoot}
+                  onAction={() => handleCodexPortableClone(scan.codex.installRoot ?? null)}
+                >
+                  创建便携副本
+                </BusyButton>
+              </>
             ) : (
               <>
                 <BusyButton
@@ -638,14 +651,25 @@ export function ClientLocalizationCard({
 
           {isClaude && (
             scan?.os === "windows" && scan.claude.installKind === "msix-store" && handleClaudePortableClone ? (
-              <BusyButton
-                busyKey="claude:ClaudePortableClone"
-                className="btn btn-primary"
-                disabled={!scan.claude.installRoot}
-                onAction={() => handleClaudePortableClone(scan.claude.installRoot ?? null)}
-              >
-                创建便携副本
-              </BusyButton>
+              <>
+                <BusyButton
+                  busyKey="claude:ClaudePortableClone"
+                  className="btn btn-primary"
+                  disabled={!scan.claude.installRoot}
+                  title="自动从微软商店版创建可写便携副本并立即完成汉化"
+                  onAction={() => handleOneClickLocalizeMsixClaude?.(scan.claude.installRoot ?? null)}
+                >
+                  一键汉化
+                </BusyButton>
+                <BusyButton
+                  busyKey="claude:ClaudePortableClone"
+                  className="btn"
+                  disabled={!scan.claude.installRoot}
+                  onAction={() => handleClaudePortableClone(scan.claude.installRoot ?? null)}
+                >
+                  创建便携副本
+                </BusyButton>
+              </>
             ) : (
               <>
                 <BusyButton
