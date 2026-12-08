@@ -8,6 +8,7 @@ import {
 } from "../../shared/ipc";
 import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
+import { useCopyFeedback } from "../../shared/useCopyFeedback";
 
 const clients = {
   codex: { name: "Codex Desktop", install: <>解压后进入保留目录，运行 <code>codex plugin marketplace add .</code>，然后从 Codex 插件目录选择该本地市场中的插件并安装。</> },
@@ -42,6 +43,14 @@ export function availablePortalClients(portal?: ClientPortal | null) {
       || portal.actions.some(action => availableAction(action, client))));
 }
 
+function safeUrlHost(raw: string): string {
+  try {
+    return new URL(raw).host || raw;
+  } catch {
+    return raw;
+  }
+}
+
 const codexSetupOption = "codex-native-sidebar";
 
 type Props = {
@@ -67,7 +76,8 @@ export function ClientPortalPage({
   const [saved, setSaved] = useState("");
   const [installed, setInstalled] = useState<AntigravityAppPluginInstallResult | null>(null);
   const [codexNativeMcp, setCodexNativeMcp] = useState<CodexNativeMcpInstallReport | null>(null);
-  const [copied, setCopied] = useState(false);
+  const { copiedKey, copy: copyUrl, clear: clearCopied } = useCopyFeedback<"connector">(1800);
+  const copied = copiedKey === "connector";
   const [failure, setFailure] = useState<{ message: string; detail: string | null } | null>(null);
   const [working, setWorking] = useState(false);
 
@@ -78,10 +88,10 @@ export function ClientPortalPage({
       setSaved("");
       setInstalled(null);
       setCodexNativeMcp(null);
-      setCopied(false);
+      clearCopied();
       setFailure(null);
     }
-  }, [lockedClient, client]);
+  }, [lockedClient, client, clearCopied]);
 
   const activeClient = lockedClient ?? client;
   if (!activeClient) return null;
@@ -148,7 +158,7 @@ export function ClientPortalPage({
                 setSaved("");
                 setInstalled(null);
                 setCodexNativeMcp(null);
-                setCopied(false);
+                clearCopied();
                 setFailure(null);
               }}
             >
@@ -182,7 +192,7 @@ export function ClientPortalPage({
                 {action.label}
               </BusyButton>
               {action.kind === "open_url"
-                ? <small>{privacyMode ? "目标主机已隐藏" : new URL(action.url).host}</small>
+                ? <small>{privacyMode ? "目标主机已隐藏" : safeUrlHost(action.url)}</small>
                 : <small>在接口配置中预览并确认</small>}
             </div>
           ))}
@@ -200,7 +210,7 @@ export function ClientPortalPage({
               onChange={event => {
                 const value = event.target.value;
                 setPackageChoice(value === codexSetupOption ? null : value as PortalPresentation | "");
-                setSaved(""); setInstalled(null); setCodexNativeMcp(null); setCopied(false); setFailure(null);
+                setSaved(""); setInstalled(null); setCodexNativeMcp(null); clearCopied(); setFailure(null);
               }}
             >
               {codexSetupAvailable && <option value={codexSetupOption}>Codex 原侧栏</option>}
@@ -245,22 +255,29 @@ export function ClientPortalPage({
           <p>{selected.install}</p>
         )}
         {antigravityAppMcp && (
-          <div className="note-box" style={{ marginTop: 4 }}>
-            <p>在 App 左侧「插件」打开账户面板。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件」打开。{privacyMode ? "服务商主机已隐藏。" : `服务商主机 ${new URL(antigravityAppMcp).host}。`}</p>
-            <p>若服务需要授权，在 App 中打开「自定义 → 已安装 → 插件详情 → Accounts（账户）」，也可点击「Go to Accounts」。选择对应服务并按 App 提示在浏览器授权，收到授权码后填回 App。</p>
-            <p>首次安装后，若「已安装」列出插件但左侧账户入口尚未出现，从插件的「⋯」菜单停用后重新启用。</p>
-            <p>账户面板加载失败或无法刷新时，请在「插件 → 已安装」打开此插件，进入「MCP」，从账户服务的「⋯」菜单选择「Restart（重启）」。重启后，从左侧重新打开全页面板。右侧面板需先关闭旧标签再打开。</p>
-            <p>找不到重启项或重启后仍无法查询时，从插件的「⋯」菜单停用后重新启用，再打开面板。入口仍未出现、连接一直显示 Starting… 或重试后仍无法查询时，请完全退出 Antigravity App 再打开。</p>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 4 }}>
+            <div className="note-box" style={{ marginTop: 0 }}>
+              <p>在 App 左侧「插件」打开账户面板。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件」打开。{privacyMode ? "服务商主机已隐藏。" : `服务商主机 ${safeUrlHost(antigravityAppMcp)}。`}</p>
+            </div>
+            <details className="details-box">
+              <summary>遇到插件未出现、需授权或加载失败？查看排查步骤</summary>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <p>若服务需要授权，在 App 中打开「自定义 → 已安装 → 插件详情 → Accounts（账户）」，也可点击「Go to Accounts」。选择对应服务并按 App 提示在浏览器授权，收到授权码后填回 App。</p>
+                <p>首次安装后，若「已安装」列出插件但左侧账户入口尚未出现，从插件的「⋯」菜单停用后重新启用。</p>
+                <p>账户面板加载失败或无法刷新时，请在「插件 → 已安装」打开此插件，进入「MCP」，从账户服务的「⋯」菜单选择「Restart（重启）」。重启后，从左侧重新打开全页面板。右侧面板需先关闭旧标签再打开。</p>
+                <p>找不到重启项或重启后仍无法查询时，从插件的「⋯」菜单停用后重新启用，再打开面板。入口仍未出现、连接一直显示 Starting… 或重试后仍无法查询时，请完全退出 Antigravity App 再打开。</p>
+              </div>
+            </details>
           </div>
         )}
         {claudeAppMcp && (
           <>
-            <p>{privacyMode ? "连接器地址已隐藏。" : <>服务商主机 <bdi>{new URL(claudeAppMcp).host}</bdi>。</>}</p>
+            <p>{privacyMode ? "连接器地址已隐藏。" : <>服务商主机 <bdi>{safeUrlHost(claudeAppMcp)}</bdi>。</>}</p>
             <div>
               <BusyButton className="btn" busyKey="client-portal-action" disabled={working} onAction={() => run(async () => {
-                setCopied(false);
-                await navigator.clipboard.writeText(claudeAppMcp);
-                setCopied(true);
+                clearCopied();
+                const ok = await copyUrl("connector", claudeAppMcp);
+                if (!ok) throw new Error("clipboard unavailable");
               })}>复制连接器地址</BusyButton>
             </div>
             {copied && <p role="status">已复制连接器地址。</p>}
@@ -293,7 +310,11 @@ export function ClientPortalPage({
             ? "保持本发行版管理器运行，在 Codex 侧栏打开插件即可查看本机余额与密钥状态。隐私模式会隐藏余额。"
             : "在侧栏选择「在管理器查看余额与密钥状态」，即可查看这台设备上的 Claude 线路。"}</p>
         )}
-        {notices.length > 0 && <p>{notices.join("")}</p>}
+        {notices.length > 0 && (
+          <ul className="portal-notices-list" aria-label="平台支持说明">
+            {notices.map((note) => <li key={note}>{note}</li>)}
+          </ul>
+        )}
         {!showCodexSetup && activeClient === "codex" && presentation === "sidebar" && canInstallCodexNativeMcp && (
           <div style={{ marginBottom: 4 }}>
             <BusyButton

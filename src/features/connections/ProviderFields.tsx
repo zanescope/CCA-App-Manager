@@ -30,7 +30,7 @@ export function ApiKeyField({ password, onKeyInput, disabled }: Pick<Props, "pas
   return <div className="field">
     <label htmlFor="connection-api-key">API 密钥</label>
     <input id="connection-api-key" ref={password} type="password" autoComplete="new-password"
-      spellCheck={false} autoCapitalize="none" disabled={disabled} onInput={onKeyInput} />
+      placeholder="sk-..." spellCheck={false} autoCapitalize="none" disabled={disabled} onInput={onKeyInput} />
   </div>;
 }
 

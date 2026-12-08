@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AuthEvidence } from "../../shared/ipc";
 import { formatVerifyReportForDisplay } from "../../shared/privacy";
@@ -21,8 +21,19 @@ const EVIDENCE_LABEL: Record<AuthEvidence, string> = {
   "http-error": "HTTP 状态异常",
 };
 
+const EVIDENCE_LEVEL: Record<AuthEvidence, "info" | "warning" | "error"> = {
+  "valid-model-list": "info",
+  "empty-model-list": "warning",
+  "auth-rejected": "error",
+  "redirect-blocked": "warning",
+  "invalid-payload": "error",
+  "http-error": "error",
+};
+
 export function VerificationPanel({ privacyMode, verification, onAuditUpdated }: VerificationPanelProps) {
+  const uid = useId();
   const [deepBusy, setDeepBusy] = useState(false);
+  const [suggestedModel, setSuggestedModel] = useState<{ value: string; seq: number } | null>(null);
   const { protocol, setProtocol, baseUrl, setBaseUrl, apiKey, setApiKey, checking, verifyReport, handleVerifyModels } =
     verification;
   const activeSecrets = apiKey.trim() ? [apiKey.trim()] : [];
@@ -39,8 +50,8 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
               <ActivityIcon size={15} />
               <span>L0 接口连通性与模型列表核验（不消耗对话 Token）</span>
             </h2>
-            <p className="brand-sub" style={{ marginTop: 3 }}>
-              可自由测试任意官方或兼容接口；远程接口强制使用 HTTPS，默认拦截所有重定向以保护密钥，且绝不保存或向第三方上报你输入的 API Key。
+            <p className="brand-sub mt-xxs">
+              支持检测任意官方或兼容接口；远程地址强制使用 HTTPS，默认拦截重定向以保护密钥安全，且绝不保存或向第三方发送你输入的 API Key。
             </p>
           </div>
         </div>
@@ -53,8 +64,9 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
 
         <div className="form-grid">
           <div className="field">
-            <label>协议类型</label>
+            <label htmlFor={`${uid}-protocol`}>协议类型</label>
             <select
+              id={`${uid}-protocol`}
               disabled={deepBusy}
               value={protocol}
               onChange={(e) => setProtocol(e.target.value as VerificationProtocol)}
@@ -65,8 +77,9 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
             </select>
           </div>
           <div className="field">
-            <label>接口根地址（Base URL）</label>
+            <label htmlFor={`${uid}-base-url`}>接口根地址（Base URL）</label>
             <input
+              id={`${uid}-base-url`}
               value={privacyMode ? "https://***" : baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               disabled={privacyMode || deepBusy}
@@ -76,8 +89,9 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
         </div>
 
         <div className="field" style={{ marginBottom: 12 }}>
-          <label>API Key（仅在本次请求中使用，不写入配置文件）</label>
+          <label htmlFor={`${uid}-api-key`}>API Key（仅在本次请求中使用，不写入配置文件）</label>
           <input
+            id={`${uid}-api-key`}
             type="password"
             disabled={deepBusy}
             value={apiKey}
@@ -107,7 +121,11 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
         </div>
 
         {verifyReport && displayedReport && (
-          <div className="banner" style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div
+            className="banner"
+            data-level={EVIDENCE_LEVEL[verifyReport.authEvidence]}
+            style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}
+          >
             <strong>{displayedReport.message}</strong>
             <div className="asar-kpi-grid">
               <div className="kpi-cell">
@@ -133,7 +151,27 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
                 <div>重定向目标：{displayedReport.redirectLocation}</div>
               )}
               {displayedReport.sampleModels.length > 0 && (
-                <div>示例模型：{displayedReport.sampleModels.join(", ")}</div>
+                <div>
+                  <div>示例模型{privacyMode ? "" : "（点击直接填入下方深度核验）"}：</div>
+                  {privacyMode ? (
+                    <div>{displayedReport.sampleModels.join(", ")}</div>
+                  ) : (
+                    <div className="model-chip-list">
+                      {displayedReport.sampleModels.map((modelName) => (
+                        <button
+                          key={modelName}
+                          type="button"
+                          className="model-chip"
+                          disabled={deepBusy}
+                          title={`填入深度核验模型：${modelName}`}
+                          onClick={() => setSuggestedModel((prev) => ({ value: modelName, seq: (prev?.seq ?? 0) + 1 }))}
+                        >
+                          {modelName}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -148,6 +186,7 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
         blocked={checking}
         onBusy={setDeepBusy}
         onApplied={onAuditUpdated}
+        suggestedModel={suggestedModel}
       />
     </>
   );

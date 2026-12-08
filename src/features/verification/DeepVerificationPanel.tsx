@@ -16,6 +16,27 @@ const labels: Record<ProbeCheck, string> = {
   baseline: "L3 · 独立基线对照",
 };
 
+const probeDescriptions: Record<ProbeCheck, string> = {
+  thinkingSignature: "检查思考过程签名能否正常回传，以及篡改后是否被拒绝（仅 Anthropic 支持）",
+  promptCache: "检查相同前缀在连续请求中是否真实命中提示词缓存",
+  tokenCount: "比对计数接口与实际生成耗费的 Token 数量误差",
+  nativeTools: "检查原生工具参数格式校验与错误结构是否符合规范",
+  longContext: "在开头、中部和尾部植入测试信息，验证模型真实上下文长度",
+  baseline: "与你指定的可信参考接口进行对照采样，判断响应是否存在显著差异",
+};
+
+const verdictBadgeClass: Record<ProbeVerdict, string> = {
+  observed: "status-ok",
+  mismatch: "status-danger",
+  inconclusive: "status-warn",
+};
+
+const conclusionBadgeClass: Record<BaselineConclusion, string> = {
+  noSignificantDivergence: "status-ok",
+  divergenceDetected: "status-danger",
+  insufficientEvidence: "status-warn",
+};
+
 const verdicts: Record<ProbeVerdict, string> = {
   observed: "观察到预期证据",
   mismatch: "观察到差异",
@@ -77,9 +98,10 @@ type Props = {
   blocked: boolean;
   onBusy: (busy: boolean) => void;
   onApplied?: () => void;
+  suggestedModel?: { value: string; seq: number } | null;
 };
 
-export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, privacyMode, blocked, onBusy, onApplied }: Props) {
+export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, privacyMode, blocked, onBusy, onApplied, suggestedModel }: Props) {
   const [model, setModel] = useState("");
   const [checks, setChecks] = useState<ProbeCheck[]>([]);
   const [contextLength, setContextLength] = useState<ContextLength>("standard");
@@ -93,10 +115,21 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
   const [phase, setPhase] = useState<"idle" | "review" | "running">("idle");
   const mounted = useRef(false);
   const inFlight = useRef(false);
+  const lastSuggestionSeq = useRef(0);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+
+  useEffect(() => {
+    if (suggestedModel && suggestedModel.seq !== lastSuggestionSeq.current && !privacyMode) {
+      lastSuggestionSeq.current = suggestedModel.seq;
+      setModel(suggestedModel.value);
+      setQuote(null);
+      setReport(null);
+      setError("");
+    }
+  }, [suggestedModel, privacyMode]);
 
   const usesBaseline = checks.includes("baseline");
   const selection: VerificationSelection = {
@@ -169,11 +202,39 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
       <div className="card-header">
         <div>
           <h2 className="card-title">深度协议与模型核验</h2>
-          <p className="brand-sub" style={{ marginTop: 3 }}>
-            勾选需要执行的 L1–L3 探针，确认请求预算后再开始发送测试请求。
+          <p className="brand-sub mt-xxs">
+            勾选需要运行的检测项，先查看并确认请求预算，再发送实际测试请求。
           </p>
         </div>
-        <span className="status-badge status-missing">已选 {selection.checks.length} 项</span>
+        <div className="card-actions mt-0">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={busy || blocked}
+            onClick={() =>
+              edit(() =>
+                setChecks(
+                  protocol === "anthropic"
+                    ? ["thinkingSignature", "promptCache", "tokenCount", "nativeTools"]
+                    : ["promptCache", "tokenCount", "nativeTools"],
+                ),
+              )
+            }
+          >
+            全选基础检测（L1）
+          </button>
+          {selection.checks.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={busy || blocked}
+              onClick={() => edit(() => setChecks([]))}
+            >
+              清空
+            </button>
+          )}
+          <span className="status-badge status-missing">已选 {selection.checks.length} 项</span>
+        </div>
       </div>
 
       {privacyMode && (
@@ -205,7 +266,12 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
                   disabled={disabledCheck}
                   onChange={e => edit(() => setChecks(previous => e.target.checked ? [...previous, check] : previous.filter(item => item !== check)))}
                 />
-                {" "}{labels[check]}
+                <span className="probe-option-text">
+                  <span>{labels[check]}</span>
+                  <span className="probe-option-desc">
+                    {disabledCheck ? "当前协议不支持（仅 Anthropic 协议可用）" : probeDescriptions[check]}
+                  </span>
+                </span>
               </label>
             );
           })}
@@ -270,10 +336,10 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
           {(!selection.model || !selection.checks.length) && (
             <span className="brand-sub">
               {!selection.model && !selection.checks.length
-                ? "请先填写模型标识并至少勾选 1 项探针"
+                ? "请先填写模型名称并至少勾选 1 个检测项"
                 : !selection.model
-                  ? "请先填写模型标识"
-                  : "请至少勾选 1 项探针"}
+                  ? "请先填写模型名称"
+                  : "请至少勾选 1 个检测项"}
             </span>
           )}
         </div>
@@ -337,24 +403,37 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
             </p>
           )}
           <ul className="meta-list" style={{ gap: 10 }}>
-            {report.probeReports.map(probe => (
-              <li key={probe.check} className="note-box" style={{ marginTop: 0 }}>
-                <strong>{labels[probe.check]} · {probe.detail.kind === "baseline" ? conclusions[probe.detail.conclusion] : verdicts[probe.verdict]}</strong>
-                <p style={{ margin: "4px 0" }}>{details(probe.detail)}</p>
-                <details>
-                  <summary style={{ cursor: "pointer" }}>请求与计量记录</summary>
-                  <ol style={{ marginTop: 6, paddingLeft: 18 }}>
-                    {probe.requests.map((request, index) => (
-                      <li key={index} style={{ marginBottom: 4 }}>
-                        {request.baseline ? "基线" : "目标"} · {request.statusCode === null ? "无 HTTP 响应" : "HTTP " + request.statusCode} · {request.latencyMs} ms
-                        {request.usage ? " · 输入 " + number(request.usage.inputTokens) + "／输出 " + number(request.usage.outputTokens) : ""}
-                        {!privacyMode && <><br /><code>{request.requestedUrl}</code></>}
-                      </li>
-                    ))}
-                  </ol>
-                </details>
-              </li>
-            ))}
+            {report.probeReports.map(probe => {
+              const badgeClass =
+                probe.detail.kind === "baseline"
+                  ? conclusionBadgeClass[probe.detail.conclusion]
+                  : verdictBadgeClass[probe.verdict];
+              const badgeLabel =
+                probe.detail.kind === "baseline"
+                  ? conclusions[probe.detail.conclusion]
+                  : verdicts[probe.verdict];
+              return (
+                <li key={probe.check} className="note-box" style={{ marginTop: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                    <strong>{labels[probe.check]}</strong>
+                    <span className={`status-badge ${badgeClass}`}>{badgeLabel}</span>
+                  </div>
+                  <p style={{ margin: "6px 0 4px" }}>{details(probe.detail)}</p>
+                  <details>
+                    <summary style={{ cursor: "pointer" }}>请求与计量记录</summary>
+                    <ol style={{ marginTop: 6, paddingLeft: 18 }}>
+                      {probe.requests.map((request, index) => (
+                        <li key={index} style={{ marginBottom: 4 }}>
+                          {request.baseline ? "基线" : "目标"} · {request.statusCode === null ? "无 HTTP 响应" : "HTTP " + request.statusCode} · {request.latencyMs} ms
+                          {request.usage ? " · 输入 " + number(request.usage.inputTokens) + "／输出 " + number(request.usage.outputTokens) : ""}
+                          {!privacyMode && <><br /><code>{request.requestedUrl}</code></>}
+                        </li>
+                      ))}
+                    </ol>
+                  </details>
+                </li>
+              );
+            })}
           </ul>
           <p className="brand-sub" style={{ marginTop: 10 }}>
             同一网关的签名回传反映协议行为。统计结论只适用于本次样本，低比例混用或轻微量化难以通过黑盒测试区分。

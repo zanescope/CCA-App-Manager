@@ -227,10 +227,10 @@ test("VerificationPanel display formatter masks sampleModels and keeps non-stand
 });
 
 test("Tab 1, ConfigHealthBanner, and AuditLogPanel enforce privacy masking and wire M2.4 actions", () => {
-  const locSource = fs.readFileSync(
-    path.resolve("src/features/localization/LocalizationPage.tsx"),
-    "utf8",
-  );
+  const locSource = [
+    fs.readFileSync(path.resolve("src/features/localization/LocalizationPage.tsx"), "utf8"),
+    fs.readFileSync(path.resolve("src/features/localization/ClientLocalizationCard.tsx"), "utf8"),
+  ].join("\n");
   assert.equal(locSource.includes("handleLocalizeClaude"), true);
   assert.equal(locSource.includes("handleLocalizeAntigravity"), true);
   assert.equal(locSource.includes("品牌标题策略"), false);

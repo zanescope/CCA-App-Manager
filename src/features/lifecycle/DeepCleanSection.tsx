@@ -1,3 +1,4 @@
+import { useId, type KeyboardEvent } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { resolveFailure } from "../../shared/errorCopy";
 import type {
@@ -128,10 +129,83 @@ export function DeepCleanSection({
     handleSelectDeepCleanMode?.(mode);
   };
 
+  const uid = useId();
   const isUninstallMode = effectiveSelection.mode === "uninstall-and-clean";
   const hasRunningProcesses = Boolean(activePlan && activePlan.runningProcesses.length > 0);
-  const willRemoveItems = activePlan?.items.filter((i) => i.willRemove) ?? [];
+  const willRemoveItems = [...(activePlan?.items.filter((i) => i.willRemove) ?? [])].sort(
+    (a, b) => b.bytes - a.bytes,
+  );
   const preservedItems = activePlan?.items.filter((i) => !i.willRemove) ?? [];
+
+  const activePreset = !isUninstallMode && !effectiveSelection.includeL4UserData
+    ? !effectiveSelection.includeL2ToolState &&
+      effectiveSelection.includeL3CachesAndVm &&
+      !effectiveSelection.includeL3SessionAndTraces &&
+      !effectiveSelection.includeL3RegistryAndShortcuts &&
+      !effectiveSelection.includeL3Credentials
+      ? "slim"
+      : !effectiveSelection.includeL2ToolState &&
+          effectiveSelection.includeL3CachesAndVm &&
+          effectiveSelection.includeL3SessionAndTraces &&
+          !effectiveSelection.includeL3RegistryAndShortcuts &&
+          effectiveSelection.includeL3Credentials
+        ? "relogin"
+        : effectiveSelection.includeL2ToolState &&
+            effectiveSelection.includeL3CachesAndVm &&
+            effectiveSelection.includeL3SessionAndTraces &&
+            effectiveSelection.includeL3RegistryAndShortcuts &&
+            effectiveSelection.includeL3Credentials
+          ? "full-traces"
+          : null
+    : null;
+
+  function applyPreset(preset: "slim" | "relogin" | "full-traces") {
+    if (preset === "slim") {
+      applySelectionPatch({
+        includeL2ToolState: false,
+        includeL3CachesAndVm: true,
+        includeL3SessionAndTraces: false,
+        includeL3RegistryAndShortcuts: false,
+        includeL3Credentials: false,
+        includeL4UserData: false,
+        confirmL4DataLoss: false,
+      });
+    } else if (preset === "relogin") {
+      applySelectionPatch({
+        includeL2ToolState: false,
+        includeL3CachesAndVm: true,
+        includeL3SessionAndTraces: true,
+        includeL3RegistryAndShortcuts: false,
+        includeL3Credentials: true,
+        includeL4UserData: false,
+        confirmL4DataLoss: false,
+      });
+    } else {
+      applySelectionPatch({
+        includeL2ToolState: true,
+        includeL3CachesAndVm: true,
+        includeL3SessionAndTraces: true,
+        includeL3RegistryAndShortcuts: true,
+        includeL3Credentials: true,
+        includeL4UserData: false,
+        confirmL4DataLoss: false,
+      });
+    }
+  }
+
+  function handleClientTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const ids = APP_META.map((m) => m.id);
+    const idx = ids.indexOf(activeApp);
+    if (idx < 0) return;
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % ids.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + ids.length) % ids.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = ids.length - 1;
+    if (nextIdx === null) return;
+    event.preventDefault();
+    handleSelectDeepCleanApp?.(ids[nextIdx]);
+  }
 
   const inner = (
     <>
@@ -140,27 +214,35 @@ export function DeepCleanSection({
           <div>
             <h2 className="card-title">
               <ShieldIcon size={15} />
-              <span>三端深度卸载与本地清痕（Claude / Codex / Antigravity）</span>
+              <span>应用卸载与残留清理（Claude / Codex / Antigravity）</span>
             </h2>
-            <p className="brand-sub" style={{ marginTop: 3 }}>
-              先只读扫描并生成 SHA-256 绑定预览清单，再按勾选层级执行。支持释放大体积缓存与 Cowork 虚拟机镜像、清理本地设备标识与残余注册表，或窄范围重置登录态同时保全 MCP、Skills 与聊天记录。
+            <p className="brand-sub mt-xxs">
+              先扫描并生成带 SHA-256 校验的清理清单，确认后再按勾选范围执行。支持释放大体积缓存与虚拟机镜像、清理残余注册表，或在保留聊天记录与 MCP 配置的前提下重置登录状态。
             </p>
           </div>
-          <span className="status-badge status-ok">只读预演 · 默认保全 L4</span>
+          <span className="status-badge status-ok">先预览再执行 · 默认保留个人数据</span>
         </div>
       )}
 
       {!lockedApp && (
-        <div className="deep-clean-tabs" role="tablist" aria-label="选择要清理的客户端">
+        <div
+          className="deep-clean-tabs"
+          role="tablist"
+          aria-label="选择要清理的客户端"
+          onKeyDown={handleClientTabKeyDown}
+        >
           {APP_META.map((meta) => {
             const selected = activeApp === meta.id;
             const detected = isDetected(meta.id);
             return (
               <button
                 key={meta.id}
+                id={`${uid}-dc-tab-${meta.id}`}
                 type="button"
                 role="tab"
                 aria-selected={selected}
+                aria-controls={`${uid}-dc-panel`}
+                tabIndex={selected ? 0 : -1}
                 className={`deep-clean-tab ${selected ? "active" : ""}`}
                 disabled={busyAction || activeLoading}
                 onClick={() => handleSelectDeepCleanApp?.(meta.id)}
@@ -176,6 +258,11 @@ export function DeepCleanSection({
         </div>
       )}
 
+      <div
+        id={!lockedApp ? `${uid}-dc-panel` : undefined}
+        role={!lockedApp ? "tabpanel" : undefined}
+        aria-labelledby={!lockedApp ? `${uid}-dc-tab-${activeApp}` : undefined}
+      >
       <div className="deep-clean-mode-bar" role="radiogroup" aria-label="选择清理模式">
         <button
           type="button"
@@ -201,6 +288,36 @@ export function DeepCleanSection({
         </button>
       </div>
 
+      {!isUninstallMode && (
+        <div className="preset-bar" role="group" aria-label="常用清理方案">
+          <span className="preset-label">常用方案：</span>
+          <button
+            type="button"
+            className={`preset-chip ${activePreset === "slim" ? "active" : ""}`}
+            disabled={busyAction || activeLoading}
+            onClick={() => applyPreset("slim")}
+          >
+            仅释放缓存与虚拟机空间
+          </button>
+          <button
+            type="button"
+            className={`preset-chip ${activePreset === "relogin" ? "active" : ""}`}
+            disabled={busyAction || activeLoading}
+            onClick={() => applyPreset("relogin")}
+          >
+            重置登录状态（保留聊天与 MCP）
+          </button>
+          <button
+            type="button"
+            className={`preset-chip ${activePreset === "full-traces" ? "active" : ""}`}
+            disabled={busyAction || activeLoading}
+            onClick={() => applyPreset("full-traces")}
+          >
+            清理全部本地残留（保留个人数据）
+          </button>
+        </div>
+      )}
+
       <div className="tier-grid" style={{ marginTop: 10 }}>
         <label className={`tier-card ${!isUninstallMode ? "disabled-card" : ""}`}>
           <input
@@ -213,8 +330,8 @@ export function DeepCleanSection({
             <strong>L1 卸载应用本体</strong>
             <small className="tier-desc">
               {isUninstallMode
-                ? "唤起官方卸载程序 / Windows MSIX 卸载包 / 便携目录"
-                : "「仅清痕模式」下自动锁定保留程序本体"}
+                ? "调用官方卸载程序 / Windows 商店卸载 / 删除便携目录"
+                : "仅清理模式下保留应用本体，不执行卸载"}
             </small>
           </span>
         </label>
@@ -259,13 +376,13 @@ export function DeepCleanSection({
             onChange={(e) => applySelectionPatch({ includeL3SessionAndTraces: e.target.checked })}
           />
           <span>
-            <strong>L3+ 登录态、标识与窄范围账号清洗</strong>
+            <strong>L3+ 登录状态与本地账号信息</strong>
             <small className="tier-desc">
               {activeApp === "claude"
-                ? "清空 Cookies、ant-did、.user-data-ids、config.json.journal；仅清除 ~/.claude.json 登录键（先备份，保留 MCP 与项目）"
+                ? "清空 Cookies 与本地临时状态；仅清除 ~/.claude.json 中的登录字段（先自动备份，保留 MCP 与项目配置）"
                 : activeApp === "codex"
-                  ? "清空 Cookies、Local State 与 ~/.codex/auth.json（先备份，保留 config.toml 与会话）"
-                  : "清空 Cookies、Local State、.updaterId 与 installation_id（退出登录，保留对话）"}
+                  ? "清空 Cookies、Local State 与 ~/.codex/auth.json（先自动备份，保留 config.toml 与会话记录）"
+                  : "清空 Cookies、Local State 与安装标识（仅退出登录，保留对话记录）"}
             </small>
           </span>
         </label>
@@ -280,8 +397,8 @@ export function DeepCleanSection({
             }
           />
           <span>
-            <strong>L3+ HKCU 注册表残余与快捷方式</strong>
-            <small className="tier-desc">仅清理当前用户白名单协议键、自启单值与桌面/开始菜单快捷方式</small>
+            <strong>L3+ 当前用户注册表与快捷方式</strong>
+            <small className="tier-desc">仅清理该应用相关的协议注册表项、开机自启项以及桌面和开始菜单快捷方式</small>
           </span>
         </label>
 
@@ -294,10 +411,16 @@ export function DeepCleanSection({
           />
           <span>
             <strong>L3+ 系统凭据管理器 / 钥匙串条目</strong>
-            <small className="tier-desc">仅清除该客户端凭据，绝不触碰 CCA 自身接口凭据库</small>
+            <small className="tier-desc">仅删除该客户端在系统中保存的登录凭据，不影响本工具的接口配置</small>
           </span>
         </label>
+      </div>
 
+      <div className="danger-zone" role="region" aria-label="高风险个人数据清理区">
+        <div className="danger-zone-head">
+          <span>高风险个人数据区（默认保留，谨慎勾选）</span>
+          <span className="status-badge status-danger">删除后无法自动恢复</span>
+        </div>
         <label className={`tier-card ${effectiveSelection.includeL4UserData ? "danger-active" : ""}`}>
           <input
             type="checkbox"
@@ -367,7 +490,7 @@ export function DeepCleanSection({
             }}
           >
             <strong>
-              {activePlan.mode === "uninstall-and-clean" ? "卸载与清痕预览" : "只读清痕预览"}：
+              {activePlan.mode === "uninstall-and-clean" ? "卸载与清理预览" : "残留清理预览"}：
               {activePlan.app.toUpperCase()}
             </strong>
             <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
@@ -395,7 +518,7 @@ export function DeepCleanSection({
                 {activePlan.protectedItems.map((item) => (
                   <li key={item.label}>
                     <span className={`status-badge ${item.present ? "status-ok" : "status-missing"}`}>
-                      {item.present ? "已保全" : "本机未发现"}
+                      {item.present ? "保留不删" : "本机未发现"}
                     </span>
                     <span>
                       <strong>{item.label}</strong> — {item.detail}
@@ -488,13 +611,13 @@ export function DeepCleanSection({
               onAction={() => handleExecuteDeepClean?.()}
             >
               {busyAction
-                ? "正在执行深度清理…"
+                ? "正在执行清理…"
                 : isUninstallMode
-                  ? "确认执行卸载与清痕"
+                  ? "确认执行卸载与清理"
                   : "确认执行深度清痕"}
             </BusyButton>
             <span className="brand-sub mono" style={{ fontSize: 11.5 }}>
-              计划绑定摘要：{activePlan.planDigest.slice(0, 12)}
+              预览校验摘要：{activePlan.planDigest.slice(0, 12)}
             </span>
           </div>
         </div>
@@ -502,18 +625,17 @@ export function DeepCleanSection({
 
       {activeReport && (
         <div
-          className="banner"
+          className="banner mt-md"
           data-level={activeReport.failedItems.length > 0 ? "warning" : "info"}
-          style={{ marginTop: 12 }}
         >
           <strong>
-            {activeReport.mode === "uninstall-and-clean" ? "卸载与清痕已完成" : "深度清痕已完成"}
-            （事务 {activeReport.txId}）
+            {activeReport.mode === "uninstall-and-clean" ? "卸载与清理已完成" : "残留清理已完成"}
+            （操作编号 {activeReport.txId}）
           </strong>
-          <div className="brand-sub" style={{ marginTop: 4 }}>
-            清理 {activeReport.removedItems.length} 项 · 唤起官方/MSIX 卸载{" "}
-            {activeReport.launchedUninstallers.length} 项 · 保全 {activeReport.preservedL4Count}{" "}
-            项 L4 数据 · 释放约 {formatBytes(activeReport.freedBytes)}
+          <div className="brand-sub mt-xxs">
+            清理 {activeReport.removedItems.length} 项 · 调用系统卸载{" "}
+            {activeReport.launchedUninstallers.length} 项 · 保留 {activeReport.preservedL4Count}{" "}
+            项个人数据 · 释放约 {formatBytes(activeReport.freedBytes)}
           </div>
           {activeReport.backupDir && (
             <div className="mono" style={{ marginTop: 6, fontSize: 12 }}>
@@ -537,6 +659,7 @@ export function DeepCleanSection({
           )}
         </div>
       )}
+      </div>
     </>
   );
 

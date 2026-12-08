@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { ClientPortalPage } from "../features/connections/ClientPortalPage";
 import { ConnectionsPage } from "../features/connections/ConnectionsPage";
@@ -78,20 +78,31 @@ export function VendorWorkspace({
   const { audit, lifecycle, localization, verification } = workbench;
   const scan = lifecycle.scan;
   const codexHeading = useRef<HTMLHeadingElement>(null);
+  const scrollRef = useRef<HTMLElement>(null);
+  const [verificationVisited, setVerificationVisited] = useState(vendorTab === "verify");
   const [codexMaintOpen, setCodexMaintOpen] = useState(false);
   const [claudeMaintOpen, setClaudeMaintOpen] = useState(false);
   const [deepCleanOpenByClient, setDeepCleanOpenByClient] = useState<Partial<Record<ClientKey, boolean>>>({});
   const [downloadOpenByClient, setDownloadOpenByClient] = useState<Partial<Record<ClientKey, boolean>>>({});
+
+  useEffect(() => {
+    if (vendorTab === "verify") {
+      setVerificationVisited(true);
+    }
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [vendorTab]);
 
   const renderClientDeepCleanCard = (client: ClientKey, label: string) => {
     const open = Boolean(deepCleanOpenByClient[client]);
     return (
       <section className="card card-compact">
         <div className={`card-header ${open ? "" : "card-header-tight"}`}>
-          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <div className="row-wrap">
             <ShieldIcon size={15} />
-            <strong style={{ fontSize: 13.5 }}>{label} 深度卸载与本地清痕</strong>
-            <span className="status-badge status-ok">只读预演 · 默认保全 L4</span>
+            <strong className="section-heading-sm">{label} 卸载与残留清理</strong>
+            <span className="status-badge status-ok">先预览再执行 · 默认保留个人数据</span>
           </div>
           <button
             type="button"
@@ -101,14 +112,14 @@ export function VendorWorkspace({
               setDeepCleanOpenByClient((prev) => ({ ...prev, [client]: !open }))
             }
           >
-            {open ? "收起" : "展开清痕 / 卸载"}
+            {open ? "收起" : "展开清理与卸载"}
             <span className={`chevron-icon ${open ? "rotated" : ""}`}>
               <ChevronDownIcon size={14} />
             </span>
           </button>
         </div>
         {open && (
-          <div style={{ paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+          <div className="divider-top">
             <DeepCleanSection
               privacyMode={privacyMode}
               lifecycle={lifecycle}
@@ -131,13 +142,13 @@ export function VendorWorkspace({
     return (
       <section className="card card-compact">
         <div className={`card-header ${open ? "" : "card-header-tight"}`}>
-          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <div className="row-wrap">
             <DownloadIcon size={15} />
-            <strong style={{ fontSize: 13.5 }}>{label} 版本更新与安装包下载</strong>
+            <strong className="section-heading-sm">{label} 版本更新与安装包下载</strong>
             {upd?.status === "update-available" && upd.latestVersion && (
               <span className="status-badge status-warn">有新版本 v{upd.latestVersion}</span>
             )}
-            {!detected && <span className="status-badge status-warn">未安装 · 可通过镜像源下载</span>}
+            {!detected && <span className="status-badge status-warn">未安装 · 可从镜像源下载</span>}
           </div>
           <button
             type="button"
@@ -154,7 +165,7 @@ export function VendorWorkspace({
           </button>
         </div>
         {open && (
-          <div style={{ paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+          <div className="divider-top">
             <InstallerCatalogSection
               privacyMode={privacyMode}
               lifecycle={lifecycle}
@@ -231,6 +242,7 @@ export function VendorWorkspace({
                   key={id}
                   type="button"
                   className={`vendor-tab ${vendorTab === id ? "active" : ""}`}
+                  aria-current={vendorTab === id ? "page" : undefined}
                   onClick={() => onSelectVendorTab(id)}
                 >
                   <span className={`status-dot ${detected ? "detected" : "missing"}`} aria-hidden="true" />
@@ -243,10 +255,11 @@ export function VendorWorkspace({
 
           <span className="topbar-divider" aria-hidden="true" />
 
-          <nav className="vendor-tools-nav" aria-label="跨端工具">
+          <nav className="vendor-tools-nav" aria-label="通用工具">
             <button
               type="button"
               className={`tool-tab ${vendorTab === "verify" ? "active" : ""}`}
+              aria-current={vendorTab === "verify" ? "page" : undefined}
               onClick={() => onSelectVendorTab("verify")}
             >
               <ActivityIcon size={14} />
@@ -255,6 +268,7 @@ export function VendorWorkspace({
             <button
               type="button"
               className={`tool-tab ${vendorTab === "audit" ? "active" : ""}`}
+              aria-current={vendorTab === "audit" ? "page" : undefined}
               onClick={() => onSelectVendorTab("audit")}
             >
               <FileTextIcon size={14} />
@@ -275,8 +289,8 @@ export function VendorWorkspace({
       </header>
 
       {/* Single-Column Centered Content Canvas with 4-Tier Priority Ordering */}
-      <main className="workspace-scroll">
-        <div className="workspace-inner">
+      <main className="workspace-scroll" ref={scrollRef}>
+        <div className={`workspace-inner ${vendorTab === "audit" ? "workspace-wide" : ""}`}>
           {statusBanners}
 
           {vendorTab === "codex" && (
@@ -317,10 +331,10 @@ export function VendorWorkspace({
               {/* Tier 4: Low-Frequency Maintenance & Destructive Uninstall (Collapsed by Default) */}
               <section className="card card-compact">
                 <div className={`card-header ${codexMaintOpen ? "" : "card-header-tight"}`}>
-                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                  <div className="row-wrap">
                     <PackageIcon size={15} />
-                    <strong style={{ fontSize: 13.5 }}>便携版离线更新与分级卸载（L1–L4）</strong>
-                    <span className="status-badge status-missing">已纳管 {codexManagedCount} 份</span>
+                    <strong className="section-heading-sm">便携版离线更新与分级卸载（L1–L4）</strong>
+                    <span className="status-badge status-missing">由本工具管理 {codexManagedCount} 份</span>
                   </div>
                   <button
                     type="button"
@@ -335,9 +349,9 @@ export function VendorWorkspace({
                   </button>
                 </div>
                 {codexMaintOpen && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 16, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                  <div className="stack-lg divider-top-tight">
                     <CodexArchiveImportSection privacyMode={privacyMode} lifecycle={lifecycle} embedded={true} />
-                    <div style={{ paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+                    <div className="divider-top">
                       <ManagedUninstallSection privacyMode={privacyMode} lifecycle={lifecycle} filterAppId="codex" embedded={true} />
                     </div>
                   </div>
@@ -384,10 +398,10 @@ export function VendorWorkspace({
               {claudeManagedCount > 0 && (
                 <section className="card card-compact">
                   <div className={`card-header ${claudeMaintOpen ? "" : "card-header-tight"}`}>
-                    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <div className="row-wrap">
                       <PackageIcon size={15} />
-                      <strong style={{ fontSize: 13.5 }}>受管便携版分级卸载（L1–L4）</strong>
-                      <span className="status-badge status-ok">默认保全聊天记录</span>
+                      <strong className="section-heading-sm">便携版分级卸载（L1–L4）</strong>
+                      <span className="status-badge status-ok">默认保留聊天记录</span>
                     </div>
                     <button
                       type="button"
@@ -396,10 +410,13 @@ export function VendorWorkspace({
                       onClick={() => setClaudeMaintOpen((v) => !v)}
                     >
                       {claudeMaintOpen ? "收起" : "展开卸载"}
+                      <span className={`chevron-icon ${claudeMaintOpen ? "rotated" : ""}`}>
+                        <ChevronDownIcon size={14} />
+                      </span>
                     </button>
                   </div>
                   {claudeMaintOpen && (
-                    <div style={{ paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                    <div className="divider-top-tight">
                       <ManagedUninstallSection privacyMode={privacyMode} lifecycle={lifecycle} filterAppId="claude" embedded={true} />
                     </div>
                   )}
@@ -454,12 +471,14 @@ export function VendorWorkspace({
             </>
           )}
 
-          {vendorTab === "verify" && (
-            <VerificationPanel
-              privacyMode={privacyMode}
-              verification={verification}
-              onAuditUpdated={() => { void audit.refreshAuditLogs(); }}
-            />
+          {verificationVisited && (
+            <div hidden={vendorTab !== "verify"} style={{ display: vendorTab === "verify" ? "flex" : "none", flexDirection: "column", gap: 14 }}>
+              <VerificationPanel
+                privacyMode={privacyMode}
+                verification={verification}
+                onAuditUpdated={() => { void audit.refreshAuditLogs(); }}
+              />
+            </div>
           )}
 
           {vendorTab === "audit" && (
@@ -480,9 +499,9 @@ export function VendorWorkspace({
       {/* Slim 32px Docked Status Bar (Non-<footer> so community baseline keeps footer === null!) */}
       <div className="status-bar">
         <div className="status-bar-group">
-          <span className="telemetry-dot">● 零遥测</span>
+          <span className="telemetry-dot">● 无数据上报</span>
           <span>{scan ? `${scan.os} · ${scan.arch}` : "本地离线模式"}</span>
-          <span>· 已检测 {detectedCount}/3 端</span>
+          <span>· 已检测到 {detectedCount}/3 个应用</span>
         </div>
         <div className="status-bar-group">
           <UtilityIconBar

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { ActivityIcon, FileTextIcon, LayersIcon, PlugIcon, SparklesIcon } from "../ui/Icons";
 
 export type TabKey = "localize" | "connect" | "verify" | "audit" | "portal";
@@ -10,7 +11,7 @@ interface WorkbenchNavigationProps {
   portalLabel?: string;
 }
 
-export function WorkbenchNavigation({
+export const WorkbenchNavigation = memo(function WorkbenchNavigation({
   tab,
   setTab,
   auditCount,
@@ -22,6 +23,8 @@ export function WorkbenchNavigation({
       <button
         type="button"
         className={`tab ${tab === "localize" ? "active" : ""}`}
+        aria-current={tab === "localize" ? "page" : undefined}
+        title="应用管理（Ctrl+1）"
         onClick={() => setTab("localize")}
       >
         <span className="tab-main">
@@ -37,6 +40,8 @@ export function WorkbenchNavigation({
       <button
         type="button"
         className={`tab ${tab === "connect" ? "active" : ""}`}
+        aria-current={tab === "connect" ? "page" : undefined}
+        title="接口配置（Ctrl+2）"
         onClick={() => setTab("connect")}
       >
         <span className="tab-main">
@@ -47,6 +52,8 @@ export function WorkbenchNavigation({
       <button
         type="button"
         className={`tab ${tab === "verify" ? "active" : ""}`}
+        aria-current={tab === "verify" ? "page" : undefined}
+        title="模型核验（Ctrl+3）"
         onClick={() => setTab("verify")}
       >
         <span className="tab-main">
@@ -57,6 +64,8 @@ export function WorkbenchNavigation({
       <button
         type="button"
         className={`tab ${tab === "audit" ? "active" : ""}`}
+        aria-current={tab === "audit" ? "page" : undefined}
+        title="日志与词库（Ctrl+4）"
         onClick={() => setTab("audit")}
       >
         <span className="tab-main">
@@ -69,6 +78,8 @@ export function WorkbenchNavigation({
         <button
           type="button"
           className={`tab tab-portal ${tab === "portal" ? "active" : ""}`}
+          aria-current={tab === "portal" ? "page" : undefined}
+          title={`${portalLabel}（Ctrl+5）`}
           onClick={() => setTab("portal")}
         >
           <span className="tab-main">
@@ -79,4 +90,4 @@ export function WorkbenchNavigation({
       )}
     </nav>
   );
-}
+});

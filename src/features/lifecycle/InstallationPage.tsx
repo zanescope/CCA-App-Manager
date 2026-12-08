@@ -1,5 +1,6 @@
+import { useEffect, useId, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
-import { UninstallTier } from "../../shared/ipc";
+import { isTauriRuntime, UninstallTier } from "../../shared/ipc";
 import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { PackageIcon } from "../../ui/Icons";
@@ -63,21 +64,21 @@ export function ManagedUninstallSection({
           <div>
             <h2 className="card-title">
               <PackageIcon size={15} />
-              <span>本工具纳管的应用与安全分级卸载（L1–L4）</span>
+              <span>由本工具管理的应用与分级卸载（L1–L4）</span>
             </h2>
-            <p className="brand-sub" style={{ marginTop: 3 }}>
-              仅对由本工具安装或纳管的目录提供卸载操作，绝不擅自删除外部应用；默认仅清理应用本体（L1）与本工具备份状态（L2），完整保留你的个人配置与聊天记录（L4）。
+            <p className="brand-sub mt-xxs">
+              仅对由本工具安装或管理的目录提供卸载功能，绝不会误删其他软件；默认只移除应用本体（L1）与本工具备份记录（L2），完整保留你的个人配置与聊天记录（L4）。
             </p>
           </div>
-          <span className="status-badge status-ok">默认保全 L4 用户数据</span>
+          <span className="status-badge status-ok">默认保留 L4 个人数据</span>
         </div>
       )}
 
       {visibleInstalls.length === 0 ? (
         <p className="brand-sub">
           {filterAppId
-            ? "当前暂无此客户端的受管便携安装记录。"
-            : "当前暂无本工具纳管的安装记录。通过下方导入安装包或创建便携副本后，将自动出现在此列表中。"}
+            ? "当前没有该客户端的便携版安装记录。"
+            : "当前没有由本工具管理的安装记录。通过下方导入安装包或创建便携副本后，会自动显示在这里。"}
         </p>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -294,6 +295,8 @@ export function CodexArchiveImportSection({
   lifecycle,
   embedded = false,
 }: InstallationPageProps & { embedded?: boolean }) {
+  const uid = useId();
+  const [dragOver, setDragOver] = useState(false);
   const {
     scan,
     busyAction = false,
@@ -311,28 +314,74 @@ export function CodexArchiveImportSection({
     handleImportCodexArchive,
   } = lifecycle;
 
+  useEffect(() => {
+    if (!isTauriRuntime() || privacyMode || busyAction || !setArchivePath) {
+      setDragOver(false);
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          if (!active) return;
+          const payload = event.payload;
+          if (payload.type === "enter" || payload.type === "over") {
+            setDragOver(true);
+          } else if (payload.type === "drop") {
+            setDragOver(false);
+            const match = payload.paths.find((p) => /\.(zip|msix)$/i.test(p));
+            if (match) {
+              setArchivePath(match);
+            }
+          } else {
+            setDragOver(false);
+          }
+        }),
+      )
+      .then((dispose) => {
+        if (active) unlisten = dispose;
+        else dispose();
+      })
+      .catch(() => {
+        // Non-desktop or test environment without native webview drag-drop.
+      });
+    return () => {
+      active = false;
+      setDragOver(false);
+      unlisten?.();
+    };
+  }, [privacyMode, busyAction, setArchivePath]);
+
   const inner = (
     <>
       {!embedded && (
         <div className="card-header">
           <div>
-            <h2 className="card-title">安装或更新 Codex 便携版（支持离线导入与自动汉化交接）</h2>
-            <p className="brand-sub" style={{ marginTop: 3 }}>
-              当前系统：{scan?.os ?? "-"} / {scan?.arch ?? "-"} · 所有安装包在写入前都会校验 SHA-256 与启动完整性，采用两代目录切换保护，升级中断可自动恢复。
+            <h2 className="card-title">安装或更新 Codex 便携版（支持本地导入与自动重新汉化）</h2>
+            <p className="brand-sub mt-xxs">
+              当前系统：{scan?.os ?? "-"} / {scan?.arch ?? "-"} · 所有安装包在写入前都会校验 SHA-256 与启动完整性，采用两代目录安全切换，即使升级中途中断也可自动恢复。
             </p>
           </div>
         </div>
       )}
 
-      {privacyMode && (
-        <p className="brand-sub" style={{ marginBottom: 10 }}>
+      {privacyMode ? (
+        <p className="brand-sub mb-sm">
           隐私模式已开启：关闭隐私模式后可编辑压缩包路径与安装目录并导入。
         </p>
-      )}
+      ) : isTauriRuntime() ? (
+        <div className={`dropzone-box ${dragOver ? "active" : ""}`} role="note">
+          {dragOver
+            ? "松开鼠标即可填入本地 .zip / .msix 安装包路径"
+            : "支持直接将本地 Codex .zip / .msix 安装包拖入窗口自动填入路径，或在下方手动粘贴路径"}
+        </div>
+      ) : null}
       <div className="form-grid">
         <div className="field">
-          <label>本地 Codex 安装包路径（.zip / .msix）</label>
+          <label htmlFor={`${uid}-archive-path`}>本地 Codex 安装包路径（.zip / .msix）</label>
           <input
+            id={`${uid}-archive-path`}
             value={privacyMode ? "***" : archivePath}
             onChange={(e) => setArchivePath(e.target.value)}
             disabled={privacyMode || busyAction}
@@ -340,19 +389,21 @@ export function CodexArchiveImportSection({
           />
         </div>
         <div className="field">
-          <label>目标安装目录（留空则使用默认受管便携目录）</label>
+          <label htmlFor={`${uid}-dest-root`}>目标安装目录（留空则使用默认便携目录）</label>
           <input
+            id={`${uid}-dest-root`}
             value={privacyMode ? "***" : destRoot}
             onChange={(e) => setDestRoot(e.target.value)}
             disabled={privacyMode || busyAction}
-            placeholder="默认位于本机受管可写目录下"
+            placeholder="默认保存到本机可写便携目录"
           />
         </div>
       </div>
 
       <div className="field" style={{ marginBottom: 12 }}>
-        <label>预期 SHA-256 校验值（可选；填写后若不一致将直接拒绝导入）</label>
+        <label htmlFor={`${uid}-expected-sha`}>预期 SHA-256 校验值（可选；填写后若不一致将直接拒绝导入）</label>
         <input
+          id={`${uid}-expected-sha`}
           className="mono"
           value={expectedSha256}
           onChange={(e) => setExpectedSha256(e.target.value)}
@@ -369,7 +420,7 @@ export function CodexArchiveImportSection({
             disabled={busyAction}
             onChange={(e) => setAutoRelocalize(e.target.checked)}
           />
-          <span>安装或升级完成后自动衔接汉化（新版本不兼容时自动跳过，不破坏可用客户端）</span>
+          <span>安装或升级完成后自动重新应用中文汉化（若新版本暂不兼容则自动跳过，不影响正常使用）</span>
         </label>
         <label className="checkbox-row">
           <input
@@ -378,7 +429,7 @@ export function CodexArchiveImportSection({
             disabled={busyAction}
             onChange={(e) => setAcceptUnverifiedUpgrade(e.target.checked)}
           />
-          <span>若新版本未通过官方签名校验，确认将其登记为新的本地初始基线</span>
+          <span>若新版本未通过官方签名校验，仍将其登记为新的本地基准版本</span>
         </label>
       </div>
 
@@ -395,7 +446,7 @@ export function CodexArchiveImportSection({
         <div className="banner" data-level="info" style={{ marginTop: 12 }}>
           <strong>{maskSensitive(lastInstallResult.relocalizeDetail, privacyMode)}</strong>
           <div className="mono" style={{ marginTop: 6 }}>
-            已检测版本：{lastInstallResult.detectedVersion} ｜ 交接状态：
+            已检测版本：{lastInstallResult.detectedVersion} ｜ 汉化同步状态：
             {lastInstallResult.relocalizeStatus} ｜ 安装目录：
             {maskUrlOrPathField(lastInstallResult.installRoot, privacyMode)}
           </div>
@@ -419,13 +470,13 @@ export function InstallationPage({ privacyMode, lifecycle }: InstallationPagePro
         <summary>三大桌面客户端环境与安全边界说明</summary>
         <ul className="meta-list">
           <li>
-            • <strong>Codex Desktop</strong>：在 Windows 上优先使用受管便携目录运行，避开微软商店权限限制与自动更新覆盖问题。
+            • <strong>Codex Desktop</strong>：在 Windows 上优先使用本地便携目录运行，避开微软商店权限限制与自动更新覆盖问题。
           </li>
           <li>
-            • <strong>Claude Desktop</strong>：自动识别官方安装包与商店版目录结构，修改文件前提醒退出 Claude.exe 与 cowork-svc.exe。
+            • <strong>Claude Desktop</strong>：自动识别官方安装版与微软商店版目录结构，修改文件前会提醒退出 Claude.exe 与 cowork-svc.exe。
           </li>
           <li>
-            • <strong>Antigravity Desktop</strong>：保留外置解包文件与符号链接，不改动主程序，汉化或还原后自动清理旧缓存。
+            • <strong>Antigravity Desktop</strong>：完整保留独立资源文件与符号链接，不改动主程序，汉化或还原后自动清理旧缓存。
           </li>
         </ul>
       </details>

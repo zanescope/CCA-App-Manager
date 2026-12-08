@@ -1,27 +1,68 @@
-import { createContext, useContext, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useRef,
+  useSyncExternalStore,
+  type ButtonHTMLAttributes,
+  type ReactNode,
+} from "react";
 
-function useBusyKeys() {
-  const pending = useRef(new Set<string>());
-  const [keys, setKeys] = useState<ReadonlySet<string>>(() => new Set());
-  async function run(key: string, action: () => Promise<unknown>) {
-    if (pending.current.has(key)) return;
-    pending.current.add(key);
-    setKeys(new Set(pending.current));
-    try {
-      await action();
-    } finally {
-      pending.current.delete(key);
-      setKeys(new Set(pending.current));
-    }
-  }
-  return { keys, run };
+interface BusyStore {
+  isPending: (key: string) => boolean;
+  subscribe: (key: string, listener: () => void) => () => void;
+  run: (key: string, action: () => Promise<unknown>) => Promise<void>;
 }
 
-const BusyContext = createContext<ReturnType<typeof useBusyKeys> | null>(null);
+function createBusyStore(): BusyStore {
+  const pending = new Set<string>();
+  const listeners = new Map<string, Set<() => void>>();
+
+  function notify(key: string) {
+    const set = listeners.get(key);
+    if (!set) return;
+    for (const listener of set) listener();
+  }
+
+  return {
+    isPending(key: string) {
+      return pending.has(key);
+    },
+    subscribe(key: string, listener: () => void) {
+      let set = listeners.get(key);
+      if (!set) {
+        set = new Set();
+        listeners.set(key, set);
+      }
+      set.add(listener);
+      return () => {
+        set?.delete(listener);
+        if (set && set.size === 0) {
+          listeners.delete(key);
+        }
+      };
+    },
+    async run(key: string, action: () => Promise<unknown>) {
+      if (pending.has(key)) return;
+      pending.add(key);
+      notify(key);
+      try {
+        await action();
+      } finally {
+        pending.delete(key);
+        notify(key);
+      }
+    },
+  };
+}
+
+const BusyContext = createContext<BusyStore | null>(null);
 
 export function BusyProvider({ children }: { children: ReactNode }) {
-  const busy = useBusyKeys();
-  return <BusyContext.Provider value={busy}>{children}</BusyContext.Provider>;
+  const storeRef = useRef<BusyStore | null>(null);
+  if (!storeRef.current) {
+    storeRef.current = createBusyStore();
+  }
+  return <BusyContext.Provider value={storeRef.current}>{children}</BusyContext.Provider>;
 }
 
 type Props = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick"> & {
@@ -29,11 +70,30 @@ type Props = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick"> & {
   onAction: () => Promise<unknown>;
 };
 
-export function BusyButton({ busyKey, onAction, disabled, ...props }: Props) {
-  const local = useBusyKeys();
-  const busy = useContext(BusyContext) ?? local;
-  const pending = busy.keys.has(busyKey);
-  return <button type="button" {...props} disabled={disabled || pending} aria-busy={pending}
-    onClick={() => void busy.run(busyKey, onAction)} />;
-}
+export function BusyButton({ busyKey, onAction, disabled, children, ...props }: Props) {
+  const contextStore = useContext(BusyContext);
+  const fallbackStoreRef = useRef<BusyStore | null>(null);
+  if (!contextStore && !fallbackStoreRef.current) {
+    fallbackStoreRef.current = createBusyStore();
+  }
+  const store = contextStore ?? fallbackStoreRef.current!;
 
+  const pending = useSyncExternalStore(
+    (onStoreChange) => store.subscribe(busyKey, onStoreChange),
+    () => store.isPending(busyKey),
+    () => false,
+  );
+
+  return (
+    <button
+      type="button"
+      {...props}
+      disabled={disabled || pending}
+      aria-busy={pending}
+      onClick={() => void store.run(busyKey, onAction)}
+    >
+      {pending && <span className="btn-spinner" aria-hidden="true" />}
+      {children}
+    </button>
+  );
+}

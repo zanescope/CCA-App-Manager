@@ -393,6 +393,20 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
     : mode === "provider" ? canUseNew && hasKey && Boolean(preset || (route.baseUrl.trim() && route.model.trim()))
     : mode === "savedProvider" ? Boolean(status?.hasSavedProvider) : true;
 
+  const previewDisabledHint = pendingImport
+    ? (pendingImport.kind === "provider" && !hasKey ? "请输入 API 密钥后预览变更" : null)
+    : mode === "provider" && canUseNew
+      ? (!preset && (!route.baseUrl.trim() || !route.model.trim()) && !hasKey
+          ? "请先填写 HTTPS 接口地址、默认模型与 API 密钥"
+          : !preset && !route.baseUrl.trim()
+            ? "请先填写 HTTPS 接口地址"
+            : !preset && !route.model.trim()
+              ? "请先填写默认模型"
+              : !hasKey
+                ? "请输入 API 密钥后预览变更"
+                : null)
+      : null;
+
   const statusPillClass = pending
     ? "status-warn"
     : statusError
@@ -407,8 +421,8 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
     <>
       <div className="connection-status-strip">
         <span role="status" className={`status-badge ${statusPillClass}`}>
-          {pending ? "上次切换需要恢复" : statusError ? "无法读取槽位状态" : status?.slot ? `当前槽位 · ${slotNames[status.slot]}` :
-            status ? "当前槽位尚未识别" : "正在读取槽位…"}
+          {pending ? "上次切换需要恢复" : statusError ? "无法读取当前连接状态" : status?.slot ? `当前槽位 · ${slotNames[status.slot]}` :
+            status ? "当前槽位尚未识别" : "正在读取当前配置…"}
         </span>
         <BusyButton busyKey={`ConnectionStatus:${client}`} className="btn btn-sm" disabled={mutating} onAction={readStatus}>
           <RefreshIcon size={13} />
@@ -463,7 +477,7 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
       ) : (
         <>
           <div className="field">
-            <label htmlFor="connection-mode">目标槽位</label>
+            <label htmlFor="connection-mode">目标连接方式</label>
             <select
               id="connection-mode"
               disabled={mutating}
@@ -509,6 +523,9 @@ function ConnectionPanel({ client, flavor, privacyMode, onApplied, pendingImport
           </BusyButton>
           {phase === "preview" && !pendingImport && (
             <button type="button" className="btn" onClick={() => edit(true)}>取消预览</button>
+          )}
+          {!canPreview && phase === null && previewDisabledHint && (
+            <span className="brand-sub">{previewDisabledHint}</span>
           )}
         </div>
       )}

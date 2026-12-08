@@ -8,12 +8,14 @@ import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
 import { LocalizationPage, PackUpdaterCard } from "../features/localization/LocalizationPage";
 import { VerificationPanel } from "../features/verification/VerificationPanel";
+import { ErrorBoundary } from "../shared/ErrorBoundary";
 import { parseStatusBanner } from "../shared/errorCopy";
 import { maskSensitive } from "../shared/privacy";
 import type { PendingConnectionImport, PortalClient } from "../shared/ipc";
 import { useLayoutMode, useThemeMode } from "../ui/usePreferences";
 import { useWorkbench } from "./useWorkbench";
 import { useConnectionImport } from "./useConnectionImport";
+import { useDesktopShortcuts } from "./useDesktopShortcuts";
 import { usePrivacyMode } from "./usePrivacyMode";
 import { UtilityIconBar, WorkbenchHeader } from "./WorkbenchHeader";
 import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
@@ -55,29 +57,33 @@ function ToastNotification({
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
     >
-      <button
-        type="button"
-        className="notice-dismiss"
-        onClick={() => dismissRef.current(source, message)}
-        aria-label="关闭通知"
-      >
-        ×
-      </button>
-      <div>{maskSensitive(parsedBanner.primary, privacyMode, extraSecrets)}</div>
-      {parsedBanner.detail && (
-        <details style={{ marginTop: 6 }}>
-          <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
-          <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
-            {maskSensitive(parsedBanner.detail, privacyMode, extraSecrets)}
-          </div>
-        </details>
-      )}
+      <div className="toast-row">
+        <div className="toast-body">
+          <div>{maskSensitive(parsedBanner.primary, privacyMode, extraSecrets)}</div>
+          {parsedBanner.detail && (
+            <details style={{ marginTop: 6 }}>
+              <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
+              <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
+                {maskSensitive(parsedBanner.detail, privacyMode, extraSecrets)}
+              </div>
+            </details>
+          )}
+        </div>
+        <button
+          type="button"
+          className="notice-dismiss"
+          onClick={() => dismissRef.current(source, message)}
+          aria-label="关闭通知"
+        >
+          ×
+        </button>
+      </div>
     </div>
   );
 }
 
 export default function App() {
-  return <FlavorProvider><Workbench /></FlavorProvider>;
+  return <ErrorBoundary><FlavorProvider><Workbench /></FlavorProvider></ErrorBoundary>;
 }
 
 function accentStyle(accent?: string | null, theme: "dark" | "light" = "dark"): CSSProperties | undefined {
@@ -96,11 +102,11 @@ function accentStyle(accent?: string | null, theme: "dark" | "light" = "dark"): 
 }
 
 const PAGE_HEADINGS: Record<TabKey, [string, string]> = {
-  localize: ["应用管理", "按客户端统一管理安装更新、纯 ASAR 汉化、版本备份与深度清痕"],
-  connect: ["接口配置与槽位切换", "官方订阅与第三方 API 无损互切，凭据仅写入系统钥匙串"],
-  verify: ["模型与协议核验", "L0 接口连通性与 L1–L3 协议真伪、Token 计量与长上下文核验（不保存 API Key）"],
-  audit: ["操作日志与词库管理", "本地 SHA-256 操作留痕、脱敏诊断包与离线 / 远程词库热更新"],
-  portal: ["客户端快捷入口", "构建期授权的快捷入口、只读账户余额查看与安全切线"],
+  localize: ["应用管理", "统一管理 Codex、Claude 与 Antigravity 的安装更新、界面汉化、版本备份与残留清理"],
+  connect: ["接口配置与切换", "在官方订阅与第三方 API 之间安全切换，密钥仅保存在系统凭据库中"],
+  verify: ["模型与协议核验", "快速检查接口连通性与可用模型，按需验证协议真实性、Token 计量与长上下文（绝不保存 API Key）"],
+  audit: ["操作日志与词库管理", "查看本地操作记录与 SHA-256 校验值、导出脱敏诊断包，以及管理离线或远程中文词库"],
+  portal: ["客户端快捷入口", "管理当前发行版提供的客户端快捷入口、账户余额查看与线路切换"],
 };
 
 function Workbench() {
@@ -125,6 +131,17 @@ function Workbench() {
   const [focusCodexSetup, setFocusCodexSetup] = useState(false);
   const [verificationVisited, setVerificationVisited] = useState(false);
   const [portalEntry, setPortalEntry] = useState<{ id: string; client: PortalClient } | null>(null);
+  const scrollRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [tab]);
+
+  const handleFocusCodexHandled = useCallback(() => {
+    setFocusCodexSetup(false);
+  }, []);
 
   const openConnections = useCallback((request?: PendingConnectionImport) => {
     setPortalEntry(null);
@@ -147,7 +164,7 @@ function Workbench() {
 
   const connectionImport = useConnectionImport(openConnections, flavor || flavorFailed ? openPortal : null);
 
-  function navigate(next: TabKey, focusCodex = false) {
+  const navigate = useCallback((next: TabKey, focusCodex = false) => {
     if (connectionImport.pending && (next !== "connect" || connectionImport.pending.kind === "portalStatus")) {
       connectionImport.dismiss(connectionImport.pending.id);
     }
@@ -155,9 +172,9 @@ function Workbench() {
     if (next === "verify") setVerificationVisited(true);
     setFocusCodexSetup(focusCodex);
     setTab(next);
-  }
+  }, [connectionImport]);
 
-  function navigateVendor(next: VendorTabKey) {
+  const navigateVendor = useCallback((next: VendorTabKey) => {
     if (connectionImport.pending) {
       const targetTabForImport: VendorTabKey =
         connectionImport.pending.client === "claude-code" || connectionImport.pending.client === "claude-desktop"
@@ -169,13 +186,26 @@ function Workbench() {
     }
     if (next !== "codex" && next !== "claude") setPortalEntry(null);
     setVendorTab(next);
-  }
+  }, [connectionImport]);
 
   const privacy = usePrivacyMode();
   const privacyMode = privacy.hidden;
   const workbench = useWorkbench(privacyMode);
   const { notifications, dismissNotice, audit, lifecycle, localization, verification } = workbench;
   const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
+
+  const handleRescan = useCallback(() => lifecycle.refreshAll(true), [lifecycle]);
+  const handleOpenAudit = useCallback(() => navigate("audit"), [navigate]);
+  const handleSelectSidebarTab = useCallback((next: TabKey) => navigate(next), [navigate]);
+
+  useDesktopShortcuts({
+    layout,
+    hasPortal: portalClients.length > 0,
+    onSelectTab: handleSelectSidebarTab,
+    onSelectVendorTab: navigateVendor,
+    onTogglePrivacy: privacy.onClick,
+    privacyDisabled: privacy.disabled,
+  });
 
   const detectedCount = [
     lifecycle.scan?.codex.detected,
@@ -200,8 +230,23 @@ function Workbench() {
     </>
   );
 
-  const floatingToasts = notifications.length > 0 && (
-    <div className="toast-stack" aria-label="系统通知">
+  const floatingToasts = (
+    <div className="toast-stack" aria-label="系统通知" aria-live="polite">
+      {notifications.length > 2 && (
+        <div className="toast-clear-row">
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              for (const item of notifications) {
+                dismissNotice(item.source, item.message);
+              }
+            }}
+          >
+            清除全部通知（{notifications.length}）
+          </button>
+        </div>
+      )}
       {notifications.map(({ source, message, level }) => (
         <ToastNotification
           key={`${source}:${message}`}
@@ -221,7 +266,7 @@ function Workbench() {
   const badgeText = branding?.badgeText ?? "AGPL-3.0-only · 开源可审计";
   const appSubtitle =
     branding?.subtitle ??
-    "Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无遥测上报，所有文件改动均留存 SHA-256 记录）";
+    "Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无数据上报，每次文件改动均保留 SHA-256 记录）";
   const monogram = appName.slice(0, 2).toUpperCase();
   const [pageTitle, pageSubtitle] = tab === "portal" && portal?.displayName
     ? [portal.displayName, PAGE_HEADINGS.portal[1]]
@@ -276,7 +321,7 @@ function Workbench() {
 
               <WorkbenchNavigation
                 tab={tab}
-                setTab={navigate}
+                setTab={handleSelectSidebarTab}
                 auditCount={audit.auditLogs.length}
                 updateCount={lifecycle.clientUpdates?.availableCount ?? 0}
                 portalLabel={portalClients.length ? portal?.displayName : undefined}
@@ -293,7 +338,7 @@ function Workbench() {
               />
               <div className="sidebar-meta">
                 <span>{lifecycle.scan ? `${lifecycle.scan.os} · ${lifecycle.scan.arch}` : "本地离线"}</span>
-                <span className="telemetry-dot">● 零遥测 · {detectedCount}/3</span>
+                <span className="telemetry-dot">● 无数据上报 · {detectedCount}/3</span>
               </div>
               {branding && <WorkbenchFooter branding={branding} />}
             </div>
@@ -304,13 +349,13 @@ function Workbench() {
             <WorkbenchHeader
               privacy={privacy}
               scanning={lifecycle.scanning}
-              onRescan={() => lifecycle.refreshAll(true)}
+              onRescan={handleRescan}
               pageTitle={pageTitle}
               pageSubtitle={pageSubtitle}
             />
 
-            <main className="workspace-scroll">
-              <div className="workspace-inner">
+            <main className="workspace-scroll" ref={scrollRef}>
+              <div className={`workspace-inner ${tab === "audit" ? "workspace-wide" : ""}`}>
                 {statusBanners}
 
                 {tab === "localize" && (
@@ -320,6 +365,8 @@ function Workbench() {
                     actions={localization}
                     lifecycle={lifecycle}
                     focusCodex={focusCodexSetup}
+                    onFocusCodexHandled={handleFocusCodexHandled}
+                    onOpenAudit={handleOpenAudit}
                     handleCodexPortableClone={lifecycle.handleCodexPortableClone}
                     handleClaudePortableClone={lifecycle.handleClaudePortableClone}
                   />

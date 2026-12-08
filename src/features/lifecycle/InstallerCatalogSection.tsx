@@ -195,7 +195,7 @@ export function InstallerCatalogSection({
             </select>
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn"
               disabled={privacyMode || busyAction}
               onClick={() => {
                 setAddingCustom((prev) => !prev);
@@ -281,12 +281,12 @@ export function InstallerCatalogSection({
 
           {customMode === "custom-manifest" && (
             <label className="field">
-              清单 SHA-256 钉扎摘要（可选，64 位十六进制；填写后严格防止清单被镜像站篡改）
+              清单预期 SHA-256 校验值（可选，64 位十六进制；填写后可防止清单被镜像站篡改）
               <input
                 className="mono"
                 value={customSha}
                 onChange={(e) => { setCustomSha(e.target.value); setCustomError(null); }}
-                placeholder="可留空；下载安装包时仍强制校验体积与 SHA-256"
+                placeholder="可留空；下载安装包时仍会校验文件大小与 SHA-256"
               />
             </label>
           )}
@@ -337,7 +337,7 @@ export function InstallerCatalogSection({
             </select>
             {fetchedCatalog && (
               <span className={`status-badge ${fetchedCatalog.pinned ? "status-ok" : "status-missing"}`}>
-                {fetchedCatalog.pinned ? "清单 SHA-256 已钉扎" : "未钉扎清单 · 仍校验包 SHA-256"}
+                {fetchedCatalog.pinned ? "清单已校验 SHA-256" : "未固定清单校验值 · 仍校验安装包 SHA-256"}
               </span>
             )}
             {fetchedCatalog && selectedPlatform === detectedPlatform && (clientUpdates?.availableCount ?? 0) > 0 && (
@@ -374,7 +374,7 @@ export function InstallerCatalogSection({
             )}
             <BusyButton
               busyKey="catalog:Fetch"
-              className="btn btn-primary btn-sm"
+              className={fetchedCatalog ? "btn btn-sm" : "btn btn-primary btn-sm"}
               disabled={privacyMode || busyAction || !activeSource || !handleFetchCatalogManifest}
               onAction={async () => {
                 if (!activeSource || !handleFetchCatalogManifest) return;
@@ -403,8 +403,26 @@ export function InstallerCatalogSection({
         )}
 
         {!fetchedCatalog ? (
-          <div className="note-box" style={{ marginTop: 0 }}>
-            默认不发起任何后台联网。请选择适合当前网络的下载源后点击「检测并拉取安装包列表」，即可断点续传下载 Codex、Claude 与 Antigravity 对应平台的安装包（全部强制校验 SHA-256）。
+          <div className="empty-state-box">
+            <p>
+              本工具不会在后台自动联网。选择适合当前网络的下载源后点击下方按钮，即可获取各平台安装包列表并支持断点续传下载（所有文件均严格校验 SHA-256）。
+            </p>
+            <BusyButton
+              busyKey="catalog:Fetch"
+              className="btn btn-primary btn-sm"
+              disabled={privacyMode || busyAction || !activeSource || !handleFetchCatalogManifest}
+              onAction={async () => {
+                if (!activeSource || !handleFetchCatalogManifest) return;
+                await handleFetchCatalogManifest(activeSource.manifestUrl, {
+                  expectedManifestSha256: activeSource.expectedManifestSha256 ?? null,
+                  mirrorPrefix: activeSource.mirrorPrefix ?? null,
+                  sourceLabel: activeSource.label,
+                });
+              }}
+            >
+              <DownloadIcon size={13} />
+              立即拉取安装包列表
+            </BusyButton>
           </div>
         ) : visibleApps.length === 0 ? (
           <div className="note-box" style={{ marginTop: 0 }}>
@@ -564,29 +582,29 @@ export function InstallerCatalogSection({
                   </div>
 
                   {activeSource?.mirrorPrefix && chosenSourceUrl && !isGitHubHostedUrl(chosenSourceUrl) && (
-                    <div className="brand-sub" style={{ color: "var(--warn-text)", fontSize: 11.5 }}>
-                      提示：当前节点非 GitHub 域名，部分公共 GitHub 代理可能拒接；建议切换 GitHub 镜像节点或改用独立镜像站。
+                    <div className="brand-sub text-warn" style={{ fontSize: 11.5 }}>
+                      提示：当前节点非 GitHub 域名，部分公共 GitHub 加速代理可能不支持转发；建议改选 GitHub 节点或使用独立镜像站。
                     </div>
                   )}
 
                   {downloaded && (
                     <div className="catalog-download-result" role="status">
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <strong style={{ color: "var(--ok-text)" }}>SHA-256 校验通过</strong>
+                      <div className="flex-1-min">
+                        <strong className="text-ok">SHA-256 校验通过</strong>
                         <span className="mono" style={{ marginLeft: 8 }}>
                           {privacyMode ? "文件名已隐藏" : downloaded.fileName}
                         </span>
-                        <div className="brand-sub" style={{ marginTop: 2 }}>
+                        <div className="brand-sub mt-xxs">
                           {!hostMatches
-                            ? "该安装包属于其他操作系统，可点击「打开所在目录」拷贝至目标设备安装。"
+                            ? "该安装包属于其他操作系统，可点击「打开所在目录」复制到目标设备安装。"
                             : isCodexPortableCandidate
-                              ? "可直接一键解压至受管便携目录并自动汉化（避开商店权限限制），也可选择系统安装。"
+                              ? "可直接一键解压到本地便携目录并自动汉化（避开微软商店权限限制），也可以运行系统安装程序。"
                               : canLaunchDirectly
-                                ? "可直接在此运行已校验的官方安装程序，安装结束后将自动重新扫描本机以便一键汉化。"
-                                : "完成安装后点击右上角「重新扫描本机」即可识别并汉化。"}
+                                ? "可直接运行已校验的官方安装程序，安装完成后将自动重新扫描本机以便一键汉化。"
+                                : "完成安装后点击顶部「重新扫描本机」即可识别并汉化。"}
                         </div>
                       </div>
-                      <div className="card-actions" style={{ marginTop: 0 }}>
+                      <div className="card-actions mt-0">
                         {isCodexPortableCandidate && (
                           <BusyButton
                             busyKey={`catalog:InstallCodex:${itemKey}`}

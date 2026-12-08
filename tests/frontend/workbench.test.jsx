@@ -643,3 +643,132 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
   }
 });
 
+test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-ARIA + keyboard, Verification labels bind and Scheme V preserves verifier state, BusyButton renders spinner", async () => {
+  const { default: App } = await import("../../src/app/App");
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getPrivacyMode.mockResolvedValue(false);
+  ipc.setPrivacyMode.mockResolvedValue();
+  ipc.getBuildFlavor.mockResolvedValue({
+    flavorId: "fixture",
+    allowCustomEndpoints: true,
+    presets: [],
+    clientPortal: {
+      displayName: "快捷入口",
+      codexInProcessSidebar: true,
+      statusEnabled: false,
+      clients: { codex: true, claude: false, antigravity: false },
+      actions: [{ id: "switch_official", label: "切回官方", kind: "manager_deep_link" }],
+    },
+  });
+  ipc.scanAllApps.mockResolvedValue({
+    os: "windows",
+    arch: "x86_64",
+    codex: { detected: true, installKind: "portable", installRoot: "C:/Apps/Codex", asarPath: "C:/Apps/Codex/app.asar", cliDetected: true, hasBackup: true, notes: [] },
+    claude: { detected: true, installKind: "windows-user", installRoot: "C:/Apps/Claude", appAsarPath: "C:/Apps/Claude/app.asar", cliDetected: true, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+    antigravity: { detected: false, notes: [] },
+  });
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({ status: "healthy", issueCount: 0, pendingTransactionCount: 0, issues: [], pendingTransactions: [] });
+  ipc.getAuditLogs.mockResolvedValue([]);
+  ipc.getConnectionStatus.mockResolvedValue({ slot: "Official", hasSavedProvider: false, recoveryPending: false });
+  ipc.listenOperationProgress.mockResolvedValue(() => {});
+  ipc.getOperationSnapshot.mockResolvedValue({ busy: false, phase: "idle", activeCount: 0 });
+  ipc.listenConnectionImport.mockResolvedValue(() => {});
+  ipc.getPendingConnectionImport.mockResolvedValue(null);
+  ipc.listenQuitBlocked.mockResolvedValue(() => {});
+
+  try {
+    await act(async () => root.render(<BusyProvider><App /></BusyProvider>));
+
+    // Active sidebar tab sets aria-current="page"
+    const localizeNav = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("应用管理"));
+    expect(localizeNav.getAttribute("aria-current")).toBe("page");
+
+    // Navigate to Portal -> click "前往设置 Codex 原侧栏" (triggers focusCodex)
+    const portalNav = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("快捷入口"));
+    await act(async () => portalNav.click());
+    const goSetup = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("前往设置 Codex 原侧栏"));
+    expect(goSetup).toBeTruthy();
+    await act(async () => goSetup.click());
+
+    // After one-shot focusCodex, user MUST still be able to switch client and sub-tabs!
+    const installSubTab = container.querySelector('[data-app-subtab="install"]');
+    await act(async () => installSubTab.click());
+    expect(installSubTab.getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector('[role="tabpanel"]')).toBeTruthy();
+
+    const claudeCard = container.querySelector('[data-client-switch="claude"]');
+    await act(async () => claudeCard.click());
+    expect(claudeCard.getAttribute("aria-selected")).toBe("true");
+    expect(container.textContent).toContain("Claude Desktop / Code");
+
+    // Keyboard ArrowRight on client switcher moves focus to Antigravity
+    const clientTabList = container.querySelector('[aria-label="选择客户端工作区"]');
+    await act(async () => {
+      clientTabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(container.querySelector('[data-client-switch="antigravity"]').getAttribute("aria-selected")).toBe("true");
+
+    // Switch to Vendor Topbar layout -> open Model Verification -> verify bound labels & state persistence across tab switch
+    const toVendor = container.querySelector('[aria-label="切换为顶栏布局"]');
+    await act(async () => toVendor.click());
+    const verifyTool = [...container.querySelectorAll(".tool-tab")].find((b) => b.textContent.includes("模型核验"));
+    await act(async () => verifyTool.click());
+    expect(verifyTool.getAttribute("aria-current")).toBe("page");
+
+    const protocolLabel = [...container.querySelectorAll("label")].find((l) => l.textContent.trim() === "协议类型");
+    expect(protocolLabel?.getAttribute("for")).toBeTruthy();
+    expect(container.querySelector(`#${CSS.escape(protocolLabel.getAttribute("for"))}`)?.tagName).toBe("SELECT");
+
+    const modelInput = container.querySelector('input[placeholder*="gpt-5"]');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(modelInput, "persisted-model-id");
+      modelInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    // Switch away to Codex and back to Verify in Scheme V -> model input stays preserved!
+    const codexVendorTab = [...container.querySelectorAll(".vendor-tab")].find((b) => b.textContent.includes("Codex"));
+    await act(async () => codexVendorTab.click());
+    await act(async () => verifyTool.click());
+    expect(container.querySelector('input[placeholder*="gpt-5"]').value).toBe("persisted-model-id");
+
+    // Desktop shortcuts: Ctrl+5 switches to Audit in Vendor layout, ignored when focused inside an input, Ctrl+Shift+P toggles privacy
+    const activeInput = container.querySelector('input[placeholder*="gpt-5"]');
+    await act(async () => {
+      activeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "5", ctrlKey: true, bubbles: true }));
+    });
+    expect(verifyTool.getAttribute("aria-current")).toBe("page");
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "5", ctrlKey: true, bubbles: true }));
+    });
+    expect(container.textContent).toContain("本地操作审计日志");
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "P", ctrlKey: true, shiftKey: true, bubbles: true }));
+    });
+    expect(ipc.setPrivacyMode).toHaveBeenCalledWith(true);
+
+    // BusyButton renders visual spinner while pending without altering label text
+    const pendingTask = Promise.withResolvers();
+    await act(async () => root.render(
+      <BusyProvider>
+        <BusyButton busyKey="spinner-check" className="btn" onAction={() => pendingTask.promise}>执行测试</BusyButton>
+      </BusyProvider>,
+    ));
+    const btn = container.querySelector("button");
+    expect(btn.querySelector(".btn-spinner")).toBeNull();
+    await act(async () => btn.click());
+    expect(btn.disabled).toBe(true);
+    expect(btn.getAttribute("aria-busy")).toBe("true");
+    expect(btn.querySelector(".btn-spinner")).toBeTruthy();
+    expect(btn.textContent).toBe("执行测试");
+    await act(async () => pendingTask.resolve());
+    expect(btn.querySelector(".btn-spinner")).toBeNull();
+  } finally {
+    window.localStorage.removeItem("cca.ui.layout");
+    window.localStorage.removeItem("cca.ui.theme");
+    document.documentElement.dataset.theme = "dark";
+  }
+});
+

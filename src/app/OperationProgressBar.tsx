@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { BusyButton } from "../shared/BusyButton";
 import { cancelOperation, type CancelOutcome, type OperationPhase } from "../shared/ipc";
 import { useOperationReattach } from "./useOperationReattach";
@@ -10,18 +10,18 @@ const kinds: Record<string, string> = {
   "verify-evidence": "深度核验",
   "codex-archive-install": "安装便携包",
   "managed-uninstall": "卸载",
-  "codex-portable-clone": "准备 Codex 便携副本",
-  "claude-portable-clone": "准备 Claude 便携副本",
+  "codex-portable-clone": "创建 Codex 便携副本",
+  "claude-portable-clone": "创建 Claude 便携副本",
   "codex-sidebar-install": "安装账户侧栏",
   "codex-sidebar-remove": "移除账户侧栏",
-  "codex-native-mcp-install": "部署 Codex 原生 MCP 侧栏",
+  "codex-native-mcp-install": "安装 Codex 原生侧栏插件",
   "claude-portal-install": "安装 Claude 进程内入口",
   "claude-portal-remove": "移除 Claude 进程内入口",
-  "antigravity-portal-install": "安装 Antigravity 进程内底栏",
-  "antigravity-portal-remove": "移除 Antigravity 进程内底栏",
-  "claude-statusline-install": "配置 Claude Code 状态栏",
+  "antigravity-portal-install": "安装 Antigravity 应用内底栏",
+  "antigravity-portal-remove": "移除 Antigravity 应用内底栏",
+  "claude-statusline-install": "启用 Claude Code 状态栏",
   "claude-statusline-remove": "移除 Claude Code 状态栏",
-  "i18n-pack-sync": "同步远程词库",
+  "i18n-pack-sync": "同步远程中文词库",
   "i18n-pack-clear": "恢复内置离线词库",
 };
 const phases: Record<OperationPhase, string> = {
@@ -29,7 +29,13 @@ const phases: Record<OperationPhase, string> = {
   applying: "应用更改中", committing: "提交中", finishing: "收尾中",
 };
 
-export function OperationProgressBar() {
+function formatTransferBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export const OperationProgressBar = memo(function OperationProgressBar() {
   const { snapshot, refresh } = useOperationReattach();
   const [cancelResult, setCancelResult] = useState<{ id: string; outcome: CancelOutcome | "failed" } | null>(null);
   if (!snapshot?.busy) return null;
@@ -54,12 +60,18 @@ export function OperationProgressBar() {
   }
   return (
     <section className="banner" aria-label="操作进度">
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-        <div role="status" style={{ fontWeight: 600 }}>
-          {label} · {phases[progress?.phase ?? snapshot.phase]} {percent != null && `${percent}%`}
+      <div className="row-between">
+        <div role="status" className="extension-title">
+          {label} · {phases[progress?.phase ?? snapshot.phase]}
+          {percent != null && ` ${percent}%`}
+          {total != null && total > 0 && completed != null && (
+            <span className="mono text-muted" style={{ marginLeft: 8, fontWeight: 400 }}>
+              ({formatTransferBytes(completed)} / {formatTransferBytes(total)})
+            </span>
+          )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <progress aria-label={label} value={percent} max={100} />
+        <div className="row-wrap">
+          <progress className="op-progress" aria-label={label} value={percent} max={100} />
           {progress?.cancellable && id && (
             <BusyButton
               busyKey={`cancel:${id}`}
@@ -72,9 +84,9 @@ export function OperationProgressBar() {
           )}
         </div>
       </div>
-      {outcome === "failed" && <div style={{ marginTop: 6 }}>取消请求未送达，请重试。</div>}
-      {outcome === "past-boundary" && <div style={{ marginTop: 6 }}>操作已越过可取消阶段。</div>}
-      {outcome === "not-active" && <div style={{ marginTop: 6 }}>此操作已结束。</div>}
+      {outcome === "failed" && <div className="mt-xs">取消请求未能送达，请重试。</div>}
+      {outcome === "past-boundary" && <div className="mt-xs">当前操作已越过可取消阶段，请等待完成。</div>}
+      {outcome === "not-active" && <div className="mt-xs">此操作已结束。</div>}
     </section>
   );
-}
+});

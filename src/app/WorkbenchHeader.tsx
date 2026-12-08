@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useFlavor } from "./FlavorContext";
 import { BusyButton } from "../shared/BusyButton";
 import { openRepositoryUrl, REPOSITORY_URL } from "../shared/ipc";
@@ -36,7 +37,7 @@ export function PrivacyToggleButton({ privacy }: { privacy: PrivacyControl }) {
       className={`btn btn-privacy ${privacy.hidden ? "btn-privacy-on" : ""}`}
       disabled={privacy.disabled}
       aria-pressed={privacy.hidden}
-      title={privacy.label}
+      title={`${privacy.label}（快捷键 Ctrl+Shift+P）`}
       onClick={privacy.onClick}
     >
       {privacy.hidden ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
@@ -103,11 +104,11 @@ export function GlobalToolbarActions({
     <div className="topbar-actions">
       <PrivacyToggleButton privacy={privacy} />
       <BusyButton
-        className={`btn btn-primary ${compactScan ? "btn-scan-compact" : "btn-scan"}`}
+        className={`btn ${compactScan ? "btn-scan-compact" : "btn-scan"}`}
         busyKey="manual-scan"
         onAction={onRescan}
         disabled={scanning}
-        title="重新扫描本机三端安装与配置状态"
+        title="重新扫描本机各客户端的安装与配置状态"
       >
         <RefreshIcon size={14} />
         {scanning ? (compactScan ? "扫描中…" : "正在扫描…") : compactScan ? "扫描" : "重新扫描本机"}
@@ -116,7 +117,7 @@ export function GlobalToolbarActions({
   );
 }
 
-export function WorkbenchHeader({
+export const WorkbenchHeader = memo(function WorkbenchHeader({
   privacy,
   scanning,
   onRescan,
@@ -139,11 +140,11 @@ export function WorkbenchHeader({
             <span className="license-pill">{branding?.badgeText ?? "AGPL-3.0-only · 开源可审计"}</span>
           </h1>
           <p className="brand-sub">
-            {branding?.subtitle ?? "Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无遥测上报，所有文件改动均留存 SHA-256 记录）"}
+            {branding?.subtitle ?? "Codex、Claude 与 Antigravity 桌面端统一管理工具：支持安装、汉化、接口配置与模型核验（无数据上报，每次文件改动均保留 SHA-256 记录）"}
           </p>
         </div>
       )}
       <GlobalToolbarActions privacy={privacy} scanning={scanning} onRescan={onRescan} />
     </header>
   );
-}
+});

@@ -1,26 +1,162 @@
-:root {
-  color-scheme: dark;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-  color: #eef3fa;
-  background: #0f141c;
+@import "../ui/tokens.css";
+
+* {
+  box-sizing: border-box;
 }
-* { box-sizing: border-box; }
-body { margin: 0; font-size: 14px; line-height: 1.55; }
-main { max-width: 44rem; padding: clamp(1rem, 5vw, 2rem); margin: auto; }
-header { margin-bottom: 1.2rem; }
-header p, .brand-sub { color: #afbdd0; }
-h1, h2, p { margin: 0 0 .6rem; }
-h1 { font-size: 1.65rem; }
-h2 { font-size: 1.3rem; }
-.panel { background: #171f2b; border: 1px solid #344155; border-radius: .75rem; padding: 1rem; overflow-wrap: anywhere; }
-.buttons, nav { display: flex; flex-wrap: wrap; gap: .55rem; margin-top: 1rem; }
-button { font: inherit; background: #243044; color: inherit; border: 1px solid #53657c; padding: .45rem .85rem; border-radius: .4rem; cursor: pointer; }
-button:hover:enabled { background: #31435c; }
-button.primary { color: #221800; background: #f6b14b; border-color: #f6b14b; font-weight: 650; }
-button.primary:hover:enabled { background: #ffd192; }
-button:disabled { opacity: .6; cursor: default; }
-button:focus-visible { outline: 2px solid #99c9ff; outline-offset: 3px; }
-table { width: 100%; border-collapse: collapse; margin-block: .7rem; }
-th, td { padding: .35rem; border-bottom: 1px solid #344155; text-align: left; }
-.mono { font-family: ui-monospace, Consolas, monospace; }
-[role="alert"] { color: #ffd298; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+main {
+  max-width: 46rem;
+  padding: clamp(1rem, 4vw, 1.75rem);
+  margin: 0 auto;
+}
+
+header {
+  margin-bottom: 1rem;
+}
+
+header p,
+.brand-sub {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+h1,
+h2,
+p {
+  margin: 0 0 0.55rem;
+}
+
+h1 {
+  font-size: 1.45rem;
+  font-weight: 700;
+}
+
+h2 {
+  font-size: 1.15rem;
+  font-weight: 700;
+}
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem 1.1rem;
+  box-shadow: var(--shadow-sm);
+  overflow-wrap: anywhere;
+}
+
+.buttons,
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.9rem;
+}
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+button:hover:enabled {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+}
+
+button.primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+
+button.primary:hover:enabled {
+  background: var(--accent);
+  filter: brightness(1.07);
+  border-color: transparent;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  margin-block: 0.65rem;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+thead tr {
+  background: var(--surface-alt);
+}
+
+th,
+td {
+  padding: 0.45rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+tr:last-child td {
+  border-bottom: 0;
+}
+
+th {
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+[role="alert"] {
+  color: var(--warn-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

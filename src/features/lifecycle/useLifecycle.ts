@@ -361,7 +361,7 @@ export function useLifecycle({
         );
       } else {
         setStatusMessage(
-          `已拉取软件清单${srcTag}（共 ${manifest.apps.length} 项，${manifest.pinned ? "已通过 SHA-256 钉扎校验" : "下载安装包时仍强制校验 SHA-256"}）。`,
+          `已获取软件清单${srcTag}（共 ${manifest.apps.length} 项，${manifest.pinned ? "清单已通过 SHA-256 校验" : "下载安装包时仍会校验 SHA-256"}）。`,
         );
       }
       await refreshAuditLogs(() => true);
@@ -666,11 +666,11 @@ export function useLifecycle({
       );
       setLastDeepCleanReport(report);
       commitDeepCleanState(clearDeepCleanPreview(deepCleanStateRef.current));
-      const modeName = report.mode === "uninstall-and-clean" ? "卸载与深度清痕" : "深度清痕/瘦身";
+      const modeName = report.mode === "uninstall-and-clean" ? "卸载与残留清理" : "残留清理";
       const failNote =
-        report.failedItems.length > 0 ? `，${report.failedItems.length} 项未完成请查看明细` : "";
+        report.failedItems.length > 0 ? `，另有 ${report.failedItems.length} 项未完成，请查看明细` : "";
       setStatusMessage(
-        `${modeName}已完成：清理 ${report.removedItems.length} 项、唤起卸载 ${report.launchedUninstallers.length} 项，保全 ${report.preservedL4Count} 项 L4 个人数据${failNote}。`,
+        `${modeName}已完成：共清理 ${report.removedItems.length} 项、调用系统卸载 ${report.launchedUninstallers.length} 项，保留 ${report.preservedL4Count} 项个人数据${failNote}。`,
       );
       await refreshAll(true);
     } catch (err) {
