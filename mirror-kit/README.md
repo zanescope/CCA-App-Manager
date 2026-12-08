@@ -51,9 +51,10 @@ flowchart LR
    - 拉取官方包并计算精确体积与 SHA-256；
    - 发布原样安装包到 **GitHub Releases**；
    - 生成并提交 `catalog/catalog.json`、`catalog/SHA256SUMS.txt` 与 `catalog/catalog.sha256`。
-5. 在 `CCA-App-Manager` 中点击「**添加自定义源 → 独立镜像站 / 清单**」，填入：
-   `https://raw.githubusercontent.com/<your-org>/cca-app-mirror/main/catalog/catalog.json`
-   若网络无法直连 GitHub，社区用户可切换「**GitHub 代理前缀**」（如自建反代或第三方代理）直接加速该搬运仓的 `catalog.json` 与 Releases 安装包。
+5. 在 `CCA-App-Manager` 中默认已内置：
+   - **GitHub 官方源**（`https://raw.githubusercontent.com/<owner>/cca-app-mirror/main/catalog/catalog.json`）
+   - **GitHub 镜像 · `gh-proxy.com`** 与 **GitHub 镜像 · `ghfast.top`**（第三方 GitHub 代理前缀，国内用户无需手动填代理地址即可下拉切换；下载后强制校验精确体积与 SHA-256，失败绝不静默切换）
+   - 如需接入 **GitCode 国内源**（适合 `CCA-App-Manager` 本体或中小体积安装包；注意 Codex Windows MSIX 约 694 MB，可能超出 GitCode 单附件上限，超大包推荐走 GitHub 镜像代理或下方轨道 2 R2/OSS/COS），`build-catalog.mjs` 的 `gitcodeRepo` 参数会自动生成 `api.gitcode.com` 附件下载链接并把 `api.gitcode.com` / `gitcode.com` / `file-cdn.gitcode.com` 加入 `allowedRedirectHosts`。
 
 ---
 

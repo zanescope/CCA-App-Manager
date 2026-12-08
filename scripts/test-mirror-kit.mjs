@@ -412,11 +412,12 @@ test("End-to-end probe -> dedupe -> catalog build -> S3 upload with SHA-256 skip
     assert.equal(second.changed.length, 0);
     assert.equal(second.unchanged.length, 3);
 
-    // Build canonical dual-track catalog.json
+    // Build canonical dual-track catalog.json (including optional GitCode domestic mirror host allowlist)
     const built = buildCatalogArtifacts({
       entries: Object.values(first.state.entries),
       workerBaseUrl: "https://dl.example.invalid",
       githubRepo: "example-org/cca-app-mirror",
+      gitcodeRepo: "example-org/cca-app-mirror",
       cnS3Endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
       cnS3Bucket: "cca-cn-bucket",
       cnS3AddressingStyle: "virtual-host",
@@ -424,16 +425,20 @@ test("End-to-end probe -> dedupe -> catalog build -> S3 upload with SHA-256 skip
     assert.equal(built.manifest.schemaVersion, 1);
     assert.equal(built.manifest.apps.length, 3);
     assert.deepEqual(built.manifest.allowedRedirectHosts, [
+      "api.gitcode.com",
       "cca-cn-bucket.oss-cn-hangzhou.aliyuncs.com",
+      "file-cdn.gitcode.com",
+      "gitcode.com",
       "objects.githubusercontent.com",
       "release-assets.githubusercontent.com",
     ]);
     assert.match(built.catalogSha256, /^[0-9a-f]{64}$/);
     for (const app of built.manifest.apps) {
-      assert.equal(app.sources.length, 2);
+      assert.equal(app.sources.length, 3);
       assert.equal(app.sources[0].regionHint, "cn");
       assert.equal(app.sources[0].url.startsWith("https://dl.example.invalid/dl/"), true);
-      assert.equal(app.sources[1].url.startsWith("https://github.com/example-org/cca-app-mirror/releases/download/"), true);
+      assert.equal(app.sources[1].url.startsWith("https://api.gitcode.com/api/v5/repos/example-org/cca-app-mirror/releases/"), true);
+      assert.equal(app.sources[2].url.startsWith("https://github.com/example-org/cca-app-mirror/releases/download/"), true);
     }
 
     // S3 uploader uploads once, then skips identical immutable object via HEAD x-amz-meta-sha256

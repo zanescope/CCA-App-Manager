@@ -26,6 +26,7 @@ function parseCliArgs(argv) {
     outDir: "dist",
     workerBaseUrl: process.env.MIRROR_WORKER_BASE_URL || "",
     githubRepo: process.env.MIRROR_GITHUB_REPO || process.env.GITHUB_REPOSITORY || "",
+    gitcodeRepo: process.env.MIRROR_GITCODE_REPO || "",
     cnS3Endpoint: process.env.CN_S3_ENDPOINT || "",
     cnS3Bucket: process.env.CN_S3_BUCKET || "",
     cnS3AddressingStyle: process.env.CN_S3_ADDRESSING_STYLE || "virtual-host",
@@ -37,6 +38,7 @@ function parseCliArgs(argv) {
     else if (token === "--out-dir") args.outDir = argv[++i];
     else if (token === "--worker-base-url") args.workerBaseUrl = argv[++i];
     else if (token === "--github-repo") args.githubRepo = argv[++i];
+    else if (token === "--gitcode-repo") args.gitcodeRepo = argv[++i];
     else if (token === "--cn-s3-endpoint") args.cnS3Endpoint = argv[++i];
     else if (token === "--cn-s3-bucket") args.cnS3Bucket = argv[++i];
     else if (token === "--cn-s3-addressing-style") args.cnS3AddressingStyle = argv[++i];
@@ -57,6 +59,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     entries,
     workerBaseUrl: args.workerBaseUrl,
     githubRepo: args.githubRepo,
+    gitcodeRepo: args.gitcodeRepo,
     includeOfficialFallback: args.includeOfficialFallback,
     cnS3Endpoint: args.cnS3Endpoint,
     cnS3Bucket: args.cnS3Bucket,

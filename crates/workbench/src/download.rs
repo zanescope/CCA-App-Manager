@@ -104,11 +104,12 @@ fn validate_mirror_prefix(raw: &str) -> Result<String, WorkbenchError> {
         .map_err(|msg| WorkbenchError::precondition(format!("镜像代理前缀不受允许：{msg}")))?;
     if !parsed.username().is_empty()
         || parsed.password().is_some()
+        || parsed.port().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
         return Err(WorkbenchError::precondition(
-            "镜像代理前缀不能包含凭据、查询参数或锚点。",
+            "镜像代理前缀不能包含凭据、非标准端口、查询参数或锚点。",
         ));
     }
     let mut normalized = parsed.to_string();
@@ -822,6 +823,11 @@ mod tests {
         assert!(resolve_with_mirror_prefix(
             "https://github.com/example/app.zip",
             Some("https://user:pass@mirror.example.invalid/")
+        )
+        .is_err());
+        assert!(resolve_with_mirror_prefix(
+            "https://github.com/example/app.zip",
+            Some("https://mirror.example.invalid:8443/")
         )
         .is_err());
         let ok = resolve_with_mirror_prefix(

@@ -6,6 +6,7 @@
 |---|---|---|---|
 | [Wangnov/Codex-App-Manager](https://github.com/Wangnov/Codex-App-Manager) | MIT（`Copyright (c) 2026 Wangnov`） | `82887d8` | Tauri v2 工作区组织方式、Windows 微软商店版便携目录方案、Windows 文件锁退避重试策略 |
 | [Wangnov/agents-mirror-kit](https://github.com/Wangnov/agents-mirror-kit) | MIT（`Copyright (c) 2026 Wangnov`） | 2026-12-08 核对 | 双层对象存储（R2 + 区域 S3 预签名 302）地域分流与 Cron 扇出同步的架构思路（洁净室自研 `mirror-kit/`，严禁内嵌或引用其在线公益镜像域名） |
+| [router-for-me/EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) | MIT | 2026-12-08 核对 | 显式单选下载源不静默回退的交互模式、内置第三方 GitHub 镜像代理切换（`gh-proxy.com` / `ghfast.top`）、GitCode 国内源重定向白名单与无自定义端口校验思路 |
 | [farion1231/cc-switch](https://github.com/farion1231/cc-switch) | MIT（`Copyright (c) 2025 Jason Young`） | `721ca8e` | Claude Code 局部配置合并与热重载方案、Claude Desktop 第三方网关配置结构、`ccswitch://` 深链格式 |
 | [xqnode/codex-zh-CN](https://github.com/xqnode/codex-zh-CN) | MIT（`Copyright (c) 2026 xqnode`） | `0e39c30` | Codex Desktop ASAR 文件头重写、4 MiB 分块 SHA-256 完整性计算与 `Codex.exe` 内嵌哈希同步方法 |
 | [turingcat/codex-zh-CN-portable-x64](https://github.com/turingcat/codex-zh-CN-portable-x64) | MIT（`Copyright (c) 2026 xqnode` 等） | `82f0d1e` | `enable_i18n` 门控特征的安全歧义检测思路、`localeOverride` 语言覆盖机制 |

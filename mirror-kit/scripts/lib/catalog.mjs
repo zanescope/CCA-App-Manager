@@ -60,6 +60,7 @@ export function buildCatalogArtifacts({
   entries,
   workerBaseUrl = "",
   githubRepo = "",
+  gitcodeRepo = "",
   includeOfficialFallback = false,
   cnS3Endpoint = "",
   cnS3Bucket = "",
@@ -74,6 +75,10 @@ export function buildCatalogArtifacts({
   const cleanGithubRepo = String(githubRepo || "").trim().replace(/^\/+|\/+$/g, "");
   if (cleanGithubRepo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanGithubRepo)) {
     throw new Error(`Invalid GitHub repository slug (expected owner/repo): ${cleanGithubRepo}`);
+  }
+  const cleanGitcodeRepo = String(gitcodeRepo || "").trim().replace(/^\/+|\/+$/g, "");
+  if (cleanGitcodeRepo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanGitcodeRepo)) {
+    throw new Error(`Invalid GitCode repository slug (expected owner/repo): ${cleanGitcodeRepo}`);
   }
 
   const redirectHosts = new Set();
@@ -141,9 +146,14 @@ export function buildCatalogArtifacts({
         };
         if (src.regionHint) entrySrc.regionHint = String(src.regionHint).trim();
         sources.push(entrySrc);
-        if (parsed.hostname.toLowerCase() === "github.com") {
+        const hostLower = parsed.hostname.toLowerCase();
+        if (hostLower === "github.com") {
           redirectHosts.add("objects.githubusercontent.com");
           redirectHosts.add("release-assets.githubusercontent.com");
+        } else if (hostLower === "gitcode.com" || hostLower === "api.gitcode.com") {
+          redirectHosts.add("api.gitcode.com");
+          redirectHosts.add("gitcode.com");
+          redirectHosts.add("file-cdn.gitcode.com");
         }
       }
     } else {
@@ -155,6 +165,18 @@ export function buildCatalogArtifacts({
           priority: nextPriority++,
           url: `${cleanWorkerBase}/dl/${objectKey}`,
         });
+      }
+      // Optional China GitCode Release mirror (best for small/medium packages within GitCode's file-size limits)
+      if (cleanGitcodeRepo && fileName) {
+        sources.push({
+          kind: "mirror",
+          regionHint: "cn",
+          priority: nextPriority++,
+          url: `https://api.gitcode.com/api/v5/repos/${cleanGitcodeRepo}/releases/${encodeURIComponent(releaseTag)}/attach_files/${encodeURIComponent(fileName)}/download`,
+        });
+        redirectHosts.add("api.gitcode.com");
+        redirectHosts.add("gitcode.com");
+        redirectHosts.add("file-cdn.gitcode.com");
       }
       // Track 1: Public GitHub Mirror Releases (works direct globally AND with GitHub proxy prefixes)
       if (cleanGithubRepo && fileName) {

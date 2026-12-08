@@ -5,9 +5,12 @@ import { BusyProvider } from "../../src/shared/BusyButton";
 import { FlavorProvider } from "../../src/app/FlavorContext";
 import { InstallerCatalogSection } from "../../src/features/lifecycle/InstallerCatalogSection";
 import {
+  BUILTIN_GITHUB_MIRROR_PROXIES,
+  DEFAULT_GITHUB_CATALOG_URL,
   buildDefaultDownloadSources,
   isGitHubHostedUrl,
   resolveStandaloneManifestUrl,
+  validateCustomSourceInput,
 } from "../../src/features/lifecycle/catalogSources";
 import { useLifecycle } from "../../src/features/lifecycle/useLifecycle";
 import * as ipc from "../../src/shared/ipc";
@@ -96,6 +99,27 @@ test("buildDefaultDownloadSources treats flavor mirrorBaseUrls as standalone man
   expect(resolveStandaloneManifestUrl("https://dl.example.cn/sub")).toBe("https://dl.example.cn/sub/catalog.json");
   expect(isGitHubHostedUrl("https://github.com/org/repo/releases/download/v1/app.msix")).toBe(true);
   expect(isGitHubHostedUrl("https://downloads.claude.ai/releases/Claude.exe")).toBe(false);
+
+  // Community edition ships built-in GitHub official + gh-proxy.com + ghfast.top switchable sources
+  const communitySources = buildDefaultDownloadSources(null);
+  expect(communitySources.map((s) => s.label)).toEqual([
+    "GitHub 官方源",
+    "GitHub 镜像 · gh-proxy.com",
+    "GitHub 镜像 · ghfast.top",
+  ]);
+  expect(communitySources[0].manifestUrl).toBe(DEFAULT_GITHUB_CATALOG_URL);
+  expect(communitySources[1].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[0].mirrorPrefix);
+  expect(communitySources[2].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[1].mirrorPrefix);
+
+  // Proxy prefix validation rejects non-standard explicit ports
+  const badPort = validateCustomSourceInput({
+    label: "自定义端口代理",
+    mode: "mirror-proxy",
+    url: "https://proxy.example.cn:8443/",
+    sha256: "",
+    baseManifestUrl: DEFAULT_GITHUB_CATALOG_URL,
+  });
+  expect(badPort.ok).toBe(false);
 });
 
 test("InstallerCatalogSection supports both standalone self-hosted mirrors and GitHub proxy prefixes with zero startup fetches", async () => {
@@ -231,11 +255,14 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     ),
   );
 
-  // Zero network calls on mount
+  // Zero network calls on mount; built-in dropdown lists GitHub official + gh-proxy.com + ghfast.top
   expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
   expect(ipc.downloadAndStageCatalogArtifact).not.toHaveBeenCalled();
   expect(container.textContent).toContain("切换下载源");
-  expect(container.querySelector('[aria-label="选择下载源"]').textContent).toContain("GitHub 官方源");
+  const selectEl = container.querySelector('[aria-label="选择下载源"]');
+  expect(selectEl.textContent).toContain("GitHub 官方源");
+  expect(selectEl.textContent).toContain("GitHub 镜像 · gh-proxy.com");
+  expect(selectEl.textContent).toContain("GitHub 镜像 · ghfast.top");
 
   const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
 

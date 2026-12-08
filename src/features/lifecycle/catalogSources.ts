@@ -3,6 +3,23 @@ import type { AllAppsScanReport, BuildFlavor } from "../../shared/ipc";
 export const DEFAULT_GITHUB_CATALOG_URL =
   "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json";
 
+export const BUILTIN_GITHUB_MIRROR_PROXIES: ReadonlyArray<{
+  id: string;
+  label: string;
+  mirrorPrefix: string;
+}> = [
+  {
+    id: "github-mirror-gh-proxy",
+    label: "GitHub 镜像 · gh-proxy.com",
+    mirrorPrefix: "https://gh-proxy.com/",
+  },
+  {
+    id: "github-mirror-ghfast",
+    label: "GitHub 镜像 · ghfast.top",
+    mirrorPrefix: "https://ghfast.top/",
+  },
+];
+
 export const SUPPORTED_CATALOG_PLATFORMS = [
   "windows-x64",
   "macos-arm64",
@@ -129,6 +146,14 @@ export function buildDefaultDownloadSources(flavor: BuildFlavor | null): Downloa
       expectedManifestSha256: null,
       mirrorPrefix: null,
     },
+    ...BUILTIN_GITHUB_MIRROR_PROXIES.map((preset) => ({
+      id: preset.id,
+      label: preset.label,
+      kind: "builtin" as const,
+      manifestUrl: DEFAULT_GITHUB_CATALOG_URL,
+      expectedManifestSha256: null,
+      mirrorPrefix: preset.mirrorPrefix,
+    })),
   ];
 }
 
@@ -221,6 +246,9 @@ export function validateCustomSourceInput(params: {
     return { ok: false, error: "下载源地址不能包含账号密码、查询参数或锚点。" };
   }
   if (params.mode === "mirror-proxy") {
+    if (parsed.port) {
+      return { ok: false, error: "镜像代理前缀不能指定自定义非标准端口。" };
+    }
     const normalizedPrefix = parsed.toString().endsWith("/") ? parsed.toString() : `${parsed.toString()}/`;
     return {
       ok: true,
