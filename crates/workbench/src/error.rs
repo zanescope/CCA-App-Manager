@@ -178,6 +178,9 @@ fn installer_code(error: &installer::InstallerError) -> ErrorCode {
             .map(installer_code)
             .unwrap_or(ErrorCode::Network),
         Dns | RedirectBlocked(_) | BadResponse(_) => ErrorCode::Network,
+        InvalidUrl(msg) if msg.contains("网络地址") || msg.contains("解析") => {
+            ErrorCode::Network
+        }
         Http(e) if e.is_timeout() => ErrorCode::Timeout,
         Http(_) => ErrorCode::Network,
         InvalidManifest(_) | InvalidUrl(_) | InvalidArchive(_) | PreconditionFailed(_) => {

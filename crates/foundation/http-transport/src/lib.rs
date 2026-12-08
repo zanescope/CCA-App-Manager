@@ -1,4 +1,5 @@
-//! Direct, DNS-pinned connections. Callers own their redirect and credential rules.
+//! Direct, DNS-pinned connections with safe TUN Fake-IP and OS HTTPS proxy support.
+//! Callers own their redirect and credential rules.
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -6,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{header::HeaderMap, Client, Response};
+use reqwest::{header::HeaderMap, Client, Proxy, Response};
 pub use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
@@ -18,6 +19,14 @@ pub const MAX_REDIRECTS: usize = 3;
 pub enum AddressPolicy {
     PublicHttps,
     PublicHttpsOrLocalService,
+}
+
+/// RFC 2544 benchmarking range (`198.18.0.0/15`), universally used on desktop OSes
+/// by Clash / Mihomo / sing-box / Surge TUN Fake-IP DNS interception.
+/// Never allowed as an IP literal in URLs, only as a DNS answer for a public HTTPS domain
+/// whose TLS certificate is still verified end-to-end by rustls against the domain name.
+fn is_tun_fake_ip_v4(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [198, 18 | 19, _, _])
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -95,6 +104,19 @@ impl AddressPolicy {
             is_public(ip)
         }
     }
+
+    fn allows_resolved(self, url: &Url, ip: IpAddr) -> bool {
+        let local = local_host(url);
+        if self.allows(local, ip) {
+            return true;
+        }
+        // Permit desktop TUN Fake-IP DNS answers (`198.18.0.0/15`) only for validated public
+        // HTTPS domain names (never for IP literals, never for HTTP, never for LAN/loopback/metadata).
+        !local
+            && url.scheme() == "https"
+            && matches!(url.host(), Some(Host::Domain(_)))
+            && matches!(ip, IpAddr::V4(v4) if is_tun_fake_ip_v4(v4))
+    }
 }
 
 pub fn same_https_origin(first: &Url, next: &Url) -> bool {
@@ -115,6 +137,233 @@ pub fn redirect_target(response: &Response) -> Option<Url> {
                 .ok()?,
         )
         .ok()
+}
+
+fn normalize_http_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&with_scheme).ok()?;
+    // Workspace reqwest uses rustls HTTP CONNECT proxies (no socks feature enabled).
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return normalize_http_proxy_url(trimmed);
+    }
+    let mut http_fallback = None;
+    for entry in trimmed.split(';') {
+        let Some((scheme, addr)) = entry.split_once('=') else {
+            continue;
+        };
+        let scheme = scheme.trim();
+        let addr = addr.trim();
+        if scheme.eq_ignore_ascii_case("https") {
+            if let Some(url) = normalize_http_proxy_url(addr) {
+                return Some(url);
+            }
+        } else if scheme.eq_ignore_ascii_case("http") && http_fallback.is_none() {
+            http_fallback = normalize_http_proxy_url(addr);
+        }
+    }
+    http_fallback
+}
+
+fn host_matches_bypass_pattern(host: &str, pattern: &str) -> bool {
+    let p = pattern.trim().trim_end_matches('.');
+    if p.is_empty() {
+        return false;
+    }
+    if p == "*" {
+        return true;
+    }
+    if p.eq_ignore_ascii_case("<local>") {
+        return !host.contains('.');
+    }
+    let p_no_port = p.split(':').next().unwrap_or(p);
+    if let Some(suffix) = p_no_port.strip_prefix("*.") {
+        let lower_host = host.to_ascii_lowercase();
+        let lower_suffix = suffix.to_ascii_lowercase();
+        return lower_host == lower_suffix || lower_host.ends_with(&format!(".{lower_suffix}"));
+    }
+    if let Some(suffix) = p_no_port.strip_prefix('.') {
+        let lower_host = host.to_ascii_lowercase();
+        let lower_suffix = suffix.to_ascii_lowercase();
+        return lower_host == lower_suffix || lower_host.ends_with(&format!(".{lower_suffix}"));
+    }
+    host.eq_ignore_ascii_case(p_no_port)
+}
+
+fn host_is_bypassed(host: &str, list: &str) -> bool {
+    list.split([',', ';'])
+        .any(|item| host_matches_bypass_pattern(host, item))
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy(target_host: &str) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = -2147483647isize; // 0x80000001
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            subkey: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: *mut u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    struct KeyGuard(Hkey);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn query_dword(hkey: Hkey, name: &str) -> Option<u32> {
+        let wide = to_wide(name);
+        let mut ty: u32 = 0;
+        let mut val: u32 = 0;
+        let mut len: u32 = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide.as_ptr(),
+                ptr::null_mut(),
+                &mut ty,
+                (&mut val as *mut u32).cast::<u8>(),
+                &mut len,
+            )
+        };
+        (status == 0 && ty == REG_DWORD && len == 4).then_some(val)
+    }
+
+    fn query_string(hkey: Hkey, name: &str) -> Option<String> {
+        let wide = to_wide(name);
+        let mut ty: u32 = 0;
+        let mut len: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide.as_ptr(),
+                ptr::null_mut(),
+                &mut ty,
+                ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if status != 0 || !(ty == REG_SZ || ty == REG_EXPAND_SZ) || len == 0 || len > 8192 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let status2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide.as_ptr(),
+                ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        if status2 != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = buf[..len as usize]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+        String::from_utf16(&u16s[..end]).ok()
+    }
+
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let mut hkey: Hkey = 0;
+    let open_status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if open_status != 0 {
+        return None;
+    }
+    let _guard = KeyGuard(hkey);
+    if query_dword(hkey, "ProxyEnable") != Some(1) {
+        return None;
+    }
+    if let Some(override_list) = query_string(hkey, "ProxyOverride") {
+        if host_is_bypassed(target_host, &override_list) {
+            return None;
+        }
+    }
+    let server = query_string(hkey, "ProxyServer")?;
+    parse_windows_proxy_server(&server)
+}
+
+#[cfg(not(windows))]
+fn read_windows_system_proxy(_target_host: &str) -> Option<String> {
+    None
+}
+
+fn resolve_system_https_proxy(url: &Url) -> Option<String> {
+    if url.scheme() != "https" || local_host(url) {
+        return None;
+    }
+    let host = url.host_str()?;
+    for var in ["NO_PROXY", "no_proxy"] {
+        if let Ok(list) = std::env::var(var) {
+            if host_is_bypassed(host, &list) {
+                return None;
+            }
+        }
+    }
+    for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(raw) = std::env::var(var) {
+            if let Some(proxy_url) = normalize_http_proxy_url(&raw) {
+                return Some(proxy_url);
+            }
+        }
+    }
+    read_windows_system_proxy(host)
 }
 
 // The connector cannot fall back to a second system DNS lookup.
@@ -148,11 +397,18 @@ pub enum TransportError {
 }
 
 #[derive(PartialEq, Eq)]
-struct PoolKey {
-    host: String,
-    addresses: Vec<SocketAddr>,
-    read_timeout: Duration,
-    single_attempt: bool,
+enum PoolKey {
+    Direct {
+        host: String,
+        addresses: Vec<SocketAddr>,
+        read_timeout: Duration,
+        single_attempt: bool,
+    },
+    Proxy {
+        proxy_url: String,
+        read_timeout: Duration,
+        single_attempt: bool,
+    },
 }
 
 #[derive(Default)]
@@ -220,6 +476,15 @@ impl PinnedClients {
         single_attempt: bool,
     ) -> Result<Client, TransportError> {
         policy.validate(url).map_err(TransportError::Policy)?;
+        // When the user has configured an OS/env HTTPS proxy (e.g. Clash/Mihomo/v2rayN system proxy)
+        // for a validated public HTTPS domain, tunnel via CONNECT through that proxy so remote DNS
+        // resolution succeeds even when local ISP DNS poisons GitHub domains. End-to-end TLS
+        // certificate verification by rustls still binds to the target domain name.
+        if matches!(url.host(), Some(Host::Domain(_))) {
+            if let Some(proxy_url) = resolve_system_https_proxy(url) {
+                return self.for_proxy(proxy_url, read_timeout, single_attempt);
+            }
+        }
         let port = url
             .port_or_known_default()
             .ok_or(TransportError::Policy("缺少有效端口"))?;
@@ -237,6 +502,52 @@ impl PinnedClients {
         self.for_answers(policy, url, addresses, read_timeout, single_attempt)
     }
 
+    fn for_proxy(
+        &self,
+        proxy_url: String,
+        read_timeout: Duration,
+        single_attempt: bool,
+    ) -> Result<Client, TransportError> {
+        let key = PoolKey::Proxy {
+            proxy_url: proxy_url.clone(),
+            read_timeout,
+            single_attempt,
+        };
+        let mut clients = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = clients.iter().position(|(k, _)| *k == key) {
+            let cached = clients.remove(index).unwrap();
+            let client = cached.1.clone();
+            clients.push_back(cached);
+            return Ok(client);
+        }
+        let proxy = Proxy::https(&proxy_url).map_err(|e| TransportError::Http(e.without_url()))?;
+        let builder = Client::builder()
+            .proxy(proxy)
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .user_agent("CCA-App-Manager/0.1.0")
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(read_timeout);
+        let builder = if single_attempt {
+            builder.retry(reqwest::retry::never())
+        } else {
+            builder
+        };
+        #[cfg(feature = "test-tls")]
+        let builder = match &self.test_root {
+            Some(cert) => builder.add_root_certificate(cert.clone()),
+            None => builder,
+        };
+        let client = builder
+            .build()
+            .map_err(|e| TransportError::Http(e.without_url()))?;
+        if clients.len() >= 16 {
+            clients.pop_front();
+        }
+        clients.push_back((key, client.clone()));
+        Ok(client)
+    }
+
     fn for_answers(
         &self,
         policy: AddressPolicy,
@@ -245,15 +556,19 @@ impl PinnedClients {
         read_timeout: Duration,
         single_attempt: bool,
     ) -> Result<Client, TransportError> {
-        let local = local_host(url);
-        if addresses.is_empty() || addresses.iter().any(|a| !policy.allows(local, a.ip())) {
+        if addresses.is_empty()
+            || addresses
+                .iter()
+                .any(|a| !policy.allows_resolved(url, a.ip()))
+        {
             return Err(TransportError::Policy("主机解析结果包含禁止访问的网络地址"));
         }
         addresses.sort_unstable();
         addresses.dedup();
-        let key = PoolKey {
-            host: url.host_str().unwrap().to_owned(),
-            addresses,
+        let host = url.host_str().unwrap().to_owned();
+        let key = PoolKey::Direct {
+            host: host.clone(),
+            addresses: addresses.clone(),
             read_timeout,
             single_attempt,
         };
@@ -271,11 +586,8 @@ impl PinnedClients {
             .user_agent("CCA-App-Manager/0.1.0")
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(read_timeout)
-            .dns_resolver(Arc::new(PinnedDns {
-                host: key.host.clone(),
-                addresses: key.addresses.clone(),
-            }));
-        let builder = if key.single_attempt {
+            .dns_resolver(Arc::new(PinnedDns { host, addresses }));
+        let builder = if single_attempt {
             builder.retry(reqwest::retry::never())
         } else {
             builder
@@ -307,14 +619,25 @@ mod tests {
         let url = Url::parse("https://example.test/artifact").unwrap();
         let good = "93.184.216.34:443".parse().unwrap();
         let rebound = "127.0.0.1:443".parse().unwrap();
+        let fake_ip = "198.18.0.26:443".parse().unwrap();
         pool.for_answers(public, &url, vec![good], READ_TIMEOUT, false)
             .unwrap();
-        for batch in [vec![], vec![rebound], vec![good, rebound]] {
+        // Desktop TUN Fake-IP DNS answers (`198.18.0.0/15`) are allowed for public HTTPS domains
+        pool.for_answers(public, &url, vec![fake_ip], READ_TIMEOUT, false)
+            .unwrap();
+        // Real loopback/LAN/metadata rebinding remains strictly blocked
+        for batch in [
+            vec![],
+            vec![rebound],
+            vec![good, rebound],
+            vec!["169.254.169.254:443".parse().unwrap()],
+            vec!["192.168.1.1:443".parse().unwrap()],
+        ] {
             assert!(pool
                 .for_answers(public, &url, batch, READ_TIMEOUT, false)
                 .is_err());
         }
-        assert_eq!(pool.entries.lock().unwrap().len(), 1);
+        assert_eq!(pool.entries.lock().unwrap().len(), 2);
         let pinned = PinnedDns {
             host: "example.test".into(),
             addresses: vec![good],
@@ -385,5 +708,28 @@ mod tests {
         for raw in ["1.1.1.1", "2606:4700:4700::1111"] {
             assert!(is_public(raw.parse().unwrap()));
         }
+    }
+
+    #[test]
+    fn windows_proxy_server_and_bypass_parsing_handles_common_formats() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897/")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897/")
+        );
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:7891"), None);
+        assert!(host_is_bypassed(
+            "localhost",
+            "localhost;127.*;*.local;<local>"
+        ));
+        assert!(host_is_bypassed("intranet", "<local>"));
+        assert!(host_is_bypassed("api.corp.local", "*.local"));
+        assert!(!host_is_bypassed(
+            "raw.githubusercontent.com",
+            "localhost;*.local;<local>"
+        ));
     }
 }
