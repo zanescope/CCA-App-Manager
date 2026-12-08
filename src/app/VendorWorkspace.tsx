@@ -81,16 +81,21 @@ export function VendorWorkspace({
   const [downloadOpenByClient, setDownloadOpenByClient] = useState<Partial<Record<ClientKey, boolean>>>({});
 
   const isDownloadOpen = (client: ClientKey, detected: boolean) =>
-    downloadOpenByClient[client] ?? !detected;
+    downloadOpenByClient[client] ??
+    (!detected || lifecycle.clientUpdates?.byClient?.[client]?.status === "update-available");
 
   const renderClientDownloadCard = (client: ClientKey, label: string, detected: boolean) => {
     const open = isDownloadOpen(client, detected);
+    const upd = lifecycle.clientUpdates?.byClient?.[client];
     return (
       <section className="card card-compact">
         <div className={`card-header ${open ? "" : "card-header-tight"}`}>
           <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
             <DownloadIcon size={15} />
-            <strong style={{ fontSize: 13.5 }}>{label} 安装包下载与下载源切换</strong>
+            <strong style={{ fontSize: 13.5 }}>{label} 版本更新与安装包下载</strong>
+            {upd?.status === "update-available" && upd.latestVersion && (
+              <span className="status-badge status-warn">有新版本 v{upd.latestVersion}</span>
+            )}
             {!detected && <span className="status-badge status-warn">未安装 · 可通过镜像源下载</span>}
           </div>
           <button
@@ -101,7 +106,7 @@ export function VendorWorkspace({
               setDownloadOpenByClient((prev) => ({ ...prev, [client]: !open }))
             }
           >
-            {open ? "收起" : "展开下载"}
+            {open ? "收起" : "展开更新与下载"}
             <span className={`chevron-icon ${open ? "rotated" : ""}`}>
               <ChevronDownIcon size={14} />
             </span>
@@ -177,17 +182,22 @@ export function VendorWorkspace({
                 ["claude", "Claude", Boolean(scan?.claude.detected)],
                 ["antigravity", "Antigravity", Boolean(scan?.antigravity.detected)],
               ] as Array<[ClientKey, string, boolean]>
-            ).map(([id, label, detected]) => (
-              <button
-                key={id}
-                type="button"
-                className={`vendor-tab ${vendorTab === id ? "active" : ""}`}
-                onClick={() => onSelectVendorTab(id)}
-              >
-                <span className={`status-dot ${detected ? "detected" : "missing"}`} aria-hidden="true" />
-                <span>{label}</span>
-              </button>
-            ))}
+            ).map(([id, label, detected]) => {
+              const hasUpdate =
+                lifecycle.clientUpdates?.byClient?.[id]?.status === "update-available";
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  className={`vendor-tab ${vendorTab === id ? "active" : ""}`}
+                  onClick={() => onSelectVendorTab(id)}
+                >
+                  <span className={`status-dot ${detected ? "detected" : "missing"}`} aria-hidden="true" />
+                  <span>{label}</span>
+                  {hasUpdate && <span className="nav-badge nav-badge-warn">新</span>}
+                </button>
+              );
+            })}
           </nav>
 
           <span className="topbar-divider" aria-hidden="true" />
@@ -236,6 +246,7 @@ export function VendorWorkspace({
                 scan={scan}
                 privacyMode={privacyMode}
                 actions={localization}
+                lifecycle={lifecycle}
                 handleCodexPortableClone={lifecycle.handleCodexPortableClone}
                 handleClaudePortableClone={lifecycle.handleClaudePortableClone}
                 codexHeadingRef={codexHeading}
@@ -301,6 +312,7 @@ export function VendorWorkspace({
                 scan={scan}
                 privacyMode={privacyMode}
                 actions={localization}
+                lifecycle={lifecycle}
                 handleCodexPortableClone={lifecycle.handleCodexPortableClone}
                 handleClaudePortableClone={lifecycle.handleClaudePortableClone}
                 headerOnly={true}
@@ -361,6 +373,7 @@ export function VendorWorkspace({
                 scan={scan}
                 privacyMode={privacyMode}
                 actions={localization}
+                lifecycle={lifecycle}
                 handleCodexPortableClone={lifecycle.handleCodexPortableClone}
                 handleClaudePortableClone={lifecycle.handleClaudePortableClone}
                 headerOnly={true}

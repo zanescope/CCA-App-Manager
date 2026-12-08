@@ -280,16 +280,14 @@ impl PortalDesktop {
             .ok_or_else(|| WorkbenchError::precondition("无法定位系统下载目录。"))?;
         let verified =
             workbench::validate_verified_installer_for_execution(dir, file_name, expected_sha256)?;
-        let (launch_mode, exit_code, waited) = system_launch_verified_installer(
-            &verified.path,
-            verified.extension,
-            dir,
-        )
-        .map_err(|_| {
-            WorkbenchError::precondition(
+        let (launch_mode, exit_code, waited) =
+            system_launch_verified_installer(&verified.path, verified.extension, dir).map_err(
+                |_| {
+                    WorkbenchError::precondition(
                 "未能启动安装程序（可能被系统拦截或取消），也可点击「打开所在目录」手动双击运行。",
             )
-        })?;
+                },
+            )?;
         Ok(VerifiedInstallerLaunchResult {
             app_id: clean_app_id,
             file_name: verified.file_name,

@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useFlavor } from "../../app/FlavorContext";
 import {
   AllAppsScanReport,
+  CatalogArtifactSummary,
   CatalogDownloadResult,
   CodexArchiveInstallResult,
   ConfigHealthReport,
@@ -22,6 +24,23 @@ import {
   scanAllApps,
 } from "../../shared/ipc";
 import { formatFailureBanner, serializeErrorForBanner } from "../../shared/errorCopy";
+import {
+  buildDefaultDownloadSources,
+  detectCurrentPlatform,
+  loadCustomDownloadSources,
+  loadSelectedDownloadSourceId,
+  saveCustomDownloadSources,
+  saveSelectedDownloadSourceId,
+  type DownloadSourceProfile,
+} from "./catalogSources";
+import {
+  clientKeyForAppId,
+  evaluateAllClientUpdates,
+  isCurrentHostPlatform,
+  isDirectlyLaunchableInstaller,
+  selectPreferredSourceUrl,
+  type ClientKeyId,
+} from "./clientUpdates";
 import {
   DEFAULT_UNINSTALL_SELECTION,
   UninstallPreviewState,
@@ -137,6 +156,48 @@ export function useLifecycle({
   const [fetchedCatalog, setFetchedCatalog] = useState<FetchedCatalogManifest | null>(null);
   const [downloadedArtifacts, setDownloadedArtifacts] = useState<Record<string, CatalogDownloadResult>>({});
 
+  const { flavor } = useFlavor();
+  const defaultSources = useMemo(() => buildDefaultDownloadSources(flavor), [flavor]);
+  const [customSources, setCustomSources] = useState<DownloadSourceProfile[]>(() => loadCustomDownloadSources());
+  const allDownloadSources = useMemo(
+    () => [...defaultSources, ...customSources],
+    [defaultSources, customSources],
+  );
+  const [selectedSourceId, setSelectedSourceId] = useState<string>(
+    () => loadSelectedDownloadSourceId() ?? defaultSources[0]?.id ?? "github-official",
+  );
+  const activeDownloadSource = useMemo(
+    () => allDownloadSources.find((src) => src.id === selectedSourceId) ?? allDownloadSources[0],
+    [allDownloadSources, selectedSourceId],
+  );
+
+  const hostPlatform = detectCurrentPlatform(scan);
+  const clientUpdates = useMemo(
+    () => evaluateAllClientUpdates(scan, fetchedCatalog, hostPlatform),
+    [scan, fetchedCatalog, hostPlatform],
+  );
+
+  function selectDownloadSource(id: string) {
+    setSelectedSourceId(id);
+    saveSelectedDownloadSourceId(id);
+  }
+
+  function addCustomDownloadSource(profile: DownloadSourceProfile) {
+    const next = [...customSources, profile];
+    setCustomSources(next);
+    saveCustomDownloadSources(next);
+    selectDownloadSource(profile.id);
+  }
+
+  function removeCustomDownloadSource(id: string) {
+    const next = customSources.filter((item) => item.id !== id);
+    setCustomSources(next);
+    saveCustomDownloadSources(next);
+    if (selectedSourceId === id) {
+      selectDownloadSource(defaultSources[0]?.id ?? "github-official");
+    }
+  }
+
   function commitUninstallState(next: UninstallPreviewState) {
     uninstallStateRef.current = next;
     setUninstallState(next);
@@ -247,18 +308,47 @@ export function useLifecycle({
 
   async function handleFetchCatalogManifest(
     manifestUrl: string,
-    options?: { expectedManifestSha256?: string | null; mirrorPrefix?: string | null },
+    options?: { expectedManifestSha256?: string | null; mirrorPrefix?: string | null; sourceLabel?: string },
   ) {
     try {
-      const manifest = await fetchCatalogManifest(manifestUrl, options);
+      const manifest = await fetchCatalogManifest(manifestUrl, {
+        expectedManifestSha256: options?.expectedManifestSha256 ?? null,
+        mirrorPrefix: options?.mirrorPrefix ?? null,
+      });
       setFetchedCatalog(manifest);
-      setStatusMessage(
-        `已拉取软件清单（共 ${manifest.apps.length} 项，${manifest.pinned ? "已通过 SHA-256 钉扎校验" : "下载安装包时仍强制校验 SHA-256"}）。`,
-      );
+      const summary = evaluateAllClientUpdates(scan, manifest, hostPlatform);
+      const srcTag = options?.sourceLabel ? `（${options.sourceLabel}）` : "";
+      if (summary.availableCount > 0) {
+        const names = summary.availableUpdates
+          .map((item) => `${item.displayName} ${item.localVersion} → ${item.latestVersion}`)
+          .join("、");
+        setStatusMessage(`检查更新完成${srcTag}：发现 ${summary.availableCount} 个客户端可更新（${names}）。`);
+      } else if (
+        Object.values(summary.byClient).some(
+          (item) => item.status === "up-to-date" || item.status === "ahead",
+        )
+      ) {
+        setStatusMessage(
+          `检查更新完成${srcTag}：本机已检测到的客户端均为最新（清单共 ${manifest.apps.length} 项）。`,
+        );
+      } else {
+        setStatusMessage(
+          `已拉取软件清单${srcTag}（共 ${manifest.apps.length} 项，${manifest.pinned ? "已通过 SHA-256 钉扎校验" : "下载安装包时仍强制校验 SHA-256"}）。`,
+        );
+      }
       await refreshAuditLogs(() => true);
     } catch (err) {
-      setStatusMessage(formatFailureBanner("拉取软件清单失败", err));
+      setStatusMessage(formatFailureBanner("检查更新 / 拉取软件清单失败", err));
     }
+  }
+
+  async function handleCheckClientUpdates() {
+    if (!activeDownloadSource) return;
+    await handleFetchCatalogManifest(activeDownloadSource.manifestUrl, {
+      expectedManifestSha256: activeDownloadSource.expectedManifestSha256 ?? null,
+      mirrorPrefix: activeDownloadSource.mirrorPrefix ?? null,
+      sourceLabel: activeDownloadSource.label,
+    });
   }
 
   async function handleDownloadCatalogArtifact(params: {
@@ -287,6 +377,119 @@ export function useLifecycle({
     } finally {
       setBusyAction(false);
     }
+  }
+
+  async function handleInstallOrUpdateCatalogArtifact(params: {
+    catalog: string;
+    manifestSha256: string;
+    entry: CatalogArtifactSummary;
+    selectedSourceUrl?: string | null;
+    mirrorPrefix?: string | null;
+  }) {
+    setBusyAction(true);
+    try {
+      const result = await downloadAndStageCatalogArtifact({
+        catalog: params.catalog,
+        manifestSha256: params.manifestSha256,
+        appId: params.entry.id,
+        version: params.entry.version,
+        platform: params.entry.platform,
+        selectedSourceUrl: params.selectedSourceUrl ?? null,
+        mirrorPrefix: params.mirrorPrefix ?? null,
+        exportToDownloads: true,
+      });
+      const key = `${result.appId}:${result.version}:${result.platform}`;
+      setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
+
+      if (!isCurrentHostPlatform(scan, result.platform)) {
+        setStatusMessage(
+          `已下载并校验跨平台安装包 ${result.fileName}，可点击「打开所在目录」拷贝至目标设备安装。`,
+        );
+        await refreshAuditLogs(() => true);
+        return;
+      }
+
+      const client = clientKeyForAppId(result.appId);
+      const lowerName = result.fileName.toLowerCase();
+      const isCodexPortable =
+        client === "codex" &&
+        (params.entry.installerKind === "portable-zip" ||
+          lowerName.endsWith(".msix") ||
+          lowerName.endsWith(".zip"));
+
+      if (isCodexPortable) {
+        const managedCodex = managedInstalls.find(
+          (rec) => rec.appId.toLowerCase() === "codex" && rec.installMethod === "portable-zip",
+        );
+        const res = await importLocalCodexArchive({
+          archivePath: result.verifiedPath,
+          destRoot: managedCodex?.installRoot ?? (destRoot.trim() || undefined),
+          expectedSha256: result.sha256,
+          autoRelocalize,
+          acceptUnverifiedUpgrade,
+        });
+        setLastInstallResult(res);
+        commitUninstallState(createInitialUninstallState());
+        setStatusMessage(res.relocalizeDetail);
+        await refreshAll(true);
+        return;
+      }
+
+      if (result.exportedPath && isDirectlyLaunchableInstaller(result.fileName, scan?.os)) {
+        const hadBackupBefore =
+          client === "claude"
+            ? Boolean(scan?.claude.hasBackup)
+            : client === "antigravity"
+              ? Boolean(scan?.antigravity.hasBackup)
+              : false;
+        const launch = await launchVerifiedInstaller(result.appId, result.fileName, result.sha256);
+        if (launch.waited) {
+          if (launch.exitCode === 0) {
+            setStatusMessage(
+              hadBackupBefore
+                ? `${result.appId} v${result.version} 安装程序已完成并重扫；官方更新会恢复默认英文界面，请点击「一键汉化」重新应用中文。`
+                : `${result.appId} v${result.version} 安装程序已完成，已自动重新扫描本机客户端。`,
+            );
+          } else {
+            const codeDetail = launch.exitCode !== null ? `（退出码 ${launch.exitCode}）` : "";
+            setStatusMessage(
+              `安装程序 ${result.fileName} 已退出${codeDetail}，已重新扫描本机安装状态。`,
+            );
+          }
+          await refreshAll(true);
+        } else {
+          setStatusMessage(
+            `已下载校验并启动系统安装程序 ${result.fileName}；完成安装向导后请点击右上角「重新扫描本机」即可识别并汉化。`,
+          );
+          await refreshAuditLogs(() => true);
+        }
+        return;
+      }
+
+      setStatusMessage(
+        `已下载并校验 ${result.appId} v${result.version}（${result.fileName}），请点击「打开所在目录」查看安装包。`,
+      );
+      await refreshAuditLogs(() => true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("下载并执行更新失败", err));
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleUpdateClient(client: ClientKeyId) {
+    if (!fetchedCatalog) return;
+    const entry = clientUpdates.byClient[client].remoteEntry;
+    if (!entry) return;
+    const chosenSourceUrl = selectPreferredSourceUrl(entry, activeDownloadSource?.mirrorPrefix);
+    if (!chosenSourceUrl) return;
+    await handleInstallOrUpdateCatalogArtifact({
+      catalog: fetchedCatalog.rawCatalog,
+      manifestSha256: fetchedCatalog.manifestSha256,
+      entry,
+      selectedSourceUrl: chosenSourceUrl,
+      mirrorPrefix: activeDownloadSource?.mirrorPrefix ?? null,
+    });
   }
 
   async function handleRevealDownloadedArtifact(fileName: string, expectedSha256: string) {
@@ -411,12 +614,22 @@ export function useLifecycle({
     lastUninstallReport,
     fetchedCatalog,
     downloadedArtifacts,
+    allDownloadSources,
+    activeDownloadSource,
+    hostPlatform,
+    clientUpdates,
+    selectDownloadSource,
+    addCustomDownloadSource,
+    removeCustomDownloadSource,
     refreshAll,
     handleCodexPortableClone,
     handleClaudePortableClone,
     handleImportCodexArchive,
     handleFetchCatalogManifest,
+    handleCheckClientUpdates,
     handleDownloadCatalogArtifact,
+    handleInstallOrUpdateCatalogArtifact,
+    handleUpdateClient,
     handleRevealDownloadedArtifact,
     handleLaunchVerifiedInstaller,
     handlePreviewUninstall,

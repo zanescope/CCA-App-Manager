@@ -87,6 +87,8 @@ pub struct AntigravityInstallation {
     pub install_kind: String, // "windows-user" | "macos-app" | "linux-portable" | "not-found"
     pub install_root: Option<String>,
     pub asar_path: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
     pub has_backup: bool,
     pub cache_dirs_found: usize,
     pub notes: Vec<String>,
@@ -281,6 +283,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
                     install_kind: kind.into(),
                     install_root: Some(root.display().to_string()),
                     asar_path: asar.is_file().then(|| asar.display().to_string()),
+                    app_version: None,
                     has_backup: false,
                     cache_dirs_found,
                     notes: vec!["检测到 Windows 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记，不修改主程序文件。".into()],
@@ -310,6 +313,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
                     install_kind: "linux-portable".into(),
                     install_root: Some(root.display().to_string()),
                     asar_path: Some(asar.display().to_string()),
+                    app_version: None,
                     has_backup: false,
                     cache_dirs_found,
                     notes: vec!["检测到 Linux 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记。".into()],
@@ -329,6 +333,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
             install_kind: "macos-app".into(),
             install_root: Some(app.display().to_string()),
             asar_path: asar.is_file().then(|| asar.display().to_string()),
+            app_version: None,
             has_backup: false,
             cache_dirs_found,
             notes: vec!["检测到 macOS 版 Antigravity App。写入前须通过代码签名校验。".into()],
@@ -340,6 +345,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
         install_kind: "not-found".into(),
         install_root: None,
         asar_path: None,
+        app_version: None,
         has_backup: false,
         cache_dirs_found,
         notes: vec![

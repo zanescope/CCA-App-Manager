@@ -3,10 +3,11 @@
 // Zero external npm dependencies (Node.js 20+ ESM).
 //
 // Supported probe strategies (configured per target in `upstream-sources.json`):
-//   1. "http-redirect"   - follows official HTTPS redirect(s) (e.g., Claude Desktop latest/redirect)
-//   2. "sparkle-appcast" - parses official Sparkle XML appcast (e.g., Codex Desktop macOS DMG)
-//   3. "json-feed"       - reads official JSON release feed via dot-path selectors (e.g., Antigravity)
-//   4. "direct-url"      - fetches an explicit pinned official HTTPS installer URL (e.g., MSIX drop)
+//   1. "http-redirect"       - follows official HTTPS redirect(s) (e.g., Claude Desktop latest/redirect)
+//   2. "sparkle-appcast"     - parses official Sparkle XML appcast (e.g., Codex Desktop macOS DMG)
+//   3. "json-feed"           - reads official JSON release feed via dot-path selectors (e.g., Codex Windows)
+//   4. "electron-updater-yml"- parses official electron-updater YAML manifest (e.g., Antigravity Desktop)
+//   5. "direct-url"          - fetches an explicit pinned official HTTPS installer URL (e.g., MSIX drop)
 //
 // Usage:
 //   node mirror-kit/scripts/probe-upstream.mjs \
@@ -29,7 +30,7 @@ import { sanitizeObjectKey } from "./lib/catalog.mjs";
 
 const MAX_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 6;
-const DEFAULT_MAX_INSTALLER_BYTES = 1024 * 1024 * 1024;
+const DEFAULT_MAX_INSTALLER_BYTES = 2 * 1024 * 1024 * 1024;
 
 function isPrivateOrLoopbackHost(hostname) {
   const lower = hostname.toLowerCase();
@@ -87,6 +88,78 @@ function inferFilenameFromUrl(urlStr, fallbackName) {
     // fallback below
   }
   return fallbackName;
+}
+
+function stripYamlQuotes(value) {
+  const trimmed = String(value || "").trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function parseElectronUpdaterYaml(yamlText) {
+  const lines = String(yamlText || "").replace(/\r\n/g, "\n").split("\n");
+  let version = null;
+  let topPath = null;
+  let topSha512 = null;
+  const files = [];
+  let inFiles = false;
+  let current = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    if (!rawLine.startsWith(" ") && !rawLine.startsWith("\t")) {
+      inFiles = false;
+      current = null;
+      const kv = rawLine.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+      if (!kv) continue;
+      const key = kv[1];
+      const val = stripYamlQuotes(kv[2]);
+      if (key === "version" && val) version = val;
+      else if (key === "path" && val) topPath = val;
+      else if (key === "sha512" && val) topSha512 = val;
+      else if (key === "files") inFiles = true;
+      continue;
+    }
+
+    if (inFiles) {
+      const itemStart = rawLine.match(/^\s*-\s+([A-Za-z0-9_-]+):\s*(.*)$/);
+      if (itemStart) {
+        current = {};
+        files.push(current);
+        const key = itemStart[1];
+        const val = stripYamlQuotes(itemStart[2]);
+        if (key === "size") {
+          const parsed = Number.parseInt(val, 10);
+          if (Number.isSafeInteger(parsed) && parsed > 0) current.size = parsed;
+        } else {
+          current[key] = val;
+        }
+        continue;
+      }
+      if (current) {
+        const sub = rawLine.match(/^\s+([A-Za-z0-9_-]+):\s*(.*)$/);
+        if (sub) {
+          const key = sub[1];
+          const val = stripYamlQuotes(sub[2]);
+          if (key === "size") {
+            const parsed = Number.parseInt(val, 10);
+            if (Number.isSafeInteger(parsed) && parsed > 0) current.size = parsed;
+          } else {
+            current[key] = val;
+          }
+        }
+      }
+    }
+  }
+
+  if (files.length === 0 && topPath) {
+    files.push({ url: topPath, ...(topSha512 ? { sha512: topSha512 } : {}) });
+  }
+  return { version, files };
 }
 
 async function fetchBoundedText(urlStr, { fetchImpl = globalThis.fetch, allowLocalTest = false } = {}) {
@@ -194,7 +267,32 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
       version: String(versionValue).trim(),
       expectedSizeBytes: null,
       expectedSha256: typeof shaValue === "string" && /^[0-9a-fA-F]{64}$/.test(shaValue.trim()) ? shaValue.trim().toLowerCase() : null,
+      expectedSha512: null,
       etag: null,
+      releaseNotesUrl: target.releaseNotesUrl || null,
+    };
+  }
+
+  if (strategy === "electron-updater-yml") {
+    const rawText = await fetchBoundedText(target.feedUrl, { fetchImpl, allowLocalTest });
+    const parsed = parseElectronUpdaterYaml(rawText);
+    if (!parsed.version || parsed.files.length === 0) {
+      throw new Error(`electron-updater YAML missing version or files for ${target.id}`);
+    }
+    const matcher = target.fileMatchRegex ? new RegExp(target.fileMatchRegex, "i") : null;
+    const chosen = matcher ? parsed.files.find((f) => f.url && matcher.test(f.url)) : parsed.files[0];
+    if (!chosen || !chosen.url) {
+      throw new Error(`electron-updater YAML had no matching file for ${target.id}`);
+    }
+    const resolvedUrl = new URL(chosen.url, target.feedUrl).toString();
+    const validUrl = validateUpstreamUrl(resolvedUrl, { allowLocalTest }).toString();
+    return {
+      url: validUrl,
+      version: parsed.version,
+      expectedSizeBytes: Number.isSafeInteger(chosen.size) && chosen.size > 0 ? chosen.size : null,
+      expectedSha256: null,
+      expectedSha512: chosen.sha512 ? String(chosen.sha512).trim() : null,
+      etag: chosen.sha512 ? String(chosen.sha512).trim() : null,
       releaseNotesUrl: target.releaseNotesUrl || null,
     };
   }
@@ -246,7 +344,8 @@ export async function downloadAndHashFile(
 
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   const tempPath = `${destPath}.part`;
-  const hasher = crypto.createHash("sha256");
+  const hasher256 = crypto.createHash("sha256");
+  const hasher512 = crypto.createHash("sha512");
   let sizeBytes = 0;
 
   try {
@@ -258,7 +357,8 @@ export async function downloadAndHashFile(
         nodeStream.destroy(new Error(`Upstream installer exceeded maxBytes ceiling (${maxBytes}).`));
         return;
       }
-      hasher.update(chunk);
+      hasher256.update(chunk);
+      hasher512.update(chunk);
     });
     await pipeline(nodeStream, out);
     fs.renameSync(tempPath, destPath);
@@ -274,7 +374,8 @@ export async function downloadAndHashFile(
   return {
     finalUrl: current,
     sizeBytes,
-    sha256: hasher.digest("hex"),
+    sha256: hasher256.digest("hex"),
+    sha512Base64: hasher512.digest("base64"),
   };
 }
 
@@ -366,6 +467,11 @@ export async function runProbeCycle({
     if (candidate.expectedSha256 && downloaded.sha256 !== candidate.expectedSha256) {
       throw new Error(
         `SHA-256 mismatch for ${slotKey}: expected ${candidate.expectedSha256}, got ${downloaded.sha256}`,
+      );
+    }
+    if (candidate.expectedSha512 && downloaded.sha512Base64 !== candidate.expectedSha512) {
+      throw new Error(
+        `SHA-512 mismatch for ${slotKey}: expected ${candidate.expectedSha512}, got ${downloaded.sha512Base64}`,
       );
     }
 

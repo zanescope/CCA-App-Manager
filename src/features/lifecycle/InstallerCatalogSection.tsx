@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { useFlavor } from "../../app/FlavorContext";
 import { BusyButton } from "../../shared/BusyButton";
-import type { AllAppsScanReport, CatalogArtifactSummary, InstallerKind } from "../../shared/ipc";
+import type { CatalogArtifactSummary, InstallerKind } from "../../shared/ipc";
 import { DownloadIcon } from "../../ui/Icons";
 import {
   SUPPORTED_CATALOG_PLATFORMS,
@@ -9,14 +8,15 @@ import {
   detectCurrentPlatform,
   extractUrlHost,
   isGitHubHostedUrl,
-  loadCustomDownloadSources,
-  loadSelectedDownloadSourceId,
-  saveCustomDownloadSources,
-  saveSelectedDownloadSourceId,
   validateCustomSourceInput,
   type CatalogPlatform,
-  type DownloadSourceProfile,
 } from "./catalogSources";
+import {
+  clientKeyForAppId,
+  isCurrentHostPlatform,
+  isDirectlyLaunchableInstaller,
+  selectPreferredSourceUrl,
+} from "./clientUpdates";
 import type { LifecycleController } from "./useLifecycle";
 
 interface InstallerCatalogSectionProps {
@@ -75,65 +75,36 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function isCurrentHostPlatform(scan: AllAppsScanReport | null, artifactPlatform: string): boolean {
-  const os = (scan?.os ?? "").toLowerCase();
-  if (!os || os === "browser-preview") return true;
-  if (os === "windows") return artifactPlatform.startsWith("windows");
-  if (os === "macos" || os === "darwin") return artifactPlatform.startsWith("macos");
-  if (os === "linux") return artifactPlatform.startsWith("linux");
-  return false;
-}
-
-function isDirectlyLaunchableInstaller(fileName: string, osRaw?: string): boolean {
-  const lower = fileName.toLowerCase();
-  const os = (osRaw ?? "").toLowerCase();
-  if (!os || os === "browser-preview" || os === "windows") {
-    return (
-      lower.endsWith(".exe") ||
-      lower.endsWith(".msi") ||
-      lower.endsWith(".msix") ||
-      lower.endsWith(".msixbundle")
-    );
-  }
-  if (os === "macos" || os === "darwin") {
-    return lower.endsWith(".dmg") || lower.endsWith(".pkg");
-  }
-  if (os === "linux") {
-    return lower.endsWith(".deb") || lower.endsWith(".rpm");
-  }
-  return false;
-}
-
 export function InstallerCatalogSection({
   privacyMode,
   lifecycle,
   filterAppId,
   embedded = false,
 }: InstallerCatalogSectionProps) {
-  const { flavor } = useFlavor();
   const {
     scan,
     busyAction,
     fetchedCatalog,
     downloadedArtifacts,
+    allDownloadSources: rawSources,
+    activeDownloadSource,
+    clientUpdates,
+    selectDownloadSource,
+    addCustomDownloadSource,
+    removeCustomDownloadSource,
     handleFetchCatalogManifest,
     handleDownloadCatalogArtifact,
+    handleInstallOrUpdateCatalogArtifact,
     handleRevealDownloadedArtifact,
     handleLaunchVerifiedInstaller,
     handleImportCodexArchive,
   } = lifecycle;
 
-  const defaultSources = useMemo(() => buildDefaultDownloadSources(flavor), [flavor]);
-  const [customSources, setCustomSources] = useState<DownloadSourceProfile[]>(() => loadCustomDownloadSources());
-  const allSources = useMemo(() => [...defaultSources, ...customSources], [defaultSources, customSources]);
-
-  const [selectedSourceId, setSelectedSourceId] = useState<string>(
-    () => loadSelectedDownloadSourceId() ?? defaultSources[0]?.id ?? "github-official",
+  const allDownloadSources = useMemo(
+    () => (rawSources && rawSources.length > 0 ? rawSources : buildDefaultDownloadSources(null)),
+    [rawSources],
   );
-  const activeSource = useMemo(
-    () => allSources.find((src) => src.id === selectedSourceId) ?? allSources[0],
-    [allSources, selectedSourceId],
-  );
+  const activeSource = activeDownloadSource ?? allDownloadSources[0];
 
   const detectedPlatform = detectCurrentPlatform(scan);
   const [selectedPlatform, setSelectedPlatform] = useState<CatalogPlatform>(detectedPlatform);
@@ -153,13 +124,9 @@ export function InstallerCatalogSection({
   const [customError, setCustomError] = useState<string | null>(null);
   const [selectedEntrySources, setSelectedEntrySources] = useState<Record<string, string>>({});
 
-  function handleSelectSource(id: string) {
-    setSelectedSourceId(id);
-    saveSelectedDownloadSourceId(id);
-  }
-
   function handleSaveCustomSource() {
-    const base = defaultSources[0];
+    const base = allDownloadSources[0];
+    if (!base) return;
     const result = validateCustomSourceInput({
       label: customLabel,
       mode: customMode,
@@ -172,10 +139,7 @@ export function InstallerCatalogSection({
       setCustomError(result.error);
       return;
     }
-    const next = [...customSources, result.profile];
-    setCustomSources(next);
-    saveCustomDownloadSources(next);
-    handleSelectSource(result.profile.id);
+    addCustomDownloadSource(result.profile);
     setAddingCustom(false);
     setCustomLabel("");
     setCustomUrl("");
@@ -185,11 +149,7 @@ export function InstallerCatalogSection({
 
   function handleRemoveActiveCustomSource() {
     if (!activeSource || activeSource.kind !== "custom") return;
-    const next = customSources.filter((item) => item.id !== activeSource.id);
-    setCustomSources(next);
-    saveCustomDownloadSources(next);
-    const fallbackId = defaultSources[0]?.id ?? "github-official";
-    handleSelectSource(fallbackId);
+    removeCustomDownloadSource(activeSource.id);
   }
 
   const visibleApps = useMemo<CatalogArtifactSummary[]>(() => {
@@ -202,18 +162,7 @@ export function InstallerCatalogSection({
 
   function resolveEntrySourceUrl(app: CatalogArtifactSummary): string | null {
     const key = `${app.id}:${app.version}:${app.platform}`;
-    const chosen = selectedEntrySources[key];
-    if (chosen && app.sources.some((src) => src.url === chosen)) {
-      return chosen;
-    }
-    const ordered = [...app.sources].sort((a, b) => a.priority - b.priority);
-    if (activeSource?.mirrorPrefix) {
-      const githubFirst = ordered.find((src) => isGitHubHostedUrl(src.url));
-      if (githubFirst) {
-        return githubFirst.url;
-      }
-    }
-    return ordered[0]?.url ?? null;
+    return selectPreferredSourceUrl(app, activeSource?.mirrorPrefix, selectedEntrySources[key]);
   }
 
   const content = (
@@ -232,9 +181,9 @@ export function InstallerCatalogSection({
             className="catalog-source-select"
             value={activeSource?.id ?? ""}
             disabled={privacyMode || busyAction}
-            onChange={(e) => handleSelectSource(e.target.value)}
+            onChange={(e) => selectDownloadSource(e.target.value)}
           >
-            {allSources.map((src) => (
+            {allDownloadSources.map((src) => (
               <option key={src.id} value={src.id}>
                 {privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label}
               </option>
@@ -364,7 +313,7 @@ export function InstallerCatalogSection({
           <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
             <strong style={{ fontSize: 13.5, display: "inline-flex", alignItems: "center", gap: 6 }}>
               <DownloadIcon size={14} />
-              <span>客户端安装包下载（Codex / Claude / Antigravity）</span>
+              <span>客户端更新与安装包下载（Codex / Claude / Antigravity）</span>
             </strong>
             <select
               aria-label="目标平台"
@@ -386,6 +335,11 @@ export function InstallerCatalogSection({
                 {fetchedCatalog.pinned ? "清单 SHA-256 已钉扎" : "未钉扎清单 · 仍校验包 SHA-256"}
               </span>
             )}
+            {fetchedCatalog && selectedPlatform === detectedPlatform && (clientUpdates?.availableCount ?? 0) > 0 && (
+              <span className="status-badge status-warn">
+                发现 {clientUpdates?.availableCount} 项可更新
+              </span>
+            )}
           </div>
           <BusyButton
             busyKey="catalog:Fetch"
@@ -396,10 +350,11 @@ export function InstallerCatalogSection({
               await handleFetchCatalogManifest(activeSource.manifestUrl, {
                 expectedManifestSha256: activeSource.expectedManifestSha256 ?? null,
                 mirrorPrefix: activeSource.mirrorPrefix ?? null,
+                sourceLabel: activeSource.label,
               });
             }}
           >
-            检测并拉取安装包列表
+            检查更新并拉取列表
           </BusyButton>
         </div>
 
@@ -433,6 +388,19 @@ export function InstallerCatalogSection({
               const downloaded = downloadedArtifacts?.[itemKey];
               const downloadedLower = downloaded?.fileName.toLowerCase() ?? "";
               const hostMatches = isCurrentHostPlatform(scan, app.platform);
+              const clientKey = clientKeyForAppId(app.id);
+              const updateInfo =
+                hostMatches && clientKey && app.kind === "desktop"
+                  ? (clientUpdates?.byClient?.[clientKey] ?? null)
+                  : null;
+              const isCodexEntry =
+                hostMatches &&
+                clientKey === "codex" &&
+                (app.installerKind === "portable-zip" ||
+                  (chosenSourceUrl?.toLowerCase().endsWith(".msix") ?? false) ||
+                  (chosenSourceUrl?.toLowerCase().endsWith(".zip") ?? false) ||
+                  downloadedLower.endsWith(".msix") ||
+                  downloadedLower.endsWith(".zip"));
               const isCodexPortableCandidate =
                 hostMatches &&
                 app.id.toLowerCase().includes("codex") &&
@@ -446,6 +414,10 @@ export function InstallerCatalogSection({
                   hostMatches &&
                   isDirectlyLaunchableInstaller(downloaded.fileName, scan?.os),
               );
+              const showDirectUpdatePrimary =
+                hostMatches &&
+                app.kind === "desktop" &&
+                (updateInfo?.status === "update-available" || updateInfo?.status === "not-installed");
               return (
                 <div key={itemKey} className="catalog-item-card">
                   <div className="extension-row" style={{ background: "transparent", border: 0, padding: 0 }}>
@@ -455,6 +427,22 @@ export function InstallerCatalogSection({
                         <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                           <strong style={{ fontSize: 13.5 }}>{formatAppName(app.id)}</strong>
                           <span className="status-badge status-ok">v{app.version}</span>
+                          {updateInfo?.status === "update-available" && (
+                            <span className="status-badge status-warn">
+                              可更新{updateInfo.localVersion ? ` · 当前 v${updateInfo.localVersion}` : ""}
+                            </span>
+                          )}
+                          {updateInfo?.status === "up-to-date" && (
+                            <span className="status-badge status-ok">已是最新</span>
+                          )}
+                          {updateInfo?.status === "ahead" && (
+                            <span className="status-badge status-missing">
+                              本地较新{updateInfo.localVersion ? ` v${updateInfo.localVersion}` : ""}
+                            </span>
+                          )}
+                          {updateInfo?.status === "not-installed" && (
+                            <span className="status-badge status-missing">本机未安装</span>
+                          )}
                           <span className="status-badge status-missing">{INSTALLER_KIND_LABELS[app.installerKind]}</span>
                         </div>
                         <div className="client-hero-sub">
@@ -495,9 +483,34 @@ export function InstallerCatalogSection({
                         </select>
                       )}
 
+                      {showDirectUpdatePrimary && (
+                        <BusyButton
+                          busyKey={`catalog:InstallOrUpdate:${itemKey}`}
+                          className="btn btn-primary btn-sm"
+                          disabled={privacyMode || busyAction || !chosenSourceUrl}
+                          onAction={async () => {
+                            await handleInstallOrUpdateCatalogArtifact({
+                              catalog: fetchedCatalog.rawCatalog,
+                              manifestSha256: fetchedCatalog.manifestSha256,
+                              entry: app,
+                              selectedSourceUrl: chosenSourceUrl,
+                              mirrorPrefix: activeSource?.mirrorPrefix ?? null,
+                            });
+                          }}
+                        >
+                          {updateInfo?.status === "update-available"
+                            ? isCodexEntry
+                              ? "一键更新并汉化"
+                              : "下载并更新"
+                            : isCodexEntry
+                              ? "下载并安装便携版"
+                              : "下载并安装"}
+                        </BusyButton>
+                      )}
+
                       <BusyButton
                         busyKey={`catalog:Download:${itemKey}`}
-                        className="btn btn-primary btn-sm"
+                        className={showDirectUpdatePrimary ? "btn btn-sm" : "btn btn-primary btn-sm"}
                         disabled={privacyMode || busyAction || !chosenSourceUrl || !handleDownloadCatalogArtifact}
                         onAction={async () => {
                           if (!handleDownloadCatalogArtifact) return;
@@ -513,7 +526,7 @@ export function InstallerCatalogSection({
                         }}
                       >
                         <DownloadIcon size={13} />
-                        {downloaded ? "重新下载" : "下载安装包"}
+                        {downloaded ? "重新下载" : showDirectUpdatePrimary ? "仅下载" : "下载安装包"}
                       </BusyButton>
                     </div>
                   </div>

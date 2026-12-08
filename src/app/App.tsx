@@ -98,7 +98,7 @@ function accentStyle(accent?: string | null, theme: "dark" | "light" = "dark"): 
 
 const PAGE_HEADINGS: Record<TabKey, [string, string]> = {
   localize: ["汉化与备份管理", "选择单个客户端聚焦查看路径、纯 ASAR 汉化、版本绑定备份与字节级还原"],
-  install: ["安装与分级卸载", "切换国内镜像源下载 Codex / Claude / Antigravity 安装包，支持受管 L1–L4 安全卸载与离线导入"],
+  install: ["安装、更新与分级卸载", "切换国内镜像源检查并执行 Codex / Claude / Antigravity 更新与安装，支持受管 L1–L4 安全卸载与离线导入"],
   connect: ["接口配置与槽位切换", "官方订阅与第三方 API 无损互切，凭据仅写入系统钥匙串"],
   verify: ["模型与协议核验", "L0 接口连通性与 L1–L3 协议真伪、Token 计量与长上下文核验（不保存 API Key）"],
   audit: ["操作日志与词库管理", "本地 SHA-256 操作留痕、脱敏诊断包与离线 / 远程词库热更新"],
@@ -280,6 +280,7 @@ function Workbench() {
                 tab={tab}
                 setTab={navigate}
                 auditCount={audit.auditLogs.length}
+                updateCount={lifecycle.clientUpdates?.availableCount ?? 0}
                 portalLabel={portalClients.length ? portal?.displayName : undefined}
               />
             </div>
@@ -319,6 +320,7 @@ function Workbench() {
                     scan={lifecycle.scan}
                     privacyMode={privacyMode}
                     actions={localization}
+                    lifecycle={lifecycle}
                     focusCodex={focusCodexSetup}
                     handleCodexPortableClone={lifecycle.handleCodexPortableClone}
                     handleClaudePortableClone={lifecycle.handleClaudePortableClone}

@@ -1085,6 +1085,25 @@ body {
   gap: 8px;
 }
 
+.update-callout {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.update-check-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.nav-badge-warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid color-mix(in srgb, var(--warn-text) 28%, transparent);
+}
+
 /* =============================================================================
    Forms, Inputs, Segmented Controls & Tables
    ============================================================================= */

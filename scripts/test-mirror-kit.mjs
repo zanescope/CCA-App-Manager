@@ -8,7 +8,7 @@ import test from "node:test";
 import { buildCatalogArtifacts } from "../mirror-kit/scripts/lib/catalog.mjs";
 import { buildS3TargetUrl, presignS3GetUrl, signS3Request } from "../mirror-kit/scripts/lib/sigv4.mjs";
 import { parseSparkleAppcast } from "../mirror-kit/scripts/lib/sparkle.mjs";
-import { runProbeCycle } from "../mirror-kit/scripts/probe-upstream.mjs";
+import { parseElectronUpdaterYaml, runProbeCycle } from "../mirror-kit/scripts/probe-upstream.mjs";
 import { uploadFileToS3 } from "../mirror-kit/scripts/sync-s3.mjs";
 import { handleRequest, parseSingleByteRange, validateObjectKey } from "../mirror-kit/worker/download-router.mjs";
 import { dispatchAllTargets } from "../mirror-kit/worker/github-dispatcher.mjs";
@@ -511,4 +511,93 @@ test("github-dispatcher fans out workflow_dispatch calls and rejects malformed r
       ),
     /invalid/,
   );
+});
+
+test("electron-updater-yml strategy selects matching artifact and enforces official SHA-512 integrity", async () => {
+  const debBytes = Buffer.from("official-antigravity-deb-payload");
+  const debSha512 = crypto.createHash("sha512").update(debBytes).digest("base64");
+  const yml = [
+    "version: 2.38.0",
+    "files:",
+    "  - url: https://storage.example.invalid/Antigravity.AppImage",
+    "    sha512: AAAA",
+    "    size: 999",
+    "  - url: https://storage.example.invalid/Antigravity.deb",
+    `    sha512: ${debSha512}`,
+    `    size: ${debBytes.length}`,
+    "path: Antigravity.AppImage",
+  ].join("\r\n");
+
+  const parsed = parseElectronUpdaterYaml(yml);
+  assert.equal(parsed.version, "2.38.0");
+  assert.equal(parsed.files.length, 2);
+  assert.equal(parsed.files[1].size, debBytes.length);
+
+  const mockFetch = async (urlStr) => {
+    if (urlStr.endsWith("latest-x64-linux.yml")) {
+      return new Response(yml, { status: 200 });
+    }
+    if (urlStr.endsWith("Antigravity.deb")) {
+      return new Response(debBytes, { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-yml-probe-"));
+  try {
+    const res = await runProbeCycle({
+      config: {
+        targets: [
+          {
+            id: "antigravity-desktop",
+            kind: "desktop",
+            platform: "linux-x64",
+            installerKind: "native-installer",
+            enabled: true,
+            strategy: "electron-updater-yml",
+            feedUrl: "https://updater.example.invalid/manifest/latest-x64-linux.yml",
+            fileMatchRegex: "\\.deb$",
+            fileNameTemplate: "Antigravity-{version}-linux-x64.deb",
+            extension: ".deb",
+          },
+        ],
+      },
+      outDir: tmpDir,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(res.changed.length, 1);
+    assert.equal(res.changed[0].version, "2.38.0");
+    assert.equal(res.changed[0].sha256, sha256(debBytes));
+    assert.equal(res.changed[0].fileName, "Antigravity-2.38.0-linux-x64.deb");
+
+    // Corrupted payload must fail SHA-512 check
+    const badFetch = async (urlStr) => {
+      if (urlStr.endsWith("latest-x64-linux.yml")) return new Response(yml, { status: 200 });
+      return new Response(Buffer.from("tampered-deb-bytes-same-size-xxx"), { status: 200 });
+    };
+    await assert.rejects(
+      () =>
+        runProbeCycle({
+          config: {
+            targets: [
+              {
+                id: "antigravity-desktop",
+                kind: "desktop",
+                platform: "linux-x64",
+                installerKind: "native-installer",
+                enabled: true,
+                strategy: "electron-updater-yml",
+                feedUrl: "https://updater.example.invalid/manifest/latest-x64-linux.yml",
+                fileMatchRegex: "\\.deb$",
+              },
+            ],
+          },
+          outDir: tmpDir,
+          fetchImpl: badFetch,
+        }),
+      /SHA-512 mismatch/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -10,7 +10,7 @@ export type AntigravityAppOAuth = { clientId: string, };
 
 export type AntigravityAppPluginInstallResult = "installed" | "already-exists";
 
-export type AntigravityInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, hasBackup: boolean, cacheDirsFound: number, notes: Array<string>, };
+export type AntigravityInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, appVersion: string | null, hasBackup: boolean, cacheDirsFound: number, notes: Array<string>, };
 
 export type AntigravityLocalizeResult = { patch: VersionedPatchResult, preloadEntryPath: string, brandTitleMode: BrandTitleMode, entryCount: number, skipSelectorCount: number, clearedCacheDirs: Array<string>, skippedCacheDirs: Array<string>, packVersion: string, packSourceKind: string, };
 
@@ -56,7 +56,7 @@ export type CatalogSourceInfo = { kind: string, regionHint: string | null, prior
 
 export type ClaudeAppOAuth = { clientId: string, scope?: string, authorizationServer?: Array<string>, };
 
-export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, hasBackup: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
+export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
 
@@ -80,7 +80,7 @@ export type CodexAccountSidebarPreview = { action: CodexAccountSidebarAction, ve
 
 export type CodexArchiveInstallResult = { publish: DirPublishOutcome, installRoot: string, asarPath: string, exePath: string, detectedVersion: string, baselineStateAfterPublish: InstallBaselineState, relocalizeStatus: RelocalizeHandoffStatus, relocalizeDetail: string, localizeResult: CodexLocalizeResult | null, };
 
-export type CodexInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, exePath: string | null, hasBackup: boolean, cliDetected: boolean, portableRecommended: boolean, notes: Array<string>, };
+export type CodexInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, cliDetected: boolean, portableRecommended: boolean, notes: Array<string>, };
 
 export type CodexLocaleRevertStatus = "reverted" | "already-absent" | "conflict-preserved" | "no-patch-recorded";
 

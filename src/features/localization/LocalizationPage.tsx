@@ -3,7 +3,8 @@ import { BusyButton } from "../../shared/BusyButton";
 import { AllAppsScanReport } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { useFlavor } from "../../app/FlavorContext";
-import { CheckIcon, ChevronDownIcon, CopyIcon, ShieldIcon } from "../../ui/Icons";
+import { CheckIcon, ChevronDownIcon, CopyIcon, DownloadIcon, RefreshIcon, ShieldIcon } from "../../ui/Icons";
+import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { CodexAccountSidebarSetup } from "./CodexAccountSidebarSetup";
 import { LocalizationController } from "./useLocalization";
 
@@ -13,6 +14,7 @@ export interface LocalizationPageProps {
   scan: AllAppsScanReport | null;
   privacyMode: boolean;
   actions: LocalizationController;
+  lifecycle?: LifecycleController;
   focusCodex?: boolean;
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
@@ -180,6 +182,7 @@ export interface ClientLocalizationHeaderProps {
   scan: AllAppsScanReport | null;
   privacyMode: boolean;
   actions: LocalizationController;
+  lifecycle?: LifecycleController;
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
   codexHeadingRef?: RefObject<HTMLHeadingElement | null>;
@@ -412,6 +415,7 @@ export function ClientLocalizationCard({
   scan,
   privacyMode,
   actions,
+  lifecycle,
   handleCodexPortableClone,
   handleClaudePortableClone,
   codexHeadingRef,
@@ -486,6 +490,14 @@ export function ClientLocalizationCard({
       ? Boolean(scan?.claude.hasBackup)
       : Boolean(scan?.antigravity.hasBackup);
 
+  const localVersion = isCodex
+    ? (scan?.codex.appVersion ?? null)
+    : isClaude
+      ? (scan?.claude.appVersion ?? null)
+      : (scan?.antigravity.appVersion ?? null);
+
+  const updateInfo = lifecycle?.clientUpdates?.byClient?.[client] ?? null;
+
   const title = isCodex
     ? "Codex Desktop / CLI"
     : isClaude
@@ -531,6 +543,19 @@ export function ClientLocalizationCard({
               >
                 {detected ? formatInstallKind(installKind) : "未检测到"}
               </span>
+              {detected && localVersion && (
+                <span className="status-badge status-missing mono" title={`当前已安装版本：v${localVersion}`}>
+                  v{localVersion}
+                </span>
+              )}
+              {updateInfo?.status === "update-available" && updateInfo.latestVersion && (
+                <span className="status-badge status-warn">
+                  发现新版本 v{updateInfo.latestVersion}
+                </span>
+              )}
+              {updateInfo?.status === "up-to-date" && (
+                <span className="status-badge status-ok">已是最新</span>
+              )}
             </div>
             <div className="client-hero-sub">
               {isCodex && (
@@ -680,6 +705,19 @@ export function ClientLocalizationCard({
             </>
           )}
 
+          {headerOnly && lifecycle && (
+            <BusyButton
+              busyKey={`client-check-update:${client}`}
+              className="btn btn-sm"
+              disabled={privacyMode || lifecycle.busyAction}
+              onAction={() => lifecycle.handleCheckClientUpdates()}
+              title={`通过当前下载源检查 ${title} 更新`}
+            >
+              <RefreshIcon size={13} />
+              检查更新
+            </BusyButton>
+          )}
+
           <button
             type="button"
             className="btn btn-ghost btn-sm"
@@ -693,6 +731,30 @@ export function ClientLocalizationCard({
           </button>
         </div>
       </div>
+
+      {/* Inline one-click client update callout when a newer version is available */}
+      {lifecycle && updateInfo?.status === "update-available" && updateInfo.latestVersion && (
+        <div className="hint-callout update-callout" role="status">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+            <DownloadIcon size={14} />
+            <span>
+              发现 <strong>{updateInfo.displayName}</strong> 新版本{" "}
+              <span className="mono">v{updateInfo.latestVersion}</span>
+              {localVersion ? `（当前 v${localVersion}）` : ""}
+              {lifecycle.activeDownloadSource ? ` · 将通过「${lifecycle.activeDownloadSource.label}」下载校验` : ""}
+              {isCodex ? "并自动更新便携版与汉化。" : "并运行官方安装程序。"}
+            </span>
+          </div>
+          <BusyButton
+            busyKey={`client-update:${client}`}
+            className="btn btn-primary btn-sm"
+            disabled={privacyMode || lifecycle.busyAction}
+            onAction={() => lifecycle.handleUpdateClient(client)}
+          >
+            {isCodex ? `一键更新到 v${updateInfo.latestVersion}` : `下载并更新到 v${updateInfo.latestVersion}`}
+          </BusyButton>
+        </div>
+      )}
 
       {/* Unified actionable MSIX portable-copy callout for both Codex and Claude */}
       {showPortableHint && (
@@ -801,6 +863,7 @@ export function LocalizationPage({
   scan,
   privacyMode,
   actions,
+  lifecycle,
   focusCodex,
   handleCodexPortableClone,
   handleClaudePortableClone,
@@ -823,6 +886,7 @@ export function LocalizationPage({
     shortName: string;
     glyph: string;
     detected: boolean;
+    version: string | null;
     kindLabel: string;
     subRight: string;
     subLeft: string;
@@ -832,8 +896,13 @@ export function LocalizationPage({
       shortName: "Codex",
       glyph: "CX",
       detected: Boolean(scan?.codex.detected),
+      version: scan?.codex.appVersion ?? null,
       kindLabel: scan?.codex.detected ? formatInstallKind(scan.codex.installKind) : "未检测到",
-      subLeft: scan?.codex.cliDetected ? "CLI 已就绪" : "CLI 未检测",
+      subLeft: scan?.codex.appVersion
+        ? `v${scan.codex.appVersion}`
+        : scan?.codex.cliDetected
+          ? "CLI 已就绪"
+          : "CLI 未检测",
       subRight: scan?.backupCheckPending && scan.codex.detected ? "校验中" : scan?.codex.hasBackup ? "备份已就绪" : "暂无备份",
     },
     {
@@ -841,8 +910,13 @@ export function LocalizationPage({
       shortName: "Claude",
       glyph: "CL",
       detected: Boolean(scan?.claude.detected),
+      version: scan?.claude.appVersion ?? null,
       kindLabel: scan?.claude.detected ? formatInstallKind(scan.claude.installKind) : "未检测到",
-      subLeft: scan?.claude.cliDetected ? "Code 已就绪" : "Code 未检测",
+      subLeft: scan?.claude.appVersion
+        ? `v${scan.claude.appVersion}`
+        : scan?.claude.cliDetected
+          ? "Code 已就绪"
+          : "Code 未检测",
       subRight: scan?.backupCheckPending && scan.claude.detected ? "校验中" : scan?.claude.hasBackup ? "备份已就绪" : "暂无备份",
     },
     {
@@ -850,18 +924,72 @@ export function LocalizationPage({
       shortName: "Antigravity",
       glyph: "AG",
       detected: Boolean(scan?.antigravity.detected),
+      version: scan?.antigravity.appVersion ?? null,
       kindLabel: scan?.antigravity.detected ? formatInstallKind(scan.antigravity.installKind) : "未检测到",
-      subLeft: `缓存 ${scan?.antigravity.cacheDirsFound ?? 0} 处`,
+      subLeft: scan?.antigravity.appVersion
+        ? `v${scan.antigravity.appVersion}`
+        : `缓存 ${scan?.antigravity.cacheDirsFound ?? 0} 处`,
       subRight: scan?.backupCheckPending && scan.antigravity.detected ? "校验中" : scan?.antigravity.hasBackup ? "备份已就绪" : "暂无备份",
     },
   ];
 
+  const availableUpdates = lifecycle?.clientUpdates?.availableCount ?? 0;
+  const quickSources = lifecycle?.allDownloadSources ?? [];
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* On-demand Client Update Check Strip (Zero background requests until clicked) */}
+      {lifecycle && lifecycle.handleCheckClientUpdates && quickSources.length > 0 && (
+        <section className="card card-compact update-check-bar" aria-label="客户端更新检查">
+          <div style={{ minWidth: 0, flex: "1 1 280px" }}>
+            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <strong style={{ fontSize: 13.5 }}>客户端版本更新检查</strong>
+              {lifecycle.fetchedCatalog ? (
+                availableUpdates > 0 ? (
+                  <span className="status-badge status-warn">发现 {availableUpdates} 个客户端可更新</span>
+                ) : (
+                  <span className="status-badge status-ok">已装客户端均为最新</span>
+                )
+              ) : (
+                <span className="status-badge status-missing">手动触发 · 不在后台自动联网</span>
+              )}
+            </div>
+            <p className="brand-sub" style={{ marginTop: 2 }}>
+              针对国内网络优化：通过所选镜像源比对 Codex、Claude、Antigravity 最新版本，支持一键下载校验并更新。
+            </p>
+          </div>
+          <div className="catalog-source-controls">
+            <select
+              aria-label="快速切换更新源"
+              className="catalog-platform-select"
+              value={lifecycle.activeDownloadSource?.id ?? ""}
+              disabled={privacyMode || lifecycle.busyAction}
+              onChange={(e) => lifecycle.selectDownloadSource?.(e.target.value)}
+            >
+              {quickSources.map((src) => (
+                <option key={src.id} value={src.id}>
+                  {privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label}
+                </option>
+              ))}
+            </select>
+            <BusyButton
+              busyKey="localize:CheckUpdates"
+              className="btn btn-primary btn-sm"
+              disabled={privacyMode || lifecycle.busyAction || !lifecycle.activeDownloadSource}
+              onAction={() => lifecycle.handleCheckClientUpdates()}
+            >
+              <RefreshIcon size={13} />
+              检查客户端更新
+            </BusyButton>
+          </div>
+        </section>
+      )}
+
       {/* Top 3-Client Selector Cards (Scheme B Single-Client Focus) */}
       <div className="client-switcher-grid" role="tablist" aria-label="选择客户端工作区">
         {clients.map((c) => {
           const active = c.id === focusedClient;
+          const upd = lifecycle?.clientUpdates?.byClient?.[c.id];
           return (
             <button
               key={c.id}
@@ -879,13 +1007,17 @@ export function LocalizationPage({
                   </span>
                   <span className="switcher-name">{c.shortName}</span>
                 </span>
-                <span className={`status-badge ${c.detected ? "status-ok" : "status-missing"}`}>
-                  {c.kindLabel}
-                </span>
+                {upd?.status === "update-available" && upd.latestVersion ? (
+                  <span className="status-badge status-warn">可更新 v{upd.latestVersion}</span>
+                ) : (
+                  <span className={`status-badge ${c.detected ? "status-ok" : "status-missing"}`}>
+                    {c.kindLabel}
+                  </span>
+                )}
               </div>
               <div className="switcher-meta">
-                <span>{c.subLeft}</span>
-                <span>{c.subRight}</span>
+                <span className={c.version ? "mono" : undefined}>{c.subLeft}</span>
+                <span>{upd?.status === "up-to-date" ? "已是最新" : c.subRight}</span>
               </div>
             </button>
           );
@@ -899,6 +1031,7 @@ export function LocalizationPage({
         scan={scan}
         privacyMode={privacyMode}
         actions={actions}
+        lifecycle={lifecycle}
         handleCodexPortableClone={handleCodexPortableClone}
         handleClaudePortableClone={handleClaudePortableClone}
         codexHeadingRef={codexHeading}

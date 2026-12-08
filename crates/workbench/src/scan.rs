@@ -17,6 +17,88 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+fn normalize_appx_identity_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() == 4
+        && parts[3] == "0"
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(parts[..3].join("."));
+    }
+    Some(trimmed.to_string())
+}
+
+fn read_appx_manifest_version(install_root: &Path) -> Option<String> {
+    let manifest_path = install_root.join("AppxManifest.xml");
+    if !manifest_path.is_file() || fs_guard::is_symlink_or_reparse(&manifest_path).unwrap_or(true) {
+        return None;
+    }
+    let xml = std::fs::read_to_string(&manifest_path).ok()?;
+    let start = xml.find("<Identity")?;
+    let end = xml[start..].find('>')? + start;
+    let tag = &xml[start..=end];
+    let needle = "Version=\"";
+    let mut from = 0usize;
+    while let Some(rel) = tag[from..].find(needle) {
+        let pos = from + rel;
+        let ok = pos == 0
+            || tag.as_bytes()[pos - 1].is_ascii_whitespace()
+            || tag.as_bytes()[pos - 1] == b'<';
+        if ok {
+            let val_start = pos + needle.len();
+            let val_end = tag[val_start..].find('"')? + val_start;
+            return normalize_appx_identity_version(&tag[val_start..val_end]);
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+/// Extract a client's authoritative installed version read-only:
+/// 1. `package.json` `version` inside `app.asar` (exact match with upstream update feeds, avoiding
+///    Microsoft Store MSIX wrapper version drift such as `26.1201.5006.0` vs `26.1201.41126`).
+/// 2. Fallback: Windows Squirrel `app-X.Y.Z` install folder name.
+/// 3. Fallback: MSIX `AppxManifest.xml` `<Identity Version="..."/>` (normalized).
+pub(crate) fn detect_local_app_version(
+    primary_asar: Option<&str>,
+    install_root: Option<&str>,
+) -> Option<String> {
+    if let Some(asar) = primary_asar {
+        let asar_path = Path::new(asar);
+        if asar_path.is_file() {
+            if let Ok(parsed) = asar_core::open_header(asar_path) {
+                if let Some(ver) = parsed
+                    .extract_package_version()
+                    .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
+                    .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("unknown"))
+                {
+                    return Some(ver);
+                }
+            }
+        }
+    }
+    if let Some(root) = install_root.map(Path::new) {
+        if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
+            if let Some(suffix) = name.strip_prefix("app-") {
+                let clean = suffix.trim();
+                if clean.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+        if let Some(ver) = read_appx_manifest_version(root) {
+            return Some(ver);
+        }
+    }
+    None
+}
+
 fn normalized_scan_path_key(path: &Path) -> String {
     let raw = tx_engine::checked_path(path)
         .unwrap_or_else(|_| path.to_path_buf())
@@ -511,6 +593,29 @@ fn scan_results(
     }
 
     coordinator.path_guard.set_scan(roots, all_targets)?;
+    let (codex_version, claude_version, ag_version) = std::thread::scope(|scope| {
+        let c_asar = codex.asar_path.as_deref();
+        let c_root = codex.install_root.as_deref();
+        let cl_asar = claude
+            .app_asar_path
+            .as_deref()
+            .or(claude.frontend_asar_path.as_deref());
+        let cl_root = claude.install_root.as_deref();
+        let ag_asar = antigravity.asar_path.as_deref();
+        let ag_root = antigravity.install_root.as_deref();
+
+        let t_codex = scope.spawn(move || detect_local_app_version(c_asar, c_root));
+        let t_claude = scope.spawn(move || detect_local_app_version(cl_asar, cl_root));
+        let t_ag = scope.spawn(move || detect_local_app_version(ag_asar, ag_root));
+        (
+            t_codex.join().ok().flatten(),
+            t_claude.join().ok().flatten(),
+            t_ag.join().ok().flatten(),
+        )
+    });
+    codex.app_version = codex_version;
+    claude.app_version = claude_version;
+    antigravity.app_version = ag_version;
     codex.has_backup = false;
     claude.has_backup = false;
     antigravity.has_backup = false;
@@ -634,6 +739,48 @@ mod tests {
         run_scan(true);
         assert_eq!(coordinator.audit_store.list().unwrap()[0].action, "scan");
         assert!(!base.join("shared").exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn detect_local_app_version_prefers_asar_package_json_with_squirrel_and_appx_fallbacks() {
+        let base = std::env::temp_dir().join(format!(
+            "cca-ver-detect-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        ));
+        let msix_root = base.join("OpenAI.Codex_26.1201.5006.0_x64");
+        let asar_path = msix_root.join("app/resources/app.asar");
+        std::fs::create_dir_all(asar_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            msix_root.join("AppxManifest.xml"),
+            r#"<Package><Identity Name="OpenAI.Codex" Version="26.1201.5006.0" /></Package>"#,
+        )
+        .unwrap();
+        let mut builder = asar_core::fixture::AsarFixtureBuilder::new();
+        builder.with_package_version("openai-codex-electron", "26.1201.41126");
+        builder.write_to_disk(&asar_path).unwrap();
+
+        // Prefers app.asar package.json over MSIX wrapper version
+        assert_eq!(
+            detect_local_app_version(
+                Some(&asar_path.display().to_string()),
+                Some(&msix_root.display().to_string())
+            ),
+            Some("26.1201.41126".into())
+        );
+        // Falls back to normalized AppxManifest.xml when app.asar is missing
+        assert_eq!(
+            detect_local_app_version(None, Some(&msix_root.display().to_string())),
+            Some("26.1201.5006".into())
+        );
+        // Falls back to Squirrel app-X.Y.Z folder name
+        let sq_root = base.join("app-18.35363.2");
+        std::fs::create_dir_all(&sq_root).unwrap();
+        assert_eq!(
+            detect_local_app_version(None, Some(&sq_root.display().to_string())),
+            Some("18.35363.2".into())
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 }

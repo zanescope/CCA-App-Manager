@@ -6,6 +6,7 @@ interface WorkbenchNavigationProps {
   tab: TabKey;
   setTab: (tab: TabKey) => void;
   auditCount: number;
+  updateCount?: number;
   portalLabel?: string;
 }
 
@@ -13,6 +14,7 @@ export function WorkbenchNavigation({
   tab,
   setTab,
   auditCount,
+  updateCount = 0,
   portalLabel,
 }: WorkbenchNavigationProps) {
   return (
@@ -34,8 +36,13 @@ export function WorkbenchNavigation({
       >
         <span className="tab-main">
           <PackageIcon size={15} />
-          <span>安装与卸载</span>
+          <span>安装与更新</span>
         </span>
+        {updateCount > 0 && (
+          <span className="nav-badge nav-badge-warn" title={`发现 ${updateCount} 个客户端可更新`}>
+            {updateCount}
+          </span>
+        )}
       </button>
       <button
         type="button"
