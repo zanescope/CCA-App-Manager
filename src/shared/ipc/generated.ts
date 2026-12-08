@@ -120,6 +120,28 @@ export type ConnectionStatus = { slot: ConnectionSlot | null, hasSavedProvider: 
 
 export type ContextLength = "standard" | "long" | "extended";
 
+export type DeepCleanCategory = "l1-app-body" | "l2-tool-state" | "l3-caches-and-vm" | "l3-session-and-traces" | "l4-user-data";
+
+export type DeepCleanExecutionReport = { app: TargetApp, mode: DeepCleanMode, txId: string, removedItems: Array<string>, launchedUninstallers: Array<string>, failedItems: Array<DeepCleanFailure>, preservedL4Count: number, freedBytes: number, backupDir: string | null, };
+
+export type DeepCleanFailure = { target: string, kind: DeepCleanItemKind, reason: string, };
+
+export type DeepCleanItemKind = "native-uninstaller" | "msix-package" | "directory" | "file" | "json-account-scrub" | "shortcut" | "registry-hkcu" | "credential";
+
+export type DeepCleanMode = "uninstall-and-clean" | "clean-traces-only";
+
+export type DeepCleanPlan = { app: TargetApp, mode: DeepCleanMode, effectiveSelection: DeepCleanSelection, installedDetected: boolean, runningProcesses: Array<string>, items: Array<DeepCleanPlanItem>, protectedItems: Array<DeepCleanProtectedSummary>, advisories: Array<string>, totalDiscoveredBytes: number, totalRemoveBytes: number, removeItemCount: number, l4ConfirmationRequired: boolean, planDigest: string, };
+
+export type DeepCleanPlanItem = { id: string, category: DeepCleanCategory, kind: DeepCleanItemKind, target: string, label: string, detail: string, bytes: number, willRemove: boolean, };
+
+export type DeepCleanProtectedSummary = { label: string, detail: string, present: boolean, };
+
+export type DeepCleanSelection = { mode: DeepCleanMode, includeL1AppBody: boolean, includeL2ToolState: boolean, includeL3CachesAndVm: boolean, includeL3SessionAndTraces: boolean, includeL3RegistryAndShortcuts: boolean, includeL3Credentials: boolean, includeL4UserData: boolean,
+/**
+ * Mandatory explicit second-confirmation flag whenever `include_l4_user_data == true`.
+ */
+confirmL4DataLoss: boolean, };
+
 export type DirPublishOutcome = { txId: string, installId: string, destRoot: string, version: string, artifactSha256: string, newFingerprint: string, recoveredFromInterruptedPublish: boolean, rolledBackToPrevious: boolean, preservedUserFilesDir?: string, };
 
 export type ErrorCode = "process_running" | "operation_busy" | "install_id_conflict" | "l4_confirmation_required" | "manual_review_required" | "signature_failed" | "integrity_mismatch" | "unsafe_path" | "permission" | "timeout" | "network" | "precondition_failed" | "operation_cancelled" | "unknown";
@@ -298,6 +320,7 @@ export interface IpcCommands {
   download_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string }; result: string };
   estimate_model_verification: { args: { selection: VerificationSelection }; result: VerificationEstimate };
   evaluate_quit_policy: { args: { forceQuit?: boolean | null; confirmClose?: boolean | null }; result: QuitPolicy };
+  execute_deep_clean: { args: { app: TargetApp; expectedPlanDigest: string; cleanSelection: DeepCleanSelection }; result: DeepCleanExecutionReport };
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
   export_client_portal_package: { args: { client: PortalClient; presentation?: PortalPresentation | null }; result: string };
@@ -330,6 +353,7 @@ export interface IpcCommands {
   preview_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction }; result: CodexAccountSidebarPreview };
   preview_connection_import: { args: { importId: string; apiKey?: string | null }; result: SwitchPreview };
   preview_connection_switch: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: SwitchPreview };
+  preview_deep_clean: { args: { app: TargetApp; cleanSelection: DeepCleanSelection }; result: DeepCleanPlan };
   preview_uninstall_plan: { args: { installId: string; selection: UninstallSelection }; result: UninstallPlan };
   recover_connection_switch: { args: { client: ConnectionClient }; result: ConnectionSlot };
   recover_pending_transaction: { args: { app: string; installRoot: string; txId: string }; result: RecoveryOutcome };

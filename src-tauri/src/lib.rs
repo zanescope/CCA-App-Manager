@@ -132,6 +132,8 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::import_local_codex_archive,
             commands::preview_uninstall_plan,
             commands::execute_uninstall_plan,
+            commands::preview_deep_clean,
+            commands::execute_deep_clean,
             commands::get_operation_snapshot,
             commands::cancel_operation,
             commands::download_catalog_artifact,

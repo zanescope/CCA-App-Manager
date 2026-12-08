@@ -9,6 +9,7 @@ pub mod audit_store;
 mod client_adapter;
 pub mod config_health;
 pub mod coordinator;
+pub mod deep_clean;
 pub mod diagnostics;
 mod download;
 pub mod error;
@@ -60,6 +61,10 @@ pub use coordinator::{
     ClaudeStatusLineRemoveResult, CodexAccountSidebarAction, CodexAccountSidebarPreview,
     CodexNativeMcpInstallReport,
 };
+pub use deep_clean::{
+    DeepCleanCategory, DeepCleanExecutionReport, DeepCleanFailure, DeepCleanItemKind,
+    DeepCleanMode, DeepCleanPlan, DeepCleanPlanItem, DeepCleanProtectedSummary, DeepCleanSelection,
+};
 pub use diagnostics::{
     collect_diagnostics, export_diagnostics_json, scrub_diagnostics_text, DiagnosticReport,
 };
@@ -74,7 +79,7 @@ pub use electron_state::{
     PlatformSignatureVerifier,
 };
 pub use error::{ErrorCode, IpcError, WorkbenchError};
-pub use i18n_pack::PackLocale;
+pub use i18n_pack::{PackLocale, TargetApp};
 pub use installer::{
     build_zip_from_files, CatalogAppKind, DirPublishFault, DirPublishOutcome, InstallerKind,
     ManagedInstallRecord, ManifestProvenance, UninstallExecutionReport, UninstallFault,

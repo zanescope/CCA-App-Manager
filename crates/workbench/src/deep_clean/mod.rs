@@ -1,0 +1,1732 @@
+//! Unified tri-client (Claude / Codex / Antigravity) deep uninstaller & residual trace cleaner.
+//!
+//! Supports BOTH:
+//! - `UninstallAndClean`: invokes official/MSIX/managed uninstallers (L1) plus selected trace tiers.
+//! - `CleanTracesOnly`: preserves app binaries while safely purging caches/VM bundles (L3),
+//!   session/cookie/identity/HKCU/shortcut/credential traces (L3+), or full user data (L4).
+//!
+//! Security guarantees:
+//! - Strictly read-only dry-run preview with deterministic SHA-256 `plan_digest` binding.
+//! - Zero arbitrary frontend paths: every candidate is derived exclusively by the backend from
+//!   fixed OS user-profile roots and exact per-client allowlists.
+//! - Mandatory running-process blocking guard before touching any file, registry key, or uninstaller.
+//! - Non-following symlink/reparse cleanup (`remove_path_safely_no_follow`) so external symlink
+//!   targets (e.g. shared skills folders) can NEVER be traversed or deleted.
+//! - Explicit second confirmation required for L4 user data (`confirm_l4_data_loss`).
+//! - Durable audit log entry (`deep_clean_execute`) persisted for every run.
+//!
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+pub mod platform;
+pub mod roots;
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use fs_guard::is_symlink_or_reparse;
+use i18n_pack::TargetApp;
+use installer::{list_managed_installs, path_contains_or_equals, remove_managed_install};
+use serde::{Deserialize, Serialize};
+use tx_engine::{next_tx_id, retry_transient_fs, sha256_hex, AuditRecord};
+
+use crate::coordinator::OperationCoordinator;
+use crate::operation_guard::OperationPhase;
+use crate::process_guard::{check_app_processes_with_probe, ProcessProbe};
+use crate::{ErrorCode, WorkbenchError};
+
+use platform::{RealSystemTraceBackend, SystemTraceBackend};
+use roots::{
+    collect_protected_summaries, discover_filesystem_candidates, DiscoveredFsCandidate, HostDirs,
+    CLAUDE_ACCOUNT_SCRUB_KEYS,
+};
+
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeepCleanMode {
+    UninstallAndClean,
+    CleanTracesOnly,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeepCleanCategory {
+    L1AppBody,
+    L2ToolState,
+    L3CachesAndVm,
+    L3SessionAndTraces,
+    L4UserData,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeepCleanItemKind {
+    NativeUninstaller,
+    MsixPackage,
+    Directory,
+    File,
+    JsonAccountScrub,
+    Shortcut,
+    RegistryHkcu,
+    Credential,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeepCleanProtectedSummary {
+    pub label: String,
+    pub detail: String,
+    pub present: bool,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeepCleanSelection {
+    pub mode: DeepCleanMode,
+    pub include_l1_app_body: bool,
+    pub include_l2_tool_state: bool,
+    pub include_l3_caches_and_vm: bool,
+    pub include_l3_session_and_traces: bool,
+    pub include_l3_registry_and_shortcuts: bool,
+    pub include_l3_credentials: bool,
+    pub include_l4_user_data: bool,
+    /// Mandatory explicit second-confirmation flag whenever `include_l4_user_data == true`.
+    pub confirm_l4_data_loss: bool,
+}
+
+impl DeepCleanSelection {
+    pub fn normalized_for_preview(&self) -> Self {
+        let include_l1 = match self.mode {
+            DeepCleanMode::CleanTracesOnly => false,
+            DeepCleanMode::UninstallAndClean => self.include_l1_app_body,
+        };
+        Self {
+            mode: self.mode,
+            include_l1_app_body: include_l1,
+            include_l2_tool_state: self.include_l2_tool_state,
+            include_l3_caches_and_vm: self.include_l3_caches_and_vm,
+            include_l3_session_and_traces: self.include_l3_session_and_traces,
+            include_l3_registry_and_shortcuts: self.include_l3_registry_and_shortcuts,
+            include_l3_credentials: self.include_l3_credentials,
+            include_l4_user_data: self.include_l4_user_data,
+            confirm_l4_data_loss: false,
+        }
+    }
+
+    fn selects(&self, category: DeepCleanCategory, kind: DeepCleanItemKind) -> bool {
+        match category {
+            DeepCleanCategory::L1AppBody => {
+                self.mode == DeepCleanMode::UninstallAndClean && self.include_l1_app_body
+            }
+            DeepCleanCategory::L2ToolState => self.include_l2_tool_state,
+            DeepCleanCategory::L3CachesAndVm => self.include_l3_caches_and_vm,
+            DeepCleanCategory::L3SessionAndTraces => match kind {
+                DeepCleanItemKind::RegistryHkcu | DeepCleanItemKind::Shortcut => {
+                    self.include_l3_registry_and_shortcuts
+                }
+                DeepCleanItemKind::Credential => self.include_l3_credentials,
+                _ => self.include_l3_session_and_traces,
+            },
+            DeepCleanCategory::L4UserData => self.include_l4_user_data,
+        }
+    }
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeepCleanPlanItem {
+    pub id: String,
+    pub category: DeepCleanCategory,
+    pub kind: DeepCleanItemKind,
+    pub target: String,
+    pub label: String,
+    pub detail: String,
+    pub bytes: u64,
+    pub will_remove: bool,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeepCleanPlan {
+    pub app: TargetApp,
+    pub mode: DeepCleanMode,
+    pub effective_selection: DeepCleanSelection,
+    pub installed_detected: bool,
+    pub running_processes: Vec<String>,
+    pub items: Vec<DeepCleanPlanItem>,
+    pub protected_items: Vec<DeepCleanProtectedSummary>,
+    pub advisories: Vec<String>,
+    pub total_discovered_bytes: u64,
+    pub total_remove_bytes: u64,
+    pub remove_item_count: usize,
+    pub l4_confirmation_required: bool,
+    pub plan_digest: String,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeepCleanFailure {
+    pub target: String,
+    pub kind: DeepCleanItemKind,
+    pub reason: String,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeepCleanExecutionReport {
+    pub app: TargetApp,
+    pub mode: DeepCleanMode,
+    pub tx_id: String,
+    pub removed_items: Vec<String>,
+    pub launched_uninstallers: Vec<String>,
+    pub failed_items: Vec<DeepCleanFailure>,
+    pub preserved_l4_count: usize,
+    pub freed_bytes: u64,
+    pub backup_dir: Option<String>,
+}
+
+fn app_name(app: TargetApp) -> &'static str {
+    match app {
+        TargetApp::Codex => "codex",
+        TargetApp::Claude => "claude",
+        TargetApp::Antigravity => "antigravity",
+    }
+}
+
+fn normalized_key(target: &str) -> String {
+    let raw = target.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        raw.trim_end_matches('/').to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.trim_end_matches('/').to_string()
+    }
+}
+
+fn is_filesystem_kind(kind: DeepCleanItemKind) -> bool {
+    matches!(
+        kind,
+        DeepCleanItemKind::File | DeepCleanItemKind::Directory | DeepCleanItemKind::Shortcut
+    )
+}
+
+fn compute_deduped_bytes(items: &[DeepCleanPlanItem], only_will_remove: bool) -> u64 {
+    let fs_dirs: Vec<PathBuf> = items
+        .iter()
+        .filter(|i| (!only_will_remove || i.will_remove) && i.kind == DeepCleanItemKind::Directory)
+        .map(|i| PathBuf::from(&i.target))
+        .collect();
+
+    let mut total = 0u64;
+    for item in items {
+        if only_will_remove && !item.will_remove {
+            continue;
+        }
+        if !is_filesystem_kind(item.kind) {
+            continue;
+        }
+        let item_path = PathBuf::from(&item.target);
+        let shadowed_by_parent = fs_dirs.iter().any(|dir| {
+            normalized_key(&dir.to_string_lossy()) != normalized_key(&item.target)
+                && path_contains_or_equals(dir, &item_path)
+        });
+        if !shadowed_by_parent {
+            total = total.saturating_add(item.bytes);
+        }
+    }
+    total
+}
+
+#[derive(Serialize)]
+struct PlanDigestInput<'a> {
+    app: TargetApp,
+    selection: &'a DeepCleanSelection,
+    items: Vec<(DeepCleanCategory, DeepCleanItemKind, String, bool)>,
+}
+
+fn compute_plan_digest(
+    app: TargetApp,
+    selection: &DeepCleanSelection,
+    items: &[DeepCleanPlanItem],
+) -> String {
+    let input = PlanDigestInput {
+        app,
+        selection,
+        items: items
+            .iter()
+            .map(|i| (i.category, i.kind, normalized_key(&i.target), i.will_remove))
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&input).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+struct PlannedInternal {
+    plan: DeepCleanPlan,
+    fs_candidates: Vec<DiscoveredFsCandidate>,
+}
+
+fn build_deep_clean_plan_internal(
+    app: TargetApp,
+    selection: &DeepCleanSelection,
+    dirs: &HostDirs,
+    backend: &dyn SystemTraceBackend,
+    probe: &dyn ProcessProbe,
+) -> PlannedInternal {
+    let effective = selection.normalized_for_preview();
+    let proc_report = check_app_processes_with_probe(app_name(app), probe);
+
+    let fs_candidates = discover_filesystem_candidates(app, dirs);
+    let msix_pkgs = backend.list_msix_packages(app);
+    let hkcu_keys = backend.list_hkcu_keys(app);
+    let credentials = backend.list_credentials(app);
+    let advisories = backend.inspect_advisories(app);
+
+    let mut items: Vec<DeepCleanPlanItem> = Vec::new();
+    let mut seq = 0usize;
+    let mut push_item = |category: DeepCleanCategory,
+                         kind: DeepCleanItemKind,
+                         target: String,
+                         label: String,
+                         detail: String,
+                         bytes: u64| {
+        seq += 1;
+        let will_remove = effective.selects(category, kind);
+        items.push(DeepCleanPlanItem {
+            id: format!("dc-{}-{seq}", app_name(app)),
+            category,
+            kind,
+            target,
+            label,
+            detail,
+            bytes,
+            will_remove,
+        });
+    };
+
+    // MSIX Store packages (L1)
+    for pkg in msix_pkgs {
+        push_item(
+            DeepCleanCategory::L1AppBody,
+            DeepCleanItemKind::MsixPackage,
+            pkg.target,
+            pkg.label,
+            pkg.detail,
+            0,
+        );
+    }
+
+    // Filesystem candidates (L1 / L2 / L3 / L3+ / L4)
+    for cand in &fs_candidates {
+        push_item(
+            cand.category,
+            cand.kind,
+            cand.path.display().to_string(),
+            cand.label.clone(),
+            cand.detail.clone(),
+            cand.bytes,
+        );
+    }
+
+    // HKCU Registry keys (L3+)
+    for reg in hkcu_keys {
+        push_item(
+            DeepCleanCategory::L3SessionAndTraces,
+            DeepCleanItemKind::RegistryHkcu,
+            reg.target,
+            reg.label,
+            reg.detail,
+            0,
+        );
+    }
+
+    // OS Credential Manager / Keychain entries (L3+)
+    for cred in credentials {
+        push_item(
+            DeepCleanCategory::L3SessionAndTraces,
+            DeepCleanItemKind::Credential,
+            cred.target,
+            cred.label,
+            cred.detail,
+            0,
+        );
+    }
+
+    items.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+
+    let installed_detected = !dirs.detected_install_roots.is_empty()
+        || !dirs.managed_install_roots.is_empty()
+        || items
+            .iter()
+            .any(|i| i.category == DeepCleanCategory::L1AppBody);
+
+    let total_discovered_bytes = compute_deduped_bytes(&items, false);
+    let total_remove_bytes = compute_deduped_bytes(&items, true);
+    let remove_item_count = items.iter().filter(|i| i.will_remove).count();
+    let plan_digest = compute_plan_digest(app, &effective, &items);
+    let protected_items = collect_protected_summaries(app, dirs, &effective);
+
+    let plan = DeepCleanPlan {
+        app,
+        mode: effective.mode,
+        effective_selection: effective.clone(),
+        installed_detected,
+        running_processes: proc_report.running_processes,
+        items,
+        protected_items,
+        advisories,
+        total_discovered_bytes,
+        total_remove_bytes,
+        remove_item_count,
+        l4_confirmation_required: effective.include_l4_user_data,
+        plan_digest,
+    };
+
+    PlannedInternal {
+        plan,
+        fs_candidates,
+    }
+}
+
+/// Check every existing ancestor component of `target` (never accepting symlink or Windows
+/// junction/reparse ancestors, inspired by Claude Cage & claude-local-cleanup path hardening).
+fn has_symlink_or_reparse_ancestor(target: &Path) -> bool {
+    for ancestor in target.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        // Skip drive roots like `C:\` or `/`
+        if ancestor.parent().is_none() {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(ancestor) {
+            if meta.file_type().is_symlink() || is_symlink_or_reparse(ancestor).unwrap_or(true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryManifestEntry {
+    original_path: String,
+    backup_file: String,
+    sha256: String,
+    action: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryManifest {
+    tx_id: String,
+    app: String,
+    created_at: String,
+    entries: Vec<RecoveryManifestEntry>,
+}
+
+fn should_backup_before_removal(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == ".credentials.json"
+        || lower == "config.json.journal"
+        || lower == "auth.json"
+        || lower == "ant-did"
+        || lower == "ant-device-registry.json"
+}
+
+fn backup_file_to_recovery_dir(
+    recovery_dir: &Path,
+    source: &Path,
+    seq: usize,
+    action: &str,
+    manifest: &mut Vec<RecoveryManifestEntry>,
+) -> Result<(), WorkbenchError> {
+    let Ok(meta) = fs::symlink_metadata(source) else {
+        return Ok(());
+    };
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || is_symlink_or_reparse(source)?
+        || has_symlink_or_reparse_ancestor(source)
+    {
+        return Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            format!("拒绝备份并修改符号链接或重解析点文件：{}", source.display()),
+        ));
+    }
+    let bytes = fs::read(source)?;
+    let before_hash = sha256_hex(&bytes);
+    fs::create_dir_all(recovery_dir)?;
+    let base_name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let backup_name = format!("{seq:03}-{base_name}");
+    let backup_path = recovery_dir.join(&backup_name);
+    fs::write(&backup_path, &bytes)?;
+    let verified = fs::read(&backup_path)?;
+    if sha256_hex(&verified) != before_hash {
+        return Err(WorkbenchError::new(
+            ErrorCode::Unknown,
+            format!(
+                "恢复备份 SHA-256 校验失败，已中止清理：{}",
+                source.display()
+            ),
+        ));
+    }
+    manifest.push(RecoveryManifestEntry {
+        original_path: source.display().to_string(),
+        backup_file: backup_name,
+        sha256: before_hash,
+        action: action.to_string(),
+    });
+    Ok(())
+}
+
+/// Surgically strip ONLY the known top-level Claude OAuth/account keys from a JSON config file,
+/// preserving `mcpServers`, `projects`, and every other key untouched via atomic temp-file swap.
+fn scrub_claude_json_account_keys(target: &Path) -> Result<Vec<&'static str>, WorkbenchError> {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return Ok(Vec::new());
+    };
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || is_symlink_or_reparse(target)?
+        || has_symlink_or_reparse_ancestor(target)
+    {
+        return Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            format!(
+                "目标 JSON 为符号链接或处于重解析路径中，已拒绝改写：{}",
+                target.display()
+            ),
+        ));
+    }
+    let raw = fs::read(target)?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+        WorkbenchError::precondition(format!(
+            "无法解析 JSON 文件 {}，已跳过字段清洗：{e}",
+            target.display()
+        ))
+    })?;
+    let Some(obj) = doc.as_object_mut() else {
+        return Ok(Vec::new());
+    };
+    let mut removed = Vec::new();
+    for &key in CLAUDE_ACCOUNT_SCRUB_KEYS {
+        if obj.remove(key).is_some() {
+            removed.push(key);
+        }
+    }
+    if removed.is_empty() {
+        return Ok(removed);
+    }
+    let mut serialized = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| WorkbenchError::new(ErrorCode::Unknown, format!("序列化 JSON 失败：{e}")))?;
+    serialized.push(b'\n');
+
+    let parent = target.parent().ok_or_else(|| {
+        WorkbenchError::new(ErrorCode::UnsafePath, "目标 JSON 缺少父目录".to_string())
+    })?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_path = parent.join(format!(".{file_name}.cca-scrub-{}.tmp", std::process::id()));
+    fs::write(&tmp_path, &serialized)?;
+    #[cfg(windows)]
+    {
+        clear_readonly_if_needed(target);
+        if fs::rename(&tmp_path, target).is_err() {
+            retry_transient_fs(|| fs::copy(&tmp_path, target).map(|_| ()))?;
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        retry_transient_fs(|| fs::rename(&tmp_path, target))?;
+    }
+    Ok(removed)
+}
+
+/// Remove a file or directory tree WITHOUT ever descending into any symlink or Windows reparse point.
+/// - If `target` itself or any ancestor is a symlink/reparse point, refuses immediately (`UnsafePath`).
+/// - Inside a non-symlink directory, if a child entry is a symlink/reparse point (e.g. a shared
+///   skills symlink), removes ONLY the link stub itself without touching the external target.
+fn remove_path_safely_no_follow(target: &Path) -> Result<(), WorkbenchError> {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink()
+        || is_symlink_or_reparse(target)?
+        || has_symlink_or_reparse_ancestor(target)
+    {
+        return Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            format!(
+                "目标路径或其父目录为符号链接/重解析点，已拒绝删除：{}",
+                target.display()
+            ),
+        ));
+    }
+    if meta.is_file() {
+        clear_readonly_if_needed(target);
+        retry_transient_fs(|| fs::remove_file(target))?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        remove_dir_contents_no_follow(target)?;
+        clear_readonly_if_needed(target);
+        retry_transient_fs(|| fs::remove_dir(target))?;
+    }
+    Ok(())
+}
+
+fn clear_readonly_if_needed(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn remove_dir_contents_no_follow(dir: &Path) -> Result<(), WorkbenchError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let is_link = meta.file_type().is_symlink() || is_symlink_or_reparse(&p).unwrap_or(true);
+        if is_link {
+            // Remove ONLY the link/junction stub itself — NEVER recurse into link targets!
+            #[cfg(windows)]
+            {
+                if meta.is_dir() {
+                    let _ = retry_transient_fs(|| fs::remove_dir(&p));
+                } else {
+                    let _ = retry_transient_fs(|| fs::remove_file(&p));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = retry_transient_fs(|| fs::remove_file(&p));
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            remove_dir_contents_no_follow(&p)?;
+            clear_readonly_if_needed(&p);
+            retry_transient_fs(|| fs::remove_dir(&p))?;
+        } else {
+            clear_readonly_if_needed(&p);
+            retry_transient_fs(|| fs::remove_file(&p))?;
+        }
+    }
+    Ok(())
+}
+
+impl OperationCoordinator {
+    fn collect_host_dirs_for_app(&self, app: TargetApp) -> HostDirs {
+        let name = app_name(app);
+        let managed = list_managed_installs(&self.shared_state)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|rec| rec.app_id.eq_ignore_ascii_case(name))
+            .map(|rec| rec.install_root)
+            .collect::<Vec<_>>();
+
+        let registered = self
+            .load_registered_portable_installations_checked()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.app.eq_ignore_ascii_case(name))
+            .map(|e| PathBuf::from(e.install_root))
+            .collect::<Vec<_>>();
+
+        let mut all_known_roots: Vec<PathBuf> = managed.clone();
+        for r in registered {
+            if !all_known_roots.iter().any(|e| {
+                normalized_key(&e.to_string_lossy()) == normalized_key(&r.to_string_lossy())
+            }) {
+                all_known_roots.push(r);
+            }
+        }
+
+        // Also include currently detected install roots from read-only adapters so L2 tool state dirs are discovered.
+        let mut detected_roots = Vec::new();
+        match app {
+            TargetApp::Codex => {
+                let det = adapter_codex::detect_codex_installation_in_home(
+                    self.codex_config_path.as_deref().and_then(Path::parent),
+                );
+                if let Some(root) = det.install_root {
+                    detected_roots.push(PathBuf::from(root));
+                }
+            }
+            TargetApp::Claude => {
+                let det = adapter_claude::detect_claude_installation();
+                if let Some(root) = det.install_root {
+                    detected_roots.push(PathBuf::from(root));
+                }
+            }
+            TargetApp::Antigravity => {
+                let det = adapter_antigravity::detect_antigravity_installation();
+                if let Some(root) = det.install_root {
+                    detected_roots.push(PathBuf::from(root));
+                }
+            }
+        }
+
+        let mut state_dirs = Vec::new();
+        let mut seen_state = HashSet::new();
+        for root in all_known_roots.iter().chain(detected_roots.iter()) {
+            if let Ok((_, state_dir)) = self.shared_state.install_dir_for(root) {
+                if state_dir.is_dir()
+                    && seen_state.insert(normalized_key(&state_dir.to_string_lossy()))
+                {
+                    state_dirs.push(state_dir);
+                }
+            }
+        }
+
+        HostDirs::from_system(
+            self.shared_state.base_dir().to_path_buf(),
+            all_known_roots,
+            detected_roots,
+            state_dirs,
+        )
+    }
+
+    /// Strictly read-only dry-run preview of all uninstall & residual trace cleanup candidates
+    /// for `app` (Claude, Codex, or Antigravity).
+    pub fn preview_deep_clean(
+        &self,
+        app: TargetApp,
+        selection: &DeepCleanSelection,
+        probe: &dyn ProcessProbe,
+    ) -> Result<DeepCleanPlan, WorkbenchError> {
+        let dirs = self.collect_host_dirs_for_app(app);
+        Ok(
+            self.preview_deep_clean_with_deps(
+                app,
+                selection,
+                &dirs,
+                &RealSystemTraceBackend,
+                probe,
+            ),
+        )
+    }
+
+    pub(crate) fn preview_deep_clean_with_deps(
+        &self,
+        app: TargetApp,
+        selection: &DeepCleanSelection,
+        dirs: &HostDirs,
+        backend: &dyn SystemTraceBackend,
+        probe: &dyn ProcessProbe,
+    ) -> DeepCleanPlan {
+        build_deep_clean_plan_internal(app, selection, dirs, backend, probe).plan
+    }
+
+    /// Execute a previously reviewed `DeepCleanPlan`, verifying exact `plan_digest`, running-process
+    /// isolation, L4 second confirmation, and writing a durable audit record.
+    pub fn execute_deep_clean(
+        &self,
+        app: TargetApp,
+        expected_plan_digest: &str,
+        selection: &DeepCleanSelection,
+        probe: &dyn ProcessProbe,
+    ) -> Result<DeepCleanExecutionReport, WorkbenchError> {
+        let dirs = self.collect_host_dirs_for_app(app);
+        self.execute_deep_clean_with_deps(
+            app,
+            expected_plan_digest,
+            selection,
+            &dirs,
+            &RealSystemTraceBackend,
+            probe,
+        )
+    }
+
+    pub(crate) fn execute_deep_clean_with_deps(
+        &self,
+        app: TargetApp,
+        expected_plan_digest: &str,
+        selection: &DeepCleanSelection,
+        dirs: &HostDirs,
+        backend: &dyn SystemTraceBackend,
+        probe: &dyn ProcessProbe,
+    ) -> Result<DeepCleanExecutionReport, WorkbenchError> {
+        let tx_id = next_tx_id("deep-clean");
+        let phase_guard =
+            self.operation_tracker
+                .enter("deep-clean", &tx_id, OperationPhase::Preparing);
+        phase_guard.checkpoint()?;
+
+        if selection.include_l4_user_data && !selection.confirm_l4_data_loss {
+            return Err(WorkbenchError::new(
+                ErrorCode::L4ConfirmationRequired,
+                "勾选了 L4 个人配置与聊天记录清理，请先勾选二次确认后再执行。",
+            ));
+        }
+
+        let proc_report = check_app_processes_with_probe(app_name(app), probe);
+        if let Some(blocked) = proc_report.into_blocking_error() {
+            return Err(blocked);
+        }
+
+        let lock_key_path = self
+            .shared_state
+            .base_dir()
+            .join(format!("deep-clean-{}", app_name(app)));
+        let _lock = self.shared_state.try_acquire_lock(
+            &lock_key_path,
+            &self.flavor_id,
+            &tx_id,
+            "deep-clean",
+        )?;
+
+        let live = build_deep_clean_plan_internal(app, selection, dirs, backend, probe);
+        if live.plan.plan_digest != expected_plan_digest.trim() {
+            return Err(WorkbenchError::new(
+                ErrorCode::PreconditionFailed,
+                "扫描结果或勾选范围自上次预览以来已发生变化，请重新点击「扫描并预览」后再执行。",
+            ));
+        }
+        if live.plan.remove_item_count == 0 {
+            return Err(WorkbenchError::precondition(
+                "当前勾选范围下没有需要清理或卸载的项目。",
+            ));
+        }
+
+        phase_guard.transition(OperationPhase::Committing)?;
+
+        let mut removed_items = Vec::new();
+        let mut launched_uninstallers = Vec::new();
+        let mut failed_items = Vec::new();
+        let recovery_dir = self
+            .shared_state
+            .base_dir()
+            .join("deep-clean-recovery")
+            .join(&tx_id);
+        let mut recovery_entries: Vec<RecoveryManifestEntry> = Vec::new();
+        let mut backup_seq = 0usize;
+
+        // 1. Native uninstallers & MSIX Store packages first (when L1 selected)
+        for item in live
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.will_remove && i.kind == DeepCleanItemKind::NativeUninstaller)
+        {
+            let args: Vec<&str> = live
+                .fs_candidates
+                .iter()
+                .find(|c| {
+                    c.kind == DeepCleanItemKind::NativeUninstaller
+                        && normalized_key(&c.path.to_string_lossy()) == normalized_key(&item.target)
+                })
+                .map(|c| c.uninstaller_args.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            match backend.run_native_uninstaller(Path::new(&item.target), &args) {
+                Ok(()) => launched_uninstallers.push(item.target.clone()),
+                Err(err) => failed_items.push(DeepCleanFailure {
+                    target: item.target.clone(),
+                    kind: item.kind,
+                    reason: err.message,
+                }),
+            }
+        }
+
+        for item in live
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.will_remove && i.kind == DeepCleanItemKind::MsixPackage)
+        {
+            match backend.remove_msix_package(app, &item.target) {
+                Ok(()) => launched_uninstallers.push(format!("msix:{}", item.target)),
+                Err(err) => failed_items.push(DeepCleanFailure {
+                    target: item.target.clone(),
+                    kind: item.kind,
+                    reason: err.message,
+                }),
+            }
+        }
+
+        // 1.5 Surgical JSON account-field scrub (ONLY when the file is NOT already scheduled for L4 full delete)
+        let full_delete_keys: HashSet<String> = live
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.will_remove && is_filesystem_kind(i.kind))
+            .map(|i| normalized_key(&i.target))
+            .collect();
+        for item in live
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.will_remove && i.kind == DeepCleanItemKind::JsonAccountScrub)
+        {
+            if full_delete_keys.contains(&normalized_key(&item.target)) {
+                continue;
+            }
+            let path = Path::new(&item.target);
+            backup_seq += 1;
+            if let Err(err) = backup_file_to_recovery_dir(
+                &recovery_dir,
+                path,
+                backup_seq,
+                "json-account-scrub",
+                &mut recovery_entries,
+            ) {
+                failed_items.push(DeepCleanFailure {
+                    target: item.target.clone(),
+                    kind: item.kind,
+                    reason: err.message,
+                });
+                continue;
+            }
+            match scrub_claude_json_account_keys(path) {
+                Ok(keys) if !keys.is_empty() => {
+                    removed_items.push(format!("scrub:{} ({})", item.target, keys.join(", ")))
+                }
+                Ok(_) => {}
+                Err(err) => failed_items.push(DeepCleanFailure {
+                    target: item.target.clone(),
+                    kind: item.kind,
+                    reason: err.message,
+                }),
+            }
+        }
+
+        // 2. Filesystem items (delete children before parent dirs so partial failures stay clean)
+        let mut fs_items: Vec<&DeepCleanPlanItem> = live
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.will_remove && is_filesystem_kind(i.kind))
+            .collect();
+        fs_items.sort_by_key(|a| std::cmp::Reverse(a.target.len()));
+
+        for item in fs_items {
+            let path = Path::new(&item.target);
+            if fs::symlink_metadata(path).is_err() {
+                removed_items.push(item.target.clone());
+                continue;
+            }
+            if item.kind == DeepCleanItemKind::File && should_backup_before_removal(path) {
+                backup_seq += 1;
+                if let Err(err) = backup_file_to_recovery_dir(
+                    &recovery_dir,
+                    path,
+                    backup_seq,
+                    "delete-file",
+                    &mut recovery_entries,
+                ) {
+                    failed_items.push(DeepCleanFailure {
+                        target: item.target.clone(),
+                        kind: item.kind,
+                        reason: err.message,
+                    });
+                    continue;
+                }
+            }
+            match remove_path_safely_no_follow(path) {
+                Ok(()) => {
+                    removed_items.push(item.target.clone());
+                    if item.category == DeepCleanCategory::L1AppBody {
+                        let _ = self.remove_registered_portable_installation(app_name(app), path);
+                        let _ = self.path_guard.unregister_installation(app_name(app), path);
+                        if let Ok(records) = list_managed_installs(&self.shared_state) {
+                            for rec in records {
+                                if rec.app_id.eq_ignore_ascii_case(app_name(app))
+                                    && normalized_key(&rec.install_root.to_string_lossy())
+                                        == normalized_key(&item.target)
+                                {
+                                    let _ =
+                                        remove_managed_install(&self.shared_state, &rec.install_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => failed_items.push(DeepCleanFailure {
+                    target: item.target.clone(),
+                    kind: item.kind,
+                    reason: err.message,
+                }),
+            }
+        }
+
+        // 3. HKCU Registry keys
+        for item in live
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.will_remove && i.kind == DeepCleanItemKind::RegistryHkcu)
+        {
+            match backend.delete_hkcu_key(app, &item.target) {
+                Ok(()) => removed_items.push(format!("HKCU\\{}", item.target)),
+                Err(err) => failed_items.push(DeepCleanFailure {
+                    target: format!("HKCU\\{}", item.target),
+                    kind: item.kind,
+                    reason: err.message,
+                }),
+            }
+        }
+
+        // 4. OS Credential Manager / Keychain items
+        for item in live
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.will_remove && i.kind == DeepCleanItemKind::Credential)
+        {
+            match backend.delete_credential(app, &item.target) {
+                Ok(()) => removed_items.push(format!("credential:{}", item.target)),
+                Err(err) => failed_items.push(DeepCleanFailure {
+                    target: item.target.clone(),
+                    kind: item.kind,
+                    reason: err.message,
+                }),
+            }
+        }
+
+        let preserved_l4_count = live
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.category == DeepCleanCategory::L4UserData && !i.will_remove)
+            .count();
+
+        let failed_targets: HashSet<String> = failed_items
+            .iter()
+            .map(|f| normalized_key(&f.target))
+            .collect();
+        let succeeded_items: Vec<DeepCleanPlanItem> = live
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.will_remove && !failed_targets.contains(&normalized_key(&i.target)))
+            .cloned()
+            .collect();
+        let freed_bytes = compute_deduped_bytes(&succeeded_items, true);
+
+        let backup_dir_str = if !recovery_entries.is_empty() {
+            let manifest = RecoveryManifest {
+                tx_id: tx_id.clone(),
+                app: app_name(app).into(),
+                created_at: Utc::now().to_rfc3339(),
+                entries: recovery_entries,
+            };
+            if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+                let _ = fs::write(recovery_dir.join("manifest.json"), bytes);
+            }
+            Some(recovery_dir.display().to_string())
+        } else {
+            None
+        };
+
+        let mode_label = match live.plan.mode {
+            DeepCleanMode::UninstallAndClean => "卸载并深度清痕",
+            DeepCleanMode::CleanTracesOnly => "仅深度清痕/瘦身",
+        };
+        self.audit_store.try_push(AuditRecord {
+            timestamp: Utc::now().to_rfc3339(),
+            app: app_name(app).into(),
+            action: "deep_clean_execute".into(),
+            root_id: None,
+            tx_id: Some(tx_id.clone()),
+            target_path: format!("deep-clean:{}", app_name(app)),
+            before_sha256: Some(live.plan.plan_digest.clone()),
+            after_sha256: None,
+            backup_path: backup_dir_str.clone(),
+            note: format!(
+                "{mode_label}（{}）：清理 {} 项，唤起卸载 {} 项，失败 {} 项，保全 {} 项 L4 数据，释放 {} 字节",
+                app_name(app),
+                removed_items.len(),
+                launched_uninstallers.len(),
+                failed_items.len(),
+                preserved_l4_count,
+                freed_bytes
+            ),
+            files: Vec::new(),
+        })?;
+
+        phase_guard.transition(OperationPhase::Finishing)?;
+
+        Ok(DeepCleanExecutionReport {
+            app,
+            mode: live.plan.mode,
+            tx_id,
+            removed_items,
+            launched_uninstallers,
+            failed_items,
+            preserved_l4_count,
+            freed_bytes,
+            backup_dir: backup_dir_str,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit_store::AuditStore;
+    use crate::path_guard::PathGuard;
+    use crate::SharedStateRoot;
+    use platform::{credential_target_matches_app, is_allowlisted_hkcu_subkey, SystemTraceEntry};
+    use std::sync::Mutex;
+
+    struct StaticProbe(Vec<String>);
+    impl ProcessProbe for StaticProbe {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeBackend {
+        hkcu: Mutex<Vec<SystemTraceEntry>>,
+        creds: Mutex<Vec<SystemTraceEntry>>,
+        msix: Mutex<Vec<SystemTraceEntry>>,
+        ran_uninstallers: Mutex<Vec<(PathBuf, Vec<String>)>>,
+    }
+
+    impl SystemTraceBackend for FakeBackend {
+        fn list_hkcu_keys(&self, _: TargetApp) -> Vec<SystemTraceEntry> {
+            self.hkcu.lock().unwrap().clone()
+        }
+        fn delete_hkcu_key(&self, app: TargetApp, subkey: &str) -> Result<(), WorkbenchError> {
+            assert!(is_allowlisted_hkcu_subkey(app, subkey));
+            self.hkcu.lock().unwrap().retain(|k| k.target != subkey);
+            Ok(())
+        }
+        fn list_credentials(&self, _: TargetApp) -> Vec<SystemTraceEntry> {
+            self.creds.lock().unwrap().clone()
+        }
+        fn delete_credential(&self, app: TargetApp, target: &str) -> Result<(), WorkbenchError> {
+            assert!(credential_target_matches_app(app, target));
+            self.creds.lock().unwrap().retain(|k| k.target != target);
+            Ok(())
+        }
+        fn list_msix_packages(&self, _: TargetApp) -> Vec<SystemTraceEntry> {
+            self.msix.lock().unwrap().clone()
+        }
+        fn remove_msix_package(&self, _: TargetApp, full_name: &str) -> Result<(), WorkbenchError> {
+            self.msix.lock().unwrap().retain(|k| k.target != full_name);
+            Ok(())
+        }
+        fn run_native_uninstaller(&self, path: &Path, args: &[&str]) -> Result<(), WorkbenchError> {
+            self.ran_uninstallers.lock().unwrap().push((
+                path.to_path_buf(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            Ok(())
+        }
+        fn inspect_advisories(&self, _: TargetApp) -> Vec<String> {
+            vec!["Mock CoworkVMService advisory".into()]
+        }
+    }
+
+    fn make_host_dirs(root: &Path) -> HostDirs {
+        let home = root.join("home");
+        let roaming = root.join("roaming");
+        let local = root.join("local");
+        let desktop = home.join("Desktop");
+        let start_menu = roaming.join("Microsoft/Windows/Start Menu/Programs");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&roaming).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&start_menu).unwrap();
+        HostDirs {
+            home_dir: Some(home),
+            roaming_app_data: Some(roaming),
+            local_app_data: Some(local),
+            desktop_dir: Some(desktop),
+            start_menu_programs: Some(start_menu),
+            macos_library: None,
+            applications_dirs: Vec::new(),
+            shared_state_base: root.join("state"),
+            managed_install_roots: Vec::new(),
+            detected_install_roots: Vec::new(),
+            l2_state_dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn credential_allowlist_protects_cca_vault_and_matches_claude_targets() {
+        assert!(credential_target_matches_app(
+            TargetApp::Claude,
+            "Claude Code-credentials"
+        ));
+        assert!(credential_target_matches_app(
+            TargetApp::Claude,
+            "Claude Safe Storage"
+        ));
+        assert!(!credential_target_matches_app(
+            TargetApp::Claude,
+            "org.cca-app-manager.connections/claude-desktop"
+        ));
+        assert!(!credential_target_matches_app(
+            TargetApp::Claude,
+            "WindowsLive:target=virtualapp/didlogical"
+        ));
+        assert!(credential_target_matches_app(
+            TargetApp::Codex,
+            "Codex Safe Storage"
+        ));
+        assert!(credential_target_matches_app(
+            TargetApp::Antigravity,
+            "Antigravity Safe Storage"
+        ));
+    }
+
+    #[test]
+    fn claude_trace_clean_only_purges_vm_caches_session_ids_hkcu_creds_while_preserving_l4() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = make_host_dirs(tmp.path());
+        let roaming = dirs.roaming_app_data.as_ref().unwrap();
+        let local = dirs.local_app_data.as_ref().unwrap();
+        let home = dirs.home_dir.as_ref().unwrap();
+
+        // Populate realistic Claude footprint (MSIX LocalCache + AppData + VM + Claude Code)
+        let msix_roaming = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming");
+        fs::create_dir_all(msix_roaming.join("Claude/vm_bundles")).unwrap();
+        fs::write(
+            msix_roaming.join("Claude/vm_bundles/rootfs.vhdx"),
+            vec![0xAB; 4096],
+        )
+        .unwrap();
+        fs::write(
+            msix_roaming.join(".user-data-ids.claude_pzs8sxrjxfjjc"),
+            b"device-id-trace",
+        )
+        .unwrap();
+        fs::write(msix_roaming.join("Claude/Cookies"), b"session-cookie").unwrap();
+        fs::write(
+            msix_roaming.join("Claude/claude_desktop_config.json"),
+            b"{\"mcpServers\":{}}",
+        )
+        .unwrap();
+
+        fs::create_dir_all(roaming.join("Claude/Cache")).unwrap();
+        fs::write(roaming.join("Claude/Cache/data_0"), vec![1u8; 2048]).unwrap();
+        fs::write(roaming.join("Claude/Local State"), b"{\"os_crypt\":{}}").unwrap();
+        fs::write(roaming.join("Claude/config.json"), b"{\"preserve\":true}").unwrap();
+
+        fs::create_dir_all(home.join(".claude/telemetry")).unwrap();
+        fs::write(home.join(".claude/telemetry/events.json"), b"[]").unwrap();
+        fs::write(home.join(".claude/.credentials.json"), b"{\"token\":\"x\"}").unwrap();
+        fs::write(home.join(".claude/settings.json"), b"{\"model\":\"opus\"}").unwrap();
+        fs::write(home.join(".claude.json"), b"{\"projects\":{}}").unwrap();
+        fs::write(
+            dirs.desktop_dir.as_ref().unwrap().join("Claude.lnk"),
+            b"lnk",
+        )
+        .unwrap();
+
+        let backend = FakeBackend::default();
+        backend.hkcu.lock().unwrap().push(SystemTraceEntry {
+            target: r"Software\Classes\claude".into(),
+            label: r"HKCU\Software\Classes\claude".into(),
+            detail: "Claude URL".into(),
+        });
+        backend.creds.lock().unwrap().push(SystemTraceEntry {
+            target: "Claude Code-credentials".into(),
+            label: "Claude Code-credentials".into(),
+            detail: "OAuth".into(),
+        });
+        backend.msix.lock().unwrap().push(SystemTraceEntry {
+            target: "Claude_18.35363.2.0_x64__pzs8sxrjxfjjc".into(),
+            label: "Claude MSIX".into(),
+            detail: "MSIX".into(),
+        });
+
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(tmp.path().join("state")),
+            PathGuard::empty(),
+            AuditStore::open(tmp.path().join("audit.jsonl")),
+            "community",
+        );
+
+        let selection = DeepCleanSelection {
+            mode: DeepCleanMode::CleanTracesOnly,
+            include_l1_app_body: true, // MUST be forced false in CleanTracesOnly mode!
+            include_l2_tool_state: false,
+            include_l3_caches_and_vm: true,
+            include_l3_session_and_traces: true,
+            include_l3_registry_and_shortcuts: true,
+            include_l3_credentials: true,
+            include_l4_user_data: false,
+            confirm_l4_data_loss: false,
+        };
+
+        let probe_stopped = StaticProbe(vec![]);
+        let plan = coord.preview_deep_clean_with_deps(
+            TargetApp::Claude,
+            &selection,
+            &dirs,
+            &backend,
+            &probe_stopped,
+        );
+        assert!(!plan.effective_selection.include_l1_app_body);
+        assert!(plan
+            .items
+            .iter()
+            .any(|i| i.target.contains("vm_bundles") && i.will_remove));
+        assert!(plan
+            .items
+            .iter()
+            .any(|i| i.target.contains(".user-data-ids") && i.will_remove));
+        assert!(plan
+            .items
+            .iter()
+            .any(|i| i.kind == DeepCleanItemKind::RegistryHkcu && i.will_remove));
+        assert!(plan
+            .items
+            .iter()
+            .any(|i| i.kind == DeepCleanItemKind::Credential && i.will_remove));
+        assert!(plan
+            .items
+            .iter()
+            .any(|i| i.kind == DeepCleanItemKind::MsixPackage && !i.will_remove));
+        assert!(plan
+            .items
+            .iter()
+            .any(|i| i.category == DeepCleanCategory::L4UserData && !i.will_remove));
+
+        // Running process must block execution
+        let probe_running = StaticProbe(vec!["Claude.exe".into()]);
+        let blocked = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Claude,
+                &plan.plan_digest,
+                &selection,
+                &dirs,
+                &backend,
+                &probe_running,
+            )
+            .unwrap_err();
+        assert_eq!(blocked.code, ErrorCode::ProcessRunning);
+
+        // Stale plan digest must be rejected
+        let stale = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Claude,
+                &"0".repeat(64),
+                &selection,
+                &dirs,
+                &backend,
+                &probe_stopped,
+            )
+            .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::PreconditionFailed);
+
+        // Execute with exact plan_digest
+        let report = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Claude,
+                &plan.plan_digest,
+                &selection,
+                &dirs,
+                &backend,
+                &probe_stopped,
+            )
+            .unwrap();
+        assert!(report.failed_items.is_empty());
+        assert!(report.launched_uninstallers.is_empty());
+        assert!(report.preserved_l4_count >= 3);
+        assert!(report.freed_bytes >= 6144);
+
+        // Traces, VM bundles, cookies, user-data-ids, HKCU, shortcuts, credentials are ALL GONE
+        assert!(!msix_roaming.join("Claude/vm_bundles").exists());
+        assert!(!msix_roaming
+            .join(".user-data-ids.claude_pzs8sxrjxfjjc")
+            .exists());
+        assert!(!msix_roaming.join("Claude/Cookies").exists());
+        assert!(!roaming.join("Claude/Cache").exists());
+        assert!(!roaming.join("Claude/Local State").exists());
+        assert!(!home.join(".claude/telemetry").exists());
+        assert!(!home.join(".claude/.credentials.json").exists());
+        assert!(!dirs
+            .desktop_dir
+            .as_ref()
+            .unwrap()
+            .join("Claude.lnk")
+            .exists());
+        assert!(backend.hkcu.lock().unwrap().is_empty());
+        assert!(backend.creds.lock().unwrap().is_empty());
+        // MSIX package NOT uninstalled in CleanTracesOnly mode
+        assert_eq!(backend.msix.lock().unwrap().len(), 1);
+        // L4 configs & MCP files 100% PRESERVED!
+        assert!(msix_roaming
+            .join("Claude/claude_desktop_config.json")
+            .is_file());
+        assert!(roaming.join("Claude/config.json").is_file());
+        assert!(home.join(".claude/settings.json").is_file());
+        assert!(home.join(".claude.json").is_file());
+
+        // Audit record persisted
+        let records = coord.audit_store.list().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].action, "deep_clean_execute");
+    }
+
+    #[test]
+    fn uninstall_and_clean_enforces_l4_confirmation_and_invokes_native_uninstaller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = make_host_dirs(tmp.path());
+        let local = dirs.local_app_data.as_ref().unwrap();
+        let home = dirs.home_dir.as_ref().unwrap();
+
+        let ag_prog = local.join("Programs/Antigravity");
+        fs::create_dir_all(&ag_prog).unwrap();
+        let uninst = ag_prog.join("Uninstall Antigravity.exe");
+        fs::write(&uninst, b"MZ-dummy-uninstaller").unwrap();
+        fs::create_dir_all(local.join("antigravity-updater")).unwrap();
+        fs::write(
+            local.join("antigravity-updater/installer.exe"),
+            vec![0u8; 1024],
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        fs::write(home.join(".gemini/antigravity/installation_id"), b"id-123").unwrap();
+        fs::write(home.join(".gemini/antigravity/state.pb"), b"user-chat").unwrap();
+
+        let backend = FakeBackend::default();
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(tmp.path().join("state")),
+            PathGuard::empty(),
+            AuditStore::open(tmp.path().join("audit.jsonl")),
+            "community",
+        );
+        let probe = StaticProbe(vec![]);
+
+        let l4_unconfirmed = DeepCleanSelection {
+            mode: DeepCleanMode::UninstallAndClean,
+            include_l1_app_body: true,
+            include_l2_tool_state: true,
+            include_l3_caches_and_vm: true,
+            include_l3_session_and_traces: true,
+            include_l3_registry_and_shortcuts: true,
+            include_l3_credentials: false,
+            include_l4_user_data: true,
+            confirm_l4_data_loss: false,
+        };
+        let plan = coord.preview_deep_clean_with_deps(
+            TargetApp::Antigravity,
+            &l4_unconfirmed,
+            &dirs,
+            &backend,
+            &probe,
+        );
+        assert!(plan.l4_confirmation_required);
+
+        // Must refuse L4 without confirm_l4_data_loss
+        let err = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Antigravity,
+                &plan.plan_digest,
+                &l4_unconfirmed,
+                &dirs,
+                &backend,
+                &probe,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::L4ConfirmationRequired);
+
+        // Confirm L4 -> runs native uninstaller & removes updater + L4 directory cleanly
+        let l4_confirmed = DeepCleanSelection {
+            confirm_l4_data_loss: true,
+            ..l4_unconfirmed
+        };
+        let report = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Antigravity,
+                &plan.plan_digest,
+                &l4_confirmed,
+                &dirs,
+                &backend,
+                &probe,
+            )
+            .unwrap();
+        assert!(report.failed_items.is_empty());
+        assert_eq!(report.launched_uninstallers.len(), 1);
+        assert_eq!(backend.ran_uninstallers.lock().unwrap().len(), 1);
+        assert!(!local.join("antigravity-updater").exists());
+        assert!(!home.join(".gemini/antigravity").exists());
+    }
+
+    #[test]
+    fn codex_scanner_detects_orphaned_tmp_leaks_and_safe_remover_never_follows_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = make_host_dirs(tmp.path());
+        let home = dirs.home_dir.as_ref().unwrap();
+
+        let dot_codex = home.join(".codex");
+        fs::create_dir_all(&dot_codex).unwrap();
+        fs::write(
+            dot_codex.join("..codex-global-state.json.tmp-1788496457085-abc"),
+            b"orphan-tmp",
+        )
+        .unwrap();
+        fs::write(dot_codex.join("config.toml"), b"model = \"gpt-5\"\n").unwrap();
+
+        // Create external directory + symlink inside a cache folder to verify non-following deletion
+        let external_precious = tmp.path().join("external-precious-data");
+        fs::create_dir_all(&external_precious).unwrap();
+        fs::write(external_precious.join("keep.txt"), b"DO-NOT-DELETE").unwrap();
+        let cache_dir = dot_codex.join("Cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("junk.bin"), b"junk").unwrap();
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_dir(&external_precious, cache_dir.join("linked")).is_ok();
+        #[cfg(unix)]
+        let linked =
+            std::os::unix::fs::symlink(&external_precious, cache_dir.join("linked")).is_ok();
+
+        let backend = FakeBackend::default();
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(tmp.path().join("state")),
+            PathGuard::empty(),
+            AuditStore::open(tmp.path().join("audit.jsonl")),
+            "community",
+        );
+        let probe = StaticProbe(vec![]);
+        let sel = DeepCleanSelection {
+            mode: DeepCleanMode::CleanTracesOnly,
+            include_l1_app_body: false,
+            include_l2_tool_state: false,
+            include_l3_caches_and_vm: true,
+            include_l3_session_and_traces: false,
+            include_l3_registry_and_shortcuts: false,
+            include_l3_credentials: false,
+            include_l4_user_data: false,
+            confirm_l4_data_loss: false,
+        };
+        let plan =
+            coord.preview_deep_clean_with_deps(TargetApp::Codex, &sel, &dirs, &backend, &probe);
+        assert!(plan
+            .items
+            .iter()
+            .any(|i| i.target.contains(".tmp-") && i.will_remove));
+        let report = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Codex,
+                &plan.plan_digest,
+                &sel,
+                &dirs,
+                &backend,
+                &probe,
+            )
+            .unwrap();
+        assert!(report.failed_items.is_empty());
+        assert!(!dot_codex
+            .join("..codex-global-state.json.tmp-1788496457085-abc")
+            .exists());
+        assert!(!cache_dir.exists());
+        assert!(dot_codex.join("config.toml").is_file());
+        // External symlink target MUST remain 100% intact!
+        if linked {
+            assert_eq!(
+                fs::read(external_precious.join("keep.txt")).unwrap(),
+                b"DO-NOT-DELETE"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_cleanup_findings_scrubs_json_account_keys_ant_did_and_backs_up_with_sha256() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = make_host_dirs(tmp.path());
+        let local = dirs.local_app_data.as_ref().unwrap();
+        let roaming = dirs.roaming_app_data.as_ref().unwrap();
+        let home = dirs.home_dir.as_ref().unwrap();
+
+        // Populate Claude-Data/ant-did + ant-device-registry.json + MSIX secondary ant-did
+        fs::create_dir_all(local.join("Claude-Data")).unwrap();
+        fs::write(local.join("Claude-Data/ant-did"), b"did-uuid-1").unwrap();
+        fs::write(
+            local.join("Claude-Data/ant-device-registry.json"),
+            b"{\"device\":\"x\"}",
+        )
+        .unwrap();
+
+        let msix_local_state = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalState");
+        fs::create_dir_all(&msix_local_state).unwrap();
+        fs::write(msix_local_state.join("ant-did"), b"did-uuid-msix-2").unwrap();
+
+        // Populate Roaming\Claude with LevelCache, config.json.corrupt-*, config.json.journal, config.json
+        let roaming_claude = roaming.join("Claude");
+        fs::create_dir_all(roaming_claude.join("LevelCache")).unwrap();
+        fs::write(roaming_claude.join("LevelCache/000001.ldb"), b"index").unwrap();
+        fs::write(
+            roaming_claude.join("config.json.corrupt-1700000000"),
+            b"corrupt",
+        )
+        .unwrap();
+        fs::write(
+            roaming_claude.join("config.json.journal"),
+            b"journal-old-login",
+        )
+        .unwrap();
+        fs::write(
+            roaming_claude.join("claude_desktop_config.json"),
+            b"{\"mcpServers\":{\"my-mcp\":{}}}",
+        )
+        .unwrap();
+
+        // Populate ~/.claude.json with BOTH OAuth fields (must be scrubbed) AND MCP/projects (must survive!)
+        fs::write(
+            home.join(".claude.json"),
+            r#"{
+  "oauthAccount": { "accountUuid": "secret-uuid", "emailAddress": "a@example.com" },
+  "accountUuid": "secret-uuid",
+  "oauth:tokenCache": "secret-token",
+  "mcpServers": { "my-mcp": { "command": "node" } },
+  "projects": { "/workspace/demo": { "hasTrustDialogAccepted": true } },
+  "customUserFlag": 42
+}"#,
+        )
+        .unwrap();
+
+        // Also test HKCU Run value allowlist check
+        assert!(is_allowlisted_hkcu_subkey(
+            TargetApp::Claude,
+            r"Software\Microsoft\Windows\CurrentVersion\Run::Claude"
+        ));
+        assert!(is_allowlisted_hkcu_subkey(
+            TargetApp::Claude,
+            r"Software\Policies\Claude"
+        ));
+        assert!(!is_allowlisted_hkcu_subkey(
+            TargetApp::Claude,
+            r"Software\Microsoft\Windows\CurrentVersion\Run::OneDrive"
+        ));
+
+        let backend = FakeBackend::default();
+        backend.hkcu.lock().unwrap().push(SystemTraceEntry {
+            target: r"Software\Microsoft\Windows\CurrentVersion\Run::Claude".into(),
+            label: "HKCU\\...\\Run 自启值：Claude".into(),
+            detail: "Run".into(),
+        });
+
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(tmp.path().join("state")),
+            PathGuard::empty(),
+            AuditStore::open(tmp.path().join("audit.jsonl")),
+            "community",
+        );
+        let probe = StaticProbe(vec![]);
+        let sel = DeepCleanSelection {
+            mode: DeepCleanMode::CleanTracesOnly,
+            include_l1_app_body: false,
+            include_l2_tool_state: false,
+            include_l3_caches_and_vm: true,
+            include_l3_session_and_traces: true,
+            include_l3_registry_and_shortcuts: true,
+            include_l3_credentials: false,
+            include_l4_user_data: false,
+            confirm_l4_data_loss: false,
+        };
+
+        let plan =
+            coord.preview_deep_clean_with_deps(TargetApp::Claude, &sel, &dirs, &backend, &probe);
+        // Protected items summary must highlight CCA vault + MCP + projects
+        assert!(plan
+            .protected_items
+            .iter()
+            .any(|p| p.label.contains("CCA-App-Manager") && p.present));
+        assert!(plan
+            .protected_items
+            .iter()
+            .any(|p| p.label.contains("claude_desktop_config.json") && p.present));
+        // Preview must never leak secret token values, only key names
+        let scrub_item = plan
+            .items
+            .iter()
+            .find(|i| {
+                i.kind == DeepCleanItemKind::JsonAccountScrub && i.target.ends_with(".claude.json")
+            })
+            .expect("should detect ~/.claude.json account scrub");
+        assert!(scrub_item.will_remove);
+        assert!(scrub_item.detail.contains("oauthAccount"));
+        assert!(!scrub_item.detail.contains("secret-token"));
+        assert!(!scrub_item.detail.contains("a@example.com"));
+
+        let report = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Claude,
+                &plan.plan_digest,
+                &sel,
+                &dirs,
+                &backend,
+                &probe,
+            )
+            .unwrap();
+        assert!(report.failed_items.is_empty());
+
+        // Recovery backup directory with manifest.json MUST have been created!
+        let backup_dir =
+            PathBuf::from(report.backup_dir.expect("recovery backup dir should exist"));
+        assert!(backup_dir.join("manifest.json").is_file());
+
+        // ant-did, ant-device-registry.json, MSIX ant-did, LevelCache, corrupt-*, journal ALL GONE
+        assert!(!local.join("Claude-Data/ant-did").exists());
+        assert!(!local.join("Claude-Data/ant-device-registry.json").exists());
+        assert!(!msix_local_state.join("ant-did").exists());
+        assert!(!roaming_claude.join("LevelCache").exists());
+        assert!(!roaming_claude
+            .join("config.json.corrupt-1700000000")
+            .exists());
+        assert!(!roaming_claude.join("config.json.journal").exists());
+        assert!(backend.hkcu.lock().unwrap().is_empty());
+
+        // ~/.claude.json SURVIVED with MCP, projects, and customUserFlag 100% intact, while login keys were scrubbed!
+        let scrubbed_raw = fs::read_to_string(home.join(".claude.json")).unwrap();
+        let scrubbed_json: serde_json::Value = serde_json::from_str(&scrubbed_raw).unwrap();
+        assert!(scrubbed_json.get("oauthAccount").is_none());
+        assert!(scrubbed_json.get("accountUuid").is_none());
+        assert!(scrubbed_json.get("oauth:tokenCache").is_none());
+        assert_eq!(scrubbed_json["mcpServers"]["my-mcp"]["command"], "node");
+        assert_eq!(
+            scrubbed_json["projects"]["/workspace/demo"]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(scrubbed_json["customUserFlag"], 42);
+        assert!(roaming_claude.join("claude_desktop_config.json").is_file());
+    }
+}

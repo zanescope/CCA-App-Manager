@@ -3,6 +3,7 @@ import { UninstallTier } from "../../shared/ipc";
 import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { PackageIcon } from "../../ui/Icons";
+import { DeepCleanSection } from "./DeepCleanSection";
 import { InstallerCatalogSection } from "./InstallerCatalogSection";
 import { LifecycleController } from "./useLifecycle";
 
@@ -411,6 +412,7 @@ export function InstallationPage({ privacyMode, lifecycle }: InstallationPagePro
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <InstallerCatalogSection privacyMode={privacyMode} lifecycle={lifecycle} />
+      <DeepCleanSection privacyMode={privacyMode} lifecycle={lifecycle} />
       <ManagedUninstallSection privacyMode={privacyMode} lifecycle={lifecycle} />
       <CodexArchiveImportSection privacyMode={privacyMode} lifecycle={lifecycle} />
       <details className="details-box">

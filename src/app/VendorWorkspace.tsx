@@ -5,6 +5,7 @@ import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import type { Client } from "../features/connections/ProviderFields";
 
 const CLAUDE_SLOT_CLIENTS: Client[] = ["claude-code", "claude-desktop"];
+import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
 import { CodexArchiveImportSection, ManagedUninstallSection } from "../features/lifecycle/InstallationPage";
 import { InstallerCatalogSection } from "../features/lifecycle/InstallerCatalogSection";
 import {
@@ -23,6 +24,7 @@ import {
   DownloadIcon,
   FileTextIcon,
   PackageIcon,
+  ShieldIcon,
 } from "../ui/Icons";
 import { GlobalToolbarActions, UtilityIconBar, type PrivacyControl } from "./WorkbenchHeader";
 import { WorkbenchFooter } from "./WorkbenchFooter";
@@ -78,7 +80,46 @@ export function VendorWorkspace({
   const codexHeading = useRef<HTMLHeadingElement>(null);
   const [codexMaintOpen, setCodexMaintOpen] = useState(false);
   const [claudeMaintOpen, setClaudeMaintOpen] = useState(false);
+  const [deepCleanOpenByClient, setDeepCleanOpenByClient] = useState<Partial<Record<ClientKey, boolean>>>({});
   const [downloadOpenByClient, setDownloadOpenByClient] = useState<Partial<Record<ClientKey, boolean>>>({});
+
+  const renderClientDeepCleanCard = (client: ClientKey, label: string) => {
+    const open = Boolean(deepCleanOpenByClient[client]);
+    return (
+      <section className="card card-compact">
+        <div className={`card-header ${open ? "" : "card-header-tight"}`}>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <ShieldIcon size={15} />
+            <strong style={{ fontSize: 13.5 }}>{label} 深度卸载与本地清痕</strong>
+            <span className="status-badge status-ok">只读预演 · 默认保全 L4</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-expanded={open}
+            onClick={() =>
+              setDeepCleanOpenByClient((prev) => ({ ...prev, [client]: !open }))
+            }
+          >
+            {open ? "收起" : "展开清痕 / 卸载"}
+            <span className={`chevron-icon ${open ? "rotated" : ""}`}>
+              <ChevronDownIcon size={14} />
+            </span>
+          </button>
+        </div>
+        {open && (
+          <div style={{ paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+            <DeepCleanSection
+              privacyMode={privacyMode}
+              lifecycle={lifecycle}
+              lockedApp={client}
+              embedded={true}
+            />
+          </div>
+        )}
+      </section>
+    );
+  };
 
   const isDownloadOpen = (client: ClientKey, detected: boolean) =>
     downloadOpenByClient[client] ??
@@ -271,6 +312,7 @@ export function VendorWorkspace({
               <ClientExtensionsBlock client="codex" scan={scan} privacyMode={privacyMode} actions={localization} />
               {renderEmbeddedPortal("codex")}
               {renderClientDownloadCard("codex", "Codex", Boolean(scan?.codex.detected))}
+              {renderClientDeepCleanCard("codex", "Codex")}
 
               {/* Tier 4: Low-Frequency Maintenance & Destructive Uninstall (Collapsed by Default) */}
               <section className="card card-compact">
@@ -336,6 +378,7 @@ export function VendorWorkspace({
               <ClientExtensionsBlock client="claude" scan={scan} privacyMode={privacyMode} actions={localization} />
               {renderEmbeddedPortal("claude")}
               {renderClientDownloadCard("claude", "Claude", Boolean(scan?.claude.detected))}
+              {renderClientDeepCleanCard("claude", "Claude")}
 
               {/* Tier 4: Managed Portable Uninstall (Shown when Claude managed installs exist) */}
               {claudeManagedCount > 0 && (
@@ -383,6 +426,7 @@ export function VendorWorkspace({
               <ClientExtensionsBlock client="antigravity" scan={scan} privacyMode={privacyMode} actions={localization} />
               {renderEmbeddedPortal("antigravity")}
               {renderClientDownloadCard("antigravity", "Antigravity", Boolean(scan?.antigravity.detected))}
+              {renderClientDeepCleanCard("antigravity", "Antigravity")}
 
               {/* Tier 3: Quick Companion Link to Gemini Verification */}
               <section className="card card-compact">

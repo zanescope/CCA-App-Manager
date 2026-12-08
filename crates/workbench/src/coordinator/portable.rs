@@ -419,7 +419,7 @@ impl OperationCoordinator {
         Ok(())
     }
 
-    pub(super) fn remove_registered_portable_installation(
+    pub(crate) fn remove_registered_portable_installation(
         &self,
         app: &str,
         install_root: &Path,

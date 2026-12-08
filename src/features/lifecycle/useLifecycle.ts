@@ -6,11 +6,16 @@ import {
   CatalogDownloadResult,
   CodexArchiveInstallResult,
   ConfigHealthReport,
+  DeepCleanExecutionReport,
+  DeepCleanMode,
+  DeepCleanSelection,
   FetchedCatalogManifest,
   ManagedInstallRecord,
+  TargetApp,
   UninstallExecutionReport,
   UninstallSelection,
   downloadAndStageCatalogArtifact,
+  executeDeepClean,
   executeUninstallPlan,
   fetchCatalogManifest,
   getConfigHealth,
@@ -19,6 +24,7 @@ import {
   listManagedInstallations,
   prepareClaudePortableCopy,
   prepareCodexPortableCopy,
+  previewDeepClean,
   previewUninstallPlan,
   revealDownloadedArtifact,
   scanAllApps,
@@ -41,6 +47,18 @@ import {
   selectPreferredSourceUrl,
   type ClientKeyId,
 } from "./clientUpdates";
+import {
+  DeepCleanPreviewState,
+  applyDeepCleanPreviewError,
+  applyDeepCleanPreviewResult,
+  beginDeepCleanPreview,
+  canExecuteDeepClean,
+  clearDeepCleanPreview,
+  createInitialDeepCleanState,
+  switchDeepCleanApp,
+  switchDeepCleanMode,
+  updateDeepCleanSelection,
+} from "./deepCleanState";
 import {
   DEFAULT_UNINSTALL_SELECTION,
   UninstallPreviewState,
@@ -153,6 +171,11 @@ export function useLifecycle({
   );
   const uninstallStateRef = useRef<UninstallPreviewState>(uninstallState);
   const [lastUninstallReport, setLastUninstallReport] = useState<UninstallExecutionReport | null>(null);
+  const [deepCleanState, setDeepCleanState] = useState<DeepCleanPreviewState>(() =>
+    createInitialDeepCleanState("claude", "clean-traces-only"),
+  );
+  const deepCleanStateRef = useRef<DeepCleanPreviewState>(deepCleanState);
+  const [lastDeepCleanReport, setLastDeepCleanReport] = useState<DeepCleanExecutionReport | null>(null);
   const [fetchedCatalog, setFetchedCatalog] = useState<FetchedCatalogManifest | null>(null);
   const [downloadedArtifacts, setDownloadedArtifacts] = useState<Record<string, CatalogDownloadResult>>({});
 
@@ -201,6 +224,11 @@ export function useLifecycle({
   function commitUninstallState(next: UninstallPreviewState) {
     uninstallStateRef.current = next;
     setUninstallState(next);
+  }
+
+  function commitDeepCleanState(next: DeepCleanPreviewState) {
+    deepCleanStateRef.current = next;
+    setDeepCleanState(next);
   }
 
   async function refreshAll(manual = false) {
@@ -588,6 +616,70 @@ export function useLifecycle({
     }
   }
 
+  function handleSelectDeepCleanApp(app: TargetApp) {
+    setLastDeepCleanReport(null);
+    commitDeepCleanState(switchDeepCleanApp(deepCleanStateRef.current, app));
+  }
+
+  function handleSelectDeepCleanMode(mode: DeepCleanMode) {
+    setLastDeepCleanReport(null);
+    commitDeepCleanState(switchDeepCleanMode(deepCleanStateRef.current, mode));
+  }
+
+  function handleUpdateDeepCleanSelection(patch: Partial<DeepCleanSelection>) {
+    commitDeepCleanState(updateDeepCleanSelection(deepCleanStateRef.current, patch));
+  }
+
+  function handleCloseDeepCleanPreview() {
+    commitDeepCleanState(clearDeepCleanPreview(deepCleanStateRef.current));
+  }
+
+  async function handlePreviewDeepClean(app?: TargetApp, nextSelection?: DeepCleanSelection) {
+    setLastDeepCleanReport(null);
+    const transition = beginDeepCleanPreview(deepCleanStateRef.current, app, nextSelection);
+    commitDeepCleanState(transition.state);
+    try {
+      const plan = await previewDeepClean(transition.targetApp, transition.effectiveSelection);
+      commitDeepCleanState(
+        applyDeepCleanPreviewResult(deepCleanStateRef.current, transition.requestSeq, plan),
+      );
+    } catch (err) {
+      const serialized = serializeErrorForBanner(err);
+      commitDeepCleanState(
+        applyDeepCleanPreviewError(deepCleanStateRef.current, transition.requestSeq, serialized),
+      );
+      setStatusMessage(formatFailureBanner("扫描清理清单失败", err));
+    }
+  }
+
+  async function handleExecuteDeepClean() {
+    const current = deepCleanStateRef.current;
+    if (!canExecuteDeepClean(current, busyAction) || !current.plan) return;
+    const planSnapshot = current.plan;
+    const selectionSnapshot = current.selection;
+    setBusyAction(true);
+    try {
+      const report = await executeDeepClean(
+        planSnapshot.app,
+        planSnapshot.planDigest,
+        selectionSnapshot,
+      );
+      setLastDeepCleanReport(report);
+      commitDeepCleanState(clearDeepCleanPreview(deepCleanStateRef.current));
+      const modeName = report.mode === "uninstall-and-clean" ? "卸载与深度清痕" : "深度清痕/瘦身";
+      const failNote =
+        report.failedItems.length > 0 ? `，${report.failedItems.length} 项未完成请查看明细` : "";
+      setStatusMessage(
+        `${modeName}已完成：清理 ${report.removedItems.length} 项、唤起卸载 ${report.launchedUninstallers.length} 项，保全 ${report.preservedL4Count} 项 L4 个人数据${failNote}。`,
+      );
+      await refreshAll(true);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("执行深度清理失败", err));
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
   return {
     scan,
     managedInstalls,
@@ -612,6 +704,13 @@ export function useLifecycle({
     uninstallPreviewLoading: uninstallState.loading,
     canConfirmUninstall: canExecuteUninstall(uninstallState, busyAction),
     lastUninstallReport,
+    deepCleanApp: deepCleanState.selectedApp,
+    deepCleanSelection: deepCleanState.selection,
+    deepCleanPlan: deepCleanState.plan,
+    deepCleanPreviewError: deepCleanState.previewError,
+    deepCleanPreviewLoading: deepCleanState.loading,
+    canConfirmDeepClean: canExecuteDeepClean(deepCleanState, busyAction),
+    lastDeepCleanReport,
     fetchedCatalog,
     downloadedArtifacts,
     allDownloadSources,
@@ -636,6 +735,12 @@ export function useLifecycle({
     handleCloseUninstallPreview,
     handleToggleL4Confirm,
     handleExecuteUninstall,
+    handleSelectDeepCleanApp,
+    handleSelectDeepCleanMode,
+    handleUpdateDeepCleanSelection,
+    handleCloseDeepCleanPreview,
+    handlePreviewDeepClean,
+    handleExecuteDeepClean,
   };
 }
 

@@ -78,6 +78,8 @@ const LEGACY: &[(&str, &str)] = &[
     ),
     ("preview_uninstall_plan", "installId selection"),
     ("execute_uninstall_plan", "installId expectedPlan selection"),
+    ("preview_deep_clean", "app cleanSelection"),
+    ("execute_deep_clean", "app expectedPlanDigest cleanSelection"),
     ("get_operation_snapshot", ""),
     ("cancel_operation", "operationId"),
     (
@@ -214,6 +216,17 @@ fn legacy_value(name: &str, path: &Path) -> Value {
         "installRoot" | "asarPath" | "sourceRoot" | "archivePath" => json!(path),
         // Errors from invalid catalog/protocol/IDs stop in the application, after argument decoding.
         "selection" => selection,
+        "cleanSelection" => json!({
+            "mode": "clean-traces-only",
+            "includeL1AppBody": false,
+            "includeL2ToolState": false,
+            "includeL3CachesAndVm": false,
+            "includeL3SessionAndTraces": false,
+            "includeL3RegistryAndShortcuts": false,
+            "includeL3Credentials": false,
+            "includeL4UserData": false,
+            "confirmL4DataLoss": false
+        }),
         "expectedPlan" => json!({
             "installId":"missing", "appId":"codex", "version":"0", "artifactSha256":"",
             "installUpdatedAt":"", "installMethod":"portable-zip", "installRoot":path,

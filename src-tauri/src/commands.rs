@@ -16,8 +16,9 @@ use workbench::{
     ClaudePortalRemoveResult, ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult,
     ClearOverridePacksReport, CodexAccountSidebarAction, CodexAccountSidebarPreview,
     CodexNativeMcpInstallReport, CodexPortableCloneReport, CodexPortableLaunchSpec,
-    ConfigHealthReport, FetchedCatalogManifest, IpcError, ManagedInstallRecord, ModelsCheckReport,
-    PackLocale, QuitPolicy, RecoveryOutcome, RemotePackSyncReport, TxJournal,
+    ConfigHealthReport, DeepCleanExecutionReport, DeepCleanPlan, DeepCleanSelection,
+    FetchedCatalogManifest, IpcError, ManagedInstallRecord, ModelsCheckReport, PackLocale,
+    QuitPolicy, RecoveryOutcome, RemotePackSyncReport, TargetApp, TxJournal,
     UninstallExecutionReport, UninstallPlan, UninstallSelection, VerifiedInstallerLaunchResult,
     CCA_STATUSLINE_MARKER,
 };
@@ -501,6 +502,36 @@ pub fn execute_uninstall_plan(
             &selection,
             &[],
             &[],
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn preview_deep_clean(
+    app: TargetApp,
+    clean_selection: DeepCleanSelection,
+    state: State<'_, AppState>,
+) -> IpcResult<DeepCleanPlan> {
+    state
+        .coordinator
+        .preview_deep_clean(app, &clean_selection, state.process_probe.as_ref())
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn execute_deep_clean(
+    app: TargetApp,
+    expected_plan_digest: String,
+    clean_selection: DeepCleanSelection,
+    state: State<'_, AppState>,
+) -> IpcResult<DeepCleanExecutionReport> {
+    state
+        .coordinator
+        .execute_deep_clean(
+            app,
+            &expected_plan_digest,
+            &clean_selection,
             state.process_probe.as_ref(),
         )
         .map_err(Into::into)

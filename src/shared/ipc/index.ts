@@ -26,6 +26,9 @@ import type {
   CodexPortableLaunchSpec,
   CodexRestoreResult,
   ConfigHealthReport,
+  DeepCleanExecutionReport,
+  DeepCleanPlan,
+  DeepCleanSelection,
   FetchedCatalogManifest,
   IpcCommands,
   ManagedInstallRecord,
@@ -37,6 +40,7 @@ import type {
   QuitPolicy,
   RecoveryOutcome,
   RemotePackSyncReport,
+  TargetApp,
   TxJournal,
   UninstallExecutionReport,
   UninstallPlan,
@@ -391,6 +395,25 @@ export async function executeUninstallPlan(
     installId,
     expectedPlan,
     selection,
+  });
+}
+
+export async function previewDeepClean(
+  app: TargetApp,
+  cleanSelection: DeepCleanSelection,
+): Promise<DeepCleanPlan> {
+  return invokeCommand("preview_deep_clean", { app, cleanSelection });
+}
+
+export async function executeDeepClean(
+  app: TargetApp,
+  expectedPlanDigest: string,
+  cleanSelection: DeepCleanSelection,
+): Promise<DeepCleanExecutionReport> {
+  return invokeCommand("execute_deep_clean", {
+    app,
+    expectedPlanDigest,
+    cleanSelection,
   });
 }
 
