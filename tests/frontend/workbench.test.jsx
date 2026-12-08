@@ -545,9 +545,25 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     expect(container.querySelectorAll(".note-box")).toHaveLength(0);
     expect(container.querySelector(".hint-callout").textContent).not.toContain("进程内入口");
 
-    // Localization page no longer renders PackUpdaterCard; Verify and Audit+Packs are separate tabs
+    // Unified "应用管理" merges localization + install/update/deep-clean into 4 crisp sidebar tabs
     expect(container.querySelector('[aria-label="词库版本与 SHA-256 远程热更新"]')).toBeNull();
-    expect(container.querySelector(".tabs").children).toHaveLength(5);
+    expect(container.querySelector(".tabs").children).toHaveLength(4);
+
+    // Per-client 3-segment sub-tabs (汉化与扩展 / 安装与更新 / 清痕与卸载) work without duplicate controls
+    const installSubTab = container.querySelector('[data-app-subtab="install"]');
+    expect(installSubTab).toBeTruthy();
+    await act(async () => installSubTab.click());
+    expect(container.textContent).toContain("检查更新并拉取列表");
+    expect(container.textContent).not.toContain("切换下载源");
+
+    const cleanSubTab = container.querySelector('[data-app-subtab="clean"]');
+    expect(cleanSubTab).toBeTruthy();
+    await act(async () => cleanSubTab.click());
+    expect(container.textContent).toContain("扫描并预览清理清单");
+    expect(container.querySelector('[aria-label="选择要清理的客户端"]')).toBeNull();
+
+    const overviewSubTab = container.querySelector('[data-app-subtab="overview"]');
+    await act(async () => overviewSubTab.click());
 
     const verifyTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("模型核验"));
     await act(async () => verifyTabBtn.click());
@@ -560,7 +576,7 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
     expect(container.textContent).toContain("离线词库与 SHA-256 远程热更新");
     expect(container.textContent.indexOf("离线词库与 SHA-256 远程热更新")).toBeLessThan(container.textContent.indexOf("本地操作审计日志"));
 
-    const localizeTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("汉化与备份"));
+    const localizeTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("应用管理"));
     await act(async () => localizeTabBtn.click());
 
     // Layout, theme, and GitHub controls live in sidebar bottom (not topbar), with clear user-facing labels

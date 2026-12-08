@@ -32,15 +32,15 @@ export function ManagedUninstallSection({
   embedded = false,
 }: InstallationPageProps & { filterAppId?: string; embedded?: boolean }) {
   const {
-    managedInstalls,
-    busyAction,
-    selectedUninstallId,
+    managedInstalls = [],
+    busyAction = false,
+    selectedUninstallId = null,
     uninstallSelection,
-    uninstallPlan,
-    uninstallPreviewError,
-    uninstallPreviewLoading,
-    canConfirmUninstall,
-    lastUninstallReport,
+    uninstallPlan = null,
+    uninstallPreviewError = null,
+    uninstallPreviewLoading = false,
+    canConfirmUninstall = false,
+    lastUninstallReport = null,
     handlePreviewUninstall,
     handleCloseUninstallPreview,
     handleToggleL4Confirm,
@@ -296,18 +296,18 @@ export function CodexArchiveImportSection({
 }: InstallationPageProps & { embedded?: boolean }) {
   const {
     scan,
-    busyAction,
-    archivePath,
+    busyAction = false,
+    archivePath = "",
     setArchivePath,
-    destRoot,
+    destRoot = "",
     setDestRoot,
-    expectedSha256,
+    expectedSha256 = "",
     setExpectedSha256,
-    autoRelocalize,
+    autoRelocalize = true,
     setAutoRelocalize,
-    acceptUnverifiedUpgrade,
+    acceptUnverifiedUpgrade = false,
     setAcceptUnverifiedUpgrade,
-    lastInstallResult,
+    lastInstallResult = null,
     handleImportCodexArchive,
   } = lifecycle;
 
@@ -385,8 +385,8 @@ export function CodexArchiveImportSection({
       <BusyButton
         busyKey="ImportCodexArchive"
         className="btn btn-primary"
-        disabled={busyAction || !archivePath.trim() || privacyMode}
-        onAction={() => handleImportCodexArchive()}
+        disabled={busyAction || !archivePath.trim() || privacyMode || !handleImportCodexArchive}
+        onAction={() => handleImportCodexArchive?.()}
       >
         {busyAction ? "正在校验并安装…" : "导入并安装 / 更新 Codex 便携版"}
       </BusyButton>

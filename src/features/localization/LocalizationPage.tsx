@@ -4,6 +4,9 @@ import { AllAppsScanReport } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { useFlavor } from "../../app/FlavorContext";
 import { CheckIcon, ChevronDownIcon, CopyIcon, DownloadIcon, RefreshIcon, ShieldIcon } from "../../ui/Icons";
+import { DeepCleanSection } from "../lifecycle/DeepCleanSection";
+import { CodexArchiveImportSection, ManagedUninstallSection } from "../lifecycle/InstallationPage";
+import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { CodexAccountSidebarSetup } from "./CodexAccountSidebarSetup";
 import { LocalizationController } from "./useLocalization";
@@ -880,8 +883,17 @@ export function ClientLocalizationCard({
   );
 }
 
+type ClientSubTab = "overview" | "install" | "clean";
+
+const CLIENT_DISPLAY_NAMES: Record<ClientKey, string> = {
+  codex: "Codex",
+  claude: "Claude",
+  antigravity: "Antigravity",
+};
+
 /**
- * Scheme B (Default): Top 3 selectable Client Switcher Cards + Single-Client Focused Workspace below.
+ * Scheme B (Default): Unified "应用管理" — single global source strip, top 3-client master
+ * switcher, compact hero card, and 3 clean per-client sub-tabs (汉化与扩展 / 安装与更新 / 清痕与卸载).
  */
 export function LocalizationPage({
   scan,
@@ -894,6 +906,8 @@ export function LocalizationPage({
 }: LocalizationPageProps) {
   const codexHeading = useRef<HTMLHeadingElement>(null);
   const [userSelected, setUserSelected] = useState<ClientKey | null>(null);
+  const [subTabByClient, setSubTabByClient] = useState<Partial<Record<ClientKey, ClientSubTab>>>({});
+  const [showAllCatalog, setShowAllCatalog] = useState(false);
   const focusedClient: ClientKey = focusCodex
     ? "codex"
     : (userSelected ?? firstDetectedClient(scan));
@@ -901,6 +915,7 @@ export function LocalizationPage({
   useEffect(() => {
     if (focusCodex) {
       setUserSelected("codex");
+      setSubTabByClient((prev) => ({ ...prev, codex: "overview" }));
       codexHeading.current?.focus();
     }
   }, [focusCodex]);
@@ -959,6 +974,24 @@ export function LocalizationPage({
 
   const availableUpdates = lifecycle?.clientUpdates?.availableCount ?? 0;
   const quickSources = lifecycle?.allDownloadSources ?? [];
+  const focusedDetected =
+    focusedClient === "codex"
+      ? Boolean(scan?.codex.detected)
+      : focusedClient === "claude"
+        ? Boolean(scan?.claude.detected)
+        : Boolean(scan?.antigravity.detected);
+  const focusedUpdate = lifecycle?.clientUpdates?.byClient?.[focusedClient] ?? null;
+  const focusedManagedCount = (lifecycle?.managedInstalls ?? []).filter((rec) =>
+    rec.appId.toLowerCase().includes(focusedClient),
+  ).length;
+  const activeSubTab: ClientSubTab =
+    focusCodex && focusedClient === "codex"
+      ? "overview"
+      : (subTabByClient[focusedClient] ?? (focusedDetected ? "overview" : "install"));
+
+  function selectSubTab(next: ClientSubTab) {
+    setSubTabByClient((prev) => ({ ...prev, [focusedClient]: next }));
+  }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -1059,7 +1092,152 @@ export function LocalizationPage({
         handleCodexPortableClone={handleCodexPortableClone}
         handleClaudePortableClone={handleClaudePortableClone}
         codexHeadingRef={codexHeading}
+        headerOnly={Boolean(lifecycle)}
       />
+
+      {/* Scheme A: Clean Per-Client 3-Segment Lifecycle Sub-Tabs */}
+      {lifecycle && (
+        <section className="card card-compact app-subtab-shell" aria-label="当前客户端管理面板">
+          <div className="app-subtabs" role="tablist" aria-label="当前客户端管理分区">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubTab === "overview"}
+              data-app-subtab="overview"
+              className={`app-subtab ${activeSubTab === "overview" ? "active" : ""}`}
+              onClick={() => selectSubTab("overview")}
+            >
+              <span>汉化与扩展</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubTab === "install"}
+              data-app-subtab="install"
+              className={`app-subtab ${activeSubTab === "install" ? "active" : ""}`}
+              onClick={() => selectSubTab("install")}
+            >
+              <span>安装与更新</span>
+              {focusedUpdate?.status === "update-available" && (
+                <span className="nav-badge nav-badge-warn">新</span>
+              )}
+              {!focusedDetected && (
+                <span className="status-badge status-missing" style={{ padding: "1px 6px", fontSize: 10.5 }}>
+                  未安装
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubTab === "clean"}
+              data-app-subtab="clean"
+              className={`app-subtab ${activeSubTab === "clean" ? "active" : ""}`}
+              onClick={() => selectSubTab("clean")}
+            >
+              <span>清痕与卸载</span>
+            </button>
+          </div>
+
+          <div className="app-subtab-body">
+            {activeSubTab === "overview" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <ClientExtensionsBlock
+                  client={focusedClient}
+                  scan={scan}
+                  privacyMode={privacyMode}
+                  actions={actions}
+                />
+                <div className="subtab-quick-strip">
+                  <span className="brand-sub">
+                    当前聚焦 <strong>{CLIENT_DISPLAY_NAMES[focusedClient]}</strong>：上方可直接执行汉化、备份与路径检查；需要重装更新或清理本地残余可切换右侧分区。
+                  </span>
+                  <div className="card-actions" style={{ marginTop: 0 }}>
+                    <button type="button" className="btn btn-sm" onClick={() => selectSubTab("install")}>
+                      安装与更新
+                    </button>
+                    <button type="button" className="btn btn-sm" onClick={() => selectSubTab("clean")}>
+                      清痕与卸载
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeSubTab === "install" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div className="subtab-scope-row">
+                  <span className="brand-sub">
+                    安装包筛选：{showAllCatalog ? "显示全部三端安装包" : `仅显示 ${CLIENT_DISPLAY_NAMES[focusedClient]} 安装包`}
+                  </span>
+                  <div className="seg" role="group" aria-label="安装包显示范围">
+                    <button
+                      type="button"
+                      className={!showAllCatalog ? "active" : ""}
+                      onClick={() => setShowAllCatalog(false)}
+                    >
+                      仅看 {CLIENT_DISPLAY_NAMES[focusedClient]}
+                    </button>
+                    <button
+                      type="button"
+                      className={showAllCatalog ? "active" : ""}
+                      onClick={() => setShowAllCatalog(true)}
+                    >
+                      全部三端
+                    </button>
+                  </div>
+                </div>
+
+                <InstallerCatalogSection
+                  privacyMode={privacyMode}
+                  lifecycle={lifecycle}
+                  filterAppId={showAllCatalog ? undefined : focusedClient}
+                  embedded={true}
+                  compactSourceBar={true}
+                />
+
+                {focusedClient === "codex" && (
+                  <details className="details-box">
+                    <summary>离线导入本地 Codex 安装包（.zip / .msix，支持自动汉化交接）</summary>
+                    <div style={{ marginTop: 10 }}>
+                      <CodexArchiveImportSection
+                        privacyMode={privacyMode}
+                        lifecycle={lifecycle}
+                        embedded={true}
+                      />
+                    </div>
+                  </details>
+                )}
+              </div>
+            )}
+
+            {activeSubTab === "clean" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <DeepCleanSection
+                  privacyMode={privacyMode}
+                  lifecycle={lifecycle}
+                  lockedApp={focusedClient}
+                  embedded={true}
+                />
+                <details className="details-box">
+                  <summary>
+                    受管便携版安全分级卸载（L1–L4）
+                    {focusedManagedCount > 0 ? ` · 已纳管 ${focusedManagedCount} 份` : ""}
+                  </summary>
+                  <div style={{ marginTop: 10 }}>
+                    <ManagedUninstallSection
+                      privacyMode={privacyMode}
+                      lifecycle={lifecycle}
+                      filterAppId={focusedClient}
+                      embedded={true}
+                    />
+                  </div>
+                </details>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

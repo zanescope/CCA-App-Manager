@@ -1,6 +1,6 @@
-import { ActivityIcon, FileTextIcon, LayersIcon, PackageIcon, PlugIcon, SparklesIcon } from "../ui/Icons";
+import { ActivityIcon, FileTextIcon, LayersIcon, PlugIcon, SparklesIcon } from "../ui/Icons";
 
-export type TabKey = "localize" | "install" | "connect" | "verify" | "audit" | "portal";
+export type TabKey = "localize" | "connect" | "verify" | "audit" | "portal";
 
 interface WorkbenchNavigationProps {
   tab: TabKey;
@@ -26,17 +26,7 @@ export function WorkbenchNavigation({
       >
         <span className="tab-main">
           <LayersIcon size={15} />
-          <span>汉化与备份</span>
-        </span>
-      </button>
-      <button
-        type="button"
-        className={`tab ${tab === "install" ? "active" : ""}`}
-        onClick={() => setTab("install")}
-      >
-        <span className="tab-main">
-          <PackageIcon size={15} />
-          <span>安装与更新</span>
+          <span>应用管理</span>
         </span>
         {updateCount > 0 && (
           <span className="nav-badge nav-badge-warn" title={`发现 ${updateCount} 个客户端可更新`}>

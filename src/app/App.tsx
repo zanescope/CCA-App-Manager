@@ -5,7 +5,6 @@ import { availablePortalClients, ClientPortalPage } from "../features/connection
 import { OperationProgressBar } from "./OperationProgressBar";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { ConnectionsPage } from "../features/connections/ConnectionsPage";
-import { InstallationPage } from "../features/lifecycle/InstallationPage";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
 import { LocalizationPage, PackUpdaterCard } from "../features/localization/LocalizationPage";
 import { VerificationPanel } from "../features/verification/VerificationPanel";
@@ -97,8 +96,7 @@ function accentStyle(accent?: string | null, theme: "dark" | "light" = "dark"): 
 }
 
 const PAGE_HEADINGS: Record<TabKey, [string, string]> = {
-  localize: ["汉化与备份管理", "选择单个客户端聚焦查看路径、纯 ASAR 汉化、版本绑定备份与字节级还原"],
-  install: ["安装、更新与深度清痕", "切换国内镜像源检查并执行三端安装更新，支持只读预演深度卸载、缓存瘦身与窄范围清痕"],
+  localize: ["应用管理", "按客户端统一管理安装更新、纯 ASAR 汉化、版本备份与深度清痕"],
   connect: ["接口配置与槽位切换", "官方订阅与第三方 API 无损互切，凭据仅写入系统钥匙串"],
   verify: ["模型与协议核验", "L0 接口连通性与 L1–L3 协议真伪、Token 计量与长上下文核验（不保存 API Key）"],
   audit: ["操作日志与词库管理", "本地 SHA-256 操作留痕、脱敏诊断包与离线 / 远程词库热更新"],
@@ -326,7 +324,6 @@ function Workbench() {
                     handleClaudePortableClone={lifecycle.handleClaudePortableClone}
                   />
                 )}
-                {tab === "install" && <InstallationPage privacyMode={privacyMode} lifecycle={lifecycle} />}
                 {tab === "connect" && (
                   <ConnectionsPage
                     privacyMode={privacyMode}

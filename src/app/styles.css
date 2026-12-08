@@ -1595,6 +1595,70 @@ label.field {
 }
 
 /* =============================================================================
+   Unified App Management Per-Client Sub-Tabs
+   ============================================================================= */
+
+.app-subtab-shell {
+  padding-top: 10px;
+}
+
+.app-subtabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.app-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.app-subtab:hover {
+  background: var(--surface-alt);
+  color: var(--text);
+}
+
+.app-subtab.active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent-label, var(--accent));
+}
+
+.app-subtab-body {
+  padding-top: 12px;
+}
+
+.subtab-quick-strip,
+.subtab-scope-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.subtab-quick-strip {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+/* =============================================================================
    Deep Clean & Dual-Mode Uninstaller
    ============================================================================= */
 

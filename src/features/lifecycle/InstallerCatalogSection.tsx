@@ -24,6 +24,8 @@ interface InstallerCatalogSectionProps {
   lifecycle: LifecycleController;
   filterAppId?: string;
   embedded?: boolean;
+  /** Hide the top download-source dropdown when the parent page already renders a shared source strip. */
+  compactSourceBar?: boolean;
 }
 
 const INSTALLER_KIND_LABELS: Record<InstallerKind, string> = {
@@ -80,6 +82,7 @@ export function InstallerCatalogSection({
   lifecycle,
   filterAppId,
   embedded = false,
+  compactSourceBar = false,
 }: InstallerCatalogSectionProps) {
   const {
     scan,
@@ -167,51 +170,53 @@ export function InstallerCatalogSection({
 
   const content = (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* Top Download Source Selector Bar (matching user's switch-source reference) */}
-      <div className="catalog-source-bar">
-        <div style={{ minWidth: 0, flex: "1 1 320px" }}>
-          <h2 className="card-title">切换下载源</h2>
-          <p className="brand-sub" style={{ marginTop: 3 }}>
-            检测和下载仅使用所选来源；失败或超时不会自动切换，请手动选择其他来源重试。镜像代理由第三方提供。
-          </p>
-        </div>
-        <div className="catalog-source-controls">
-          <select
-            aria-label="选择下载源"
-            className="catalog-source-select"
-            value={activeSource?.id ?? ""}
-            disabled={privacyMode || busyAction}
-            onChange={(e) => selectDownloadSource(e.target.value)}
-          >
-            {allDownloadSources.map((src) => (
-              <option key={src.id} value={src.id}>
-                {privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={privacyMode || busyAction}
-            onClick={() => {
-              setAddingCustom((prev) => !prev);
-              setCustomError(null);
-            }}
-          >
-            {addingCustom ? "收起表单" : "添加自定义源"}
-          </button>
-          {activeSource?.kind === "custom" && (
+      {/* Top Download Source Selector Bar (hidden when parent already shows the unified source bar) */}
+      {!compactSourceBar && (
+        <div className="catalog-source-bar">
+          <div style={{ minWidth: 0, flex: "1 1 320px" }}>
+            <h2 className="card-title">切换下载源</h2>
+            <p className="brand-sub" style={{ marginTop: 3 }}>
+              检测和下载仅使用所选来源；失败或超时不会自动切换，请手动选择其他来源重试。镜像代理由第三方提供。
+            </p>
+          </div>
+          <div className="catalog-source-controls">
+            <select
+              aria-label="选择下载源"
+              className="catalog-source-select"
+              value={activeSource?.id ?? ""}
+              disabled={privacyMode || busyAction}
+              onChange={(e) => selectDownloadSource(e.target.value)}
+            >
+              {allDownloadSources.map((src) => (
+                <option key={src.id} value={src.id}>
+                  {privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label}
+                </option>
+              ))}
+            </select>
             <button
               type="button"
-              className="btn btn-ghost btn-sm"
+              className="btn btn-primary"
               disabled={privacyMode || busyAction}
-              onClick={handleRemoveActiveCustomSource}
+              onClick={() => {
+                setAddingCustom((prev) => !prev);
+                setCustomError(null);
+              }}
             >
-              删除此源
+              {addingCustom ? "收起表单" : "添加自定义源"}
             </button>
-          )}
+            {activeSource?.kind === "custom" && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={privacyMode || busyAction}
+                onClick={handleRemoveActiveCustomSource}
+              >
+                删除此源
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {privacyMode && (
         <p className="brand-sub" style={{ margin: 0 }}>
@@ -341,21 +346,48 @@ export function InstallerCatalogSection({
               </span>
             )}
           </div>
-          <BusyButton
-            busyKey="catalog:Fetch"
-            className="btn btn-primary btn-sm"
-            disabled={privacyMode || busyAction || !activeSource || !handleFetchCatalogManifest}
-            onAction={async () => {
-              if (!activeSource || !handleFetchCatalogManifest) return;
-              await handleFetchCatalogManifest(activeSource.manifestUrl, {
-                expectedManifestSha256: activeSource.expectedManifestSha256 ?? null,
-                mirrorPrefix: activeSource.mirrorPrefix ?? null,
-                sourceLabel: activeSource.label,
-              });
-            }}
-          >
-            检查更新并拉取列表
-          </BusyButton>
+          <div className="card-actions" style={{ marginTop: 0 }}>
+            {compactSourceBar && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={privacyMode || busyAction}
+                  onClick={() => {
+                    setAddingCustom((prev) => !prev);
+                    setCustomError(null);
+                  }}
+                >
+                  {addingCustom ? "收起自定义源" : "添加自定义源"}
+                </button>
+                {activeSource?.kind === "custom" && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={privacyMode || busyAction}
+                    onClick={handleRemoveActiveCustomSource}
+                  >
+                    删除此源
+                  </button>
+                )}
+              </>
+            )}
+            <BusyButton
+              busyKey="catalog:Fetch"
+              className="btn btn-primary btn-sm"
+              disabled={privacyMode || busyAction || !activeSource || !handleFetchCatalogManifest}
+              onAction={async () => {
+                if (!activeSource || !handleFetchCatalogManifest) return;
+                await handleFetchCatalogManifest(activeSource.manifestUrl, {
+                  expectedManifestSha256: activeSource.expectedManifestSha256 ?? null,
+                  mirrorPrefix: activeSource.mirrorPrefix ?? null,
+                  sourceLabel: activeSource.label,
+                });
+              }}
+            >
+              检查更新并拉取列表
+            </BusyButton>
+          </div>
         </div>
 
         {!privacyMode && activeSource && (
