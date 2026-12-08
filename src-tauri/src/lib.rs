@@ -138,6 +138,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::fetch_catalog_manifest,
             commands::download_and_stage_catalog_artifact,
             commands::reveal_downloaded_artifact,
+            commands::launch_verified_installer,
             commands::evaluate_quit_policy,
             commands::plan_codex_portable_launch,
             commands::launch_codex_portable,

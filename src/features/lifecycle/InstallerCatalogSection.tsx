@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useFlavor } from "../../app/FlavorContext";
 import { BusyButton } from "../../shared/BusyButton";
-import type { CatalogArtifactSummary, InstallerKind } from "../../shared/ipc";
+import type { AllAppsScanReport, CatalogArtifactSummary, InstallerKind } from "../../shared/ipc";
 import { DownloadIcon } from "../../ui/Icons";
 import {
   SUPPORTED_CATALOG_PLATFORMS,
@@ -75,6 +75,35 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function isCurrentHostPlatform(scan: AllAppsScanReport | null, artifactPlatform: string): boolean {
+  const os = (scan?.os ?? "").toLowerCase();
+  if (!os || os === "browser-preview") return true;
+  if (os === "windows") return artifactPlatform.startsWith("windows");
+  if (os === "macos" || os === "darwin") return artifactPlatform.startsWith("macos");
+  if (os === "linux") return artifactPlatform.startsWith("linux");
+  return false;
+}
+
+function isDirectlyLaunchableInstaller(fileName: string, osRaw?: string): boolean {
+  const lower = fileName.toLowerCase();
+  const os = (osRaw ?? "").toLowerCase();
+  if (!os || os === "browser-preview" || os === "windows") {
+    return (
+      lower.endsWith(".exe") ||
+      lower.endsWith(".msi") ||
+      lower.endsWith(".msix") ||
+      lower.endsWith(".msixbundle")
+    );
+  }
+  if (os === "macos" || os === "darwin") {
+    return lower.endsWith(".dmg") || lower.endsWith(".pkg");
+  }
+  if (os === "linux") {
+    return lower.endsWith(".deb") || lower.endsWith(".rpm");
+  }
+  return false;
+}
+
 export function InstallerCatalogSection({
   privacyMode,
   lifecycle,
@@ -90,6 +119,7 @@ export function InstallerCatalogSection({
     handleFetchCatalogManifest,
     handleDownloadCatalogArtifact,
     handleRevealDownloadedArtifact,
+    handleLaunchVerifiedInstaller,
     handleImportCodexArchive,
   } = lifecycle;
 
@@ -401,7 +431,21 @@ export function InstallerCatalogSection({
               const { glyph, tone } = appGlyph(app.id);
               const chosenSourceUrl = resolveEntrySourceUrl(app);
               const downloaded = downloadedArtifacts?.[itemKey];
-              const isCodexZip = app.installerKind === "portable-zip" && app.id.toLowerCase().includes("codex");
+              const downloadedLower = downloaded?.fileName.toLowerCase() ?? "";
+              const hostMatches = isCurrentHostPlatform(scan, app.platform);
+              const isCodexPortableCandidate =
+                hostMatches &&
+                app.id.toLowerCase().includes("codex") &&
+                !app.id.toLowerCase().includes("cli") &&
+                (app.installerKind === "portable-zip" ||
+                  downloadedLower.endsWith(".msix") ||
+                  downloadedLower.endsWith(".zip"));
+              const canLaunchDirectly = Boolean(
+                downloaded &&
+                  downloaded.exportedPath &&
+                  hostMatches &&
+                  isDirectlyLaunchableInstaller(downloaded.fileName, scan?.os),
+              );
               return (
                 <div key={itemKey} className="catalog-item-card">
                   <div className="extension-row" style={{ background: "transparent", border: 0, padding: 0 }}>
@@ -487,14 +531,18 @@ export function InstallerCatalogSection({
                         <span className="mono" style={{ marginLeft: 8 }}>
                           {privacyMode ? "文件名已隐藏" : downloaded.fileName}
                         </span>
-                        {!isCodexZip && (
-                          <div className="brand-sub" style={{ marginTop: 2 }}>
-                            双击安装包完成安装后，点击右上角「重新扫描本机」即可识别并汉化。
-                          </div>
-                        )}
+                        <div className="brand-sub" style={{ marginTop: 2 }}>
+                          {!hostMatches
+                            ? "该安装包属于其他操作系统，可点击「打开所在目录」拷贝至目标设备安装。"
+                            : isCodexPortableCandidate
+                              ? "可直接一键解压至受管便携目录并自动汉化（避开商店权限限制），也可选择系统安装。"
+                              : canLaunchDirectly
+                                ? "可直接在此运行已校验的官方安装程序，安装结束后将自动重新扫描本机以便一键汉化。"
+                                : "完成安装后点击右上角「重新扫描本机」即可识别并汉化。"}
+                        </div>
                       </div>
                       <div className="card-actions" style={{ marginTop: 0 }}>
-                        {isCodexZip && (
+                        {isCodexPortableCandidate && (
                           <BusyButton
                             busyKey={`catalog:InstallCodex:${itemKey}`}
                             className="btn btn-primary btn-sm"
@@ -506,7 +554,23 @@ export function InstallerCatalogSection({
                               })
                             }
                           >
-                            一键导入并汉化
+                            一键便携安装并汉化
+                          </BusyButton>
+                        )}
+                        {canLaunchDirectly && (
+                          <BusyButton
+                            busyKey={`catalog:LaunchInstaller:${itemKey}`}
+                            className={isCodexPortableCandidate ? "btn btn-sm" : "btn btn-primary btn-sm"}
+                            disabled={privacyMode || busyAction}
+                            onAction={() =>
+                              handleLaunchVerifiedInstaller({
+                                appId: app.id,
+                                fileName: downloaded.fileName,
+                                expectedSha256: downloaded.sha256,
+                              })
+                            }
+                          >
+                            {isCodexPortableCandidate ? "系统安装" : "直接运行安装程序"}
                           </BusyButton>
                         )}
                         {downloaded.exportedPath && handleRevealDownloadedArtifact && (

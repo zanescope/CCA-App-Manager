@@ -212,6 +212,7 @@ pub fn generated() -> String {
         ManagedInstallRecord,
         FetchedCatalogManifest,
         CatalogDownloadResult,
+        VerifiedInstallerLaunchResult,
         CodexArchiveInstallResult,
         UninstallSelection,
         UninstallPlan,

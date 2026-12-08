@@ -24,7 +24,7 @@ use url::Url;
 use crate::manifest::{CatalogAppEntry, CatalogSource};
 use crate::{InstallerError, Result};
 
-pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {

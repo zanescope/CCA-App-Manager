@@ -13,6 +13,7 @@ import {
   fetchCatalogManifest,
   getConfigHealth,
   importLocalCodexArchive,
+  launchVerifiedInstaller,
   listManagedInstallations,
   prepareClaudePortableCopy,
   prepareCodexPortableCopy,
@@ -220,7 +221,7 @@ export function useLifecycle({
     const effectivePath = (override?.archivePath ?? archivePath).trim();
     const effectiveSha = (override?.expectedSha256 ?? expectedSha256).trim();
     if (!effectivePath) {
-      setStatusMessage("请先填写本地 Codex 便携压缩包（.zip）路径。");
+      setStatusMessage("请先填写本地 Codex 安装包（.zip 或 .msix）路径。");
       return;
     }
     setBusyAction(true);
@@ -293,6 +294,43 @@ export function useLifecycle({
       await revealDownloadedArtifact(fileName, expectedSha256);
     } catch (err) {
       setStatusMessage(formatFailureBanner("打开下载目录失败", err));
+    }
+  }
+
+  async function handleLaunchVerifiedInstaller(params: {
+    appId: string;
+    fileName: string;
+    expectedSha256: string;
+  }) {
+    setBusyAction(true);
+    try {
+      const result = await launchVerifiedInstaller(
+        params.appId,
+        params.fileName,
+        params.expectedSha256,
+      );
+      if (result.waited) {
+        if (result.exitCode === 0) {
+          setStatusMessage(
+            `安装程序 ${result.fileName} 已完成退出，已自动重新扫描本机客户端。`,
+          );
+        } else {
+          const codeDetail = result.exitCode !== null ? `（退出码 ${result.exitCode}）` : "";
+          setStatusMessage(
+            `安装程序 ${result.fileName} 已结束${codeDetail}，已重新扫描本机安装状态。`,
+          );
+        }
+        await refreshAll(true);
+      } else {
+        setStatusMessage(
+          `已启动系统安装程序 ${result.fileName}；完成安装向导后请点击右上角「重新扫描本机」即可识别并汉化。`,
+        );
+        await refreshAuditLogs(() => true);
+      }
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("运行安装程序失败", err));
+    } finally {
+      setBusyAction(false);
     }
   }
 
@@ -380,6 +418,7 @@ export function useLifecycle({
     handleFetchCatalogManifest,
     handleDownloadCatalogArtifact,
     handleRevealDownloadedArtifact,
+    handleLaunchVerifiedInstaller,
     handlePreviewUninstall,
     handleCloseUninstallPreview,
     handleToggleL4Confirm,

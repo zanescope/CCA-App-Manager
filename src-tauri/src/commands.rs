@@ -18,7 +18,8 @@ use workbench::{
     CodexNativeMcpInstallReport, CodexPortableCloneReport, CodexPortableLaunchSpec,
     ConfigHealthReport, FetchedCatalogManifest, IpcError, ManagedInstallRecord, ModelsCheckReport,
     PackLocale, QuitPolicy, RecoveryOutcome, RemotePackSyncReport, TxJournal,
-    UninstallExecutionReport, UninstallPlan, UninstallSelection, CCA_STATUSLINE_MARKER,
+    UninstallExecutionReport, UninstallPlan, UninstallSelection, VerifiedInstallerLaunchResult,
+    CCA_STATUSLINE_MARKER,
 };
 
 use crate::codex_sidebar::{installation_assets, installation_policy, CodexSidebarReviews};
@@ -581,6 +582,21 @@ pub fn reveal_downloaded_artifact(
     desktop: State<'_, PortalDesktop>,
 ) -> IpcResult<()> {
     desktop.reveal_in_downloads(&file_name, &expected_sha256)
+}
+
+#[tauri::command(async)]
+pub fn launch_verified_installer(
+    app_id: String,
+    file_name: String,
+    expected_sha256: String,
+    state: State<'_, AppState>,
+    desktop: State<'_, PortalDesktop>,
+) -> IpcResult<VerifiedInstallerLaunchResult> {
+    let result = desktop.launch_verified_installer(&app_id, &file_name, &expected_sha256)?;
+    state
+        .coordinator
+        .record_verified_installer_launch(&result)?;
+    Ok(result)
 }
 
 #[tauri::command]

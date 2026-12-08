@@ -9,7 +9,7 @@ use ts_rs::TS;
 use url::Url;
 use workbench::{
     AntigravityAppPluginInstallResult, CodexNativeMcpInstallReport, ConnectionClient, IpcError,
-    WorkbenchError,
+    VerifiedInstallerLaunchResult, WorkbenchError,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize, TS)]
@@ -256,43 +256,174 @@ impl PortalDesktop {
         file_name: &str,
         expected_sha256: &str,
     ) -> Result<(), IpcError> {
-        if file_name.is_empty()
-            || file_name == "."
-            || file_name == ".."
-            || file_name.contains(['/', '\\', ':', '\0'])
-            || !file_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        {
-            return Err(WorkbenchError::precondition("无效的下载文件名。").into());
-        }
-        let expected = expected_sha256.trim().to_ascii_lowercase();
-        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(WorkbenchError::precondition("无效的安装包 SHA-256 摘要。").into());
-        }
         let dir = self
             .downloads
             .as_deref()
             .ok_or_else(|| WorkbenchError::precondition("无法定位系统下载目录。"))?;
-        let target = dir.join(file_name);
-        let meta = std::fs::symlink_metadata(&target).map_err(|_| {
-            WorkbenchError::precondition("在下载目录中未找到该安装包文件（可能已被移动或删除）。")
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(WorkbenchError::precondition("拒绝打开符号链接或非普通文件。").into());
-        }
-        let actual = workbench::file_sha256_hex(&target)
-            .map_err(|_| WorkbenchError::precondition("无法校验下载文件完整性。"))?;
-        if !actual.eq_ignore_ascii_case(&expected) {
-            return Err(WorkbenchError::precondition(
-                "下载目录中的文件摘要与已校验结果不一致，已拒绝打开。",
-            )
-            .into());
-        }
+        let (target, _) =
+            workbench::validate_verified_download_file(dir, file_name, expected_sha256)?;
         system_reveal_file(&target, dir).map_err(|_| {
             WorkbenchError::precondition("未能打开系统文件管理器定位该安装包。").into()
         })
     }
+
+    pub(crate) fn launch_verified_installer(
+        &self,
+        app_id: &str,
+        file_name: &str,
+        expected_sha256: &str,
+    ) -> Result<VerifiedInstallerLaunchResult, IpcError> {
+        let clean_app_id = workbench::validate_app_id_for_launch(app_id)?;
+        let dir = self
+            .downloads
+            .as_deref()
+            .ok_or_else(|| WorkbenchError::precondition("无法定位系统下载目录。"))?;
+        let verified =
+            workbench::validate_verified_installer_for_execution(dir, file_name, expected_sha256)?;
+        let (launch_mode, exit_code, waited) = system_launch_verified_installer(
+            &verified.path,
+            verified.extension,
+            dir,
+        )
+        .map_err(|_| {
+            WorkbenchError::precondition(
+                "未能启动安装程序（可能被系统拦截或取消），也可点击「打开所在目录」手动双击运行。",
+            )
+        })?;
+        Ok(VerifiedInstallerLaunchResult {
+            app_id: clean_app_id,
+            file_name: verified.file_name,
+            target_path: verified.path.to_string_lossy().into_owned(),
+            sha256: verified.sha256,
+            launch_mode,
+            exit_code,
+            waited,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn system_shell_open_path(file: &std::path::Path, dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let file_wide: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dir_wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: Both pointers are NUL-terminated UTF-16 paths pointing to a SHA-256-verified
+    // regular installer file inside the non-symlink downloads directory. No CLI arguments are passed.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::core::w!("open"),
+            file_wide.as_ptr(),
+            std::ptr::null(),
+            dir_wide.as_ptr(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        return Err(std::io::Error::other(format!(
+            "installer shell open failed with code {}",
+            result as isize
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn system_launch_verified_installer(
+    file: &std::path::Path,
+    extension: &str,
+    dir: &std::path::Path,
+) -> std::io::Result<(String, Option<i32>, bool)> {
+    use std::process::{Command, Stdio};
+    match extension {
+        ".exe" => {
+            match Command::new(file)
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(status) => Ok(("direct-exe".into(), status.code(), true)),
+                // ERROR_ELEVATION_REQUIRED (740): installer manifest requires UAC elevation.
+                Err(err) if err.raw_os_error() == Some(740) => {
+                    system_shell_open_path(file, dir)?;
+                    Ok(("shell-elevated".into(), None, false))
+                }
+                Err(err) => Err(err),
+            }
+        }
+        ".msi" => {
+            let status = Command::new("msiexec.exe")
+                .arg("/i")
+                .arg(file)
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            Ok(("msiexec".into(), status.code(), true))
+        }
+        ".msix" | ".msixbundle" => {
+            system_shell_open_path(file, dir)?;
+            Ok(("system-open".into(), None, false))
+        }
+        _ => Err(std::io::ErrorKind::Unsupported.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn system_launch_verified_installer(
+    file: &std::path::Path,
+    extension: &str,
+    _dir: &std::path::Path,
+) -> std::io::Result<(String, Option<i32>, bool)> {
+    use std::process::{Command, Stdio};
+    if !matches!(extension, ".dmg" | ".pkg") {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    let status = Command::new("/usr/bin/open")
+        .arg(file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("macOS installer open failed"));
+    }
+    Ok(("system-open".into(), None, false))
+}
+
+#[cfg(target_os = "linux")]
+fn system_launch_verified_installer(
+    file: &std::path::Path,
+    extension: &str,
+    _dir: &std::path::Path,
+) -> std::io::Result<(String, Option<i32>, bool)> {
+    use std::process::{Command, Stdio};
+    if !matches!(extension, ".deb" | ".rpm") {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    let status = Command::new("/usr/bin/xdg-open")
+        .arg(file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("Linux installer open failed"));
+    }
+    Ok(("system-open".into(), None, false))
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn system_launch_verified_installer(
+    _file: &std::path::Path,
+    _extension: &str,
+    _dir: &std::path::Path,
+) -> std::io::Result<(String, Option<i32>, bool)> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(windows)]

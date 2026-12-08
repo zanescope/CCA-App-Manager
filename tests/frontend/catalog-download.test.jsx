@@ -237,6 +237,15 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     resumedFromBytes: 0,
   }));
   ipc.revealDownloadedArtifact.mockResolvedValue();
+  ipc.launchVerifiedInstaller.mockImplementation(async (appId, fileName, sha256) => ({
+    appId,
+    fileName,
+    targetPath: `C:/Users/demo/Downloads/${fileName}`,
+    sha256,
+    launchMode: fileName.endsWith(".msix") ? "system-open" : "direct-exe",
+    exitCode: fileName.endsWith(".msix") ? null : 0,
+    waited: !fileName.endsWith(".msix"),
+  }));
   ipc.importLocalCodexArchive.mockResolvedValue({
     installId: "codex-1",
     installRoot: "C:/Apps/codex",
@@ -305,7 +314,9 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     }),
   );
 
-  const installCodexBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "一键导入并汉化");
+  const installCodexBtn = [...container.querySelectorAll("button")].find(
+    (b) => b.textContent === "一键便携安装并汉化",
+  );
   expect(installCodexBtn).toBeTruthy();
   await act(async () => installCodexBtn.click());
   expect(ipc.importLocalCodexArchive).toHaveBeenCalledWith(
@@ -347,12 +358,178 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     }),
   );
 
-  // Download Claude native-installer -> exposes safe reveal IPC
+  // Download Claude native-installer -> exposes direct installer launch + auto-rescan + safe reveal IPC
   await act(async () => downloadBtnsAfterProxy[1].click());
+  const scanCountBeforeLaunch = ipc.scanAllApps.mock.calls.length;
+  const launchClaudeBtn = [...container.querySelectorAll("button")].find(
+    (b) => b.textContent === "直接运行安装程序",
+  );
+  expect(launchClaudeBtn).toBeTruthy();
+  await act(async () => launchClaudeBtn.click());
+  expect(ipc.launchVerifiedInstaller).toHaveBeenCalledWith(
+    "claude-desktop",
+    "claude-desktop-1.2.0-windows-x64.exe",
+    claudeSha,
+  );
+  expect(ipc.scanAllApps.mock.calls.length).toBeGreaterThan(scanCountBeforeLaunch);
+
   const revealBtns = [...container.querySelectorAll("button")].filter((b) => b.textContent === "打开所在目录");
   expect(revealBtns.length).toBeGreaterThanOrEqual(2);
   await act(async () => revealBtns[1].click());
   expect(ipc.revealDownloadedArtifact).toHaveBeenCalledWith("claude-desktop-1.2.0-windows-x64.exe", claudeSha);
+});
+
+test("InstallerCatalogSection supports Codex MSIX one-click portable install + system install and hides direct launch for other OS", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.scanAllApps.mockResolvedValue({
+    os: "windows",
+    arch: "x86_64",
+    codex: { detected: false, cliDetected: false, hasBackup: false, notes: [] },
+    claude: { detected: false, cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+    antigravity: { detected: false, cacheDirsFound: 0, hasBackup: false, notes: [] },
+  });
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({
+    status: "healthy",
+    issueCount: 0,
+    pendingTransactionCount: 0,
+    issues: [],
+    pendingTransactions: [],
+  });
+
+  const manifestSha = "1".repeat(64);
+  const msixSha = "2".repeat(64);
+  const dmgSha = "3".repeat(64);
+  ipc.fetchCatalogManifest.mockResolvedValue({
+    manifestSource: "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json",
+    publishedAt: "2026-12-08T00:00:00Z",
+    manifestSha256: manifestSha,
+    pinned: false,
+    rawCatalog: JSON.stringify({ schemaVersion: 1, publishedAt: "2026-12-08T00:00:00Z", apps: [] }),
+    apps: [
+      {
+        id: "codex-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: "26.1201.41126",
+        installerKind: "native-installer",
+        sizeBytes: 727816422,
+        sha256: msixSha,
+        releaseNotesUrl: null,
+        binaryName: null,
+        sources: [
+          {
+            kind: "mirror",
+            regionHint: "global",
+            priority: 1,
+            host: "github.com",
+            url: "https://github.com/zanescope/cca-app-mirror/releases/download/codex-desktop-26.1201.41126/Codex-26.1201.41126-windows-x64.msix",
+          },
+        ],
+      },
+      {
+        id: "claude-desktop",
+        kind: "desktop",
+        platform: "macos-arm64",
+        version: "18.35363.2",
+        installerKind: "native-installer",
+        sizeBytes: 120000000,
+        sha256: dmgSha,
+        releaseNotesUrl: null,
+        binaryName: null,
+        sources: [
+          {
+            kind: "mirror",
+            regionHint: "global",
+            priority: 1,
+            host: "github.com",
+            url: "https://github.com/zanescope/cca-app-mirror/releases/download/claude/Claude.dmg",
+          },
+        ],
+      },
+    ],
+  });
+  ipc.downloadAndStageCatalogArtifact.mockImplementation(async (params) => ({
+    appId: params.appId,
+    version: params.version,
+    platform: params.platform,
+    installerKind: "native-installer",
+    verifiedPath: `C:/state/downloads/${params.platform === "windows-x64" ? msixSha : dmgSha}.verified`,
+    exportedPath: `C:/Users/demo/Downloads/${params.platform === "windows-x64" ? "codex-desktop-26.1201.41126-windows-x64.msix" : "claude-desktop-18.35363.2-macos-arm64.dmg"}`,
+    fileName:
+      params.platform === "windows-x64"
+        ? "codex-desktop-26.1201.41126-windows-x64.msix"
+        : "claude-desktop-18.35363.2-macos-arm64.dmg",
+    sourceUrl: params.selectedSourceUrl,
+    sizeBytes: 1024,
+    sha256: params.platform === "windows-x64" ? msixSha : dmgSha,
+    resumedFromBytes: 0,
+  }));
+  ipc.importLocalCodexArchive.mockResolvedValue({
+    installId: "codex-msix",
+    installRoot: "C:/Apps/codex",
+    detectedVersion: "26.1201.41126",
+    relocalizeStatus: "applied",
+    relocalizeDetail: "已导入 MSIX 并完成汉化",
+  });
+  ipc.launchVerifiedInstaller.mockResolvedValue({
+    appId: "codex-desktop",
+    fileName: "codex-desktop-26.1201.41126-windows-x64.msix",
+    targetPath: "C:/Users/demo/Downloads/codex-desktop-26.1201.41126-windows-x64.msix",
+    sha256: msixSha,
+    launchMode: "system-open",
+    exitCode: null,
+    waited: false,
+  });
+
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <CatalogHarness privacyMode={false} />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+
+  const fetchBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "检测并拉取安装包列表");
+  await act(async () => fetchBtn.click());
+
+  const dlWinBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("下载安装包"));
+  await act(async () => dlWinBtn.click());
+
+  // Codex MSIX on Windows offers BOTH one-click portable install AND optional system MSIX install
+  const portableBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "一键便携安装并汉化");
+  const sysInstallBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "系统安装");
+  expect(portableBtn).toBeTruthy();
+  expect(sysInstallBtn).toBeTruthy();
+
+  await act(async () => portableBtn.click());
+  expect(ipc.importLocalCodexArchive).toHaveBeenCalledWith(
+    expect.objectContaining({
+      archivePath: `C:/state/downloads/${msixSha}.verified`,
+      expectedSha256: msixSha,
+    }),
+  );
+
+  await act(async () => sysInstallBtn.click());
+  expect(ipc.launchVerifiedInstaller).toHaveBeenCalledWith(
+    "codex-desktop",
+    "codex-desktop-26.1201.41126-windows-x64.msix",
+    msixSha,
+  );
+
+  // Switch platform to macOS on a Windows host -> direct launch button must NOT appear
+  const platformSelect = container.querySelector('[aria-label="目标平台"]');
+  await act(async () => {
+    platformSelect.value = "macos-arm64";
+    platformSelect.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const dlMacBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("下载安装包"));
+  await act(async () => dlMacBtn.click());
+  expect([...container.querySelectorAll("button")].find((b) => b.textContent === "直接运行安装程序")).toBeFalsy();
+  expect(container.textContent).toContain("该安装包属于其他操作系统");
 });
 
 test("InstallerCatalogSection respects privacy mode by disabling network fetch and custom source editing", async () => {

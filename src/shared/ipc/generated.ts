@@ -272,6 +272,8 @@ export type VerificationEvidence = { probeReports: Array<ProbeReport>, plannedRe
 
 export type VerificationSelection = { protocol: ApiProtocol, baseUrl: string, model: string, checks: Array<ProbeCheck>, contextLength: ContextLength, baseline: BaselineTarget | null, samplesPerGroup: number, };
 
+export type VerifiedInstallerLaunchResult = { appId: string, fileName: string, targetPath: string, sha256: string, launchMode: string, exitCode: number | null, waited: boolean, };
+
 export type VersionedPatchResult = { txId: string, baselineStateBefore: InstallBaselineState, backupId: string, baselineProvenance: BaselineProvenance, newPrimaryHeaderSha256: string, replacedCount: number, insertedCount: number, journal: TxJournal, };
 
 type DefaultedPlanKeys = "resumingInterruptedTx" | "filesAlreadyDeleted" | "effectiveSelection";
@@ -315,6 +317,7 @@ export interface IpcCommands {
   install_antigravity_app_plugin: { args: Record<string, never>; result: AntigravityAppPluginInstallResult };
   install_codex_native_mcp_plugin: { args: Record<string, never>; result: CodexNativeMcpInstallReport };
   launch_codex_portable: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
+  launch_verified_installer: { args: { appId: string; fileName: string; expectedSha256: string }; result: VerifiedInstallerLaunchResult };
   list_managed_installations: { args: Record<string, never>; result: Array<ManagedInstallRecord> };
   localize_antigravity: { args: { asarPath: string; locale?: string | null; brandTitleMode?: BrandTitleMode | null; clearCaches?: boolean | null; overridePackDir?: string | null }; result: AntigravityLocalizeResult };
   localize_claude: { args: { asarPath: string; locale?: string | null; overridePackDir?: string | null }; result: ClaudeLocalizeResult };

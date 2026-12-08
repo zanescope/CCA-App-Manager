@@ -337,3 +337,102 @@ fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_roo
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn codex_msix_archive_installs_portably_and_auto_localizes() {
+    let base = fresh_base("codex_msix_portable");
+    let downloads = base.join("downloads");
+    let apps_dir = base.join("apps");
+    let codex_home = base.join("user_home").join(".codex");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, "model = \"gpt-5\"\n").unwrap();
+
+    let msix_path = downloads.join("codex-desktop-26.1201.41126-windows-x64.msix");
+    let tmp_stage = msix_path.with_extension("stage_tmp");
+    let asar_path = tmp_stage.join("app").join("resources").join("app.asar");
+    let mut builder = AsarFixtureBuilder::new();
+    builder
+        .add_text(
+            "package.json",
+            r#"{"name":"codex-desktop","version":"26.1201.41126","codexWindowsAppContainedCore":true}"#,
+        )
+        .add_text("dist/main.js", VALID_CODEX_MAIN_JS)
+        .add_text("dist/renderer.js", r#"export const title = "Settings";"#);
+    let header_sha = builder.write_to_disk(&asar_path).unwrap();
+    let asar_bytes = fs::read(&asar_path).unwrap();
+    let exe_bytes = build_synthetic_electron_exe(&[("app.asar", &header_sha)]);
+    let _ = fs::remove_dir_all(&tmp_stage);
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "[Content_Types].xml".to_string(),
+        br#"<?xml version="1.0" encoding="utf-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#.to_vec(),
+    );
+    files.insert(
+        "AppxManifest.xml".to_string(),
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Applications>
+    <Application Id="App" Executable="app\ChatGPT.exe" />
+  </Applications>
+</Package>
+"#
+        .to_vec(),
+    );
+    files.insert("app/ChatGPT.exe".to_string(), exe_bytes);
+    files.insert("app/resources/app.asar".to_string(), asar_bytes);
+    files.insert(
+        "app/resources/codex.exe".to_string(),
+        b"synthetic-codex-cli".to_vec(),
+    );
+    let msix_bytes = build_zip_from_files(&files).unwrap();
+    let msix_sha = tx_engine::sha256_hex(&msix_bytes);
+    fs::write(&msix_path, msix_bytes).unwrap();
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&apps_dir).unwrap();
+    guard.allow_root(&codex_home).unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(cfg_path);
+
+    let probe = StaticProbe(vec![]);
+    let dest = apps_dir.join("codex");
+    let res = coord
+        .install_or_update_codex_portable_from_archive(
+            &msix_path,
+            &dest,
+            &CodexArchiveInstallOptions {
+                expected_sha256: Some(msix_sha),
+                auto_relocalize: true,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &VerifiedOfficialSig,
+            &probe,
+        )
+        .expect("MSIX archive should install portably and auto-localize");
+
+    assert_eq!(res.detected_version, "26.1201.41126");
+    assert_eq!(res.relocalize_status, RelocalizeHandoffStatus::Applied);
+    assert!(Path::new(&res.exe_path).ends_with("ChatGPT.exe"));
+    assert!(Path::new(&res.asar_path).is_file());
+
+    let launch = coord
+        .plan_codex_portable_launch(&dest)
+        .expect("published MSIX portable directory must pass launch planning");
+    assert!(launch.requires_bundled_cli);
+    assert!(launch
+        .bundled_cli_path
+        .as_deref()
+        .is_some_and(|p| p.ends_with("codex.exe")));
+
+    let _ = fs::remove_dir_all(&base);
+}

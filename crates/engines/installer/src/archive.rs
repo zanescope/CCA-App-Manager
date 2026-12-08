@@ -21,7 +21,8 @@ const CD_SIG: u32 = 0x0201_4b50;
 const LFH_SIG: u32 = 0x0403_4b50;
 
 pub const DEFAULT_MAX_EXTRACT_FILES: usize = 20_000;
-pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+// Modern Electron MSIX packages (~700 MiB compressed) can unpack past 2 GiB.
+pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractLimits {

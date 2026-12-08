@@ -76,6 +76,148 @@ pub struct CatalogDownloadResult {
     pub resumed_from_bytes: u64,
 }
 
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedInstallerLaunchResult {
+    pub app_id: String,
+    pub file_name: String,
+    pub target_path: String,
+    pub sha256: String,
+    pub launch_mode: String,
+    pub exit_code: Option<i32>,
+    pub waited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedInstallerFile {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub extension: &'static str,
+    pub sha256: String,
+}
+
+pub fn validate_app_id_for_launch(app_id: &str) -> Result<String, WorkbenchError> {
+    let trimmed = app_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(WorkbenchError::precondition("无效的应用标识。"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_single_download_filename(file_name: &str) -> Result<&str, WorkbenchError> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.starts_with('.')
+        || file_name.contains("..")
+        || file_name.contains(['/', '\\', ':', '\0'])
+        || !file_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(WorkbenchError::precondition("无效的下载文件名。"));
+    }
+    Ok(file_name)
+}
+
+fn validate_sha256_hex(expected_sha256: &str) -> Result<String, WorkbenchError> {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WorkbenchError::precondition("无效的安装包 SHA-256 摘要。"));
+    }
+    Ok(expected)
+}
+
+pub fn allowed_installer_extension_for_platform(
+    file_name: &str,
+    target_os: &str,
+) -> Option<&'static str> {
+    let lower = file_name.to_ascii_lowercase();
+    let allowed: &[&'static str] = match target_os {
+        "windows" => &[".msixbundle", ".msix", ".exe", ".msi"],
+        "macos" => &[".dmg", ".pkg"],
+        "linux" => &[".deb", ".rpm"],
+        _ => &[],
+    };
+    allowed.iter().copied().find(|ext| lower.ends_with(ext))
+}
+
+/// Re-verify that `file_name` is a single-segment non-symlink regular file contained inside the
+/// non-symlink `downloads_dir` whose on-disk SHA-256 matches `expected_sha256` exactly.
+pub fn validate_verified_download_file(
+    downloads_dir: &Path,
+    file_name: &str,
+    expected_sha256: &str,
+) -> Result<(PathBuf, String), WorkbenchError> {
+    let clean_name = validate_single_download_filename(file_name)?;
+    let expected = validate_sha256_hex(expected_sha256)?;
+    if !downloads_dir.is_dir() || is_symlink_or_reparse(downloads_dir)? {
+        return Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            "系统下载目录不存在或为符号链接，已拒绝访问。",
+        ));
+    }
+    let target = downloads_dir.join(clean_name);
+    let meta = fs::symlink_metadata(&target).map_err(|_| {
+        WorkbenchError::precondition("在下载目录中未找到该安装包文件（可能已被移动或删除）。")
+    })?;
+    if meta.file_type().is_symlink() || is_symlink_or_reparse(&target)? || !meta.is_file() {
+        return Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            "拒绝访问符号链接、重解析点或非普通文件。",
+        ));
+    }
+    let canon_dir = downloads_dir
+        .canonicalize()
+        .map_err(|_| WorkbenchError::new(ErrorCode::UnsafePath, "无法规范化系统下载目录路径。"))?;
+    let canon_target = target
+        .canonicalize()
+        .map_err(|_| WorkbenchError::new(ErrorCode::UnsafePath, "无法规范化安装包文件路径。"))?;
+    if !canon_target.starts_with(&canon_dir) {
+        return Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            "目标文件路径越出系统下载目录，已拒绝访问。",
+        ));
+    }
+    let actual = file_sha256_hex(&target)
+        .map_err(|_| WorkbenchError::precondition("无法校验下载文件完整性。"))?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(WorkbenchError::precondition(
+            "下载目录中的文件摘要与已校验结果不一致，已拒绝操作。",
+        ));
+    }
+    Ok((target, actual))
+}
+
+/// Strictly gate in-app installer execution to SHA-256-verified regular installer files inside
+/// `downloads_dir` matching the current OS installer extension allowlist.
+pub fn validate_verified_installer_for_execution(
+    downloads_dir: &Path,
+    file_name: &str,
+    expected_sha256: &str,
+) -> Result<VerifiedInstallerFile, WorkbenchError> {
+    let clean_name = validate_single_download_filename(file_name)?;
+    let extension = allowed_installer_extension_for_platform(clean_name, std::env::consts::OS)
+        .ok_or_else(|| {
+            WorkbenchError::precondition(
+                "当前系统不支持直接运行该类型的安装包，请点击「打开所在目录」手动查看，或使用便携导入功能。",
+            )
+        })?;
+    let (path, sha256) =
+        validate_verified_download_file(downloads_dir, clean_name, expected_sha256)?;
+    Ok(VerifiedInstallerFile {
+        path,
+        file_name: clean_name.to_string(),
+        extension,
+        sha256,
+    })
+}
+
 fn sanitize_url_without_query(raw: &str) -> String {
     match Url::parse(raw.trim()) {
         Ok(mut url) => {
@@ -645,6 +787,35 @@ impl OperationCoordinator {
             resumed_from_bytes: artifact.resumed_from_bytes,
         })
     }
+
+    pub fn record_verified_installer_launch(
+        &self,
+        result: &VerifiedInstallerLaunchResult,
+    ) -> Result<(), WorkbenchError> {
+        let outcome_text = match (result.waited, result.exit_code) {
+            (true, Some(0)) => "安装程序已正常退出（退出码 0）".to_string(),
+            (true, Some(code)) => format!("安装程序已退出（退出码 {code}）"),
+            (true, None) => "安装程序进程已结束".to_string(),
+            (false, _) => "已移交系统安装程序运行".to_string(),
+        };
+        self.audit_store.try_push(AuditRecord {
+            timestamp: Utc::now().to_rfc3339(),
+            app: result.app_id.clone(),
+            action: "launch_verified_installer".into(),
+            root_id: None,
+            tx_id: Some(next_tx_id("installer-launch")),
+            target_path: result.target_path.clone(),
+            before_sha256: None,
+            after_sha256: Some(result.sha256.clone()),
+            backup_path: None,
+            note: format!(
+                "已启动经 SHA-256 校验的安装程序 {}（模式：{}，{}）",
+                result.file_name, result.launch_mode, outcome_text
+            ),
+            files: Vec::new(),
+        })?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -881,5 +1052,152 @@ mod tests {
             .allowed_redirect_hosts
             .iter()
             .any(|h| h == "release-assets.githubusercontent.com"));
+    }
+
+    #[test]
+    fn allowed_installer_extension_enforces_per_platform_allowlist() {
+        assert_eq!(
+            allowed_installer_extension_for_platform("Claude-1.0.exe", "windows"),
+            Some(".exe")
+        );
+        assert_eq!(
+            allowed_installer_extension_for_platform("Codex-26.1.msix", "windows"),
+            Some(".msix")
+        );
+        assert_eq!(
+            allowed_installer_extension_for_platform("App.msixbundle", "windows"),
+            Some(".msixbundle")
+        );
+        assert_eq!(
+            allowed_installer_extension_for_platform("App.msi", "windows"),
+            Some(".msi")
+        );
+        for blocked in [
+            "run.bat",
+            "run.cmd",
+            "script.ps1",
+            "evil.vbs",
+            "portable.zip",
+            "archive.tar.gz",
+            "installer.dmg",
+            "readme.txt",
+        ] {
+            assert_eq!(
+                allowed_installer_extension_for_platform(blocked, "windows"),
+                None,
+                "windows must reject {blocked}"
+            );
+        }
+        assert_eq!(
+            allowed_installer_extension_for_platform("Claude.dmg", "macos"),
+            Some(".dmg")
+        );
+        assert_eq!(
+            allowed_installer_extension_for_platform("Claude.pkg", "macos"),
+            Some(".pkg")
+        );
+        assert_eq!(
+            allowed_installer_extension_for_platform("Claude.exe", "macos"),
+            None
+        );
+        assert_eq!(
+            allowed_installer_extension_for_platform("Claude.deb", "linux"),
+            Some(".deb")
+        );
+        assert_eq!(
+            allowed_installer_extension_for_platform("Claude.rpm", "linux"),
+            Some(".rpm")
+        );
+        assert_eq!(
+            allowed_installer_extension_for_platform("script.sh", "linux"),
+            None
+        );
+    }
+
+    #[test]
+    fn verified_installer_validation_enforces_filename_extension_sha256_and_audit() {
+        let root = std::env::temp_dir().join(format!("cca-launch-val-{}", uuid::Uuid::new_v4()));
+        let downloads = root.join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+
+        let ext = match std::env::consts::OS {
+            "windows" => ".exe",
+            "macos" => ".dmg",
+            "linux" => ".deb",
+            _ => ".exe",
+        };
+        let valid_name = format!("claude-desktop-1.2.0{ext}");
+        let bytes = b"signed installer fixture bytes";
+        let sha = tx_engine::sha256_hex(bytes);
+        fs::write(downloads.join(&valid_name), bytes).unwrap();
+        fs::write(downloads.join("evil.bat"), bytes).unwrap();
+        fs::write(downloads.join("codex.zip"), bytes).unwrap();
+
+        // Valid installer with exact SHA-256 passes
+        let verified = validate_verified_installer_for_execution(&downloads, &valid_name, &sha)
+            .expect("valid verified installer should pass");
+        assert_eq!(verified.file_name, valid_name);
+        assert_eq!(verified.extension, ext);
+        assert_eq!(verified.sha256, sha);
+
+        // Wrong SHA-256 is rejected
+        assert!(validate_verified_installer_for_execution(
+            &downloads,
+            &valid_name,
+            &"0".repeat(64)
+        )
+        .is_err());
+        // Malformed SHA-256 is rejected
+        assert!(
+            validate_verified_installer_for_execution(&downloads, &valid_name, "not-a-sha")
+                .is_err()
+        );
+        // Path traversal / separators / leading dot are rejected
+        for bad in [
+            "../claude-desktop-1.2.0.exe",
+            "sub/claude-desktop-1.2.0.exe",
+            "sub\\claude-desktop-1.2.0.exe",
+            ".hidden.exe",
+            "evil.bat",
+            "codex.zip",
+        ] {
+            assert!(
+                validate_verified_installer_for_execution(&downloads, bad, &sha).is_err(),
+                "must reject {bad}"
+            );
+        }
+        // App ID validation
+        assert_eq!(
+            validate_app_id_for_launch("claude-desktop").unwrap(),
+            "claude-desktop"
+        );
+        assert!(validate_app_id_for_launch("").is_err());
+        assert!(validate_app_id_for_launch("../evil").is_err());
+
+        // Audit record persistence
+        let audit_path = root.join("audit.jsonl");
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(root.join("state")),
+            PathGuard::empty(),
+            AuditStore::open(audit_path),
+            "community",
+        );
+        let result = VerifiedInstallerLaunchResult {
+            app_id: "claude-desktop".into(),
+            file_name: valid_name.clone(),
+            target_path: verified.path.to_string_lossy().into_owned(),
+            sha256: sha.clone(),
+            launch_mode: "direct-exe".into(),
+            exit_code: Some(0),
+            waited: true,
+        };
+        coord.record_verified_installer_launch(&result).unwrap();
+        let records = coord.audit_store.list_with_privacy(false).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].action, "launch_verified_installer");
+        assert_eq!(records[0].app, "claude-desktop");
+        assert_eq!(records[0].after_sha256.as_deref(), Some(sha.as_str()));
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -64,7 +64,10 @@ pub use diagnostics::{
     collect_diagnostics, export_diagnostics_json, scrub_diagnostics_text, DiagnosticReport,
 };
 pub use download::{
+    allowed_installer_extension_for_platform, validate_app_id_for_launch,
+    validate_verified_download_file, validate_verified_installer_for_execution,
     CatalogArtifactSummary, CatalogDownloadResult, CatalogSourceInfo, FetchedCatalogManifest,
+    VerifiedInstallerFile, VerifiedInstallerLaunchResult,
 };
 pub use electron_state::{
     ConservativeDefaultSignatureVerifier, InstallTargetFiles, OfficialPublisherPin,

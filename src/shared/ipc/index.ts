@@ -42,6 +42,7 @@ import type {
   UninstallPlan,
   UninstallPlanInput,
   UninstallSelection,
+  VerifiedInstallerLaunchResult,
 } from "./generated";
 
 export type * from "./generated";
@@ -578,6 +579,18 @@ export async function revealDownloadedArtifact(
   expectedSha256: string,
 ): Promise<void> {
   await invokeCommand("reveal_downloaded_artifact", { fileName, expectedSha256 });
+}
+
+export async function launchVerifiedInstaller(
+  appId: string,
+  fileName: string,
+  expectedSha256: string,
+): Promise<VerifiedInstallerLaunchResult> {
+  return invokeCommand("launch_verified_installer", {
+    appId,
+    fileName,
+    expectedSha256,
+  });
 }
 
 export type BlockedQuitPolicy = Extract<QuitPolicy, { decision: "block" }>;

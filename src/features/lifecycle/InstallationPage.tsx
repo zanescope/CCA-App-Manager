@@ -330,12 +330,12 @@ export function CodexArchiveImportSection({
       )}
       <div className="form-grid">
         <div className="field">
-          <label>本地 Codex 便携压缩包路径（.zip）</label>
+          <label>本地 Codex 安装包路径（.zip / .msix）</label>
           <input
             value={privacyMode ? "***" : archivePath}
             onChange={(e) => setArchivePath(e.target.value)}
             disabled={privacyMode || busyAction}
-            placeholder="例如：D:\Downloads\codex-portable.zip"
+            placeholder="例如：D:\Downloads\codex-portable.zip 或 Codex.msix"
           />
         </div>
         <div className="field">
