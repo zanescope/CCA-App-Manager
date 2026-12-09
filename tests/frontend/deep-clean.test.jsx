@@ -198,15 +198,14 @@ test("DeepCleanSection renders dual modes, protected summary, json scrub badge, 
     }),
   );
 
-  assert.equal(html.includes("不卸载，仅清痕 / 瘦身"), true);
-  assert.equal(html.includes("卸载并深度清痕"), true);
-  assert.equal(html.includes("受保护资料（本次不删除）"), true);
+  assert.equal(html.includes("只清缓存，保留聊天记录"), true);
+  assert.equal(html.includes("彻底卸载"), true);
+  assert.equal(html.includes("本次保留不删"), true);
   assert.equal(html.includes("CCA-App-Manager 本工具配置与接口凭据库"), true);
-  assert.equal(html.includes("[窄范围清洗]"), true);
+  assert.equal(html.includes("清理登录态"), true);
   assert.equal(html.includes("CoworkVMService"), true);
-  assert.equal(html.includes("SHA-256 恢复备份目录"), true);
-  assert.equal(html.includes("a1b2c3d4e5f6"), true);
-  assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>确认执行深度清痕<\/button>/);
+  assert.equal(html.includes("恢复备份目录"), true);
+  assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>确认清理<\/button>/);
 
   // Privacy mode must mask concrete user paths & backupDir!
   const maskedHtml = renderToStaticMarkup(

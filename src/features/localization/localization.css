@@ -1,112 +1,8 @@
-/* Scheme B: 3-Client Selector Cards */
-.client-switcher-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
+/* =============================================================================
+   3-Step Onboarding Main Path & Client Switcher Well
+   ============================================================================= */
 
-.client-switcher-card {
-  text-align: left;
-  padding: 12px 14px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  font-family: inherit;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
-}
-
-.client-switcher-card:hover {
-  border-color: var(--border-strong);
-  background: var(--surface-alt);
-}
-
-.client-switcher-card.active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  box-shadow: inset 0 0 0 0.5px var(--accent), var(--shadow-sm);
-}
-
-.switcher-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.switcher-identity {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.switcher-name {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.switcher-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
-.client-emblem {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  font-size: 11.5px;
-  font-weight: 800;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  letter-spacing: 0.3px;
-}
-
-.client-emblem.codex {
-  background: rgba(16, 185, 129, 0.14);
-  color: #34d399;
-}
-
-.client-emblem.claude {
-  background: rgba(245, 158, 11, 0.14);
-  color: #fbbf24;
-}
-
-.client-emblem.antigravity {
-  background: rgba(99, 102, 241, 0.16);
-  color: #818cf8;
-}
-
-:root[data-theme="light"] .client-emblem.codex {
-  color: #047857;
-}
-:root[data-theme="light"] .client-emblem.claude {
-  color: #b45309;
-}
-:root[data-theme="light"] .client-emblem.antigravity {
-  color: #4338ca;
-}
-
-.client-emblem.dimmed {
-  opacity: 0.5;
-}
-
-/* Tier 1 Compact Client Header & Collapsible Path Strip */
-.client-hero-row {
+.client-well-wrap {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -114,48 +10,165 @@
   gap: 12px;
 }
 
-.client-hero-identity {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  min-width: 0;
-  flex: 1 1 260px;
+.client-well {
+  width: 100%;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
-.client-hero-sub {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 3px;
-  font-size: 12px;
-  color: var(--muted);
+.client-well .seg-tab {
+  min-height: 40px;
+  font-size: 14px;
 }
 
-.client-hero-actions {
-  display: flex;
-  flex-wrap: wrap;
+.client-logo-glyph {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  color: var(--text-primary);
+  opacity: 0.9;
 }
 
-.path-drawer {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
+.seg-tab:not(.active) .client-logo-glyph {
+  opacity: 0.65;
+}
+
+/* 3-Step Vertical Task Stack */
+.step-stack {
   display: flex;
   flex-direction: column;
+  gap: 12px;
+}
+
+.step-card {
+  background: var(--bg-surface);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  transition: box-shadow 160ms var(--ease-out-expo);
+}
+
+.step-card--active {
+  box-shadow: var(--shadow-card-hover);
+}
+
+.step-card--done {
+  padding: 14px 20px;
   gap: 10px;
 }
 
+.step-card--waiting {
+  opacity: 0.82;
+}
+
+.step-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.step-title-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.step-index {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.step-index--active {
+  background: var(--brand-primary);
+  color: var(--text-on-primary);
+  border-color: var(--brand-primary);
+}
+
+.step-index--done {
+  background: var(--success-bg);
+  color: var(--success);
+  border-color: var(--success-border);
+}
+
+.step-heading {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.step-summary {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-left: 38px;
+}
+
+.step-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.step-inline-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.source-picker-popover {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.launch-ready-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Client Path / ASAR Inspector & Extensions */
 .path-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
 .path-item {
@@ -172,15 +185,15 @@
 }
 
 .path-label {
-  font-size: 11px;
-  color: var(--subtle);
+  font-size: 11.5px;
+  color: var(--text-tertiary);
   margin-bottom: 2px;
 }
 
 .mono-path {
-  font-family: var(--font-mono);
+  font-family: var(--font-code); /* deslop-ignore 34 */
   font-size: 12px;
-  color: var(--text);
+  color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -189,11 +202,11 @@
 .asar-kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
 .kpi-cell {
@@ -202,107 +215,41 @@
 
 .kpi-label {
   display: block;
-  font-size: 11px;
-  color: var(--subtle);
+  font-size: 11.5px;
+  color: var(--text-tertiary);
 }
 
 .kpi-value {
   display: block;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 700;
-  color: var(--text);
+  color: var(--text-primary);
   margin-top: 2px;
 }
 
-.chevron-icon {
-  display: inline-flex;
-  transition: transform 140ms ease;
-}
-
-.chevron-icon.rotated {
-  transform: rotate(180deg);
-}
-
-/* Extension & Hint Blocks */
 .extension-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 11px 13px;
-  border-radius: 9px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
 .extension-accent {
-  background: var(--accent-soft);
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
 }
 
+@container workspace (max-width: 620px) {
+  .step-body {
+    padding-left: 0;
+  }
 
-/* =============================================================================
-   Unified App Management Per-Client Sub-Tabs
-   ============================================================================= */
-
-.app-subtab-shell {
-  padding-top: 10px;
+  .asar-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
-
-.app-subtabs {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--border);
-}
-
-.app-subtab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 13px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted);
-  font-family: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-
-.app-subtab:hover {
-  background: var(--surface-alt);
-  color: var(--text);
-}
-
-.app-subtab.active {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  color: var(--accent-label, var(--accent));
-}
-
-.app-subtab-body {
-  padding-top: 12px;
-}
-
-.subtab-quick-strip,
-.subtab-scope-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.subtab-quick-strip {
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-}
-

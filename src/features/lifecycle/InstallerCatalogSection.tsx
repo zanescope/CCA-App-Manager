@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import type { CatalogArtifactSummary, InstallerKind } from "../../shared/ipc";
-import { DownloadIcon } from "../../ui/Icons";
+import { ClientBrandLogo, DownloadIcon } from "../../ui/Icons";
+import { Select } from "../../ui/Select";
+import type { ClientKey } from "../localization/clientMetadata";
 import {
   SUPPORTED_CATALOG_PLATFORMS,
   buildDefaultDownloadSources,
@@ -24,12 +26,11 @@ interface InstallerCatalogSectionProps {
   lifecycle: LifecycleController;
   filterAppId?: string;
   embedded?: boolean;
-  /** Hide the top download-source dropdown when the parent page already renders a shared source strip. */
   compactSourceBar?: boolean;
 }
 
 const INSTALLER_KIND_LABELS: Record<InstallerKind, string> = {
-  "portable-zip": "便携压缩包",
+  "portable-zip": "便携包",
   "native-installer": "官方安装程序",
   "cli-binary": "独立 CLI",
 };
@@ -38,8 +39,8 @@ const APP_DISPLAY_NAMES: Record<string, string> = {
   "codex-desktop": "Codex Desktop",
   codex: "Codex Desktop",
   "codex-cli": "Codex CLI",
-  "claude-desktop": "Claude Desktop",
-  claude: "Claude Desktop",
+  "claude-desktop": "Claude 桌面端",
+  claude: "Claude 桌面端",
   "claude-code": "Claude Code",
   "antigravity-desktop": "Antigravity Desktop",
   antigravity: "Antigravity Desktop",
@@ -56,17 +57,17 @@ function formatAppName(id: string): string {
   return APP_DISPLAY_NAMES[id.toLowerCase()] ?? id;
 }
 
-function appGlyph(id: string): { glyph: string; tone: "codex" | "claude" | "antigravity" } {
+function clientForAppId(id: string): ClientKey {
   const lower = id.toLowerCase();
-  if (lower.includes("claude")) return { glyph: "CL", tone: "claude" };
-  if (lower.includes("antigravity")) return { glyph: "AG", tone: "antigravity" };
-  return { glyph: "CX", tone: "codex" };
+  if (lower.includes("claude")) return "claude";
+  if (lower.includes("antigravity")) return "antigravity";
+  return "codex";
 }
 
 function appSortRank(id: string): number {
   const lower = id.toLowerCase();
-  if (lower.includes("codex")) return lower.includes("cli") ? 1 : 0;
-  if (lower.includes("claude")) return lower.includes("code") ? 3 : 2;
+  if (lower.includes("claude")) return lower.includes("code") ? 1 : 0;
+  if (lower.includes("codex")) return lower.includes("cli") ? 3 : 2;
   if (lower.includes("antigravity")) return 4;
   return 5;
 }
@@ -169,34 +170,28 @@ export function InstallerCatalogSection({
   }
 
   const content = (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* Top Download Source Selector Bar (hidden when parent already shows the unified source bar) */}
+    <div className="stack-md">
       {!compactSourceBar && (
         <div className="catalog-source-bar">
-          <div style={{ minWidth: 0, flex: "1 1 320px" }}>
-            <h2 className="card-title">切换下载源</h2>
-            <p className="brand-sub" style={{ marginTop: 3 }}>
-              检测和下载仅使用所选来源；失败或超时不会自动切换，请手动选择其他来源重试。镜像代理由第三方提供。
-            </p>
-          </div>
+          <h2 className="card-title">下载源设置</h2>
           <div className="catalog-source-controls">
-            <select
-              aria-label="选择下载源"
+            <Select
+              ariaLabel="选择下载源"
+              size="sm"
               className="catalog-source-select"
               value={activeSource?.id ?? ""}
-              disabled={privacyMode || busyAction}
-              onChange={(e) => selectDownloadSource(e.target.value)}
-            >
-              {allDownloadSources.map((src) => (
-                <option key={src.id} value={src.id}>
-                  {privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label}
-                </option>
-              ))}
-            </select>
+              disabled={busyAction}
+              options={allDownloadSources.map((src) => ({
+                value: src.id,
+                label: privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label,
+              }))}
+              onChange={(next) => selectDownloadSource(next)}
+            />
             <button
               type="button"
-              className="btn"
+              className="btn btn-sm"
               disabled={privacyMode || busyAction}
+              title={privacyMode ? "关闭隐私遮罩后可添加私有下载源" : undefined}
               onClick={() => {
                 setAddingCustom((prev) => !prev);
                 setCustomError(null);
@@ -207,7 +202,7 @@ export function InstallerCatalogSection({
             {activeSource?.kind === "custom" && (
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
+                className="btn btn-text"
                 disabled={privacyMode || busyAction}
                 onClick={handleRemoveActiveCustomSource}
               >
@@ -218,62 +213,59 @@ export function InstallerCatalogSection({
         </div>
       )}
 
-      {privacyMode && (
-        <p className="brand-sub" style={{ margin: 0 }}>
-          隐私模式已开启：关闭隐私模式后可切换自定义源、拉取清单并下载安装包。
-        </p>
-      )}
-
-      {/* Inline Add Custom Source Form */}
       {addingCustom && !privacyMode && (
         <div className="catalog-add-box" role="region" aria-label="添加自定义下载源">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <strong style={{ fontSize: 13 }}>添加自定义下载源</strong>
+          <div className="row-between">
+            <strong className="extension-title">添加自定义下载源</strong>
             <div className="seg" role="group" aria-label="自定义源类型">
               <button
                 type="button"
                 className={customMode === "custom-manifest" ? "active" : ""}
-                onClick={() => { setCustomMode("custom-manifest"); setCustomError(null); }}
+                onClick={() => {
+                  setCustomMode("custom-manifest");
+                  setCustomError(null);
+                }}
               >
-                独立镜像站 / 清单（推荐）
+                独立镜像站 / 清单
               </button>
               <button
                 type="button"
                 className={customMode === "mirror-proxy" ? "active" : ""}
-                onClick={() => { setCustomMode("mirror-proxy"); setCustomError(null); }}
+                onClick={() => {
+                  setCustomMode("mirror-proxy");
+                  setCustomError(null);
+                }}
               >
                 GitHub 代理前缀
               </button>
             </div>
           </div>
 
-          <p className="brand-sub" style={{ margin: 0 }}>
-            {customMode === "custom-manifest"
-              ? "适用于自建 Cloudflare Worker / R2 / 阿里云 OSS / 腾讯云 COS 镜像站：填站点根域名（自动补全 /catalog.json）或完整清单地址。"
-              : "仅适合加速托管在 GitHub（github.com / raw.githubusercontent.com）的清单与发行包；非 GitHub 官方直链请改用「独立镜像站 / 清单」。"}
-          </p>
-
-          <div className="form-grid" style={{ marginBottom: 0 }}>
+          <div className="form-grid mb-0">
             <label className="field">
               来源名称
               <input
                 value={customLabel}
-                onChange={(e) => { setCustomLabel(e.target.value); setCustomError(null); }}
-                placeholder={customMode === "custom-manifest" ? "例如：自建 R2 / OSS 镜像" : "例如：GitHub 加速代理"}
+                onChange={(e) => {
+                  setCustomLabel(e.target.value);
+                  setCustomError(null);
+                }}
+                placeholder={customMode === "custom-manifest" ? "例如：自建镜像站" : "例如：GitHub 加速代理"}
               />
             </label>
             <label className="field">
-              {customMode === "custom-manifest"
-                ? "镜像站 HTTPS 地址或清单 URL"
-                : "GitHub 代理 HTTPS 前缀"}
+              {customMode === "custom-manifest" ? "镜像站 HTTPS 地址或清单 URL" : "GitHub 代理 HTTPS 前缀"}
               <input
                 type="url"
                 value={customUrl}
-                onChange={(e) => { setCustomUrl(e.target.value); setCustomError(null); }}
+                onChange={(e) => {
+                  setCustomUrl(e.target.value);
+                  setCustomError(null);
+                }}
                 placeholder={
                   customMode === "custom-manifest"
-                    ? "例如：https://dl.example.cn/ 或 https://dl.example.cn/catalog.json"
-                    : "例如：https://proxy.example.cn/"
+                    ? "https://dl.example.cn/catalog.json"
+                    : "https://proxy.example.cn/"
                 }
               />
             </label>
@@ -281,30 +273,36 @@ export function InstallerCatalogSection({
 
           {customMode === "custom-manifest" && (
             <label className="field">
-              清单预期 SHA-256 校验值（可选，64 位十六进制；填写后可防止清单被镜像站篡改）
+              清单预期 SHA-256（可选）
               <input
                 className="mono"
                 value={customSha}
-                onChange={(e) => { setCustomSha(e.target.value); setCustomError(null); }}
-                placeholder="可留空；下载安装包时仍会校验文件大小与 SHA-256"
+                onChange={(e) => {
+                  setCustomSha(e.target.value);
+                  setCustomError(null);
+                }}
+                placeholder="64 位十六进制校验值（可留空）"
               />
             </label>
           )}
 
           {customError && (
-            <div className="banner" data-level="error" role="alert" style={{ padding: "8px 12px" }}>
+            <div className="banner" data-level="error" role="alert">
               {customError}
             </div>
           )}
 
-          <div className="card-actions" style={{ marginTop: 0 }}>
+          <div className="card-actions mt-0">
             <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveCustomSource}>
               保存并切换至此源
             </button>
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => { setAddingCustom(false); setCustomError(null); }}
+              onClick={() => {
+                setAddingCustom(false);
+                setCustomError(null);
+              }}
             >
               取消
             </button>
@@ -312,41 +310,29 @@ export function InstallerCatalogSection({
         </div>
       )}
 
-      {/* Client Installer Download Toolbar & List */}
       <div className="catalog-list-section">
         <div className="catalog-toolbar">
-          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-            <strong style={{ fontSize: 13.5, display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <DownloadIcon size={14} />
-              <span>客户端更新与安装包下载（Codex / Claude / Antigravity）</span>
-            </strong>
-            <select
-              aria-label="目标平台"
+          <div className="row-wrap">
+            <strong className="extension-title">安装包列表</strong>
+            <Select
+              ariaLabel="目标平台"
+              size="sm"
               className="catalog-platform-select"
               value={selectedPlatform}
-              onChange={(e) => {
+              options={SUPPORTED_CATALOG_PLATFORMS.map((plat) => ({
+                value: plat,
+                label: PLATFORM_LABELS[plat],
+              }))}
+              onChange={(next) => {
                 setUserChangedPlatform(true);
-                setSelectedPlatform(e.target.value as CatalogPlatform);
+                setSelectedPlatform(next as CatalogPlatform);
               }}
-            >
-              {SUPPORTED_CATALOG_PLATFORMS.map((plat) => (
-                <option key={plat} value={plat}>
-                  {PLATFORM_LABELS[plat]}
-                </option>
-              ))}
-            </select>
-            {fetchedCatalog && (
-              <span className={`status-badge ${fetchedCatalog.pinned ? "status-ok" : "status-missing"}`}>
-                {fetchedCatalog.pinned ? "清单已校验 SHA-256" : "未固定清单校验值 · 仍校验安装包 SHA-256"}
-              </span>
-            )}
+            />
             {fetchedCatalog && selectedPlatform === detectedPlatform && (clientUpdates?.availableCount ?? 0) > 0 && (
-              <span className="status-badge status-warn">
-                发现 {clientUpdates?.availableCount} 项可更新
-              </span>
+              <span className="status-badge status-warn">{clientUpdates?.availableCount} 项可更新</span>
             )}
           </div>
-          <div className="card-actions" style={{ marginTop: 0 }}>
+          <div className="card-actions mt-0">
             {compactSourceBar && (
               <>
                 <button
@@ -363,7 +349,7 @@ export function InstallerCatalogSection({
                 {activeSource?.kind === "custom" && (
                   <button
                     type="button"
-                    className="btn btn-ghost btn-sm"
+                    className="btn btn-text"
                     disabled={privacyMode || busyAction}
                     onClick={handleRemoveActiveCustomSource}
                   >
@@ -375,13 +361,14 @@ export function InstallerCatalogSection({
             <BusyButton
               busyKey="catalog:Fetch"
               className={fetchedCatalog ? "btn btn-sm" : "btn btn-primary btn-sm"}
-              disabled={privacyMode || busyAction || !activeSource || !handleFetchCatalogManifest}
+              disabled={busyAction || !activeSource || !handleFetchCatalogManifest}
               onAction={async () => {
                 if (!activeSource || !handleFetchCatalogManifest) return;
                 await handleFetchCatalogManifest(activeSource.manifestUrl, {
                   expectedManifestSha256: activeSource.expectedManifestSha256 ?? null,
                   mirrorPrefix: activeSource.mirrorPrefix ?? null,
                   sourceLabel: activeSource.label,
+                  sourceId: activeSource.id,
                 });
               }}
             >
@@ -391,49 +378,45 @@ export function InstallerCatalogSection({
         </div>
 
         {!privacyMode && activeSource && (
-          <div className="brand-sub" style={{ fontSize: 11.5 }}>
+          <div className="inline-tip">
             当前来源：
             <span className="mono">
               {activeSource.mirrorPrefix
                 ? `${extractUrlHost(activeSource.mirrorPrefix)} → ${extractUrlHost(activeSource.manifestUrl)}`
                 : extractUrlHost(activeSource.manifestUrl)}
             </span>
-            {fetchedCatalog && <span> · 清单发布于 {fetchedCatalog.publishedAt}</span>}
           </div>
         )}
 
         {!fetchedCatalog ? (
           <div className="empty-state-box">
-            <p>
-              本工具不会在后台自动联网。选择适合当前网络的下载源后点击下方按钮，即可获取各平台安装包列表并支持断点续传下载（所有文件均严格校验 SHA-256）。
-            </p>
+            <p>点击下方按钮获取所选下载源的安装包列表。</p>
             <BusyButton
               busyKey="catalog:Fetch"
               className="btn btn-primary btn-sm"
-              disabled={privacyMode || busyAction || !activeSource || !handleFetchCatalogManifest}
+              disabled={busyAction || !activeSource || !handleFetchCatalogManifest}
               onAction={async () => {
                 if (!activeSource || !handleFetchCatalogManifest) return;
                 await handleFetchCatalogManifest(activeSource.manifestUrl, {
                   expectedManifestSha256: activeSource.expectedManifestSha256 ?? null,
                   mirrorPrefix: activeSource.mirrorPrefix ?? null,
                   sourceLabel: activeSource.label,
+                  sourceId: activeSource.id,
                 });
               }}
             >
               <DownloadIcon size={13} />
-              立即拉取安装包列表
+              拉取安装包列表
             </BusyButton>
           </div>
         ) : visibleApps.length === 0 ? (
-          <div className="note-box" style={{ marginTop: 0 }}>
-            当前清单中暂无匹配 {PLATFORM_LABELS[selectedPlatform]}
-            {filterAppId ? `（${filterAppId}）` : ""} 的安装包条目，可切换目标平台或更换下载源后重新检测。
+          <div className="surface-muted">
+            当前下载源暂无匹配 {PLATFORM_LABELS[selectedPlatform]} 的安装包，可切换平台或下载源重试。
           </div>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="stack-xs">
             {visibleApps.map((app) => {
               const itemKey = `${app.id}:${app.version}:${app.platform}`;
-              const { glyph, tone } = appGlyph(app.id);
               const chosenSourceUrl = resolveEntrySourceUrl(app);
               const downloaded = downloadedArtifacts?.[itemKey];
               const downloadedLower = downloaded?.fileName.toLowerCase() ?? "";
@@ -470,74 +453,61 @@ export function InstallerCatalogSection({
                 (updateInfo?.status === "update-available" || updateInfo?.status === "not-installed");
               return (
                 <div key={itemKey} className="catalog-item-card">
-                  <div className="extension-row" style={{ background: "transparent", border: 0, padding: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: "1 1 280px" }}>
-                      <span className={`client-emblem ${tone}`} aria-hidden="true">{glyph}</span>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                          <strong style={{ fontSize: 13.5 }}>{formatAppName(app.id)}</strong>
-                          <span className="status-badge status-ok">v{app.version}</span>
+                  <div className="row-between">
+                    <div className="row-wrap min-w-0">
+                      <span className="client-logo-glyph" aria-hidden="true">
+                        <ClientBrandLogo client={clientForAppId(app.id)} size={16} />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="row-wrap">
+                          <strong className="extension-title">{formatAppName(app.id)}</strong>
+                          <span className="status-badge status-missing">v{app.version}</span>
                           {updateInfo?.status === "update-available" && (
-                            <span className="status-badge status-warn">
-                              可更新{updateInfo.localVersion ? ` · 当前 v${updateInfo.localVersion}` : ""}
-                            </span>
+                            <span className="status-badge status-warn">可更新</span>
                           )}
                           {updateInfo?.status === "up-to-date" && (
                             <span className="status-badge status-ok">已是最新</span>
                           )}
-                          {updateInfo?.status === "ahead" && (
-                            <span className="status-badge status-missing">
-                              本地较新{updateInfo.localVersion ? ` v${updateInfo.localVersion}` : ""}
-                            </span>
-                          )}
-                          {updateInfo?.status === "not-installed" && (
-                            <span className="status-badge status-missing">本机未安装</span>
-                          )}
-                          <span className="status-badge status-missing">{INSTALLER_KIND_LABELS[app.installerKind]}</span>
-                        </div>
-                        <div className="client-hero-sub">
-                          <span>{formatBytes(app.sizeBytes)}</span>
-                          <span>·</span>
-                          <span className="mono" title={`SHA-256: ${app.sha256}`}>
-                            SHA-256 {app.sha256.slice(0, 12)}…
+                          <span className="inline-tip">
+                            {INSTALLER_KIND_LABELS[app.installerKind]} · {formatBytes(app.sizeBytes)}
                           </span>
                         </div>
                       </div>
                     </div>
 
-                    <div className="card-actions" style={{ marginTop: 0 }}>
+                    <div className="card-actions mt-0">
                       {app.sources.length > 1 && (
-                        <select
-                          aria-label={`选择 ${formatAppName(app.id)} 节点`}
+                        <Select
+                          ariaLabel={`选择 ${formatAppName(app.id)} 节点`}
+                          size="sm"
                           className="catalog-node-select"
-                          disabled={privacyMode || busyAction}
+                          disabled={busyAction}
                           value={chosenSourceUrl ?? ""}
-                          onChange={(e) =>
-                            setSelectedEntrySources((prev) => ({ ...prev, [itemKey]: e.target.value }))
-                          }
-                        >
-                          {[...app.sources]
+                          options={[...app.sources]
                             .sort((a, b) => a.priority - b.priority)
-                            .map((src) => (
-                              <option key={src.url} value={src.url}>
-                                {src.regionHint?.toLowerCase() === "cn"
+                            .map((src) => ({
+                              value: src.url,
+                              label: `${
+                                src.regionHint?.toLowerCase() === "cn"
                                   ? "CN 镜像"
                                   : isGitHubHostedUrl(src.url)
                                     ? "GitHub 镜像"
                                     : src.kind === "mirror"
                                       ? "镜像源"
-                                      : "官方源"}
-                                {privacyMode ? "" : ` · ${src.host}`}
-                              </option>
-                            ))}
-                        </select>
+                                      : "官方源"
+                              }${privacyMode ? "" : ` · ${src.host}`}`,
+                            }))}
+                          onChange={(next) =>
+                            setSelectedEntrySources((prev) => ({ ...prev, [itemKey]: next }))
+                          }
+                        />
                       )}
 
                       {showDirectUpdatePrimary && (
                         <BusyButton
                           busyKey={`catalog:InstallOrUpdate:${itemKey}`}
                           className="btn btn-primary btn-sm"
-                          disabled={privacyMode || busyAction || !chosenSourceUrl}
+                          disabled={busyAction || !chosenSourceUrl}
                           onAction={async () => {
                             await handleInstallOrUpdateCatalogArtifact({
                               catalog: fetchedCatalog.rawCatalog,
@@ -561,7 +531,7 @@ export function InstallerCatalogSection({
                       <BusyButton
                         busyKey={`catalog:Download:${itemKey}`}
                         className={showDirectUpdatePrimary ? "btn btn-sm" : "btn btn-primary btn-sm"}
-                        disabled={privacyMode || busyAction || !chosenSourceUrl || !handleDownloadCatalogArtifact}
+                        disabled={busyAction || !chosenSourceUrl || !handleDownloadCatalogArtifact}
                         onAction={async () => {
                           if (!handleDownloadCatalogArtifact) return;
                           await handleDownloadCatalogArtifact({
@@ -582,27 +552,23 @@ export function InstallerCatalogSection({
                   </div>
 
                   {activeSource?.mirrorPrefix && chosenSourceUrl && !isGitHubHostedUrl(chosenSourceUrl) && (
-                    <div className="brand-sub text-warn" style={{ fontSize: 11.5 }}>
-                      提示：当前节点非 GitHub 域名，部分公共 GitHub 加速代理可能不支持转发；建议改选 GitHub 节点或使用独立镜像站。
+                    <div className="inline-tip text-warn">
+                      当前节点非 GitHub 域名，代理前缀可能无法转发，建议改选 GitHub 节点或独立镜像站。
                     </div>
                   )}
 
                   {downloaded && (
                     <div className="catalog-download-result" role="status">
                       <div className="flex-1-min">
-                        <strong className="text-ok">SHA-256 校验通过</strong>
+                        <strong className="text-ok">已下载并校验</strong>
                         <span className="mono" style={{ marginLeft: 8 }}>
                           {privacyMode ? "文件名已隐藏" : downloaded.fileName}
                         </span>
-                        <div className="brand-sub mt-xxs">
-                          {!hostMatches
-                            ? "该安装包属于其他操作系统，可点击「打开所在目录」复制到目标设备安装。"
-                            : isCodexPortableCandidate
-                              ? "可直接一键解压到本地便携目录并自动汉化（避开微软商店权限限制），也可以运行系统安装程序。"
-                              : canLaunchDirectly
-                                ? "可直接运行已校验的官方安装程序，安装完成后将自动重新扫描本机以便一键汉化。"
-                                : "完成安装后点击顶部「重新扫描本机」即可识别并汉化。"}
-                        </div>
+                        {!hostMatches && (
+                          <div className="inline-tip mt-xxs">
+                            该安装包属于其他操作系统，可打开所在目录复制到目标设备。
+                          </div>
+                        )}
                       </div>
                       <div className="card-actions mt-0">
                         {isCodexPortableCandidate && (
@@ -624,7 +590,7 @@ export function InstallerCatalogSection({
                           <BusyButton
                             busyKey={`catalog:LaunchInstaller:${itemKey}`}
                             className={isCodexPortableCandidate ? "btn btn-sm" : "btn btn-primary btn-sm"}
-                            disabled={privacyMode || busyAction}
+                            disabled={busyAction}
                             onAction={() =>
                               handleLaunchVerifiedInstaller({
                                 appId: app.id,
@@ -640,7 +606,6 @@ export function InstallerCatalogSection({
                           <BusyButton
                             busyKey={`catalog:Reveal:${itemKey}`}
                             className="btn btn-sm"
-                            disabled={privacyMode}
                             onAction={() =>
                               handleRevealDownloadedArtifact(downloaded.fileName, downloaded.sha256)
                             }
@@ -661,5 +626,9 @@ export function InstallerCatalogSection({
   );
 
   if (embedded) return content;
-  return <section className="card" aria-label="切换下载源与安装包下载">{content}</section>;
+  return (
+    <section className="card" aria-label="下载源与安装包列表">
+      {content}
+    </section>
+  );
 }

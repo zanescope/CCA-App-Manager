@@ -6,7 +6,7 @@
 
 .connection-layout h3 {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 14px;
 }
 
 .connection-layout .form-grid,
@@ -21,35 +21,22 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 9px 12px;
-  border-radius: 9px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
 .connection-client-row {
   max-width: 320px;
 }
 
-.connection-controls-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  align-items: end;
-}
-
-@container workspace (max-width: 640px) {
-  .connection-controls-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
 .connection-fields {
   margin: 0;
-  padding: 13px 14px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-alt);
+  padding: 14px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -60,12 +47,12 @@
   padding: 0 6px;
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--muted);
+  color: var(--text-secondary);
 }
 
 .connection-model-options summary {
   cursor: pointer;
-  color: var(--muted);
+  color: var(--text-secondary);
   font-size: 12.5px;
 }
 
@@ -76,12 +63,12 @@
 .connection-diff {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
-.connection-preview-accent {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+.connection-preview-box {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
 }
 
 .connection-diff .table-wrap {

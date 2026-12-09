@@ -102,16 +102,17 @@ test("buildDefaultDownloadSources treats flavor mirrorBaseUrls as standalone man
   expect(isGitHubHostedUrl("https://github.com/org/repo/releases/download/v1/app.msix")).toBe(true);
   expect(isGitHubHostedUrl("https://downloads.claude.ai/releases/Claude.exe")).toBe(false);
 
-  // Community edition ships built-in GitHub official + gh-proxy.com + ghfast.top switchable sources
+  // Community edition prioritizes domestic GitHub mirrors before direct GitHub
   const communitySources = buildDefaultDownloadSources(null);
   expect(communitySources.map((s) => s.label)).toEqual([
-    "GitHub 官方源",
-    "GitHub 镜像 · gh-proxy.com",
-    "GitHub 镜像 · ghfast.top",
+    "国内镜像 · gh-proxy.com",
+    "国内镜像 · ghfast.top",
+    "GitHub 直连",
   ]);
-  expect(communitySources[0].manifestUrl).toBe(DEFAULT_GITHUB_CATALOG_URL);
-  expect(communitySources[1].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[0].mirrorPrefix);
-  expect(communitySources[2].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[1].mirrorPrefix);
+  expect(communitySources[0].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[0].mirrorPrefix);
+  expect(communitySources[1].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[1].mirrorPrefix);
+  expect(communitySources[2].manifestUrl).toBe(DEFAULT_GITHUB_CATALOG_URL);
+  expect(communitySources[2].mirrorPrefix).toBeNull();
 
   // Proxy prefix validation rejects non-standard explicit ports
   const badPort = validateCustomSourceInput({
@@ -266,14 +267,18 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     ),
   );
 
-  // Zero network calls on mount; built-in dropdown lists GitHub official + gh-proxy.com + ghfast.top
+  // Zero network calls on mount; built-in dropdown lists domestic mirrors first then GitHub direct
   expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
   expect(ipc.downloadAndStageCatalogArtifact).not.toHaveBeenCalled();
-  expect(container.textContent).toContain("切换下载源");
+  expect(container.textContent).toContain("下载源设置");
   const selectEl = container.querySelector('[aria-label="选择下载源"]');
-  expect(selectEl.textContent).toContain("GitHub 官方源");
-  expect(selectEl.textContent).toContain("GitHub 镜像 · gh-proxy.com");
-  expect(selectEl.textContent).toContain("GitHub 镜像 · ghfast.top");
+  expect(selectEl).toBeTruthy();
+  await act(async () => selectEl.click());
+  const sourceMenu = selectEl.closest(".custom-select")?.querySelector('[role="listbox"]');
+  expect(sourceMenu.textContent).toContain("国内镜像 · gh-proxy.com");
+  expect(sourceMenu.textContent).toContain("国内镜像 · ghfast.top");
+  expect(sourceMenu.textContent).toContain("GitHub 直连");
+  await act(async () => selectEl.click());
 
   const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
 
@@ -290,7 +295,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
   });
   const saveBtn = [...addBox.querySelectorAll("button")].find((b) => b.textContent === "保存并切换至此源");
   await act(async () => saveBtn.click());
-  expect(container.querySelector('[aria-label="选择下载源"]').selectedOptions[0].textContent).toBe("自建 R2 镜像");
+  expect(container.querySelector('[aria-label="选择下载源"]').textContent.trim()).toBe("自建 R2 镜像");
 
   // Fetches https://dl.example.cn/catalog.json directly with mirrorPrefix: null
   const fetchBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "检查更新并拉取列表");
@@ -300,15 +305,15 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     mirrorPrefix: null,
   });
   expect(container.textContent).toContain("Codex Desktop");
-  expect(container.textContent).toContain("Claude Desktop");
+  expect(container.textContent).toContain("Claude 桌面端");
   expect(container.textContent).toContain("Antigravity Desktop");
 
-  // Download Codex from CN mirror (priority 1) via "仅下载" and hand off to one-click import
+  // Download Codex (2nd card: Claude -> Codex -> Antigravity) from CN mirror (priority 1) via "仅下载" and hand off to one-click import
   const downloadBtns = [...container.querySelectorAll("button")].filter(
     (b) => b.textContent.includes("仅下载") || b.textContent.includes("下载安装包"),
   );
   expect(downloadBtns).toHaveLength(3);
-  await act(async () => downloadBtns[0].click());
+  await act(async () => downloadBtns[1].click());
   expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledWith(
     expect.objectContaining({
       appId: "codex-desktop",
@@ -356,7 +361,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
       b.textContent.includes("下载安装包") ||
       b.textContent.includes("重新下载"),
   );
-  await act(async () => downloadBtnsAfterProxy[0].click());
+  await act(async () => downloadBtnsAfterProxy[1].click());
   expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenLastCalledWith(
     expect.objectContaining({
       appId: "codex-desktop",
@@ -365,8 +370,8 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     }),
   );
 
-  // Download Claude native-installer -> exposes direct installer launch + auto-rescan + safe reveal IPC
-  await act(async () => downloadBtnsAfterProxy[1].click());
+  // Download Claude native-installer (1st card) -> exposes direct installer launch + auto-rescan + safe reveal IPC
+  await act(async () => downloadBtnsAfterProxy[0].click());
   const scanCountBeforeLaunch = ipc.scanAllApps.mock.calls.length;
   const launchClaudeBtn = [...container.querySelectorAll("button")].find(
     (b) => b.textContent === "直接运行安装程序",
@@ -382,7 +387,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
 
   const revealBtns = [...container.querySelectorAll("button")].filter((b) => b.textContent === "打开所在目录");
   expect(revealBtns.length).toBeGreaterThanOrEqual(2);
-  await act(async () => revealBtns[1].click());
+  await act(async () => revealBtns[0].click());
   expect(ipc.revealDownloadedArtifact).toHaveBeenCalledWith("claude-desktop-1.2.0-windows-x64.exe", claudeSha);
 });
 
@@ -531,17 +536,18 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
 
   // Switch platform to macOS on a Windows host -> direct launch button must NOT appear
   const platformSelect = container.querySelector('[aria-label="目标平台"]');
-  await act(async () => {
-    platformSelect.value = "macos-arm64";
-    platformSelect.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+  await act(async () => platformSelect.click());
+  const macOpt = [...platformSelect.closest(".custom-select").querySelectorAll('[role="option"]')].find(
+    (o) => o.dataset.value === "macos-arm64",
+  );
+  await act(async () => macOpt.click());
   const dlMacBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("下载安装包"));
   await act(async () => dlMacBtn.click());
   expect([...container.querySelectorAll("button")].find((b) => b.textContent === "直接运行安装程序")).toBeFalsy();
   expect(container.textContent).toContain("该安装包属于其他操作系统");
 });
 
-test("InstallerCatalogSection respects privacy mode by disabling network fetch and custom source editing", async () => {
+test("InstallerCatalogSection keeps built-in source fetch unlocked in privacy mode while locking custom source editing and masking custom URLs", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
@@ -559,6 +565,20 @@ test("InstallerCatalogSection respects privacy mode by disabling network fetch a
     issues: [],
     pendingTransactions: [],
   });
+  window.localStorage.setItem(
+    "cca.ui.catalogSources.v1",
+    JSON.stringify([
+      {
+        id: "custom-secret-1",
+        label: "内网私有源",
+        kind: "custom",
+        manifestUrl: "https://secret-internal.corp.example/catalog.json",
+        expectedManifestSha256: null,
+        mirrorPrefix: null,
+      },
+    ]),
+  );
+  window.localStorage.setItem("cca.ui.selectedCatalogSource.v1", "custom-secret-1");
 
   await act(async () =>
     root.render(
@@ -570,10 +590,14 @@ test("InstallerCatalogSection respects privacy mode by disabling network fetch a
     ),
   );
 
-  expect(container.textContent).toContain("隐私模式已开启");
-  expect(container.querySelector('[aria-label="选择下载源"]').disabled).toBe(true);
+  // Built-in source selector & fetch button stay unlocked so fresh installs (default privacyMode=true) can download/install!
+  expect(container.querySelector('[aria-label="选择下载源"]').disabled).toBe(false);
   const fetchBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "检查更新并拉取列表");
-  expect(fetchBtn.disabled).toBe(true);
+  expect(fetchBtn.disabled).toBe(false);
+  // Adding or deleting custom sources stays locked in privacy mode, and custom private URLs stay masked!
+  const addCustomBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "添加自定义源");
+  expect(addCustomBtn.disabled).toBe(true);
+  expect(container.innerHTML).not.toContain("secret-internal.corp.example");
 });
 
 test("compareVersions and client update check drive one-click update across LocalizationPage and InstallerCatalogSection", async () => {
@@ -809,33 +833,26 @@ test("compareVersions and client update check drive one-click update across Loca
     ),
   );
 
-  // Local versions render right away on Tab 1 switcher cards
-  expect(container.textContent).toContain("v26.1201.10000");
+  // Default focused client (Claude) shows local version right away
   expect(container.textContent).toContain("v18.35363.2");
-  expect(container.textContent).toContain("v2.37.0");
 
-  // Switch update source to gh-proxy.com and trigger check from Tab 1
-  const quickSelect = container.querySelector('[aria-label="快速切换更新源"]');
-  await act(async () => {
-    quickSelect.value = BUILTIN_GITHUB_MIRROR_PROXIES[0].id;
-    quickSelect.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  const checkBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent.includes("检查客户端更新"),
-  );
+  // Trigger check update from Step 1 — defaults to domestic mirror gh-proxy.com
+  const checkBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.trim() === "检查更新");
+  expect(checkBtn).toBeTruthy();
   await act(async () => checkBtn.click());
   expect(ipc.fetchCatalogManifest).toHaveBeenCalledWith(DEFAULT_GITHUB_CATALOG_URL, {
     expectedManifestSha256: null,
     mirrorPrefix: "https://gh-proxy.com/",
   });
 
-  // Shows 2 updates available (Codex + Antigravity), Claude up-to-date
-  expect(container.textContent).toContain("发现 2 个客户端可更新");
-  expect(container.textContent).toContain("可更新 v26.1201.41126");
-  expect(container.textContent).toContain("可更新 v2.38.0");
-  expect(container.textContent).toContain("已是最新");
+  // Claude is up-to-date
+  expect(container.textContent).toContain("最新");
 
-  // One-click update Codex right from Tab 1 -> downloads verified .msix and upgrades managed portable dir in-place!
+  // Switch to Codex tab -> sees v26.1201.41126 update & one-click upgrades managed portable dir in-place!
+  const codexTab = container.querySelector('[data-client-switch="codex"]');
+  await act(async () => codexTab.click());
+  expect(container.textContent).toContain("v26.1201.41126 可用");
+
   const codexUpdateBtn = [...container.querySelectorAll("button")].find((b) =>
     b.textContent.includes("一键更新到 v26.1201.41126"),
   );
@@ -846,6 +863,7 @@ test("compareVersions and client update check drive one-click update across Loca
       appId: "codex-desktop",
       version: "26.1201.41126",
       mirrorPrefix: "https://gh-proxy.com/",
+      exportToDownloads: true,
     }),
   );
   expect(ipc.importLocalCodexArchive).toHaveBeenCalledWith(
@@ -861,7 +879,7 @@ test("compareVersions and client update check drive one-click update across Loca
   const agTab = container.querySelector('[data-client-switch="antigravity"]');
   await act(async () => agTab.click());
   const agUpdateBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent.includes("下载并更新到 v2.38.0"),
+    b.textContent.includes("一键更新到 v2.38.0"),
   );
   expect(agUpdateBtn).toBeTruthy();
   await act(async () => agUpdateBtn.click());
@@ -887,4 +905,149 @@ test("compareVersions and client update check drive one-click update across Loca
   expect(summary.byClient.codex.status).toBe("up-to-date");
   expect(summary.byClient.claude.status).toBe("up-to-date");
   expect(summary.byClient.antigravity.status).toBe("ahead");
+});
+
+test("Step 1 一键下载并安装 chains manifest fetch -> artifact download -> installer launch even when privacyMode is true", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.scanAllApps.mockResolvedValue({
+    os: "macos",
+    arch: "aarch64",
+    codex: { detected: false, cliDetected: false, hasBackup: false, notes: [] },
+    claude: { detected: false, cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+    antigravity: { detected: false, cacheDirsFound: 0, hasBackup: false, notes: [] },
+  });
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({
+    status: "healthy",
+    issueCount: 0,
+    pendingTransactionCount: 0,
+    issues: [],
+    pendingTransactions: [],
+  });
+  const claudeSha = "7".repeat(64);
+  ipc.fetchCatalogManifest.mockResolvedValue({
+    manifestSource: DEFAULT_GITHUB_CATALOG_URL,
+    publishedAt: "2026-12-08T00:00:00Z",
+    manifestSha256: "9".repeat(64),
+    pinned: false,
+    rawCatalog: "{}",
+    apps: [
+      {
+        id: "claude-desktop",
+        kind: "desktop",
+        platform: "macos-arm64",
+        version: "1.2.3",
+        installerKind: "native-installer",
+        sizeBytes: 100 * 1024 * 1024,
+        sha256: claudeSha,
+        releaseNotesUrl: null,
+        binaryName: null,
+        sources: [
+          {
+            kind: "mirror",
+            regionHint: "global",
+            priority: 1,
+            host: "github.com",
+            url: "https://github.com/zanescope/cca-app-mirror/releases/download/claude-desktop-1.2.3/Claude-1.2.3-macos-arm64.dmg",
+          },
+        ],
+      },
+    ],
+  });
+  ipc.downloadAndStageCatalogArtifact.mockResolvedValue({
+    appId: "claude-desktop",
+    version: "1.2.3",
+    platform: "macos-arm64",
+    installerKind: "native-installer",
+    verifiedPath: `/tmp/downloads/${claudeSha}.verified`,
+    exportedPath: "/Users/demo/Downloads/Claude-1.2.3-macos-arm64.dmg",
+    fileName: "Claude-1.2.3-macos-arm64.dmg",
+    sourceUrl: "https://github.com/zanescope/cca-app-mirror/releases/download/claude-desktop-1.2.3/Claude-1.2.3-macos-arm64.dmg",
+    sizeBytes: 1024,
+    sha256: claudeSha,
+    resumedFromBytes: 0,
+  });
+  ipc.launchVerifiedInstaller.mockResolvedValue({
+    appId: "claude-desktop",
+    fileName: "Claude-1.2.3-macos-arm64.dmg",
+    targetPath: "/Users/demo/Downloads/Claude-1.2.3-macos-arm64.dmg",
+    sha256: claudeSha,
+    launchMode: "system-open",
+    exitCode: null,
+    waited: false,
+  });
+
+  const noopActions = {
+    asarPreview: null,
+    activePacks: null,
+    handleInspectAsar: vi.fn(),
+    handleBackup: vi.fn(),
+    handleRestore: vi.fn(),
+    handleLocalizeCodex: vi.fn(),
+    handleLocalizeClaude: vi.fn(),
+    handleLocalizeAntigravity: vi.fn(),
+    handleLaunchCodexPortable: vi.fn(),
+    handleRefreshActivePacks: vi.fn(),
+    handleSyncRemotePacks: vi.fn(),
+    handleClearOverridePacks: vi.fn(),
+    handleApplyClaudeCodeStatusline: vi.fn(),
+    handleRemoveClaudeCodeStatusline: vi.fn(),
+    handleApplyClaudeInProcessPortal: vi.fn(),
+    handleRemoveClaudeInProcessPortal: vi.fn(),
+    handleApplyAntigravityInProcessPortal: vi.fn(),
+    handleRemoveAntigravityInProcessPortal: vi.fn(),
+    handleRecoverPending: vi.fn(),
+    handleResolveBlocked: vi.fn(),
+  };
+
+  function FreshInstallHarness() {
+    const lifecycle = useLifecycle({
+      onStatus: vi.fn(),
+      getStatusGeneration: () => 0,
+      clearOwnedStatus: () => {},
+      refreshAuditLogs: async () => {},
+    });
+    return (
+      <LocalizationPage
+        scan={lifecycle.scan}
+        privacyMode={true}
+        actions={noopActions}
+        lifecycle={lifecycle}
+      />
+    );
+  }
+
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <FreshInstallHarness />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+
+  const installBtn = [...container.querySelectorAll("button")].find((b) =>
+    b.textContent.includes("一键下载并安装"),
+  );
+  expect(installBtn).toBeTruthy();
+  expect(installBtn.disabled).toBe(false);
+  await act(async () => installBtn.click());
+  expect(ipc.fetchCatalogManifest).toHaveBeenCalledWith(DEFAULT_GITHUB_CATALOG_URL, {
+    expectedManifestSha256: null,
+    mirrorPrefix: "https://gh-proxy.com/",
+  });
+  expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledWith(
+    expect.objectContaining({
+      appId: "claude-desktop",
+      platform: "macos-arm64",
+      exportToDownloads: true,
+    }),
+  );
+  expect(ipc.launchVerifiedInstaller).toHaveBeenCalledWith(
+    "claude-desktop",
+    "Claude-1.2.3-macos-arm64.dmg",
+    claudeSha,
+  );
 });

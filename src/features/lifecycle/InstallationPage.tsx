@@ -3,7 +3,6 @@ import { BusyButton } from "../../shared/BusyButton";
 import { isTauriRuntime, UninstallTier } from "../../shared/ipc";
 import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
-import { PackageIcon } from "../../ui/Icons";
 import { DeepCleanSection } from "./DeepCleanSection";
 import { InstallerCatalogSection } from "./InstallerCatalogSection";
 import { LifecycleController } from "./useLifecycle";
@@ -14,10 +13,10 @@ interface InstallationPageProps {
 }
 
 const TIER_LABELS: Record<UninstallTier, string> = {
-  "l1-app-body": "L1 应用本体（必选）",
-  "l2-tool-state": "L2 本工具备份与事务记录",
-  "l3-caches-and-temps": "L3 应用缓存与临时文件",
-  "l4-user-data-and-chats": "L4 个人配置与聊天记录（高风险）",
+  "l1-app-body": "应用本体（必选）",
+  "l2-tool-state": "工具备份记录",
+  "l3-caches-and-temps": "缓存与临时文件",
+  "l4-user-data-and-chats": "个人配置与聊天记录（高风险）",
 };
 
 function formatBytes(bytes: number): string {
@@ -61,37 +60,24 @@ export function ManagedUninstallSection({
     <>
       {!embedded && (
         <div className="card-header">
-          <div>
-            <h2 className="card-title">
-              <PackageIcon size={15} />
-              <span>由本工具管理的应用与分级卸载（L1–L4）</span>
-            </h2>
-            <p className="brand-sub mt-xxs">
-              仅对由本工具安装或管理的目录提供卸载功能，绝不会误删其他软件；默认只移除应用本体（L1）与本工具备份记录（L2），完整保留你的个人配置与聊天记录（L4）。
-            </p>
-          </div>
-          <span className="status-badge status-ok">默认保留 L4 个人数据</span>
+          <h2 className="card-title">受管便携版卸载</h2>
         </div>
       )}
 
       {visibleInstalls.length === 0 ? (
-        <p className="brand-sub">
-          {filterAppId
-            ? "当前没有该客户端的便携版安装记录。"
-            : "当前没有由本工具管理的安装记录。通过下方导入安装包或创建便携副本后，会自动显示在这里。"}
-        </p>
+        <p className="inline-tip m-0">当前没有由本工具管理的便携版安装记录。</p>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div className="stack-xs">
           {visibleInstalls.map((rec) => (
             <div key={rec.installId} className="extension-row">
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                  <strong style={{ fontSize: 13.5 }}>
+              <div className="flex-1-min">
+                <div className="row-wrap">
+                  <strong className="extension-title">
                     {rec.appId} ({rec.version})
                   </strong>
                   <span className="status-badge status-missing">{rec.installMethod}</span>
                 </div>
-                <div className="mono-path" style={{ marginTop: 3 }} title={maskUrlOrPathField(rec.installRoot, privacyMode)}>
+                <div className="mono-path mt-xxs" title={maskUrlOrPathField(rec.installRoot, privacyMode)}>
                   {maskUrlOrPathField(rec.installRoot, privacyMode)}
                 </div>
               </div>
@@ -108,24 +94,18 @@ export function ManagedUninstallSection({
         </div>
       )}
 
-      {uninstallPreviewLoading && (
-        <div className="banner" style={{ marginTop: 12 }}>
-          正在生成最新卸载预览清单，旧预览已失效…
-        </div>
-      )}
+      {uninstallPreviewLoading && <div className="banner mt-sm">正在生成卸载预览…</div>}
 
       {showActivePreview && selectedUninstallId && !uninstallPreviewLoading && (
-        <div className="banner" style={{ marginTop: 12 }}>
+        <div className="banner mt-sm">
           {uninstallPlan?.resumingInterruptedTx && (
-            <div style={{ marginBottom: 8 }}>
-              <strong>
-                检测到上次卸载在完成前中断，已载入持久化原卸载计划（清理层级已锁定为原事务范围，确认后将继续完成收尾）。
-              </strong>
+            <div className="mb-sm">
+              <strong>检测到上次卸载在完成前中断，已载入原卸载计划。</strong>
             </div>
           )}
 
           {uninstallPlan ? (
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <div className="row-between">
               <strong>
                 {uninstallPlan.resumingInterruptedTx ? "待恢复卸载计划" : "卸载预览"}：
                 {uninstallPlan.appId} {uninstallPlan.version}
@@ -144,14 +124,12 @@ export function ManagedUninstallSection({
                   <strong>
                     {surface
                       ? `${maskSensitive(surface.message, privacyMode)}（可调整下方层级后重新预览）`
-                      : "卸载预览未通过（可调整下方层级后重新预览）：请重新选择卸载层级。"}
+                      : "卸载预览未通过，请调整选项后重试。"}
                   </strong>
                   {surface?.detail && (
-                    <details style={{ marginTop: 6 }}>
+                    <details className="mt-xs">
                       <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
-                      <div className="mono" style={{ marginTop: 4, fontSize: 12 }}>
-                        {maskSensitive(surface.detail, privacyMode)}
-                      </div>
+                      <div className="mono mt-xxs">{maskSensitive(surface.detail, privacyMode)}</div>
                     </details>
                   )}
                 </div>
@@ -197,9 +175,7 @@ export function ManagedUninstallSection({
                   void handlePreviewUninstall(selectedUninstallId, {
                     ...uninstallSelection,
                     includeL4UserData: e.target.checked,
-                    confirmL4DataLoss: e.target.checked
-                      ? uninstallSelection.confirmL4DataLoss
-                      : false,
+                    confirmL4DataLoss: e.target.checked ? uninstallSelection.confirmL4DataLoss : false,
                   })
                 }
               />
@@ -224,7 +200,7 @@ export function ManagedUninstallSection({
                       <tr key={`${item.tier}-${item.path}`}>
                         <td>
                           <span className={`status-badge ${item.willRemove ? "status-danger" : "status-ok"}`}>
-                            [{item.willRemove ? "将移除" : "将保留"}]
+                            {item.willRemove ? "移除" : "保留"}
                           </span>
                         </td>
                         <td>{TIER_LABELS[item.tier]}</td>
@@ -237,7 +213,7 @@ export function ManagedUninstallSection({
               </div>
 
               {uninstallSelection.includeL4UserData && (
-                <label className="tier-card danger-active" style={{ marginTop: 10 }}>
+                <label className="tier-card danger-active mt-sm">
                   <input
                     type="checkbox"
                     checked={uninstallSelection.confirmL4DataLoss}
@@ -250,7 +226,7 @@ export function ManagedUninstallSection({
             </>
           )}
 
-          <div className="card-actions" style={{ marginTop: 12 }}>
+          <div className="card-actions">
             <BusyButton
               busyKey="ExecuteUninstall"
               className={`btn ${uninstallSelection.includeL4UserData ? "btn-danger" : "btn-primary"}`}
@@ -258,7 +234,7 @@ export function ManagedUninstallSection({
               onAction={() => handleExecuteUninstall()}
             >
               {busyAction
-                ? "正在执行安全卸载…"
+                ? "正在卸载…"
                 : uninstallPlan?.resumingInterruptedTx
                   ? "继续完成上次卸载"
                   : "确认执行卸载"}
@@ -266,7 +242,7 @@ export function ManagedUninstallSection({
             {handleCloseUninstallPreview && (
               <button
                 type="button"
-                className="btn"
+                className="btn btn-text"
                 disabled={busyAction}
                 onClick={() => handleCloseUninstallPreview()}
               >
@@ -278,9 +254,9 @@ export function ManagedUninstallSection({
       )}
 
       {lastUninstallReport && (
-        <div className="banner" data-level="info" style={{ marginTop: 12 }}>
-          已完成安全卸载：移除了 {lastUninstallReport.removedPaths.length} 项受管路径，完整保留{" "}
-          {lastUninstallReport.preservedUserData.length} 项用户个人数据目录。
+        <div className="banner mt-sm" data-level="info">
+          卸载完成：已清理 {lastUninstallReport.removedPaths.length} 项，保留{" "}
+          {lastUninstallReport.preservedUserData.length} 项个人数据目录。
         </div>
       )}
     </>
@@ -298,7 +274,6 @@ export function CodexArchiveImportSection({
   const uid = useId();
   const [dragOver, setDragOver] = useState(false);
   const {
-    scan,
     busyAction = false,
     archivePath = "",
     setArchivePath,
@@ -343,9 +318,7 @@ export function CodexArchiveImportSection({
         if (active) unlisten = dispose;
         else dispose();
       })
-      .catch(() => {
-        // Non-desktop or test environment without native webview drag-drop.
-      });
+      .catch(() => {});
     return () => {
       active = false;
       setDragOver(false);
@@ -357,62 +330,54 @@ export function CodexArchiveImportSection({
     <>
       {!embedded && (
         <div className="card-header">
-          <div>
-            <h2 className="card-title">安装或更新 Codex 便携版（支持本地导入与自动重新汉化）</h2>
-            <p className="brand-sub mt-xxs">
-              当前系统：{scan?.os ?? "-"} / {scan?.arch ?? "-"} · 所有安装包在写入前都会校验 SHA-256 与启动完整性，采用两代目录安全切换，即使升级中途中断也可自动恢复。
-            </p>
-          </div>
+          <h2 className="card-title">导入本地 Codex 安装包（.zip / .msix）</h2>
         </div>
       )}
 
       {privacyMode ? (
-        <p className="brand-sub mb-sm">
-          隐私模式已开启：关闭隐私模式后可编辑压缩包路径与安装目录并导入。
-        </p>
+        <p className="inline-tip mb-sm">关闭隐私遮罩后可填写本地压缩包路径并导入。</p>
       ) : isTauriRuntime() ? (
         <div className={`dropzone-box ${dragOver ? "active" : ""}`} role="note">
-          {dragOver
-            ? "松开鼠标即可填入本地 .zip / .msix 安装包路径"
-            : "支持直接将本地 Codex .zip / .msix 安装包拖入窗口自动填入路径，或在下方手动粘贴路径"}
+          {dragOver ? "松开鼠标填入安装包路径" : "将 Codex .zip 或 .msix 文件拖入窗口，或在下方粘贴路径"}
         </div>
       ) : null}
+
       <div className="form-grid">
         <div className="field">
-          <label htmlFor={`${uid}-archive-path`}>本地 Codex 安装包路径（.zip / .msix）</label>
+          <label htmlFor={`${uid}-archive-path`}>安装包路径（.zip / .msix）</label>
           <input
             id={`${uid}-archive-path`}
             value={privacyMode ? "***" : archivePath}
             onChange={(e) => setArchivePath(e.target.value)}
             disabled={privacyMode || busyAction}
-            placeholder="例如：D:\Downloads\codex-portable.zip 或 Codex.msix"
+            placeholder="D:\Downloads\codex-portable.zip"
           />
         </div>
         <div className="field">
-          <label htmlFor={`${uid}-dest-root`}>目标安装目录（留空则使用默认便携目录）</label>
+          <label htmlFor={`${uid}-dest-root`}>安装目录（留空使用默认目录）</label>
           <input
             id={`${uid}-dest-root`}
             value={privacyMode ? "***" : destRoot}
             onChange={(e) => setDestRoot(e.target.value)}
             disabled={privacyMode || busyAction}
-            placeholder="默认保存到本机可写便携目录"
+            placeholder="默认可写目录"
           />
         </div>
       </div>
 
-      <div className="field" style={{ marginBottom: 12 }}>
-        <label htmlFor={`${uid}-expected-sha`}>预期 SHA-256 校验值（可选；填写后若不一致将直接拒绝导入）</label>
+      <div className="field mb-sm">
+        <label htmlFor={`${uid}-expected-sha`}>预期 SHA-256（可选）</label>
         <input
           id={`${uid}-expected-sha`}
           className="mono"
           value={expectedSha256}
           onChange={(e) => setExpectedSha256(e.target.value)}
           disabled={busyAction}
-          placeholder="64 位十六进制 SHA-256 摘要（可留空）"
+          placeholder="64 位十六进制校验值（可留空）"
         />
       </div>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
+      <div className="stack-xs mb-sm">
         <label className="checkbox-row">
           <input
             type="checkbox"
@@ -420,7 +385,7 @@ export function CodexArchiveImportSection({
             disabled={busyAction}
             onChange={(e) => setAutoRelocalize(e.target.checked)}
           />
-          <span>安装或升级完成后自动重新应用中文汉化（若新版本暂不兼容则自动跳过，不影响正常使用）</span>
+          <span>安装或更新完成后自动重新汉化</span>
         </label>
         <label className="checkbox-row">
           <input
@@ -429,7 +394,7 @@ export function CodexArchiveImportSection({
             disabled={busyAction}
             onChange={(e) => setAcceptUnverifiedUpgrade(e.target.checked)}
           />
-          <span>若新版本未通过官方签名校验，仍将其登记为新的本地基准版本</span>
+          <span>允许未签名版本作为新的本地基准</span>
         </label>
       </div>
 
@@ -439,16 +404,14 @@ export function CodexArchiveImportSection({
         disabled={busyAction || !archivePath.trim() || privacyMode || !handleImportCodexArchive}
         onAction={() => handleImportCodexArchive?.()}
       >
-        {busyAction ? "正在校验并安装…" : "导入并安装 / 更新 Codex 便携版"}
+        {busyAction ? "正在导入…" : "导入并安装 Codex"}
       </BusyButton>
 
       {lastInstallResult && (
-        <div className="banner" data-level="info" style={{ marginTop: 12 }}>
+        <div className="banner mt-sm" data-level="info">
           <strong>{maskSensitive(lastInstallResult.relocalizeDetail, privacyMode)}</strong>
-          <div className="mono" style={{ marginTop: 6 }}>
-            已检测版本：{lastInstallResult.detectedVersion} ｜ 汉化同步状态：
-            {lastInstallResult.relocalizeStatus} ｜ 安装目录：
-            {maskUrlOrPathField(lastInstallResult.installRoot, privacyMode)}
+          <div className="mono mt-xs">
+            版本 {lastInstallResult.detectedVersion} · {maskUrlOrPathField(lastInstallResult.installRoot, privacyMode)}
           </div>
         </div>
       )}
@@ -461,25 +424,11 @@ export function CodexArchiveImportSection({
 
 export function InstallationPage({ privacyMode, lifecycle }: InstallationPageProps) {
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="stack-md">
       <InstallerCatalogSection privacyMode={privacyMode} lifecycle={lifecycle} />
       <DeepCleanSection privacyMode={privacyMode} lifecycle={lifecycle} />
       <ManagedUninstallSection privacyMode={privacyMode} lifecycle={lifecycle} />
       <CodexArchiveImportSection privacyMode={privacyMode} lifecycle={lifecycle} />
-      <details className="details-box">
-        <summary>三大桌面客户端环境与安全边界说明</summary>
-        <ul className="meta-list">
-          <li>
-            • <strong>Codex Desktop</strong>：在 Windows 上优先使用本地便携目录运行，避开微软商店权限限制与自动更新覆盖问题。
-          </li>
-          <li>
-            • <strong>Claude Desktop</strong>：自动识别官方安装版与微软商店版目录结构，修改文件前会提醒退出 Claude.exe 与 cowork-svc.exe。
-          </li>
-          <li>
-            • <strong>Antigravity Desktop</strong>：完整保留独立资源文件与符号链接，不改动主程序，汉化或还原后自动清理旧缓存。
-          </li>
-        </ul>
-      </details>
     </div>
   );
 }

@@ -10,12 +10,12 @@ export const BUILTIN_GITHUB_MIRROR_PROXIES: ReadonlyArray<{
 }> = [
   {
     id: "github-mirror-gh-proxy",
-    label: "GitHub 镜像 · gh-proxy.com",
+    label: "国内镜像 · gh-proxy.com",
     mirrorPrefix: "https://gh-proxy.com/",
   },
   {
     id: "github-mirror-ghfast",
-    label: "GitHub 镜像 · ghfast.top",
+    label: "国内镜像 · ghfast.top",
     mirrorPrefix: "https://ghfast.top/",
   },
 ];
@@ -67,9 +67,6 @@ export function isGitHubHostedUrl(raw: string): boolean {
 
 /**
  * Normalize a standalone mirror endpoint or manifest URL into a concrete `catalog.json` URL.
- * - `https://mirror.example.cn` -> `https://mirror.example.cn/catalog.json`
- * - `https://mirror.example.cn/cca/` -> `https://mirror.example.cn/cca/catalog.json`
- * - `https://mirror.example.cn/custom-manifest.json` -> unchanged
  */
 export function resolveStandaloneManifestUrl(raw: string): string {
   const parsed = new URL(raw.trim());
@@ -103,7 +100,7 @@ export function buildDefaultDownloadSources(flavor: BuildFlavor | null): Downloa
   if (manifestUrl) {
     sources.push({
       id: "flavor-official",
-      label: `发行版默认源（${extractUrlHost(manifestUrl)}）`,
+      label: `默认源（${extractUrlHost(manifestUrl)}）`,
       kind: "flavor",
       manifestUrl,
       expectedManifestSha256: pin,
@@ -125,7 +122,7 @@ export function buildDefaultDownloadSources(flavor: BuildFlavor | null): Downloa
     seenManifestUrls.add(resolvedManifest);
     sources.push({
       id: `flavor-mirror-${index}`,
-      label: `预置镜像站 ${index + 1}（${extractUrlHost(resolvedManifest)}）`,
+      label: `备用镜像 ${index + 1}（${extractUrlHost(resolvedManifest)}）`,
       kind: "flavor",
       manifestUrl: resolvedManifest,
       expectedManifestSha256: pin,
@@ -137,15 +134,8 @@ export function buildDefaultDownloadSources(flavor: BuildFlavor | null): Downloa
     return sources;
   }
 
+  // Prefer domestic mirror proxy first when no flavor manifest URL is configured.
   return [
-    {
-      id: "github-official",
-      label: "GitHub 官方源",
-      kind: "builtin",
-      manifestUrl: DEFAULT_GITHUB_CATALOG_URL,
-      expectedManifestSha256: null,
-      mirrorPrefix: null,
-    },
     ...BUILTIN_GITHUB_MIRROR_PROXIES.map((preset) => ({
       id: preset.id,
       label: preset.label,
@@ -154,6 +144,14 @@ export function buildDefaultDownloadSources(flavor: BuildFlavor | null): Downloa
       expectedManifestSha256: null,
       mirrorPrefix: preset.mirrorPrefix,
     })),
+    {
+      id: "github-official",
+      label: "GitHub 直连",
+      kind: "builtin",
+      manifestUrl: DEFAULT_GITHUB_CATALOG_URL,
+      expectedManifestSha256: null,
+      mirrorPrefix: null,
+    },
   ];
 }
 
@@ -230,7 +228,7 @@ export function validateCustomSourceInput(params: {
 }): { ok: true; profile: DownloadSourceProfile } | { ok: false; error: string } {
   const label = params.label.trim();
   if (!label) {
-    return { ok: false, error: "请填写下载源名称（例如：自建镜像站或国内加速代理）。" };
+    return { ok: false, error: "请填写下载源名称。" };
   }
   const rawUrl = params.url.trim();
   let parsed: URL;
@@ -240,14 +238,14 @@ export function validateCustomSourceInput(params: {
     return { ok: false, error: "请输入合法的 HTTPS 地址。" };
   }
   if (parsed.protocol !== "https:") {
-    return { ok: false, error: "下载源仅允许使用 HTTPS 协议。" };
+    return { ok: false, error: "仅支持 HTTPS 地址。" };
   }
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    return { ok: false, error: "下载源地址不能包含账号密码、查询参数或锚点。" };
+    return { ok: false, error: "地址不能包含账号密码、查询参数或锚点。" };
   }
   if (params.mode === "mirror-proxy") {
     if (parsed.port) {
-      return { ok: false, error: "镜像代理前缀不能指定自定义非标准端口。" };
+      return { ok: false, error: "镜像代理前缀不能指定非标准端口。" };
     }
     const normalizedPrefix = parsed.toString().endsWith("/") ? parsed.toString() : `${parsed.toString()}/`;
     return {
@@ -265,7 +263,7 @@ export function validateCustomSourceInput(params: {
 
   const trimmedSha = params.sha256.trim();
   if (trimmedSha && !SHA256_RE.test(trimmedSha)) {
-    return { ok: false, error: "清单 SHA-256 摘要需为 64 位十六进制字符（可留空）。" };
+    return { ok: false, error: "SHA-256 校验值需为 64 位十六进制字符（可留空）。" };
   }
   return {
     ok: true,

@@ -1,10 +1,9 @@
 import { memo, useMemo, useState } from "react";
-import { useFlavor } from "../../app/FlavorContext";
 import { BusyButton } from "../../shared/BusyButton";
 import { AuditRecord } from "../../shared/ipc";
 import { maskSensitive, maskSensitiveJson, maskUrlOrPathField } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
-import { CheckIcon, CopyIcon, FileTextIcon } from "../../ui/Icons";
+import { CheckIcon, CopyIcon } from "../../ui/Icons";
 
 interface AuditLogPanelProps {
   auditLogs: AuditRecord[];
@@ -14,13 +13,13 @@ interface AuditLogPanelProps {
   onCollectDiagnostics?: () => Promise<void>;
 }
 
-const APP_FILTERS = ["all", "codex", "claude", "antigravity"] as const;
+const APP_FILTERS = ["all", "claude", "codex", "antigravity"] as const;
 type AppFilter = (typeof APP_FILTERS)[number];
 
 const APP_FILTER_LABELS: Record<AppFilter, string> = {
   all: "全部",
-  codex: "Codex",
   claude: "Claude",
+  codex: "Codex",
   antigravity: "Antigravity",
 };
 
@@ -33,12 +32,12 @@ const ACTION_LABELS: Record<string, string> = {
   restore_asar: "还原备份",
   connection_switch: "切换接口配置",
   connection_recover: "恢复接口配置",
-  verify_models: "基础接口核验",
-  verify_evidence: "深度协议核验",
+  verify_models: "接口核验",
+  verify_evidence: "深度核验",
   deep_clean: "残留清理",
-  managed_uninstall: "分级卸载",
-  codex_portable_clone: "创建 Codex 便携版",
-  claude_portable_clone: "创建 Claude 便携版",
+  managed_uninstall: "便携版卸载",
+  codex_portable_clone: "准备 Codex 运行目录",
+  claude_portable_clone: "准备 Claude 运行目录",
   codex_archive_install: "导入 Codex 离线包",
   i18n_pack_sync: "同步远程词库",
   i18n_pack_clear: "恢复内置词库",
@@ -66,11 +65,6 @@ export const AuditLogPanel = memo(function AuditLogPanel({
   onExportAuditLogs,
   onCollectDiagnostics,
 }: AuditLogPanelProps) {
-  const branding = useFlavor().flavor?.branding;
-  const auditFooterNote = `${branding?.badgeText ?? "AGPL-3.0-only · 开源可审计"} · ${
-    branding?.subtitle ??
-    "Codex、Claude 与 Antigravity 桌面端统一管理工具（无数据上报，每次文件改动均保留 SHA-256 记录）"
-  }`;
   const [filter, setFilter] = useState<AppFilter>("all");
   const [query, setQuery] = useState("");
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
@@ -109,11 +103,8 @@ export const AuditLogPanel = memo(function AuditLogPanel({
   return (
     <section className="card">
       <div className="card-header">
-        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-          <h2 className="card-title">
-            <FileTextIcon size={15} />
-            <span>本地操作审计日志（含 SHA-256 校验值）</span>
-          </h2>
+        <div className="row-wrap">
+          <h2 className="card-title">操作审计日志</h2>
           {auditLogs.length > 0 && (
             <>
               <div className="seg" role="group" aria-label="按应用筛选审计日志">
@@ -145,14 +136,14 @@ export const AuditLogPanel = memo(function AuditLogPanel({
             </>
           )}
         </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div className="row-wrap">
           {onExportAuditLogs && (
             <BusyButton busyKey="ExportAuditLogs" className="btn btn-sm" onAction={() => onExportAuditLogs(privacyMode)}>
-              {privacyMode ? "导出脱敏审计 JSON" : "导出审计日志 JSON"}
+              {privacyMode ? "导出脱敏日志 JSON" : "导出审计日志 JSON"}
             </BusyButton>
           )}
           {onCollectDiagnostics && (
-            <BusyButton busyKey="CollectDiagnostics" className="btn btn-primary btn-sm" onAction={() => onCollectDiagnostics()}>
+            <BusyButton busyKey="CollectDiagnostics" className="btn btn-sm" onAction={() => onCollectDiagnostics()}>
               复制脱敏诊断包
             </BusyButton>
           )}
@@ -160,7 +151,7 @@ export const AuditLogPanel = memo(function AuditLogPanel({
       </div>
 
       {exportPreview && (
-        <details open className="details-box" style={{ marginBottom: 12 }}>
+        <details open className="details-box mb-sm">
           <summary>
             {exportPreview.label}（{exportPreview.content.length} 字符）
           </summary>
@@ -171,8 +162,7 @@ export const AuditLogPanel = memo(function AuditLogPanel({
               padding: 10,
               maxHeight: 220,
               overflow: "auto",
-              fontSize: 12,
-              background: "var(--bg)",
+              background: "var(--bg-surface)",
               border: "1px solid var(--border)",
               borderRadius: 8,
             }}
@@ -183,10 +173,8 @@ export const AuditLogPanel = memo(function AuditLogPanel({
       )}
 
       {visibleRows.length === 0 ? (
-        <p className="brand-sub" style={{ marginTop: 8 }}>
-          {auditLogs.length === 0
-            ? "暂无操作记录。执行手动扫描、备份、汉化、还原或模型核验后，这里会实时显示每次操作的文件摘要与结果。"
-            : "当前筛选条件下暂无匹配的操作记录。"}
+        <p className="inline-tip mt-xs mb-0">
+          {auditLogs.length === 0 ? "暂无操作记录。" : "当前筛选条件下无匹配记录。"}
         </p>
       ) : (
         <>
@@ -198,7 +186,7 @@ export const AuditLogPanel = memo(function AuditLogPanel({
                   <th>应用</th>
                   <th>操作</th>
                   <th>目标路径或接口</th>
-                  <th>说明与 SHA-256</th>
+                  <th>说明与校验</th>
                 </tr>
               </thead>
               <tbody>
@@ -214,11 +202,6 @@ export const AuditLogPanel = memo(function AuditLogPanel({
                       </td>
                       <td title={rec.action}>
                         <div style={{ fontWeight: 600 }}>{actionLabel}</div>
-                        {actionLabel !== rec.action && (
-                          <div className="mono" style={{ fontSize: 10.5, color: "var(--muted)" }}>
-                            {rec.action}
-                          </div>
-                        )}
                       </td>
                       <td className="mono" style={{ maxWidth: 260, overflowWrap: "anywhere" }}>
                         {maskedTarget}
@@ -226,10 +209,10 @@ export const AuditLogPanel = memo(function AuditLogPanel({
                       <td>
                         <div>{maskedNote}</div>
                         {rec.files?.length ? (
-                          <details style={{ marginTop: 4 }}>
-                            <summary style={{ cursor: "pointer" }}>查看 {rec.files.length} 个文件的 SHA-256</summary>
+                          <details className="mt-xxs">
+                            <summary style={{ cursor: "pointer" }}>查看 {rec.files.length} 个文件校验值</summary>
                             {rec.files.map((file) => (
-                              <div key={file.targetPath} className="mono" style={{ marginTop: 4 }}>
+                              <div key={file.targetPath} className="mono mt-xxs">
                                 <div>{maskUrlOrPathField(file.targetPath, privacyMode)}</div>
                                 <div>变更前：{file.beforeSha256 ?? "不存在"}</div>
                                 <div>变更后：{file.afterSha256 ?? "不存在"}</div>
@@ -240,36 +223,42 @@ export const AuditLogPanel = memo(function AuditLogPanel({
                           (rec.beforeSha256 || rec.afterSha256) && (
                             <div className="sha-inline">
                               {rec.beforeSha256 && (
-                                <span className="sha-chip" title={`变更前 SHA-256：${rec.beforeSha256}`}>
+                                <span className="sha-chip mono" title={`变更前 SHA-256：${rec.beforeSha256}`}>
                                   <span>前 {rec.beforeSha256.slice(0, 12)}…</span>
                                   <button
                                     type="button"
-                                    className="status-icon-btn"
-                                    style={{ width: 20, height: 20 }}
+                                    className="btn btn-ghost btn-sm btn-icon"
+                                    style={{ width: 20, minHeight: 20 }}
                                     aria-label="复制变更前 SHA-256"
-                                    title="复制完整变更前 SHA-256"
-                                    onClick={() => { void handleCopySha(`${rowKey}:before`, rec.beforeSha256!); }}
+                                    onClick={() => {
+                                      void handleCopySha(`${rowKey}:before`, rec.beforeSha256!);
+                                    }}
                                   >
-                                    {copiedHash === `${rowKey}:before`
-                                      ? <CheckIcon size={11} style={{ color: "var(--ok-text)" }} />
-                                      : <CopyIcon size={11} />}
+                                    {copiedHash === `${rowKey}:before` ? (
+                                      <CheckIcon size={11} className="text-ok" />
+                                    ) : (
+                                      <CopyIcon size={11} />
+                                    )}
                                   </button>
                                 </span>
                               )}
                               {rec.afterSha256 && (
-                                <span className="sha-chip" title={`变更后 SHA-256：${rec.afterSha256}`}>
+                                <span className="sha-chip mono" title={`变更后 SHA-256：${rec.afterSha256}`}>
                                   <span>后 {rec.afterSha256.slice(0, 12)}…</span>
                                   <button
                                     type="button"
-                                    className="status-icon-btn"
-                                    style={{ width: 20, height: 20 }}
+                                    className="btn btn-ghost btn-sm btn-icon"
+                                    style={{ width: 20, minHeight: 20 }}
                                     aria-label="复制变更后 SHA-256"
-                                    title="复制完整变更后 SHA-256"
-                                    onClick={() => { void handleCopySha(`${rowKey}:after`, rec.afterSha256!); }}
+                                    onClick={() => {
+                                      void handleCopySha(`${rowKey}:after`, rec.afterSha256!);
+                                    }}
                                   >
-                                    {copiedHash === `${rowKey}:after`
-                                      ? <CheckIcon size={11} style={{ color: "var(--ok-text)" }} />
-                                      : <CopyIcon size={11} />}
+                                    {copiedHash === `${rowKey}:after` ? (
+                                      <CheckIcon size={11} className="text-ok" />
+                                    ) : (
+                                      <CopyIcon size={11} />
+                                    )}
                                   </button>
                                 </span>
                               )}
@@ -284,9 +273,9 @@ export const AuditLogPanel = memo(function AuditLogPanel({
             </table>
           </div>
           {visibleRows.length > visibleLimit && (
-            <div className="card-actions" style={{ justifyContent: "space-between" }}>
-              <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                已显示 {pagedRows.length} / {visibleRows.length} 条记录
+            <div className="card-actions row-between">
+              <span className="inline-tip">
+                已显示 {pagedRows.length} / {visibleRows.length} 条
               </span>
               <button
                 type="button"
@@ -299,18 +288,6 @@ export const AuditLogPanel = memo(function AuditLogPanel({
           )}
         </>
       )}
-      <p
-        style={{
-          margin: "12px 0 0",
-          paddingTop: 10,
-          borderTop: "1px solid var(--border)",
-          fontSize: 11.5,
-          color: "var(--muted)",
-          lineHeight: 1.45,
-        }}
-      >
-        {auditFooterNote}
-      </p>
     </section>
   );
 });

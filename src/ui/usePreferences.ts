@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 
-export type ThemeMode = "dark" | "light";
-export type LayoutMode = "sidebar" | "vendor";
+export type ThemeMode = "light" | "dark";
 
 const THEME_STORAGE_KEY = "cca.ui.theme";
-const LAYOUT_STORAGE_KEY = "cca.ui.layout";
 
 function readStorage<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -27,10 +25,13 @@ function writeStorage(key: string, value: string): void {
 }
 
 export function useThemeMode(): [ThemeMode, () => void] {
-  const [theme, setTheme] = useState<ThemeMode>(() => readStorage(THEME_STORAGE_KEY, ["dark", "light"] as const, "dark"));
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    readStorage(THEME_STORAGE_KEY, ["light", "dark"] as const, "light"),
+  );
 
   useEffect(() => {
     if (typeof document !== "undefined") {
+      document.documentElement.classList.toggle("dark", theme === "dark");
       document.documentElement.dataset.theme = theme;
     }
   }, [theme]);
@@ -44,21 +45,4 @@ export function useThemeMode(): [ThemeMode, () => void] {
   }, []);
 
   return [theme, toggle];
-}
-
-export function useLayoutMode(): [LayoutMode, (next?: LayoutMode) => void] {
-  // Default to Scheme B ("sidebar") per user direction; seamlessly switchable to Scheme V ("vendor").
-  const [layout, setLayout] = useState<LayoutMode>(() =>
-    readStorage(LAYOUT_STORAGE_KEY, ["sidebar", "vendor"] as const, "sidebar"),
-  );
-
-  const changeLayout = useCallback((explicit?: LayoutMode) => {
-    setLayout((prev) => {
-      const next: LayoutMode = explicit ?? (prev === "sidebar" ? "vendor" : "sidebar");
-      writeStorage(LAYOUT_STORAGE_KEY, next);
-      return next;
-    });
-  }, []);
-
-  return [layout, changeLayout];
 }

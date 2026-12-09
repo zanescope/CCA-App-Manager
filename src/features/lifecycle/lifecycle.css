@@ -1,4 +1,7 @@
-/* Download Source Switcher & Installer Catalog */
+/* =============================================================================
+   Installer Catalog & Two-Tier Deep Clean Styles
+   ============================================================================= */
+
 .catalog-source-bar {
   display: flex;
   align-items: center;
@@ -14,63 +17,37 @@
   gap: 8px;
 }
 
-.catalog-source-select,
-.catalog-platform-select,
-.catalog-node-select {
-  height: 32px;
-  background: var(--bg);
-  color: var(--text);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  padding: 0 10px;
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  outline: none;
-  cursor: pointer;
-  transition: border-color 120ms ease;
+.catalog-source-select {
+  width: auto;
+  min-width: 210px;
 }
 
-.catalog-source-select {
+.catalog-platform-select {
+  width: auto;
   min-width: 176px;
 }
 
-.catalog-platform-select,
 .catalog-node-select {
-  height: 28px;
-  font-size: 12px;
-  padding: 0 8px;
-}
-
-.catalog-source-select:focus,
-.catalog-platform-select:focus,
-.catalog-node-select:focus {
-  border-color: var(--accent);
-}
-
-.catalog-source-select:disabled,
-.catalog-platform-select:disabled,
-.catalog-node-select:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
+  width: auto;
+  min-width: 168px;
 }
 
 .catalog-add-box {
-  padding: 13px 14px;
-  border-radius: 10px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border-strong);
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
 .catalog-list-section {
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .catalog-toolbar {
@@ -82,10 +59,10 @@
 }
 
 .catalog-item-card {
-  padding: 11px 13px;
-  border-radius: 9px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -97,129 +74,93 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: var(--ok-bg);
-  border: 1px solid color-mix(in srgb, var(--ok) 32%, transparent);
-  font-size: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--success-bg);
+  border: 1px solid var(--success-border);
+  font-size: 12.5px;
 }
 
-
-/* =============================================================================
-   Deep Clean & Dual-Mode Uninstaller
-   ============================================================================= */
-
-.deep-clean-tabs {
+/* Clean & Uninstall Two-Tier Mode Selector */
+.clean-mode-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin-bottom: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 
-.deep-clean-tab {
+.mode-option {
   text-align: left;
-  padding: 9px 11px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--surface-alt);
-  color: var(--text);
-  font-family: inherit;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  transition: border-color 120ms ease, background 120ms ease;
+  gap: 4px;
+  transition:
+    border-color 140ms var(--ease-out-expo),
+    background-color 140ms var(--ease-out-expo),
+    box-shadow 140ms var(--ease-out-expo);
 }
 
-.deep-clean-tab:hover:not(:disabled) {
+.mode-option strong {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.mode-option span {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.mode-option:hover:not(:disabled) {
   border-color: var(--border-strong);
 }
 
-.deep-clean-tab.active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+.mode-option.active {
+  background: var(--bg-surface);
+  border-color: var(--brand-primary);
+  box-shadow: var(--shadow-pill-active);
 }
 
-.deep-clean-tab-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-}
-
-.deep-clean-tab-sub {
-  font-size: 11px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.deep-clean-mode-bar {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.mode-pill {
-  text-align: left;
-  padding: 10px 12px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--surface-alt);
-  color: var(--text);
-  font-family: inherit;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  transition: border-color 120ms ease, background 120ms ease;
-}
-
-.mode-pill strong {
-  font-size: 13px;
-}
-
-.mode-pill span {
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
-.mode-pill.active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-}
-
-.mode-pill.active.danger {
+.mode-option.active.danger {
   background: var(--danger-bg);
-  border-color: var(--danger-text);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.mode-option.active.danger span {
+  color: var(--danger);
+  opacity: 0.85;
 }
 
 .tier-desc {
   display: block;
-  font-size: 11.5px;
-  color: var(--muted);
+  font-size: 12px;
+  color: var(--text-secondary);
   margin-top: 2px;
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 .tier-card.disabled-card {
-  opacity: 0.6;
+  opacity: 0.55;
 }
 
 .deep-clean-protected {
-  margin-top: 10px;
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: var(--ok-bg);
-  border: 1px solid color-mix(in srgb, var(--ok-text) 24%, transparent);
-  font-size: 12px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--success-bg);
+  border: 1px solid var(--success-border);
+  font-size: 12.5px;
 }
 
 .deep-clean-protected > strong {
   display: block;
   margin-bottom: 6px;
-  color: var(--ok-text);
+  color: var(--success);
 }
 
 .deep-clean-protected ul {
@@ -239,19 +180,19 @@
 }
 
 .deep-clean-advisories {
-  margin-top: 10px;
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  font-size: 12px;
-  color: var(--muted);
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-secondary);
 }
 
 .deep-clean-advisories > strong {
   display: block;
   margin-bottom: 5px;
-  color: var(--text);
+  color: var(--text-primary);
 }
 
 .deep-clean-advisories ul {
@@ -263,10 +204,8 @@
   gap: 4px;
 }
 
-@media (max-width: 820px) {
-  .deep-clean-tabs,
-  .deep-clean-mode-bar {
+@container workspace (max-width: 600px) {
+  .clean-mode-grid {
     grid-template-columns: 1fr;
   }
 }
-

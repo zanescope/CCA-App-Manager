@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { formatFailureBanner, parseStatusBanner } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
 import {
@@ -6,6 +6,7 @@ import {
   type ProbeCheck, type ProbeDetails, type ProbeVerdict,
   type VerificationEstimate, type VerificationEvidence, type VerificationSelection,
 } from "../../shared/ipc";
+import { Select } from "../../ui/Select";
 
 const labels: Record<ProbeCheck, string> = {
   thinkingSignature: "L1 · 思考块签名回传",
@@ -102,6 +103,7 @@ type Props = {
 };
 
 export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, privacyMode, blocked, onBusy, onApplied, suggestedModel }: Props) {
+  const uid = useId();
   const [model, setModel] = useState("");
   const [checks, setChecks] = useState<ProbeCheck[]>([]);
   const [contextLength, setContextLength] = useState<ContextLength>("standard");
@@ -278,14 +280,20 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
         </div>
 
         {checks.includes("longContext") && (
-          <label className="field" style={{ maxWidth: 260 }}>
-            长上下文档位
-            <select value={contextLength} onChange={e => edit(() => setContextLength(e.target.value as ContextLength))}>
-              <option value="standard">32K 字符</option>
-              <option value="long">128K 字符</option>
-              <option value="extended">210K 字符</option>
-            </select>
-          </label>
+          <div className="field" style={{ maxWidth: 260 }}>
+            <label htmlFor={`${uid}-context-length`}>长上下文档位</label>
+            <Select
+              id={`${uid}-context-length`}
+              ariaLabel="长上下文档位"
+              value={contextLength}
+              options={[
+                { value: "standard", label: "32K 字符" },
+                { value: "long", label: "128K 字符" },
+                { value: "extended", label: "210K 字符" },
+              ]}
+              onChange={(next) => edit(() => setContextLength(next as ContextLength))}
+            />
+          </div>
         )}
 
         {usesBaseline && (
@@ -315,12 +323,16 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
                 onChange={e => setBaselineApiKey(e.target.value)}
               />
             </label>
-            <label className="field">
-              每组样本数
-              <select value={samplesPerGroup} onChange={e => edit(() => setSamples(Number(e.target.value)))}>
-                {[8, 12, 16, 24].map(size => <option key={size} value={size}>{size}</option>)}
-              </select>
-            </label>
+            <div className="field">
+              <label htmlFor={`${uid}-samples`}>每组样本数</label>
+              <Select
+                id={`${uid}-samples`}
+                ariaLabel="每组样本数"
+                value={String(samplesPerGroup)}
+                options={[8, 12, 16, 24].map((size) => ({ value: String(size), label: String(size) }))}
+                onChange={(next) => edit(() => setSamples(Number(next)))}
+              />
+            </div>
           </div>
         )}
 
@@ -334,7 +346,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
             查看请求预算
           </button>
           {(!selection.model || !selection.checks.length) && (
-            <span className="brand-sub">
+            <span className="inline-tip">
               {!selection.model && !selection.checks.length
                 ? "请先填写模型名称并至少勾选 1 个检测项"
                 : !selection.model
@@ -413,7 +425,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
                   ? conclusions[probe.detail.conclusion]
                   : verdicts[probe.verdict];
               return (
-                <li key={probe.check} className="note-box" style={{ marginTop: 0 }}>
+                <li key={probe.check} className="surface-muted">
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                     <strong>{labels[probe.check]}</strong>
                     <span className={`status-badge ${badgeClass}`}>{badgeLabel}</span>

@@ -1,65 +1,178 @@
 /* =============================================================================
-   CCA-App-Manager Design System Tokens (Graphite Dark & Clean Light)
+   CCA-App-Manager Design Tokens — LampAPI Warm Paper Light & Warm Charcoal Dark
    Zero external fonts or CDN dependencies; strict Tauri CSP compliant.
    ============================================================================= */
 
-:root,
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --bg: #0c0e12;
-  --sidebar-bg: #11141a;
-  --surface: #151921;
-  --surface-alt: #1c222d;
-  --surface-hover: #222936;
-  --border: rgba(255, 255, 255, 0.085);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --text: #eef1f6;
-  --muted: #9ca6b8;
-  --subtle: #828ea3;
-  --accent: #f59e0b;
-  --accent-ink: #111318;
-  --accent-label: #fbbf24;
-  --ok: #10b981;
-  --ok-bg: rgba(16, 185, 129, 0.13);
-  --ok-text: #34d399;
-  --warn: #f59e0b;
-  --warn-bg: rgba(245, 158, 11, 0.13);
-  --warn-text: #fbbf24;
-  --danger: #f43f5e;
-  --danger-bg: rgba(244, 63, 94, 0.13);
-  --danger-text: #fb7185;
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.24);
-  --shadow-lg: 0 16px 42px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08);
-  --radius: 12px;
-  --radius-sm: 8px;
-  --font-sans: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+:root {
+  color-scheme: light;
+
+  /* LampAPI Foundation */
+  --bg-canvas: #f9f8f7;
+  --bg-surface: #ffffff;
+  --bg-subtle: #efeee8;
+  --bg-well: #e8e5de;
+
+  --text-primary: #181a18;
+  --text-secondary: #52564f;
+  --text-tertiary: #60665b;
+  --text-muted: #60665b;
+  --text-on-primary: #ffffff;
+
+  --brand-primary: #181a18;
+  --brand-primary-hover: #30342e;
+  --brand-primary-pressed: #0b0d0b;
+  --brand-accent: #181a18;
+  --brand-accent-soft: #e8e6df;
+  --brand-on-accent: #ffffff;
+
+  --border-subtle: #d9dbd3;
+  --border-strong: #7b8175;
+  --border-hairline: rgb(24 26 24 / 0.08);
+  --focus-ring: #181a18;
+
+  /* Semantic Status */
+  --success: #027a48;
+  --success-bg: #ecfdf3;
+  --success-border: #a6d9b9;
+  --warning: #92400e;
+  --warning-bg: #fffbeb;
+  --warning-border: #e8cea4;
+  --danger: #b42318;
+  --danger-bg: #fef3f2;
+  --danger-border: #f3c9c4;
+
+  /* Component Roles */
+  --button-primary-bg: var(--brand-primary);
+  --button-primary-hover: var(--brand-primary-hover);
+  --button-primary-pressed: var(--brand-primary-pressed);
+  --button-primary-text: var(--text-on-primary);
+  --nav-active-bg: #e8e6df;
+  --nav-active-text: #181a18;
+
+  /* Typography & Geometry */
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei",
+    sans-serif;
+  --font-code: "SFMono-Regular", Menlo, Consolas, monospace; /* deslop-ignore 34 */
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 14px;
+  --radius-dialog: 20px;
+  --control-min-height: 44px;
+  --focus-width: 2px;
+  --focus-offset: 2px;
+
+  /* Depth & Motion */
+  --shadow-card:
+    0 0 0 1px rgb(0 0 0 / 0.06),
+    0 2px 4px -1px rgb(0 0 0 / 0.04),
+    0 8px 20px -4px rgb(0 0 0 / 0.06);
+  --shadow-card-hover:
+    0 0 0 1px rgb(0 0 0 / 0.1),
+    0 6px 12px -2px rgb(0 0 0 / 0.06),
+    0 16px 32px -6px rgb(0 0 0 / 0.1);
+  --shadow-floating:
+    0 0 0 1px rgb(0 0 0 / 0.07),
+    0 4px 12px -2px rgb(0 0 0 / 0.06),
+    0 14px 32px -6px rgb(0 0 0 / 0.09);
+  --shadow-keycap-primary:
+    inset 0 1px 0 rgb(255 255 255 / 0.18),
+    inset 0 -2px 0 rgb(0 0 0 / 0.24),
+    0 2px 4px rgb(0 0 0 / 0.1);
+  --shadow-keycap-primary-hover:
+    inset 0 1px 0 rgb(255 255 255 / 0.28),
+    inset 0 -2px 0 rgb(0 0 0 / 0.32),
+    0 4px 12px rgb(24 26 24 / 0.22);
+  --shadow-keycap-secondary:
+    inset 0 1px 0 #ffffff,
+    inset 0 -1.5px 0 rgb(24 26 24 / 0.08),
+    0 1px 2px rgb(24 26 24 / 0.06);
+  --shadow-well-inset:
+    inset 0 1.5px 3px rgb(0 0 0 / 0.08),
+    0 1px 0 rgb(255 255 255 / 0.8);
+  --shadow-pill-active:
+    0 1px 3px rgb(24 26 24 / 0.12),
+    0 0 0 1px rgb(24 26 24 / 0.06);
+  --shadow-input: inset 0 1px 2px rgb(24 26 24 / 0.04);
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Compatibility aliases (shared with portal-runtime.html) */
+  --bg: var(--bg-canvas);
+  --surface: var(--bg-surface);
+  --surface-alt: var(--bg-subtle);
+  --surface-hover: var(--bg-well);
+  --border: var(--border-subtle);
+  --text: var(--text-primary);
+  --muted: var(--text-secondary);
+  --subtle: var(--text-tertiary);
+  --accent: var(--brand-primary);
+  --accent-ink: var(--text-on-primary);
+  --accent-label: var(--text-primary);
+  --accent-soft: var(--brand-accent-soft);
+  --ok: var(--success);
+  --ok-bg: var(--success-bg);
+  --ok-text: var(--success);
+  --warn: var(--warning);
+  --warn-bg: var(--warning-bg);
+  --warn-text: var(--warning);
+  --danger-text: var(--danger);
+  --shadow-sm: var(--shadow-pill-active);
+  --shadow-lg: var(--shadow-card-hover);
+  --radius: var(--radius-lg);
+  --font-mono: var(--font-code); /* deslop-ignore 34 */
 }
 
-:root[data-theme="light"] {
-  color-scheme: light;
-  --bg: #f6f7f9;
-  --sidebar-bg: #eef0f4;
-  --surface: #ffffff;
-  --surface-alt: #f1f3f7;
-  --surface-hover: #e7ebf1;
-  --border: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.18);
-  --text: #111827;
-  --muted: #475569;
-  --subtle: #596579;
-  --accent: #b45309;
-  --accent-ink: #ffffff;
-  --accent-label: #92400e;
-  --ok: #059669;
-  --ok-bg: rgba(5, 150, 105, 0.1);
-  --ok-text: #047857;
-  --warn: #d97706;
-  --warn-bg: rgba(217, 119, 6, 0.11);
-  --warn-text: #b45309;
-  --danger: #e11d48;
-  --danger-bg: rgba(225, 29, 72, 0.1);
-  --danger-text: #be123c;
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
-  --shadow-lg: 0 16px 42px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.08);
+html.dark,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-canvas: #131211;
+  --bg-surface: #181716;
+  --bg-subtle: #211f1d;
+  --bg-well: #100f0e;
+
+  --text-primary: #fcfcfc;
+  --text-secondary: #9e9e9e;
+  --text-tertiary: #717171;
+  --text-muted: #717171;
+  --text-on-primary: #131211;
+
+  --brand-primary: #fcfcfc;
+  --brand-primary-hover: #e5e5e5;
+  --brand-primary-pressed: #d4d4d4;
+  --brand-accent: #fcfcfc;
+  --brand-accent-soft: #242220;
+  --brand-on-accent: #131211;
+
+  --border-subtle: #282624;
+  --border-strong: #3d3a37;
+  --border-hairline: rgb(255 255 255 / 0.08);
+  --focus-ring: #fcfcfc;
+
+  --success: #6ce9a6;
+  --success-bg: #0f291e;
+  --success-border: #1b4d36;
+  --warning: #fdb022;
+  --warning-bg: #2b1f09;
+  --warning-border: #543a10;
+  --danger: #f97066;
+  --danger-bg: #2c1412;
+  --danger-border: #58231f;
+
+  --button-primary-bg: #fcfcfc;
+  --button-primary-hover: #e5e5e5;
+  --button-primary-pressed: #d4d4d4;
+  --button-primary-text: #131211;
+  --nav-active-bg: #211f1d;
+  --nav-active-text: #fcfcfc;
+
+  --shadow-card: 0 0 0 1px #282624;
+  --shadow-card-hover: 0 0 0 1px #3d3a37;
+  --shadow-floating: 0 0 0 1px #322f2c, 0 12px 28px rgb(0 0 0 / 0.48);
+  --shadow-keycap-primary: 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-keycap-primary-hover: 0 2px 6px rgb(0 0 0 / 0.5);
+  --shadow-keycap-secondary: 0 0 0 1px #282624;
+  --shadow-well-inset: inset 0 1px 2px rgb(0 0 0 / 0.5);
+  --shadow-pill-active: 0 0 0 1px #3d3a37;
+  --shadow-input: none;
 }

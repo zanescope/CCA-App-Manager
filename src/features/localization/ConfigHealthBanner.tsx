@@ -22,10 +22,7 @@ export const ConfigHealthBanner = memo(function ConfigHealthBanner({
 
   const isDegraded = health.status === "degraded";
   return (
-    <section
-      className="banner"
-      data-level={isDegraded ? "error" : "warning"}
-    >
+    <section className="banner" data-level={isDegraded ? "error" : "warning"}>
       <div className="section-heading-sm">
         {isDegraded
           ? `检测到 ${health.issueCount} 项配置/备份健康异常（已保留当前状态，未自动覆盖）`
@@ -36,9 +33,7 @@ export const ConfigHealthBanner = memo(function ConfigHealthBanner({
       {health.issues.map((issue, idx) => (
         <div key={`${issue.code}-${idx}`} className="mt-xs">
           <strong>[{issue.component}]</strong> {maskSensitive(issue.summary, privacyMode)}
-          <div className="brand-sub mt-xxs">
-            {maskSensitive(issue.guidance, privacyMode)}
-          </div>
+          <div className="inline-tip mt-xxs">{maskSensitive(issue.guidance, privacyMode)}</div>
         </div>
       ))}
       {health.pendingTransactions.length > 0 && (

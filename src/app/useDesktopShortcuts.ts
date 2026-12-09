@@ -1,7 +1,5 @@
 import { useEffect } from "react";
-import type { LayoutMode } from "../ui/usePreferences";
 import type { TabKey } from "./WorkbenchNavigation";
-import type { VendorTabKey } from "./VendorWorkspace";
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -12,19 +10,15 @@ function isEditableElement(target: EventTarget | null): boolean {
 }
 
 interface DesktopShortcutsOptions {
-  layout: LayoutMode;
   hasPortal: boolean;
   onSelectTab: (tab: TabKey) => void;
-  onSelectVendorTab: (tab: VendorTabKey) => void;
   onTogglePrivacy: () => void;
   privacyDisabled: boolean;
 }
 
 export function useDesktopShortcuts({
-  layout,
   hasPortal,
   onSelectTab,
-  onSelectVendorTab,
   onTogglePrivacy,
   privacyDisabled,
 }: DesktopShortcutsOptions) {
@@ -45,36 +39,17 @@ export function useDesktopShortcuts({
 
       if (event.shiftKey) return;
 
-      if (layout === "sidebar") {
-        const map: Record<string, TabKey> = {
-          "1": "localize",
-          "2": "connect",
-          "3": "verify",
-          "4": "audit",
-          ...(hasPortal ? { "5": "portal" as const } : {}),
-        };
-        const target = map[key];
-        if (target) {
-          event.preventDefault();
-          onSelectTab(target);
-        }
-      } else {
-        const map: Record<string, VendorTabKey> = {
-          "1": "codex",
-          "2": "claude",
-          "3": "antigravity",
-          "4": "verify",
-          "5": "audit",
-        };
-        const target = map[key];
-        if (target) {
-          event.preventDefault();
-          onSelectVendorTab(target);
-        }
+      const map: Record<string, TabKey> = hasPortal
+        ? { "1": "start", "2": "clean", "3": "portal", "4": "advanced" }
+        : { "1": "start", "2": "clean", "3": "advanced" };
+      const target = map[key];
+      if (target) {
+        event.preventDefault();
+        onSelectTab(target);
       }
     }
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [layout, hasPortal, onSelectTab, onSelectVendorTab, onTogglePrivacy, privacyDisabled]);
+  }, [hasPortal, onSelectTab, onTogglePrivacy, privacyDisabled]);
 }

@@ -42,6 +42,7 @@ import {
 import {
   clientKeyForAppId,
   evaluateAllClientUpdates,
+  evaluateClientUpdate,
   isCurrentHostPlatform,
   isDirectlyLaunchableInstaller,
   selectPreferredSourceUrl,
@@ -89,7 +90,7 @@ export interface LifecycleRefreshDeps {
 /**
  * Fault-tolerant refresh orchestrator: runs `scanAllApps` first (updating `PathGuard`), then
  * settles `listManagedInstallations`, `getConfigHealth`, and `refreshAuditLogs` independently so
- * a corrupt `managed-installs.json` or `audit.jsonl` NEVER suppresses `ConfigHealthBanner`!
+ * a corrupt `managed-installs.json` or `audit.jsonl` NEVER suppresses `ConfigHealthBanner`.
  */
 export async function runLifecycleRefresh(deps: LifecycleRefreshDeps, manual = false): Promise<void> {
   const failures: unknown[] = [];
@@ -177,6 +178,7 @@ export function useLifecycle({
   const deepCleanStateRef = useRef<DeepCleanPreviewState>(deepCleanState);
   const [lastDeepCleanReport, setLastDeepCleanReport] = useState<DeepCleanExecutionReport | null>(null);
   const [fetchedCatalog, setFetchedCatalog] = useState<FetchedCatalogManifest | null>(null);
+  const fetchedCatalogSourceId = useRef<string | null>(null);
   const [downloadedArtifacts, setDownloadedArtifacts] = useState<Record<string, CatalogDownloadResult>>({});
 
   const { flavor } = useFlavor();
@@ -186,11 +188,11 @@ export function useLifecycle({
     () => [...defaultSources, ...customSources],
     [defaultSources, customSources],
   );
-  const [selectedSourceId, setSelectedSourceId] = useState<string>(
-    () => loadSelectedDownloadSourceId() ?? defaultSources[0]?.id ?? "github-official",
-  );
+  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(() => loadSelectedDownloadSourceId());
   const activeDownloadSource = useMemo(
-    () => allDownloadSources.find((src) => src.id === selectedSourceId) ?? allDownloadSources[0],
+    () =>
+      (selectedSourceId ? allDownloadSources.find((src) => src.id === selectedSourceId) : undefined) ??
+      allDownloadSources[0],
     [allDownloadSources, selectedSourceId],
   );
 
@@ -217,7 +219,7 @@ export function useLifecycle({
     setCustomSources(next);
     saveCustomDownloadSources(next);
     if (selectedSourceId === id) {
-      selectDownloadSource(defaultSources[0]?.id ?? "github-official");
+      selectDownloadSource(defaultSources[0]?.id ?? "github-mirror-gh-proxy");
     }
   }
 
@@ -270,7 +272,9 @@ export function useLifecycle({
 
   useEffect(() => {
     void refreshAll();
-    return () => { scanGeneration.current += 1; };
+    return () => {
+      scanGeneration.current += 1;
+    };
   }, []);
 
   async function handleCodexPortableClone(sourceRoot: string | null) {
@@ -278,12 +282,10 @@ export function useLifecycle({
     setBusyAction(true);
     try {
       const report = await prepareCodexPortableCopy(sourceRoot);
-      setStatusMessage(
-        `已创建 Codex 便携副本（版本 ${report.appVersion}，共 ${report.copiedFileCount} 个文件校验通过）。`,
-      );
+      setStatusMessage(`已准备 Codex 本地运行目录（v${report.appVersion}）。`);
       await refreshAll();
     } catch (err) {
-      setStatusMessage(formatFailureBanner("创建 Codex 便携副本失败", err));
+      setStatusMessage(formatFailureBanner("准备 Codex 运行目录失败", err));
     } finally {
       setBusyAction(false);
     }
@@ -294,13 +296,10 @@ export function useLifecycle({
     setBusyAction(true);
     try {
       const report = await prepareClaudePortableCopy(sourceRoot);
-      const dualDetail = report.secondaryAsarPath ? "含 app.asar + ion-dist.asar 双包" : "含 app.asar";
-      setStatusMessage(
-        `已创建 Claude Desktop 便携副本（版本 ${report.appVersion}，${dualDetail}，共 ${report.copiedFileCount} 个文件校验通过）。`,
-      );
+      setStatusMessage(`已准备 Claude 本地运行目录（v${report.appVersion}）。`);
       await refreshAll();
     } catch (err) {
-      setStatusMessage(formatFailureBanner("创建 Claude Desktop 便携副本失败", err));
+      setStatusMessage(formatFailureBanner("准备 Claude 运行目录失败", err));
     } finally {
       setBusyAction(false);
     }
@@ -323,12 +322,11 @@ export function useLifecycle({
         acceptUnverifiedUpgrade,
       });
       setLastInstallResult(res);
-      // Invalidate any stale uninstall preview after an install or upgrade!
       commitUninstallState(createInitialUninstallState());
       setStatusMessage(res.relocalizeDetail);
       await refreshAll();
     } catch (err) {
-      setStatusMessage(formatFailureBanner("导入并安装 Codex 便携包失败", err));
+      setStatusMessage(formatFailureBanner("导入并安装 Codex 失败", err));
     } finally {
       setBusyAction(false);
     }
@@ -336,37 +334,44 @@ export function useLifecycle({
 
   async function handleFetchCatalogManifest(
     manifestUrl: string,
-    options?: { expectedManifestSha256?: string | null; mirrorPrefix?: string | null; sourceLabel?: string },
-  ) {
+    options?: {
+      expectedManifestSha256?: string | null;
+      mirrorPrefix?: string | null;
+      sourceLabel?: string;
+      sourceId?: string;
+      silentStatus?: boolean;
+    },
+  ): Promise<FetchedCatalogManifest | null> {
     try {
       const manifest = await fetchCatalogManifest(manifestUrl, {
         expectedManifestSha256: options?.expectedManifestSha256 ?? null,
         mirrorPrefix: options?.mirrorPrefix ?? null,
       });
       setFetchedCatalog(manifest);
-      const summary = evaluateAllClientUpdates(scan, manifest, hostPlatform);
-      const srcTag = options?.sourceLabel ? `（${options.sourceLabel}）` : "";
-      if (summary.availableCount > 0) {
-        const names = summary.availableUpdates
-          .map((item) => `${item.displayName} ${item.localVersion} → ${item.latestVersion}`)
-          .join("、");
-        setStatusMessage(`检查更新完成${srcTag}：发现 ${summary.availableCount} 个客户端可更新（${names}）。`);
-      } else if (
-        Object.values(summary.byClient).some(
-          (item) => item.status === "up-to-date" || item.status === "ahead",
-        )
-      ) {
-        setStatusMessage(
-          `检查更新完成${srcTag}：本机已检测到的客户端均为最新（清单共 ${manifest.apps.length} 项）。`,
-        );
-      } else {
-        setStatusMessage(
-          `已获取软件清单${srcTag}（共 ${manifest.apps.length} 项，${manifest.pinned ? "清单已通过 SHA-256 校验" : "下载安装包时仍会校验 SHA-256"}）。`,
-        );
+      fetchedCatalogSourceId.current = options?.sourceId ?? activeDownloadSource?.id ?? null;
+      if (!options?.silentStatus) {
+        const summary = evaluateAllClientUpdates(scan, manifest, hostPlatform);
+        const srcTag = options?.sourceLabel ? `（${options.sourceLabel}）` : "";
+        if (summary.availableCount > 0) {
+          const names = summary.availableUpdates
+            .map((item) => `${item.displayName} ${item.localVersion} → ${item.latestVersion}`)
+            .join("、");
+          setStatusMessage(`检查完成${srcTag}：发现 ${summary.availableCount} 个可更新版本（${names}）。`);
+        } else if (
+          Object.values(summary.byClient).some(
+            (item) => item.status === "up-to-date" || item.status === "ahead",
+          )
+        ) {
+          setStatusMessage(`检查完成${srcTag}：当前已安装的客户端已是最新。`);
+        } else {
+          setStatusMessage(`已获取安装包列表${srcTag}（共 ${manifest.apps.length} 项）。`);
+        }
       }
       await refreshAuditLogs(() => true);
+      return manifest;
     } catch (err) {
-      setStatusMessage(formatFailureBanner("检查更新 / 拉取软件清单失败", err));
+      setStatusMessage(formatFailureBanner("获取安装包列表失败", err));
+      return null;
     }
   }
 
@@ -376,6 +381,7 @@ export function useLifecycle({
       expectedManifestSha256: activeDownloadSource.expectedManifestSha256 ?? null,
       mirrorPrefix: activeDownloadSource.mirrorPrefix ?? null,
       sourceLabel: activeDownloadSource.label,
+      sourceId: activeDownloadSource.id,
     });
   }
 
@@ -396,9 +402,7 @@ export function useLifecycle({
       });
       const key = `${result.appId}:${result.version}:${result.platform}`;
       setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
-      setStatusMessage(
-        `已下载并校验 ${result.appId} ${result.version}（SHA-256 校验通过，已保存为 ${result.fileName}）。`,
-      );
+      setStatusMessage(`已下载 ${result.appId} v${result.version}（${result.fileName}）。`);
       await refreshAuditLogs(() => true);
     } catch (err) {
       setStatusMessage(formatFailureBanner("下载安装包失败", err));
@@ -430,9 +434,7 @@ export function useLifecycle({
       setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
 
       if (!isCurrentHostPlatform(scan, result.platform)) {
-        setStatusMessage(
-          `已下载并校验跨平台安装包 ${result.fileName}，可点击「打开所在目录」拷贝至目标设备安装。`,
-        );
+        setStatusMessage(`已下载跨平台安装包 ${result.fileName}，可打开所在目录复制到目标设备。`);
         await refreshAuditLogs(() => true);
         return;
       }
@@ -475,49 +477,74 @@ export function useLifecycle({
           if (launch.exitCode === 0) {
             setStatusMessage(
               hadBackupBefore
-                ? `${result.appId} v${result.version} 安装程序已完成并重扫；官方更新会恢复默认英文界面，请点击「一键汉化」重新应用中文。`
-                : `${result.appId} v${result.version} 安装程序已完成，已自动重新扫描本机客户端。`,
+                ? `${result.appId} v${result.version} 已更新；官方更新会恢复英文界面，可点击「一键汉化」重新汉化。`
+                : `${result.appId} v${result.version} 安装完成。`,
             );
           } else {
             const codeDetail = launch.exitCode !== null ? `（退出码 ${launch.exitCode}）` : "";
-            setStatusMessage(
-              `安装程序 ${result.fileName} 已退出${codeDetail}，已重新扫描本机安装状态。`,
-            );
+            setStatusMessage(`安装程序已退出${codeDetail}，已重新扫描安装状态。`);
           }
           await refreshAll(true);
         } else {
-          setStatusMessage(
-            `已下载校验并启动系统安装程序 ${result.fileName}；完成安装向导后请点击右上角「重新扫描本机」即可识别并汉化。`,
-          );
+          setStatusMessage(`已打开安装程序 ${result.fileName}，安装完成后点击右上角「重新扫描」即可。`);
           await refreshAuditLogs(() => true);
         }
         return;
       }
 
-      setStatusMessage(
-        `已下载并校验 ${result.appId} v${result.version}（${result.fileName}），请点击「打开所在目录」查看安装包。`,
-      );
+      setStatusMessage(`已下载 ${result.appId} v${result.version}，可到系统下载目录运行安装。`);
       await refreshAuditLogs(() => true);
     } catch (err) {
-      setStatusMessage(formatFailureBanner("下载并执行更新失败", err));
+      setStatusMessage(formatFailureBanner("下载并安装失败", err));
     } finally {
       setBusyAction(false);
     }
   }
 
-  async function handleUpdateClient(client: ClientKeyId) {
-    if (!fetchedCatalog) return;
-    const entry = clientUpdates.byClient[client].remoteEntry;
-    if (!entry) return;
-    const chosenSourceUrl = selectPreferredSourceUrl(entry, activeDownloadSource?.mirrorPrefix);
-    if (!chosenSourceUrl) return;
+  /**
+   * One-click serial flow for Step 1:
+   * fetch_catalog_manifest -> match host platform entry -> download_and_stage_catalog_artifact
+   * -> Codex import_local_codex_archive / Claude & Antigravity launch_verified_installer -> rescan.
+   */
+  async function handleOneClickInstallClient(client: ClientKeyId) {
+    if (!activeDownloadSource) return;
+    let manifest =
+      fetchedCatalog && fetchedCatalogSourceId.current === activeDownloadSource.id
+        ? fetchedCatalog
+        : null;
+    if (!manifest) {
+      manifest = await handleFetchCatalogManifest(activeDownloadSource.manifestUrl, {
+        expectedManifestSha256: activeDownloadSource.expectedManifestSha256 ?? null,
+        mirrorPrefix: activeDownloadSource.mirrorPrefix ?? null,
+        sourceLabel: activeDownloadSource.label,
+        sourceId: activeDownloadSource.id,
+        silentStatus: true,
+      });
+      if (!manifest) return;
+    }
+
+    const info = evaluateClientUpdate(client, scan, manifest, hostPlatform);
+    const entry = info.remoteEntry;
+    if (!entry) {
+      setStatusMessage(`当前线路暂无适配当前系统的 ${info.displayName} 安装包，可切换线路重试。`);
+      return;
+    }
+    const chosenSourceUrl = selectPreferredSourceUrl(entry, activeDownloadSource.mirrorPrefix);
+    if (!chosenSourceUrl) {
+      setStatusMessage(`当前线路缺少可用的 ${info.displayName} 下载地址，请切换线路重试。`);
+      return;
+    }
     await handleInstallOrUpdateCatalogArtifact({
-      catalog: fetchedCatalog.rawCatalog,
-      manifestSha256: fetchedCatalog.manifestSha256,
+      catalog: manifest.rawCatalog,
+      manifestSha256: manifest.manifestSha256,
       entry,
       selectedSourceUrl: chosenSourceUrl,
-      mirrorPrefix: activeDownloadSource?.mirrorPrefix ?? null,
+      mirrorPrefix: activeDownloadSource.mirrorPrefix ?? null,
     });
+  }
+
+  async function handleUpdateClient(client: ClientKeyId) {
+    await handleOneClickInstallClient(client);
   }
 
   async function handleRevealDownloadedArtifact(fileName: string, expectedSha256: string) {
@@ -542,20 +569,14 @@ export function useLifecycle({
       );
       if (result.waited) {
         if (result.exitCode === 0) {
-          setStatusMessage(
-            `安装程序 ${result.fileName} 已完成退出，已自动重新扫描本机客户端。`,
-          );
+          setStatusMessage(`安装程序 ${result.fileName} 已完成，已重新扫描。`);
         } else {
           const codeDetail = result.exitCode !== null ? `（退出码 ${result.exitCode}）` : "";
-          setStatusMessage(
-            `安装程序 ${result.fileName} 已结束${codeDetail}，已重新扫描本机安装状态。`,
-          );
+          setStatusMessage(`安装程序 ${result.fileName} 已退出${codeDetail}，已重新扫描。`);
         }
         await refreshAll(true);
       } else {
-        setStatusMessage(
-          `已启动系统安装程序 ${result.fileName}；完成安装向导后请点击右上角「重新扫描本机」即可识别并汉化。`,
-        );
+        setStatusMessage(`已打开安装程序 ${result.fileName}，安装完成后点击「重新扫描」即可。`);
         await refreshAuditLogs(() => true);
       }
     } catch (err) {
@@ -606,11 +627,11 @@ export function useLifecycle({
       setLastUninstallReport(report);
       commitUninstallState(createInitialUninstallState());
       setStatusMessage(
-        `卸载完成：已清理 ${report.removedPaths.length} 项受管路径，保留 ${report.preservedUserData.length} 项用户个人数据目录。`,
+        `卸载完成：已清理 ${report.removedPaths.length} 项，保留 ${report.preservedUserData.length} 项个人数据。`,
       );
       await refreshAll();
     } catch (err) {
-      setStatusMessage(formatFailureBanner("执行安全卸载失败", err));
+      setStatusMessage(formatFailureBanner("执行卸载失败", err));
     } finally {
       setBusyAction(false);
     }
@@ -666,15 +687,15 @@ export function useLifecycle({
       );
       setLastDeepCleanReport(report);
       commitDeepCleanState(clearDeepCleanPreview(deepCleanStateRef.current));
-      const modeName = report.mode === "uninstall-and-clean" ? "卸载与残留清理" : "残留清理";
+      const modeName = report.mode === "uninstall-and-clean" ? "彻底卸载" : "缓存清理";
       const failNote =
-        report.failedItems.length > 0 ? `，另有 ${report.failedItems.length} 项未完成，请查看明细` : "";
+        report.failedItems.length > 0 ? `，另有 ${report.failedItems.length} 项未完成` : "";
       setStatusMessage(
-        `${modeName}已完成：共清理 ${report.removedItems.length} 项、调用系统卸载 ${report.launchedUninstallers.length} 项，保留 ${report.preservedL4Count} 项个人数据${failNote}。`,
+        `${modeName}完成：清理 ${report.removedItems.length} 项，保留 ${report.preservedL4Count} 项个人数据${failNote}。`,
       );
       await refreshAll(true);
     } catch (err) {
-      setStatusMessage(formatFailureBanner("执行深度清理失败", err));
+      setStatusMessage(formatFailureBanner("执行清理失败", err));
     } finally {
       setBusyAction(false);
     }
@@ -728,6 +749,7 @@ export function useLifecycle({
     handleCheckClientUpdates,
     handleDownloadCatalogArtifact,
     handleInstallOrUpdateCatalogArtifact,
+    handleOneClickInstallClient,
     handleUpdateClient,
     handleRevealDownloadedArtifact,
     handleLaunchVerifiedInstaller,

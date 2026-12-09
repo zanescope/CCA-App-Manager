@@ -19,7 +19,10 @@ const preview = {
   synchronizeHistory: false, files: [["settings.json", "Update"]], fields: [{ file: "settings.json", field: "env" }],
 };
 let root, element, wake, latest, refreshAudit;
-const button = name => [...element.querySelectorAll("button")].find(b => b.textContent === name);
+const button = name =>
+  [...element.querySelectorAll("button")].find(
+    b => b.textContent === name || b.getAttribute("aria-label") === name,
+  );
 const password = () => element.querySelector('input[type="password"]');
 const external = () => element.querySelector('[aria-label="外部连接请求"]');
 const diff = () => element.querySelector('[aria-label="变更预览"]');
@@ -120,7 +123,7 @@ test("hot activations coalesce while a descriptor read is outstanding and releas
   await act(async () => wake({ payload: { rawUrl: apiKey, confirm: true } }));
   expect(external()).toBeNull();
   expect(element.innerHTML).not.toContain(apiKey);
-  await click("接口配置");
+  await click("Codex");
   ipc.previewConnectionSwitch.mockResolvedValue({ ...preview, confirmation: "manual-receipt" });
   await click("预览变更");
   expect(diff()).toBeTruthy();
@@ -170,7 +173,7 @@ test("navigation cancels the import, drops its late receipt and does not reopen 
   const delayed = Promise.withResolvers();
   ipc.previewConnectionImport.mockReturnValueOnce(delayed.promise);
   await click("预览变更");
-  await click("应用管理");
+  await click("清理与卸载");
   expect(ipc.discardConnectionImport).toHaveBeenCalledWith(provider.id);
   await arrive(provider); // A stale native read raced with the cancellation.
   expect(external()).toBeNull();
@@ -231,7 +234,6 @@ test("a browser-only launch reads no link payload and never subscribes to native
   latest = provider;
   ipc.isTauriRuntime.mockReturnValue(false);
   await render();
-  await click("接口配置");
   expect(ipc.listenConnectionImport).not.toHaveBeenCalled();
   expect(ipc.getPendingConnectionImport).not.toHaveBeenCalled();
   expect(password()).toBeNull();
@@ -256,24 +258,44 @@ const locked = {
   schemaVersion: 2, flavorId: "team", branding: brand, clientPortal: portal,
   allowCustomEndpoints: false, alwaysAllowOfficialSubscription: true, allowedEndpointHosts: [], presets: [],
 };
+async function chooseSelect(selector, value) {
+  const trigger = element.querySelector(selector);
+  expect(trigger).toBeTruthy();
+  await act(async () => trigger.click());
+  const listbox = trigger.closest(".custom-select")?.querySelector('[role="listbox"]');
+  expect(listbox).toBeTruthy();
+  const option = [...listbox.querySelectorAll('[role="option"]')].find((o) => o.dataset.value === String(value));
+  expect(option).toBeTruthy();
+  await act(async () => option.click());
+}
+async function readSelectOptions(selector) {
+  const trigger = element.querySelector(selector);
+  expect(trigger).toBeTruthy();
+  await act(async () => trigger.click());
+  const listbox = trigger.closest(".custom-select")?.querySelector('[role="listbox"]');
+  const opts = [...(listbox?.querySelectorAll('[role="option"]') ?? [])].map((o) => ({
+    value: o.dataset.value,
+    text: o.textContent.trim(),
+  }));
+  await act(async () => trigger.click());
+  return opts;
+}
 async function choosePortalClient(client) {
-  const choices = element.querySelector("#portal-client");
-  await act(async () => { choices.value = client; choices.dispatchEvent(new Event("change", { bubbles: true })); });
+  await chooseSelect("#portal-client", client);
 }
 
 test("community, missing policy and a failed read expose no portal entry or package actions", async () => {
   const read = Promise.withResolvers();
   ipc.getBuildFlavor.mockReturnValueOnce(read.promise);
   await render();
-  expect(element.querySelector(".tabs").children).toHaveLength(4);
+  expect(element.querySelector(".tabs").children).toHaveLength(3);
   expect(element.querySelector("footer")).toBeNull();
   await act(async () => read.reject(new Error(apiKey)));
   expect(element.textContent).not.toContain(apiKey);
-  await click("接口配置");
   ipc.getBuildFlavor.mockResolvedValue({ ...locked, flavorId: "community", clientPortal: null,
     branding: { ...brand, appName: "CCA-App-Manager", supportLinks: [], logoDataUrl: null, footerText: "" } });
   await click("重新读取线路");
-  expect(element.querySelector(".tabs").children).toHaveLength(4);
+  expect(element.querySelector(".tabs").children).toHaveLength(3);
   expect(element.querySelector("footer")).toBeNull();
   expect(element.querySelector("#portal-client")).toBeNull();
   expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
@@ -301,7 +323,7 @@ test("a compiled brand and optional portal share one build read; support and sit
   expect(element.querySelector("footer [role=alert]").textContent).toContain("未能打开");
   expect(element.innerHTML).not.toContain(apiKey);
   await click(portal.displayName);
-  expect(element.querySelector("#portal-client").options.length).toBe(3);
+  expect(await readSelectOptions("#portal-client")).toHaveLength(3);
   expect(element.textContent).toContain("codex plugin marketplace add .");
   expect(element.textContent).toContain(portalHost);
   expect(element.innerHTML).not.toContain("/dashboard");
@@ -313,7 +335,7 @@ test("a compiled brand and optional portal share one build read; support and sit
   expect(ipc.activateClientPortalAction.mock.calls).toEqual([["antigravity", "balance"]]);
   expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
-  await click("接口配置");
+  await click("开始使用");
   expect(ipc.getBuildFlavor).toHaveBeenCalledTimes(1);
   expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
 });
@@ -486,7 +508,7 @@ test("revoking official return during recovery also clears a preview opened in t
   ipc.getConnectionStatus.mockResolvedValue(returnable);
   ipc.previewConnectionSwitch.mockResolvedValue(officialReturnDiff);
   await render();
-  await click("接口配置");
+  await click("Codex");
   await click("预览切回官方");
   expect(diff()).toBeTruthy();
 
@@ -565,7 +587,7 @@ test("a locked portal official action queues a Tab 3 draft; cancel never writes 
     await click(portal.displayName);
     await choosePortalClient("claude");
     await click("切回官方订阅");
-    expect(external().textContent).toContain("Claude Desktop · 官方订阅");
+    expect(external().textContent).toContain("Claude 桌面端 · 官方订阅");
     expect(ipc.previewConnectionImport).toHaveBeenCalledTimes(number - 1);
     expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
     await click("预览变更");
@@ -585,8 +607,7 @@ test("package export uses the explicitly selected enabled client, shows installa
   ipc.exportClientPortalPackage.mockResolvedValueOnce("fixture-claude.mcpb").mockRejectedValueOnce(new Error(apiKey));
   await render();
   await click(portal.displayName);
-  const choices = element.querySelector("#portal-client");
-  expect([...choices.options].map(o => o.value)).toEqual(["claude", "antigravity"]);
+  expect((await readSelectOptions("#portal-client")).map(o => o.value)).toEqual(["claude", "antigravity"]);
   expect(element.querySelector("#portal-presentation")).toBeNull();
   expect(element.textContent).toContain("桌面应用 → 扩展旁的管理 → 高级设置 → 安装扩展");
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
@@ -612,10 +633,10 @@ test.each([
   if (!enabled.length) {
     expect(button(portal.displayName)).toBeUndefined();
     expect(button("保存入口安装包")).toBeUndefined();
-    expect(element.querySelector(".tabs").children).toHaveLength(4);
+    expect(element.querySelector(".tabs").children).toHaveLength(3);
   } else {
     await click(portal.displayName);
-    expect([...element.querySelector("#portal-client").options].map(option => option.value)).toEqual(enabled);
+    expect((await readSelectOptions("#portal-client")).map(option => option.value)).toEqual(enabled);
     expect(button("切回官方订阅")).toBeTruthy();
     expect(button("保存入口安装包")).toBeTruthy();
   }
@@ -631,9 +652,9 @@ test("host packages require build opt-in and a fresh explicit export for the sel
   for (const [client, mode, instruction] of [["codex", "sidebar", "本地插件市场"], ["claude", "sidebar", "HTTPS"], ["antigravity", "ideStatusBar", "VSIX"]]) {
     await choosePortalClient(client);
     const select = element.querySelector("#portal-presentation");
-    expect(select.value).toBe("");
+    expect(select.dataset.value).toBe("");
     expect(element.textContent).not.toContain("entry-package");
-    await act(async () => { select.value = mode; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    await chooseSelect("#portal-presentation", mode);
     expect(element.textContent).toContain(instruction);
     await click("保存入口安装包");
     expect(ipc.exportClientPortalPackage).toHaveBeenLastCalledWith(client, mode);
@@ -676,12 +697,12 @@ test("the Windows Codex portal goes to the existing review without starting inst
 
   useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan: windowsCodexScan } });
   await render();
-  expect(element.querySelector("#portal-presentation").selectedOptions[0].textContent).toBe("Codex 原侧栏");
+  expect(element.querySelector("#portal-presentation").textContent.trim()).toBe("Codex 原侧栏");
   expect(element.textContent).toContain("完成后可关闭管理器");
   expect(button("保存入口安装包")).toBeUndefined();
   await click("前往设置 Codex 原侧栏");
   expect(element.querySelector(".client-portal")).toBeNull();
-  expect(document.activeElement.textContent).toBe("Codex Desktop / CLI");
+  expect(document.activeElement.textContent).toBe("Codex 原侧栏账户入口");
   expect(button("预览安装账户侧栏")).toBeTruthy();
   expect(button("确认安装")).toBeUndefined();
   expect(clone).not.toHaveBeenCalled();
@@ -709,12 +730,11 @@ test("an explicit Codex compatibility package choice survives delayed platform d
   ipc.exportClientPortalPackage.mockResolvedValue("codex-sidebar.zip");
   await render();
   await click(portal.displayName);
-  const select = element.querySelector("#portal-presentation");
-  await act(async () => { select.value = "sidebar"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  await chooseSelect("#portal-presentation", "sidebar");
 
   useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan: windowsCodexScan } });
   await render();
-  expect(select.selectedOptions[0].textContent).toBe("Codex 全局侧栏（兼容包）");
+  expect(element.querySelector("#portal-presentation").textContent.trim()).toBe("Codex 全局侧栏（兼容包）");
   expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
   await click("保存入口安装包");
@@ -740,7 +760,7 @@ test("a Codex static export keeps its chosen package when the Windows scan arriv
 
   useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan: windowsCodexScan } });
   await render();
-  expect(element.querySelector("#portal-presentation").selectedOptions[0].textContent).toBe("静态快捷入口");
+  expect(element.querySelector("#portal-presentation").textContent.trim()).toBe("静态快捷入口");
   expect(button("保存入口安装包").disabled).toBe(true);
   await act(async () => exporting.resolve("codex-static.zip"));
   expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
@@ -758,7 +778,7 @@ test.each([
   ipc.getClientPortalStatus.mockResolvedValue({ mode: "official" });
   await render();
   await click(portal.displayName);
-  expect(element.querySelector("#portal-presentation").selectedOptions[0].textContent).toBe("静态快捷入口");
+  expect(element.querySelector("#portal-presentation").textContent.trim()).toBe("静态快捷入口");
   expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
   expect(button("保存入口安装包")).toBeTruthy();
 });
@@ -778,7 +798,7 @@ test.each([false, true])("Claude account panel copies only the approved address 
     await render();
     await click(portal.displayName);
     await choosePortalClient("claude");
-    expect(element.querySelector("#portal-presentation").value).toBe("sidebar");
+    expect(element.querySelector("#portal-presentation").dataset.value).toBe("sidebar");
     expect(element.textContent).toContain("Claude 账户面板");
     expect(element.textContent).toContain("Add custom connector");
     expect(element.textContent).toContain("Artifacts");
@@ -825,7 +845,7 @@ test("Antigravity App is the default export when an IDE statusbar is also availa
   await click(portal.displayName);
   await choosePortalClient("antigravity");
   const select = element.querySelector("#portal-presentation");
-  expect(select.selectedOptions[0].textContent).toBe("Antigravity App 插件");
+  expect(select.textContent.trim()).toBe("Antigravity App 插件");
   expect(element.textContent).toContain("账户面板");
   expect(element.textContent).toContain("服务商启用右侧面板后");
   expect(element.textContent).toContain("右上角「⋯ → 插件」");
@@ -851,7 +871,7 @@ test("an Antigravity App account panel without website or switch actions is avai
   await render();
   await click(portal.displayName);
 
-  expect(element.querySelector("#portal-client").value).toBe("antigravity");
+  expect(element.querySelector("#portal-client").dataset.value).toBe("antigravity");
   expect(element.querySelector("#portal-presentation")).toBeNull();
   expect(element.querySelector(".portal-actions")).toBeNull();
   expect(element.textContent).toContain("服务商主机已隐藏");
@@ -901,8 +921,7 @@ test.each(["windows", "linux"])("%s installs only the App package after an expli
   await click("安装到 Antigravity App");
   expect(element.textContent).toContain("插件已存在或安装位置已占用");
 
-  const select = element.querySelector("#portal-presentation");
-  await act(async () => { select.value = "ideStatusBar"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  await chooseSelect("#portal-presentation", "ideStatusBar");
   expect(button("安装到 Antigravity App")).toBeUndefined();
   expect(element.textContent).not.toContain("插件已存在或安装位置已占用");
   expect(element.textContent).not.toContain(firstInstallRecovery);
@@ -920,9 +939,8 @@ test("macOS Services coexists with a sidebar and stays scoped to its requested c
   ipc.exportClientPortalPackage.mockResolvedValue("service.zip");
   await render();
   await click(portal.displayName);
-  const select = element.querySelector("#portal-presentation");
-  expect([...select.options].map(o => o.value)).toEqual(["", "sidebar", "macServicesMenu"]);
-  await act(async () => { select.value = "macServicesMenu"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect((await readSelectOptions("#portal-presentation")).map(o => o.value)).toEqual(["", "sidebar", "macServicesMenu"]);
+  await chooseSelect("#portal-presentation", "macServicesMenu");
   expect(element.textContent).toContain("~/Library/Services");
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
   await click("保存入口安装包");
@@ -931,7 +949,7 @@ test("macOS Services coexists with a sidebar and stays scoped to its requested c
   expect(element.querySelector("#portal-presentation")).toBeNull();
   expect(element.textContent).toContain("Claude 现有系统托盘尚未接入");
   await choosePortalClient("antigravity");
-  expect([...element.querySelector("#portal-presentation").options].map(o => o.value)).toEqual(["", "ideStatusBar"]);
+  expect((await readSelectOptions("#portal-presentation")).map(o => o.value)).toEqual(["", "ideStatusBar"]);
   expect(element.textContent).toContain("独立 Antigravity Desktop 的状态栏尚未接入");
   expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
@@ -942,7 +960,7 @@ test("a requested native menu can be exported independently of a sidebar", async
   await render();
   await click(portal.displayName);
   await choosePortalClient("claude");
-  expect([...element.querySelector("#portal-presentation").options].map(o => o.value)).toEqual(["", "macServicesMenu"]);
+  expect((await readSelectOptions("#portal-presentation")).map(o => o.value)).toEqual(["", "macServicesMenu"]);
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
 });
 
@@ -1075,18 +1093,18 @@ test("cold host activation waits for its build policy and opens the requested ac
   expect(ipc.discardConnectionImport).not.toHaveBeenCalled();
   expect(ipc.getClientPortalStatus).not.toHaveBeenCalled();
   await act(async () => boot.resolve({ ...locked, clientPortal: monitoredPortal }));
-  expect(element.querySelector("#portal-client").value).toBe("claude");
+  expect(element.querySelector("#portal-client").dataset.value).toBe("claude");
   expect(ipc.discardConnectionImport.mock.calls).toEqual([["read-claude"]]);
   expect(ipc.getClientPortalStatus.mock.calls).toEqual([["claude", false]]);
   await arrive(statusLink("codex", "read-codex"));
-  expect(element.querySelector("#portal-client").value).toBe("codex");
+  expect(element.querySelector("#portal-client").dataset.value).toBe("codex");
   await choosePortalClient("claude");
   await arrive(statusLink("codex", "read-codex-again"));
-  expect(element.querySelector("#portal-client").value).toBe("codex");
+  expect(element.querySelector("#portal-client").dataset.value).toBe("codex");
   await arrive(statusLink("claude-desktop", "read-claude-again"));
-  await click("接口配置");
+  await click("开始使用");
   await click(portal.displayName);
-  expect(element.querySelector("#portal-client").value).toBe("codex");
+  expect(element.querySelector("#portal-client").dataset.value).toBe("codex");
   expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
@@ -1117,7 +1135,7 @@ test("a host status link retires an old confirmation and a superseded status lin
   await click("预览变更");
   expect(diff()).toBeTruthy();
   await arrive(statusLink("codex", "read-status"));
-  expect(element.querySelector("#portal-client").value).toBe("codex");
+  expect(element.querySelector("#portal-client").dataset.value).toBe("codex");
   expect(diff()).toBeNull();
   expect(button("确认切换")).toBeUndefined();
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
@@ -1208,7 +1226,7 @@ test("a late status result cannot reveal a previous client's homepage or trigger
   expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false], ["claude", false]]);
   await choosePortalClient("codex");
   expect(ipc.getClientPortalStatus.mock.calls.at(-1)).toEqual(["codex", false]);
-  await click("接口配置");
+  await click("开始使用");
   await focusWindow();
   expect(ipc.getClientPortalStatus).toHaveBeenCalledTimes(3);
 });

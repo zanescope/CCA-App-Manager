@@ -9,10 +9,11 @@ import {
 import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
+import { Select, type SelectOption } from "../../ui/Select";
 
 const clients = {
   codex: { name: "Codex Desktop", install: <>解压后进入保留目录，运行 <code>codex plugin marketplace add .</code>，然后从 Codex 插件目录选择该本地市场中的插件并安装。</> },
-  claude: { name: "Claude Desktop", install: "在 Claude 的「设置 → 桌面应用 → 扩展旁的管理 → 高级设置 → 安装扩展」中选择下载的 .mcpb 文件。旧版从「设置 → 扩展」进入高级设置。安装后，可从聊天的提示词列表打开入口。" },
+  claude: { name: "Claude 桌面端", install: "在 Claude 的「设置 → 桌面应用 → 扩展旁的管理 → 高级设置 → 安装扩展」中选择下载的 .mcpb 文件。旧版从「设置 → 扩展」进入高级设置。安装后，可从聊天的提示词列表打开入口。" },
   antigravity: { name: "Antigravity App", install: <>将解压后的插件文件夹放入 <code>~/.gemini/config/plugins/</code>，然后在 App 的「自定义 → 已安装」打开插件详情。Windows 可在资源管理器地址栏输入 <code>%USERPROFILE%\.gemini\config\plugins</code>。</> },
 } satisfies Record<PortalClient, { name: string; install: ReactNode }>;
 
@@ -24,7 +25,7 @@ const hostEntries = {
 
 const claudeAccountEntry = {
   name: "Claude 账户面板",
-  install: "使用 Claude Desktop 标准版时，从左侧打开「Plugins → Add → Add custom connector」，粘贴地址并按提示授权。之后可从 Artifacts 打开账户面板，支持固定的账户可将面板固定到侧栏。",
+  install: "使用 Claude 桌面端标准版时，从左侧打开「Plugins → Add → Add custom connector」，粘贴地址并按提示授权。之后可从 Artifacts 打开账户面板，支持固定的账户可将面板固定到侧栏。",
 };
 
 const macServices = {
@@ -147,12 +148,14 @@ export function ClientPortalPage({
         {!lockedClient && (
           <div className="field" style={{ minWidth: 190 }}>
             <label htmlFor="portal-client">目标客户端</label>
-            <select
+            <Select
               id="portal-client"
+              ariaLabel="目标客户端"
               value={activeClient}
               disabled={working}
-              onChange={event => {
-                const target = event.target.value as PortalClient;
+              options={available.map((id) => ({ value: id, label: clients[id].name }))}
+              onChange={(value) => {
+                const target = value as PortalClient;
                 setClient(target);
                 setPackageChoice(null);
                 setSaved("");
@@ -161,9 +164,7 @@ export function ClientPortalPage({
                 clearCopied();
                 setFailure(null);
               }}
-            >
-              {available.map(id => <option value={id} key={id}>{clients[id].name}</option>)}
-            </select>
+            />
           </div>
         )}
       </header>
@@ -203,21 +204,30 @@ export function ClientPortalPage({
         {(codexSetupAvailable || hostPresentation || menuAvailable) && (
           <div className="field" style={{ maxWidth: 320 }}>
             <label htmlFor="portal-presentation">入口方式</label>
-            <select
+            <Select
               id="portal-presentation"
+              ariaLabel="入口方式"
               value={showCodexSetup ? codexSetupOption : presentation}
               disabled={working}
-              onChange={event => {
-                const value = event.target.value;
-                setPackageChoice(value === codexSetupOption ? null : value as PortalPresentation | "");
-                setSaved(""); setInstalled(null); setCodexNativeMcp(null); clearCopied(); setFailure(null);
+              options={
+                [
+                  ...(codexSetupAvailable ? [{ value: codexSetupOption, label: "Codex 原侧栏" }] : []),
+                  { value: "", label: activeClient === "antigravity" ? "Antigravity App 插件" : "静态快捷入口" },
+                  ...(hostPresentation
+                    ? [{ value: hostPresentation, label: codexSetupAvailable ? "Codex 全局侧栏（兼容包）" : hostEntry.name }]
+                    : []),
+                  ...(menuAvailable ? [{ value: "macServicesMenu", label: macServices.name }] : []),
+                ] satisfies SelectOption[]
+              }
+              onChange={(value) => {
+                setPackageChoice(value === codexSetupOption ? null : (value as PortalPresentation | ""));
+                setSaved("");
+                setInstalled(null);
+                setCodexNativeMcp(null);
+                clearCopied();
+                setFailure(null);
               }}
-            >
-              {codexSetupAvailable && <option value={codexSetupOption}>Codex 原侧栏</option>}
-              <option value="">{activeClient === "antigravity" ? "Antigravity App 插件" : "静态快捷入口"}</option>
-              {hostPresentation && <option value={hostPresentation}>{codexSetupAvailable ? "Codex 全局侧栏（兼容包）" : hostEntry.name}</option>}
-              {menuAvailable && <option value="macServicesMenu">{macServices.name}</option>}
-            </select>
+            />
           </div>
         )}
         {showCodexSetup ? (
@@ -256,7 +266,7 @@ export function ClientPortalPage({
         )}
         {antigravityAppMcp && (
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 4 }}>
-            <div className="note-box" style={{ marginTop: 0 }}>
+            <div className="surface-muted">
               <p>在 App 左侧「插件」打开账户面板。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件」打开。{privacyMode ? "服务商主机已隐藏。" : `服务商主机 ${safeUrlHost(antigravityAppMcp)}。`}</p>
             </div>
             <details className="details-box">

@@ -1,0 +1,132 @@
+import { useState } from "react";
+import type { PrivacyControl } from "../../app/WorkbenchHeader";
+import { AuditLogPanel } from "../audit/AuditLogPanel";
+import type { AuditController } from "../audit/useAuditLogs";
+import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
+import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
+import type { LifecycleController } from "../lifecycle/useLifecycle";
+import { ClientPathInspector } from "../localization/ClientPathInspector";
+import { PackUpdaterCard } from "../localization/PackUpdaterCard";
+import type { LocalizationController } from "../localization/useLocalization";
+import type { VerificationController } from "../verification/useVerification";
+import { VerificationPanel } from "../verification/VerificationPanel";
+
+export type AdvancedSectionKey = "verify" | "sources" | "packs" | "logs";
+
+const SECTIONS: Array<{ id: AdvancedSectionKey; label: string }> = [
+  { id: "verify", label: "模型核验" },
+  { id: "sources", label: "下载与导入" },
+  { id: "packs", label: "词库与路径" },
+  { id: "logs", label: "日志与隐私" },
+];
+
+interface AdvancedToolsPageProps {
+  privacy: PrivacyControl;
+  privacyMode: boolean;
+  lifecycle: LifecycleController;
+  localization: LocalizationController;
+  verification: VerificationController;
+  audit: AuditController;
+  initialSection?: AdvancedSectionKey;
+}
+
+export function AdvancedToolsPage({
+  privacy,
+  privacyMode,
+  lifecycle,
+  localization,
+  verification,
+  audit,
+  initialSection = "verify",
+}: AdvancedToolsPageProps) {
+  const [section, setSection] = useState<AdvancedSectionKey>(initialSection);
+  const [verifyMounted, setVerifyMounted] = useState(initialSection === "verify");
+
+  function selectSection(next: AdvancedSectionKey) {
+    if (next === "verify") setVerifyMounted(true);
+    setSection(next);
+  }
+
+  return (
+    <div className="stack-md">
+      <div className="segmented-well" role="tablist" aria-label="高级工具分类">
+        {SECTIONS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={section === item.id}
+            className={`seg-tab ${section === item.id ? "active" : ""}`}
+            onClick={() => selectSection(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {verifyMounted && (
+        <div hidden={section !== "verify"} style={{ display: section === "verify" ? "block" : "none" }}>
+          <VerificationPanel
+            privacyMode={privacyMode}
+            verification={verification}
+            onAuditUpdated={() => {
+              void audit.refreshAuditLogs?.();
+            }}
+          />
+        </div>
+      )}
+
+      {section === "sources" && (
+        <div className="stack-md">
+          <InstallerCatalogSection privacyMode={privacyMode} lifecycle={lifecycle} />
+          <CodexArchiveImportSection privacyMode={privacyMode} lifecycle={lifecycle} />
+        </div>
+      )}
+
+      {section === "packs" && (
+        <div className="stack-md">
+          <ClientPathInspector
+            scan={lifecycle.scan}
+            privacyMode={privacyMode}
+            actions={localization}
+            onCodexPortableClone={lifecycle.handleCodexPortableClone}
+            onClaudePortableClone={lifecycle.handleClaudePortableClone}
+          />
+          <PackUpdaterCard privacyMode={privacyMode} actions={localization} defaultExpanded />
+        </div>
+      )}
+
+      {section === "logs" && (
+        <div className="stack-md">
+          <section className="card" aria-label="隐私遮罩设置">
+            <div className="row-between">
+              <div>
+                <h3 className="card-title">屏幕与导出隐私遮罩</h3>
+                <p className="inline-tip mt-xxs mb-0">
+                  隐藏屏幕上的本机路径、自定义私有地址、余额与导出日志中的敏感信息（Ctrl+Shift+P）。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                disabled={privacy.disabled}
+                aria-pressed={privacy.hidden}
+                onClick={privacy.onClick}
+              >
+                {privacy.label}
+              </button>
+            </div>
+          </section>
+
+          <AuditLogPanel
+            auditLogs={audit.auditLogs}
+            privacyMode={privacyMode}
+            exportPreview={audit.exportPreview}
+            onExportAuditLogs={audit.handleExportAuditLogs}
+            onCollectDiagnostics={audit.handleCollectDiagnostics}
+          />
+        </div>
+      )}
+    </div>
+  );
+}

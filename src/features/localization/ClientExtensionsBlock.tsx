@@ -1,10 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type RefObject } from "react";
 import { useFlavor } from "../../app/FlavorContext";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
-import { maskSensitive } from "../../shared/privacy";
 import { CodexAccountSidebarSetup } from "./CodexAccountSidebarSetup";
-import { isRedundantMsixNote, needsPortableCopy, type ClientKey } from "./clientMetadata";
+import type { ClientKey } from "./clientMetadata";
 import type { LocalizationController } from "./useLocalization";
 
 export interface ClientExtensionsBlockProps {
@@ -12,7 +11,7 @@ export interface ClientExtensionsBlockProps {
   scan: AllAppsScanReport | null;
   privacyMode: boolean;
   actions: LocalizationController;
-  marginTop?: number;
+  codexSidebarTitleRef?: RefObject<HTMLDivElement | null>;
 }
 
 export function ClientExtensionsBlock({
@@ -20,7 +19,7 @@ export function ClientExtensionsBlock({
   scan,
   privacyMode,
   actions,
-  marginTop,
+  codexSidebarTitleRef,
 }: ClientExtensionsBlockProps) {
   const { flavor } = useFlavor();
   const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
@@ -48,14 +47,6 @@ export function ClientExtensionsBlock({
   const isClaude = client === "claude";
   const isAg = client === "antigravity";
 
-  const rawNotes = isCodex
-    ? (scan?.codex.notes ?? [])
-    : isClaude
-      ? (scan?.claude.notes ?? [])
-      : (scan?.antigravity.notes ?? []);
-  const portableHintActive = needsPortableCopy(client, scan);
-  const notes = portableHintActive ? rawNotes.filter((n) => !isRedundantMsixNote(n)) : rawNotes;
-
   const hasCodexSidebar = Boolean(
     isCodex &&
       !isCommunityFlavor &&
@@ -66,6 +57,7 @@ export function ClientExtensionsBlock({
   );
 
   const hasClaudeStatusline = Boolean(isClaude && scan?.claude.cliDetected);
+
   const hasClaudePortal = Boolean(
     isClaude &&
       !isCommunityFlavor &&
@@ -83,51 +75,51 @@ export function ClientExtensionsBlock({
       scan.antigravity.asarPath,
   );
 
-  const hasContent = hasCodexSidebar || hasClaudeStatusline || hasClaudePortal || hasAgPortal || notes.length > 0;
-  if (!hasContent) return null;
+  if (!hasCodexSidebar && !hasClaudeStatusline && !hasClaudePortal && !hasAgPortal) {
+    return null;
+  }
 
   return (
-    <div className="stack-sm" style={marginTop ? { marginTop } : undefined}>
+    <div className="stack-xs">
       {hasCodexSidebar && scan?.codex.asarPath && (
         <CodexAccountSidebarSetup
           key={scan.codex.asarPath}
           asarPath={scan.codex.asarPath}
           privacyMode={privacyMode}
           actions={actions}
+          titleRef={codexSidebarTitleRef}
         />
       )}
 
       {hasClaudeStatusline && (
-        <div className="extension-row" role="group" aria-label="Claude Code 原生状态栏">
+        <div className="extension-row" role="group" aria-label="Claude Code 状态栏">
           <div>
-            <div className="extension-title">Claude Code 原生状态栏（statusLine）</div>
-            <div className="brand-sub">在终端显示实时状态，不修改原有配置，并自动遵循隐私模式</div>
+            <div className="extension-title">Claude Code 状态栏</div>
+            <div className="inline-tip">在终端底部显示当前线路状态</div>
           </div>
           <div className="card-actions mt-0">
             <BusyButton busyKey="claude:StatusLine" className="btn btn-sm" onAction={handleApplyClaudeCodeStatusline}>
               启用原生状态栏
             </BusyButton>
-            <BusyButton busyKey="claude:StatusLine" className="btn btn-ghost btn-sm" onAction={handleRemoveClaudeCodeStatusline}>
-              移除原生状态栏
+            <BusyButton busyKey="claude:StatusLine" className="btn btn-text" onAction={handleRemoveClaudeCodeStatusline}>
+              移除
             </BusyButton>
           </div>
         </div>
       )}
 
       {hasClaudePortal && scan?.claude.appAsarPath && (
-        <div className="extension-row extension-accent" role="group" aria-label="Claude Desktop 进程内入口">
+        <div className="extension-row extension-accent" role="group" aria-label="Claude 桌面端进程内入口">
           {confirmClaudePortal ? (
             <div className="stack-xs full-width">
               <p className="m-0">
                 {confirmClaudePortal === "install"
-                  ? "确认安装 Claude Desktop 进程内入口（系统托盘、应用菜单、3P 底栏与同窗口 1P/3P 切线）？"
-                  : "确认移除 Claude Desktop 进程内入口？"}
+                  ? "确认安装 Claude 桌面端应用内托盘与切线入口？"
+                  : "确认移除 Claude 桌面端应用内入口？"}
                 <br />
                 <span className="mono">{privacyMode ? "安装路径已隐藏" : scan.claude.installRoot}</span>
               </p>
-              <p className="brand-sub m-0">
-                请先退出 Claude Desktop。操作会自动同步 Claude.exe 完整性哈希并保留版本绑定备份。
-              </p>
+              <p className="inline-tip m-0">操作前请先退出 Claude 桌面端。</p>
               <div className="card-actions mt-xxs">
                 <BusyButton
                   busyKey="claude:InProcessPortal"
@@ -147,21 +139,23 @@ export function ClientExtensionsBlock({
                 >
                   {confirmClaudePortal === "install" ? "确认安装" : "确认移除"}
                 </BusyButton>
-                <button type="button" className="btn btn-sm" onClick={() => setConfirmClaudePortal(null)}>取消</button>
+                <button type="button" className="btn btn-sm" onClick={() => setConfirmClaudePortal(null)}>
+                  取消
+                </button>
               </div>
             </div>
           ) : (
             <>
               <div>
-                <div className="extension-title">Claude Desktop 进程内托盘与底栏</div>
-                <div className="brand-sub">支持在窗口内切换官方与第三方线路，提供系统托盘菜单与余额查看入口</div>
+                <div className="extension-title">Claude 桌面端进程内托盘与底栏</div>
+                <div className="inline-tip">在应用内查看余额与切换线路</div>
               </div>
               <div className="card-actions mt-0">
                 <button type="button" className="btn btn-sm" onClick={() => setConfirmClaudePortal("install")}>
                   安装进程内托盘与底栏
                 </button>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmClaudePortal("remove")}>
-                  移除进程内入口
+                <button type="button" className="btn btn-text" onClick={() => setConfirmClaudePortal("remove")}>
+                  移除
                 </button>
               </div>
             </>
@@ -175,14 +169,12 @@ export function ClientExtensionsBlock({
             <div className="stack-xs full-width">
               <p className="m-0">
                 {confirmAgPortal === "install"
-                  ? "确认安装 Antigravity 应用内固定底栏与线路切换功能（仅修改资源包，不改动 Antigravity.exe）？"
-                  : "确认移除 Antigravity 应用内固定底栏？"}
+                  ? "确认安装 Antigravity 应用内底栏与切线入口？"
+                  : "确认移除 Antigravity 应用内底栏？"}
                 <br />
                 <span className="mono">{privacyMode ? "安装路径已隐藏" : scan.antigravity.installRoot}</span>
               </p>
-              <p className="brand-sub m-0">
-                请先退出 Antigravity Desktop。移除时若存在汉化将自动保留汉化，否则字节级还原原包。
-              </p>
+              <p className="inline-tip m-0">操作前请先退出 Antigravity。</p>
               <div className="card-actions mt-xxs">
                 <BusyButton
                   busyKey="antigravity:InProcessPortal"
@@ -202,33 +194,29 @@ export function ClientExtensionsBlock({
                 >
                   {confirmAgPortal === "install" ? "确认安装" : "确认移除"}
                 </BusyButton>
-                <button type="button" className="btn btn-sm" onClick={() => setConfirmAgPortal(null)}>取消</button>
+                <button type="button" className="btn btn-sm" onClick={() => setConfirmAgPortal(null)}>
+                  取消
+                </button>
               </div>
             </div>
           ) : (
             <>
               <div>
-                <div className="extension-title">Antigravity 进程内固定底栏与原生网关</div>
-                <div className="brand-sub">在应用底部添加快捷开关与线路切换入口，不修改主程序文件</div>
+                <div className="extension-title">Antigravity 应用内底栏与切线入口</div>
+                <div className="inline-tip">在窗口底部添加快捷开关与线路切换</div>
               </div>
               <div className="card-actions mt-0">
                 <button type="button" className="btn btn-sm" onClick={() => setConfirmAgPortal("install")}>
                   安装进程内底栏与网关
                 </button>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmAgPortal("remove")}>
-                  移除进程内底栏
+                <button type="button" className="btn btn-text" onClick={() => setConfirmAgPortal("remove")}>
+                  移除
                 </button>
               </div>
             </>
           )}
         </div>
       )}
-
-      {notes.map((n, i) => (
-        <div className="note-box mt-0" key={i}>
-          {maskSensitive(n, privacyMode)}
-        </div>
-      ))}
     </div>
   );
 }

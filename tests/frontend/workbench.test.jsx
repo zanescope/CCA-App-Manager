@@ -6,6 +6,7 @@ import { FlavorProvider } from "../../src/app/FlavorContext";
 import { WorkbenchHeader } from "../../src/app/WorkbenchHeader";
 import { OperationProgressBar } from "../../src/app/OperationProgressBar";
 import { LocalizationPage, PackUpdaterCard } from "../../src/features/localization/LocalizationPage";
+import { ClientPathInspector } from "../../src/features/localization/ClientPathInspector";
 import { useLocalization } from "../../src/features/localization/useLocalization";
 import { ClientPortalPage } from "../../src/features/connections/ClientPortalPage";
 import * as ipc from "../../src/shared/ipc";
@@ -197,7 +198,7 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   }
 
   // 1. Community build: zero-implant hides BOTH Claude & Antigravity in-process portal controls,
-  // while still exposing official Claude Code statusLine & Windows Store portable clone!
+  // exposes official Claude Code statusLine, and keeps MSIX portable cloning transparent behind 一键汉化!
   ipc.getBuildFlavor.mockResolvedValue({
     flavorId: "community",
     clientPortal: { clients: { codex: true, claude: true, antigravity: true } },
@@ -205,14 +206,9 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   await act(async () => root.render(
     <FlavorProvider key="comm-store"><BusyProvider><Harness claudeKind="msix-store" /></BusyProvider></FlavorProvider>,
   ));
-  expect(container.textContent).toContain("创建便携副本");
   expect(container.textContent).toContain("启用原生状态栏");
   expect(container.textContent).not.toContain("安装进程内托盘与底栏");
   expect(container.textContent).not.toContain("安装进程内底栏与网关");
-
-  const cloneBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "创建便携副本");
-  await act(async () => cloneBtn.click());
-  expect(cloneClaude).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable");
 
   // Direct one-click localize on Windows Store (MSIX) Claude clones into writable portable copy & localizes in one step
   ipc.prepareClaudePortableCopy.mockResolvedValue({
@@ -240,6 +236,42 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   expect(ipc.prepareClaudePortableCopy).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable");
   expect(ipc.localizeClaude).toHaveBeenCalledWith("C:/Users/secret-user/.claude/portable-app/app/resources/ion-dist.asar");
   expect(refreshAll).toHaveBeenCalledWith(true);
+
+  // Manual portable copy creation & path inspection live in ClientPathInspector (高级工具)
+  function PathInspectorHarness() {
+    const scan = {
+      os: "windows",
+      codex: { detected: false, notes: [] },
+      claude: {
+        detected: true,
+        installKind: "msix-store",
+        installRoot: "C:/Users/secret-user/ClaudePortable",
+        appAsarPath: "C:/Users/secret-user/ClaudePortable/resources/app.asar",
+        frontendAsarPath: "C:/Users/secret-user/ClaudePortable/resources/ion-dist.asar",
+        hasBackup: false,
+        cliDetected: true,
+        notes: [],
+      },
+      antigravity: { detected: false, notes: [] },
+    };
+    const actions = useLocalization({ onStatus, refreshAll });
+    return (
+      <ClientPathInspector
+        scan={scan}
+        privacyMode={true}
+        actions={actions}
+        onClaudePortableClone={cloneClaude}
+      />
+    );
+  }
+  await act(async () => root.render(
+    <FlavorProvider key="path-inspector"><BusyProvider><PathInspectorHarness /></BusyProvider></FlavorProvider>,
+  ));
+  expect(container.textContent).not.toContain("secret-user");
+  const cloneBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "创建便携副本");
+  expect(cloneBtn).toBeDefined();
+  await act(async () => cloneBtn.click());
+  expect(cloneClaude).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable");
 
   // Also verify Codex Windows Store (MSIX) exposes direct 一键汉化 and refreshes even if localize fails after clone
   const codexOnStatus = vi.fn();
@@ -330,7 +362,7 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   });
   const clInit = [...container.querySelectorAll("button")].find((b) => b.textContent === "安装进程内托盘与底栏");
   await act(async () => clInit.click());
-  const clGroup = container.querySelector('[aria-label="Claude Desktop 进程内入口"]');
+  const clGroup = container.querySelector('[aria-label="Claude 桌面端进程内入口"]');
   expect(clGroup.textContent).toContain("安装路径已隐藏");
   expect(clGroup.textContent).not.toContain("secret-user");
   const clConfirm = [...clGroup.querySelectorAll("button")].find((b) => b.textContent === "确认安装");
@@ -388,10 +420,11 @@ test("ClientPortalPage offers zero-Node native MCP local deployment for Codex si
     </BusyProvider>,
   ));
   const select = container.querySelector("#portal-presentation");
-  await act(async () => {
-    select.value = "sidebar";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+  await act(async () => select.click());
+  const sidebarOption = [...select.closest(".custom-select").querySelectorAll('[role="option"]')].find(
+    (o) => o.dataset.value === "sidebar",
+  );
+  await act(async () => sidebarOption.click());
   const deployBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "本机免 Node 部署原生 MCP 侧栏");
   expect(deployBtn).toBeDefined();
   await act(async () => deployBtn.click());
@@ -451,9 +484,9 @@ test("PackUpdaterCard keeps remote i18n pack updates strictly user-initiated and
   expect(checkBtn).toBeDefined();
   await act(async () => checkBtn.click());
   expect(ipc.getActivePackSummaries).toHaveBeenCalledTimes(1);
-  expect(container.textContent).toContain("内置离线基线");
+  expect(container.textContent).toContain("内置词库");
 
-  const maskedSection = container.querySelector('[aria-label="词库版本与 SHA-256 远程热更新"]');
+  const maskedSection = container.querySelector('[aria-label="词库版本与远程更新"]');
   expect(maskedSection.querySelector('input[type="url"]').value).toBe("https://***");
   expect(maskedSection.querySelector('input[type="url"]').disabled).toBe(true);
 
@@ -466,7 +499,7 @@ test("PackUpdaterCard keeps remote i18n pack updates strictly user-initiated and
     </BusyProvider>,
   ));
 
-  const packSection = container.querySelector('[aria-label="词库版本与 SHA-256 远程热更新"]');
+  const packSection = container.querySelector('[aria-label="词库版本与远程更新"]');
   const urlInput = packSection.querySelector('input[type="url"]');
   const shaInput = packSection.querySelector('input[type="text"]');
   const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
@@ -488,8 +521,7 @@ test("PackUpdaterCard keeps remote i18n pack updates strictly user-initiated and
   expect(container.textContent).not.toContain("远程已校验覆盖");
 });
 
-test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor topbar), and toggles theme", async () => {
-  window.localStorage.removeItem("cca.ui.layout");
+test("App renders floating monochrome dock without sidebar in default light mode, switches cleanly across 3-step home / clean / advanced tools, uses zero native selects, and toggles dark theme", async () => {
   window.localStorage.removeItem("cca.ui.theme");
   const { default: App } = await import("../../src/app/App");
   ipc.isTauriRuntime.mockReturnValue(true);
@@ -499,8 +531,8 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
-    codex: { detected: true, installKind: "msix-store", portableRecommended: true, installRoot: "C:/WindowsApps/Codex", asarPath: "C:/WindowsApps/Codex/app.asar", cliDetected: true, hasBackup: false, notes: ["检测到微软商店 (MSIX) 版 Codex：WindowsApps 受系统保护，建议采用副本模式解包至用户目录再汉化。"] },
-    claude: { detected: true, installKind: "msix-store", installRoot: "C:/WindowsApps/Claude", appAsarPath: "C:/WindowsApps/Claude/app.asar", cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: ["检测到 MSIX / AppX 布局的 Claude Desktop，WindowsApps 受系统 ACL 保护，建议点击「创建便携副本」后再汉化或安装进程内入口。"] },
+    codex: { detected: true, installKind: "msix-store", portableRecommended: true, installRoot: "C:/WindowsApps/Codex", asarPath: "C:/WindowsApps/Codex/app.asar", cliDetected: true, hasBackup: false, notes: [] },
+    claude: { detected: true, installKind: "msix-store", installRoot: "C:/WindowsApps/Claude", appAsarPath: "C:/WindowsApps/Claude/app.asar", cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
     antigravity: { detected: true, installKind: "windows-user", installRoot: "C:/Users/demo/Antigravity", asarPath: "C:/Users/demo/Antigravity/app.asar", cacheDirsFound: 2, hasBackup: true, notes: [] },
   });
   ipc.listManagedInstallations.mockResolvedValue([]);
@@ -516,134 +548,95 @@ test("App defaults to Scheme B (sidebar), switches cleanly to Scheme V (vendor t
 
   try {
     await act(async () => root.render(<BusyProvider><App /></BusyProvider>));
-    const shell = container.querySelector(".app-shell");
-    expect(shell.dataset.layout).toBe("sidebar");
-    expect(container.querySelector(".sidebar")).toBeTruthy();
-    expect(container.querySelector(".client-switcher-grid")).toBeTruthy();
+    // Floating top dock layout (no left sidebar), default light mode (warm paper), zero native <select>
+    expect(container.querySelector(".sidebar")).toBeNull();
+    expect(container.querySelector(".floating-dock")).toBeTruthy();
+    expect(container.querySelector("select")).toBeNull();
+    expect(container.querySelector('[aria-label="切换为顶栏布局"]')).toBeNull();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
     expect(container.querySelector("footer")).toBeNull();
 
-    // Community sidebar brand header stays clean (no badge/truncated subtitle clutter)
-    expect(container.querySelector(".sidebar .license-pill")).toBeNull();
-    expect(container.querySelector(".sidebar .brand-sub")).toBeNull();
-    expect(container.querySelector(".sidebar .brand-block")?.getAttribute("title")).toContain("AGPL-3.0-only");
-    // Zero-count audit badge is hidden
-    expect(container.querySelector(".sidebar .nav-badge")).toBeNull();
+    // Community header stays clean
+    expect(container.querySelector(".floating-dock .license-pill")).toBeNull();
+    expect(container.querySelector(".floating-dock .brand-sub")).toBeNull();
+    expect(container.querySelector(".floating-dock .brand-block")?.getAttribute("title")).toContain("AGPL-3.0-only");
+    expect(container.querySelector(".floating-dock .nav-badge")).toBeNull();
 
-    // Codex MSIX shows exactly ONE orange callout and deduplicates the redundant grey note-box
-    expect(container.querySelectorAll(".hint-callout")).toHaveLength(1);
+    // Zero AI-slop callouts or note-box elements
+    expect(container.querySelectorAll(".hint-callout")).toHaveLength(0);
     expect(container.querySelectorAll(".note-box")).toHaveLength(0);
-    // Expanding path drawer keeps MSIX hint visible, and switching client collapses path drawer
-    const pathToggle = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("路径与 ASAR"));
-    await act(async () => pathToggle.click());
-    expect(container.querySelector(".path-drawer")).toBeTruthy();
-    expect(container.querySelectorAll(".hint-callout")).toHaveLength(1);
-    const claudeCard = container.querySelector('[data-client-switch="claude"]');
-    await act(async () => claudeCard.click());
-    expect(container.querySelector(".path-drawer")).toBeNull();
-    // Claude MSIX also shows the exact same single orange callout with zero duplicate note-box
-    expect(container.querySelectorAll(".hint-callout")).toHaveLength(1);
-    expect(container.querySelectorAll(".note-box")).toHaveLength(0);
-    expect(container.querySelector(".hint-callout").textContent).not.toContain("进程内入口");
 
-    // Unified "应用管理" merges localization + install/update/deep-clean into 4 crisp sidebar tabs
-    expect(container.querySelector('[aria-label="词库版本与 SHA-256 远程热更新"]')).toBeNull();
-    expect(container.querySelector(".tabs").children).toHaveLength(4);
+    // 3-step homepage with top recessed Claude / Codex / Antigravity well + localized Claude 桌面端 label
+    expect(container.querySelector(".client-well")).toBeTruthy();
+    expect(container.querySelector('[aria-label="第 1 步：安装客户端"]')).toBeTruthy();
+    expect(container.querySelector('[aria-label="第 2 步：界面汉化"]')).toBeTruthy();
+    expect(container.querySelector('[aria-label="第 3 步：配置接口"]')).toBeTruthy();
+    expect(container.textContent).toContain("Claude 桌面端");
+    expect(container.textContent).not.toContain("Claude Desktop");
+    expect(container.textContent).not.toContain("品牌标题策略");
 
-    // Per-client 3-segment sub-tabs (汉化与扩展 / 安装与更新 / 清痕与卸载) work without duplicate controls
-    const installSubTab = container.querySelector('[data-app-subtab="install"]');
-    expect(installSubTab).toBeTruthy();
-    await act(async () => installSubTab.click());
-    expect(container.textContent).toContain("检查更新并拉取列表");
-    expect(container.textContent).not.toContain("切换下载源");
+    // Custom LampAPI Select works on Step 3 连接方式 (no native <select>)
+    const modeTrigger = container.querySelector("#connection-mode");
+    expect(modeTrigger.getAttribute("role")).toBe("combobox");
+    await act(async () => modeTrigger.click());
+    const providerOpt = [...modeTrigger.closest(".custom-select").querySelectorAll('[role="option"]')].find(
+      (o) => o.dataset.value === "provider",
+    );
+    expect(providerOpt).toBeTruthy();
+    await act(async () => providerOpt.click());
+    expect(modeTrigger.dataset.value).toBe("provider");
 
-    const cleanSubTab = container.querySelector('[data-app-subtab="clean"]');
-    expect(cleanSubTab).toBeTruthy();
-    await act(async () => cleanSubTab.click());
-    expect(container.textContent).toContain("扫描并预览清理清单");
-    expect(container.querySelector('[aria-label="选择要清理的客户端"]')).toBeNull();
+    // Switching to Antigravity shows in-app login guidance (no fake connections form)
+    const agTab = container.querySelector('[data-client-switch="antigravity"]');
+    await act(async () => agTab.click());
+    expect(container.textContent).toContain("在应用内管理");
+    expect(container.querySelector("#connection-mode")).toBeNull();
 
-    const overviewSubTab = container.querySelector('[data-app-subtab="overview"]');
-    await act(async () => overviewSubTab.click());
+    // Floating dock navigation holds 开始使用 + 清理与卸载 + 高级工具
+    expect(container.querySelector(".tabs").children).toHaveLength(3);
+    const cleanNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("清理与卸载"));
+    await act(async () => cleanNav.click());
+    expect(container.textContent).toContain("只清缓存，保留聊天记录");
+    expect(container.textContent).toContain("彻底卸载");
 
-    const verifyTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("模型核验"));
-    await act(async () => verifyTabBtn.click());
-    expect(container.textContent).toContain("L0 接口连通性与模型列表核验");
-    expect(container.textContent).not.toContain("本地操作审计日志");
+    // Advanced tools houses verify / catalog / packs+paths / audit+privacy with zero native <select>
+    const advNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("高级工具"));
+    expect(advNav).toBeTruthy();
+    await act(async () => advNav.click());
+    expect(container.textContent).toContain("模型核验");
+    expect(container.querySelector("select")).toBeNull();
 
-    const auditTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("日志与词库"));
-    await act(async () => auditTabBtn.click());
-    expect(container.textContent).toContain("本地操作审计日志");
-    expect(container.textContent).toContain("离线词库与 SHA-256 远程热更新");
-    expect(container.textContent.indexOf("离线词库与 SHA-256 远程热更新")).toBeLessThan(container.textContent.indexOf("本地操作审计日志"));
+    const auditSeg = [...container.querySelectorAll('[aria-label="高级工具分类"] button')].find((b) => b.textContent.includes("日志与隐私"));
+    await act(async () => auditSeg.click());
+    expect(container.textContent).toContain("操作审计日志");
 
-    const localizeTabBtn = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("应用管理"));
-    await act(async () => localizeTabBtn.click());
+    const packsSeg = [...container.querySelectorAll('[aria-label="高级工具分类"] button')].find((b) => b.textContent.includes("词库与路径"));
+    await act(async () => packsSeg.click());
+    expect(container.textContent).toContain("中文词库更新");
+    expect(container.textContent).toContain("安装路径与 ASAR 详情");
 
-    // Layout, theme, and GitHub controls live in sidebar bottom (not topbar), with clear user-facing labels
-    const sidebarBottom = container.querySelector(".sidebar-bottom");
-    expect(container.querySelector('.topbar [aria-label="切换为顶栏布局"]')).toBeNull();
-    expect(container.querySelector('.topbar [aria-label="切换浅色主题"]')).toBeNull();
-    const githubBtn = sidebarBottom.querySelector('[aria-label="打开 GitHub 开源仓库"]');
+    // Floating dock utility bar: GitHub repo + Dark/Light theme toggle
+    const utilityBar = container.querySelector(".floating-utility-bar");
+    const githubBtn = utilityBar.querySelector('[aria-label="打开 GitHub 开源仓库"]');
     expect(githubBtn).toBeTruthy();
     await act(async () => githubBtn.click());
     expect(ipc.openRepositoryUrl).toHaveBeenCalledTimes(1);
 
-    // Switch to topbar layout from sidebar bottom (no internal "方案 B/V" jargon)
-    const toVendor = sidebarBottom.querySelector('[aria-label="切换为顶栏布局"]');
-    expect(toVendor).toBeTruthy();
-    expect(toVendor.getAttribute("title")).not.toMatch(/方案\s*[BV]/);
-    await act(async () => toVendor.click());
-    expect(container.querySelector(".app-shell").dataset.layout).toBe("vendor");
-    expect(window.localStorage.getItem("cca.ui.layout")).toBe("vendor");
-    expect(container.querySelector('[aria-label="三大客户端入口"]')).toBeTruthy();
-    expect(container.querySelector("footer")).toBeNull();
-
-    // Navigate across vendor tabs (Claude -> Antigravity -> Gemini Verify jump -> Audit+Packs)
-    const claudeTab = [...container.querySelectorAll(".vendor-tab")].find((b) => b.textContent === "Claude");
-    await act(async () => claudeTab.click());
-    expect(container.textContent).toContain("Claude Desktop / Code");
-    expect(container.textContent).toContain("接口与槽位切换");
-
-    const agTab = [...container.querySelectorAll(".vendor-tab")].find((b) => b.textContent === "Antigravity");
-    await act(async () => agTab.click());
-    expect(container.textContent).toContain("Antigravity Desktop");
-    expect(container.textContent).toContain("Gemini / Antigravity 协议与模型核验");
-    expect(container.textContent).not.toContain("品牌标题策略");
-    const jumpBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("前往模型核验"));
-    await act(async () => jumpBtn.click());
-    expect(container.textContent).toContain("L0 接口连通性与模型列表核验");
-    // Jumping from Antigravity switches protocol to gemini AND updates default Base URL automatically
-    const verifyInputs = [...container.querySelectorAll("input")];
-    expect(verifyInputs.some((input) => input.value === "https://generativelanguage.googleapis.com")).toBe(true);
-
-    // Topbar layout shares the same "日志与词库" page and drops duplicate status-bar link
-    expect(container.querySelector(".status-bar-link")).toBeNull();
-    const vendorAuditTab = [...container.querySelectorAll(".tool-tab")].find((b) => b.textContent.includes("日志与词库"));
-    expect(vendorAuditTab).toBeTruthy();
-    await act(async () => vendorAuditTab.click());
-    expect(container.textContent).toContain("本地操作审计日志");
-    expect(container.textContent).toContain("离线词库与 SHA-256 远程热更新");
-    expect(container.textContent.indexOf("离线词库与 SHA-256 远程热更新")).toBeLessThan(container.textContent.indexOf("本地操作审计日志"));
-
-    // Toggle theme to light and back, and switch back to sidebar layout
-    const lightBtn = container.querySelector('[aria-label="切换浅色主题"]');
-    await act(async () => lightBtn.click());
-    expect(document.documentElement.dataset.theme).toBe("light");
-
-    const toSidebar = container.querySelector('[aria-label="切换为侧栏布局"]');
-    expect(toSidebar).toBeTruthy();
-    expect(toSidebar.getAttribute("title")).not.toMatch(/方案\s*[BV]/);
-    await act(async () => toSidebar.click());
-    expect(container.querySelector(".app-shell").dataset.layout).toBe("sidebar");
-    expect(window.localStorage.getItem("cca.ui.layout")).toBe("sidebar");
+    const darkBtn = utilityBar.querySelector('[aria-label="切换深色主题"]');
+    expect(darkBtn).toBeTruthy();
+    await act(async () => darkBtn.click());
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    expect(window.localStorage.getItem("cca.ui.theme")).toBe("dark");
   } finally {
-    window.localStorage.removeItem("cca.ui.layout");
     window.localStorage.removeItem("cca.ui.theme");
-    document.documentElement.dataset.theme = "dark";
+    document.documentElement.dataset.theme = "light";
+    document.documentElement.classList.remove("dark");
   }
 });
 
-test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-ARIA + keyboard, Verification labels bind and Scheme V preserves verifier state, BusyButton renders spinner", async () => {
+test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-ARIA + keyboard, Verification labels bind to custom Select, shortcuts respect inputs, BusyButton renders spinner", async () => {
   const { default: App } = await import("../../src/app/App");
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getPrivacyMode.mockResolvedValue(false);
@@ -680,45 +673,61 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
   try {
     await act(async () => root.render(<BusyProvider><App /></BusyProvider>));
 
-    // Active sidebar tab sets aria-current="page"
-    const localizeNav = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("应用管理"));
-    expect(localizeNav.getAttribute("aria-current")).toBe("page");
+    // Active floating dock tab sets aria-current="page"
+    const startNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("开始使用"));
+    expect(startNav.getAttribute("aria-current")).toBe("page");
 
     // Navigate to Portal -> click "前往设置 Codex 原侧栏" (triggers focusCodex)
-    const portalNav = [...container.querySelectorAll(".sidebar .tab")].find((b) => b.textContent.includes("快捷入口"));
+    const portalNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("快捷入口"));
     await act(async () => portalNav.click());
     const goSetup = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("前往设置 Codex 原侧栏"));
     expect(goSetup).toBeTruthy();
     await act(async () => goSetup.click());
 
-    // After one-shot focusCodex, user MUST still be able to switch client and sub-tabs!
-    const installSubTab = container.querySelector('[data-app-subtab="install"]');
-    await act(async () => installSubTab.click());
-    expect(installSubTab.getAttribute("aria-selected")).toBe("true");
-    expect(container.querySelector('[role="tabpanel"]')).toBeTruthy();
-
+    // After one-shot focusCodex, user MUST still be able to switch clients!
     const claudeCard = container.querySelector('[data-client-switch="claude"]');
     await act(async () => claudeCard.click());
     expect(claudeCard.getAttribute("aria-selected")).toBe("true");
-    expect(container.textContent).toContain("Claude Desktop / Code");
+    expect(container.querySelector('[role="tabpanel"]')).toBeTruthy();
 
-    // Keyboard ArrowRight on client switcher moves focus to Antigravity
-    const clientTabList = container.querySelector('[aria-label="选择客户端工作区"]');
+    // Keyboard ArrowRight on client well moves from Claude -> Codex -> Antigravity
+    const clientTabList = container.querySelector('[aria-label="选择客户端"]');
+    await act(async () => {
+      clientTabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(container.querySelector('[data-client-switch="codex"]').getAttribute("aria-selected")).toBe("true");
     await act(async () => {
       clientTabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     });
     expect(container.querySelector('[data-client-switch="antigravity"]').getAttribute("aria-selected")).toBe("true");
 
-    // Switch to Vendor Topbar layout -> open Model Verification -> verify bound labels & state persistence across tab switch
-    const toVendor = container.querySelector('[aria-label="切换为顶栏布局"]');
-    await act(async () => toVendor.click());
-    const verifyTool = [...container.querySelectorAll(".tool-tab")].find((b) => b.textContent.includes("模型核验"));
-    await act(async () => verifyTool.click());
-    expect(verifyTool.getAttribute("aria-current")).toBe("page");
+    // Open 高级工具 -> 模型核验: verify bound labels to custom combobox Select & verifier state persistence across tab switch
+    const advNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("高级工具"));
+    await act(async () => advNav.click());
+    expect(advNav.getAttribute("aria-current")).toBe("page");
 
     const protocolLabel = [...container.querySelectorAll("label")].find((l) => l.textContent.trim() === "协议类型");
     expect(protocolLabel?.getAttribute("for")).toBeTruthy();
-    expect(container.querySelector(`#${CSS.escape(protocolLabel.getAttribute("for"))}`)?.tagName).toBe("SELECT");
+    const protocolTrigger = container.querySelector(`#${CSS.escape(protocolLabel.getAttribute("for"))}`);
+    expect(protocolTrigger?.getAttribute("role")).toBe("combobox");
+    // Keyboard navigation on custom Select (ArrowDown -> ArrowDown -> Enter selects Anthropic)
+    await act(async () => {
+      protocolTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(protocolTrigger.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => {
+      protocolTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      protocolTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(protocolTrigger.dataset.value).toBe("anthropic");
+    // Switch back to openai for gpt-5 model input check below
+    await act(async () => protocolTrigger.click());
+    await act(async () => {
+      const openaiOpt = [...protocolTrigger.closest(".custom-select").querySelectorAll('[role="option"]')].find(
+        (o) => o.dataset.value === "openai",
+      );
+      openaiOpt.click();
+    });
 
     const modelInput = container.querySelector('input[placeholder*="gpt-5"]');
     await act(async () => {
@@ -726,23 +735,22 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
       modelInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    // Switch away to Codex and back to Verify in Scheme V -> model input stays preserved!
-    const codexVendorTab = [...container.querySelectorAll(".vendor-tab")].find((b) => b.textContent.includes("Codex"));
-    await act(async () => codexVendorTab.click());
-    await act(async () => verifyTool.click());
+    // Switch away to 开始使用 and back to 高级工具 -> model input stays preserved!
+    await act(async () => startNav.click());
+    await act(async () => advNav.click());
     expect(container.querySelector('input[placeholder*="gpt-5"]').value).toBe("persisted-model-id");
 
-    // Desktop shortcuts: Ctrl+5 switches to Audit in Vendor layout, ignored when focused inside an input, Ctrl+Shift+P toggles privacy
+    // Desktop shortcuts: Ctrl+2 ignored while typing in input; outside input switches to 清理与卸载; Ctrl+Shift+P toggles privacy
     const activeInput = container.querySelector('input[placeholder*="gpt-5"]');
     await act(async () => {
-      activeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "5", ctrlKey: true, bubbles: true }));
+      activeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "2", ctrlKey: true, bubbles: true }));
     });
-    expect(verifyTool.getAttribute("aria-current")).toBe("page");
+    expect(advNav.getAttribute("aria-current")).toBe("page");
 
     await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "5", ctrlKey: true, bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "2", ctrlKey: true, bubbles: true }));
     });
-    expect(container.textContent).toContain("本地操作审计日志");
+    expect(container.textContent).toContain("只清缓存，保留聊天记录");
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "P", ctrlKey: true, shiftKey: true, bubbles: true }));
@@ -766,9 +774,9 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
     await act(async () => pendingTask.resolve());
     expect(btn.querySelector(".btn-spinner")).toBeNull();
   } finally {
-    window.localStorage.removeItem("cca.ui.layout");
     window.localStorage.removeItem("cca.ui.theme");
-    document.documentElement.dataset.theme = "dark";
+    document.documentElement.dataset.theme = "light";
+    document.documentElement.classList.remove("dark");
   }
 });
 

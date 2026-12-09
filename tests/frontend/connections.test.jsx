@@ -33,8 +33,23 @@ async function render(privacyMode = false) {
   await act(async () => root.render(<FlavorProvider><BusyProvider><ConnectionsPage privacyMode={privacyMode} onApplied={applied} /></BusyProvider></FlavorProvider>));
 }
 async function select(id, value) {
-  const el = byId(id);
-  await act(async () => { el.value = value; el.dispatchEvent(new Event("change", {bubbles:true})); });
+  const trigger = byId(id);
+  expect(trigger).toBeTruthy();
+  await act(async () => trigger.click());
+  const listbox = trigger.closest(".custom-select")?.querySelector('[role="listbox"]');
+  expect(listbox).toBeTruthy();
+  const option = [...listbox.querySelectorAll('[role="option"]')].find((o) => o.dataset.value === String(value));
+  expect(option).toBeTruthy();
+  await act(async () => option.click());
+}
+async function readOptions(id) {
+  const trigger = byId(id);
+  expect(trigger).toBeTruthy();
+  await act(async () => trigger.click());
+  const listbox = trigger.closest(".custom-select")?.querySelector('[role="listbox"]');
+  const opts = [...(listbox?.querySelectorAll('[role="option"]') ?? [])];
+  await act(async () => trigger.click());
+  return opts;
 }
 async function input(id, value) {
   const el = byId(id);
@@ -114,8 +129,8 @@ test("locked release offers only configured lines, including their Claude model 
   await select("connection-client", "claude-code");
   await select("connection-mode", "provider");
   expect(byId("connection-url")).toBeNull();
-  expect(byId("connection-preset").options).toHaveLength(1);
-  expect(byId("connection-preset").selectedOptions[0].textContent).toBe("测试线路");
+  expect(await readOptions("connection-preset")).toHaveLength(1);
+  expect(byId("connection-preset").textContent.trim()).toBe("测试线路");
   await input("connection-api-key", fakeKey);
   await click("预览变更");
   expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("claude-code", expect.objectContaining({
@@ -137,11 +152,11 @@ test("empty locked release and a failed policy read both permit official with an
   ipc.getConnectionStatus.mockResolvedValue({slot:null,hasSavedProvider:false,recoveryPending:false});
   await render();
   expect(container.textContent).toContain("当前槽位尚未识别");
-  expect(byId("connection-mode").options).toHaveLength(1);
+  expect(await readOptions("connection-mode")).toHaveLength(1);
   expect(button("预览变更").disabled).toBe(false);
   expect(container.innerHTML).not.toContain(fakeKey);
   await click("重新读取线路");
-  expect(byId("connection-mode").options).toHaveLength(1);
+  expect(await readOptions("connection-mode")).toHaveLength(1);
   await select("connection-client","claude-desktop");
   await click("预览变更");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-desktop",{kind:"official"});
@@ -161,7 +176,7 @@ test("restarts discover a pending switch, retain a safe actionable recovery erro
   expect(ipc.recoverConnectionSwitch.mock.calls).toEqual([["codex"],["codex"]]);
   expect(applied).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("恢复完成");
-  expect(byId("connection-mode").value).toBe("official");
+  expect(byId("connection-mode").dataset.value).toBe("official");
   expect(container.querySelector('[role="alert"]')).toBeNull();
 });
 
