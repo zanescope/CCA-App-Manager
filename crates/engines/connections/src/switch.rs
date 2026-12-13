@@ -113,12 +113,22 @@ impl ConnectionEngine<'_> {
             return Ok(unsettled());
         }
         let active = scope.active()?;
-        let slot = if active.provider.is_some()
-            || profiles::validate_official(client, &scope.read_profiles()?).is_ok()
-        {
+        let slot = if active.provider.is_some() {
             Some(active.slot)
         } else {
-            None
+            let current = scope.read_profiles()?;
+            let applied_entry = scope.read_desktop_applied_entry(&current)?;
+            if profiles::validate_official_with_entry(
+                client,
+                &current,
+                applied_entry.as_deref().map(Vec::as_slice),
+            )
+            .is_ok()
+            {
+                Some(active.slot)
+            } else {
+                None
+            }
         };
         if scope.has_pending()? {
             return Ok(unsettled());
@@ -252,7 +262,12 @@ impl ConnectionEngine<'_> {
         let current = scope.read_profiles()?;
         let saved = if active.slot == Slot::Official && matches!(selection, Selection::Official(_))
         {
-            profiles::validate_official(scope.client, &current)?;
+            let applied_entry = scope.read_desktop_applied_entry(&current)?;
+            profiles::validate_official_with_entry(
+                scope.client,
+                &current,
+                applied_entry.as_deref().map(Vec::as_slice),
+            )?;
             None
         } else {
             active
@@ -290,8 +305,17 @@ impl ConnectionEngine<'_> {
         let prior_key = prior_slot.as_ref().map(|slot| slot.key.as_str());
         let official = if active.slot == Slot::Provider {
             let previous = saved.as_ref().ok_or(Error::Invalid)?;
+            let official_entry = scope.read_desktop_applied_entry(&previous.official)?;
+            let official_entry = official_entry.as_deref().map(Vec::as_slice);
             if let Some((_, Some(intent))) = &interrupted {
-                self.restore_interrupted_profile(scope, &current, previous, prior_key, intent)?
+                self.restore_interrupted_profile(
+                    scope,
+                    &current,
+                    previous,
+                    prior_key,
+                    intent,
+                    official_entry,
+                )?
             } else {
                 profiles::restore(
                     scope.client,
@@ -300,6 +324,7 @@ impl ConnectionEngine<'_> {
                     &previous.applied,
                     Some(&previous.key),
                     previous.last_provider_gateway.as_deref(),
+                    official_entry,
                 )?
             }
         } else {
@@ -337,6 +362,7 @@ impl ConnectionEngine<'_> {
             } else {
                 dormant_gateway.take()
             };
+            let official_entry = scope.read_desktop_applied_entry(&official)?;
             let files = profiles::provider_with_dormant_gateway(
                 scope.client,
                 &official,
@@ -346,6 +372,7 @@ impl ConnectionEngine<'_> {
                     .as_ref()
                     .map(|previous| (&previous.applied, previous.key.as_str())),
                 dormant.as_ref(),
+                official_entry.as_deref().map(Vec::as_slice),
             )?;
             next = Some(Saved {
                 profile: profile.clone(),

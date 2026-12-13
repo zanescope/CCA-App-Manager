@@ -1673,7 +1673,7 @@ fn antigravity_unverified_upgrade_accept_and_structural_standalone_localize_pres
         builder
             .add_text(
                 "package.json",
-                &format!(
+                format!(
                     r#"{{"name":"antigravity","productName":"Antigravity","version":"{version}","main":"dist/main.js"}}"#
                 ),
             )
@@ -1701,7 +1701,7 @@ fn antigravity_unverified_upgrade_accept_and_structural_standalone_localize_pres
                 };
                 "#,
             )
-            .add_text("dist/preload.js", &format!("// antigravity {version}\n"))
+            .add_text("dist/preload.js", format!("// antigravity {version}\n"))
             .add_text("dist/catcherPreload.js", "// catcher\n")
             .add_text("dist/mcpAppViews.js", "// mcp\n")
             .add_text("dist/desktopHost/main.js", "// host\n");

@@ -42,22 +42,42 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
     : null;
 
   return (
-    <div className="stack-md">
-      <section className="card">
-        <div className="card-header">
+    <section className="card card-compact verify-unified-card">
+      <div className="verify-section">
+        <div className="verify-section-head">
           <h2 className="card-title">接口连通性与模型列表核验</h2>
+          <div className="verify-head-controls">
+            <label className="checkbox-row verify-inline-check" title="允许跟随同源 HTTPS 重定向">
+              <input
+                type="checkbox"
+                checked={verification.allowSameOriginRedirects}
+                disabled={checking || deepBusy}
+                onChange={(event) => verification.setAllowSameOriginRedirects(event.target.checked)}
+              />
+              <span>允许同源重定向</span>
+            </label>
+            <BusyButton
+              busyKey="VerifyModels"
+              className="btn btn-primary btn-sm"
+              disabled={checking || deepBusy || !apiKey.trim()}
+              onAction={() => handleVerifyModels()}
+            >
+              {checking ? "正在检查…" : "开始核验"}
+            </BusyButton>
+          </div>
         </div>
 
         {privacyMode && (
-          <p className="inline-tip mb-sm">关闭隐私遮罩后可编辑接口地址。</p>
+          <p className="inline-tip mb-xs">关闭隐私遮罩后可编辑接口地址。</p>
         )}
 
-        <div className="form-grid">
+        <div className="verify-endpoint-grid">
           <div className="field">
             <label htmlFor={`${uid}-protocol`}>协议类型</label>
             <Select
               id={`${uid}-protocol`}
               ariaLabel="协议类型"
+              size="sm"
               disabled={deepBusy}
               value={protocol}
               options={[
@@ -72,48 +92,29 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
             <label htmlFor={`${uid}-base-url`}>接口地址（Base URL）</label>
             <input
               id={`${uid}-base-url`}
+              className="verify-input-sm"
               value={privacyMode ? "https://***" : baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               disabled={privacyMode || deepBusy}
               placeholder={DEFAULT_VERIFICATION_URLS[protocol]}
             />
           </div>
-        </div>
-
-        <div className="field mb-sm">
-          <label htmlFor={`${uid}-api-key`}>API Key</label>
-          <input
-            id={`${uid}-api-key`}
-            type="password"
-            disabled={deepBusy}
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder="sk-..."
-          />
-        </div>
-
-        <div className="row-between">
-          <label className="checkbox-row">
+          <div className="field">
+            <label htmlFor={`${uid}-api-key`}>API Key</label>
             <input
-              type="checkbox"
-              checked={verification.allowSameOriginRedirects}
-              disabled={checking || deepBusy}
-              onChange={(event) => verification.setAllowSameOriginRedirects(event.target.checked)}
+              id={`${uid}-api-key`}
+              className="verify-input-sm"
+              type="password"
+              disabled={deepBusy}
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder="sk-..."
             />
-            <span>允许跟随同源 HTTPS 重定向</span>
-          </label>
-          <BusyButton
-            busyKey="VerifyModels"
-            className="btn btn-primary"
-            disabled={checking || deepBusy || !apiKey.trim()}
-            onAction={() => handleVerifyModels()}
-          >
-            {checking ? "正在检查…" : "开始核验"}
-          </BusyButton>
+          </div>
         </div>
 
         {verifyReport && displayedReport && (
-          <div className="banner mt-md stack-xs" data-level={EVIDENCE_LEVEL[verifyReport.authEvidence]}>
+          <div className="banner mt-sm stack-xs" data-level={EVIDENCE_LEVEL[verifyReport.authEvidence]}>
             <strong>{displayedReport.message}</strong>
             <div className="asar-kpi-grid">
               <div className="kpi-cell">
@@ -164,9 +165,12 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
             </div>
           </div>
         )}
-      </section>
+      </div>
+
+      <div className="verify-divider" role="separator" />
 
       <DeepVerificationPanel
+        embedded
         protocol={protocol === "openai" ? "open-ai" : protocol}
         baseUrl={baseUrl}
         apiKey={apiKey}
@@ -177,6 +181,6 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
         onApplied={onAuditUpdated}
         suggestedModel={suggestedModel}
       />
-    </div>
+    </section>
   );
 }

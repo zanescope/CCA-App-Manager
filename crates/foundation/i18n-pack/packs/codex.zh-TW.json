@@ -64,7 +64,7 @@
     {"key":"ui.refreshing_session","source":"Refreshing session…","target":"正在重新整理工作階段…","scope":"ui","staticJs":true},
     {"key":"ui.switching_workspaces","source":"Switching workspaces…","target":"正在切換工作區…","scope":"ui","staticJs":true},
     {"key":"ui.switching_accounts","source":"Switching accounts…","target":"正在切換帳號…","scope":"ui","staticJs":true},
-    {"key":"ui.update_checks_starting","source":"Update checks are starting","target":"正在開始檢查更新","scope":"ui","staticJs":true},
+    {"key":"ui.update_checks_starting","source":"Update checks are starting","target":"正在啟動更新檢查","scope":"ui","staticJs":true},
     {"key":"dialog.trace_buffer_full_title","source":"Performance trace recording stopped","target":"效能追蹤錄製已停止","scope":"dialog","staticJs":true},
     {"key":"dialog.trace_buffer_full_detail","source":"The recording reached its capacity.","target":"錄製已達容量上限。","scope":"dialog","staticJs":true},
     {"key":"dialog.trace_upload_failed_title","source":"Performance trace submission did not finish","target":"效能追蹤提交未完成","scope":"dialog","staticJs":true},
@@ -199,7 +199,7 @@
       "longDescription": "透過廣泛探索、定向追問、來源交叉比對與證據彙整分析複雜問題。深度研究會將任務委派給專屬研究子代理，並交付附引用與視覺驗證的 DOCX 報告。",
       "category": "研究",
       "defaultPrompt": [
-        "以高推理檔位委派專屬子代理進行深度研究，並交付附引用的 DOCX 報告。",
+        "以高推理強度委派專屬子代理進行深度研究，並交付附引用的 DOCX 報告。",
         "根據最新一手來源比較這些方案，並輸出 DOCX 報告。",
         "調查此主題並核對衝突證據，整理成 DOCX 簡報。"
       ]
@@ -311,7 +311,7 @@
     "electron.traceRecording.uploadFailed.close": "關閉",
     "codex.command.toggleDebugModal": "切換除錯面板",
     "debug.sidebarRamUsageIndicator.toggle": "顯示/隱藏記憶體用量",
-    "desktop.windowsUpdate.initializing": "正在開始檢查更新",
+    "desktop.windowsUpdate.initializing": "正在啟動更新檢查",
     "codex.command.showWorkspaceTabView": "完整檢視",
     "electron.appMenu.trace.restartStartup": "重新啟動並記錄啟動效能"
   }

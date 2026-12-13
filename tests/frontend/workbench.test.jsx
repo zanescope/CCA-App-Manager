@@ -6,6 +6,7 @@ import { FlavorProvider } from "../../src/app/FlavorContext";
 import { WorkbenchHeader } from "../../src/app/WorkbenchHeader";
 import { OperationProgressBar } from "../../src/app/OperationProgressBar";
 import { LocalizationPage, PackUpdaterCard } from "../../src/features/localization/LocalizationPage";
+import { DEFAULT_REPO_I18N_PACKS_MANIFEST_URL } from "../../src/features/lifecycle/catalogSources";
 import { SidebarAppManagementPage } from "../../src/features/localization/SidebarAppManagementPage";
 import { DeepCleanSection } from "../../src/features/lifecycle/DeepCleanSection";
 import {
@@ -598,7 +599,7 @@ test("App renders floating monochrome dock without sidebar in default light mode
     os: "windows",
     arch: "x86_64",
     codex: { detected: true, installKind: "msix-store", portableRecommended: true, installRoot: "C:/WindowsApps/Codex", asarPath: "C:/WindowsApps/Codex/app.asar", cliDetected: true, hasBackup: false, notes: [] },
-    claude: { detected: true, installKind: "msix-store", installRoot: "C:/WindowsApps/Claude", appAsarPath: "C:/WindowsApps/Claude/app.asar", cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+    claude: { detected: true, installKind: "msix-store", installRoot: "C:/WindowsApps/Claude", appAsarPath: "C:/WindowsApps/Claude/app.asar", cliDetected: true, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
     antigravity: { detected: true, installKind: "windows-user", installRoot: "C:/Users/demo/Antigravity", asarPath: "C:/Users/demo/Antigravity/app.asar", cacheDirsFound: 2, hasBackup: true, notes: [] },
   });
   ipc.listManagedInstallations.mockResolvedValue([]);
@@ -642,23 +643,32 @@ test("App renders floating monochrome dock without sidebar in default light mode
     expect(container.textContent).not.toContain("Claude Desktop");
     expect(container.textContent).not.toContain("品牌标题策略");
 
+    // Claude Desktop is placed first and selected by default before Claude Code, with companion sync enabled
+    const claudeSubTabs = [...container.querySelectorAll('[aria-label="选择 Claude 客户端"] [role="tab"]')];
+    expect(claudeSubTabs.map((t) => t.textContent?.trim())).toEqual(["Claude 桌面端", "Claude Code"]);
+    expect(claudeSubTabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector("#connection-sync-companion")?.checked).toBe(true);
+
     // Step 3 defaults directly to provider API form on official slot (no redundant 官方订阅 dropdown)
     expect(container.querySelector("#connection-mode")).toBeNull();
     expect(container.querySelector("#connection-url")).toBeTruthy();
     expect(container.querySelector("#connection-api-key")).toBeTruthy();
     expect([...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "切回官方默认")).toBeUndefined();
 
-    // Switching to Antigravity shows in-app login guidance (no fake connections form)
+    // Switching to Antigravity shows native ~/.gemini/config/config.json gateway form with protocol selector
     const agTab = container.querySelector('[data-client-switch="antigravity"]');
     await act(async () => agTab.click());
-    expect(container.textContent).toContain("在应用内管理");
-    expect(container.querySelector("#connection-url")).toBeNull();
+    expect(container.querySelector("#connection-protocol")).toBeTruthy();
+    expect(container.querySelector("#connection-url")).toBeTruthy();
+    expect(container.querySelector("#connection-model")).toBeTruthy();
+    expect(container.querySelector("#connection-api-key")).toBeTruthy();
+    expect(container.querySelector("#connection-sonnetModel")).toBeNull();
 
     // Floating dock navigation holds 开始使用 + 清理与卸载 + 高级工具
     expect(container.querySelector(".tabs").children).toHaveLength(3);
     const cleanNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("清理与卸载"));
     await act(async () => cleanNav.click());
-    expect(container.textContent).toContain("只清缓存，保留聊天记录");
+    expect(container.textContent).toContain("仅清缓存");
     expect(container.textContent).toContain("彻底卸载");
 
     // Advanced tools houses verify / catalog / packs+paths / audit+privacy with zero native <select>
@@ -695,6 +705,44 @@ test("App renders floating monochrome dock without sidebar in default light mode
     document.documentElement.dataset.theme = "light";
     document.documentElement.classList.remove("dark");
   }
+});
+
+test("Claude step 3 hides the sub-client switcher and companion sync checkbox when Claude Code CLI is not installed", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getConnectionStatus.mockResolvedValue({ slot: "Official", hasSavedProvider: false, recoveryPending: false });
+  const scan = {
+    os: "windows",
+    arch: "x86_64",
+    codex: { detected: false, notes: [] },
+    claude: {
+      detected: true,
+      installKind: "msix-store",
+      installRoot: "C:/WindowsApps/Claude",
+      appAsarPath: "C:/WindowsApps/Claude/app.asar",
+      cliDetected: false,
+      hasStaleApiKeyHelper: false,
+      hasBackup: false,
+      notes: [],
+    },
+    antigravity: { detected: false, notes: [] },
+  };
+  function DesktopOnlyHarness() {
+    const actions = useLocalization({ onStatus: vi.fn(), refreshAll: vi.fn(async () => {}) });
+    return <LocalizationPage scan={scan} privacyMode={false} actions={actions} selectedClient="claude" />;
+  }
+  await act(async () =>
+    root.render(
+      <FlavorProvider key="claude-desktop-only">
+        <BusyProvider>
+          <DesktopOnlyHarness />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+  expect(container.querySelector('[aria-label="选择 Claude 客户端"]')).toBeNull();
+  expect(container.querySelector("#connection-sync-companion")).toBeNull();
+  expect(ipc.getConnectionStatus).toHaveBeenCalledWith("claude-desktop");
 });
 
 test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-ARIA + keyboard, Verification labels bind to custom Select, shortcuts respect inputs, BusyButton renders spinner", async () => {
@@ -781,7 +829,7 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
       protocolTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     });
     expect(protocolTrigger.dataset.value).toBe("anthropic");
-    // Switch back to openai for gpt-5 model input check below
+    // Switch back to openai for gpt-6 model input check below
     await act(async () => protocolTrigger.click());
     await act(async () => {
       const openaiOpt = [...protocolTrigger.closest(".custom-select").querySelectorAll('[role="option"]')].find(
@@ -790,7 +838,7 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
       openaiOpt.click();
     });
 
-    const modelInput = container.querySelector('input[placeholder*="gpt-5"]');
+    const modelInput = container.querySelector('input[placeholder*="gpt-6"]');
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(modelInput, "persisted-model-id");
       modelInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -799,10 +847,10 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
     // Switch away to 开始使用 and back to 高级工具 -> model input stays preserved!
     await act(async () => startNav.click());
     await act(async () => advNav.click());
-    expect(container.querySelector('input[placeholder*="gpt-5"]').value).toBe("persisted-model-id");
+    expect(container.querySelector('input[placeholder*="gpt-6"]').value).toBe("persisted-model-id");
 
     // Desktop shortcuts: Ctrl+2 ignored while typing in input; outside input switches to 清理与卸载; Ctrl+Shift+P toggles privacy
-    const activeInput = container.querySelector('input[placeholder*="gpt-5"]');
+    const activeInput = container.querySelector('input[placeholder*="gpt-6"]');
     await act(async () => {
       activeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "2", ctrlKey: true, bubbles: true }));
     });
@@ -811,7 +859,7 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "2", ctrlKey: true, bubbles: true }));
     });
-    expect(container.textContent).toContain("只清缓存，保留聊天记录");
+    expect(container.textContent).toContain("仅清缓存");
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "P", ctrlKey: true, shiftKey: true, bubbles: true }));
@@ -953,7 +1001,19 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     });
     expect(container.querySelector('[data-client-switch="codex"]').getAttribute("aria-selected")).toBe("true");
 
-    // Expandable Path & ASAR drawer
+    // Expandable Path & ASAR drawer + hero overflow menu (更新词库) with pure-text buttons
+    const heroActions = container.querySelector(".client-hero-actions");
+    expect(heroActions).toBeTruthy();
+    const heroTextBtns = [...heroActions.querySelectorAll("button:not(.step-more-btn)")];
+    expect(heroTextBtns.every((b) => b.querySelector("svg") === null)).toBe(true);
+    const heroMoreBtn = heroActions.querySelector('button[aria-label="更多客户端操作"]');
+    expect(heroMoreBtn).toBeTruthy();
+    await act(async () => heroMoreBtn.click());
+    const heroMenu = container.querySelector('[role="menu"][aria-label="更多客户端操作"]');
+    expect(heroMenu).toBeTruthy();
+    expect(heroMenu.textContent).toContain("更新词库");
+    await act(async () => heroMoreBtn.click());
+
     const pathToggle = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("路径与 ASAR"));
     expect(pathToggle).toBeTruthy();
     await act(async () => pathToggle.click());
@@ -973,7 +1033,7 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
       subTabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     });
     expect(container.querySelector('[data-app-subtab="clean"]').getAttribute("aria-selected")).toBe("true");
-    expect(container.textContent).toContain("只清缓存，保留聊天记录");
+    expect(container.textContent).toContain("仅清缓存");
 
     // Switch back to overview and jump to 日志与词库 via quick strip; PackUpdaterCard sits above AuditLogPanel
     await act(async () => container.querySelector('[data-app-subtab="overview"]').click());
@@ -999,7 +1059,7 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     await act(async () => verifyNav.click());
     expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("模型与协议核验");
     expect(container.querySelector("select")).toBeNull();
-    const modelInput = container.querySelector('input[placeholder*="gpt-5"]');
+    const modelInput = container.querySelector('input[placeholder*="gpt-6"]');
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(modelInput, "sidebar-persisted-model");
       modelInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1017,7 +1077,7 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", ctrlKey: true, bubbles: true }));
     });
-    expect(container.querySelector('input[placeholder*="gpt-5"]').value).toBe("sidebar-persisted-model");
+    expect(container.querySelector('input[placeholder*="gpt-6"]').value).toBe("sidebar-persisted-model");
 
     // Ctrl+1 -> 应用管理, Ctrl+Shift+P -> toggles privacy
     await act(async () => {
@@ -1725,11 +1785,47 @@ test("completed localization card shows launch button before relocalize and invo
       },
     };
     const actions = useLocalization({ onStatus, refreshAll, refreshAuditLogs });
+    const mockLifecycle = {
+      activeDownloadSource: {
+        id: "github-mirror-gh-proxy",
+        label: "国内镜像 · gh-proxy.com",
+        kind: "builtin",
+        manifestUrl: "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json",
+        expectedManifestSha256: null,
+        mirrorPrefix: "https://gh-proxy.com/",
+      },
+      allDownloadSources: [
+        {
+          id: "github-mirror-gh-proxy",
+          label: "国内镜像 · gh-proxy.com",
+          kind: "builtin",
+          manifestUrl: "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json",
+          expectedManifestSha256: null,
+          mirrorPrefix: "https://gh-proxy.com/",
+        },
+        {
+          id: "github-official",
+          label: "GitHub 直连",
+          kind: "builtin",
+          manifestUrl: "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json",
+          expectedManifestSha256: null,
+          mirrorPrefix: null,
+        },
+      ],
+      selectDownloadSource: vi.fn(),
+      busyAction: false,
+      busyByClient: {},
+      clientUpdates: null,
+      cachedUpdatesByClient: {},
+      handleCheckClientUpdates: vi.fn(),
+      handleOneClickInstallClient: vi.fn(),
+    };
     return (
       <LocalizationPage
         scan={scan}
         privacyMode={false}
         actions={actions}
+        lifecycle={mockLifecycle}
         selectedClient="antigravity"
       />
     );
@@ -1741,20 +1837,79 @@ test("completed localization card shows launch button before relocalize and invo
     </FlavorProvider>,
   ));
 
+  // 打开应用 + 切换线路 are grouped on the right of the client switcher with pure text (no icons).
+  const actionGroup = container.querySelector(".client-well-wrap .client-action-group");
+  expect(actionGroup).toBeTruthy();
+  const launchBtn = actionGroup.querySelector("button.client-launch-btn");
+  expect(launchBtn).toBeTruthy();
+  expect(launchBtn.textContent?.trim()).toBe("打开应用");
+  expect(launchBtn.querySelector("svg")).toBeNull();
+  expect(launchBtn.disabled).toBe(false);
+  const routeBtn = actionGroup.querySelector("button.client-route-btn");
+  expect(routeBtn).toBeTruthy();
+  expect(routeBtn.textContent?.trim()).toBe("切换线路");
+  expect(routeBtn.querySelector("svg")).toBeNull();
+
   const step2 = container.querySelector('[aria-label="第 2 步：汉化增强"]');
   expect(step2).toBeTruthy();
   const buttonEls = [...step2.querySelectorAll("button")];
-  expect(buttonEls.map((b) => b.textContent?.trim())).toEqual(["打开应用", "重新汉化", "一键还原"]);
+  expect(buttonEls.map((b) => b.getAttribute("aria-label") || b.textContent?.trim())).toEqual([
+    "一键还原",
+    "更多汉化操作",
+  ]);
   expect(buttonEls.every((b) => b.classList.contains("step-inline-btn"))).toBe(true);
 
-  const launchBtn = buttonEls[0];
+  // Clicking ··· exposes 重新汉化 and 更新词库 inside the overflow menu.
+  await act(async () => buttonEls[1].click());
+  const moreMenu = step2.querySelector('[role="menu"][aria-label="更多汉化操作"]');
+  expect(moreMenu).toBeTruthy();
+  const moreItems = [...moreMenu.querySelectorAll('[role="menuitem"]')];
+  expect(moreItems.map((m) => m.textContent?.trim())).toEqual(["重新汉化", "更新词库"]);
+
+  // Clicking 更新词库 opens PackUpdaterDialog pre-filled with this repo's remote URL and active route mirror.
+  ipc.getActivePackSummaries.mockResolvedValueOnce([
+    { app: "antigravity", locale: "zh-CN", packVersion: "2026.12.13", sourceKind: "builtin", entryCount: 9733 },
+  ]);
+  await act(async () => moreItems[1].click());
+  const packDialog = container.querySelector('[role="dialog"]');
+  expect(packDialog).toBeTruthy();
+  expect(packDialog.textContent).toContain("更新中文词库");
+  expect(packDialog.textContent).toContain("9733");
+  expect(packDialog.textContent).toContain("当前线路：国内镜像 · gh-proxy.com");
+  const urlInput = packDialog.querySelector('input[type="url"]');
+  expect(urlInput.value).toBe(DEFAULT_REPO_I18N_PACKS_MANIFEST_URL);
+
+  // Sync button works in 1 click without requiring a manual SHA-256 and routes through active mirrorPrefix!
+  ipc.syncRemoteI18nPacks.mockResolvedValueOnce({
+    manifestSource: `https://gh-proxy.com/${DEFAULT_REPO_I18N_PACKS_MANIFEST_URL}`,
+    publishedAt: "2026-12-13T15:00:00Z",
+    manifestSha256: "f".repeat(64),
+    updatedPacks: [
+      { app: "antigravity", locale: "zh-CN", packVersion: "0.4.1-remote", sourceKind: "verified-override", entryCount: 9750 },
+    ],
+  });
+  ipc.getActivePackSummaries.mockResolvedValueOnce([
+    { app: "antigravity", locale: "zh-CN", packVersion: "0.4.1-remote", sourceKind: "verified-override", entryCount: 9750 },
+  ]);
+  const syncDialogBtn = [...packDialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "下载并核验词库");
+  expect(syncDialogBtn.disabled).toBe(false);
+  await act(async () => syncDialogBtn.click());
+  expect(ipc.syncRemoteI18nPacks).toHaveBeenCalledWith(
+    DEFAULT_REPO_I18N_PACKS_MANIFEST_URL,
+    null,
+    "https://gh-proxy.com/",
+  );
+
+  await act(async () => [...packDialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "关闭").click());
+  expect(container.querySelector('[role="dialog"]')).toBeNull();
+
   await act(async () => launchBtn.click());
   expect(ipc.launchDesktopApp).toHaveBeenCalledWith("antigravity", installRoot);
   expect(refreshAuditLogs).toHaveBeenCalledTimes(1);
   expect(onStatus).toHaveBeenLastCalledWith("已打开 Antigravity。");
 
   // After 一键还原, backup baseline remains on disk (hasBackup: true) while localized flips to false:
-  // Step 2 MUST leave done state and show only 一键汉化 (no 打开应用 / 重新汉化 / 一键还原).
+  // Step 2 MUST leave done state and show 一键汉化 + ··· (containing 更新词库).
   function AgRestoredHarness() {
     const scan = {
       os: "windows",
@@ -1795,10 +1950,15 @@ test("completed localization card shows launch button before relocalize and invo
   expect(restoredStep2.classList.contains("step-card--done")).toBe(false);
   expect(restoredStep2.textContent).toContain("当前为原版，已保留备份");
   const restoredButtons = [...restoredStep2.querySelectorAll("button")];
-  expect(restoredButtons.map((b) => b.textContent?.trim())).toEqual([
+  expect(restoredButtons.map((b) => b.getAttribute("aria-label") || b.textContent?.trim())).toEqual([
     "一键汉化",
+    "更多汉化操作",
   ]);
   expect(restoredButtons[0].classList.contains("btn-primary")).toBe(true);
+  await act(async () => restoredButtons[1].click());
+  const restoredMenu = restoredStep2.querySelector('[role="menu"][aria-label="更多汉化操作"]');
+  expect(restoredMenu).toBeTruthy();
+  expect([...restoredMenu.querySelectorAll('[role="menuitem"]')].map((m) => m.textContent?.trim())).toEqual(["更新词库"]);
 });
 
 test("fast catalog-fetch suppresses instant flicker and only appears as a floating toast when slow", async () => {

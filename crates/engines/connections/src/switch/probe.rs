@@ -59,7 +59,7 @@ impl ConnectionEngine<'_> {
         endpoint_urls: &[&str],
     ) -> Result<PortalProbeContext> {
         use PortalProbeContext::{MissingKey, Official, Ready, Unavailable};
-        if endpoint_urls.is_empty() || client == Client::ClaudeCode {
+        if endpoint_urls.is_empty() || matches!(client, Client::ClaudeCode | Client::Antigravity) {
             return Ok(Unavailable);
         }
         let scope = Scope::new(self.shared, home, client)?;
@@ -71,7 +71,13 @@ impl ConnectionEngine<'_> {
             // In particular an untouched installation does not create lock files or
             // read the keychain. No provider credentials leave this branch.
             let mut current = scope.read_profiles()?;
-            let official = profiles::validate_official(client, &current).is_ok();
+            let applied_entry = scope.read_desktop_applied_entry(&current)?;
+            let official = profiles::validate_official_with_entry(
+                client,
+                &current,
+                applied_entry.as_deref().map(Vec::as_slice),
+            )
+            .is_ok();
             profile_text::clear(&mut current);
             return Ok(
                 if official && !scope.has_pending()? && active == scope.active()? {
@@ -106,7 +112,7 @@ impl ConnectionEngine<'_> {
                 profile_text::clear(&mut current);
                 route?
             }
-            Client::ClaudeCode => return Ok(Unavailable),
+            Client::ClaudeCode | Client::Antigravity => return Ok(Unavailable),
         };
         let Some(route) = route else {
             return Ok(Unavailable);

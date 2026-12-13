@@ -2092,10 +2092,12 @@ fn shared_config_claim_covers_generic_patch_restore_and_precommit_cancel() {
 fn codex_bundled_plugins_localize_switch_and_restore_byte_identically() {
     let base = new_test_base("codex_bundled_plugins");
     let install_root = base.join("CodexPortable");
-    let target = build_synthetic_codex_install(&install_root, "26.1201.5006.0", CODEX_SYNTHETIC_MAIN_JS);
+    let target =
+        build_synthetic_codex_install(&install_root, "26.1201.5006.0", CODEX_SYNTHETIC_MAIN_JS);
 
     let mkt_dir = install_root.join("resources/plugins/openai-bundled/.agents/plugins");
-    let browser_dir = install_root.join("resources/plugins/openai-bundled/plugins/browser/.codex-plugin");
+    let browser_dir =
+        install_root.join("resources/plugins/openai-bundled/plugins/browser/.codex-plugin");
     fs::create_dir_all(&mkt_dir).unwrap();
     fs::create_dir_all(&browser_dir).unwrap();
     let mkt_path = mkt_dir.join("marketplace.json");
@@ -2145,7 +2147,10 @@ fn codex_bundled_plugins_localize_switch_and_restore_byte_identically() {
         .execute_guarded_codex_localize(&target, &cn_opts, "tx-plugins-cn-2", &sig, &stopped)
         .unwrap();
     assert_eq!(res2.patch.replaced_count, 0);
-    assert_eq!(snap_after_cn, snapshot_dir_sha256(&install_root, false).unwrap());
+    assert_eq!(
+        snap_after_cn,
+        snapshot_dir_sha256(&install_root, false).unwrap()
+    );
 
     // Switch to zh-TW cleanly updates plugin metadata while preserving original English backup!
     let tw_opts = CodexLocalizeOptions {

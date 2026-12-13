@@ -186,6 +186,7 @@ fn run_window(case: String) {
         opus_model: None,
         haiku_model: None,
         subagent_model: None,
+        wire_protocol: None,
     };
     setup(ConnectionSelection::Provider(&profile, KEY));
     if case == "saved" {

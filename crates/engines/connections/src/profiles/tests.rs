@@ -16,6 +16,7 @@ fn profile() -> ProviderProfile {
         opus_model: Some("opus".into()),
         haiku_model: None,
         subagent_model: None,
+        wire_protocol: None,
     }
 }
 
@@ -98,7 +99,12 @@ fn claude_code_round_trip_preserves_native_model_preference() {
 
 #[test]
 fn official_noop_verifies_effective_local_routing_for_each_client() {
-    for client in [Client::Codex, Client::ClaudeCode, Client::ClaudeDesktop] {
+    for client in [
+        Client::Codex,
+        Client::ClaudeCode,
+        Client::ClaudeDesktop,
+        Client::Antigravity,
+    ] {
         let original = empty(client);
         validate_official(client, &original).unwrap();
         let active = provider(client, &original, &profile(), TOKEN).unwrap();
@@ -347,7 +353,16 @@ fn desktop_restores_last_opaque_provider_copy_to_inactive_slot_only_when_no_offi
     let mut backup = json_at(&api, claude::GATEWAY);
     backup["inferenceGatewayApiKey"] = "older-native-opaque".into();
     let bytes = serde_json::to_string(&backup).unwrap();
-    let inactive = restore(client, &api, &original, &api, Some(TOKEN), Some(&bytes)).unwrap();
+    let inactive = restore(
+        client,
+        &api,
+        &original,
+        &api,
+        Some(TOKEN),
+        Some(&bytes),
+        None,
+    )
+    .unwrap();
     assert_eq!(inactive[claude::GATEWAY].as_deref(), Some(bytes.as_bytes()));
     validate_official(client, &inactive).unwrap();
     let restarted =
@@ -446,4 +461,91 @@ fn claude_code_official_removes_stale_api_only_fields_and_preserves_live_edits()
         json_at(&result, claude::SETTINGS),
         json!({"env":{"THEME":"new"},"hooks":{"active":true},"mcpServers":{"example":{}},"permissions":{"allow":[]}})
     );
+}
+
+#[test]
+fn antigravity_roundtrip_normalizes_protocols_and_preserves_live_plugins() {
+    // 1. Fresh install (no config.json) -> OpenAI gateway (bare host normalized to /v1)
+    let before = empty(Client::Antigravity);
+    let mut p = profile();
+    p.base_url = "https://gateway.example.test/".into();
+    p.model = "claude-sonnet-4-5".into();
+    p.wire_protocol = Some("openai".into());
+    let after = provider(Client::Antigravity, &before, &p, TOKEN).unwrap();
+    let mut live_json = json_at(&after, antigravity::CONFIG);
+    assert_eq!(live_json["gateway"]["enabled"], true);
+    assert_eq!(
+        live_json["gateway"]["url"],
+        "https://gateway.example.test/v1"
+    );
+    assert_eq!(live_json["gateway"]["wireProtocol"], "openai");
+    assert_eq!(live_json["gateway"]["apiKey"], TOKEN);
+    assert_eq!(live_json["models"]["defaultModelId"], "claude-sonnet-4-5");
+    assert!(live_json["models"].get("list").is_none());
+
+    // Simulate Antigravity seeding `plugins` into config.json while running
+    live_json["plugins"] = json!({"my-plugin": {"enabled": true}});
+    let mut live = after.clone();
+    put(
+        &mut live,
+        antigravity::CONFIG,
+        &serde_json::to_vec(&live_json).unwrap(),
+    );
+    let restored = official(Client::Antigravity, &live, &before, &after).unwrap();
+    assert_eq!(
+        json_at(&restored, antigravity::CONFIG),
+        json!({"plugins": {"my-plugin": {"enabled": true}}})
+    );
+
+    // 2. GenAI protocol strips /v1beta suffix and removes stale inline models.list
+    let mut with_unmanaged = empty(Client::Antigravity);
+    put(
+        &mut with_unmanaged,
+        antigravity::CONFIG,
+        br#"{"plugins":{"p1":{"enabled":true}},"gateway":{"enabled":true,"url":"https://old.example.test","apiKey":"old"},"models":{"list":[{"modelId":"stale"}]}}"#,
+    );
+    assert!(validate_official(Client::Antigravity, &with_unmanaged).is_err());
+    let mut gp = profile();
+    gp.base_url = "https://gemini.example.test/v1beta/".into();
+    gp.model = "gemini-2.5-pro".into();
+    gp.wire_protocol = Some("genai".into());
+    let genai_after = provider(Client::Antigravity, &with_unmanaged, &gp, TOKEN).unwrap();
+    let genai_json = json_at(&genai_after, antigravity::CONFIG);
+    assert_eq!(genai_json["gateway"]["url"], "https://gemini.example.test");
+    assert_eq!(genai_json["gateway"]["wireProtocol"], "genai");
+    assert_eq!(genai_json["models"]["defaultModelId"], "gemini-2.5-pro");
+    assert!(genai_json["models"].get("list").is_none());
+    assert_eq!(genai_json["plugins"]["p1"]["enabled"], true);
+
+    // Switching back to Official removes the old unmanaged gateway cleanly while keeping plugins
+    let clean_official = official(
+        Client::Antigravity,
+        &genai_after,
+        &with_unmanaged,
+        &genai_after,
+    )
+    .unwrap();
+    assert_eq!(
+        json_at(&clean_official, antigravity::CONFIG),
+        json!({"plugins": {"p1": {"enabled": true}}})
+    );
+
+    // 3. Invalid wire protocol is rejected
+    let mut bad = profile();
+    bad.wire_protocol = Some("grpc".into());
+    assert!(provider(Client::Antigravity, &before, &bad, TOKEN).is_err());
+
+    // 4. External mutation of gateway conflicts on official restore
+    let mut tampered = after.clone();
+    let mut tampered_json = json_at(&after, antigravity::CONFIG);
+    tampered_json["gateway"]["url"] = "https://other.example.test/v1".into();
+    put(
+        &mut tampered,
+        antigravity::CONFIG,
+        &serde_json::to_vec(&tampered_json).unwrap(),
+    );
+    assert!(matches!(
+        official(Client::Antigravity, &tampered, &before, &after),
+        Err(ProfileError::Conflict(_))
+    ));
 }

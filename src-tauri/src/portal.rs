@@ -281,10 +281,15 @@ impl PortalDesktop {
             .ok_or_else(|| WorkbenchError::precondition("无法定位系统下载目录。"))?;
         let verified =
             workbench::validate_verified_installer_for_execution(dir, file_name, expected_sha256)?;
-        state.coordinator.launch_catalog_installer(
-            &clean_app_id, &verified, state.process_probe.as_ref(),
-            || system_launch_verified_installer(&verified.path, verified.extension, dir),
-        ).map_err(Into::into)
+        state
+            .coordinator
+            .launch_catalog_installer(
+                &clean_app_id,
+                &verified,
+                state.process_probe.as_ref(),
+                || system_launch_verified_installer(&verified.path, verified.extension, dir),
+            )
+            .map_err(Into::into)
     }
 }
 

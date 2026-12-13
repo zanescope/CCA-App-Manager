@@ -223,6 +223,7 @@ pub(crate) fn detect_codex_app_version_in_root(root: &Path) -> Option<String> {
     detect_local_app_version(asar_str.as_deref(), Some(&root_str))
 }
 
+#[cfg(windows)]
 fn is_in_use_appx_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("0x80073d02")
@@ -230,6 +231,7 @@ fn is_in_use_appx_error(text: &str) -> bool {
         || text.contains("正在使用它修改的资源")
 }
 
+#[cfg(windows)]
 fn classify_winget_output(exit_code: Option<i32>, combined: &str) -> WingetOutcome {
     const UPDATE_NOT_APPLICABLE: i32 = -1_978_335_189; // 0x8A15002B
     const PACKAGE_ALREADY_INSTALLED: i32 = -1_978_335_135; // 0x8A150061
@@ -264,6 +266,7 @@ fn classify_winget_output(exit_code: Option<i32>, combined: &str) -> WingetOutco
     WingetOutcome::Failed(detail)
 }
 
+#[cfg(windows)]
 fn summarize_command_error(output: &str, exit_code: Option<i32>, _hint: i32) -> String {
     let trimmed = output
         .lines()
@@ -286,6 +289,7 @@ fn summarize_command_error(output: &str, exit_code: Option<i32>, _hint: i32) -> 
 }
 
 pub struct WindowsStoreUpgradeDriver {
+    #[cfg_attr(not(windows), allow(dead_code))]
     staging_dir: PathBuf,
 }
 
@@ -295,8 +299,10 @@ impl WindowsStoreUpgradeDriver {
     }
 }
 
+#[cfg(windows)]
 struct TempMsixLinkGuard(Option<PathBuf>);
 
+#[cfg(windows)]
 impl Drop for TempMsixLinkGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
@@ -427,12 +433,16 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
             ));
         }
         crate::installer_trust::verify_windows_installer(&effective_path, "codex")?;
+        // Pre-check above already confirmed no user-facing Codex GUI is running; pass
+        // `-ForceTargetApplicationShutdown` so Windows AppXSVC (LocalSystem) can stop
+        // Codex's auto-start packaged service (`CodexSandboxService.OpenAI.Codex`) and
+        // native helpers during registration instead of aborting with 0x80073D02.
         let output = Command::new(resolve_powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Add-AppxPackage -Path $env:CCA_MSIX_PATH -ErrorAction Stop",
+                "Add-AppxPackage -Path $env:CCA_MSIX_PATH -ForceTargetApplicationShutdown -ErrorAction Stop",
             ])
             .env("CCA_MSIX_PATH", &effective_path)
             .stdin(Stdio::null())
@@ -451,7 +461,7 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
         if is_in_use_appx_error(&combined) {
             return Err(WorkbenchError::new(
                 ErrorCode::ProcessRunning,
-                "检测到目标进程正在运行（Codex.exe），请先完全退出应用后再执行更新。",
+                "Windows AppX 提示 Codex 应用资源仍被占用（0x80073D02），可能是 Codex 窗口或后台沙盒服务（CodexSandboxService）仍在运行。",
             ));
         }
         Err(WorkbenchError::precondition(format!(
@@ -533,7 +543,7 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
         if is_in_use_appx_error(&combined) {
             return Err(WorkbenchError::new(
                 ErrorCode::ProcessRunning,
-                "检测到目标进程正在运行（Codex.exe），请先完全退出应用后再执行更新。",
+                "Windows AppX/winget 提示 Codex 应用资源仍被占用（0x80073D02），可能是 Codex 窗口或后台沙盒服务（CodexSandboxService）仍在运行。",
             ));
         }
         Ok(classify_winget_output(output.status.code(), &combined))
@@ -613,15 +623,6 @@ impl OperationCoordinator {
         let product_id = validate_store_product_id(options.store_product_id.as_deref())?;
 
         let before = driver.query_installed_store_codex()?;
-        let report = check_app_processes_for_target_with_probe(
-            "codex",
-            before.as_ref().map(|pkg| pkg.install_location.as_path()),
-            None,
-            probe,
-        );
-        if let Some(blocked) = report.into_blocking_error() {
-            return Err(blocked);
-        }
         let mut locale_options = CodexLocalizeOptions::default();
         if options.auto_relocalize {
             if let Some(locale) = self
@@ -646,112 +647,6 @@ impl OperationCoordinator {
         });
         let before_pkg_version = before.as_ref().map(|pkg| pkg.package_version.clone());
 
-        let mut mirror_skipped_reason: Option<String> = None;
-        let mut chosen_method: Option<CodexStoreUpgradeMethod> = None;
-        let mut after: Option<InstalledStorePackage> = before.clone();
-
-        // Phase 1: Try verified mirror `.msix` in-place via `Add-AppxPackage`.
-        if let Some(archive_path) = options.archive_path.as_deref() {
-            phase_guard.transition(OperationPhase::Verifying)?;
-            if fs_guard::is_symlink_or_reparse(archive_path)? || !archive_path.is_file() {
-                mirror_skipped_reason =
-                    Some("本地镜像安装包不存在或路径无效，已切换微软商店通道。".into());
-            } else {
-                let _source_lock = crate::installer_trust::lock_installer(archive_path)?;
-                let sha_ok = match options.expected_sha256.as_deref() {
-                    Some(expected) if !expected.trim().is_empty() => {
-                        let actual = file_sha256_hex(archive_path)?;
-                        if actual.eq_ignore_ascii_case(expected.trim()) {
-                            true
-                        } else {
-                            return Err(WorkbenchError::new(
-                                ErrorCode::IntegrityMismatch,
-                                format!(
-                                    "镜像 MSIX 校验失败（期望 {}，实际 {}）。",
-                                    expected.trim(),
-                                    actual
-                                ),
-                            ));
-                        }
-                    }
-                    _ => true,
-                };
-                if sha_ok {
-                    match inspect_msix_manifest_identity(archive_path) {
-                        Ok(identity)
-                            if identity.name.eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME) =>
-                        {
-                            let mirror_is_stale =
-                                before_pkg_version.as_deref().is_some_and(|installed| {
-                                    matches!(
-                                        compare_dotted_versions(&identity.version, installed),
-                                        Some(Ordering::Less | Ordering::Equal)
-                                    )
-                                });
-                            if mirror_is_stale {
-                                let installed_ver = before_pkg_version.as_deref().unwrap_or("");
-                                mirror_skipped_reason = Some(format!(
-                                    "镜像源安装包内实际版本（{}）未高于当前微软商店版（{}），已自动回退微软商店通道。",
-                                    identity.version, installed_ver
-                                ));
-                            } else {
-                                phase_guard.transition(OperationPhase::Committing)?;
-                                match driver.install_msix_via_appx(archive_path) {
-                                    Ok(()) => {
-                                        after = driver.query_installed_store_codex()?;
-                                        if !after.as_ref().is_some_and(|pkg| {
-                                            pkg.name.eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME)
-                                                && matches!(
-                                                    compare_dotted_versions(
-                                                        &pkg.package_version,
-                                                        &identity.version
-                                                    ),
-                                                    Some(Ordering::Equal | Ordering::Greater)
-                                                )
-                                        }) {
-                                            return Err(WorkbenchError::precondition(
-                                            "部署命令已退出，但尚未检测到预期的 Codex 商店包版本。请重新扫描后再决定是否重试。",
-                                        ));
-                                        }
-                                        chosen_method =
-                                            Some(CodexStoreUpgradeMethod::MirrorMsixAppx);
-                                    }
-                                    Err(err)
-                                        if matches!(
-                                            err.code,
-                                            ErrorCode::ProcessRunning
-                                                | ErrorCode::SignatureFailed
-                                                | ErrorCode::IntegrityMismatch
-                                        ) =>
-                                    {
-                                        return Err(err);
-                                    }
-                                    Err(err) => {
-                                        mirror_skipped_reason = Some(format!(
-                                            "镜像 .msix 原地安装未通过（{}），已自动回退微软商店通道。",
-                                            err.message
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        Ok(other) => {
-                            mirror_skipped_reason = Some(format!(
-                                "镜像包应用标识为 {}（非 {}），已跳过并回退微软商店通道。",
-                                other.name, CODEX_STORE_PACKAGE_NAME
-                            ));
-                        }
-                        Err(err) => {
-                            mirror_skipped_reason = Some(format!(
-                                "镜像包无法按标准 MSIX 识别（{err}），已回退微软商店通道。"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Phase 2: Automatic fallback to `winget` (`msstore`, `9PLM9XGG6VKS`).
         let local_comparable = match options.catalog_version.as_deref() {
             Some(v) if v.split('.').count() == 4 => before_pkg_version.as_deref(),
             _ => before.as_ref().and_then(|p| p.app_version.as_deref()),
@@ -764,12 +659,174 @@ impl OperationCoordinator {
             (None, Some(_)) => true,
             _ => before.is_none(),
         };
+
+        let mut mirror_skipped_reason: Option<String> = None;
+        let mut chosen_method: Option<CodexStoreUpgradeMethod> = None;
+        let mut after: Option<InstalledStorePackage> = before.clone();
+
+        // Read-only pre-inspection of the staged mirror `.msix` BEFORE prompting/closing a running
+        // Codex app or launching `winget`: if the installed Store package is already equal to or
+        // newer than both the downloaded `.msix` and the catalog version, short-circuit cleanly.
+        let mut verified_newer_mirror: Option<(PathBuf, String, fs::File)> = None;
+        let mut stale_mirror_pkg_version: Option<String> = None;
+
+        if let Some(archive_path) = options.archive_path.as_deref() {
+            phase_guard.transition(OperationPhase::Verifying)?;
+            if fs_guard::is_symlink_or_reparse(archive_path)? || !archive_path.is_file() {
+                mirror_skipped_reason =
+                    Some("本地镜像安装包不存在或路径无效，已切换微软商店通道。".into());
+            } else {
+                let source_lock = crate::installer_trust::lock_installer(archive_path)?;
+                if let Some(expected) = options
+                    .expected_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let actual = file_sha256_hex(archive_path)?;
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err(WorkbenchError::new(
+                            ErrorCode::IntegrityMismatch,
+                            format!("镜像 MSIX 校验失败（期望 {}，实际 {}）。", expected, actual),
+                        ));
+                    }
+                }
+                match inspect_msix_manifest_identity(archive_path) {
+                    Ok(identity)
+                        if identity.name.eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME) =>
+                    {
+                        let mirror_is_stale =
+                            before_pkg_version.as_deref().is_some_and(|installed| {
+                                matches!(
+                                    compare_dotted_versions(&identity.version, installed),
+                                    Some(Ordering::Less | Ordering::Equal)
+                                )
+                            });
+                        if mirror_is_stale {
+                            stale_mirror_pkg_version = Some(identity.version);
+                        } else {
+                            verified_newer_mirror =
+                                Some((archive_path.to_path_buf(), identity.version, source_lock));
+                        }
+                    }
+                    Ok(other) => {
+                        mirror_skipped_reason = Some(format!(
+                            "镜像包应用标识为 {}（非 {}），已跳过并回退微软商店通道。",
+                            other.name, CODEX_STORE_PACKAGE_NAME
+                        ));
+                    }
+                    Err(err) => {
+                        mirror_skipped_reason = Some(format!(
+                            "镜像包无法按标准 MSIX 识别（{err}），已回退微软商店通道。"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let already_up_to_date_skip_store = before.is_some()
+            && verified_newer_mirror.is_none()
+            && !catalog_expects_newer
+            && (stale_mirror_pkg_version.is_some() || options.catalog_version.is_some());
+
+        if already_up_to_date_skip_store {
+            chosen_method = Some(CodexStoreUpgradeMethod::AlreadyUpToDate);
+        } else {
+            if let Some(ref stale_ver) = stale_mirror_pkg_version {
+                let installed_ver = before_pkg_version.as_deref().unwrap_or("");
+                mirror_skipped_reason = Some(format!(
+                    "镜像源安装包内实际版本（{}）未高于当前微软商店版（{}），已自动回退微软商店通道。",
+                    stale_ver, installed_ver
+                ));
+            }
+            // Only require closing a running Codex app once we have confirmed a Store upgrade
+            // (`Add-AppxPackage` or `winget`) actually needs to execute.
+            let report = check_app_processes_for_target_with_probe(
+                "codex",
+                before.as_ref().map(|pkg| pkg.install_location.as_path()),
+                None,
+                probe,
+            );
+            if let Some(blocked) = report.into_blocking_error() {
+                return Err(blocked);
+            }
+        }
+
+        // Phase 1: Try verified newer mirror `.msix` in-place via `Add-AppxPackage`.
+        if let Some((archive_path, identity_version, _source_lock)) = verified_newer_mirror {
+            phase_guard.transition(OperationPhase::Committing)?;
+            match driver.install_msix_via_appx(&archive_path) {
+                Ok(()) => {
+                    after = driver.query_installed_store_codex()?;
+                    if !after.as_ref().is_some_and(|pkg| {
+                        pkg.name.eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME)
+                            && matches!(
+                                compare_dotted_versions(&pkg.package_version, &identity_version),
+                                Some(Ordering::Equal | Ordering::Greater)
+                            )
+                    }) {
+                        return Err(WorkbenchError::precondition(
+                            "部署命令已退出，但尚未检测到预期的 Codex 商店包版本。请重新扫描后再决定是否重试。",
+                        ));
+                    }
+                    chosen_method = Some(CodexStoreUpgradeMethod::MirrorMsixAppx);
+                }
+                Err(err)
+                    if matches!(
+                        err.code,
+                        ErrorCode::SignatureFailed | ErrorCode::IntegrityMismatch
+                    ) =>
+                {
+                    return Err(err);
+                }
+                Err(err) if err.code == ErrorCode::ProcessRunning => {
+                    let recheck = check_app_processes_for_target_with_probe(
+                        "codex",
+                        before.as_ref().map(|pkg| pkg.install_location.as_path()),
+                        None,
+                        probe,
+                    );
+                    if let Some(blocked) = recheck.into_blocking_error() {
+                        return Err(blocked);
+                    }
+                    mirror_skipped_reason = Some(
+                        "镜像 MSIX 原地安装被 Codex 后台系统服务（CodexSandboxService）占用，已自动切换微软商店通道。".into(),
+                    );
+                }
+                Err(err) => {
+                    mirror_skipped_reason = Some(format!(
+                        "镜像 .msix 原地安装未通过（{}），已自动回退微软商店通道。",
+                        err.message
+                    ));
+                }
+            }
+        }
+
+        // Phase 2: Automatic fallback to `winget` (`msstore`, `9PLM9XGG6VKS`).
         let mut winget_failure_reason: Option<String> = None;
         if chosen_method.is_none() {
             // winget can deploy the package in the same invocation. Keep the commit guard
             // active when falling back after an AppX deployment attempt.
             phase_guard.transition(OperationPhase::Committing)?;
-            match driver.upgrade_via_winget(&product_id, before.is_some())? {
+            let winget_outcome = match driver.upgrade_via_winget(&product_id, before.is_some()) {
+                Ok(outcome) => outcome,
+                Err(err) if err.code == ErrorCode::ProcessRunning => {
+                    let recheck = check_app_processes_for_target_with_probe(
+                        "codex",
+                        before.as_ref().map(|pkg| pkg.install_location.as_path()),
+                        None,
+                        probe,
+                    );
+                    if let Some(blocked) = recheck.into_blocking_error() {
+                        return Err(blocked);
+                    }
+                    WingetOutcome::Failed(
+                        "Codex 后台系统服务（CodexSandboxService.OpenAI.Codex）正占用安装目录，普通权限无法停止该系统服务".into(),
+                    )
+                }
+                Err(err) => return Err(err),
+            };
+            match winget_outcome {
                 WingetOutcome::Upgraded => {
                     after = driver.query_installed_store_codex()?;
                     let bumped = match (
@@ -864,44 +921,44 @@ impl OperationCoordinator {
                 }
             }
 
-            if options.open_store_on_fallback {
-                if driver.open_microsoft_store_page(&product_id).is_ok() {
-                    let reason_note = winget_failure_reason
-                        .as_deref()
-                        .map(|r| format!("（winget 未完成：{r}）"))
-                        .unwrap_or_default();
-                    let summary = format!(
-                        "已为你打开 Microsoft Store 中的 Codex 页面，请点击「更新」完成升级{reason_note}；完成后点击右上角「重新扫描」即可。"
-                    );
-                    let _ = self.audit_store.try_push(AuditRecord {
-                        timestamp: Utc::now().to_rfc3339(),
-                        app: "codex".into(),
-                        action: "codex-store-upgrade".into(),
-                        root_id: None,
-                        tx_id: Some(tx_id),
-                        target_path: format!("ms-windows-store://pdp/?productid={product_id}"),
-                        before_sha256: None,
-                        after_sha256: None,
-                        backup_path: None,
-                        files: vec![],
-                        note: summary.clone(),
-                    });
-                    return Ok(CodexStoreUpgradeResult {
-                        method: CodexStoreUpgradeMethod::OpenedMsstore,
-                        before_version: before_version.clone(),
-                        after_version: before_version,
-                        before_package_version: before_pkg_version,
-                        after_package_version: after.as_ref().map(|p| p.package_version.clone()),
-                        store_install_root: after
-                            .as_ref()
-                            .map(|p| p.install_location.display().to_string()),
-                        mirror_skipped_reason,
-                        portable_synced: false,
-                        portable_install_root: None,
-                        relocalize_status: None,
-                        summary,
-                    });
-                }
+            if options.open_store_on_fallback
+                && driver.open_microsoft_store_page(&product_id).is_ok()
+            {
+                let reason_note = winget_failure_reason
+                    .as_deref()
+                    .map(|r| format!("（winget 未完成：{r}）"))
+                    .unwrap_or_default();
+                let summary = format!(
+                    "已为你打开 Microsoft Store 中的 Codex 页面，请点击「更新」完成升级{reason_note}；完成后点击右上角「重新扫描」即可。"
+                );
+                let _ = self.audit_store.try_push(AuditRecord {
+                    timestamp: Utc::now().to_rfc3339(),
+                    app: "codex".into(),
+                    action: "codex-store-upgrade".into(),
+                    root_id: None,
+                    tx_id: Some(tx_id),
+                    target_path: format!("ms-windows-store://pdp/?productid={product_id}"),
+                    before_sha256: None,
+                    after_sha256: None,
+                    backup_path: None,
+                    files: vec![],
+                    note: summary.clone(),
+                });
+                return Ok(CodexStoreUpgradeResult {
+                    method: CodexStoreUpgradeMethod::OpenedMsstore,
+                    before_version: before_version.clone(),
+                    after_version: before_version,
+                    before_package_version: before_pkg_version,
+                    after_package_version: after.as_ref().map(|p| p.package_version.clone()),
+                    store_install_root: after
+                        .as_ref()
+                        .map(|p| p.install_location.display().to_string()),
+                    mirror_skipped_reason,
+                    portable_synced: false,
+                    portable_install_root: None,
+                    relocalize_status: None,
+                    summary,
+                });
             }
 
             let detail = match (
@@ -1005,7 +1062,7 @@ impl OperationCoordinator {
                                             relocalize_status =
                                                 Some(RelocalizeHandoffStatus::Applied);
                                             portable_sync_note = Some(
-                                                "已同步更新便携副本并重新应用汉化增强。".into(),
+                                                "同时已同步更新本机既有便携副本并重新应用汉化增强。".into(),
                                             );
                                         }
                                         Err(err) => {
@@ -1025,7 +1082,7 @@ impl OperationCoordinator {
                                     }
                                 } else {
                                     portable_sync_note = Some(
-                                        "并已同步更新本机已有便携副本，保证两边版本一致。".into(),
+                                        "同时已同步更新本机既有便携副本，保持两边版本一致。".into(),
                                     );
                                 }
                             }
@@ -1041,24 +1098,45 @@ impl OperationCoordinator {
         }
 
         let transition_text = match (&before_pkg_version, &after_pkg_version) {
-            (Some(b), Some(a)) if b != a => format!("v{b} → v{a}"),
-            (_, Some(a)) => format!("v{a}"),
+            (Some(b), Some(a)) if b != a => format!("商店包 v{b} → v{a}"),
+            (_, Some(a)) => format!("商店包 v{a}"),
             _ => "版本待确认".to_string(),
         };
+        let app_version_note = after_version
+            .as_deref()
+            .filter(|app_v| after_pkg_version.as_deref() != Some(*app_v))
+            .map(|app_v| format!("，应用内版本 {app_v}"))
+            .unwrap_or_default();
 
         let mut summary = match method {
             CodexStoreUpgradeMethod::MirrorMsixAppx => {
-                format!("已通过镜像源原地升级微软商店版 Codex（{transition_text}）。")
+                format!("已优先原地升级微软商店原版 Codex（{transition_text}{app_version_note}）。")
             }
             CodexStoreUpgradeMethod::WingetMsstore => {
                 if mirror_skipped_reason.is_some() {
-                    format!("已自动通过微软商店（winget）原地升级 Codex（{transition_text}）。")
+                    format!(
+                        "已自动通过微软商店（winget）原地升级 Codex 原版（{transition_text}{app_version_note}）。"
+                    )
                 } else {
-                    format!("已通过微软商店（winget）原地升级 Codex（{transition_text}）。")
+                    format!(
+                        "已通过微软商店（winget）原地升级 Codex 原版（{transition_text}{app_version_note}）。"
+                    )
                 }
             }
             CodexStoreUpgradeMethod::AlreadyUpToDate => {
-                format!("微软商店暂无更高版本的 Codex 安装包（当前 {transition_text}）。")
+                if already_up_to_date_skip_store {
+                    let downloaded_note = stale_mirror_pkg_version
+                        .as_deref()
+                        .map(|v| format!("，已下载安装包为 v{v}"))
+                        .unwrap_or_default();
+                    format!(
+                        "当前微软商店原版 Codex 已是最新或更高版本（{transition_text}{app_version_note}{downloaded_note}），无需关闭应用或重复升级。"
+                    )
+                } else {
+                    format!(
+                        "微软商店原版 Codex 暂无更高版本（当前{transition_text}{app_version_note}）。"
+                    )
+                }
             }
             CodexStoreUpgradeMethod::OpenedMsstore | CodexStoreUpgradeMethod::PortableFallback => {
                 unreachable!()
@@ -1340,6 +1418,9 @@ mod tests {
         assert_eq!(*driver.appx_calls.lock().unwrap(), 1);
         assert_eq!(*driver.winget_calls.lock().unwrap(), 0);
         assert_eq!(res.after_version.as_deref(), Some("26.1209.21633"));
+        assert!(res.summary.contains("微软商店原版 Codex"));
+        assert!(res.summary.contains("v26.1201.5006.0 → v26.1209.2433.0"));
+        assert!(res.summary.contains("应用内版本 26.1209.21633"));
     }
 
     #[test]
@@ -1499,5 +1580,201 @@ mod tests {
         );
         assert!(validate_store_product_id(Some("9PLM9XGG6VKS;calc")).is_err());
         assert!(validate_store_product_id(Some("short")).is_err());
+    }
+
+    #[test]
+    fn appx_in_use_from_packaged_service_without_user_gui_falls_back_to_winget() {
+        struct ServiceInUseDriver {
+            installed: Mutex<Option<InstalledStorePackage>>,
+            next_after_winget: InstalledStorePackage,
+            winget_calls: Mutex<usize>,
+        }
+        impl StoreUpgradeDriver for ServiceInUseDriver {
+            fn query_installed_store_codex(
+                &self,
+            ) -> Result<Option<InstalledStorePackage>, WorkbenchError> {
+                Ok(self.installed.lock().unwrap().clone())
+            }
+            fn install_msix_via_appx(&self, _msix_path: &Path) -> Result<(), WorkbenchError> {
+                Err(WorkbenchError::new(
+                    ErrorCode::ProcessRunning,
+                    "0x80073D02 active packaged service",
+                ))
+            }
+            fn upgrade_via_winget(
+                &self,
+                _product_id: &str,
+                _already_installed: bool,
+            ) -> Result<WingetOutcome, WorkbenchError> {
+                *self.winget_calls.lock().unwrap() += 1;
+                *self.installed.lock().unwrap() = Some(self.next_after_winget.clone());
+                Ok(WingetOutcome::Upgraded)
+            }
+            fn open_microsoft_store_page(&self, _product_id: &str) -> Result<(), WorkbenchError> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = make_coordinator(tmp.path());
+        let (msix, sha) = make_msix_fixture(tmp.path(), "26.1209.4107.0");
+        let driver = ServiceInUseDriver {
+            installed: Mutex::new(Some(InstalledStorePackage {
+                name: CODEX_STORE_PACKAGE_NAME.into(),
+                package_family_name: Some("OpenAI.Codex_2p2nqsd0c76g0".into()),
+                package_version: "26.1209.2770.0".into(),
+                install_location: tmp.path().join("store-old"),
+                app_version: Some("26.1209.22210".into()),
+            })),
+            next_after_winget: InstalledStorePackage {
+                name: CODEX_STORE_PACKAGE_NAME.into(),
+                package_family_name: Some("OpenAI.Codex_2p2nqsd0c76g0".into()),
+                package_version: "26.1209.4107.0".into(),
+                install_location: tmp.path().join("store-new"),
+                app_version: Some("26.1209.25000".into()),
+            },
+            winget_calls: Mutex::new(0),
+        };
+        let opts = CodexStoreUpgradeOptions {
+            archive_path: Some(msix),
+            expected_sha256: Some(sha),
+            sync_portable_if_present: false,
+            ..Default::default()
+        };
+        let res = coord
+            .upgrade_codex_msix_store_with_driver(
+                &opts,
+                &driver,
+                &ConservativeDefaultSignatureVerifier,
+                &IdleProbe,
+            )
+            .expect("packaged service 0x80073D02 with no user GUI must fall back to winget");
+        assert_eq!(res.method, CodexStoreUpgradeMethod::WingetMsstore);
+        assert_eq!(*driver.winget_calls.lock().unwrap(), 1);
+        assert!(res
+            .mirror_skipped_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("CodexSandboxService")));
+    }
+
+    #[test]
+    fn appx_in_use_with_raced_user_codex_process_still_returns_process_running() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        struct RaceProbe(AtomicUsize);
+        impl ProcessProbe for RaceProbe {
+            fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+                if self.0.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                    Ok(vec![])
+                } else {
+                    Ok(vec!["Codex.exe".into()])
+                }
+            }
+        }
+        struct InUseDriver {
+            installed: InstalledStorePackage,
+            winget_calls: Mutex<usize>,
+        }
+        impl StoreUpgradeDriver for InUseDriver {
+            fn query_installed_store_codex(
+                &self,
+            ) -> Result<Option<InstalledStorePackage>, WorkbenchError> {
+                Ok(Some(self.installed.clone()))
+            }
+            fn install_msix_via_appx(&self, _msix_path: &Path) -> Result<(), WorkbenchError> {
+                Err(WorkbenchError::new(ErrorCode::ProcessRunning, "0x80073D02"))
+            }
+            fn upgrade_via_winget(
+                &self,
+                _product_id: &str,
+                _already_installed: bool,
+            ) -> Result<WingetOutcome, WorkbenchError> {
+                *self.winget_calls.lock().unwrap() += 1;
+                Ok(WingetOutcome::Upgraded)
+            }
+            fn open_microsoft_store_page(&self, _product_id: &str) -> Result<(), WorkbenchError> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = make_coordinator(tmp.path());
+        let (msix, sha) = make_msix_fixture(tmp.path(), "26.1209.4107.0");
+        let driver = InUseDriver {
+            installed: InstalledStorePackage {
+                name: CODEX_STORE_PACKAGE_NAME.into(),
+                package_family_name: None,
+                package_version: "26.1209.2770.0".into(),
+                install_location: tmp.path().join("store-old"),
+                app_version: None,
+            },
+            winget_calls: Mutex::new(0),
+        };
+        let opts = CodexStoreUpgradeOptions {
+            archive_path: Some(msix),
+            expected_sha256: Some(sha),
+            sync_portable_if_present: false,
+            ..Default::default()
+        };
+        let err = coord
+            .upgrade_codex_msix_store_with_driver(
+                &opts,
+                &driver,
+                &ConservativeDefaultSignatureVerifier,
+                &RaceProbe(AtomicUsize::new(0)),
+            )
+            .expect_err("raced user Codex.exe must still return ProcessRunning");
+        assert_eq!(err.code, ErrorCode::ProcessRunning);
+        assert_eq!(*driver.winget_calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn up_to_date_or_ahead_store_with_running_codex_skips_process_close_and_winget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = make_coordinator(tmp.path());
+        for (mirror_pkg, catalog_ver) in [
+            ("26.1209.4107.0", "26.1209.32027"), // equal
+            ("26.1209.2770.0", "26.1209.22210"), // local is ahead of both mirror & catalog
+        ] {
+            let (msix, sha) = make_msix_fixture(tmp.path(), mirror_pkg);
+            let driver = MockDriver {
+                installed: Mutex::new(Some(InstalledStorePackage {
+                    name: CODEX_STORE_PACKAGE_NAME.into(),
+                    package_family_name: Some("OpenAI.Codex_2p2nqsd0c76g0".into()),
+                    package_version: "26.1209.4107.0".into(),
+                    install_location: tmp.path().join("store-current"),
+                    app_version: Some("26.1209.32027".into()),
+                })),
+                next_after_appx: None,
+                next_after_winget: None,
+                appx_err: None,
+                winget_result: WingetOutcome::Upgraded,
+                appx_calls: Mutex::new(0),
+                winget_calls: Mutex::new(0),
+                store_open_calls: Mutex::new(0),
+            };
+            let opts = CodexStoreUpgradeOptions {
+                archive_path: Some(msix),
+                expected_sha256: Some(sha),
+                catalog_version: Some(catalog_ver.into()),
+                sync_portable_if_present: false,
+                ..Default::default()
+            };
+            let res = coord
+                .upgrade_codex_msix_store_with_driver(
+                    &opts,
+                    &driver,
+                    &ConservativeDefaultSignatureVerifier,
+                    &RunningProbe,
+                )
+                .expect(
+                    "already up-to-date or ahead Store install must NOT ask to close running Codex",
+                );
+            assert_eq!(res.method, CodexStoreUpgradeMethod::AlreadyUpToDate);
+            assert_eq!(*driver.appx_calls.lock().unwrap(), 0);
+            assert_eq!(*driver.winget_calls.lock().unwrap(), 0);
+            assert_eq!(*driver.store_open_calls.lock().unwrap(), 0);
+            assert!(res.mirror_skipped_reason.is_none());
+            assert!(res.summary.contains("无需关闭应用"));
+        }
     }
 }

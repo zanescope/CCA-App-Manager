@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import type { CatalogArtifactSummary, InstallerKind } from "../../shared/ipc";
-import { ClientBrandLogo, DownloadIcon } from "../../ui/Icons";
+import { ClientBrandLogo } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import type { ClientKey } from "../localization/clientMetadata";
 import {
@@ -179,7 +179,7 @@ export function InstallerCatalogSection({
   }
 
   const content = (
-    <div className="stack-md">
+    <div className="stack-sm">
       {!compactSourceBar && (
         <div className="catalog-source-bar">
           <h2 className="card-title">下载源设置</h2>
@@ -398,25 +398,8 @@ export function InstallerCatalogSection({
         )}
 
         {!fetchedCatalog ? (
-          <div className="empty-state-box">
-            <p>点击下方按钮获取所选下载源的安装包列表。</p>
-            <BusyButton
-              busyKey="catalog:Fetch"
-              className="btn btn-primary btn-sm"
-              disabled={(globalBusy ?? busyAction) || !activeSource || !handleFetchCatalogManifest}
-              onAction={async () => {
-                if (!activeSource || !handleFetchCatalogManifest) return;
-                await handleFetchCatalogManifest(activeSource.manifestUrl, {
-                  expectedManifestSha256: activeSource.expectedManifestSha256 ?? null,
-                  mirrorPrefix: activeSource.mirrorPrefix ?? null,
-                  sourceLabel: activeSource.label,
-                  sourceId: activeSource.id,
-                });
-              }}
-            >
-              <DownloadIcon size={13} />
-              拉取安装包列表
-            </BusyButton>
+          <div className="surface-muted catalog-empty-strip">
+            <span>点击右上角「检查更新并拉取列表」获取所选平台的最新安装包。</span>
           </div>
         ) : visibleApps.length === 0 ? (
           <div className="surface-muted">
@@ -579,7 +562,6 @@ export function InstallerCatalogSection({
                           });
                         }}
                       >
-                        <DownloadIcon size={13} />
                         {downloaded ? "重新下载" : showDirectUpdatePrimary ? "仅下载" : "下载安装包"}
                       </BusyButton>
                     </div>
@@ -666,7 +648,7 @@ export function InstallerCatalogSection({
 
   if (embedded) return content;
   return (
-    <section className="card" aria-label="下载源与安装包列表">
+    <section className="card card-compact" aria-label="下载源与安装包列表">
       {content}
     </section>
   );

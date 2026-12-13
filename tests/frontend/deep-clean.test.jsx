@@ -198,14 +198,59 @@ test("DeepCleanSection renders dual modes, protected summary, json scrub badge, 
     }),
   );
 
-  assert.equal(html.includes("只清缓存，保留聊天记录"), true);
+  assert.equal(html.includes("仅清缓存"), true);
+  assert.equal(html.includes("重置登录"), true);
+  assert.equal(html.includes("清理残留"), true);
   assert.equal(html.includes("彻底卸载"), true);
+  // Scope checkboxes are directly unfolded (not hidden behind <details>)
+  assert.equal(html.includes("<details"), false);
+  assert.equal(html.includes("缓存、日志与更新包"), true);
+  assert.equal(html.includes("同时删除个人配置、MCP 与聊天记录"), true);
   assert.equal(html.includes("本次保留不删"), true);
   assert.equal(html.includes("CCA-App-Manager 本工具配置与接口凭据库"), true);
   assert.equal(html.includes("清理登录态"), true);
   assert.equal(html.includes("CoworkVMService"), true);
   assert.equal(html.includes("恢复备份目录"), true);
   assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>确认清理<\/button>/);
+
+  // Per-client integrated portable uninstall: visible ONLY on matching client (Codex), hidden on Claude!
+  const managedCodex = [
+    {
+      installId: "codex-portable-1",
+      appId: "codex",
+      kind: "desktop",
+      scope: "user",
+      installMethod: "portable-zip",
+      version: "26.1209.41427",
+      artifactSha256: "a".repeat(64),
+      installRoot: "\\\\?\\C:\\Users\\demo\\AppData\\Local\\CCA-App-Manager\\Apps\\codex",
+      ownedShortcuts: [],
+      ownedPathEntries: [],
+      installedAt: "2026-12-13T00:00:00Z",
+      updatedAt: "2026-12-13T00:00:00Z",
+    },
+  ];
+  const claudeWithCodexPortable = renderToStaticMarkup(
+    React.createElement(DeepCleanSection, {
+      privacyMode: false,
+      lifecycle: makeLifecycle(initial, { managedInstalls: managedCodex }),
+    }),
+  );
+  assert.equal(claudeWithCodexPortable.includes("便携版卸载"), false);
+  assert.equal(claudeWithCodexPortable.includes("26.1209.41427"), false);
+
+  const codexState = createInitialDeepCleanState("codex", "clean-traces-only");
+  const codexWithPortable = renderToStaticMarkup(
+    React.createElement(DeepCleanSection, {
+      privacyMode: false,
+      lifecycle: makeLifecycle(codexState, { managedInstalls: managedCodex }),
+    }),
+  );
+  assert.equal(codexWithPortable.includes("Codex 便携版卸载"), true);
+  assert.equal(codexWithPortable.includes("26.1209.41427"), true);
+  // Verbatim \\?\ prefix stripped for clean display path
+  assert.equal(codexWithPortable.includes("\\\\?\\"), false);
+  assert.equal(codexWithPortable.includes("C:\\Users\\demo\\AppData\\Local\\CCA-App-Manager\\Apps\\codex"), true);
 
   // Privacy mode must mask concrete user paths & backupDir!
   const maskedHtml = renderToStaticMarkup(

@@ -300,7 +300,7 @@ fn invalid_or_disallowed_link_has_only_a_generic_description_and_no_effect() {
     let receipt = import_preview(&view, &official, None).unwrap();
     for raw in [
         "cca://other?app=codex", "cca://switch-mode/path?app=codex&mode=official",
-        "cca://switch-mode?app=antigravity&mode=official", "cca://switch-mode?app=codex&mode=apply",
+        "cca://switch-mode?app=unknown-app&mode=official", "cca://switch-mode?app=codex&mode=apply",
         "cca://import?app=codex&preset=unknown", "cca://import?app=codex&preset=public&model=other",
         "cca://switch-mode?app=codex&mode=official&app=claude", "cca://switch-mode?app=codex&mode=official&confirm=true",
         "cca://switch-mode?app=codex&mode=official&policy=unrestricted",

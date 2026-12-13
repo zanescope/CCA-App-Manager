@@ -120,8 +120,9 @@ impl ConnectionEngine<'_> {
         saved: &Saved,
         prior_key: Option<&str>,
         intent: &Intent,
+        applied_entry: Option<&[u8]>,
     ) -> Result<ProfileFiles> {
-        if !intent.before.keys().eq(live.keys()) || intent.after != saved.applied {
+        if !intent.before.keys().eq(live.keys()) || !intent.after.eq(&saved.applied) {
             return Err(Error::Invalid);
         }
         if scope.client == Client::ClaudeDesktop {
@@ -133,6 +134,7 @@ impl ConnectionEngine<'_> {
                 prior_key,
                 &saved.key,
                 saved.last_provider_gateway.as_deref(),
+                applied_entry,
             )?);
         }
         // Both clients have one provider configuration file. Its owned fields

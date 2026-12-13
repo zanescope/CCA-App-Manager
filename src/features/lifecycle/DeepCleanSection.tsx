@@ -15,6 +15,7 @@ import {
   type RunningProcessPrompt,
 } from "../localization/RunningProcessDialog";
 import { defaultDeepCleanSelection } from "./deepCleanState";
+import { ManagedUninstallSection } from "./ManagedUninstallSection";
 import type { LifecycleController } from "./useLifecycle";
 
 interface DeepCleanSectionProps {
@@ -183,33 +184,75 @@ export function DeepCleanSection({
     (a, b) => b.bytes - a.bytes,
   );
   const preservedItems = activePlan?.items.filter((i) => !i.willRemove) ?? [];
+  const clientManagedInstalls = (lifecycle.managedInstalls ?? []).filter((rec) =>
+    rec.appId.toLowerCase().includes(activeApp),
+  );
 
-  const activePreset =
-    !isUninstallMode && !effectiveSelection.includeL4UserData
-      ? !effectiveSelection.includeL2ToolState &&
-        effectiveSelection.includeL3CachesAndVm &&
-        !effectiveSelection.includeL3SessionAndTraces &&
-        !effectiveSelection.includeL3RegistryAndShortcuts &&
-        !effectiveSelection.includeL3Credentials
-        ? "slim"
+  const activePreset: "slim" | "relogin" | "full-traces" | "uninstall" | null =
+    effectiveSelection.includeL4UserData
+      ? null
+      : isUninstallMode
+        ? effectiveSelection.includeL1AppBody &&
+          effectiveSelection.includeL2ToolState &&
+          effectiveSelection.includeL3CachesAndVm &&
+          effectiveSelection.includeL3SessionAndTraces &&
+          effectiveSelection.includeL3RegistryAndShortcuts &&
+          !effectiveSelection.includeL3Credentials
+          ? "uninstall"
+          : null
         : !effectiveSelection.includeL2ToolState &&
             effectiveSelection.includeL3CachesAndVm &&
-            effectiveSelection.includeL3SessionAndTraces &&
+            !effectiveSelection.includeL3SessionAndTraces &&
             !effectiveSelection.includeL3RegistryAndShortcuts &&
-            effectiveSelection.includeL3Credentials
-          ? "relogin"
-          : effectiveSelection.includeL2ToolState &&
+            !effectiveSelection.includeL3Credentials
+          ? "slim"
+          : !effectiveSelection.includeL2ToolState &&
               effectiveSelection.includeL3CachesAndVm &&
               effectiveSelection.includeL3SessionAndTraces &&
-              effectiveSelection.includeL3RegistryAndShortcuts &&
+              !effectiveSelection.includeL3RegistryAndShortcuts &&
               effectiveSelection.includeL3Credentials
-            ? "full-traces"
-            : null
-      : null;
+            ? "relogin"
+            : effectiveSelection.includeL2ToolState &&
+                effectiveSelection.includeL3CachesAndVm &&
+                effectiveSelection.includeL3SessionAndTraces &&
+                effectiveSelection.includeL3RegistryAndShortcuts &&
+                effectiveSelection.includeL3Credentials
+              ? "full-traces"
+              : null;
 
-  function applyPreset(preset: "slim" | "relogin" | "full-traces") {
+  const selectedScopeCount = [
+    isUninstallMode && effectiveSelection.includeL1AppBody,
+    effectiveSelection.includeL2ToolState,
+    effectiveSelection.includeL3CachesAndVm,
+    effectiveSelection.includeL3SessionAndTraces,
+    effectiveSelection.includeL3RegistryAndShortcuts,
+    effectiveSelection.includeL3Credentials,
+    effectiveSelection.includeL4UserData,
+  ].filter(Boolean).length;
+
+  function applyPreset(preset: "slim" | "relogin" | "full-traces" | "uninstall") {
+    if (preset === "uninstall") {
+      if (!isUninstallMode) {
+        applyModeSwitch("uninstall-and-clean");
+        return;
+      }
+      applySelectionPatch({
+        mode: "uninstall-and-clean",
+        includeL1AppBody: true,
+        includeL2ToolState: true,
+        includeL3CachesAndVm: true,
+        includeL3SessionAndTraces: true,
+        includeL3RegistryAndShortcuts: true,
+        includeL3Credentials: false,
+        includeL4UserData: false,
+        confirmL4DataLoss: false,
+      });
+      return;
+    }
     if (preset === "slim") {
       applySelectionPatch({
+        mode: "clean-traces-only",
+        includeL1AppBody: false,
         includeL2ToolState: false,
         includeL3CachesAndVm: true,
         includeL3SessionAndTraces: false,
@@ -220,6 +263,8 @@ export function DeepCleanSection({
       });
     } else if (preset === "relogin") {
       applySelectionPatch({
+        mode: "clean-traces-only",
+        includeL1AppBody: false,
         includeL2ToolState: false,
         includeL3CachesAndVm: true,
         includeL3SessionAndTraces: true,
@@ -230,6 +275,8 @@ export function DeepCleanSection({
       });
     } else {
       applySelectionPatch({
+        mode: "clean-traces-only",
+        includeL1AppBody: false,
         includeL2ToolState: true,
         includeL3CachesAndVm: true,
         includeL3SessionAndTraces: true,
@@ -295,95 +342,67 @@ export function DeepCleanSection({
         id={!lockedApp ? `${uid}-dc-panel` : undefined}
         role={!lockedApp ? "tabpanel" : undefined}
         aria-labelledby={!lockedApp ? `${uid}-dc-tab-${activeApp}` : undefined}
-        className="stack-md"
+        className="stack-sm"
       >
-        <div className="clean-mode-grid" role="radiogroup" aria-label="选择清理方式">
+        <div className="clean-preset-grid" role="radiogroup" aria-label="快捷清理方案">
           <button
             type="button"
             role="radio"
-            aria-checked={!isUninstallMode}
-            className={`mode-option ${!isUninstallMode ? "active" : ""}`}
+            aria-checked={activePreset === "slim"}
+            className={`clean-preset-card ${activePreset === "slim" ? "active" : ""}`}
             disabled={busyAction || activeLoading}
-            onClick={() => applyModeSwitch("clean-traces-only")}
+            onClick={() => applyPreset("slim")}
           >
-            <strong>只清缓存，保留聊天记录</strong>
-            <span>释放缓存与临时文件，或重置登录状态，不删软件本体</span>
+            <strong>仅清缓存</strong>
+            <span>释放缓存与大文件</span>
           </button>
           <button
             type="button"
             role="radio"
-            aria-checked={isUninstallMode}
-            className={`mode-option ${isUninstallMode ? "active danger" : ""}`}
+            aria-checked={activePreset === "relogin"}
+            className={`clean-preset-card ${activePreset === "relogin" ? "active" : ""}`}
             disabled={busyAction || activeLoading}
-            onClick={() => applyModeSwitch("uninstall-and-clean")}
+            onClick={() => applyPreset("relogin")}
+          >
+            <strong>重置登录</strong>
+            <span>清除登录态与凭据</span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={activePreset === "full-traces"}
+            className={`clean-preset-card ${activePreset === "full-traces" ? "active" : ""}`}
+            disabled={busyAction || activeLoading}
+            onClick={() => applyPreset("full-traces")}
+          >
+            <strong>清理残留</strong>
+            <span>清除全部运行痕迹</span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={activePreset === "uninstall"}
+            className={`clean-preset-card ${activePreset === "uninstall" ? "active danger" : ""}`}
+            disabled={busyAction || activeLoading}
+            onClick={() => applyPreset("uninstall")}
           >
             <strong>彻底卸载</strong>
-            <span>卸载客户端并清理本地残留，默认保留聊天记录与配置</span>
+            <span>卸载应用并清痕</span>
           </button>
         </div>
 
-        {!isUninstallMode && (
-          <div className="preset-bar mt-0" role="group" aria-label="快捷方案">
-            <span className="preset-label">常用：</span>
-            <button
-              type="button"
-              className={`preset-chip ${activePreset === "slim" ? "active" : ""}`}
-              disabled={busyAction || activeLoading}
-              onClick={() => applyPreset("slim")}
-            >
-              仅清缓存与大文件
-            </button>
-            <button
-              type="button"
-              className={`preset-chip ${activePreset === "relogin" ? "active" : ""}`}
-              disabled={busyAction || activeLoading}
-              onClick={() => applyPreset("relogin")}
-            >
-              重置登录状态
-            </button>
-            <button
-              type="button"
-              className={`preset-chip ${activePreset === "full-traces" ? "active" : ""}`}
-              disabled={busyAction || activeLoading}
-              onClick={() => applyPreset("full-traces")}
-            >
-              清理全部残留
-            </button>
+        <div className="clean-scope-panel" role="group" aria-label="清理范围">
+          <div className="clean-scope-head">
+            <span className="clean-section-label">清理范围</span>
+            <span className="clean-section-hint">
+              {selectedScopeCount > 0
+                ? `已选 ${selectedScopeCount} 项 · ${effectiveSelection.includeL4UserData ? "包含个人数据（不可恢复）" : "默认保留个人配置与聊天记录"}`
+                : "请至少勾选一项清理内容"}
+            </span>
           </div>
-        )}
 
-        <details className="details-box">
-          <summary>自定义清理范围（默认保留个人配置与聊天记录）</summary>
-          <div className="tier-grid">
-            <label className={`tier-card ${!isUninstallMode ? "disabled-card" : ""}`}>
-              <input
-                type="checkbox"
-                checked={isUninstallMode && effectiveSelection.includeL1AppBody}
-                disabled={!isUninstallMode || busyAction || activeLoading}
-                onChange={(e) => applySelectionPatch({ includeL1AppBody: e.target.checked })}
-              />
-              <span>
-                <strong>卸载应用本体</strong>
-                <small className="tier-desc">
-                  {isUninstallMode ? "调用系统卸载程序或移除便携目录" : "只清缓存模式下保留软件本体"}
-                </small>
-              </span>
-            </label>
-
-            <label className="tier-card">
-              <input
-                type="checkbox"
-                checked={effectiveSelection.includeL2ToolState}
-                disabled={busyAction || activeLoading}
-                onChange={(e) => applySelectionPatch({ includeL2ToolState: e.target.checked })}
-              />
-              <span>
-                <strong>清理汉化备份记录</strong>
-                <small className="tier-desc">删除本工具保存的该客户端备份与记录</small>
-              </span>
-            </label>
-
-            <label className="tier-card">
+          <div className="clean-scope-grid">
+            <label className="tier-card clean-tier-card">
               <input
                 type="checkbox"
                 checked={effectiveSelection.includeL3CachesAndVm}
@@ -391,7 +410,7 @@ export function DeepCleanSection({
                 onChange={(e) => applySelectionPatch({ includeL3CachesAndVm: e.target.checked })}
               />
               <span>
-                <strong>清理缓存、日志与更新包</strong>
+                <strong>缓存、日志与更新包</strong>
                 <small className="tier-desc">
                   {activeApp === "claude"
                     ? "虚拟机镜像、应用缓存与日志"
@@ -402,7 +421,7 @@ export function DeepCleanSection({
               </span>
             </label>
 
-            <label className="tier-card">
+            <label className="tier-card clean-tier-card">
               <input
                 type="checkbox"
                 checked={effectiveSelection.includeL3SessionAndTraces}
@@ -410,12 +429,38 @@ export function DeepCleanSection({
                 onChange={(e) => applySelectionPatch({ includeL3SessionAndTraces: e.target.checked })}
               />
               <span>
-                <strong>退出登录与会话痕迹</strong>
-                <small className="tier-desc">清除登录态与 Cookies，保留聊天记录与 MCP</small>
+                <strong>登录态与会话痕迹</strong>
+                <small className="tier-desc">退出登录与 Cookies，保留聊天与 MCP</small>
               </span>
             </label>
 
-            <label className="tier-card">
+            <label className="tier-card clean-tier-card">
+              <input
+                type="checkbox"
+                checked={effectiveSelection.includeL3Credentials}
+                disabled={busyAction || activeLoading}
+                onChange={(e) => applySelectionPatch({ includeL3Credentials: e.target.checked })}
+              />
+              <span>
+                <strong>系统凭据 / 钥匙串</strong>
+                <small className="tier-desc">删除该客户端的登录凭据</small>
+              </span>
+            </label>
+
+            <label className="tier-card clean-tier-card">
+              <input
+                type="checkbox"
+                checked={effectiveSelection.includeL2ToolState}
+                disabled={busyAction || activeLoading}
+                onChange={(e) => applySelectionPatch({ includeL2ToolState: e.target.checked })}
+              />
+              <span>
+                <strong>汉化备份记录</strong>
+                <small className="tier-desc">删除本工具保存的备份与记录</small>
+              </span>
+            </label>
+
+            <label className="tier-card clean-tier-card">
               <input
                 type="checkbox"
                 checked={effectiveSelection.includeL3RegistryAndShortcuts}
@@ -425,30 +470,36 @@ export function DeepCleanSection({
                 }
               />
               <span>
-                <strong>清理注册表与快捷方式</strong>
-                <small className="tier-desc">仅清理该应用相关的协议注册表与快捷方式</small>
+                <strong>注册表与快捷方式</strong>
+                <small className="tier-desc">清理相关协议注册表与快捷方式</small>
               </span>
             </label>
 
-            <label className="tier-card">
+            <label
+              className={`tier-card clean-tier-card ${isUninstallMode && effectiveSelection.includeL1AppBody ? "danger-active" : ""}`}
+            >
               <input
                 type="checkbox"
-                checked={effectiveSelection.includeL3Credentials}
+                checked={isUninstallMode && effectiveSelection.includeL1AppBody}
                 disabled={busyAction || activeLoading}
-                onChange={(e) => applySelectionPatch({ includeL3Credentials: e.target.checked })}
+                onChange={(e) =>
+                  applySelectionPatch({
+                    mode: e.target.checked ? "uninstall-and-clean" : "clean-traces-only",
+                    includeL1AppBody: e.target.checked,
+                  })
+                }
               />
               <span>
-                <strong>清理系统凭据 / 钥匙串</strong>
-                <small className="tier-desc">删除该客户端的登录凭据</small>
+                <strong>卸载应用本体</strong>
+                <small className="tier-desc">调用系统卸载程序或移除便携目录</small>
               </span>
             </label>
           </div>
 
-          <div className="danger-zone" role="region" aria-label="个人数据清理选项">
-            <div className="danger-zone-head">
-              <span>个人数据（删除后无法恢复）</span>
-            </div>
-            <label className={`tier-card ${effectiveSelection.includeL4UserData ? "danger-active" : ""}`}>
+          <label
+            className={`clean-danger-row ${effectiveSelection.includeL4UserData ? "danger-active" : ""}`}
+          >
+            <span className="clean-danger-main">
               <input
                 type="checkbox"
                 checked={effectiveSelection.includeL4UserData}
@@ -460,19 +511,17 @@ export function DeepCleanSection({
                   })
                 }
               />
-              <span>
-                <strong>同时删除个人配置、MCP 与聊天记录</strong>
-                <small className="tier-desc">勾选后需再次确认方可执行</small>
-              </span>
-            </label>
-          </div>
-        </details>
+              <strong>同时删除个人配置、MCP 与聊天记录</strong>
+            </span>
+            <span className="clean-danger-tag">无法恢复，执行前需二次确认</span>
+          </label>
+        </div>
 
         <div className="card-actions mt-0">
           <BusyButton
             busyKey={`PreviewDeepClean:${activeApp}`}
             className={isUninstallMode ? "btn btn-danger btn-danger-lg" : "btn btn-primary"}
-            disabled={busyAction || activeLoading}
+            disabled={busyAction || activeLoading || selectedScopeCount === 0}
             onAction={() => handlePreviewDeepClean(activeApp, effectiveSelection)}
           >
             {activeLoading ? "正在扫描…" : isUninstallMode ? "扫描待卸载与清理项" : "扫描可清理项"}
@@ -681,6 +730,19 @@ export function DeepCleanSection({
                 </ul>
               </details>
             )}
+          </div>
+        )}
+        {clientManagedInstalls.length > 0 && (
+          <div className="clean-portable-section" aria-label={`${activeAppName} 便携版卸载`}>
+            <ManagedUninstallSection
+              privacyMode={privacyMode}
+              lifecycle={lifecycle}
+              filterAppId={activeApp}
+              embedded
+              hideWhenEmpty
+              sectionTitle={`${activeAppName} 便携版卸载`}
+              sectionHint="仅移除便携目录，不影响商店/官方安装版"
+            />
           </div>
         )}
       </div>

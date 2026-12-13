@@ -156,10 +156,7 @@ impl OfficialPublisherPin {
             windows_additional_profiles: vec![WindowsPublisherProfile {
                 label: "Google LLC (DigiCert Trusted G4 Code Signing)".into(),
                 subject_exact: vec![],
-                subject_required_components: vec![
-                    "cn=google llc".into(),
-                    "o=google llc".into(),
-                ],
+                subject_required_components: vec!["cn=google llc".into(), "o=google llc".into()],
                 issuer_required_prefixes: vec!["cn=digicert trusted g4 code signing".into()],
                 issuer_required_exact: vec!["o=digicert, inc.".into()],
                 require_product_identity: true,
@@ -309,6 +306,18 @@ impl SignatureVerifier for PlatformSignatureVerifier {
         {
             let _ = expected_package_name;
             Vec::new()
+        }
+    }
+
+    fn verify_unpacked_pe_authenticode(&self, pe_path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            verify_windows_pe_wintrust(pe_path)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pe_path;
+            false
         }
     }
 }

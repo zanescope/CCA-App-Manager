@@ -7,10 +7,12 @@ export function ConnectionPreviewDetails({
   clientName,
   preview,
   privacyMode,
+  hideExitTip = false,
 }: {
   clientName: string;
   preview: SwitchPreview;
   privacyMode: boolean;
+  hideExitTip?: boolean;
 }) {
   return (
     <>
@@ -48,7 +50,7 @@ export function ConnectionPreviewDetails({
         <p className="inline-tip m-0">配置文件无需改动。</p>
       )}
       {preview.synchronizeHistory && <div>将同步本机 Codex 会话与归档历史。</div>}
-      <p className="inline-tip m-0">请先退出目标客户端后再确认。</p>
+      {!hideExitTip && <p className="inline-tip m-0">请先退出目标客户端后再确认。</p>}
     </>
   );
 }

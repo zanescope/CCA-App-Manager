@@ -504,3 +504,103 @@ fn windows_store_and_authenticode_scripts_survive_inherited_ps7_module_path() {
         .expect("parse Authenticode JSON under poisoned PSModulePath");
     assert!(!report.status.is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_pe_wintrust_accepts_signed_rejects_unsigned_and_tampered_and_accepts_live_claude() {
+    // 1. Unsigned Rust test executable must be rejected.
+    let self_exe = std::env::current_exe().expect("resolve current test binary");
+    assert!(
+        !verify_windows_pe_wintrust(&self_exe),
+        "unsigned test binary must fail WinVerifyTrust"
+    );
+
+    // 2. Live-host read-only verification against installed Squirrel Claude Desktop
+    //    (e.g. `%LOCALAPPDATA%\AnthropicClaude\app-19.9903.1`), ensuring:
+    //    - Embedded-signed `claude.exe` and dual-signed `OpenConsole.exe` / `conpty.dll` /
+    //      `msalruntime.dll` pass `verify_windows_pe_wintrust`,
+    //    - A 1-byte tampered copy of an embedded-signed binary fails `verify_windows_pe_wintrust`,
+    //    - `classify_install_baseline` classifies the installation cleanly as
+    //      `VerifiedOfficialBaseline` / `PatchedByCca` (never `UpgradeIncomplete`).
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let claude_base = PathBuf::from(local_app_data).join("AnthropicClaude");
+        if let Ok(entries) = std::fs::read_dir(&claude_base) {
+            let mut app_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("app-"))
+                        && p.join("resources").join("app.asar").is_file()
+                        && p.join("claude.exe").is_file()
+                })
+                .collect();
+            app_dirs.sort();
+            if let Some(root) = app_dirs.pop() {
+                let primary_asar = root.join("resources").join("app.asar");
+                let exe_path = root.join("claude.exe");
+                // Only assert WinVerifyTrust on `claude.exe` when it is still stock-signed
+                // (a CCA-localized dev install intentionally updates `claude.exe`'s embedded ASAR hash).
+                if probe_windows_authenticode(&exe_path)
+                    .is_ok_and(|rep| rep.status.eq_ignore_ascii_case("Valid"))
+                {
+                    assert!(
+                        verify_windows_pe_wintrust(&exe_path),
+                        "embedded-signed {} must pass WinVerifyTrust",
+                        exe_path.display()
+                    );
+                }
+
+                // Tamper a copy of dual-signed `OpenConsole.exe` by 1 byte -> MUST FAIL!
+                let sample = root
+                    .join("resources")
+                    .join("app.asar.unpacked")
+                    .join("node_modules")
+                    .join("node-pty")
+                    .join("prebuilds")
+                    .join("win32-x64")
+                    .join("conpty")
+                    .join("OpenConsole.exe");
+                if sample.is_file() {
+                    assert!(
+                        verify_windows_pe_wintrust(&sample),
+                        "dual-signed {} must pass WinVerifyTrust",
+                        sample.display()
+                    );
+                    let tmp = std::env::temp_dir().join(format!(
+                        "cca_wintrust_tamper_{}_{}.exe",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    ));
+                    let mut tampered = std::fs::read(&sample).expect("read OpenConsole.exe");
+                    let mid = tampered.len() / 2;
+                    tampered[mid] ^= 0x55;
+                    std::fs::write(&tmp, &tampered).expect("write tampered copy");
+                    let tampered_ok = verify_windows_pe_wintrust(&tmp);
+                    let _ = std::fs::remove_file(&tmp);
+                    assert!(
+                        !tampered_ok,
+                        "1-byte tampered copy of dual-signed PE must fail WinVerifyTrust"
+                    );
+                }
+
+                // Verify all post-pack signed & dual-signed unpacked PE sidecars cleanly.
+                let parsed = asar_core::open_header(&primary_asar).expect("open app.asar header");
+                let verifier = PlatformSignatureVerifier::for_anthropic_claude();
+                let unpacked_count = parsed
+                    .verify_unpacked_sidecar_with_verifiers(
+                        &primary_asar,
+                        None,
+                        Some(&|pe| verifier.verify_unpacked_pe_authenticode(pe)),
+                    )
+                    .expect("all post-pack signed unpacked PE sidecars must verify cleanly");
+                assert!(unpacked_count >= 1);
+            }
+        }
+    }
+}

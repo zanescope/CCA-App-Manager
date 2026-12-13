@@ -217,8 +217,7 @@ svg {
 .model-chip:focus-visible,
 .utility-icon-btn:focus-visible,
 .notice-dismiss:focus-visible,
-.details-box summary:focus-visible,
-.connection-model-options summary:focus-visible {
+.details-box summary:focus-visible {
   outline: var(--focus-width) solid var(--focus-ring);
   outline-offset: var(--focus-offset);
 }
@@ -321,13 +320,13 @@ svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 36px;
-  padding: 0 14px 8px;
+  min-height: 32px;
+  padding: 0 13px 6px;
   border: 0;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -1153,6 +1152,7 @@ pre {
 .mt-0 { margin-top: 0; }
 .mt-xxs { margin-top: 4px; }
 .mt-xs { margin-top: 8px; }
+.mb-xs { margin-bottom: 6px; }
 .mt-sm { margin-top: 12px; }
 .mt-md { margin-top: 16px; }
 .mb-0 { margin-bottom: 0; }
@@ -1512,5 +1512,232 @@ html.dark .modal-backdrop,
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+
+/* =============================================================================
+   Advanced Tools Compact Layouts (Verification, Packs, Audit, Privacy)
+   ============================================================================= */
+
+.verify-unified-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.verify-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.verify-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.verify-head-controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.verify-inline-check {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.verify-endpoint-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.verify-input-sm,
+.field input.verify-input-sm,
+.input.verify-input-sm {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+.verify-divider {
+  margin: 12px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.verify-fieldset {
+  gap: 8px;
+}
+
+.verify-model-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.verify-model-field {
+  flex: 1 1 260px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.verify-model-field input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-input);
+  outline: none;
+}
+
+.verify-model-field input:focus {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 2px var(--brand-accent-soft);
+}
+
+.verify-model-field input:disabled {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+}
+
+.verify-model-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.verify-context-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.verify-context-select {
+  width: auto;
+  min-width: 112px;
+}
+
+.verify-probe-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.verify-probe-option {
+  padding: 7px 10px;
+  font-size: 12.5px;
+  gap: 7px;
+}
+
+.verify-probe-option input {
+  margin-top: 2px;
+}
+
+.verify-probe-title {
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.verify-probe-option .probe-option-desc {
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.verify-baseline-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.verify-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.privacy-inline-card {
+  padding: 12px 18px;
+}
+
+.pack-status-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pack-status-tile {
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.pack-status-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.pack-form-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.45fr) minmax(180px, 1fr);
+  gap: 10px;
+}
+
+.audit-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.audit-filter-bar .audit-search-input {
+  flex: 1 1 220px;
+  max-width: 300px;
+}
+
+@container workspace (max-width: 720px) {
+  .verify-endpoint-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .verify-probe-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .verify-baseline-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pack-status-grid,
+  .pack-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@container workspace (max-width: 480px) {
+  .verify-probe-grid,
+  .verify-baseline-grid {
+    grid-template-columns: 1fr;
   }
 }

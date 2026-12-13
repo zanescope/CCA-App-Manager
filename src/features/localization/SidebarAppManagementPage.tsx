@@ -1,11 +1,11 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
-import { ClientBrandLogo, RefreshIcon } from "../../ui/Icons";
+import { ClientBrandLogo } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { DeepCleanSection } from "../lifecycle/DeepCleanSection";
-import { CodexArchiveImportSection, ManagedUninstallSection } from "../lifecycle/InstallationPage";
+import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
 import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
@@ -18,6 +18,7 @@ import {
   isClientLocalized,
   type ClientKey,
 } from "./clientMetadata";
+import { PackUpdaterDialog } from "./PackUpdaterDialog";
 import { RunningProcessDialog } from "./RunningProcessDialog";
 import { SidebarClientHeroCard } from "./SidebarClientHeroCard";
 import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
@@ -83,6 +84,7 @@ export function SidebarAppManagementPage({
     focusCodex ? { codex: "overview" } : {},
   );
   const [showAllCatalog, setShowAllCatalog] = useState(false);
+  const [packDialogOpen, setPackDialogOpen] = useState(false);
 
   const focusedClient: ClientKey = selectedClient ?? localSelected ?? firstDetectedClient(scan);
 
@@ -199,9 +201,6 @@ export function SidebarAppManagementPage({
         ? Boolean(scan?.claude.detected)
         : Boolean(scan?.antigravity.detected);
   const focusedUpdate = lifecycle?.clientUpdates?.byClient?.[focusedClient] ?? null;
-  const focusedManagedCount = (lifecycle?.managedInstalls ?? []).filter((rec) =>
-    rec.appId.toLowerCase().includes(focusedClient),
-  ).length;
   const activeSubTab: SidebarClientSubTab =
     subTabByClient[focusedClient] ?? (focusedDetected ? "overview" : "install");
 
@@ -233,7 +232,7 @@ export function SidebarAppManagementPage({
   }
 
   return (
-    <div className="stack-md">
+    <div className="stack-sm">
       {lifecycle && lifecycle.handleCheckClientUpdates && quickSources.length > 0 && (
         <section className="card card-compact update-check-bar" aria-label="客户端更新检查">
           <div className="row-wrap update-check-title-wrap">
@@ -271,7 +270,6 @@ export function SidebarAppManagementPage({
               disabled={(lifecycle.globalBusy ?? lifecycle.busyAction) || !lifecycle.activeDownloadSource}
               onAction={() => lifecycle.handleCheckClientUpdates()}
             >
-              <RefreshIcon size={13} />
               检查客户端更新
             </BusyButton>
           </div>
@@ -330,7 +328,7 @@ export function SidebarAppManagementPage({
         id={`${uid}-client-panel`}
         role="tabpanel"
         aria-labelledby={`${uid}-client-tab-${focusedClient}`}
-        className="stack-md"
+        className="stack-sm"
       >
         <SidebarClientHeroCard
           key={focusedClient}
@@ -339,6 +337,7 @@ export function SidebarAppManagementPage({
           privacyMode={privacyMode}
           actions={actions}
           lifecycle={lifecycle}
+          onOpenPackUpdater={() => setPackDialogOpen(true)}
           handleCodexPortableClone={handleCodexPortableClone}
           handleClaudePortableClone={handleClaudePortableClone}
           codexHeadingRef={codexHeading}
@@ -451,7 +450,7 @@ export function SidebarAppManagementPage({
                   {onOpenAudit && (
                     <div className="subtab-quick-strip">
                       <span className="inline-tip">
-                        当前默认使用内置离线中文词库；如需检查或同步远程词库，可前往「日志与词库」管理。
+                        默认使用内置离线中文词库，可通过上方「··· → 更新词库」一键同步本仓最新词库。
                       </span>
                       <button type="button" className="btn btn-sm" onClick={onOpenAudit}>
                         管理离线与远程词库
@@ -466,7 +465,7 @@ export function SidebarAppManagementPage({
                   id={`${uid}-subpanel-install`}
                   role="tabpanel"
                   aria-labelledby={`${uid}-subtab-install`}
-                  className="stack-md"
+                  className="stack-sm"
                 >
                   <div className="subtab-scope-row">
                     <span className="inline-tip">
@@ -522,20 +521,6 @@ export function SidebarAppManagementPage({
                     lockedApp={focusedClient}
                     embedded
                   />
-                  <details className="details-box">
-                    <summary>
-                      便携版分级卸载（L1–L4）
-                      {focusedManagedCount > 0 ? ` · 由本工具管理 ${focusedManagedCount} 份` : ""}
-                    </summary>
-                    <div className="mt-sm">
-                      <ManagedUninstallSection
-                        privacyMode={privacyMode}
-                        lifecycle={lifecycle}
-                        filterAppId={focusedClient}
-                        embedded
-                      />
-                    </div>
-                  </details>
                 </div>
               )}
             </div>
@@ -547,6 +532,16 @@ export function SidebarAppManagementPage({
         prompt={actions.runningProcessPrompt}
         onConfirm={actions.confirmCloseAndContinue}
         onCancel={actions.dismissRunningProcessPrompt}
+      />
+
+      <PackUpdaterDialog
+        open={packDialogOpen}
+        client={focusedClient}
+        isLocalized={isClientLocalized(focusedClient, scan)}
+        privacyMode={privacyMode}
+        activeSource={lifecycle?.activeDownloadSource}
+        actions={actions}
+        onClose={() => setPackDialogOpen(false)}
       />
 
       <UnverifiedVersionDialog

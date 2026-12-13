@@ -294,6 +294,7 @@ fn desktop_preview_receipts_are_private_client_bound_single_use_and_enforce_lock
     for (cmd, keys) in [
         ("get_connection_status", &["client"][..]),
         ("preview_connection_switch", &["client", "selection"][..]),
+        ("verify_connection_preview", &["client", "confirmation"][..]),
         ("confirm_connection_switch", &["client", "confirmation"][..]),
         ("discard_connection_preview", &["confirmation"][..]),
         ("recover_connection_switch", &["client"][..]),

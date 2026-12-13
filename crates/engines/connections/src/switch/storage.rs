@@ -56,6 +56,7 @@ fn client_dir(client: Client) -> &'static str {
         Client::Codex => "connection-codex",
         Client::ClaudeCode => "connection-claude-code",
         Client::ClaudeDesktop => "connection-claude-desktop",
+        Client::Antigravity => "connection-antigravity",
     }
 }
 /// Called under the same profile lock by writers of shared client configuration.
@@ -133,6 +134,18 @@ impl Scope {
             .iter()
             .map(|p| Ok((p.to_string(), read(&self.home.join(p))?)))
             .collect()
+    }
+    pub fn read_desktop_applied_entry(
+        &self,
+        files: &ProfileFiles,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        if self.client != Client::ClaudeDesktop {
+            return Ok(None);
+        }
+        let Some(rel) = profiles::desktop_applied_entry_rel_path(files)? else {
+            return Ok(None);
+        };
+        Ok(read(&self.home.join(rel))?.map(Zeroizing::new))
     }
     pub fn require_other_idle(&self) -> Result<()> {
         if safe(&self.outer.join("active-shared-tx.json"))?.try_exists()?

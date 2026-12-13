@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod asar_patch;
-mod native_menu;
 pub mod gateway;
+mod native_menu;
 pub mod portal_patch;
 pub mod preload_resolver;
 pub mod runtime;

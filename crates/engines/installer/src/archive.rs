@@ -118,7 +118,8 @@ pub fn inspect_msix_manifest_identity(archive_path: &Path) -> Result<MsixManifes
     let file = File::open(archive_path)?;
     let len = file.metadata()?.len();
     let mut directory_buffer = vec![0u8; rawzip::MAX_CENTRAL_DIRECTORY_RECORD_SIZE];
-    let (archive, directory_end) = open_archive(FileReader::from(file), len, &mut directory_buffer)?;
+    let (archive, directory_end) =
+        open_archive(FileReader::from(file), len, &mut directory_buffer)?;
     let mut local_buffer = vec![0u8; 2 * u16::MAX as usize];
     let mut entries = archive.entries(&mut directory_buffer);
     let mut count = 0u64;
@@ -511,7 +512,8 @@ fn extract_zip<R: ReaderAt>(
     if archive.entries_hint() > limits.max_files as u64 {
         return Err(invalid("ZIP 条目数超过安全上限"));
     }
-    let is_opc_msix = detect_opc_msix_archive(&archive, directory_end, limits, &mut directory_buffer)?;
+    let is_opc_msix =
+        detect_opc_msix_archive(&archive, directory_end, limits, &mut directory_buffer)?;
     reject_symlink_chain_within(dest, dest)?;
     create_synced_directories(dest)?;
     // Canonicalize `dest` so Windows receives a `\\?\` verbatim path, avoiding legacy MAX_PATH

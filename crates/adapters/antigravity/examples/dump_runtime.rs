@@ -10,11 +10,13 @@ use i18n_pack::{builtin_pack, PackEntry, PackLocale, PreloadAnchor, TargetApp};
 fn main() {
     let mut brand_mode = BrandTitleMode::English;
     let mut standalone_app = false;
+    let mut locale = PackLocale::ZhCn;
     let mut extra_entries: Vec<PackEntry> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--standalone-app" => standalone_app = true,
+            "--zh-tw" => locale = PackLocale::ZhTw,
             "--brand-mode" => {
                 let value = args.next().expect("missing value after --brand-mode");
                 brand_mode = match value.as_str() {
@@ -44,8 +46,7 @@ fn main() {
         }
     }
 
-    let mut pack =
-        builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).expect("load builtin pack");
+    let mut pack = builtin_pack(TargetApp::Antigravity, locale).expect("load builtin pack");
     pack.entries.extend(extra_entries);
 
     let mut builder = AsarFixtureBuilder::new();

@@ -1,8 +1,9 @@
+import { useEffect, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { CheckIcon } from "../../ui/Icons";
+import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
 import {
-  CLIENT_DISPLAY_NAMES,
   isClientLocalized,
   needsPortableCopy,
   type ClientKey,
@@ -14,6 +15,7 @@ export interface ClientLocalizationCardProps {
   scan: AllAppsScanReport | null;
   actions: LocalizationController;
   stepState: "active" | "done" | "waiting";
+  onOpenPackUpdater?: () => void;
 }
 
 export function ClientLocalizationCard({
@@ -21,7 +23,13 @@ export function ClientLocalizationCard({
   scan,
   actions,
   stepState,
+  onOpenPackUpdater,
 }: ClientLocalizationCardProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [client]);
   const {
     handleLocalizeCodex,
     handleOneClickLocalizeMsixCodex,
@@ -29,12 +37,10 @@ export function ClientLocalizationCard({
     handleOneClickLocalizeMsixClaude,
     handleLocalizeAntigravity,
     handleRestore,
-    handleLaunchApp,
   } = actions;
 
   const isCodex = client === "codex";
   const isClaude = client === "claude";
-  const clientName = CLIENT_DISPLAY_NAMES[client];
 
   const detected = isCodex
     ? Boolean(scan?.codex.detected)
@@ -101,11 +107,35 @@ export function ClientLocalizationCard({
     isLocalized &&
     Boolean(asarPath) &&
     !(isClaude && scan?.claude.installKind === "msix-store");
-  const canLaunch = detected && Boolean(installRoot) && !autoPortable && Boolean(handleLaunchApp);
+
+  const packMenuItem: StepMoreMenuItem[] = onOpenPackUpdater
+    ? [
+        {
+          id: "update-packs",
+          label: "更新词库",
+          onSelect: onOpenPackUpdater,
+        },
+      ]
+    : [];
 
   if (stepState === "done") {
+    const doneMoreItems: StepMoreMenuItem[] = canRestore
+      ? [
+          {
+            id: "relocalize",
+            label: "重新汉化",
+            disabled: !canLocalize,
+            onSelect: runLocalize,
+          },
+          ...packMenuItem,
+        ]
+      : packMenuItem;
+
     return (
-      <section className="step-card step-card--row step-card--done" aria-label="第 2 步：汉化增强">
+      <section
+        className={`step-card step-card--row step-card--done ${menuOpen ? "step-card--menu-open" : ""}`}
+        aria-label="第 2 步：汉化增强"
+      >
         <div className="step-header">
           <div className="step-title-group">
             <span className="step-index step-index--done" aria-hidden="true">
@@ -115,25 +145,7 @@ export function ClientLocalizationCard({
             <span className="step-summary">{backupPending ? "校验中…" : "已完成汉化"}</span>
           </div>
           <div className="step-inline-actions">
-            {canLaunch && (
-              <BusyButton
-                busyKey={`${client}:LaunchApp`}
-                className="btn step-inline-btn"
-                title={`打开 ${clientName}`}
-                onAction={() => handleLaunchApp(client, installRoot)}
-              >
-                打开应用
-              </BusyButton>
-            )}
-            <BusyButton
-              busyKey={busyKey}
-              className="btn step-inline-btn"
-              disabled={!canLocalize}
-              onAction={runLocalize}
-            >
-              重新汉化
-            </BusyButton>
-            {canRestore && (
+            {canRestore ? (
               <BusyButton
                 busyKey={`${client}:Restore`}
                 className="btn step-inline-btn"
@@ -141,6 +153,22 @@ export function ClientLocalizationCard({
               >
                 一键还原
               </BusyButton>
+            ) : (
+              <BusyButton
+                busyKey={busyKey}
+                className="btn step-inline-btn"
+                disabled={!canLocalize}
+                onAction={runLocalize}
+              >
+                重新汉化
+              </BusyButton>
+            )}
+            {doneMoreItems.length > 0 && (
+              <StepMoreMenu
+                ariaLabel="更多汉化操作"
+                onOpenChange={setMenuOpen}
+                items={doneMoreItems}
+              />
             )}
           </div>
         </div>
@@ -152,7 +180,7 @@ export function ClientLocalizationCard({
 
   return (
     <section
-      className={`step-card step-card--row ${isActive ? "step-card--active" : !detected ? "step-card--waiting" : ""}`}
+      className={`step-card step-card--row ${isActive ? "step-card--active" : !detected ? "step-card--waiting" : ""} ${menuOpen ? "step-card--menu-open" : ""}`}
       aria-label="第 2 步：汉化增强"
     >
       <div className="step-header">
@@ -167,22 +195,15 @@ export function ClientLocalizationCard({
             <span className="step-summary">校验备份中…</span>
           ) : hasBackup ? (
             <span className="step-summary">当前为原版，已保留备份</span>
+          ) : autoPortable ? (
+            <span className="step-summary">将生成便携副本，不影响原版</span>
           ) : (
-            <span className="step-summary">如正在运行将自动提示关闭</span>
+            <span className="step-summary">当前为原版，支持一键还原</span>
           )}
         </div>
 
         {detected && (
           <div className="step-inline-actions">
-            {canRestore && (
-              <BusyButton
-                busyKey={`${client}:Restore`}
-                className="btn step-inline-btn"
-                onAction={() => handleRestore(client, asarPath, installRoot)}
-              >
-                一键还原
-              </BusyButton>
-            )}
             <BusyButton
               busyKey={busyKey}
               className="btn btn-primary step-cta-btn"
@@ -191,6 +212,13 @@ export function ClientLocalizationCard({
             >
               一键汉化
             </BusyButton>
+            {packMenuItem.length > 0 && (
+              <StepMoreMenu
+                ariaLabel="更多汉化操作"
+                onOpenChange={setMenuOpen}
+                items={packMenuItem}
+              />
+            )}
           </div>
         )}
       </div>

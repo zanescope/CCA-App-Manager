@@ -5,6 +5,7 @@ import { BusyProvider } from "../../src/shared/BusyButton";
 import { FlavorProvider } from "../../src/app/FlavorContext";
 import { InstallerCatalogSection } from "../../src/features/lifecycle/InstallerCatalogSection";
 import { LocalizationPage } from "../../src/features/localization/LocalizationPage";
+import { WorkbenchHeader } from "../../src/app/WorkbenchHeader";
 import { RunningProcessDialog } from "../../src/features/localization/RunningProcessDialog";
 import { SidebarAppManagementPage } from "../../src/features/localization/SidebarAppManagementPage";
 import {
@@ -1036,12 +1037,18 @@ test("Step 1 downloads in privacy mode and leaves an unpinned macOS installer fo
       refreshAuditLogs: async () => {},
     });
     return (
-      <LocalizationPage
-        scan={lifecycle.scan}
-        privacyMode={true}
-        actions={noopActions}
-        lifecycle={lifecycle}
-      />
+      <>
+        <WorkbenchHeader
+          scanning={Boolean(lifecycle.scanning)}
+          onRescan={async () => {}}
+        />
+        <LocalizationPage
+          scan={lifecycle.scan}
+          privacyMode={true}
+          actions={noopActions}
+          lifecycle={lifecycle}
+        />
+      </>
     );
   }
 
@@ -1074,8 +1081,14 @@ test("Step 1 downloads in privacy mode and leaves an unpinned macOS installer fo
   );
   expect(ipc.launchVerifiedInstaller).not.toHaveBeenCalled();
 
-  // Floating route menu switches route in one click without inserting an in-flow block
-  const switchBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "切换线路");
+  // Route switcher sits in the right action group after 打开应用 (pure text, no icon) and switches cleanly
+  const actionGroup = container.querySelector(".client-well-wrap .client-action-group");
+  expect(actionGroup).toBeTruthy();
+  const groupButtons = [...actionGroup.querySelectorAll("button")];
+  expect(groupButtons.map((b) => b.textContent?.trim())).toEqual(["打开应用", "切换线路"]);
+  expect(groupButtons.every((b) => b.querySelector("svg") === null)).toBe(true);
+
+  const switchBtn = actionGroup.querySelector('button[aria-label="切换下载线路"]');
   expect(switchBtn).toBeTruthy();
   await act(async () => switchBtn.click());
   expect(container.querySelector(".source-picker-popover")).toBeNull();
@@ -1089,7 +1102,7 @@ test("Step 1 downloads in privacy mode and leaves an unpinned macOS installer fo
   expect(routeItems[0].getAttribute("aria-checked")).toBe("true");
   await act(async () => routeItems[1].click());
   expect(container.querySelector('[role="menu"][aria-label="切换下载线路"]')).toBeNull();
-  expect(switchBtn.getAttribute("title")).toBe("当前线路：GitHub 直连");
+  expect(switchBtn.getAttribute("title")).toBe("切换下载线路（当前：GitHub 直连）");
 });
 
 test("Codex one-click update opens RunningProcessDialog on process_running, closes Codex, and retries install without re-downloading", async () => {

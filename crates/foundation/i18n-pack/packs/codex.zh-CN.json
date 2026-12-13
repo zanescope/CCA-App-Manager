@@ -64,7 +64,7 @@
     {"key":"ui.refreshing_session","source":"Refreshing session…","target":"正在刷新会话…","scope":"ui","staticJs":true},
     {"key":"ui.switching_workspaces","source":"Switching workspaces…","target":"正在切换工作区…","scope":"ui","staticJs":true},
     {"key":"ui.switching_accounts","source":"Switching accounts…","target":"正在切换账号…","scope":"ui","staticJs":true},
-    {"key":"ui.update_checks_starting","source":"Update checks are starting","target":"正在开始检查更新","scope":"ui","staticJs":true},
+    {"key":"ui.update_checks_starting","source":"Update checks are starting","target":"正在启动更新检查","scope":"ui","staticJs":true},
     {"key":"dialog.trace_buffer_full_title","source":"Performance trace recording stopped","target":"性能追踪录制已停止","scope":"dialog","staticJs":true},
     {"key":"dialog.trace_buffer_full_detail","source":"The recording reached its capacity.","target":"录制已达到容量上限。","scope":"dialog","staticJs":true},
     {"key":"dialog.trace_upload_failed_title","source":"Performance trace submission did not finish","target":"性能追踪提交未完成","scope":"dialog","staticJs":true},
@@ -199,7 +199,7 @@
       "longDescription": "通过广度探索、定向追问、信源核对与基于证据的综合分析解决复杂问题。深度研究会将调研任务委派给专用研究子代理，并交付附带引用与视觉校验的 DOCX 报告。",
       "category": "研究",
       "defaultPrompt": [
-        "以高推理档位委派专用子代理开展深度研究，并交付附引用的 DOCX 报告。",
+        "以高推理强度委派专用子代理开展深度研究，并交付附引用的 DOCX 报告。",
         "基于最新一手来源对比这些方案，输出 DOCX 报告。",
         "调研此主题并核对冲突证据，整理成 DOCX 简报。"
       ]
@@ -311,7 +311,7 @@
     "electron.traceRecording.uploadFailed.close": "关闭",
     "codex.command.toggleDebugModal": "切换调试面板",
     "debug.sidebarRamUsageIndicator.toggle": "显示/隐藏内存占用",
-    "desktop.windowsUpdate.initializing": "正在开始检查更新",
+    "desktop.windowsUpdate.initializing": "正在启动更新检查",
     "codex.command.showWorkspaceTabView": "完整视图",
     "electron.appMenu.trace.restartStartup": "重启并记录启动性能"
   }

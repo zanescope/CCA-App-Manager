@@ -145,12 +145,19 @@ fn live_antigravity_verifies_official_google_signature_and_unanchored_structural
     let verifier = SignatureVerifierRegistry::production().verifier_for("antigravity");
     let status = verifier.verify_installation(&root, Some(&exe));
     assert!(
-        matches!(status, electron_state::CodeSignatureStatus::VerifiedOfficial { .. }),
+        matches!(
+            status,
+            electron_state::CodeSignatureStatus::VerifiedOfficial { .. }
+        ),
         "expected VerifiedOfficial for real Antigravity.exe, got {status:?}"
     );
 
     // 2. Live structural standalone preload resolution with ZERO preload_anchors MUST pick dist/preload.js.
-    let mut pack = i18n_pack::builtin_pack(i18n_pack::TargetApp::Antigravity, i18n_pack::PackLocale::ZhCn).unwrap();
+    let mut pack = i18n_pack::builtin_pack(
+        i18n_pack::TargetApp::Antigravity,
+        i18n_pack::PackLocale::ZhCn,
+    )
+    .unwrap();
     pack.preload_anchors.clear();
     let plan = adapter_antigravity::plan_antigravity_asar_file(
         &asar,

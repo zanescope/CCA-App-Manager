@@ -2251,7 +2251,11 @@ fn official_codex_opc_msix_archive_install_persists_provenance_recovers_and_clea
         store_signed_bindings_pe,
     );
     let msix_path = base.join("codex-desktop-26.1209.21055-windows-x64.msix");
-    fs::write(&msix_path, installer::build_zip_from_files(&msix_entries).unwrap()).unwrap();
+    fs::write(
+        &msix_path,
+        installer::build_zip_from_files(&msix_entries).unwrap(),
+    )
+    .unwrap();
 
     let guard = PathGuard::empty();
     guard.allow_root(&base).unwrap();
@@ -2264,10 +2268,8 @@ fn official_codex_opc_msix_archive_install_persists_provenance_recovers_and_clea
     )
     .with_codex_config_path(codex_home.join("config.toml"))
     .with_signature_verifiers(
-        workbench::SignatureVerifierRegistry::conservative().with_verifier_override(
-            "codex",
-            std::sync::Arc::new(VerifiedMsixArchiveVerifier),
-        ),
+        workbench::SignatureVerifierRegistry::conservative()
+            .with_verifier_override("codex", std::sync::Arc::new(VerifiedMsixArchiveVerifier)),
     );
     let stopped = StaticProbe(vec![]);
 
@@ -2283,7 +2285,8 @@ fn official_codex_opc_msix_archive_install_persists_provenance_recovers_and_clea
         )
         .unwrap_err();
     assert!(
-        forged_err.message.contains("size mismatch") || forged_err.message.contains("不是有效的 Codex"),
+        forged_err.message.contains("size mismatch")
+            || forged_err.message.contains("不是有效的 Codex"),
         "expected PE size mismatch rejection without verified MSIX provenance, got: {forged_err}"
     );
     let (_, state_dir) = shared_root.install_dir_for(&dest_root).unwrap();
@@ -2306,7 +2309,9 @@ fn official_codex_opc_msix_archive_install_persists_provenance_recovers_and_clea
             installer::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
         )
         .unwrap_err();
-    assert!(crash_err.message.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+    assert!(crash_err
+        .message
+        .contains("AfterNewRenamedBeforeNewPublishedJournal"));
     assert!(state_dir.join("dir-publish.json").is_file());
     assert!(!prov_path.exists());
 
@@ -2345,7 +2350,12 @@ fn official_codex_opc_msix_archive_install_persists_provenance_recovers_and_clea
         .resolve_install_target_from_asar("codex", Path::new(&installed.asar_path))
         .unwrap();
     coord
-        .execute_guarded_codex_restore(&target, "tx-msix-restore", &VerifiedMsixArchiveVerifier, &stopped)
+        .execute_guarded_codex_restore(
+            &target,
+            "tx-msix-restore",
+            &VerifiedMsixArchiveVerifier,
+            &stopped,
+        )
         .unwrap();
     assert_eq!(fs::read(&target.primary_asar).unwrap(), asar_bytes);
 
@@ -2381,7 +2391,11 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
         std::env::var("CCA_LIVE_CODEX_MSIX")
             .expect("CCA_LIVE_CODEX_MSIX env var must point to a local official Codex .msix"),
     );
-    assert!(msix_path.is_file(), "MSIX not found: {}", msix_path.display());
+    assert!(
+        msix_path.is_file(),
+        "MSIX not found: {}",
+        msix_path.display()
+    );
 
     let base = fresh_base("live_official_codex_msix");
     let dest_root = base.join("Apps").join("codex");

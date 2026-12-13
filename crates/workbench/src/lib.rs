@@ -12,8 +12,8 @@ pub mod coordinator;
 pub mod deep_clean;
 pub mod diagnostics;
 mod download;
-mod installer_trust;
 pub mod error;
+mod installer_trust;
 pub mod operation_guard;
 pub mod pack_updates;
 pub mod path_guard;
@@ -104,4 +104,6 @@ pub use tx_engine::{
     SharedStateRoot, TxJournal,
 };
 pub use verifier::evidence::{VerificationEstimate, VerificationEvidence, VerificationSelection};
-pub use verifier::{probe_portal_account, ModelsCheckReport, PortalProbeKind, PortalProbeResult};
+pub use verifier::{
+    probe_portal_account, AuthEvidence, ModelsCheckReport, PortalProbeKind, PortalProbeResult,
+};

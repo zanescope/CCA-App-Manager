@@ -106,6 +106,9 @@ pub struct VerifiedInstallerLaunchResult {
     pub launch_mode: String,
     pub exit_code: Option<i32>,
     pub waited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub portable_sync_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,7 +252,10 @@ fn sanitize_url_without_query(raw: &str) -> String {
     }
 }
 
-fn validate_mirror_prefix(raw: &str) -> Result<String, WorkbenchError> {
+fn validate_mirror_prefix_with_policy(
+    raw: &str,
+    address_policy: AddressPolicy,
+) -> Result<String, WorkbenchError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(WorkbenchError::precondition("镜像代理前缀不能为空。"));
@@ -261,12 +267,13 @@ fn validate_mirror_prefix(raw: &str) -> Result<String, WorkbenchError> {
     }
     let parsed = Url::parse(trimmed)
         .map_err(|_| WorkbenchError::precondition("镜像代理前缀必须是合法的 HTTPS 地址。"))?;
-    AddressPolicy::PublicHttps
+    address_policy
         .validate(&parsed)
         .map_err(|msg| WorkbenchError::precondition(format!("镜像代理前缀不受允许：{msg}")))?;
+    let disallow_explicit_port = matches!(address_policy, AddressPolicy::PublicHttps);
     if !parsed.username().is_empty()
         || parsed.password().is_some()
-        || parsed.port().is_some()
+        || (disallow_explicit_port && parsed.port().is_some())
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
@@ -281,31 +288,39 @@ fn validate_mirror_prefix(raw: &str) -> Result<String, WorkbenchError> {
     Ok(normalized)
 }
 
-fn resolve_with_mirror_prefix(
+pub(crate) fn resolve_with_mirror_prefix_with_policy(
     target_url: &str,
     mirror_prefix: Option<&str>,
+    address_policy: AddressPolicy,
 ) -> Result<String, WorkbenchError> {
     let trimmed_target = target_url.trim();
     let parsed_target = Url::parse(trimmed_target)
         .map_err(|_| WorkbenchError::precondition("目标地址必须是合法的公网 HTTPS URL。"))?;
-    AddressPolicy::PublicHttps
+    address_policy
         .validate(&parsed_target)
         .map_err(|msg| WorkbenchError::precondition(format!("目标地址不受允许：{msg}")))?;
 
     let Some(raw_prefix) = mirror_prefix.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(trimmed_target.to_string());
     };
-    let prefix = validate_mirror_prefix(raw_prefix)?;
+    let prefix = validate_mirror_prefix_with_policy(raw_prefix, address_policy)?;
     if trimmed_target.starts_with(&prefix) {
         return Ok(trimmed_target.to_string());
     }
     let combined = format!("{prefix}{trimmed_target}");
     let parsed_combined = Url::parse(&combined)
         .map_err(|_| WorkbenchError::precondition("拼接镜像代理后的下载地址无效。"))?;
-    AddressPolicy::PublicHttps
+    address_policy
         .validate(&parsed_combined)
         .map_err(|msg| WorkbenchError::precondition(format!("镜像代理目标地址不受允许：{msg}")))?;
     Ok(combined)
+}
+
+fn resolve_with_mirror_prefix(
+    target_url: &str,
+    mirror_prefix: Option<&str>,
+) -> Result<String, WorkbenchError> {
+    resolve_with_mirror_prefix_with_policy(target_url, mirror_prefix, AddressPolicy::PublicHttps)
 }
 
 fn sanitize_filename_segment(raw: &str) -> String {
@@ -926,6 +941,11 @@ impl OperationCoordinator {
             (true, None) => "安装程序进程已结束".to_string(),
             (false, _) => "已移交系统安装程序运行".to_string(),
         };
+        let sync_suffix = result
+            .portable_sync_note
+            .as_deref()
+            .map(|note| format!("；{note}"))
+            .unwrap_or_default();
         self.audit_store.try_push(AuditRecord {
             timestamp: Utc::now().to_rfc3339(),
             app: result.app_id.clone(),
@@ -937,8 +957,8 @@ impl OperationCoordinator {
             after_sha256: Some(result.sha256.clone()),
             backup_path: None,
             note: format!(
-                "已启动经 SHA-256 校验的安装程序 {}（模式：{}，{}）",
-                result.file_name, result.launch_mode, outcome_text
+                "已启动经 SHA-256 校验的安装程序 {}（模式：{}，{}）{}",
+                result.file_name, result.launch_mode, outcome_text, sync_suffix
             ),
             files: Vec::new(),
         })?;
@@ -1378,6 +1398,7 @@ mod tests {
             launch_mode: "direct-exe".into(),
             exit_code: Some(0),
             waited: true,
+            portable_sync_note: None,
         };
         coord.record_verified_installer_launch(&result).unwrap();
         let records = coord.audit_store.list_with_privacy(false).unwrap();

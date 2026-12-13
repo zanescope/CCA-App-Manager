@@ -54,6 +54,14 @@ fn json_fields(name: &str) -> &'static [(&'static str, &'static str)] {
         ],
         "configLibrary/_meta.json" => &[("appliedId", "/appliedId"), ("entries", "/entries")],
         "claude_desktop_config.json" => &[("deploymentMode", "/deploymentMode")],
+        "config.json" => &[
+            ("gateway.enabled", "/gateway/enabled"),
+            ("gateway.url", "/gateway/url"),
+            ("gateway.wireProtocol", "/gateway/wireProtocol"),
+            ("gateway.apiKey", "/gateway/apiKey"),
+            ("models.defaultModelId", "/models/defaultModelId"),
+            ("models.list", "/models/list"),
+        ],
         _ => &[
             ("inferenceProvider", "/inferenceProvider"),
             ("inferenceCredentialKind", "/inferenceCredentialKind"),

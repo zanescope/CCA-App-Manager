@@ -1,0 +1,119 @@
+import { useEffect, useRef, useState } from "react";
+import { CheckIcon, GlobeIcon } from "../../ui/Icons";
+import type { DownloadSourceProfile } from "./catalogSources";
+
+export interface SourceRouteMenuProps {
+  sources: DownloadSourceProfile[];
+  activeSourceId: string;
+  activeSourceLabel: string | null;
+  privacyMode: boolean;
+  disabled?: boolean;
+  variant?: "icon" | "button";
+  buttonClassName?: string;
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
+  onSelect: (id: string) => void;
+}
+
+export function SourceRouteMenu({
+  sources,
+  activeSourceId,
+  activeSourceLabel,
+  privacyMode,
+  disabled = false,
+  variant = "button",
+  buttonClassName,
+  open: controlledOpen,
+  onOpenChange,
+  onSelect,
+}: SourceRouteMenuProps) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setUncontrolledOpen(next);
+    onOpenChange?.(next);
+  };
+
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function onPointerDown(event: MouseEvent) {
+      if (anchorRef.current && !anchorRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    }
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  if (sources.length < 2) return null;
+
+  const tooltip = activeSourceLabel ? `切换下载线路（当前：${activeSourceLabel}）` : "切换下载线路";
+
+  return (
+    <div ref={anchorRef} className={`source-menu-anchor ${open ? "source-menu-anchor--open" : ""}`}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={
+          variant === "icon"
+            ? `utility-icon-btn ${open ? "utility-icon-btn--open" : ""}`
+            : `${buttonClassName ?? "btn step-inline-btn"} ${open ? "source-menu-trigger--open" : ""}`
+        }
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="切换下载线路"
+        title={tooltip}
+        disabled={disabled}
+        onClick={() => setOpen(!open)}
+      >
+        {variant === "icon" ? <GlobeIcon size={15} /> : "切换线路"}
+      </button>
+      {open && (
+        <div role="menu" aria-label="切换下载线路" className="custom-select-menu source-menu">
+          <div className="custom-select-group-label" role="presentation">
+            下载线路
+          </div>
+          {sources.map((src) => {
+            const label = privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label;
+            const selected = src.id === activeSourceId;
+            return (
+              <button
+                key={src.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={selected}
+                className={`custom-select-option ${selected ? "selected" : ""}`}
+                onClick={() => {
+                  onSelect(src.id);
+                  setOpen(false);
+                  triggerRef.current?.focus();
+                }}
+              >
+                <span className="custom-select-option-label">{label}</span>
+                {selected && (
+                  <span className="custom-select-check" aria-hidden="true">
+                    <CheckIcon size={13} />
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

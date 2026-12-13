@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use crate::coordinator::OperationCoordinator;
 use crate::operation_guard::OperationPhase;
-use crate::process_guard::{check_app_processes_for_target_with_probe, ProcessProbe};
+use crate::process_guard::{check_app_processes_for_installer_launch, ProcessProbe};
 use crate::store_upgrade::{
     compare_dotted_versions, StoreUpgradeDriver, WindowsStoreUpgradeDriver,
 };
@@ -188,6 +188,13 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> DesktopInstaller<'
                 .map(|p| (Some(p.package_version), Some(p.install_location)))
                 .unwrap_or_default());
         }
+        if self.client == "claude" {
+            let (native_ver, native_root, _is_store) =
+                crate::scan::discover_native_claude_installation(self.coordinator);
+            if native_root.is_some() || native_ver.is_some() {
+                return Ok((native_ver, native_root));
+            }
+        }
         let scan = crate::scan::scan_all_apps(self.coordinator, true)?;
         let (version, root) = if self.client == "claude" {
             (scan.claude.app_version, scan.claude.install_root)
@@ -276,12 +283,8 @@ impl OperationCoordinator {
             result: RefCell::default(),
         };
         let (current, root) = driver.discover()?;
-        if let Some(blocked) =
-            check_app_processes_for_target_with_probe(client, root.as_deref(), None, probe)
-                .into_blocking_error()
-        {
-            return Err(blocked);
-        }
+        // Compare versions BEFORE asking the user to close a running client so an older or
+        // incomparable installer never kills an active app just to abort with a downgrade error.
         if current.as_deref().is_some_and(|v| {
             !matches!(
                 compare_dotted_versions(v, &expected),
@@ -291,6 +294,12 @@ impl OperationCoordinator {
             return Err(WorkbenchError::precondition(
                 "安装包版本较低或无法比较，已保留当前版本。",
             ));
+        }
+        if let Some(blocked) =
+            check_app_processes_for_installer_launch(client, root.as_deref(), probe)
+                .into_blocking_error()
+        {
+            return Err(blocked);
         }
         let tx_id = tx_engine::next_tx_id("native");
         let _guard = self.operation_tracker.enter(
@@ -320,6 +329,27 @@ impl OperationCoordinator {
         }
         let (launch_mode, exit_code, waited) =
             observed.unwrap_or_else(|| ("reconciled".into(), Some(0), true));
+        let portable_sync_note = if client == "claude" && waited && exit_code == Some(0) {
+            let (after_ver, after_root, is_store) =
+                crate::scan::discover_native_claude_installation(self);
+            if is_store {
+                if let (Some(store_root), Some(store_ver)) = (after_root, after_ver) {
+                    let sig_verifier = self.signature_verifier_for("claude");
+                    self.sync_existing_claude_portable_after_store_upgrade(
+                        &store_root,
+                        &store_ver,
+                        sig_verifier.as_ref(),
+                        probe,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(VerifiedInstallerLaunchResult {
             app_id: app_id.into(),
             file_name: file.file_name.clone(),
@@ -328,6 +358,7 @@ impl OperationCoordinator {
             launch_mode,
             exit_code,
             waited,
+            portable_sync_note,
         })
     }
 }

@@ -999,3 +999,91 @@ fn live_windows_host_scan_detects_claude_developer_msix_and_verifies_p7x() {
         "Hardened AppxSignature.p7x + AXBM verification must verify real Claude MSIX: {provenance:?}"
     );
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn claude_portable_sync_upgrades_registered_copy_and_blocks_downgrade_or_unregistered() {
+    let build_store = |base: &Path, msix_ver: &str, app_ver: &str| {
+        let root = base.join(format!("Claude_{msix_ver}_x64__pzs8sxrjxfjjc"));
+        let res = root.join("app").join("resources");
+        fs::create_dir_all(&res).unwrap();
+        fs::write(
+            root.join("AppxManifest.xml"),
+            format!(
+                r#"<?xml version="1.0"?><Package><Identity Name="Claude" Publisher="CN=Anthropic, PBC" Version="{msix_ver}" /></Package>"#
+            ),
+        )
+        .unwrap();
+        let mut app_builder = AsarFixtureBuilder::new();
+        app_builder
+            .with_package_version("claude", app_ver)
+            .add_text(
+                "dist/main.js",
+                r#"const menu = [{ label: "Quit Claude" }];"#,
+            );
+        let (app_bytes, app_sha) = app_builder.build_bytes().unwrap();
+        fs::write(res.join("app.asar"), &app_bytes).unwrap();
+        let mut ion_builder = AsarFixtureBuilder::new();
+        ion_builder.add_text(
+            "assets/renderer.js",
+            r#"const ui = [{ title: "New Conversation" }];"#,
+        );
+        let (ion_bytes, ion_sha) = ion_builder.build_bytes().unwrap();
+        fs::write(res.join("ion-dist.asar"), &ion_bytes).unwrap();
+        let exe =
+            build_synthetic_electron_exe(&[("app.asar", &app_sha), ("ion-dist.asar", &ion_sha)]);
+        fs::write(root.join("app").join("Claude.exe"), &exe).unwrap();
+        root
+    };
+
+    let tmp = tempdir().unwrap();
+    let store_v1 = build_store(tmp.path(), "18.35363.2.0", "18.35363.2");
+    let store_v2 = build_store(tmp.path(), "19.100.0.0", "19.100.0");
+    let dest_portable = tmp.path().join("claude-portable");
+    let unregistered = tmp.path().join("unregistered-dir");
+    fs::create_dir_all(&unregistered).unwrap();
+    fs::write(unregistered.join("keep.txt"), b"important").unwrap();
+
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "community",
+    )
+    .with_signature_verifiers(
+        workbench::SignatureVerifierRegistry::conservative()
+            .with_verifier_override("claude", std::sync::Arc::new(VerifiedStoreMock)),
+    );
+
+    // 1. Fresh clone creates v18.35363.2 portable copy
+    let clone_report = coordinator
+        .prepare_claude_portable_copy(&store_v1, Some(&dest_portable), &NoProcesses)
+        .unwrap();
+    assert_eq!(clone_report.app_version, "18.35363.2.0");
+
+    // 2. Sync refuses to overwrite an unregistered non-empty directory
+    let err_unreg = coordinator
+        .sync_claude_portable_from_store_root(&store_v2, &unregistered, &NoProcesses)
+        .expect_err("must refuse overwriting unregistered directory");
+    assert_eq!(err_unreg.code, workbench::ErrorCode::PreconditionFailed);
+    assert!(unregistered.join("keep.txt").is_file());
+
+    // 3. Sync atomically upgrades registered portable copy from v18 -> v19
+    let sync_report = coordinator
+        .sync_claude_portable_from_store_root(&store_v2, &dest_portable, &NoProcesses)
+        .expect("sync must upgrade existing registered Claude portable copy");
+    assert_eq!(sync_report.app_version, "19.100.0.0");
+    let synced_ver = asar_core::open_header(Path::new(&sync_report.primary_asar_path))
+        .unwrap()
+        .extract_package_version()
+        .unwrap();
+    assert_eq!(synced_ver, "19.100.0");
+
+    // 4. Sync strictly refuses downgrading v19 back to v18
+    let err_downgrade = coordinator
+        .sync_claude_portable_from_store_root(&store_v1, &dest_portable, &NoProcesses)
+        .expect_err("must refuse downgrading a newer Claude portable copy");
+    assert_eq!(err_downgrade.code, workbench::ErrorCode::PreconditionFailed);
+}

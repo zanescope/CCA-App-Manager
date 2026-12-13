@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Production preload in an isolated world, with the separate React text nodes
+// and UI/content boundaries used by Antigravity Desktop 2.40.
+import assert from "node:assert/strict";
+
+function mountLabels() {
+  document.body.className = "theme-standalone";
+  document.body.innerHTML = `
+    <div id="root"><main class="agy-shell">
+      <nav role="navigation">
+        <div data-testid="section-header" data-title="Projects"><h2><button aria-expanded="true"><span id="projects">Projects</span></button></h2></div>
+        <button id="userTitle">Projects</button>
+        <div data-testid="conversation-row-sidebar">
+          <span id="row">Review</span><span id="time" class="tabular-nums" data-screenshot-volatile>8m</span>
+          <button id="archive" aria-label="Archive conversation"></button>
+        </div>
+      </nav>
+      <div data-testid="settings-main-scroller">
+        <h2 id="price">Plan</h2>
+        <textarea id="feedback" placeholder="Describe the bug you encountered...">Review</textarea>
+        <input id="api" type="password" data-testid="gemini-api-key-input" placeholder="Enter API key" value="Projects">
+        <input id="shortcut" aria-label="Search shortcuts" placeholder="Search shortcuts...">
+        <button id="keys" aria-label="Add shortcut for Review"></button>
+        <span id="identity">Send feedback as test@example.invalid</span>
+      </div>
+      <div data-testid="agent-response" id="agent">
+        <button data-testid="worked-for-collapsible"><span id="work">Worked for 17s</span></button>
+        <button data-testid="step-plan-chip" id="plan" aria-label="5/5 steps. Show plan">5/5 steps</button>
+        <div data-testid="step-plan"><ol id="planList" aria-label="Plan, 5 of 5 steps done"><li>Review</li></ol></div>
+        <div data-testid="changed-files-card-header">
+          <span id="fileCount">2 files changed</span>
+          <button data-testid="changed-files-card-review"><span id="review">Review</span></button>
+        </div>
+        <div data-step-index="0">
+          <div class="group select-none min-h-8"><span class="text-muted-foreground" id="op">Created</span><span id="filename">Created</span></div>
+          <div><div class="border-b"><span id="questions"></span></div><div data-testid="ask-question-entry-readonly">
+            <div class="prose" id="questionText">(Recommended) Review</div>
+            <div class="prose"><p id="answer">(Recommended) Review</p></div><template></template>
+          </div></div>
+          <div class="group select-none min-h-8"><span id="task" class="truncate">Checked task $&amp; Project</span></div>
+          <div class="group select-none min-h-8">
+            <span id="exit" class="truncate"> · Exited with code 1</span>
+            <span id="code" class="font-mono">Exited with code 1</span>
+            <span id="status" title="Scan $&amp; finished">Scan $&amp; finished</span>
+          </div>
+        </div>
+        <button data-testid="tool-group-collapsible" id="tools">Explored file, ran commands, edited file</button>
+        <div data-markdown-root id="body"><button data-testid="worked-for-collapsible">Worked for 17s</button></div>
+        <div id="prose">Review</div>
+      </div>
+      <div data-cca-no-i18n><input id="blocked" data-testid="fastpick-input" placeholder="Search Projects"></div>
+      <div data-testid="project-selector-search"><input id="project" placeholder="Search Projects" value="Find"></div>
+      <input id="fast" data-testid="fastpick-input" placeholder="Search for conversations...">
+      <div data-testid="fastpick-item-example" role="option"><span id="resultTime" data-screenshot-volatile class="tabular-nums">3d</span></div>
+      <div class="browser-hole-opaque" tabindex="0" id="panel" aria-label="Side Question header"></div>
+      <div role="textbox" contenteditable="true" aria-label="Ask a side question" id="side">Review</div>
+      <input data-testid="browser-url-input" id="address" aria-label="Address bar"
+        placeholder="Enter a URL (e.g. http://localhost:8080)" value="https://example.invalid/Review">
+      <div id="more" role="option" class="text-muted-foreground cursor-pointer"></div>
+      <div data-testid="plugin-detail">
+        <section aria-label="Readme"><div class="prose">
+          <h2 id="swarm">Swarm Plugin</h2><p id="pluginText">Review</p>
+          <p id="drive"></p>
+        </div></section>
+      </div>
+      <div data-testid="customizations-marketplace"><button id="add" aria-label="Add Firebase"></button></div>
+      <button id="diff" class="group relative overflow-hidden rounded-md"></button>
+      <span id="quota">You have used some of your weekly limit, it will fully refresh in 6 days, 21 hours.</span>
+      <span id="count">2 active conversations and 4 archived conversations</span>
+      <button id="details">Show 3 breakdowns</button>
+      <span id="upload">Upload all local (3)</span>
+      <span id="folders">Work locally on a/$&amp;/, b/</span>
+      <span id="model" data-testid="model-selector-orchestrator-model">Gemini 4 Neon High</span>
+      <div data-testid="project-selector-item" data-project-name="Projects"><span id="personal">Projects</span>
+        <button id="configure" data-testid="project-selector-item-settings" aria-label="Project Settings"></button>
+      </div>
+      <span id="reset">Resets in 6d 21h</span>
+      <span role="option" id="command">plan</span>
+      <span role="option" id="compact">compact</span>
+      <span id="alias">Orchestrator (Neon)</span>
+      <span id="group">Models within this group: Gemini 4 Neon, Orchestrator (Carbon)</span>
+      <div role="textbox" contenteditable="true" aria-label="Message input" id="draft">Review</div>
+      <div data-testid="automation-schedule-editor"><span data-testid="schedule-time" id="clock">9:00 AM</span></div>
+    </main></div>`;
+  window.labelById = id => document.getElementById(id);
+  labelById("questions").append("2", " question", "s");
+  labelById("more").append("Show ", "8", " more...");
+  labelById("drive").append("Find and organize your Google Drive.\n", "Search across your files, tidy up folders, ",
+    "share them with the right people, and download or export them as PDF, CSV, or Markdown.");
+  labelById("diff").append("+", "27", " more", " ", "lines");
+}
+
+// The 48 groups recorded during the 2.40 UI review contain 61 variants.
+// Dynamic examples use fictitious project, task and account identifiers.
+function mountReviewSamples() {
+  const groups = [
+    ["Projects"],
+    ["Conversations"],
+    ["Search for conversations..."],
+    ["Search for commands..."],
+    ["Search for files in the project..."],
+    ["Search projects..."],
+    ["Search settings..."],
+    ["Search Projects"],
+    ["Work locally on docs/, lib/"],
+    ["Worktree from docs/, lib/"],
+    ["Select Environment (Ctrl+.)"],
+    ["Worked for 17s", "Worked for 17m"],
+    ["5/5 steps"],
+    ["Explored"],
+    ["Explored files, ran commands", "Explored file, ran commands, edited file", "Explored files, ran commands, edited files"],
+    ["Analyzed", "Created", "Ran", "Searched", "Edited"],
+    ["Checked task Verify-A"],
+    ["Verify-A finished"],
+    ["Notification timeout reached"],
+    ["Exited with code 1"],
+    ["2 questions"],
+    ["(Recommended)"],
+    ["2 files changed"],
+    ["Review"],
+    ["Find"],
+    ["Search or enter a URL"],
+    ["Untitled"],
+    ["What should the agent do on each run? For example: summarize new bugs assigned to me and anything that changed overnight."],
+    ["at 9:00 AM"],
+    ["High", "XHigh", "Medium", "Low"],
+    ["Search customizations..."],
+    ["Upload all local (3)"],
+    ["Customizations"],
+    ["Search shortcuts..."],
+    ["You can upgrade to a higher Google AI Ultra plan to receive the highest rate limits."],
+    ["Enter API key"],
+    ["You have used some of your weekly limit, it will fully refresh in 6 days, 21 hours."],
+    ["You have used some of your 5-hour limit, it will fully refresh in 4 hours, 8 minutes."],
+    ["Models within this group: Gemini 4 Neon, Orchestrator (Argon)"],
+    ["Show 3 breakdowns", "Show 36 breakdowns"],
+    ["1 active conversation", "3 active conversations", "2 active conversations and 4 archived conversations"],
+    ["Describe the bug you encountered..."],
+    ["Please list the steps to reproduce the issue"],
+    ["Describe the feature you would like to see..."],
+    ["Describe your auth or billing issue..."],
+    ["Describe your Remote Control issue..."],
+    ["Enter your feedback here..."],
+    ["Send feedback as demo@example.invalid"],
+  ];
+  const root = document.querySelector(".agy-shell");
+  window.reviewSamples = [];
+  groups.forEach((variants, index) => {
+    const n = index + 1;
+    for (const source of variants) {
+      const wrapper = document.createElement("div");
+      const attr = [3,4,5,6,7,8,25,26,27,28,31,34,36,42,43,44,45,46,47].includes(n);
+      const inputs = {
+        8:"project-selector-search", 26:"new-tab-search", 27:"new-sidecar-name",
+        28:"new-sidecar-prompt", 31:"customizations-search", 36:"gemini-api-key-input",
+      };
+      if (n <= 2) {
+        wrapper.innerHTML = '<nav role="navigation"><div data-testid="section-header"><h2><button><span></span></button></h2></div></nav>';
+        wrapper.querySelector("[data-testid]").dataset.title = source;
+      } else if (attr) {
+        const field = document.createElement(n === 28 || n >= 42 ? "textarea" : "input");
+        if (n >= 42) wrapper.dataset.testid = "settings-main-scroller";
+        else if (n === 25 || n === 34) field.setAttribute("aria-label", n === 25 ? "Find" : "Search shortcuts");
+        else field.dataset.testid = inputs[n] || "fastpick-input";
+        wrapper.append(field);
+      } else if (n >= 12 && n <= 24) {
+        wrapper.dataset.testid = "agent-response";
+        if (n <= 15 || n >= 23) {
+          const testId = {12:"worked-for-collapsible",13:"step-plan-chip",23:"changed-files-card-header",24:"changed-files-card-review"};
+          wrapper.innerHTML = '<button data-testid="' + (testId[n] || "tool-group-collapsible") + '"><span></span></button>';
+        } else if (n === 21) {
+          wrapper.innerHTML = '<div data-step-index="1"><div class="border-b"><span></span></div><div data-testid="ask-question-entry-readonly"></div></div>';
+        } else if (n === 22) {
+          wrapper.innerHTML = '<div data-testid="ask-question-entry-readonly"><p></p><span class="prose"></span></div>';
+        } else {
+          wrapper.innerHTML = '<div data-step-index="1"><div class="group select-none min-h-8"><span class="text-muted-foreground"></span></div></div>';
+        }
+      } else {
+        if (n === 29) wrapper.dataset.testid = "automation-schedule-editor";
+        if (n === 30) wrapper.dataset.testid = "sidecar-model-option";
+        if (n === 33) wrapper.dataset.testid = "breadcrumb-segment";
+        wrapper.append(document.createElement("span"));
+      }
+      const el = wrapper.querySelector("input,textarea,span");
+      if (attr) el.placeholder = source;
+      else if (n === 21) el.append("2", " question", "s");
+      else if (n === 29) el.append("at", " ", "9:00 AM");
+      else el.textContent = n === 30 ? "Neon (" + source + ")" : source;
+      root.append(wrapper);
+      window.reviewSamples.push({ n, source, el, attr });
+    }
+  });
+}
+
+export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  try {
+    const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+    const run = (src, world) => ev(src, world, sessionId);
+    const { frameTree } = await send("Page.getFrameTree", {}, sessionId);
+    await run(`(${mountLabels})()`);
+    await run(`(${mountReviewSamples})()`);
+    const { executionContextId } = await send("Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id, worldName: "standalone-labels",
+    }, sessionId);
+    await run(runtime, executionContextId);
+    const samples = await run(`window.reviewSamples.map(({n,source,el,attr}) =>
+      [n,source,attr ? el.placeholder : el.textContent])`);
+    assert.equal(samples.length, 61);
+    for (const [n, source, translated] of samples) {
+      const hint = (tw ? "zh-TW" : "zh-CN") + " group " + n + " " + source;
+      assert.match(translated, /[\u3400-\u9fff]/, hint);
+      assert.doesNotMatch(translated, /\b(?:High|Medium|Low|XHigh|AM|Orchestrator|hours?|days?|minutes?|questions?|breakdowns?)\b/, hint);
+      for (const id of ["docs/", "lib/", "Verify-A", "demo@example.invalid", "Gemini 4 Neon"]) {
+        if (source.includes(id)) assert.ok(translated.includes(id), hint);
+      }
+    }
+    console.log("Verified 61 UI samples in 48 groups", tw ? "zh-TW" : "zh-CN");
+    const snapshot = async (spec) => run(`Object.fromEntries(${JSON.stringify(Object.keys(spec))}.map(key=>{
+      const [id,attr]=key.split("@"), el=labelById(id);
+      return [key,attr ? el.getAttribute(attr) : el.textContent];
+    }))`);
+    const expected = {
+      projects:tw?"專案清單":"项目列表", userTitle:"Projects", row:"Review", time:tw?"8分鐘":"8分钟",
+      "archive@aria-label":tw?"封存對話":"归档会话", personal:"Projects", "configure@aria-label":tw?"專案設定":"项目配置",
+      "keys@aria-label":tw?"為審查新增快速鍵":"为审查添加快捷键",
+      identity:tw?"以 test@example.invalid 的身分傳送意見回饋":"以 test@example.invalid 的身份发送反馈",
+      questionText:"(Recommended) Review",answer:tw?"（建議） Review":"（推荐） Review",
+      task:tw?"已檢查工作 $& Project":"已检查任务 $& Project",
+      "planList@aria-label":tw?"計畫，共 5 步，已完成 5 步":"计划，共 5 步，已完成 5 步",
+      code:"Exited with code 1",exit:tw?" · 結束代碼 1":" · 退出代码 1",
+      status:"Scan $& 已完成","status@title":"Scan $& 已完成",
+      more:tw?"再顯示 8 項":"再显示 8 项", compact:tw?"壓縮對話":"压缩对话",
+      alias:tw?"協調器（Neon）":"编排器（Neon）",
+      group:tw?"此群組的模型：Gemini 4 Neon、協調器（Carbon）":"本组模型：Gemini 4 Neon、编排器（Carbon）",
+      swarm:tw?"Swarm 外掛":"Swarm 插件",pluginText:"Review",
+      "add@aria-label":tw?"新增 Firebase":"添加 Firebase",
+      drive:tw?"尋找並整理 Google 雲端硬碟中的檔案。可搜尋檔案、整理資料夾、與指定人員共用，以及下載或匯出為 PDF、CSV 或 Markdown。":"查找并整理 Google 云端硬盘中的文件。可搜索文件、整理文件夹、与指定人员共享，以及下载或导出为 PDF、CSV 或 Markdown。",
+      quota:tw?"已使用部分每週額度，將於 6 天 21 小時後全部重設。":"已使用部分每周额度，6 天 21 小时后将全部重置。",
+      reset:tw?"將於 6 天 21 小時後重設":"将在 6 天 21 小时后重置",
+      tools:tw?"已檢視檔案、執行命令並編輯檔案":"已查看文件、执行命令并编辑文件",
+      price:tw?"方案":"套餐方案", command:tw?"任務規劃":"任务规划", "api@placeholder":tw?"輸入 API 金鑰":"输入 API 密钥",
+      "shortcut@placeholder":tw?"搜尋快速鍵...":"搜索快捷键...", "project@placeholder":tw?"搜尋專案":"搜索项目",
+      "fast@placeholder":tw?"搜尋對話...":"搜索会话...", "blocked@placeholder":"Search Projects",
+      resultTime:"3天", side:"Review", "side@aria-label":tw?"發起側邊提問":"发起侧边提问",
+      "panel@aria-label":tw?"側邊提問標題列":"侧边提问标题栏",
+      "address@aria-label":tw?"網址列":"地址栏",
+      "address@placeholder":tw?"輸入網址（例如 http://localhost:8080）":"输入 URL（例如 http://localhost:8080）",
+      "address@value":"https://example.invalid/Review",
+      details:tw?"顯示 3 項明細":"显示 3 项明细",
+      "feedback@placeholder":tw?"描述您遇到的缺陷...":"请详细描述您遇到的问题或缺陷…",
+      "feedback@aria-label":tw?"描述您遇到的缺陷...":"请详细描述您遇到的问题或缺陷…",
+      work:tw?"耗時 17 秒":"耗时 17 秒", plan:"已完成 5/5 步",
+      "plan@aria-label":tw?"已完成 5/5 步，顯示計畫":"已完成 5/5 步，显示计划",
+      review:tw?"審查":"审查", fileCount:tw?"已變更 2 個檔案":"已更改 2 个文件", op:tw?"已建立":"已创建",
+      filename:"Created", prose:"Review", body:"Worked for 17s", questions:tw?"2 個問題":"2 个问题",
+      diff:tw?"再顯示 27 行":"再显示 27 行", model:"Gemini 4 Neon 高", clock:"09:00",
+      count:tw?"2 個使用中的對話和 4 個已封存的對話":"2 个活跃对话和 4 个已归档对话",
+      upload:tw?"上傳全部本機項目（3 項）":"上传全部本地项（3 项）",folders:tw?"在本機處理 a/$&/, b/":"在本地处理 a/$&/, b/",
+      draft:"Review","draft@aria-label":tw?"訊息輸入框":"消息输入",
+    };
+    assert.deepEqual(await snapshot(expected), expected);
+    assert.deepEqual(await run('["api","feedback","project"].map(id=>labelById(id).value)'), ["Projects","Review","Find"]);
+    assert.doesNotMatch(await run('labelById("quota").textContent'), /hours?|days?|weekly/);
+    assert.doesNotMatch(await run('labelById("reset").textContent'), /\d[dh]/);
+    await run(`labelById("feedback").placeholder="Describe the feature you would like to see...";
+      labelById("more").childNodes[1].nodeValue="12";
+      labelById("diff").childNodes[1].nodeValue="1";
+      labelById("diff").childNodes[4].nodeValue="line";
+      labelById("body").append(labelById("review"), labelById("fast"));
+      labelById("work").setAttribute("data-cca-no-i18n","");`);
+    const after = {
+      more:tw?"再顯示 12 項":"再显示 12 项",
+      "feedback@placeholder":tw?"請描述您希望看到的功能...":"请描述您希望获得的新功能...",
+      "feedback@aria-label":tw?"請描述您希望看到的功能...":"请描述您希望获得的新功能...",
+      diff:tw?"再顯示 1 行":"再显示 1 行",review:"Review","fast@placeholder":"Search for conversations...",work:"Worked for 17s",
+    };
+    assert.deepEqual(await snapshot(after),after);
+    await run('labelById("body").append(labelById("feedback"))');
+    assert.deepEqual(await snapshot({"feedback@placeholder":true,"feedback@aria-label":true}), {
+      "feedback@placeholder":"Describe the feature you would like to see...", "feedback@aria-label":null,
+    });
+    console.log("PASS Antigravity 2.40 labels, React updates, and protected content",tw?"zh-TW":"zh-CN");
+  } finally {
+    await send("Target.closeTarget", { targetId });
+  }
+}
+

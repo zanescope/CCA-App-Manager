@@ -8,9 +8,10 @@ import {
   type PendingConnectionImport,
 } from "../../shared/ipc";
 import { CheckIcon, ClientBrandLogo } from "../../ui/Icons";
+import { StepMoreMenu } from "../../ui/StepMoreMenu";
 import { ConnectionsPage } from "../connections/ConnectionsPage";
-import type { DownloadSourceProfile } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
+import { SourceRouteMenu } from "../lifecycle/SourceRouteMenu";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
 import { ClientLocalizationCard } from "./ClientLocalizationCard";
@@ -20,9 +21,11 @@ import {
   firstDetectedClient,
   isClientLocalized,
   installedClientVersion,
+  needsPortableCopy,
   type ClientKey,
 } from "./clientMetadata";
 import { PackUpdaterCard } from "./PackUpdaterCard";
+import { PackUpdaterDialog } from "./PackUpdaterDialog";
 import { RunningProcessDialog } from "./RunningProcessDialog";
 import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
 import type { LocalizationController } from "./useLocalization";
@@ -65,100 +68,6 @@ function handleTabListKeyDown<T extends string>(
   onSelect(order[nextIdx]);
 }
 
-function SourceRouteMenu({
-  open,
-  onOpenChange,
-  sources,
-  activeSourceId,
-  activeSourceLabel,
-  privacyMode,
-  disabled,
-  onSelect,
-}: {
-  open: boolean;
-  onOpenChange: (next: boolean) => void;
-  sources: DownloadSourceProfile[];
-  activeSourceId: string;
-  activeSourceLabel: string | null;
-  privacyMode: boolean;
-  disabled: boolean;
-  onSelect: (id: string) => void;
-}) {
-  const anchorRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    function onPointerDown(event: MouseEvent) {
-      if (anchorRef.current && !anchorRef.current.contains(event.target as Node)) {
-        onOpenChange(false);
-      }
-    }
-    function onKeyDown(event: globalThis.KeyboardEvent) {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onOpenChange(false);
-        triggerRef.current?.focus();
-      }
-    }
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, onOpenChange]);
-
-  return (
-    <div ref={anchorRef} className={`source-menu-anchor ${open ? "source-menu-anchor--open" : ""}`}>
-      <button
-        ref={triggerRef}
-        type="button"
-        className={`btn step-inline-btn ${open ? "source-menu-trigger--open" : ""}`}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        title={activeSourceLabel ? `当前线路：${activeSourceLabel}` : undefined}
-        disabled={disabled}
-        onClick={() => onOpenChange(!open)}
-      >
-        切换线路
-      </button>
-      {open && (
-        <div role="menu" aria-label="切换下载线路" className="custom-select-menu source-menu">
-          <div className="custom-select-group-label" role="presentation">
-            下载线路
-          </div>
-          {sources.map((src) => {
-            const label = privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label;
-            const selected = src.id === activeSourceId;
-            return (
-              <button
-                key={src.id}
-                type="button"
-                role="menuitemradio"
-                aria-checked={selected}
-                className={`custom-select-option ${selected ? "selected" : ""}`}
-                onClick={() => {
-                  onSelect(src.id);
-                  onOpenChange(false);
-                  triggerRef.current?.focus();
-                }}
-              >
-                <span className="custom-select-option-label">{label}</span>
-                {selected && (
-                  <span className="custom-select-check" aria-hidden="true">
-                    <CheckIcon size={13} />
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function LocalizationPage({
   scan,
   privacyMode,
@@ -178,13 +87,16 @@ export function LocalizationPage({
   const codexSidebarTitle = useRef<HTMLDivElement>(null);
   const codexTabBtn = useRef<HTMLButtonElement>(null);
   const [localSelected, setLocalSelected] = useState<ClientKey | null>(() => (focusCodex ? "codex" : null));
-  const [showSourcePicker, setShowSourcePicker] = useState(false);
+  const [routeMenuOpen, setRouteMenuOpen] = useState(false);
+  const [step1MenuOpen, setStep1MenuOpen] = useState(false);
+  const [packDialogOpen, setPackDialogOpen] = useState(false);
   const [agPluginResult, setAgPluginResult] = useState<AntigravityAppPluginInstallResult | null>(null);
 
   const focusedClient: ClientKey = selectedClient ?? localSelected ?? firstDetectedClient(scan);
 
   function selectClient(next: ClientKey) {
-    setShowSourcePicker(false);
+    setRouteMenuOpen(false);
+    setStep1MenuOpen(false);
     setAgPluginResult(null);
     if (onSelectClient) {
       onSelectClient(next);
@@ -243,9 +155,6 @@ export function LocalizationPage({
       : step1Done
         ? "active"
         : "waiting";
-  const step3Active =
-    Boolean(pendingImport && pendingImport.kind !== "portalStatus") || (step1Done && isLocalized);
-
   const isCommunity = !flavor || flavor.flavorId?.toLowerCase() === "community";
   const portal = isCommunity ? null : flavor.clientPortal;
   const canInstallAgAppPlugin = Boolean(
@@ -253,6 +162,15 @@ export function LocalizationPage({
       portal.antigravityAppMcpUrl &&
       (scan?.os === "windows" || scan?.os === "linux"),
   );
+  const step3Active =
+    Boolean(pendingImport && pendingImport.kind !== "portalStatus") || (step1Done && isLocalized);
+
+  const focusedInstallRoot =
+    focusedClient === "codex"
+      ? (scan?.codex.installRoot ?? null)
+      : focusedClient === "claude"
+        ? (scan?.claude.installRoot ?? null)
+        : (scan?.antigravity.installRoot ?? null);
   const canLaunchCodexPortable = Boolean(
     focusedClient === "codex" &&
       scan?.os === "windows" &&
@@ -260,16 +178,12 @@ export function LocalizationPage({
       scan.codex.detected &&
       scan.codex.installRoot,
   );
-  const canLaunchCodexStore = Boolean(
-    focusedClient === "codex" &&
-      scan?.os === "windows" &&
-      scan.codex.installKind === "msix-store" &&
-      scan.codex.detected &&
-      scan.codex.installRoot &&
-      actions.handleLaunchApp,
+  const canLaunchClient = Boolean(
+    detected &&
+      focusedInstallRoot &&
+      (canLaunchCodexPortable || (!needsPortableCopy(focusedClient, scan) && Boolean(actions.handleLaunchApp))),
   );
 
-  const sources = lifecycle?.allDownloadSources ?? [];
   const activeSource = lifecycle?.activeDownloadSource;
   const activeSourceLabel = activeSource
     ? privacyMode && activeSource.kind === "custom"
@@ -278,11 +192,16 @@ export function LocalizationPage({
     : null;
   const clientName = CLIENT_DISPLAY_NAMES[focusedClient];
   const canInstallOneClick = Boolean(lifecycle?.handleOneClickInstallClient && activeSource);
+  const launchTitle = canLaunchClient
+    ? `打开 ${clientName}`
+    : !detected
+      ? `安装 ${clientName} 后可打开`
+      : `请先完成第 2 步生成便携副本`;
 
   return (
     <div className="stack-md">
-      {/* Top Tactile Recessed Client Segmented Well */}
-      <div className="client-well-wrap">
+      {/* Top Tactile Recessed Client Segmented Well + Right Action Group */}
+      <div className={`client-well-wrap ${routeMenuOpen ? "client-well-wrap--menu-open" : ""}`}>
         <div
           className="segmented-well client-well"
           role="tablist"
@@ -318,6 +237,37 @@ export function LocalizationPage({
             );
           })}
         </div>
+
+        <div className="client-action-group" role="group" aria-label="客户端快捷操作">
+          <BusyButton
+            busyKey={canLaunchCodexPortable ? "codex:LaunchCodexPortable" : `${focusedClient}:LaunchApp`}
+            className="btn client-launch-btn"
+            disabled={!canLaunchClient}
+            title={launchTitle}
+            onAction={() =>
+              canLaunchCodexPortable
+                ? actions.handleLaunchCodexPortable(focusedInstallRoot)
+                : actions.handleLaunchApp(focusedClient, focusedInstallRoot)
+            }
+          >
+            打开应用
+          </BusyButton>
+
+          {lifecycle && (lifecycle.allDownloadSources?.length ?? 0) > 1 && (
+            <SourceRouteMenu
+              variant="button"
+              buttonClassName="btn client-route-btn"
+              sources={lifecycle.allDownloadSources ?? []}
+              activeSourceId={activeSource?.id ?? ""}
+              activeSourceLabel={activeSourceLabel}
+              privacyMode={privacyMode}
+              disabled={Boolean(lifecycle.busyAction)}
+              open={routeMenuOpen}
+              onOpenChange={setRouteMenuOpen}
+              onSelect={(next) => lifecycle.selectDownloadSource(next)}
+            />
+          )}
+        </div>
       </div>
 
       {/* 3-Step Vertical Task Flow */}
@@ -329,7 +279,7 @@ export function LocalizationPage({
       >
         {/* Step 1: Install / Update Client */}
         <section
-          className={`step-card step-card--row ${step1Done ? "step-card--done" : "step-card--active"} ${showSourcePicker ? "step-card--menu-open" : ""}`}
+          className={`step-card step-card--row ${step1Done ? "step-card--done" : "step-card--active"} ${step1MenuOpen ? "step-card--menu-open" : ""}`}
           aria-label="第 1 步：安装客户端"
         >
           <div className="step-header">
@@ -347,6 +297,7 @@ export function LocalizationPage({
                 <span className="step-summary" title={updateInfo?.versionNote ?? undefined}>
                   已安装{localVersion ? ` v${localVersion}` : ""}
                   {hasNoClientUpdate(updateInfo?.status) ? ` · ${NO_UPDATE_LABEL}` : ""}
+                  {updateInfo?.inAppVersion ? `（应用内 ${updateInfo.inAppVersion}）` : ""}
                 </span>
               )}
               {needsUpdate && (
@@ -376,46 +327,24 @@ export function LocalizationPage({
                 >
                   检查更新
                 </BusyButton>
-                <BusyButton
-                  busyKey={`step1:Reinstall:${focusedClient}`}
-                  className="btn step-inline-btn"
-                  disabled={
-                    (lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction) ||
-                    !canInstallOneClick
-                  }
-                  onAction={() => lifecycle.handleOneClickInstallClient(focusedClient)}
-                >
-                  重新安装
-                </BusyButton>
-                {sources.length > 1 && (
-                  <SourceRouteMenu
-                    open={showSourcePicker}
-                    onOpenChange={setShowSourcePicker}
-                    sources={sources}
-                    activeSourceId={activeSource?.id ?? ""}
-                    activeSourceLabel={activeSourceLabel}
-                    privacyMode={privacyMode}
-                    disabled={lifecycle.busyAction}
-                    onSelect={(next) => lifecycle.selectDownloadSource(next)}
-                  />
-                )}
+                <StepMoreMenu
+                  ariaLabel="更多安装操作"
+                  disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
+                  onOpenChange={setStep1MenuOpen}
+                  items={[
+                    {
+                      id: "reinstall",
+                      label: "重新安装",
+                      disabled: !canInstallOneClick,
+                      onSelect: () => lifecycle.handleOneClickInstallClient(focusedClient),
+                    },
+                  ]}
+                />
               </div>
             )}
 
             {!step1Done && lifecycle && (
               <div className="step-inline-actions">
-                {sources.length > 1 && (
-                  <SourceRouteMenu
-                    open={showSourcePicker}
-                    onOpenChange={setShowSourcePicker}
-                    sources={sources}
-                    activeSourceId={activeSource?.id ?? ""}
-                    activeSourceLabel={activeSourceLabel}
-                    privacyMode={privacyMode}
-                    disabled={lifecycle.busyAction}
-                    onSelect={(next) => lifecycle.selectDownloadSource(next)}
-                  />
-                )}
                 <BusyButton
                   busyKey={`step1:Install:${focusedClient}`}
                   className="btn btn-primary step-cta-btn"
@@ -434,6 +363,27 @@ export function LocalizationPage({
                 >
                   {needsUpdate ? "一键更新" : "一键下载并安装"}
                 </BusyButton>
+                {needsUpdate && (
+                  <StepMoreMenu
+                    ariaLabel="更多安装操作"
+                    disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
+                    onOpenChange={setStep1MenuOpen}
+                    items={[
+                      {
+                        id: "check-updates",
+                        label: "检查更新",
+                        disabled: !activeSource,
+                        onSelect: () => lifecycle.handleCheckClientUpdates(),
+                      },
+                      {
+                        id: "reinstall",
+                        label: "重新安装",
+                        disabled: !canInstallOneClick,
+                        onSelect: () => lifecycle.handleOneClickInstallClient(focusedClient),
+                      },
+                    ]}
+                  />
+                )}
               </div>
             )}
           </div>
@@ -445,36 +395,32 @@ export function LocalizationPage({
           scan={scan}
           actions={actions}
           stepState={step2State}
+          onOpenPackUpdater={() => setPackDialogOpen(true)}
         />
 
         {/* Step 3: API / Connection Configuration */}
         <section
-          className={`step-card ${focusedClient === "antigravity" ? "step-card--row" : ""} ${step3Active ? "step-card--active" : ""}`}
+          className={`step-card ${step3Active ? "step-card--active" : ""}`}
           aria-label="第 3 步：配置接口"
         >
-          <div className="step-header">
-            <div className="step-title-group">
-              <span className={`step-index ${step3Active ? "step-index--active" : ""}`} aria-hidden="true">
-                3
-              </span>
-              <h3 className="step-heading">配置接口</h3>
-              {focusedClient === "antigravity" && !canInstallAgAppPlugin && (
-                <span className="step-summary">账号与接口在应用内管理，打开应用登录后即可使用</span>
-              )}
-              {focusedClient === "antigravity" && canInstallAgAppPlugin && agPluginResult && (
-                <span role="status" className="step-summary">
-                  {agPluginResult === "installed"
-                    ? "插件已安装，请在「自定义 → 已安装」中查看"
-                    : "插件已存在，请在「自定义 → 已安装」中核对"}
+          {(() => {
+            const step3Prefix = (
+              <>
+                <span className={`step-index ${step3Active ? "step-index--active" : ""}`} aria-hidden="true">
+                  3
                 </span>
-              )}
-              {focusedClient !== "antigravity" && detected && (
-                <span className="step-summary">使用官方账号可跳过；接入第三方 API 请在下方配置</span>
-              )}
-            </div>
-
-            {focusedClient === "antigravity" && canInstallAgAppPlugin && (
-              <div className="step-inline-actions">
+                <h3 className="step-heading">配置接口</h3>
+                {focusedClient === "antigravity" && canInstallAgAppPlugin && agPluginResult && (
+                  <span role="status" className="step-summary">
+                    {agPluginResult === "installed"
+                      ? "插件已安装，请在「自定义 → 已安装」中查看"
+                      : "插件已存在，请在「自定义 → 已安装」中核对"}
+                  </span>
+                )}
+              </>
+            );
+            const step3ExtraActions =
+              focusedClient === "antigravity" && canInstallAgAppPlugin ? (
                 <BusyButton
                   busyKey="step3:InstallAgAppPlugin"
                   className={step3Active ? "btn btn-primary step-cta-btn" : "btn step-cta-btn"}
@@ -486,55 +432,59 @@ export function LocalizationPage({
                 >
                   安装 Antigravity 插件
                 </BusyButton>
-              </div>
-            )}
+              ) : undefined;
 
-            {(canLaunchCodexPortable || canLaunchCodexStore) && (
-              <div className="step-inline-actions">
-                <BusyButton
-                  busyKey={canLaunchCodexPortable ? "codex:LaunchCodexPortable" : "codex:LaunchApp"}
-                  className="btn step-inline-btn"
-                  title="启动 Codex"
-                  onAction={() =>
-                    canLaunchCodexPortable
-                      ? actions.handleLaunchCodexPortable(scan?.codex.installRoot ?? null)
-                      : actions.handleLaunchApp("codex", scan?.codex.installRoot ?? null)
-                  }
-                >
-                  打开应用
-                </BusyButton>
-              </div>
-            )}
-          </div>
-
-          {focusedClient !== "antigravity" && (
-            <div className="step-body">
-              {focusedClient === "claude" && (
+            if (focusedClient === "claude") {
+              const claudePendingImport =
+                pendingImport &&
+                (pendingImport.kind === "rejected" ||
+                  pendingImport.client === "claude-code" ||
+                  pendingImport.client === "claude-desktop" ||
+                  !pendingImport.client)
+                  ? pendingImport
+                  : null;
+              const desktopInstalled = Boolean(scan?.claude.detected);
+              const codeInstalled = Boolean(scan?.claude.cliDetected);
+              // Only show the sub-client switcher when both Desktop & Code are present (or scan hasn't resolved),
+              // so desktop-only beginners aren't confronted with an unnecessary choice.
+              const claudeOnlyDesktop = Boolean(scan && desktopInstalled && !codeInstalled);
+              const claudeOnlyCode = Boolean(scan && !desktopInstalled && codeInstalled);
+              return (
                 <ConnectionsPage
                   embedded
                   prominent={step3Active}
                   privacyMode={privacyMode}
-                  allowedClients={["claude-code", "claude-desktop"]}
-                  pendingImport={
-                    pendingImport &&
-                    (pendingImport.kind === "rejected" ||
-                      pendingImport.client === "claude-code" ||
-                      pendingImport.client === "claude-desktop" ||
-                      !pendingImport.client)
-                      ? pendingImport
-                      : null
+                  headerPrefix={step3Prefix}
+                  headerActions={step3ExtraActions}
+                  lockedClient={
+                    claudeOnlyDesktop
+                      ? "claude-desktop"
+                      : claudeOnlyCode
+                        ? "claude-code"
+                        : undefined
                   }
+                  allowedClients={
+                    claudeOnlyDesktop || claudeOnlyCode
+                      ? undefined
+                      : ["claude-desktop", "claude-code"]
+                  }
+                  syncTarget={desktopInstalled && codeInstalled ? "claude-code" : undefined}
+                  pendingImport={claudePendingImport}
                   onBeginImportConfirm={onBeginImportConfirm}
                   onDismissImport={onDismissImport}
                   onApplied={onAuditUpdated}
                 />
-              )}
+              );
+            }
 
-              {focusedClient === "codex" && (
+            if (focusedClient === "codex") {
+              return (
                 <ConnectionsPage
                   embedded
                   prominent={step3Active}
                   privacyMode={privacyMode}
+                  headerPrefix={step3Prefix}
+                  headerActions={step3ExtraActions}
                   lockedClient="codex"
                   pendingImport={
                     pendingImport &&
@@ -548,9 +498,31 @@ export function LocalizationPage({
                   onDismissImport={onDismissImport}
                   onApplied={onAuditUpdated}
                 />
-              )}
-            </div>
-          )}
+              );
+            }
+
+            return (
+              <ConnectionsPage
+                embedded
+                prominent={step3Active}
+                privacyMode={privacyMode}
+                headerPrefix={step3Prefix}
+                headerActions={step3ExtraActions}
+                lockedClient="antigravity"
+                pendingImport={
+                  pendingImport &&
+                  (pendingImport.kind === "rejected" ||
+                    pendingImport.client === "antigravity" ||
+                    !pendingImport.client)
+                    ? pendingImport
+                    : null
+                }
+                onBeginImportConfirm={onBeginImportConfirm}
+                onDismissImport={onDismissImport}
+                onApplied={onAuditUpdated}
+              />
+            );
+          })()}
         </section>
 
         {/* Optional client-specific extensions (flavor-gated portals & Claude Code statusLine) */}
@@ -567,6 +539,16 @@ export function LocalizationPage({
         prompt={actions.runningProcessPrompt}
         onConfirm={actions.confirmCloseAndContinue}
         onCancel={actions.dismissRunningProcessPrompt}
+      />
+
+      <PackUpdaterDialog
+        open={packDialogOpen}
+        client={focusedClient}
+        isLocalized={isLocalized}
+        privacyMode={privacyMode}
+        activeSource={activeSource}
+        actions={actions}
+        onClose={() => setPackDialogOpen(false)}
       />
 
       <UnverifiedVersionDialog

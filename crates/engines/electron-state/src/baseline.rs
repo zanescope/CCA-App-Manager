@@ -107,6 +107,14 @@ pub trait SignatureVerifier {
     fn discover_store_package_roots(&self, _expected_package_name: &str) -> Vec<PathBuf> {
         Vec::new()
     }
+
+    /// Verify that a post-pack re-signed / dual-signed Windows PE binary inside
+    /// `app.asar.unpacked/` carries a valid OS-trusted Authenticode signature (e.g. third-party
+    /// Microsoft binaries dual-signed by the app vendor via `signtool /as` after `app.asar`
+    /// packing). Conservative default returns `false` (fail-closed).
+    fn verify_unpacked_pe_authenticode(&self, _pe_path: &Path) -> bool {
+        false
+    }
 }
 
 /// Conservative default verifier when platform Authenticode/codesign verification is not yet wired.
@@ -893,17 +901,22 @@ fn classify_baseline(
         .map(|(root, xml)| (root.as_path(), xml.as_str()))
         .or(fallback_verified_blockmap);
 
-    let mut sidecar = parsed_primary
-        .verify_unpacked_sidecar_with_trusted_blockmap(&target.primary_asar, trusted_bm_ref);
+    let pe_auth_verifier = |pe_path: &Path| sig_verifier.verify_unpacked_pe_authenticode(pe_path);
+    let mut sidecar = parsed_primary.verify_unpacked_sidecar_with_verifiers(
+        &target.primary_asar,
+        trusted_bm_ref,
+        Some(&pe_auth_verifier),
+    );
     if sidecar.is_err() && trusted_bm_ref.is_none() {
         if let Inspection::Scan {
             legacy_blockmap, ..
         } = inspection
         {
             if let Some((root, xml)) = legacy_blockmap() {
-                sidecar = parsed_primary.verify_unpacked_sidecar_with_trusted_blockmap(
+                sidecar = parsed_primary.verify_unpacked_sidecar_with_verifiers(
                     &target.primary_asar,
                     Some((&root, &xml)),
+                    Some(&pe_auth_verifier),
                 );
             }
         }
@@ -961,7 +974,11 @@ fn classify_baseline(
             }
         };
         current_header_hashes.insert("secondary_asar".into(), parsed_sec.header_sha256());
-        if let Err(e) = parsed_sec.verify_unpacked_sidecar(sec_asar) {
+        if let Err(e) = parsed_sec.verify_unpacked_sidecar_with_verifiers(
+            sec_asar,
+            None,
+            Some(&pe_auth_verifier),
+        ) {
             return Ok(BaselineClassification {
                 state: InstallBaselineState::UpgradeIncomplete,
                 app_version,

@@ -380,3 +380,113 @@ async fn remote_pack_hot_update_verifies_sha256_lint_redirects_applies_and_rever
         .iter()
         .all(|p| p.source_kind == "builtin"));
 }
+
+#[tokio::test]
+async fn remote_pack_sync_supports_optional_pin_and_mirror_proxy_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let coord = make_coordinator(&root, Vec::new());
+
+    // Production policy rejects unsafe mirror prefixes & malformed optional pins before connecting.
+    assert!(coord
+        .sync_remote_i18n_packs_with_options(
+            "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/crates/foundation/i18n-pack/packs/manifest.json",
+            None,
+            Some("http://gh-proxy.com/"),
+        )
+        .await
+        .is_err());
+    assert!(coord
+        .sync_remote_i18n_packs_with_options(
+            "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/crates/foundation/i18n-pack/packs/manifest.json",
+            None,
+            Some("https://gh-proxy.com:8443/"),
+        )
+        .await
+        .is_err());
+    assert!(coord
+        .sync_remote_i18n_packs_with_options(
+            "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/crates/foundation/i18n-pack/packs/manifest.json",
+            Some("not-a-valid-sha256"),
+            None,
+        )
+        .await
+        .is_err());
+
+    let mut updated_claude = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+    updated_claude.pack_version = "9.9.5-mirror".into();
+    let valid_pack_bytes = serde_json::to_vec_pretty(&updated_claude).unwrap();
+    let valid_pack_sha = sha256_hex(&valid_pack_bytes);
+
+    let repo_dir = "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/crates/foundation/i18n-pack/packs";
+    let valid_manifest = PackManifest {
+        schema_version: 1,
+        published_at: "2026-12-13T15:00:00Z".into(),
+        files: vec![PackManifestFile {
+            app: TargetApp::Claude,
+            locale: PackLocale::ZhCn,
+            filename: "claude.zh-CN.json".into(),
+            pack_version: "9.9.5-mirror".into(),
+            sha256: valid_pack_sha.clone(),
+        }],
+    };
+    let valid_manifest_bytes = serde_json::to_vec_pretty(&valid_manifest).unwrap();
+
+    let tampered_manifest = PackManifest {
+        schema_version: 1,
+        published_at: "2026-12-13T15:01:00Z".into(),
+        files: vec![PackManifestFile {
+            app: TargetApp::Claude,
+            locale: PackLocale::ZhCn,
+            filename: "claude-bad.json".into(),
+            pack_version: "9.9.5-mirror".into(),
+            sha256: valid_pack_sha,
+        }],
+    };
+    let tampered_manifest_bytes = serde_json::to_vec_pretty(&tampered_manifest).unwrap();
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        format!("/{repo_dir}/manifest.json"),
+        (200, Vec::new(), valid_manifest_bytes),
+    );
+    routes.insert(
+        format!("/{repo_dir}/claude.zh-CN.json"),
+        (200, Vec::new(), valid_pack_bytes),
+    );
+    routes.insert(
+        format!("/{repo_dir}/tampered-manifest.json"),
+        (200, Vec::new(), tampered_manifest_bytes),
+    );
+    routes.insert(
+        format!("/{repo_dir}/claude-bad.json"),
+        (200, Vec::new(), b"{ \"tampered\": true }".to_vec()),
+    );
+
+    let proxy_base = start_loopback_server(routes).await;
+
+    // Mirror proxy sync with optional manifest SHA-256 = None succeeds and resolves sibling pack files through proxy.
+    let report = coord
+        .sync_remote_i18n_packs_with_options_and_policy(
+            &format!("{repo_dir}/manifest.json"),
+            None,
+            Some(&proxy_base),
+            AddressPolicy::PublicHttpsOrLocalService,
+        )
+        .await
+        .expect("mirror proxy pack sync without manifest pin must succeed");
+    assert_eq!(report.updated_packs.len(), 1);
+    assert_eq!(report.updated_packs[0].pack_version, "9.9.5-mirror");
+    assert!(report.manifest_source.starts_with(&proxy_base));
+
+    // Even without manifest pin, per-pack SHA-256 verification still strictly rejects tampered pack files.
+    assert!(coord
+        .sync_remote_i18n_packs_with_options_and_policy(
+            &format!("{repo_dir}/tampered-manifest.json"),
+            None,
+            Some(&proxy_base),
+            AddressPolicy::PublicHttpsOrLocalService,
+        )
+        .await
+        .is_err());
+}

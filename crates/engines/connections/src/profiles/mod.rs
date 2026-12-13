@@ -3,10 +3,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+mod antigravity;
 mod claude;
 mod codex;
 
-pub(crate) use claude::{displaced_gateway, interrupted_desktop_official, DormantGateway};
+pub(crate) use claude::{
+    desktop_applied_entry_rel_path, displaced_gateway, interrupted_desktop_official, DormantGateway,
+};
 pub(crate) use codex::{codex_live_route, is_official_auth, CodexRoute};
 pub use codex::{official_history_provider, CODEX_PROVIDER_ID};
 
@@ -17,6 +20,7 @@ pub enum Client {
     Codex,
     ClaudeCode,
     ClaudeDesktop,
+    Antigravity,
 }
 
 impl<'de> Deserialize<'de> for Client {
@@ -29,6 +33,7 @@ impl<'de> Deserialize<'de> for Client {
             "codex" => Ok(Client::Codex),
             "claude-code" => Ok(Client::ClaudeCode),
             "claude-desktop" => Ok(Client::ClaudeDesktop),
+            "antigravity" => Ok(Client::Antigravity),
             _ => Err(invalid()),
         }
     }
@@ -42,6 +47,8 @@ pub struct ProviderProfile {
     pub opus_model: Option<String>,
     pub haiku_model: Option<String>,
     pub subagent_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_protocol: Option<String>,
 }
 
 /// Paths relative to the selected client root. A missing file is represented by None.
@@ -66,7 +73,7 @@ impl ProbeRoute {
         match client {
             Client::ClaudeDesktop => self.base_url == base,
             Client::Codex => self.base_url.strip_suffix("/v1") == Some(base),
-            Client::ClaudeCode => false,
+            Client::ClaudeCode | Client::Antigravity => false,
         }
     }
 }
@@ -87,6 +94,7 @@ pub fn paths(client: Client) -> &'static [&'static str] {
         Client::Codex => &["config.toml", "auth.json"],
         Client::ClaudeCode => &[claude::SETTINGS],
         Client::ClaudeDesktop => &[claude::GATEWAY, claude::META, claude::DESKTOP],
+        Client::Antigravity => &[antigravity::CONFIG],
     }
 }
 
@@ -136,7 +144,7 @@ pub fn provider_with_previous(
     api_key: &str,
     previous: Option<(&ProfileFiles, &str)>,
 ) -> Result<ProfileFiles, ProfileError> {
-    provider_with_dormant_gateway(client, current, profile, api_key, previous, None)
+    provider_with_dormant_gateway(client, current, profile, api_key, previous, None, None)
 }
 
 pub(crate) fn provider_with_dormant_gateway(
@@ -146,6 +154,7 @@ pub(crate) fn provider_with_dormant_gateway(
     api_key: &str,
     previous: Option<(&ProfileFiles, &str)>,
     dormant: Option<&DormantGateway>,
+    applied_entry: Option<&[u8]>,
 ) -> Result<ProfileFiles, ProfileError> {
     endpoint_url(&profile.base_url)?;
     if api_key.trim().is_empty() || api_key.chars().any(char::is_control) {
@@ -164,20 +173,35 @@ pub(crate) fn provider_with_dormant_gateway(
             return Err(ProfileError::Invalid("model"));
         }
     }
+    if let Some(protocol) = profile.wire_protocol.as_deref() {
+        antigravity::normalize_wire_protocol(Some(protocol))?;
+    }
     match client {
         Client::Codex => codex::provider(current, profile, api_key),
         Client::ClaudeCode => claude::code_provider(current, profile, api_key),
         Client::ClaudeDesktop => {
-            claude::desktop_provider(current, profile, api_key, previous, dormant)
+            claude::desktop_provider(current, profile, api_key, previous, dormant, applied_entry)
         }
+        Client::Antigravity => antigravity::provider(current, profile, api_key),
     }
 }
 
 /// Whether this local configuration currently selects the subscription route.
 pub fn validate_official(client: Client, current: &ProfileFiles) -> Result<(), ProfileError> {
+    validate_official_with_entry(client, current, None)
+}
+
+pub(crate) fn validate_official_with_entry(
+    client: Client,
+    current: &ProfileFiles,
+    applied_entry: Option<&[u8]>,
+) -> Result<(), ProfileError> {
     match client {
         Client::Codex => official_history_provider(current).map(|_| ()),
-        Client::ClaudeCode | Client::ClaudeDesktop => claude::validate_official(client, current),
+        Client::ClaudeCode | Client::ClaudeDesktop => {
+            claude::validate_official_with_entry(client, current, applied_entry)
+        }
+        Client::Antigravity => antigravity::validate_official(current),
     }
 }
 
@@ -187,7 +211,7 @@ pub fn official(
     saved: &ProfileFiles,
     applied: &ProfileFiles,
 ) -> Result<ProfileFiles, ProfileError> {
-    restore(client, current, saved, applied, None, None)
+    restore(client, current, saved, applied, None, None, None)
 }
 
 /// The engine supplies the stored provider key to distinguish an unused plaintext
@@ -199,7 +223,7 @@ pub fn official_with_key(
     applied: &ProfileFiles,
     key: &str,
 ) -> Result<ProfileFiles, ProfileError> {
-    restore(client, current, saved, applied, Some(key), None)
+    restore(client, current, saved, applied, Some(key), None, None)
 }
 
 pub(crate) fn restore(
@@ -209,12 +233,20 @@ pub(crate) fn restore(
     applied: &ProfileFiles,
     key: Option<&str>,
     last_provider: Option<&str>,
+    applied_entry: Option<&[u8]>,
 ) -> Result<ProfileFiles, ProfileError> {
     match client {
         Client::Codex => codex::official(current, saved, applied),
-        Client::ClaudeCode | Client::ClaudeDesktop => {
-            claude::official(client, current, saved, applied, key, last_provider)
-        }
+        Client::ClaudeCode | Client::ClaudeDesktop => claude::official(
+            client,
+            current,
+            saved,
+            applied,
+            key,
+            last_provider,
+            applied_entry,
+        ),
+        Client::Antigravity => antigravity::official(current, saved, applied),
     }
 }
 

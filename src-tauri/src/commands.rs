@@ -11,19 +11,17 @@ use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
     default_codex_portable_dir, AcceptUnverifiedVersionReport, ActiveOperationSnapshot,
-    AntigravityAppPluginInstallResult,
-    AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AuditRecord, BrandTitleMode,
-    CachedCatalogArtifact, CatalogDownloadResult, ClaudePortableCloneReport, ClaudePortalApplyResult,
-    ClaudePortalRemoveResult, ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult,
-    ClearOverridePacksReport, CodexAccountSidebarAction, CodexAccountSidebarPreview,
-    CodexNativeMcpInstallReport, CodexPortableCloneReport, CodexPortableLaunchSpec,
-    CodexStoreUpgradeOptions, CodexStoreUpgradeResult,
-    ConfigHealthReport, DeepCleanExecutionReport, DeepCleanPlan, DeepCleanSelection,
-    FetchedCatalogManifest, IpcError, LaunchDesktopAppReport, ManagedInstallRecord,
-    ModelsCheckReport, PackLocale,
-    QuitPolicy, RecoveryOutcome, RemotePackSyncReport, TargetApp, TxJournal,
-    UninstallExecutionReport, UninstallPlan, UninstallSelection, VerifiedInstallerLaunchResult,
-    CCA_STATUSLINE_MARKER,
+    AntigravityAppPluginInstallResult, AntigravityPortalApplyResult, AntigravityPortalRemoveResult,
+    AuditRecord, BrandTitleMode, CachedCatalogArtifact, CatalogDownloadResult,
+    ClaudePortableCloneReport, ClaudePortalApplyResult, ClaudePortalRemoveResult,
+    ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, ClearOverridePacksReport,
+    CodexAccountSidebarAction, CodexAccountSidebarPreview, CodexNativeMcpInstallReport,
+    CodexPortableCloneReport, CodexPortableLaunchSpec, CodexStoreUpgradeOptions,
+    CodexStoreUpgradeResult, ConfigHealthReport, DeepCleanExecutionReport, DeepCleanPlan,
+    DeepCleanSelection, FetchedCatalogManifest, IpcError, LaunchDesktopAppReport,
+    ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome,
+    RemotePackSyncReport, TargetApp, TxJournal, UninstallExecutionReport, UninstallPlan,
+    UninstallSelection, VerifiedInstallerLaunchResult, CCA_STATUSLINE_MARKER,
 };
 
 use crate::codex_sidebar::{installation_assets, installation_policy, CodexSidebarReviews};
@@ -429,12 +427,17 @@ pub fn get_active_pack_summaries(state: State<'_, AppState>) -> IpcResult<Vec<Pa
 #[tauri::command]
 pub async fn sync_remote_i18n_packs(
     manifest_url: String,
-    expected_manifest_sha256: String,
+    expected_manifest_sha256: Option<String>,
+    mirror_prefix: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<RemotePackSyncReport> {
     state
         .coordinator
-        .sync_remote_i18n_packs(&manifest_url, &expected_manifest_sha256)
+        .sync_remote_i18n_packs_with_options(
+            &manifest_url,
+            expected_manifest_sha256.as_deref(),
+            mirror_prefix.as_deref(),
+        )
         .await
         .map_err(Into::into)
 }
@@ -473,10 +476,13 @@ pub fn import_local_codex_archive(
     if accept_unverified_upgrade == Some(true)
         && !expected_sha256.as_deref().is_some_and(|sha| {
             let sha = sha.trim();
-            sha.len() == 64 && sha.bytes().all(|b|b.is_ascii_hexdigit())
+            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
         })
     {
-        return Err(WorkbenchError::precondition("确认未验证的升级前，请先填写该安装包的 SHA-256。").into());
+        return Err(WorkbenchError::precondition(
+            "确认未验证的升级前，请先填写该安装包的 SHA-256。",
+        )
+        .into());
     }
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
@@ -680,7 +686,8 @@ pub fn launch_verified_installer(
     state: State<'_, AppState>,
     desktop: State<'_, PortalDesktop>,
 ) -> IpcResult<VerifiedInstallerLaunchResult> {
-    let result = desktop.launch_verified_installer(&state, &app_id, &file_name, &expected_sha256)?;
+    let result =
+        desktop.launch_verified_installer(&state, &app_id, &file_name, &expected_sha256)?;
     state
         .coordinator
         .record_verified_installer_launch(&result)?;
@@ -1190,6 +1197,49 @@ fn finish_connection_preview(
     let digest = std::mem::replace(&mut preview.confirmation, receipt.clone());
     connections.finish(client, &receipt, selection, digest)?;
     Ok(preview)
+}
+
+#[tauri::command]
+pub async fn verify_connection_preview(
+    client: ConnectionClient,
+    confirmation: String,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<ModelsCheckReport> {
+    let (base_url, api_key, protocol) =
+        connections.peek_provider_verification(client, &confirmation)?;
+    let report = workbench::verification::verify_endpoint_models_with_redirects(
+        base_url.clone(),
+        api_key.as_str().to_owned(),
+        protocol.to_owned(),
+        false,
+        &state.coordinator,
+    )
+    .await?;
+    // Claude Code (`ANTHROPIC_AUTH_TOKEN`) and Claude Desktop (`inferenceGatewayAuthScheme: "bearer"`)
+    // send Bearer tokens at runtime. When a third-party Claude relay rejects `x-api-key` on `/v1/models`,
+    // retry once with `Authorization: Bearer` against the same `/v1/models` endpoint.
+    if matches!(
+        client,
+        ConnectionClient::ClaudeCode | ConnectionClient::ClaudeDesktop
+    ) && !report.ok
+        && report.auth_evidence == workbench::AuthEvidence::AuthRejected
+    {
+        if let Ok(bearer_report) = workbench::verification::verify_endpoint_models_with_redirects(
+            base_url,
+            api_key.as_str().to_owned(),
+            "openai".to_owned(),
+            false,
+            &state.coordinator,
+        )
+        .await
+        {
+            if bearer_report.ok {
+                return Ok(bearer_report);
+            }
+        }
+    }
+    Ok(report)
 }
 
 #[tauri::command(async)]

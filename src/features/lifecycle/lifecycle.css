@@ -43,11 +43,17 @@
 }
 
 .catalog-list-section {
-  padding-top: 14px;
+  padding-top: 10px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
+}
+
+.catalog-empty-strip {
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
 }
 
 .catalog-toolbar {
@@ -55,17 +61,44 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 
 .catalog-item-card {
-  padding: 12px 14px;
+  padding: 10px 12px;
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
+  gap: 8px;
+}
+
+.import-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
+}
+
+.import-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.import-checks {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+
+@container workspace (max-width: 700px) {
+  .import-fields-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .catalog-download-result {
@@ -81,16 +114,16 @@
   font-size: 12.5px;
 }
 
-/* Clean & Uninstall Two-Tier Mode Selector */
-.clean-mode-grid {
+/* Clean & Uninstall Unified Presets, Unfolded Scope Grid & Per-Client Portable Strip */
+.clean-preset-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
 }
 
-.mode-option {
+.clean-preset-card {
   text-align: left;
-  padding: 14px 16px;
+  padding: 9px 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
@@ -98,50 +131,151 @@
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   transition:
     border-color 140ms var(--ease-out-expo),
     background-color 140ms var(--ease-out-expo),
     box-shadow 140ms var(--ease-out-expo);
 }
 
-.mode-option strong {
-  font-size: 14px;
+.clean-preset-card strong {
+  font-size: 13px;
   font-weight: 700;
+  line-height: 1.3;
 }
 
-.mode-option span {
-  font-size: 12.5px;
+.clean-preset-card span {
+  font-size: 11.5px;
   color: var(--text-secondary);
+  line-height: 1.35;
 }
 
-.mode-option:hover:not(:disabled) {
+.clean-preset-card:hover:not(:disabled) {
   border-color: var(--border-strong);
 }
 
-.mode-option.active {
+.clean-preset-card.active {
   background: var(--bg-surface);
   border-color: var(--brand-primary);
   box-shadow: var(--shadow-pill-active);
 }
 
-.mode-option.active.danger {
+.clean-preset-card.active.danger {
   background: var(--danger-bg);
   border-color: var(--danger);
   color: var(--danger);
 }
 
-.mode-option.active.danger span {
+.clean-preset-card.active.danger span {
   color: var(--danger);
   opacity: 0.85;
 }
 
-.tier-desc {
-  display: block;
+.clean-scope-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.clean-scope-head,
+.clean-portable-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.clean-portable-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.clean-section-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.clean-section-hint {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.clean-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.clean-tier-card {
+  padding: 9px 11px;
+  font-size: 12.5px;
+}
+
+.clean-tier-card strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.clean-danger-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.clean-danger-row.danger-active {
+  border-color: var(--danger);
+}
+
+.clean-danger-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.clean-danger-main input {
+  margin: 0;
+}
+
+.clean-danger-tag {
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+
+.clean-portable-section {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.clean-portable-row {
+  padding: 10px 12px;
+}
+
+.tier-desc {
+  display: block;
+  font-size: 11.5px;
+  color: var(--text-secondary);
   margin-top: 2px;
-  line-height: 1.45;
+  line-height: 1.4;
 }
 
 .tier-card.disabled-card {
@@ -204,8 +338,20 @@
   gap: 4px;
 }
 
+@container workspace (max-width: 700px) {
+  .clean-scope-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @container workspace (max-width: 600px) {
-  .clean-mode-grid {
+  .clean-preset-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container workspace (max-width: 460px) {
+  .clean-scope-grid {
     grid-template-columns: 1fr;
   }
 }

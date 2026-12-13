@@ -625,9 +625,17 @@ fn collect_display_literals(obj: &ObjectExpression<'_>, out: &mut Vec<DisplayLit
     let mut message_id = None;
     let mut message = None;
     for prop in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
-        let (PropertyKey::StaticIdentifier(key), Expression::StringLiteral(literal)) = (&p.key,&p.value) else {continue};
-        let Some(value) = literal.value.as_str() else {continue};
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            continue;
+        };
+        let (PropertyKey::StaticIdentifier(key), Expression::StringLiteral(literal)) =
+            (&p.key, &p.value)
+        else {
+            continue;
+        };
+        let Some(value) = literal.value.as_str() else {
+            continue;
+        };
         let display = || DisplayLiteral {
             start: literal.span.start as usize,
             end: literal.span.end as usize,
@@ -641,21 +649,23 @@ fn collect_display_literals(obj: &ObjectExpression<'_>, out: &mut Vec<DisplayLit
             _ => {}
         }
     }
-    if let (Some(mut field),Some(id))=(message,message_id) {
-        field.message_id=Some(id.to_owned());
+    if let (Some(mut field), Some(id)) = (message, message_id) {
+        field.message_id = Some(id.to_owned());
         out.push(field);
     }
 }
 
 /// This is a read-only inventory. Unrecognized builds must still use the
 /// archive-wide key-taint analysis, as property names alone do not imply safety.
-pub fn display_literals(source:&str) -> Vec<DisplayLiteral> {
-    let allocator=Allocator::default();
-    let Some(program)=parse_js(&allocator,source) else {return Vec::new()};
-    let dictionary=BTreeMap::new();
-    let options=JsPatchOptions::default();
-    let mut visitor=AstPatcher::new(source,&dictionary,&options);
-    visitor.display_fields=Some(Vec::new());
+pub fn display_literals(source: &str) -> Vec<DisplayLiteral> {
+    let allocator = Allocator::default();
+    let Some(program) = parse_js(&allocator, source) else {
+        return Vec::new();
+    };
+    let dictionary = BTreeMap::new();
+    let options = JsPatchOptions::default();
+    let mut visitor = AstPatcher::new(source, &dictionary, &options);
+    visitor.display_fields = Some(Vec::new());
     visitor.visit_program(&program);
     visitor.display_fields.unwrap_or_default()
 }
@@ -5997,37 +6007,36 @@ impl KeyTaintAnalyzer {
         }
         let mut indexed_writes: HashSet<(usize, usize, TaintPropKey)> = HashSet::new();
         let mut writes_by_alloc: HashMap<usize, AllocWrites> = HashMap::new();
-        let mut index_alloc_write =
-            |map: &mut HashMap<usize, AllocWrites>,
-             truncated: &mut [bool],
-             alloc: usize,
-             key: &TaintPropKey,
-             val_src: usize|
-             -> bool {
-                if alloc < truncated.len() && truncated[alloc] {
-                    return false;
-                }
-                if !indexed_writes.insert((alloc, val_src, key.clone())) {
-                    return false;
-                }
-                let entry = map.entry(alloc).or_default();
-                let key_over = match key {
-                    TaintPropKey::Named(name) => entry
-                        .named
-                        .get(name)
-                        .is_some_and(|v| v.len() >= Self::MAX_WRITES_PER_KEY),
-                    TaintPropKey::Any => entry.any_vals.len() >= Self::MAX_WRITES_PER_KEY,
-                };
-                if key_over || entry.all.len() >= Self::MAX_TOTAL_WRITES_PER_ALLOC {
-                    if alloc < truncated.len() && !truncated[alloc] {
-                        truncated[alloc] = true;
-                        return true;
-                    }
-                    return false;
-                }
-                entry.insert(key.clone(), val_src);
-                false
+        let mut index_alloc_write = |map: &mut HashMap<usize, AllocWrites>,
+                                     truncated: &mut [bool],
+                                     alloc: usize,
+                                     key: &TaintPropKey,
+                                     val_src: usize|
+         -> bool {
+            if alloc < truncated.len() && truncated[alloc] {
+                return false;
+            }
+            if !indexed_writes.insert((alloc, val_src, key.clone())) {
+                return false;
+            }
+            let entry = map.entry(alloc).or_default();
+            let key_over = match key {
+                TaintPropKey::Named(name) => entry
+                    .named
+                    .get(name)
+                    .is_some_and(|v| v.len() >= Self::MAX_WRITES_PER_KEY),
+                TaintPropKey::Any => entry.any_vals.len() >= Self::MAX_WRITES_PER_KEY,
             };
+            if key_over || entry.all.len() >= Self::MAX_TOTAL_WRITES_PER_ALLOC {
+                if alloc < truncated.len() && !truncated[alloc] {
+                    truncated[alloc] = true;
+                    return true;
+                }
+                return false;
+            }
+            entry.insert(key.clone(), val_src);
+            false
+        };
         let mut edge_pts_cursor: Vec<u8> = Vec::new();
         let mut edge_trunc_propagated: Vec<bool> = Vec::new();
         let mut prop_write_pts_cursor: Vec<u8> = Vec::new();
@@ -6696,20 +6705,32 @@ impl KeyTaintAnalyzer {
                                         TaintPropKey::Named(name) => {
                                             if let Some(vals) = writes.named.get(name) {
                                                 for &val_src in vals {
-                                                    if push_edge(&mut self.value_edges, val_src, *result) {
+                                                    if push_edge(
+                                                        &mut self.value_edges,
+                                                        val_src,
+                                                        *result,
+                                                    ) {
                                                         changed = true;
                                                     }
                                                 }
                                             }
                                             for &val_src in &writes.any_vals {
-                                                if push_edge(&mut self.value_edges, val_src, *result) {
+                                                if push_edge(
+                                                    &mut self.value_edges,
+                                                    val_src,
+                                                    *result,
+                                                ) {
                                                     changed = true;
                                                 }
                                             }
                                         }
                                         TaintPropKey::Any => {
                                             for &(_, val_src) in &writes.all {
-                                                if push_edge(&mut self.value_edges, val_src, *result) {
+                                                if push_edge(
+                                                    &mut self.value_edges,
+                                                    val_src,
+                                                    *result,
+                                                ) {
                                                     changed = true;
                                                 }
                                             }

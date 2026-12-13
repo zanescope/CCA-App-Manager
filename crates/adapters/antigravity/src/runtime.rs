@@ -37,6 +37,7 @@ const STANDALONE_APP_CHROME_SELECTORS: &[&str] = &[
     "body.theme-standalone [role='listbox']",
     "body.theme-standalone [role='tooltip']",
     "body.theme-standalone [data-cca-i18n-scope]",
+    "body.theme-standalone [data-testid^='window-control-']",
 ];
 
 pub(crate) const DEFAULT_CONTENT_SKIP_SELECTORS: &[&str] = &[
@@ -210,11 +211,18 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     let app_chrome_json = serde_json::to_string(&app_chrome_query)
         .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
 
+    let standalone_labels = if standalone_app {
+        include_str!("standalone_labels.js")
+    } else {
+        ""
+    };
+    let traditional = pack.locale == i18n_pack::PackLocale::ZhTw;
     let script = format!(
         r#"{begin}
 ;(function(){{
   "use strict";
   try {{
+    const CCA_TW = {traditional};
     const CCA_PACK_VERSION = {version_json};
     const CCA_BRAND_MODE = {mode_json};
     const CCA_DICT = {dict_json};
@@ -558,20 +566,21 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     }}
 
     const MAX_COMPOSED_ANCESTOR_STEPS = 4096;
-    const SEARCH_FIELDS = "input[data-testid='settings-search-input'],input[data-testid='dictation-languages-search-input'],input[data-testid='marketplace-search-bundles'],input[data-testid='project-selector-search']";
-    function isSkippedNode(startNode, searchLabel = false) {{
+    {standalone_labels}
+    function isSkippedNode(startNode, scope = "") {{
       if (!startNode) return true;
       if (startNode.isConnected === false) return true;
       const el = startNode.nodeType === 1 ? startNode : startNode.parentElement;
       const verifiedAppChrome = Boolean(APP_CHROME_QUERY && el && el.closest(APP_CHROME_QUERY));
       if (APP_CHROME_QUERY && !verifiedAppChrome) return true;
       // An unmarked navigation button can contain a user-supplied conversation title.
-      if (verifiedAppChrome && el.closest("[role='navigation'] button:not([data-testid]),[role='navigation'] [role='button']:not([data-testid])")) return true;
+      if (verifiedAppChrome && scope !== "section" && scope !== "row" && el.closest("[role='navigation'] button:not([data-testid]),[role='navigation'] [role='button']:not([data-testid])")) return true;
       let cur = startNode;
       const path = [];
       while (cur) {{
         if (path.length >= MAX_COMPOSED_ANCESTOR_STEPS ||
-            (cur.nodeType === 1 && !(searchLabel && cur === startNode) && matchesSkipSelectorSelf(cur))) return true;
+            (cur.nodeType === 1 && matchesSkipSelectorSelf(cur) &&
+             !(APP_CHROME_QUERY && scope && mayCross(cur, scope, el)))) return true;
         path.push(cur);
         cur = getComposedParent(cur);
       }}
@@ -583,10 +592,7 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     }}
 
     function isSkippedElement(el) {{
-      // Only static labels on known search fields are eligible. Never read or write a value.
-      return isSkippedNode(el, Boolean(APP_CHROME_QUERY && el?.matches?.(SEARCH_FIELDS) &&
-        !el.matches("[data-cca-no-i18n],[data-message-role],[data-message-content],[contenteditable]") &&
-        !VALID_EXTRA_SKIP_SELECTORS.some(s => {{ try {{ return el.matches(s); }} catch (_) {{ return true; }} }})));
+      return isSkippedNode(el);
     }}
 
     function applyPatternReplacement(template, match) {{
@@ -668,46 +674,48 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     function applyTextNode(node) {{
       if (!node || !node.parentNode) return;
       const prev = node.nodeValue;
-      const next = translateValue(prev);
+      const raw = APP_CHROME_QUERY ? originalText(node) : prev;
+      const normal = translateValue(raw);
+      const scope = APP_CHROME_QUERY && labelScope(node.parentElement, raw.trim(), "");
+      const next = APP_CHROME_QUERY ? standaloneValue(node, raw, "", normal, scope) : normal;
       if (next === null && !translatedTextOriginals.has(node)) return;
       // Walk the full composed tree (including `<slot>` projection via `assignedSlot` and
       // ShadowRoot hosts) so user messages slotted into a protected Web Component zone are
       // NEVER translated — and previously translated UI nodes moved into a protected slot
       // safely restore their original text when still owned by this runtime.
-      if (isSkippedNode(node)) {{
+      if (isSkippedNode(node, scope) || (APP_CHROME_QUERY && next === null)) {{
         restoreTextNodeIfOwned(node);
         return;
       }}
       if (next !== null && next !== prev) {{
         node.nodeValue = next;
         if (translatedTextOriginals) {{
-          translatedTextOriginals.set(node, {{ orig: prev, applied: next }});
+          translatedTextOriginals.set(node, {{ orig: raw, applied: next }});
         }}
       }}
     }}
 
     function applyElement(el) {{
       if (!el || el.nodeType !== 1) return;
+      const attrs = ["title", "aria-label", "placeholder"];
       if (!el.shadowRoot && !closedShadowRoots.has(el) && !translatedAttrOriginals.has(el) &&
-          !["title", "aria-label", "placeholder"].some(attr => translateValue(el.getAttribute(attr)) !== null)) return;
-      if (isSkippedElement(el)) {{
-        restoreElementAttrsIfOwned(el);
-        if (el.shadowRoot && observedRoots && observedRoots.has(el.shadowRoot)) {{
-          scanSubtree(el.shadowRoot);
-        }}
-        if (closedShadowRoots && closedShadowRoots.has(el)) {{
-          const csr = closedShadowRoots.get(el);
-          if (csr && observedRoots && observedRoots.has(csr)) {{
-            scanSubtree(csr);
-          }}
-        }}
-        return;
-      }}
+          !attrs.some(attr => el.getAttribute?.(attr))) return;
       const canReact = (el.localName || "").includes("-") || (el.hasAttribute && el.hasAttribute("is"));
-      for (const attr of ["title", "aria-label", "placeholder"]) {{
+      for (const attr of attrs) {{
         const val = el.getAttribute && el.getAttribute(attr);
         if (val) {{
-          const next = translateValue(val);
+          const raw = APP_CHROME_QUERY ? originalAttr(el, attr) : val;
+          const normal = translateValue(raw);
+          const scope = APP_CHROME_QUERY && labelScope(el, raw.trim(), attr);
+          const next = APP_CHROME_QUERY ? standaloneValue(el, raw, attr, normal, scope) : normal;
+          const map = translatedAttrOriginals?.get(el);
+          if (next === null && !map?.has(attr)) continue;
+          if (isSkippedNode(el, scope) || (APP_CHROME_QUERY && next === null)) {{
+            const rec = map?.get(attr);
+            if (rec && val === rec.applied) el.setAttribute(attr, rec.orig);
+            map?.delete(attr);
+            continue;
+          }}
           if (next !== null && next !== val) {{
             // A custom element can synchronously attach a closed root or reparent itself
             // from attributeChangedCallback. Drop earlier proofs before the application runs.
@@ -720,7 +728,7 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
                 map = new Map();
                 translatedAttrOriginals.set(el, map);
               }}
-              map.set(attr, {{ orig: val, applied: next }});
+              map.set(attr, {{ orig: raw, applied: next }});
             }}
             if (canReact && isSkippedElement(el)) {{
               restoreElementAttrsIfOwned(el);
@@ -730,6 +738,7 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
           }}
         }}
       }}
+      if (APP_CHROME_QUERY && el.localName === "textarea" && !canReact) syncFeedbackName(el);
       if (el.shadowRoot) {{
         trackObservedRoot(el.shadowRoot);
         if (!observedRoots || !observedRoots.has(el.shadowRoot)) {{
@@ -969,6 +978,9 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
         "data-user-input-step",
         "data-planner-response-text",
         "data-testid",
+        "data-title",
+        "data-step-index",
+        "data-screenshot-volatile",
         "data-project-name",
         "data-project-label",
         "data-base-ui-portal",

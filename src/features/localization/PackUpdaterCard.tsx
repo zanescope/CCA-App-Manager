@@ -1,9 +1,16 @@
 import { memo, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
+import {
+  DEFAULT_REPO_I18N_PACKS_MANIFEST_URL,
+  isGitHubHostedUrl,
+  resolveI18nPackMirrorPrefix,
+  type DownloadSourceProfile,
+} from "../lifecycle/catalogSources";
 import type { LocalizationController } from "./useLocalization";
 
 export interface PackUpdaterCardProps {
   privacyMode: boolean;
+  activeSource?: DownloadSourceProfile | null;
   actions: Pick<
     LocalizationController,
     "activePacks" | "handleRefreshActivePacks" | "handleSyncRemotePacks" | "handleClearOverridePacks"
@@ -13,17 +20,29 @@ export interface PackUpdaterCardProps {
 
 export const PackUpdaterCard = memo(function PackUpdaterCard({
   privacyMode,
+  activeSource,
   actions,
   defaultExpanded = false,
 }: PackUpdaterCardProps) {
   const [showPackUpdater, setShowPackUpdater] = useState(defaultExpanded);
-  const [manifestUrlInput, setManifestUrlInput] = useState("");
+  const [manifestUrlInput, setManifestUrlInput] = useState(DEFAULT_REPO_I18N_PACKS_MANIFEST_URL);
   const [manifestShaInput, setManifestShaInput] = useState("");
   const { activePacks, handleRefreshActivePacks, handleSyncRemotePacks, handleClearOverridePacks } = actions;
   const overrideCount = activePacks?.filter((p) => p.sourceKind === "verified-override").length ?? 0;
+  const trimmedUrl = manifestUrlInput.trim();
+  const mirrorPrefix = resolveI18nPackMirrorPrefix(trimmedUrl, activeSource);
+  const routeLabel = !trimmedUrl
+    ? null
+    : !isGitHubHostedUrl(trimmedUrl)
+      ? "直连自定义地址"
+      : mirrorPrefix && activeSource
+        ? privacyMode && activeSource.kind === "custom"
+          ? `${activeSource.label}（已隐藏）`
+          : activeSource.label
+        : "GitHub 直连";
 
   return (
-    <section className="card" aria-label="词库版本与远程更新">
+    <section className="card card-compact" aria-label="词库版本与远程更新">
       <div className={`card-header ${showPackUpdater ? "" : "card-header-tight"}`}>
         <div className="row-wrap">
           <h3 className="card-title">中文词库更新</h3>
@@ -34,8 +53,9 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
                 : `内置词库 · ${activePacks.length} 个应用`
               : "内置词库"}
           </span>
+          {routeLabel && <span className="inline-tip">线路：{routeLabel}</span>}
         </div>
-        <div className="card-actions">
+        <div className="card-actions mt-0">
           <BusyButton
             busyKey="packs:Refresh"
             className="btn btn-sm"
@@ -57,54 +77,71 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
       {showPackUpdater && (
         <div className="divider-top stack-sm">
           {activePacks && activePacks.length > 0 && (
-            <ul className="meta-list">
+            <div className="pack-status-grid">
               {activePacks.map((p) => (
-                <li key={`${p.app}-${p.locale}`}>
-                  <strong>{p.app}</strong>（{p.locale}）：v{p.packVersion} ·{" "}
-                  <span className={`status-badge ${p.sourceKind === "verified-override" ? "status-accent" : "status-missing"}`}>
-                    {p.sourceKind === "verified-override" ? "远程已校验覆盖" : "内置词库"}
-                  </span>{" "}
-                  · {p.entryCount} 条
-                </li>
+                <div key={`${p.app}-${p.locale}`} className="pack-status-tile">
+                  <div className="pack-status-top">
+                    <strong>{p.app}</strong>
+                    <span className={`status-badge ${p.sourceKind === "verified-override" ? "status-accent" : "status-missing"}`}>
+                      {p.sourceKind === "verified-override" ? "远程已校验覆盖" : "内置词库"}
+                    </span>
+                  </div>
+                  <div className="inline-tip">
+                    v{p.packVersion} · {p.locale} · {p.entryCount} 条
+                  </div>
+                </div>
               ))}
-            </ul>
+            </div>
           )}
 
           {privacyMode && (
             <p className="inline-tip m-0">关闭隐私遮罩后可填写远程词库地址并同步。</p>
           )}
 
-          <div className="form-grid mb-0">
+          <div className="pack-form-grid">
             <label className="field">
-              词库清单地址（HTTPS）
+              <span className="pack-field-head">
+                <span>词库清单地址（HTTPS）</span>
+                {trimmedUrl !== DEFAULT_REPO_I18N_PACKS_MANIFEST_URL && !privacyMode && (
+                  <button
+                    type="button"
+                    className="btn-link-inline"
+                    onClick={() => setManifestUrlInput(DEFAULT_REPO_I18N_PACKS_MANIFEST_URL)}
+                  >
+                    恢复本仓默认地址
+                  </button>
+                )}
+              </span>
               <input
                 type="url"
-                className="input"
+                className="input verify-input-sm"
                 value={privacyMode ? "https://***" : manifestUrlInput}
                 disabled={privacyMode}
-                placeholder="https://example.com/i18n-packs/manifest.json"
+                placeholder={DEFAULT_REPO_I18N_PACKS_MANIFEST_URL}
                 onChange={(e) => setManifestUrlInput(e.target.value)}
               />
             </label>
             <label className="field">
-              预期 SHA-256（64 位十六进制）
+              预期清单 SHA-256（可选）
               <input
                 type="text"
-                className="input mono"
+                className="input mono verify-input-sm"
                 value={manifestShaInput}
                 disabled={privacyMode}
-                placeholder="输入 64 位 SHA-256 校验值"
+                placeholder="留空则逐一校验各词库 SHA-256"
                 onChange={(e) => setManifestShaInput(e.target.value)}
               />
             </label>
           </div>
 
-          <div className="card-actions mt-xxs">
+          <div className="card-actions mt-0">
             <BusyButton
               busyKey="packs:SyncRemote"
               className="btn btn-primary btn-sm"
-              disabled={privacyMode || !manifestUrlInput.trim() || !manifestShaInput.trim()}
-              onAction={() => handleSyncRemotePacks(manifestUrlInput.trim(), manifestShaInput.trim())}
+              disabled={privacyMode || !trimmedUrl}
+              onAction={() =>
+                handleSyncRemotePacks(trimmedUrl, manifestShaInput.trim() || null, mirrorPrefix)
+              }
             >
               下载并核验词库
             </BusyButton>

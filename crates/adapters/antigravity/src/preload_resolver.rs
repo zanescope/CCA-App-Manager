@@ -11756,7 +11756,9 @@ fn resolve_file_or_index(
     None
 }
 
-pub(crate) fn resolve_main_js_entry(parsed: &asar_core::ParsedAsar) -> (bool, Option<(String, String)>) {
+pub(crate) fn resolve_main_js_entry(
+    parsed: &asar_core::ParsedAsar,
+) -> (bool, Option<(String, String)>) {
     let declared_main = parsed
         .read_entry_utf8("package.json")
         .ok()

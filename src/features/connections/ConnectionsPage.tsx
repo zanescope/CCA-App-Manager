@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ConnectionPreviewDetails, slotNames } from "./ConnectionPreviewDetails";
-import { operationError } from "./operationError";
+import { ConnectionVerifyDialog, type ConnectionVerifyWarning } from "./ConnectionVerifyDialog";
+import { errorCodeOf, operationError } from "./operationError";
 import { BusyButton } from "../../shared/BusyButton";
 import {
   confirmConnectionSwitch,
@@ -10,6 +11,7 @@ import {
   previewConnectionImport,
   previewConnectionSwitch,
   recoverConnectionSwitch,
+  verifyConnectionPreview,
   type PendingConnectionImport,
 } from "../../shared/ipc";
 import {
@@ -22,12 +24,16 @@ import {
   type Selection,
 } from "./ProviderFields";
 import { useFlavor } from "../../app/FlavorContext";
-import { RefreshIcon } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import "./connections.css";
 
 type Status = Awaited<ReturnType<typeof getConnectionStatus>>;
 type Preview = Awaited<ReturnType<typeof previewConnectionSwitch>>;
+type PreviewBundle = {
+  primary: Preview;
+  synced?: { client: Client; preview: Preview };
+  syncWarning?: string;
+};
 type SwitchImport = PendingConnectionImport & {
   kind: Exclude<PendingConnectionImport["kind"], "portalStatus">;
 };
@@ -44,6 +50,12 @@ export type PageProps = {
   onBeginImportConfirm?: (id: string) => void;
   lockedClient?: Client;
   allowedClients?: Client[];
+  /** Optional companion client synced alongside the primary provider switch (e.g. Claude Desktop -> Claude Code). */
+  syncTarget?: Client;
+  /** Optional left-side header content (e.g. Step 3 index + heading) merged into the top toolbar row. */
+  headerPrefix?: ReactNode;
+  /** Optional extra right-side header buttons (e.g. 打开应用) merged alongside status actions. */
+  headerActions?: ReactNode;
   embedded?: boolean;
   prominent?: boolean;
 };
@@ -51,8 +63,9 @@ export type PageProps = {
 type Notice = { text: string; error?: boolean };
 const clientNames: Record<Client, string> = {
   codex: "Codex Desktop / CLI",
-  "claude-code": "Claude Code",
   "claude-desktop": "Claude 桌面端",
+  "claude-code": "Claude Code",
+  antigravity: "Antigravity",
 };
 const importTargets = {
   official: "官方订阅",
@@ -60,8 +73,10 @@ const importTargets = {
   provider: "服务商 API",
 };
 const switchCompleted = "cca:connection-switch-completed";
+const refreshRequested = "cca:connection-refresh-requested";
 
 function unsafePublicField(field: keyof RouteFields, value: string, key: string): boolean {
+  if (field === "wireProtocol") return false;
   if (key && (value === key || (key.length >= 4 && value.includes(key)))) return true;
   if (/\b(?:sk[-_][\w-]{8,}|gh[pousr]_[\w-]{16,}|eyJ[\w-]+\.eyJ[\w-]+\.|(?:Bearer|Basic)\s+\S+)/i.test(value))
     return true;
@@ -78,22 +93,43 @@ function release(ticket: string | null) {
 }
 
 export function ConnectionsPage(props: PageProps) {
-  const inner = isTauriRuntime() ? (
-    <DesktopConnectionsPage {...props} />
-  ) : (
-    <p className="inline-tip m-0">请在桌面应用中打开此页配置接口。</p>
-  );
-
+  const desktop = isTauriRuntime();
   if (props.embedded) {
-    return <div className="connection-layout">{inner}</div>;
+    if (!desktop) {
+      return (
+        <div className="connection-layout connection-layout--embedded">
+          {(props.headerPrefix || props.headerActions) && (
+            <div className="connection-toolbar">
+              <div className="connection-toolbar-left">{props.headerPrefix}</div>
+              {props.headerActions && <div className="connection-status-actions">{props.headerActions}</div>}
+            </div>
+          )}
+          <div className={props.headerPrefix ? "connection-embedded-body" : undefined}>
+            <p className="inline-tip m-0">请在桌面应用中打开此页配置接口。</p>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="connection-layout connection-layout--embedded">
+        <DesktopConnectionsPage {...props} />
+      </div>
+    );
+  }
+
+  const standalonePrefix = <h2 className="card-title">接口配置</h2>;
+  if (!desktop) {
+    return (
+      <section className="card card-compact connection-layout">
+        <header className="card-header card-header-tight">{standalonePrefix}</header>
+        <p className="inline-tip m-0">请在桌面应用中打开此页配置接口。</p>
+      </section>
+    );
   }
 
   return (
-    <section className="card connection-layout">
-      <header className="card-header card-header-tight">
-        <h2 className="card-title">接口配置</h2>
-      </header>
-      {inner}
+    <section className="card card-compact connection-layout">
+      <DesktopConnectionsPage {...props} headerPrefix={props.headerPrefix ?? standalonePrefix} />
     </section>
   );
 }
@@ -106,6 +142,10 @@ function DesktopConnectionsPage({
   onBeginImportConfirm,
   lockedClient,
   allowedClients,
+  syncTarget,
+  headerPrefix,
+  headerActions,
+  embedded,
   prominent = true,
 }: PageProps) {
   const pendingImport = isSwitchImport(request) ? request : null;
@@ -140,54 +180,67 @@ function DesktopConnectionsPage({
   const selectedClient = pendingImport?.client ?? lockedClient ?? client;
   if (pendingImport && (pendingImport.kind === "rejected" || !pendingImport.client)) {
     return (
-      <div className="banner" data-level="error" role="alert">
-        <p style={{ margin: "0 0 8px" }}>外部连接请求无效或未获此发行版授权。</p>
-        <button type="button" className="btn btn-sm" onClick={() => finishImport()}>
-          关闭导入
-        </button>
-      </div>
+      <>
+        {(headerPrefix || headerActions) && (
+          <div className="connection-toolbar">
+            <div className="connection-toolbar-left">{headerPrefix}</div>
+            {headerActions && <div className="connection-status-actions">{headerActions}</div>}
+          </div>
+        )}
+        <div className={embedded && headerPrefix ? "connection-embedded-body" : undefined}>
+          <div className="banner" data-level="error" role="alert">
+            <p style={{ margin: "0 0 8px" }}>外部连接请求无效或未获此发行版授权。</p>
+            <button type="button" className="btn btn-sm" onClick={() => finishImport()}>
+              关闭导入
+            </button>
+          </div>
+        </div>
+      </>
     );
   }
 
+  const clientSelector =
+    !pendingImport && !lockedClient ? (
+      allowedClients ? (
+        <div className="segmented-well connection-client-tabs" role="tablist" aria-label="选择 Claude 客户端">
+          {selectableClients.map((id) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={selectedClient === id}
+              className={`seg-tab ${selectedClient === id ? "active" : ""}`}
+              onClick={() => {
+                setImportResult(null);
+                setClient(id);
+              }}
+            >
+              {clientNames[id]}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="connection-client-select">
+          <label htmlFor="connection-client" className="sr-only">
+            客户端
+          </label>
+          <Select
+            id="connection-client"
+            ariaLabel="客户端"
+            size="sm"
+            value={client}
+            options={Object.entries(clientNames).map(([id, name]) => ({ value: id, label: name }))}
+            onChange={(next) => {
+              setImportResult(null);
+              setClient(next as Client);
+            }}
+          />
+        </div>
+      )
+    ) : null;
+
   return (
     <>
-      {!pendingImport &&
-        !lockedClient &&
-        (allowedClients ? (
-          <div className="segmented-well" role="tablist" aria-label="选择 Claude 客户端">
-            {selectableClients.map((id) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={selectedClient === id}
-                className={`seg-tab ${selectedClient === id ? "active" : ""}`}
-                onClick={() => {
-                  setImportResult(null);
-                  setClient(id);
-                }}
-              >
-                {clientNames[id]}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <div className="connection-client-row">
-            <div className="field">
-              <label htmlFor="connection-client">客户端</label>
-              <Select
-                id="connection-client"
-                ariaLabel="客户端"
-                value={client}
-                options={Object.entries(clientNames).map(([id, name]) => ({ value: id, label: name }))}
-                onChange={(next) => {
-                  setImportResult(null);
-                  setClient(next as Client);
-                }}
-              />
-            </div>
-          </div>
-        ))}
       {!pendingImport && loadError && (
         <div className="banner" data-level="warning" role="status">
           未读取到预置线路。{" "}
@@ -199,6 +252,12 @@ function DesktopConnectionsPage({
       <ConnectionPanel
         key={pendingImport?.id ?? selectedClient}
         client={selectedClient}
+        clientSelector={clientSelector}
+        headerPrefix={headerPrefix}
+        headerActions={headerActions}
+        embedded={Boolean(embedded)}
+        indentBody={Boolean(embedded && headerPrefix)}
+        syncTarget={syncTarget && syncTarget !== selectedClient ? syncTarget : undefined}
         flavor={flavor}
         privacyMode={privacyMode}
         onApplied={onApplied}
@@ -215,6 +274,12 @@ function DesktopConnectionsPage({
 type PanelProps = Pick<PageProps, "privacyMode" | "onApplied" | "onBeginImportConfirm"> & {
   pendingImport: SwitchImport | null;
   client: Client;
+  clientSelector?: ReactNode;
+  headerPrefix?: ReactNode;
+  headerActions?: ReactNode;
+  embedded?: boolean;
+  indentBody?: boolean;
+  syncTarget?: Client;
   flavor: Flavor | null;
   initialNotice: Notice | null;
   finishImport: (result?: Notice | null) => void;
@@ -223,6 +288,12 @@ type PanelProps = Pick<PageProps, "privacyMode" | "onApplied" | "onBeginImportCo
 
 function ConnectionPanel({
   client,
+  clientSelector,
+  headerPrefix,
+  headerActions,
+  embedded = false,
+  indentBody = false,
+  syncTarget,
   flavor,
   privacyMode,
   onApplied,
@@ -230,23 +301,28 @@ function ConnectionPanel({
   finishImport,
   onBeginImportConfirm,
   initialNotice,
-  prominent,
 }: PanelProps) {
   const [status, setStatus] = useState<Status | null>(null);
   const [statusError, setStatusError] = useState(false);
   const [mode, setMode] = useState<"provider" | "savedProvider">("provider");
   const [chosenPreset, setChosenPreset] = useState<string | null>(null);
   const [route, setRoute] = useState<RouteFields>(blankRoute);
+  const [syncEnabled, setSyncEnabled] = useState(Boolean(syncTarget));
+  useEffect(() => {
+    setSyncEnabled(Boolean(syncTarget));
+  }, [syncTarget]);
   const password = useRef<HTMLInputElement>(null);
   const [hasKey, setHasKey] = useState(false);
-  const [preview, setPreview] = useState<Preview | null>(null);
+  const [preview, setPreview] = useState<PreviewBundle | null>(null);
   const ticket = useRef<string | null>(null);
+  const syncTicket = useRef<{ client: Client; confirmation: string } | null>(null);
   const generation = useRef(0);
   const readId = useRef(0);
   const writeInFlight = useRef(false);
   const importStage = useRef<"new" | "previewRequested" | "confirming">("new");
   const lastStatus = useRef<Status | null>(null);
-  const [phase, setPhase] = useState<"preview" | "confirm" | "recover" | null>(null);
+  const [phase, setPhase] = useState<"preview" | "verify" | "confirm" | "recover" | null>(null);
+  const [verifyWarning, setVerifyWarning] = useState<ConnectionVerifyWarning | null>(null);
   const [notice, setNotice] = useState<Notice | null>(initialNotice);
   const mutating = phase === "confirm" || phase === "recover";
   const presets = flavor?.presets ?? [];
@@ -257,7 +333,7 @@ function ConnectionPanel({
   const pending = status?.recoveryPending === true;
   const savedPortal = pendingImport?.kind === "savedProvider" && pendingImport.previewOnOpen === true;
   const busyKey = `ConnectionSwitch:${client}`;
-  const primaryBtnClass = prominent ? "btn btn-primary" : "btn";
+  const primaryBtnClass = "btn btn-primary step-cta-btn";
 
   const clearKey = useCallback(() => {
     if (password.current) password.current.value = "";
@@ -268,8 +344,13 @@ function ConnectionPanel({
     generation.current += 1;
     release(ticket.current);
     ticket.current = null;
+    if (syncTicket.current) {
+      release(syncTicket.current.confirmation);
+      syncTicket.current = null;
+    }
     setPreview(null);
-    setPhase((p) => (p === "preview" ? null : p));
+    setVerifyWarning(null);
+    setPhase((p) => (p === "preview" || p === "verify" ? null : p));
   }, []);
 
   const readStatus = useCallback(async () => {
@@ -314,13 +395,19 @@ function ConnectionPanel({
     };
     window.addEventListener("focus", readStatus);
     window.addEventListener(switchCompleted, onCompletion);
+    window.addEventListener(refreshRequested, readStatus);
     return () => {
       window.removeEventListener("focus", readStatus);
       window.removeEventListener(switchCompleted, onCompletion);
+      window.removeEventListener(refreshRequested, readStatus);
       generation.current += 1;
       readId.current += 1;
       release(ticket.current);
       ticket.current = null;
+      if (syncTicket.current) {
+        release(syncTicket.current.confirmation);
+        syncTicket.current = null;
+      }
     };
   }, [client, readStatus]);
 
@@ -331,6 +418,11 @@ function ConnectionPanel({
   }
 
   function changeRoute(field: keyof RouteFields, value: string) {
+    if (field === "wireProtocol") {
+      edit(false);
+      setRoute((previous) => ({ ...previous, wireProtocol: value === "genai" ? "genai" : "openai" }));
+      return;
+    }
     const unsafe = unsafePublicField(field, value, password.current?.value || "");
     edit(field === "baseUrl");
     setRoute((previous) => ({ ...previous, [field]: unsafe ? "" : value }));
@@ -349,12 +441,16 @@ function ConnectionPanel({
     setHasKey(Boolean(key.trim()));
   }
 
-  function sendPreview(target: Selection["kind"]) {
+  function sendPreview(target: Selection["kind"]): Promise<PreviewBundle> | undefined {
     if (pendingImport) {
-      if (pendingImport.kind !== "provider") return previewConnectionImport(pendingImport.id);
+      if (pendingImport.kind !== "provider") {
+        return previewConnectionImport(pendingImport.id).then((primary) => ({ primary }));
+      }
       const key = password.current?.value ?? "";
       clearKey();
-      if (key.trim()) return previewConnectionImport(pendingImport.id, key);
+      if (key.trim()) {
+        return previewConnectionImport(pendingImport.id, key).then((primary) => ({ primary }));
+      }
       return;
     }
     if (target === "provider") {
@@ -364,7 +460,7 @@ function ConnectionPanel({
       if (!source.baseUrl.trim() || !source.model.trim() || !key.trim()) return;
       clearKey();
       if (
-        (Object.keys(blankRoute) as Array<keyof RouteFields>).some((field) =>
+        (["baseUrl", "model", "sonnetModel", "opusModel", "haikuModel", "subagentModel"] as const).some((field) =>
           unsafePublicField(field, source[field] || "", key),
         )
       ) {
@@ -372,7 +468,8 @@ function ConnectionPanel({
         setNotice({ text: "请核对接口地址与模型，并将凭据单独填写在 API 密钥栏。", error: true });
         return;
       }
-      return previewConnectionSwitch(client, {
+      const wireProtocol = client === "antigravity" ? (preset ? undefined : route.wireProtocol) : undefined;
+      const payload: Selection = {
         kind: "provider",
         baseUrl: source.baseUrl.trim(),
         model: source.model.trim(),
@@ -381,13 +478,39 @@ function ConnectionPanel({
         opusModel: source.opusModel || undefined,
         haikuModel: source.haikuModel || undefined,
         subagentModel: source.subagentModel || undefined,
+        ...(wireProtocol ? { wireProtocol } : {}),
+      };
+      const companion = syncTarget && syncEnabled ? syncTarget : null;
+      if (!companion) {
+        return previewConnectionSwitch(client, payload).then((primary) => ({ primary }));
+      }
+      return Promise.allSettled([
+        previewConnectionSwitch(client, payload),
+        previewConnectionSwitch(companion, payload),
+      ]).then(([primaryRes, companionRes]) => {
+        if (primaryRes.status === "rejected") {
+          if (companionRes.status === "fulfilled") {
+            release(companionRes.value.confirmation);
+          }
+          throw primaryRes.reason;
+        }
+        if (companionRes.status === "fulfilled") {
+          return {
+            primary: primaryRes.value,
+            synced: { client: companion, preview: companionRes.value },
+          };
+        }
+        return {
+          primary: primaryRes.value,
+          syncWarning: operationError(companionRes.reason),
+        };
       });
     }
-    return previewConnectionSwitch(client, { kind: target });
+    return previewConnectionSwitch(client, { kind: target }).then((primary) => ({ primary }));
   }
 
   const showPreview = useCallback(
-    async (prepare: () => Promise<Preview> | undefined) => {
+    async (prepare: () => Promise<PreviewBundle> | undefined) => {
       invalidate();
       setNotice(null);
       const id = generation.current;
@@ -396,10 +519,14 @@ function ConnectionPanel({
         const result = await prepare();
         if (!result) return;
         if (id !== generation.current) {
-          release(result.confirmation);
+          release(result.primary.confirmation);
+          if (result.synced) release(result.synced.preview.confirmation);
           return;
         }
-        ticket.current = result.confirmation;
+        ticket.current = result.primary.confirmation;
+        syncTicket.current = result.synced
+          ? { client: result.synced.client, confirmation: result.synced.preview.confirmation }
+          : null;
         setPreview(result);
       } catch (cause) {
         if (id !== generation.current) return;
@@ -427,6 +554,84 @@ function ConnectionPanel({
     return showPreview(() => sendPreview(resolvedTarget));
   }
 
+  async function saveDirectProvider() {
+    invalidate();
+    setNotice(null);
+    const id = generation.current;
+    setPhase("preview");
+    let result: PreviewBundle | undefined;
+    try {
+      result = await sendPreview("provider");
+      if (!result) {
+        if (id === generation.current) setPhase(null);
+        return;
+      }
+      if (id !== generation.current) {
+        release(result.primary.confirmation);
+        if (result.synced) release(result.synced.preview.confirmation);
+        return;
+      }
+      ticket.current = result.primary.confirmation;
+      syncTicket.current = result.synced
+        ? { client: result.synced.client, confirmation: result.synced.preview.confirmation }
+        : null;
+    } catch (cause) {
+      if (id !== generation.current) return;
+      setNotice({ text: operationError(cause), error: true });
+      void readStatus();
+      setPhase(null);
+      return;
+    }
+
+    setPhase("verify");
+    try {
+      const report = await verifyConnectionPreview(client, result.primary.confirmation);
+      if (id !== generation.current) return;
+      if (report.ok) {
+        await apply("confirm", {
+          verifiedLatencyMs: report.latencyMs,
+          companionPreviewWarning: result.syncWarning ?? null,
+        });
+        return;
+      }
+      setPhase(null);
+      setVerifyWarning({
+        clientName: clientNames[client],
+        syncedClientName: result.synced ? clientNames[result.synced.client] : null,
+        providerHost: result.primary.providerHost ?? null,
+        reason: report.message,
+        statusCode: report.statusCode,
+        authEvidence: report.authEvidence,
+        syncWarning: result.syncWarning ?? null,
+        saving: false,
+      });
+    } catch (cause) {
+      if (id !== generation.current) return;
+      if (errorCodeOf(cause) === "operation_cancelled") {
+        invalidate();
+        setNotice({ text: "已取消密钥验证，未写入任何配置。" });
+        return;
+      }
+      setPhase(null);
+      setVerifyWarning({
+        clientName: clientNames[client],
+        syncedClientName: result.synced ? clientNames[result.synced.client] : null,
+        providerHost: result.primary.providerHost ?? null,
+        reason: operationError(cause),
+        statusCode: null,
+        authEvidence: null,
+        syncWarning: result.syncWarning ?? null,
+        saving: false,
+      });
+    }
+  }
+
+  function handlePrimaryAction() {
+    if (pendingImport) return requestPreview();
+    if (activeFormMode === "provider") return saveDirectProvider();
+    return requestPreview();
+  }
+
   const savedPortalReady = status?.slot === "Official" && status.hasSavedProvider && !statusError;
   const allowPreview = pending
     ? Boolean(status?.canReturnOfficial && pendingImport?.kind === "official")
@@ -444,18 +649,24 @@ function ConnectionPanel({
   useEffect(() => {
     if (!autoPreviewId || importStage.current !== "new") return;
     importStage.current = "previewRequested";
-    void showPreview(() => previewConnectionImport(autoPreviewId));
+    void showPreview(() => previewConnectionImport(autoPreviewId).then((primary) => ({ primary })));
   }, [autoPreviewId, showPreview]);
 
-  async function apply(kind: "confirm" | "recover") {
+  async function apply(
+    kind: "confirm" | "recover",
+    opts?: { verifiedLatencyMs?: number | null; companionPreviewWarning?: string | null },
+  ) {
     const confirmation = ticket.current;
+    const companion = kind === "confirm" ? syncTicket.current : null;
     if (kind === "confirm" && !confirmation) return;
     if (writeInFlight.current) return;
     const id = ++generation.current;
     readId.current += 1;
     writeInFlight.current = true;
     ticket.current = null;
+    syncTicket.current = null;
     setPreview(null);
+    setVerifyWarning(null);
     clearKey();
     setPhase(kind);
     setNotice(null);
@@ -468,6 +679,16 @@ function ConnectionPanel({
         kind === "recover"
           ? await recoverConnectionSwitch(client)
           : await confirmConnectionSwitch(client, confirmation!);
+      let companionFailure: string | null = null;
+      let companionApplied: Client | null = null;
+      if (companion) {
+        try {
+          await confirmConnectionSwitch(companion.client, companion.confirmation);
+          companionApplied = companion.client;
+        } catch (companionCause) {
+          companionFailure = operationError(companionCause);
+        }
+      }
       if (id === generation.current) {
         const current = {
           slot,
@@ -477,19 +698,39 @@ function ConnectionPanel({
         };
         lastStatus.current = current;
         setStatus(current);
-        const result = {
-          text:
-            kind === "recover"
-              ? `恢复完成，当前槽位为${slotNames[slot]}。`
-              : `已切换至${slotNames[slot]}。`,
-        };
+        const verifiedPrefix =
+          opts?.verifiedLatencyMs != null ? `密钥验证通过（${opts.verifiedLatencyMs} ms），` : "";
+        const result: Notice = companionApplied
+          ? {
+              text: `${verifiedPrefix}已同步切换 ${clientNames[client]}与 ${clientNames[companionApplied]} 至${slotNames[slot]}。`,
+            }
+          : companionFailure && companion
+            ? {
+                text: `${verifiedPrefix}${clientNames[client]} 已切换至${slotNames[slot]}，但 ${clientNames[companion.client]} 同步失败：${companionFailure} 可切换至「${clientNames[companion.client]}」标签单独重试。`,
+                error: true,
+              }
+            : opts?.companionPreviewWarning && syncTarget
+              ? {
+                  text: `${verifiedPrefix}${clientNames[client]} 已切换至${slotNames[slot]}，但 ${clientNames[syncTarget]} 预检未通过（${opts.companionPreviewWarning}），可切至「${clientNames[syncTarget]}」标签单独处理。`,
+                  error: true,
+                }
+              : {
+                  text:
+                    kind === "recover"
+                      ? `恢复完成，当前槽位为${slotNames[slot]}。`
+                      : `${verifiedPrefix}已切换至${slotNames[slot]}。`,
+                };
         if (pendingImport) finishImport(result);
         else setNotice(result);
       }
       writeInFlight.current = false;
       window.dispatchEvent(new CustomEvent(switchCompleted, { detail: client }));
+      if (companionApplied) {
+        window.dispatchEvent(new CustomEvent(switchCompleted, { detail: companionApplied }));
+      }
       onApplied?.();
     } catch (cause) {
+      if (companion) release(companion.confirmation);
       writeInFlight.current = false;
       if (id === generation.current) {
         if (pendingImport)
@@ -543,43 +784,25 @@ function ConnectionPanel({
           ? "status-accent"
           : "status-missing";
 
-  return (
-    <>
-      <div className="connection-status-strip">
-        <span role="status" className={`status-badge ${statusPillClass}`}>
-          {pending
-            ? "上次切换需要恢复"
-            : statusError
-              ? "无法读取当前连接状态"
-              : status?.slot
-                ? `当前槽位 · ${slotNames[status.slot]}`
-                : status
-                  ? "当前槽位尚未识别"
-                  : "正在读取当前配置…"}
-        </span>
-        <div className="connection-status-actions">
-          {canSwitchToOfficial && (
-            <BusyButton
-              busyKey={busyKey}
-              className="btn btn-sm"
-              disabled={mutating || phase !== null}
-              onAction={() => requestPreview("official")}
-            >
-              切回官方默认
-            </BusyButton>
-          )}
-          <BusyButton
-            busyKey={`ConnectionStatus:${client}`}
-            className="btn btn-text"
-            disabled={mutating}
-            onAction={readStatus}
-          >
-            <RefreshIcon size={13} />
-            刷新状态
-          </BusyButton>
-        </div>
-      </div>
+  const statusLabel = pending
+    ? "上次切换待恢复"
+    : statusError
+      ? "状态读取失败"
+      : status?.slot === "Official"
+        ? "官方账号"
+        : status?.slot === "Provider"
+          ? "第三方 API"
+          : status
+            ? "外部配置未识别"
+            : "检测中…";
 
+  const statusTitle =
+    status?.slot === "Official" && !pending && !statusError
+      ? "当前使用官方账号登录；如需接入第三方 API，请在下方配置并预览变更"
+      : undefined;
+
+  const bodyContent = (
+    <>
       {pendingImport && pendingImport.kind !== "rejected" ? (
         <div className="connection-diff banner" data-level="warning" aria-label="外部连接请求">
           <strong>外部连接请求</strong>
@@ -633,11 +856,15 @@ function ConnectionPanel({
       ) : (
         <>
           {showModeSelector && (
-            <div className="field">
-              <label htmlFor="connection-mode">线路来源</label>
+            <div className="connection-mode-row">
+              <label htmlFor="connection-mode" className="connection-mode-label">
+                线路来源
+              </label>
               <Select
                 id="connection-mode"
                 ariaLabel="线路来源"
+                size="sm"
+                className="connection-mode-select"
                 disabled={mutating}
                 value={activeFormMode ?? "provider"}
                 options={[
@@ -669,7 +896,7 @@ function ConnectionPanel({
             />
           )}
           {!showModeSelector && activeFormMode === "savedProvider" && (
-            <div className="inline-tip">当前存在已保存的 API 线路，点击「预览变更」即可切回该线路。</div>
+            <div className="inline-tip">当前存在已保存的 API 线路，点击「预览变更」即可查看并切回该线路。</div>
           )}
           {!canUseNew && flavor && <div className="inline-tip">当前发行版未开放新增服务商线路。</div>}
         </>
@@ -678,30 +905,77 @@ function ConnectionPanel({
       {preview ? (
         <div className="connection-diff banner connection-preview-box" aria-label="变更预览">
           <h3>变更预览</h3>
-          <ConnectionPreviewDetails clientName={clientNames[client]} preview={preview} privacyMode={privacyMode} />
+          <ConnectionPreviewDetails
+            clientName={clientNames[client]}
+            preview={preview.primary}
+            privacyMode={privacyMode}
+            hideExitTip={Boolean(preview.synced)}
+          />
+          {preview.synced && (
+            <div className="connection-sync-preview-section">
+              <ConnectionPreviewDetails
+                clientName={clientNames[preview.synced.client]}
+                preview={preview.synced.preview}
+                privacyMode={privacyMode}
+              />
+            </div>
+          )}
+          {preview.syncWarning && syncTarget && (
+            <p className="inline-tip m-0" role="status">
+              {clientNames[syncTarget]} 预检未通过（{preview.syncWarning}），本次确认仅切换{" "}
+              {clientNames[client]}；可稍后切到「{clientNames[syncTarget]}」标签单独处理。
+            </p>
+          )}
           <div className="card-actions">
-            <BusyButton busyKey={busyKey} className="btn btn-primary" onAction={() => apply("confirm")}>
+            <BusyButton busyKey={busyKey} className="btn btn-primary step-cta-btn" onAction={() => apply("confirm")}>
               确认切换
             </BusyButton>
-            <button type="button" className="btn" onClick={() => (pendingImport ? finishImport() : edit(true))}>
+            <button type="button" className="btn step-inline-btn" onClick={() => (pendingImport ? finishImport() : edit(true))}>
               取消预览
             </button>
           </div>
         </div>
       ) : (
         allowPreview && (
-          <div className="card-actions">
+          <div className="connection-action-row">
             <BusyButton
               busyKey={busyKey}
               className={primaryBtnClass}
               disabled={!canPreview || phase !== null}
-              onAction={() => requestPreview()}
+              onAction={() => handlePrimaryAction()}
             >
-              {phase === "preview" ? "正在预览…" : phase === "confirm" ? "正在切换…" : "预览变更"}
+              {pendingImport || activeFormMode !== "provider"
+                ? phase === "preview"
+                  ? "正在预览…"
+                  : phase === "confirm"
+                    ? "正在切换…"
+                    : "预览变更"
+                : phase === "preview"
+                  ? "准备配置…"
+                  : phase === "verify"
+                    ? "正在验证密钥…"
+                    : phase === "confirm"
+                      ? "正在保存…"
+                      : "保存配置"}
             </BusyButton>
-            {phase === "preview" && !pendingImport && (
-              <button type="button" className="btn" onClick={() => edit(true)}>
-                取消预览
+            {syncTarget && !pendingImport && !pending && activeFormMode === "provider" && canUseNew && (
+              <label className="checkbox-row connection-sync-toggle">
+                <input
+                  id="connection-sync-companion"
+                  type="checkbox"
+                  checked={syncEnabled}
+                  disabled={mutating || phase !== null}
+                  onChange={(e) => {
+                    edit(false);
+                    setSyncEnabled(e.target.checked);
+                  }}
+                />
+                <span>同时配置到 {clientNames[syncTarget]}</span>
+              </label>
+            )}
+            {(phase === "preview" || phase === "verify") && !pendingImport && (
+              <button type="button" className="btn step-inline-btn" onClick={() => edit(true)}>
+                取消
               </button>
             )}
             {!canPreview && phase === null && previewDisabledHint && (
@@ -716,6 +990,56 @@ function ConnectionPanel({
           {notice.text}
         </div>
       )}
+    </>
+  );
+
+  return (
+    <>
+      <div className="connection-toolbar">
+        <div className="connection-toolbar-left">
+          {headerPrefix}
+          {clientSelector}
+          <span role="status" className={`status-badge ${statusPillClass}`} title={statusTitle}>
+            {statusLabel}
+          </span>
+        </div>
+        {(canSwitchToOfficial || headerActions || !embedded || Boolean(pendingImport) || statusError || pending) && (
+          <div className="connection-status-actions">
+            {canSwitchToOfficial && (
+              <BusyButton
+                busyKey={busyKey}
+                className="btn step-inline-btn"
+                disabled={mutating || phase !== null}
+                onAction={() => requestPreview("official")}
+              >
+                切回官方默认
+              </BusyButton>
+            )}
+            {headerActions}
+            {(!embedded || Boolean(pendingImport) || statusError || pending) && (
+              <BusyButton
+                busyKey={`ConnectionStatus:${client}`}
+                className="btn step-inline-btn"
+                disabled={mutating}
+                onAction={readStatus}
+              >
+                刷新状态
+              </BusyButton>
+            )}
+          </div>
+        )}
+      </div>
+      {indentBody ? <div className="connection-embedded-body">{bodyContent}</div> : bodyContent}
+      <ConnectionVerifyDialog
+        warning={verifyWarning}
+        privacyMode={privacyMode}
+        onCancel={invalidate}
+        onConfirmSave={() => {
+          const companionWarn = verifyWarning?.syncWarning ?? null;
+          setVerifyWarning((w) => (w ? { ...w, saving: true } : null));
+          void apply("confirm", { companionPreviewWarning: companionWarn });
+        }}
+      />
     </>
   );
 }

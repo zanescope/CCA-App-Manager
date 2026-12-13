@@ -46,6 +46,9 @@ pub enum ConnectionRequestWire {
         #[serde(rename = "subagentModel")]
         #[ts(optional = nullable)]
         subagent_model: Option<String>,
+        #[serde(rename = "wireProtocol")]
+        #[ts(optional = nullable)]
+        wire_protocol: Option<String>,
     },
 }
 
@@ -69,6 +72,7 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
                 opus_model,
                 haiku_model,
                 subagent_model,
+                wire_protocol,
             } => OwnedSelection::Provider(
                 ProviderProfile {
                     base_url,
@@ -77,6 +81,7 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
                     opus_model,
                     haiku_model,
                     subagent_model,
+                    wire_protocol,
                 },
                 api_key,
             ),
@@ -292,6 +297,40 @@ impl ConnectionIpcState {
             .ok_or_else(expired)?;
         ticket.ready = Some((selection, digest));
         Ok(())
+    }
+    pub(crate) fn peek_provider_verification(
+        &self,
+        client: ConnectionClient,
+        id: &str,
+    ) -> Result<(String, Zeroizing<String>, &'static str), IpcError> {
+        let queue = self.tickets.lock();
+        let ticket = queue
+            .by_client
+            .get(&client)
+            .filter(|t| t.receipt == id)
+            .ok_or_else(expired)?;
+        let (request, _) = ticket.ready.as_ref().ok_or_else(expired)?;
+        match &request.0 {
+            OwnedSelection::Provider(profile, key) => {
+                let protocol = match client {
+                    ConnectionClient::ClaudeCode | ConnectionClient::ClaudeDesktop => "anthropic",
+                    ConnectionClient::Codex => "openai",
+                    ConnectionClient::Antigravity => {
+                        if profile.wire_protocol.as_deref() == Some("genai") {
+                            "gemini"
+                        } else {
+                            "openai"
+                        }
+                    }
+                };
+                Ok((
+                    profile.base_url.clone(),
+                    Zeroizing::new(key.as_str().to_owned()),
+                    protocol,
+                ))
+            }
+            _ => Err(WorkbenchError::precondition("仅第三方服务商配置需要验证密钥。").into()),
+        }
     }
     pub(crate) fn take(
         &self,
@@ -513,5 +552,61 @@ mod tests {
             assert!(state.pending_import().is_none());
             assert!(state.begin_import(&draft.id, None).is_err());
         }
+    }
+
+    #[test]
+    fn peek_provider_verification_is_non_consuming_client_bound_and_maps_protocols() {
+        let state = ConnectionIpcState::production();
+        let req: ConnectionRequest = serde_json::from_str(
+            r#"{"kind":"provider","baseUrl":"https://api.example.test","apiKey":"secret-val","model":"gemini-4-carbon","wireProtocol":"genai"}"#,
+        )
+        .unwrap();
+        let receipt = state.reserve(ConnectionClient::Antigravity);
+        state
+            .finish(
+                ConnectionClient::Antigravity,
+                &receipt,
+                req,
+                "digest".into(),
+            )
+            .unwrap();
+
+        // Wrong client fails closed.
+        assert!(state
+            .peek_provider_verification(ConnectionClient::Codex, &receipt)
+            .is_err());
+        // Correct client returns base_url, api_key, and mapped protocol without consuming receipt.
+        let (url, key, proto) = state
+            .peek_provider_verification(ConnectionClient::Antigravity, &receipt)
+            .unwrap();
+        assert_eq!(url, "https://api.example.test");
+        assert_eq!(key.as_str(), "secret-val");
+        assert_eq!(proto, "gemini");
+        // Receipt remains available for `take` (confirm) or `discard`.
+        assert_eq!(
+            state
+                .take(ConnectionClient::Antigravity, &receipt)
+                .unwrap()
+                .1,
+            "digest"
+        );
+        // After consumption, peek fails closed.
+        assert!(state
+            .peek_provider_verification(ConnectionClient::Antigravity, &receipt)
+            .is_err());
+
+        // Official ticket cannot be verified as provider.
+        let official_receipt = state.reserve(ConnectionClient::Codex);
+        state
+            .finish(
+                ConnectionClient::Codex,
+                &official_receipt,
+                ConnectionRequest(OwnedSelection::Official),
+                "d2".into(),
+            )
+            .unwrap();
+        assert!(state
+            .peek_provider_verification(ConnectionClient::Codex, &official_receipt)
+            .is_err());
     }
 }

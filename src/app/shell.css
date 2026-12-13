@@ -204,8 +204,8 @@
 }
 
 .sidebar-topbar {
-  min-height: 58px;
-  padding: 10px 24px;
+  min-height: 50px;
+  padding: 8px 22px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
@@ -487,7 +487,8 @@
   color: var(--text-primary);
 }
 
-.utility-icon-btn[aria-pressed="true"] {
+.utility-icon-btn[aria-pressed="true"],
+.utility-icon-btn--open {
   background: var(--bg-well);
   color: var(--text-primary);
   border-color: var(--border-subtle);
@@ -508,11 +509,12 @@
 }
 
 .layout-sidebar .workspace-scroll {
-  padding: 18px 24px 36px;
+  padding: 14px 22px 28px;
 }
 
 .layout-sidebar .workspace-inner {
-  max-width: 1080px;
+  max-width: 1040px;
+  gap: 12px;
 }
 
 .workspace-scroll::-webkit-scrollbar,

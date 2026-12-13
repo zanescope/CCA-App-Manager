@@ -70,7 +70,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("get_active_pack_summaries", ""),
     (
         "sync_remote_i18n_packs",
-        "manifestUrl expectedManifestSha256",
+        "manifestUrl expectedManifestSha256? mirrorPrefix?",
     ),
     ("clear_override_i18n_packs", ""),
     ("list_managed_installations", ""),
@@ -274,6 +274,7 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         "get_build_flavor",
         "get_connection_status",
         "preview_connection_switch",
+        "verify_connection_preview",
         "confirm_connection_switch",
         "discard_connection_preview",
         "recover_connection_switch",

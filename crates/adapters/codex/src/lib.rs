@@ -6,9 +6,9 @@
 
 pub mod account_portal;
 pub mod asar_patch;
-mod native_menu;
 pub mod launch;
 pub mod locale_toml;
+mod native_menu;
 pub mod plugins;
 pub mod portable;
 

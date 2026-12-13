@@ -677,8 +677,10 @@ fn close_app_processes_enforces_path_guard_scopes_target_and_writes_audit() {
     use crate::process_guard::CloseAppProcessesReport;
     use std::sync::Mutex;
 
+    type CloseCall = (String, Vec<PathBuf>, Vec<PathBuf>);
+
     struct RecordingCloseProbe {
-        calls: Mutex<Vec<(String, Vec<PathBuf>, Vec<PathBuf>)>>,
+        calls: Mutex<Vec<CloseCall>>,
         closed: Vec<String>,
         used_force: bool,
     }

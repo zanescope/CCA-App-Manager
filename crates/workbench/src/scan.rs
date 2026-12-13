@@ -179,6 +179,37 @@ fn scan_target(
     })
 }
 
+/// Discover the native or Windows Store Claude installation directly (ignoring any registered
+/// portable copy override) so official installer upgrades compare and verify against the real
+/// Store/native original and can sync any existing portable copy afterwards.
+pub(crate) fn discover_native_claude_installation(
+    coordinator: &crate::coordinator::OperationCoordinator,
+) -> (Option<String>, Option<PathBuf>, bool) {
+    let mut found = detect_claude_installation();
+    if !found.detected {
+        let roots = coordinator
+            .signature_verifier_for("claude")
+            .discover_store_package_roots("Claude");
+        if !roots.is_empty() {
+            found = detect_claude_installation_with_registered_store_roots(&roots);
+        }
+    }
+    if !found.detected {
+        return (None, None, false);
+    }
+    let asar = found
+        .app_asar_path
+        .as_deref()
+        .or(found.frontend_asar_path.as_deref());
+    let version = detect_local_app_version(asar, found.install_root.as_deref());
+    let is_msix_store = found.install_kind == "msix-store";
+    (
+        version,
+        found.install_root.map(PathBuf::from),
+        is_msix_store,
+    )
+}
+
 pub fn scan_all_apps(
     coordinator: &crate::coordinator::OperationCoordinator,
     manual: bool,
@@ -418,17 +449,19 @@ fn scan_results(
     } else {
         None
     };
+    let discovered_codex_store_roots: Vec<PathBuf> = if codex.install_kind == "portable" {
+        coordinator
+            .signature_verifier_for("codex")
+            .discover_store_package_roots("OpenAI.Codex")
+    } else {
+        Vec::new()
+    };
     let codex_msix_package_version = originally_detected_msix_root
         .as_deref()
         .and_then(read_appx_manifest_version)
         .or_else(|| {
             // A preferred portable copy can mask the registered Store installation.
-            if codex.install_kind != "portable" {
-                return None;
-            }
-            coordinator
-                .signature_verifier_for("codex")
-                .discover_store_package_roots("OpenAI.Codex")
+            discovered_codex_store_roots
                 .iter()
                 .filter_map(|p| read_appx_manifest_version(p))
                 .max_by(|a, b| {
@@ -492,6 +525,13 @@ fn scan_results(
         claude.install_root.as_deref().map(PathBuf::from)
     } else {
         None
+    };
+    let discovered_claude_store_roots: Vec<PathBuf> = if claude.install_kind != "msix-store" {
+        coordinator
+            .signature_verifier_for("claude")
+            .discover_store_package_roots("Claude")
+    } else {
+        Vec::new()
     };
 
     if let Some(latest_claude_portable) = persisted_claude_targets.last() {
@@ -598,7 +638,18 @@ fn scan_results(
     for (msix_app, msix_root) in [
         ("codex", originally_detected_msix_root),
         ("claude", originally_detected_claude_msix_root),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        discovered_codex_store_roots
+            .into_iter()
+            .map(|root| ("codex", Some(root))),
+    )
+    .chain(
+        discovered_claude_store_roots
+            .into_iter()
+            .map(|root| ("claude", Some(root))),
+    ) {
         if let Some(msix_root) = msix_root {
             let p = tx_engine::checked_path(&msix_root)
                 .unwrap_or_else(|_| msix_root.clone())

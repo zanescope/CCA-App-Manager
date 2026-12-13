@@ -61,7 +61,7 @@ export function AdvancedToolsPage({
   }
 
   return (
-    <div className="stack-md">
+    <div className="stack-sm">
       <div
         className="subtab-bar"
         role="tablist"
@@ -96,14 +96,14 @@ export function AdvancedToolsPage({
       )}
 
       {section === "sources" && (
-        <div className="stack-md">
+        <div className="stack-sm">
           <InstallerCatalogSection privacyMode={privacyMode} lifecycle={lifecycle} />
           <CodexArchiveImportSection privacyMode={privacyMode} lifecycle={lifecycle} />
         </div>
       )}
 
       {section === "packs" && (
-        <div className="stack-md">
+        <div className="stack-sm">
           <ClientPathInspector
             scan={lifecycle.scan}
             privacyMode={privacyMode}
@@ -111,23 +111,28 @@ export function AdvancedToolsPage({
             onCodexPortableClone={lifecycle.handleCodexPortableClone}
             onClaudePortableClone={lifecycle.handleClaudePortableClone}
           />
-          <PackUpdaterCard privacyMode={privacyMode} actions={localization} defaultExpanded />
+          <PackUpdaterCard
+            privacyMode={privacyMode}
+            actions={localization}
+            activeSource={lifecycle.activeDownloadSource}
+            defaultExpanded
+          />
         </div>
       )}
 
       {section === "logs" && (
-        <div className="stack-md">
-          <section className="card" aria-label="隐私遮罩设置">
+        <div className="stack-sm">
+          <section className="card card-compact privacy-inline-card" aria-label="隐私遮罩设置">
             <div className="row-between">
-              <div>
+              <div className="row-wrap">
                 <h3 className="card-title">屏幕与导出隐私遮罩</h3>
-                <p className="inline-tip mt-xxs mb-0">
-                  隐藏屏幕上的本机路径、自定义私有地址、余额与导出日志中的敏感信息（Ctrl+Shift+P）。
-                </p>
+                <span className="inline-tip">
+                  隐藏本机路径、私有地址、余额与导出日志敏感信息（Ctrl+Shift+P）
+                </span>
               </div>
               <button
                 type="button"
-                className="btn"
+                className="btn btn-sm"
                 disabled={privacy.disabled}
                 aria-pressed={privacy.hidden}
                 onClick={privacy.onClick}

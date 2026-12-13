@@ -140,6 +140,26 @@ fn copy_tree_no_links(src: &Path, dst: &Path) -> Result<usize, WorkbenchError> {
     Ok(count)
 }
 
+fn normalize_claude_path_key(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    let stripped = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+    #[cfg(windows)]
+    {
+        stripped.trim_end_matches('/').to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.trim_end_matches('/').to_string()
+    }
+}
+
+fn detect_claude_app_version_in_root(root: &Path) -> Option<String> {
+    let layout = resolve_claude_payload_layout(root).ok()?;
+    let primary_str = layout.primary_asar.to_string_lossy().into_owned();
+    let root_str = root.to_string_lossy().into_owned();
+    crate::scan::detect_local_app_version(Some(&primary_str), Some(&root_str))
+}
+
 impl OperationCoordinator {
     /// Clone a read-only Windows Store MSIX (or installer) Claude Desktop directory into a
     /// writable managed portable directory, verify dual-ASAR + `Claude.exe` SHA-256 digests,
@@ -148,6 +168,125 @@ impl OperationCoordinator {
         &self,
         source_root: &Path,
         dest_root: Option<&Path>,
+        probe: &dyn ProcessProbe,
+    ) -> Result<ClaudePortableCloneReport, WorkbenchError> {
+        self.clone_or_sync_claude_portable(source_root, dest_root, false, probe)
+    }
+
+    /// Atomically sync an existing registered Claude portable copy from an upgraded Windows Store
+    /// Claude installation root, refusing downgrades or overwrites of unregistered directories.
+    pub fn sync_claude_portable_from_store_root(
+        &self,
+        source_root: &Path,
+        dest_root: &Path,
+        probe: &dyn ProcessProbe,
+    ) -> Result<ClaudePortableCloneReport, WorkbenchError> {
+        self.clone_or_sync_claude_portable(source_root, Some(dest_root), true, probe)
+    }
+
+    /// If the user already has a registered Claude portable copy whose version is strictly older
+    /// than the newly upgraded Windows Store original, atomically sync it and re-apply
+    /// localization if it was previously localized.
+    pub(crate) fn sync_existing_claude_portable_after_store_upgrade(
+        &self,
+        new_store_root: &Path,
+        new_store_version: &str,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Option<String>, WorkbenchError> {
+        let Some(existing_portable) = self
+            .load_registered_portable_installations_checked()?
+            .into_iter()
+            .rev()
+            .find(|e| e.app.eq_ignore_ascii_case("claude") && Path::new(&e.install_root).is_dir())
+        else {
+            return Ok(None);
+        };
+        let portable_root = PathBuf::from(&existing_portable.install_root);
+        let portable_ver = detect_claude_app_version_in_root(&portable_root);
+        let needs_sync = match portable_ver.as_deref() {
+            Some(pv) => matches!(
+                crate::store_upgrade::compare_dotted_versions(pv, new_store_version),
+                Some(std::cmp::Ordering::Less)
+            ),
+            None => false,
+        };
+        if !needs_sync {
+            return Ok(None);
+        }
+
+        let portable_target_before = InstallTargetFiles {
+            app: "claude".into(),
+            install_root: portable_root.clone(),
+            primary_asar: PathBuf::from(&existing_portable.primary_asar),
+            secondary_asar: existing_portable.secondary_asar.as_ref().map(PathBuf::from),
+            exe_path: existing_portable.exe_path.as_ref().map(PathBuf::from),
+            explicit_app_version: None,
+        };
+        let was_localized = portable_target_before.primary_asar.is_file()
+            && self
+                .scan_backup_status(&portable_target_before, sig_verifier)
+                .map(|st| st.is_patched)
+                .unwrap_or(false);
+
+        let _ = self
+            .path_guard
+            .register_read_only_root("claude", new_store_root);
+        match self.sync_claude_portable_from_store_root(new_store_root, &portable_root, probe) {
+            Ok(sync_report) => {
+                if was_localized {
+                    let synced_target = InstallTargetFiles {
+                        app: "claude".into(),
+                        install_root: PathBuf::from(&sync_report.dest_root),
+                        primary_asar: PathBuf::from(&sync_report.primary_asar_path),
+                        secondary_asar: sync_report.secondary_asar_path.map(PathBuf::from),
+                        exe_path: (!sync_report.exe_path.is_empty())
+                            .then(|| PathBuf::from(&sync_report.exe_path)),
+                        explicit_app_version: None,
+                    };
+                    let loc_tx_id = tx_engine::next_tx_id("claude-store-handoff-loc");
+                    match self.execute_guarded_claude_localize(
+                        &synced_target,
+                        &ClaudeLocalizeOptions::default(),
+                        &loc_tx_id,
+                        sig_verifier,
+                        probe,
+                    ) {
+                        Ok(_) => Ok(Some(
+                            "同时已同步更新本机既有 Claude 便携副本并重新应用汉化增强。".into(),
+                        )),
+                        Err(err) => {
+                            if self
+                                .discover_pending(&synced_target.install_root)?
+                                .iter()
+                                .any(|j| j.state.is_unresolved())
+                            {
+                                return Err(err);
+                            }
+                            Ok(Some(format!(
+                                "同时已同步更新本机既有 Claude 便携副本，但自动汉化未完成，可手动点击「一键汉化」重试（{}）。",
+                                err.message
+                            )))
+                        }
+                    }
+                } else {
+                    Ok(Some(
+                        "同时已同步更新本机既有 Claude 便携副本，保持两边版本一致。".into(),
+                    ))
+                }
+            }
+            Err(err) => Ok(Some(format!(
+                "微软商店原版已升级，但同步既有 Claude 便携副本未完成：{}",
+                err.message
+            ))),
+        }
+    }
+
+    fn clone_or_sync_claude_portable(
+        &self,
+        source_root: &Path,
+        dest_root: Option<&Path>,
+        allow_managed_upgrade: bool,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudePortableCloneReport, WorkbenchError> {
         if cfg!(target_os = "macos") {
@@ -222,27 +361,64 @@ impl OperationCoordinator {
                 "目标便携目录不能与源目录重合或位于源目录内部。",
             ));
         }
+        let mut had_previous_install = false;
         if checked_dest.exists() {
-            return Err(WorkbenchError::precondition(format!(
-                "目标 Claude 便携目录 {} 已存在，请先移除或选择空目录。",
-                checked_dest.display()
-            )));
+            if !allow_managed_upgrade {
+                return Err(WorkbenchError::precondition(format!(
+                    "目标 Claude 便携目录 {} 已存在，请先移除或选择空目录。",
+                    checked_dest.display()
+                )));
+            }
+            if !checked_dest.is_dir() {
+                return Err(WorkbenchError::precondition(format!(
+                    "目标 Claude 便携路径已存在且不是目录：{}",
+                    checked_dest.display()
+                )));
+            }
+            let dest_key = normalize_claude_path_key(&checked_dest.display().to_string());
+            let is_registered = self
+                .load_registered_portable_installations_checked()?
+                .iter()
+                .any(|entry| {
+                    entry.app.eq_ignore_ascii_case("claude")
+                        && normalize_claude_path_key(&entry.install_root) == dest_key
+                });
+            if !is_registered {
+                return Err(WorkbenchError::precondition(format!(
+                    "目标目录 {} 未登记为受管 Claude 便携副本，已拒绝覆盖。",
+                    checked_dest.display()
+                )));
+            }
+            if let Some(existing_ver) = detect_claude_app_version_in_root(&checked_dest) {
+                if !matches!(
+                    crate::store_upgrade::compare_dotted_versions(&existing_ver, &app_version),
+                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                ) {
+                    return Err(WorkbenchError::precondition(format!(
+                        "拒绝用 v{app_version} 覆盖更新版本的 Claude 便携副本 v{existing_ver}。"
+                    )));
+                }
+            }
+            had_previous_install = true;
         }
 
-        let tx_id = tx_engine::next_tx_id("claude-portable-clone");
-        let phase = self.operation_tracker.enter(
-            "claude-portable-clone",
-            &tx_id,
-            OperationPhase::Preparing,
-        );
+        let op_action = if had_previous_install {
+            "claude-portable-sync"
+        } else {
+            "claude-portable-clone"
+        };
+        let tx_id = tx_engine::next_tx_id(op_action);
+        let phase = self
+            .operation_tracker
+            .enter(op_action, &tx_id, OperationPhase::Preparing);
         phase.checkpoint()?;
         let lock = self.shared_state.try_acquire_lock(
             &checked_dest,
             &self.flavor_id,
             &tx_id,
-            "claude-portable-clone",
+            op_action,
         )?;
-        if checked_dest.exists() {
+        if checked_dest.exists() && !allow_managed_upgrade {
             return Err(WorkbenchError::precondition(format!(
                 "目标 Claude 便携目录 {} 已存在，请先移除或选择空目录。",
                 checked_dest.display()
@@ -278,11 +454,12 @@ impl OperationCoordinator {
             }
         }
 
-        // Refuse while target Claude processes are running in source or destination.
-        let proc_report_src = check_app_processes_for_target_with_probe(
+        // Refuse while target Claude user processes are running in source or destination.
+        // Ignore the WindowsApps LocalSystem `CoworkVMService` on read-only Store sources since
+        // reading Store files and writing into `~/.claude/portable-app` do not collide with it.
+        let proc_report_src = crate::process_guard::check_app_processes_for_installer_launch(
             "claude",
             Some(&canonical_source),
-            None,
             probe,
         );
         if let Some(blocked) = proc_report_src.into_blocking_error() {
@@ -342,8 +519,26 @@ impl OperationCoordinator {
         }
 
         phase.transition(OperationPhase::Committing)?;
-        retry_transient_fs(|| fs::rename(&staging, &checked_dest))?;
+        let old_backup =
+            had_previous_install.then(|| tx_scoped_sibling_path(&checked_dest, &tx_id, "old"));
+        if let Some(ref old_dir) = old_backup {
+            if old_dir.exists() {
+                retry_transient_fs(|| fs::remove_dir_all(old_dir))?;
+            }
+            retry_transient_fs(|| fs::rename(&checked_dest, old_dir))?;
+        }
+        if let Err(rename_err) = retry_transient_fs(|| fs::rename(&staging, &checked_dest)) {
+            if let Some(ref old_dir) = old_backup {
+                if old_dir.exists() && !checked_dest.exists() {
+                    let _ = retry_transient_fs(|| fs::rename(old_dir, &checked_dest));
+                }
+            }
+            return Err(rename_err.into());
+        }
         staging_guard.0 = None;
+        if let Some(ref old_dir) = old_backup {
+            let _ = retry_transient_fs(|| fs::remove_dir_all(old_dir));
+        }
         let final_layout = resolve_claude_payload_layout(&checked_dest)?;
         let canonical_dest = checked_dest.canonicalize()?;
         let portable_target = InstallTargetFiles {
@@ -431,7 +626,7 @@ impl OperationCoordinator {
         self.audit_store.try_push(AuditRecord {
             timestamp: recorded_at,
             app: "claude".into(),
-            action: "claude-portable-clone".into(),
+            action: op_action.into(),
             root_id: Some(lock.root_id().to_string()),
             tx_id: Some(tx_id),
             target_path: report.dest_root.clone(),
@@ -440,8 +635,15 @@ impl OperationCoordinator {
             backup_path: None,
             files: audit_files,
             note: format!(
-                "已创建 Claude Desktop 便携副本（{}，复制 {} 个文件，商店溯源校验={}）",
-                report.app_version, report.copied_file_count, report.store_provenance_verified
+                "{}（{}，复制 {} 个文件，商店溯源校验={}）",
+                if had_previous_install {
+                    "已同步更新 Claude Desktop 便携副本"
+                } else {
+                    "已创建 Claude Desktop 便携副本"
+                },
+                report.app_version,
+                report.copied_file_count,
+                report.store_provenance_verified
             ),
         })?;
 

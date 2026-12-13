@@ -18,12 +18,12 @@ const labels: Record<ProbeCheck, string> = {
 };
 
 const probeDescriptions: Record<ProbeCheck, string> = {
-  thinkingSignature: "检查思考过程签名能否正常回传，以及篡改后是否被拒绝（仅 Anthropic 支持）",
-  promptCache: "检查相同前缀在连续请求中是否真实命中提示词缓存",
-  tokenCount: "比对计数接口与实际生成耗费的 Token 数量误差",
-  nativeTools: "检查原生工具参数格式校验与错误结构是否符合规范",
-  longContext: "在开头、中部和尾部植入测试信息，验证模型真实上下文长度",
-  baseline: "与你指定的可信参考接口进行对照采样，判断响应是否存在显著差异",
+  thinkingSignature: "校验签名回传与篡改拒绝（仅 Anthropic）",
+  promptCache: "检测连续请求前缀是否真实命中缓存",
+  tokenCount: "比对计数接口与实际生成 Token 误差",
+  nativeTools: "核验原生工具参数校验与错误结构",
+  longContext: "头/中/尾植入探针测真实上下文长度",
+  baseline: "与指定可信参考接口对照采样比对",
 };
 
 const verdictBadgeClass: Record<ProbeVerdict, string> = {
@@ -57,9 +57,9 @@ const protocolNames: Record<ApiProtocol, string> = {
 };
 
 const modelPlaceholders: Record<ApiProtocol, string> = {
-  "open-ai": "例如：gpt-5.4 / gpt-5.3-codex",
-  anthropic: "例如：claude-sonnet-4-6 / claude-opus-4-6",
-  gemini: "例如：gemini-2.5-pro / gemini-2.5-flash",
+  "open-ai": "例如：gpt-6.3-astra / gpt-6.2-sol",
+  anthropic: "例如：claude-sonnet-5-5 / claude-opus-5-5",
+  gemini: "例如：gemini-4-carbon / gemini-4-neon",
 };
 
 const number = (value: number | null) => value === null ? "待核验" : value.toLocaleString("zh-CN");
@@ -100,9 +100,10 @@ type Props = {
   onBusy: (busy: boolean) => void;
   onApplied?: () => void;
   suggestedModel?: { value: string; seq: number } | null;
+  embedded?: boolean;
 };
 
-export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, privacyMode, blocked, onBusy, onApplied, suggestedModel }: Props) {
+export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, privacyMode, blocked, onBusy, onApplied, suggestedModel, embedded = false }: Props) {
   const uid = useId();
   const [model, setModel] = useState("");
   const [checks, setChecks] = useState<ProbeCheck[]>([]);
@@ -199,14 +200,12 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
     }
   }
 
-  return (
-    <section className="card">
-      <div className="card-header">
-        <div>
+  const content = (
+    <div className="verify-section">
+      <div className="verify-section-head">
+        <div className="row-wrap">
           <h2 className="card-title">深度协议与模型核验</h2>
-          <p className="brand-sub mt-xxs">
-            勾选需要运行的检测项，先查看并确认请求预算，再发送实际测试请求。
-          </p>
+          <span className="status-badge status-missing">已选 {selection.checks.length} 项</span>
         </div>
         <div className="card-actions mt-0">
           <button
@@ -235,33 +234,55 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
               清空
             </button>
           )}
-          <span className="status-badge status-missing">已选 {selection.checks.length} 项</span>
         </div>
       </div>
 
       {privacyMode && (
-        <p className="brand-sub" style={{ marginBottom: 10 }}>
+        <p className="inline-tip mb-xs">
           隐私模式已开启：关闭隐私模式后可编辑模型标识与基线地址。
         </p>
       )}
 
-      <fieldset disabled={busy || blocked} className="clean-fieldset">
-        <label className="field">
-          模型标识
-          <input
-            value={privacyMode ? "***" : model}
-            disabled={privacyMode}
-            placeholder={modelPlaceholders[protocol]}
-            onChange={e => edit(() => setModel(e.target.value))}
-          />
-        </label>
+      <fieldset disabled={busy || blocked} className="clean-fieldset verify-fieldset">
+        <div className="verify-model-row">
+          <label className="verify-model-field">
+            <span className="verify-model-label">模型标识</span>
+            <input
+              className="verify-input-sm"
+              value={privacyMode ? "***" : model}
+              disabled={privacyMode}
+              placeholder={modelPlaceholders[protocol]}
+              onChange={e => edit(() => setModel(e.target.value))}
+            />
+          </label>
+          {checks.includes("longContext") && (
+            <div className="verify-context-inline">
+              <label htmlFor={`${uid}-context-length`} className="verify-model-label">
+                上下文档位
+              </label>
+              <Select
+                id={`${uid}-context-length`}
+                ariaLabel="长上下文档位"
+                size="sm"
+                className="verify-context-select"
+                value={contextLength}
+                options={[
+                  { value: "standard", label: "32K 字符" },
+                  { value: "long", label: "128K 字符" },
+                  { value: "extended", label: "210K 字符" },
+                ]}
+                onChange={(next) => edit(() => setContextLength(next as ContextLength))}
+              />
+            </div>
+          )}
+        </div>
 
-        <div className="probe-grid">
+        <div className="probe-grid verify-probe-grid">
           {(Object.keys(labels) as ProbeCheck[]).map(check => {
             const disabledCheck = check === "thinkingSignature" && protocol !== "anthropic";
             const checked = selection.checks.includes(check);
             return (
-              <label key={check} className={`probe-option ${checked ? "checked" : ""} ${disabledCheck ? "disabled" : ""}`}>
+              <label key={check} className={`probe-option verify-probe-option ${checked ? "checked" : ""} ${disabledCheck ? "disabled" : ""}`}>
                 <input
                   type="checkbox"
                   checked={checked}
@@ -269,9 +290,9 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
                   onChange={e => edit(() => setChecks(previous => e.target.checked ? [...previous, check] : previous.filter(item => item !== check)))}
                 />
                 <span className="probe-option-text">
-                  <span>{labels[check]}</span>
+                  <span className="verify-probe-title">{labels[check]}</span>
                   <span className="probe-option-desc">
-                    {disabledCheck ? "当前协议不支持（仅 Anthropic 协议可用）" : probeDescriptions[check]}
+                    {disabledCheck ? "仅 Anthropic 协议可用" : probeDescriptions[check]}
                   </span>
                 </span>
               </label>
@@ -279,36 +300,22 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
           })}
         </div>
 
-        {checks.includes("longContext") && (
-          <div className="field" style={{ maxWidth: 260 }}>
-            <label htmlFor={`${uid}-context-length`}>长上下文档位</label>
-            <Select
-              id={`${uid}-context-length`}
-              ariaLabel="长上下文档位"
-              value={contextLength}
-              options={[
-                { value: "standard", label: "32K 字符" },
-                { value: "long", label: "128K 字符" },
-                { value: "extended", label: "210K 字符" },
-              ]}
-              onChange={(next) => edit(() => setContextLength(next as ContextLength))}
-            />
-          </div>
-        )}
-
         {usesBaseline && (
-          <div className="form-grid" style={{ marginBottom: 0 }}>
+          <div className="verify-baseline-grid">
             <label className="field">
               可信基线地址
               <input
+                className="verify-input-sm"
                 value={privacyMode ? "https://***" : baselineUrl}
                 disabled={privacyMode}
+                placeholder="https://api.example.com/v1"
                 onChange={e => edit(() => setBaselineUrl(e.target.value))}
               />
             </label>
             <label className="field">
               基线模型标识
               <input
+                className="verify-input-sm"
                 value={privacyMode ? "***" : baselineModel}
                 disabled={privacyMode}
                 onChange={e => edit(() => setBaselineModel(e.target.value))}
@@ -317,6 +324,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
             <label className="field">
               基线 API Key
               <input
+                className="verify-input-sm"
                 type="password"
                 autoComplete="off"
                 value={baselineApiKey}
@@ -328,6 +336,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
               <Select
                 id={`${uid}-samples`}
                 ariaLabel="每组样本数"
+                size="sm"
                 value={String(samplesPerGroup)}
                 options={[8, 12, 16, 24].map((size) => ({ value: String(size), label: String(size) }))}
                 onChange={(next) => edit(() => setSamples(Number(next)))}
@@ -336,29 +345,29 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
           </div>
         )}
 
-        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <div className="verify-action-row">
           <button
             type="button"
-            className="btn"
+            className="btn btn-sm"
             disabled={!selection.checks.length || !selection.model}
             onClick={() => void review()}
           >
             查看请求预算
           </button>
-          {(!selection.model || !selection.checks.length) && (
-            <span className="inline-tip">
-              {!selection.model && !selection.checks.length
-                ? "请先填写模型名称并至少勾选 1 个检测项"
-                : !selection.model
-                  ? "请先填写模型名称"
-                  : "请至少勾选 1 个检测项"}
-            </span>
-          )}
+          <span className="inline-tip">
+            {!selection.model && !selection.checks.length
+              ? "填写模型名称并勾选检测项，确认预算后再发请求"
+              : !selection.model
+                ? "请先填写模型名称"
+                : !selection.checks.length
+                  ? "请至少勾选 1 个检测项"
+                  : "先核对请求预算，确认后再发送实际测试请求"}
+          </span>
         </div>
       </fieldset>
 
       {estimate && (
-        <section className="banner" data-level="warning" aria-label="深度核验请求预算" style={{ marginTop: 12 }}>
+        <section className="banner" data-level="warning" aria-label="深度核验请求预算" style={{ marginTop: 10 }}>
           <h3 style={{ margin: "0 0 6px", fontSize: 13.5 }}>确认运行预算</h3>
           <p style={{ margin: "0 0 4px" }}>
             最多 {estimate.maxRequests} 次请求，预估输入 {number(estimate.estimatedInputTokens)} Token，输出上限 {number(estimate.maxOutputTokens)} Token。
@@ -372,13 +381,13 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
           <div className="card-actions" style={{ marginTop: 0 }}>
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-primary btn-sm"
               disabled={blocked || busy || !apiKey.trim() || (usesBaseline && !baselineApiKey.trim())}
               onClick={() => void run()}
             >
               确认预算并核验
             </button>
-            <button type="button" className="btn" onClick={() => setQuote(null)}>取消预算</button>
+            <button type="button" className="btn btn-sm" onClick={() => setQuote(null)}>取消预算</button>
             {(!apiKey.trim() || (usesBaseline && !baselineApiKey.trim())) && (
               <span className="brand-sub">
                 {!apiKey.trim() ? "请先在上方填写 API Key" : "请先填写基线 API Key"}
@@ -388,10 +397,10 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
         </section>
       )}
 
-      {phase === "running" && <p role="status" className="banner" style={{ marginTop: 12 }}>正在核验。可从操作进度栏取消。</p>}
+      {phase === "running" && <p role="status" className="banner" style={{ marginTop: 10 }}>正在核验。可从操作进度栏取消。</p>}
 
       {parsedError && (
-        <div className="banner" data-level="error" role="alert" style={{ marginTop: 12 }}>
+        <div className="banner" data-level="error" role="alert" style={{ marginTop: 10 }}>
           <div>{maskSensitive(parsedError.primary, privacyMode, activeSecrets)}</div>
           {parsedError.detail && (
             <details style={{ marginTop: 6 }}>
@@ -405,7 +414,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
       )}
 
       {report && (
-        <section aria-label="深度核验结果" className="banner" style={{ marginTop: 14 }}>
+        <section aria-label="深度核验结果" className="banner" style={{ marginTop: 12 }}>
           <h3 style={{ margin: "0 0 6px", fontSize: 13.5 }}>观测证据</h3>
           <p style={{ margin: "0 0 4px" }}>{protocolNames[report.protocol]} · 执行 {report.completedRequests} / {report.plannedRequests} 次计划请求。</p>
           {!privacyMode && (
@@ -452,6 +461,9 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
           </p>
         </section>
       )}
-    </section>
+    </div>
   );
+
+  if (embedded) return content;
+  return <section className="card card-compact">{content}</section>;
 }

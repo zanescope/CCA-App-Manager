@@ -46,7 +46,6 @@ export function PrivacyToggleButton({ privacy }: { privacy: PrivacyControl }) {
       title={`${privacy.label}（Ctrl+Shift+P）`}
       onClick={privacy.onClick}
     >
-      {privacy.hidden ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
       <span>{privacy.label}</span>
       <span className="privacy-dot" aria-hidden="true" />
     </button>
@@ -125,7 +124,6 @@ export const SidebarTopbar = memo(function SidebarTopbar({
           disabled={scanning}
           title="重新扫描本机各客户端的安装与配置状态"
         >
-          <RefreshIcon size={14} />
           {scanning ? "正在扫描…" : "重新扫描本机"}
         </BusyButton>
       </div>
@@ -190,7 +188,7 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
             onAction={onRescan}
             disabled={scanning}
             aria-label={scanning ? "正在扫描客户端" : "重新扫描"}
-            title="重新扫描本机客户端状态"
+            title="重新扫描客户端与接口状态"
           >
             <RefreshIcon size={15} />
           </BusyButton>

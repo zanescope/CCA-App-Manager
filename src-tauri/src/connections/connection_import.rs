@@ -136,6 +136,7 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
         "codex" => ConnectionClient::Codex,
         "claude-code" => ConnectionClient::ClaudeCode,
         "claude-desktop" | "claude" => ConnectionClient::ClaudeDesktop,
+        "antigravity" | "agy" => ConnectionClient::Antigravity,
         _ => return None,
     };
     let profile = match (route, fields.len()) {
@@ -157,6 +158,7 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
                 opus_model: preset.opus_model.clone(),
                 haiku_model: preset.haiku_model.clone(),
                 subagent_model: preset.subagent_model.clone(),
+                wire_protocol: None,
             }
         }
         ("import", 2) => {
@@ -175,6 +177,7 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
                 opus_model: None,
                 haiku_model: None,
                 subagent_model: None,
+                wire_protocol: None,
             }
         }
         _ => return None,

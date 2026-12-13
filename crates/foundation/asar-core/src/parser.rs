@@ -409,7 +409,7 @@ pub(crate) fn copy_hashed(
     Ok((length, format!("{:x}", whole.finalize())))
 }
 
-fn copy_verified(
+pub(crate) fn copy_verified(
     entry: &AsarEntryMeta,
     reader: &mut dyn Read,
     writer: &mut dyn Write,
@@ -890,7 +890,7 @@ impl ParsedAsar {
     /// Strictly NEVER trusts unverified `AppxBlockMap.xml` files on disk — plain ZIPs and
     /// arbitrary directories must always satisfy exact ASAR size and block hashes.
     pub fn verify_unpacked_sidecar(&self, asar_path: &Path) -> Result<usize> {
-        self.verify_unpacked_sidecar_with_trusted_blockmap(asar_path, None)
+        self.verify_unpacked_sidecar_with_verifiers(asar_path, None, None)
     }
 
     /// Same as `verify_unpacked_sidecar`, optionally accepting a caller-authenticated Store
@@ -901,6 +901,18 @@ impl ParsedAsar {
         &self,
         asar_path: &Path,
         trusted_blockmap: Option<(&Path, &str)>,
+    ) -> Result<usize> {
+        self.verify_unpacked_sidecar_with_verifiers(asar_path, trusted_blockmap, None)
+    }
+
+    /// Same as `verify_unpacked_sidecar_with_trusted_blockmap`, also accepting an optional
+    /// OS Authenticode verifier callback for post-pack dual-signed / re-signed Windows PE
+    /// binaries (`OpenConsole.exe`, `conpty.dll`, etc.) inside non-Store installations.
+    pub fn verify_unpacked_sidecar_with_verifiers(
+        &self,
+        asar_path: &Path,
+        trusted_blockmap: Option<(&Path, &str)>,
+        verify_pe_authenticode: Option<&dyn Fn(&Path) -> bool>,
     ) -> Result<usize> {
         let entries = self.list_entries()?;
         let unpacked_files: Vec<&AsarEntryMeta> = entries
@@ -987,6 +999,26 @@ impl ParsedAsar {
 
             if verified_store_resigned {
                 continue;
+            }
+
+            // Direct / Squirrel Windows installers (e.g. Claude Desktop EXE) also Authenticode-sign
+            // native PE binaries inside `app.asar.unpacked/` after `app.asar` packing without an
+            // MSIX `AppxBlockMap.xml`:
+            // - Unsigned-at-pack PEs are verified bit-for-bit against `meta.integrity` after
+            //   stripping only the appended `WIN_CERTIFICATE`, `CheckSum`, and Security DataDirectory.
+            // - Already-signed PEs grown by post-pack dual-signing (`signtool /as`) must additionally
+            //   pass caller-supplied OS Authenticode verification (fail-closed when omitted).
+            if disk_len > meta.size {
+                match crate::pe_signing::inspect_post_pack_signed_pe(&mut pe, disk_len, meta) {
+                    crate::pe_signing::PostPackPeStatus::VerifiedByPreSignIntegrity => continue,
+                    crate::pe_signing::PostPackPeStatus::RequiresOsAuthenticodeVerification
+                        if verify_pe_authenticode.is_some_and(|verify| verify(&full)) =>
+                    {
+                        continue;
+                    }
+                    crate::pe_signing::PostPackPeStatus::RequiresOsAuthenticodeVerification
+                    | crate::pe_signing::PostPackPeStatus::Rejected => {}
+                }
             }
 
             return Err(AsarError::UnpackedSidecarMissing(format!(

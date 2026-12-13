@@ -118,13 +118,13 @@ export type ConfigHealthReport = { checkedAt: string, status: ConfigHealthStatus
 
 export type ConfigHealthStatus = "healthy" | "warning" | "degraded";
 
-export type ConnectionClient = "codex" | "claude-code" | "claude-desktop";
+export type ConnectionClient = "codex" | "claude-code" | "claude-desktop" | "antigravity";
 
 export type ConnectionImportKind = "official" | "savedProvider" | "provider" | "portalStatus" | "rejected";
 
 export type ConnectionPreset = { id: string, name: string, group: string | null, baseUrl: string, model: string, sonnetModel: string | null, opusModel: string | null, haikuModel: string | null, subagentModel: string | null, };
 
-export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvider" } | { "kind": "provider", baseUrl: string, model: string, apiKey: string, sonnetModel?: string | null, opusModel?: string | null, haikuModel?: string | null, subagentModel?: string | null, };
+export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvider" } | { "kind": "provider", baseUrl: string, model: string, apiKey: string, sonnetModel?: string | null, opusModel?: string | null, haikuModel?: string | null, subagentModel?: string | null, wireProtocol?: string | null, };
 
 export type ConnectionSlot = "Official" | "Provider";
 
@@ -308,7 +308,7 @@ export type VerificationEvidence = { probeReports: Array<ProbeReport>, plannedRe
 
 export type VerificationSelection = { protocol: ApiProtocol, baseUrl: string, model: string, checks: Array<ProbeCheck>, contextLength: ContextLength, baseline: BaselineTarget | null, samplesPerGroup: number, };
 
-export type VerifiedInstallerLaunchResult = { appId: string, fileName: string, targetPath: string, sha256: string, launchMode: string, exitCode: number | null, waited: boolean, };
+export type VerifiedInstallerLaunchResult = { appId: string, fileName: string, targetPath: string, sha256: string, launchMode: string, exitCode: number | null, waited: boolean, portableSyncNote?: string, };
 
 export type VersionedPatchResult = { txId: string, baselineStateBefore: InstallBaselineState, backupId: string, baselineProvenance: BaselineProvenance, newPrimaryHeaderSha256: string, replacedCount: number, insertedCount: number, journal: TxJournal, };
 
@@ -389,7 +389,8 @@ export interface IpcCommands {
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };
   set_privacy_mode: { args: { privacyMode: boolean }; result: null };
-  sync_remote_i18n_packs: { args: { manifestUrl: string; expectedManifestSha256: string }; result: RemotePackSyncReport };
+  sync_remote_i18n_packs: { args: { manifestUrl: string; expectedManifestSha256?: string | null; mirrorPrefix?: string | null }; result: RemotePackSyncReport };
   upgrade_codex_msix_store: { args: { archivePath?: string | null; expectedSha256?: string | null; catalogVersion?: string | null; storeProductId?: string | null; syncPortableIfPresent?: boolean | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; openStoreOnFallback?: boolean | null }; result: CodexStoreUpgradeResult };
+  verify_connection_preview: { args: { client: ConnectionClient; confirmation: string }; result: ModelsCheckReport };
   verify_endpoint_models: { args: { baseUrl: string; apiKey: string; protocol: string; allowSameOriginRedirects?: boolean | null }; result: ModelsCheckReport };
 }

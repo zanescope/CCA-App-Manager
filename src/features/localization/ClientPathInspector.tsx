@@ -22,6 +22,13 @@ interface ClientPathInspectorProps {
   onClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
 }
 
+function cleanDisplayPath(raw: string | null): string | null {
+  if (!raw) return null;
+  if (raw.startsWith("\\\\?\\UNC\\")) return `\\\\${raw.slice(8)}`;
+  if (raw.startsWith("\\\\?\\")) return raw.slice(4);
+  return raw;
+}
+
 export function ClientPathInspector({
   scan,
   privacyMode,
@@ -67,16 +74,23 @@ export function ClientPathInspector({
       ? Boolean(scan?.claude.hasBackup)
       : Boolean(scan?.antigravity.hasBackup);
 
-  const maskedRoot = maskUrlOrPathField(installRoot, privacyMode);
-  const maskedAsar = maskUrlOrPathField(asarPath, privacyMode);
+  const maskedRoot = maskUrlOrPathField(cleanDisplayPath(installRoot), privacyMode);
+  const maskedAsar = maskUrlOrPathField(cleanDisplayPath(asarPath), privacyMode);
   const preview =
     actions.asarPreview && asarPath && actions.asarPreview.path === asarPath ? actions.asarPreview : null;
   const showPortableClone = needsPortableCopy(client, scan);
 
   return (
-    <section className="card" aria-label="路径与 ASAR 详情">
+    <section className="card card-compact" aria-label="路径与 ASAR 详情">
       <div className="card-header">
-        <h3 className="card-title">安装路径与 ASAR 详情</h3>
+        <div className="row-wrap">
+          <h3 className="card-title">安装路径与 ASAR 详情</h3>
+          <span className={`status-badge ${detected ? "status-ok" : "status-missing"}`}>
+            {detected ? formatInstallKind(installKind) : "未安装"}
+          </span>
+          {version && <span className="status-badge status-missing">v{version}</span>}
+          <span className="status-badge status-missing">{hasBackup ? "已有原版备份" : "暂无备份"}</span>
+        </div>
         <div className="seg" role="group" aria-label="选择要查看的客户端">
           {CLIENT_ORDER.map((id) => (
             <button
@@ -92,14 +106,6 @@ export function ClientPathInspector({
             </button>
           ))}
         </div>
-      </div>
-
-      <div className="row-wrap mb-sm">
-        <span className={`status-badge ${detected ? "status-ok" : "status-missing"}`}>
-          {detected ? formatInstallKind(installKind) : "未安装"}
-        </span>
-        {version && <span className="status-badge status-missing">v{version}</span>}
-        <span className="status-badge status-missing">{hasBackup ? "已有原版备份" : "暂无备份"}</span>
       </div>
 
       <div className="path-grid">

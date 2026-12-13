@@ -458,6 +458,97 @@ pub fn evaluate_running_processes_for_targets(
     }
 }
 
+/// Identify Windows Store / MSIX packaged LocalSystem services (such as Claude's
+/// `CoworkVMService` -> `WindowsApps\Claude_*\app\resources\cowork-svc.exe`) that run
+/// automatically under `LocalSystem`, cannot be terminated by a standard user, and are
+/// managed directly by the official MSIX installer / do not lock unrelated portable copies.
+pub fn is_windowsapps_packaged_service_process(app: &str, process: &ActiveProcessInfo) -> bool {
+    if !app.eq_ignore_ascii_case("claude") {
+        return false;
+    }
+    if !process.name.eq_ignore_ascii_case("cowork-svc.exe") {
+        return false;
+    }
+    process.executable_path.as_deref().is_some_and(|exe| {
+        let norm = normalize_path_cmp(exe).to_ascii_lowercase();
+        norm.contains("/windowsapps/")
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_service_image_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let extracted = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()?.trim()
+    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+        trimmed[..idx + 4].trim()
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    (!extracted.is_empty()).then(|| PathBuf::from(extracted))
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_service_image_path(service_name: &str) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut u8,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey: Vec<u16> = OsStr::new(&format!(
+        "SYSTEM\\CurrentControlSet\\Services\\{service_name}"
+    ))
+    .encode_wide()
+    .chain(Some(0))
+    .collect();
+    let value: Vec<u16> = OsStr::new("ImagePath")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut buf = vec![0u16; 1024];
+    let mut byte_len = (buf.len() * 2) as u32;
+    // SAFETY: Standard read-only Win32 registry query into a stack-owned UTF-16 buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        )
+    };
+    if status != 0 || byte_len < 2 {
+        return None;
+    }
+    let wide_len = (byte_len as usize / 2).min(buf.len());
+    let raw = std::ffi::OsString::from_wide(&buf[..wide_len])
+        .to_string_lossy()
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    parse_service_image_path(&raw)
+}
+
 fn is_protected_system_pid(pid: u32, current_pid: u32) -> bool {
     if pid == 0 || pid == current_pid {
         return true;
@@ -504,7 +595,10 @@ fn matching_target_process_entries(
     let mut matched = Vec::new();
     let mut seen_pids = HashSet::new();
     for entry in entries {
-        if is_protected_system_pid(entry.pid, current_pid) || seen_pids.contains(&entry.pid) {
+        if is_protected_system_pid(entry.pid, current_pid)
+            || seen_pids.contains(&entry.pid)
+            || is_windowsapps_packaged_service_process(app, &entry.as_active())
+        {
             continue;
         }
         // A name can justify a warning, never a request to terminate an unrelated process.
@@ -660,7 +754,7 @@ fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>,
             .to_string_lossy()
             .into_owned();
 
-        let executable_path = if entry.th32_process_id != 0 {
+        let mut executable_path = if entry.th32_process_id != 0 {
             let proc_handle =
                 unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id) };
             if proc_handle != 0 {
@@ -682,6 +776,22 @@ fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>,
         } else {
             None
         };
+
+        // `CoworkVMService` (`cowork-svc.exe`) runs as `LocalSystem` from `WindowsApps`, so
+        // non-elevated `OpenProcess` gets `ACCESS_DENIED` (`executable_path == None`). Resolve
+        // its world-readable SCM `ImagePath` so portable Claude operations never confuse the
+        // Store packaged service with a process inside `~/.claude/portable-app`.
+        if executable_path.is_none() && name.eq_ignore_ascii_case("cowork-svc.exe") {
+            if let Some(svc_path) = query_windows_service_image_path("CoworkVMService") {
+                if svc_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("cowork-svc.exe"))
+                {
+                    executable_path = Some(svc_path);
+                }
+            }
+        }
 
         if !name.is_empty() {
             out.push(RunningProcessEntry {
@@ -845,6 +955,7 @@ fn close_system_processes_for_targets(
         let active: Vec<ActiveProcessInfo> = initial_entries
             .iter()
             .map(RunningProcessEntry::as_active)
+            .filter(|p| !is_windowsapps_packaged_service_process(app, p))
             .collect();
         let check =
             evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &active);
@@ -938,6 +1049,7 @@ fn close_system_processes_for_targets(
     let final_active: Vec<ActiveProcessInfo> = final_entries
         .iter()
         .map(RunningProcessEntry::as_active)
+        .filter(|p| !is_windowsapps_packaged_service_process(app, p))
         .collect();
     let final_check =
         evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &final_active);
@@ -1033,6 +1145,7 @@ fn close_system_processes_for_targets(
         let active: Vec<ActiveProcessInfo> = initial_entries
             .iter()
             .map(RunningProcessEntry::as_active)
+            .filter(|p| !is_windowsapps_packaged_service_process(app, p))
             .collect();
         let check =
             evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &active);
@@ -1121,6 +1234,7 @@ fn close_system_processes_for_targets(
     let final_active: Vec<ActiveProcessInfo> = final_entries
         .iter()
         .map(RunningProcessEntry::as_active)
+        .filter(|p| !is_windowsapps_packaged_service_process(app, p))
         .collect();
     let final_check =
         evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &final_active);
@@ -1242,6 +1356,39 @@ pub fn check_app_processes_for_target_with_probe(
     }
 }
 
+pub fn check_app_processes_for_installer_launch(
+    app: &str,
+    install_root: Option<&Path>,
+    probe: &dyn ProcessProbe,
+) -> ProcessCheckReport {
+    match probe.list_active_processes() {
+        Ok(active) => {
+            let filtered: Vec<ActiveProcessInfo> = active
+                .into_iter()
+                .filter(|p| !is_windowsapps_packaged_service_process(app, p))
+                .collect();
+            let mut report =
+                evaluate_running_processes_for_target(app, install_root, None, &filtered);
+            if report.blocking
+                && !report.running_processes.is_empty()
+                && probe.has_visible_window_for_target(app, install_root, None) == Some(false)
+            {
+                report.guidance = format!(
+                    "检测到目标进程正在运行（{}），当前均为后台无窗口进程（可能驻留在系统托盘或后台服务），为防止文件锁冲突与补丁损坏，请先完全退出应用后再执行操作。",
+                    report.running_processes.join("、")
+                );
+            }
+            report
+        }
+        Err(err) => ProcessCheckReport {
+            app: app.into(),
+            running_processes: vec![],
+            blocking: true,
+            guidance: format!("无法检查目标进程，已暂停文件操作。{err}"),
+        },
+    }
+}
+
 pub fn check_app_processes(app: &str) -> ProcessCheckReport {
     check_app_processes_with_probe(app, &SystemProcessProbe)
 }
@@ -1318,6 +1465,78 @@ mod tests {
             vec!["Claude.exe", "cowork-svc.exe"]
         );
         assert!(!evaluate_running_processes("codex", &parsed).blocking);
+    }
+
+    #[test]
+    fn parse_service_image_path_extracts_quoted_and_unquoted_paths() {
+        assert_eq!(
+            parse_service_image_path(
+                r#""C:\Program Files\WindowsApps\Claude_18.35363.2.0_x64__pzs8sxrjxfjjc\app\resources\cowork-svc.exe" --service"#
+            ),
+            Some(PathBuf::from(
+                r"C:\Program Files\WindowsApps\Claude_18.35363.2.0_x64__pzs8sxrjxfjjc\app\resources\cowork-svc.exe"
+            ))
+        );
+        assert_eq!(
+            parse_service_image_path(r"C:\Apps\Claude\cowork-svc.exe --flag"),
+            Some(PathBuf::from(r"C:\Apps\Claude\cowork-svc.exe"))
+        );
+        assert_eq!(parse_service_image_path("   "), None);
+    }
+
+    #[test]
+    fn windowsapps_cowork_service_does_not_block_portable_claude_or_installer_launch() {
+        struct MixedProbe(Vec<ActiveProcessInfo>);
+        impl ProcessProbe for MixedProbe {
+            fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+                Ok(self.0.iter().map(|p| p.name.clone()).collect())
+            }
+            fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let store_root =
+            PathBuf::from(r"C:\Program Files\WindowsApps\Claude_18.35363.2.0_x64__pzs8sxrjxfjjc");
+        let portable_root = PathBuf::from(r"C:\Users\demo\.claude\portable-app");
+        let cowork_store = ActiveProcessInfo {
+            name: "cowork-svc.exe".into(),
+            executable_path: Some(store_root.join(r"app\resources\cowork-svc.exe")),
+        };
+        assert!(is_windowsapps_packaged_service_process(
+            "claude",
+            &cowork_store
+        ));
+
+        // 1. Portable Claude localization/sync is NOT blocked by Store CoworkVMService.
+        let portable_report = evaluate_running_processes_for_target(
+            "claude",
+            Some(&portable_root),
+            None,
+            std::slice::from_ref(&cowork_store),
+        );
+        assert!(!portable_report.blocking);
+
+        // 2. Official installer launch on Store Claude is NOT blocked by Store CoworkVMService alone.
+        let installer_only_svc = check_app_processes_for_installer_launch(
+            "claude",
+            Some(&store_root),
+            &MixedProbe(vec![cowork_store.clone()]),
+        );
+        assert!(!installer_only_svc.blocking);
+
+        // 3. Running Claude.exe GUI STILL blocks installer launch strictly.
+        let claude_gui = ActiveProcessInfo {
+            name: "Claude.exe".into(),
+            executable_path: Some(store_root.join(r"app\Claude.exe")),
+        };
+        let installer_with_gui = check_app_processes_for_installer_launch(
+            "claude",
+            Some(&store_root),
+            &MixedProbe(vec![cowork_store, claude_gui]),
+        );
+        assert!(installer_with_gui.blocking);
+        assert_eq!(installer_with_gui.running_processes, vec!["Claude.exe"]);
     }
 
     #[test]

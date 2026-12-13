@@ -356,3 +356,68 @@ pub(super) fn verify_windows_authenticode(
         Err(err) => CodeSignatureStatus::VerificationFailed { reason: err },
     }
 }
+
+/// Fast, in-process Windows Authenticode signature verification using Win32 `WinVerifyTrust`
+/// (`WINTRUST_ACTION_GENERIC_VERIFY_V2`). Used for verifying post-pack dual-signed PE binaries
+/// inside `app.asar.unpacked/` without spawning PowerShell or blocking on online CRL/OCSP lookups.
+#[cfg(windows)]
+pub fn verify_windows_pe_wintrust(path: &Path) -> bool {
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let display = path.to_string_lossy();
+    let trimmed = display.strip_prefix(r"\\?\").unwrap_or(&display);
+    let chosen: &OsStr = if trimmed.encode_utf16().count() < 260 {
+        OsStr::new(trimmed)
+    } else {
+        path.as_os_str()
+    };
+    let wide: Vec<u16> = chosen.encode_wide().chain(std::iter::once(0)).collect();
+
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: wide.as_ptr(),
+        hFile: file.as_raw_handle(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    let mut trust_data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
+    trust_data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+    trust_data.dwUIChoice = WTD_UI_NONE;
+    trust_data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    trust_data.dwUnionChoice = WTD_CHOICE_FILE;
+    trust_data.Anonymous = WINTRUST_DATA_0 {
+        pFile: &mut file_info,
+    };
+    trust_data.dwStateAction = WTD_STATEACTION_VERIFY;
+    trust_data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+    let mut action_guid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `trust_data` and `file_info` are properly initialized, live across both
+    // `WinVerifyTrust` calls, and `hFile` remains open until after `WTD_STATEACTION_CLOSE`.
+    let status = unsafe {
+        WinVerifyTrust(
+            INVALID_HANDLE_VALUE,
+            &mut action_guid,
+            (&mut trust_data as *mut WINTRUST_DATA).cast(),
+        )
+    };
+    trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(
+            INVALID_HANDLE_VALUE,
+            &mut action_guid,
+            (&mut trust_data as *mut WINTRUST_DATA).cast(),
+        );
+    }
+    status == 0
+}

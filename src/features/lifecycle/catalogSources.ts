@@ -3,6 +3,9 @@ import type { AllAppsScanReport, BuildFlavor, FetchedCatalogManifest } from "../
 export const DEFAULT_GITHUB_CATALOG_URL =
   "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json";
 
+export const DEFAULT_REPO_I18N_PACKS_MANIFEST_URL =
+  "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/crates/foundation/i18n-pack/packs/manifest.json";
+
 export const BUILTIN_GITHUB_MIRROR_PROXIES: ReadonlyArray<{
   id: string;
   label: string;
@@ -59,6 +62,18 @@ export function isGitHubHostedUrl(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function resolveI18nPackMirrorPrefix(
+  manifestUrl: string,
+  activeSource: DownloadSourceProfile | null | undefined,
+): string | null {
+  const trimmed = manifestUrl.trim();
+  if (!trimmed || !isGitHubHostedUrl(trimmed)) {
+    return null;
+  }
+  const prefix = activeSource?.mirrorPrefix?.trim();
+  return prefix || null;
 }
 
 /**

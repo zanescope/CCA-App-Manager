@@ -7,6 +7,7 @@ pub mod fixture;
 pub mod integrity;
 pub mod parser;
 pub mod patcher;
+mod pe_signing;
 
 pub use integrity::{
     compute_macos_integrity_dictionary_digest, macos_plist_file_has_bundle_id,

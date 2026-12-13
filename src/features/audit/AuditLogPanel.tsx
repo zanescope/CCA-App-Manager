@@ -58,6 +58,12 @@ function formatAuditTime(timestamp: string): string {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+function cleanDisplayPath(raw: string): string {
+  if (raw.startsWith("\\\\?\\UNC\\")) return `\\\\${raw.slice(8)}`;
+  if (raw.startsWith("\\\\?\\")) return raw.slice(4);
+  return raw;
+}
+
 export const AuditLogPanel = memo(function AuditLogPanel({
   auditLogs,
   privacyMode,
@@ -74,7 +80,7 @@ export const AuditLogPanel = memo(function AuditLogPanel({
     () =>
       auditLogs.map((rec) => ({
         rec,
-        maskedTarget: maskUrlOrPathField(rec.targetPath, privacyMode),
+        maskedTarget: maskUrlOrPathField(cleanDisplayPath(rec.targetPath), privacyMode),
         maskedNote: maskSensitive(rec.note, privacyMode),
         actionLabel: formatActionLabel(rec.action),
       })),
@@ -101,39 +107,16 @@ export const AuditLogPanel = memo(function AuditLogPanel({
   const pagedRows = visibleRows.slice(0, visibleLimit);
 
   return (
-    <section className="card">
+    <section className="card card-compact">
       <div className="card-header">
         <div className="row-wrap">
           <h2 className="card-title">操作审计日志</h2>
           {auditLogs.length > 0 && (
-            <>
-              <div className="seg" role="group" aria-label="按应用筛选审计日志">
-                {APP_FILTERS.map((key) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className={filter === key ? "active" : ""}
-                    onClick={() => {
-                      setFilter(key);
-                      setVisibleLimit(PAGE_SIZE);
-                    }}
-                  >
-                    {APP_FILTER_LABELS[key]}
-                  </button>
-                ))}
-              </div>
-              <input
-                type="search"
-                className="audit-search-input"
-                aria-label="筛选操作或说明"
-                placeholder="筛选操作、路径或说明…"
-                value={query}
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  setVisibleLimit(PAGE_SIZE);
-                }}
-              />
-            </>
+            <span className="status-badge status-missing">
+              {visibleRows.length === auditLogs.length
+                ? `${auditLogs.length} 条`
+                : `${visibleRows.length} / ${auditLogs.length} 条`}
+            </span>
           )}
         </div>
         <div className="row-wrap">
@@ -149,6 +132,37 @@ export const AuditLogPanel = memo(function AuditLogPanel({
           )}
         </div>
       </div>
+
+      {auditLogs.length > 0 && (
+        <div className="audit-filter-bar">
+          <div className="seg" role="group" aria-label="按应用筛选审计日志">
+            {APP_FILTERS.map((key) => (
+              <button
+                key={key}
+                type="button"
+                className={filter === key ? "active" : ""}
+                onClick={() => {
+                  setFilter(key);
+                  setVisibleLimit(PAGE_SIZE);
+                }}
+              >
+                {APP_FILTER_LABELS[key]}
+              </button>
+            ))}
+          </div>
+          <input
+            type="search"
+            className="audit-search-input"
+            aria-label="筛选操作或说明"
+            placeholder="筛选操作、路径或说明…"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setVisibleLimit(PAGE_SIZE);
+            }}
+          />
+        </div>
+      )}
 
       {exportPreview && (
         <details open className="details-box mb-sm">

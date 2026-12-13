@@ -22,6 +22,10 @@ pub(crate) fn claude_code_home() -> Option<PathBuf> {
         .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().join(".claude")))
 }
 
+pub(crate) fn antigravity_config_home() -> Option<PathBuf> {
+    directories::UserDirs::new().map(|dirs| dirs.home_dir().join(".gemini").join("config"))
+}
+
 #[cfg(any(windows, test))]
 fn windows_desktop_homes(local: &Path, roaming: &Path) -> Vec<PathBuf> {
     let package = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache");
@@ -100,6 +104,21 @@ fn check_native_cli(process: &ActiveProcessInfo) -> bool {
     })
 }
 
+fn check_antigravity_cli_or_ls(process: &ActiveProcessInfo) -> bool {
+    let lower = process.name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "agy" | "agy.exe") {
+        return true;
+    }
+    if matches!(lower.as_str(), "language_server" | "language_server.exe") {
+        return process.executable_path.as_deref().is_some_and(|exe| {
+            exe.to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("antigravity")
+        });
+    }
+    false
+}
+
 fn possible_store_codex(process: &ActiveProcessInfo) -> bool {
     process.name.eq_ignore_ascii_case("ChatGPT.exe")
         && process.executable_path.as_ref().is_none_or(|path| {
@@ -134,6 +153,7 @@ impl OperationCoordinator {
                 .and_then(|path| path.parent().map(Path::to_owned)),
             Client::ClaudeCode => claude_code_home(),
             Client::ClaudeDesktop => select_desktop_home(&claude_desktop_homes())?,
+            Client::Antigravity => antigravity_config_home(),
         }
         .ok_or_else(|| WorkbenchError::precondition("无法定位客户端配置目录。"))?;
         if !home.is_absolute() || home.parent().is_none() {
@@ -147,7 +167,7 @@ impl OperationCoordinator {
             Client::Codex => self.path_guard.validate_writable_destination(&home)?,
             // Only the fixed roots above are reachable. Granting these directories to the
             // general allowlist would also authorize unrelated downloads and portable installs.
-            Client::ClaudeCode | Client::ClaudeDesktop => {
+            Client::ClaudeCode | Client::ClaudeDesktop | Client::Antigravity => {
                 self.path_guard.reject_read_only_overlap(&home)?
             }
         };
@@ -184,6 +204,15 @@ impl OperationCoordinator {
                     names.push("Claude".into());
                 }
                 evaluate_running_processes("claude", &names)
+            }
+            Client::Antigravity => {
+                let mut names = snapshot
+                    .list_active_process_names()
+                    .map_err(WorkbenchError::unknown)?;
+                if snapshot.0.iter().any(check_antigravity_cli_or_ls) {
+                    names.push("Antigravity".into());
+                }
+                evaluate_running_processes("antigravity", &names)
             }
         };
         match report.into_blocking_error() {
@@ -226,7 +255,7 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
         endpoint_urls: &[&str],
     ) -> Result<::connections::PortalProbeContext, WorkbenchError> {
-        if endpoint_urls.is_empty() || client == Client::ClaudeCode {
+        if endpoint_urls.is_empty() || matches!(client, Client::ClaudeCode | Client::Antigravity) {
             return Ok(::connections::PortalProbeContext::Unavailable);
         }
         if client == Client::ClaudeDesktop {

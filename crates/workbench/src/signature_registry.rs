@@ -44,6 +44,10 @@ impl SignatureVerifier for ArcSignatureVerifier {
     fn discover_store_package_roots(&self, expected_package_name: &str) -> Vec<PathBuf> {
         self.0.discover_store_package_roots(expected_package_name)
     }
+
+    fn verify_unpacked_pe_authenticode(&self, pe_path: &Path) -> bool {
+        self.0.verify_unpacked_pe_authenticode(pe_path)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

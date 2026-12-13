@@ -24,7 +24,7 @@ export function defaultDeepCleanSelection(mode: DeepCleanMode): DeepCleanSelecti
     includeL1AppBody: false,
     includeL2ToolState: false,
     includeL3CachesAndVm: true,
-    includeL3SessionAndTraces: true,
+    includeL3SessionAndTraces: false,
     includeL3RegistryAndShortcuts: false,
     includeL3Credentials: false,
     includeL4UserData: false,

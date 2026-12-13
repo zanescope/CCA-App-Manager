@@ -16,6 +16,7 @@ export type WireShape = [
   Assert<Equal<IpcCommands["preview_connection_import"]["result"], IpcCommands["preview_connection_switch"]["result"]>>,
   Assert<Equal<keyof IpcCommands["discard_connection_import"]["args"], "importId">>,
   Assert<Equal<keyof IpcCommands["preview_connection_switch"]["args"], "client" | "selection">>,
+  Assert<Equal<keyof IpcCommands["verify_connection_preview"]["args"], "client" | "confirmation">>,
   Assert<Equal<keyof IpcCommands["confirm_connection_switch"]["args"], "client" | "confirmation">>,
   Assert<Equal<keyof IpcCommands["recover_connection_switch"]["args"], "client">>,
   Assert<Equal<IpcCommands["get_connection_status"]["result"]["canReturnOfficial"], boolean>>,
@@ -35,4 +36,5 @@ export type WireShape = [
   Assert<Equal<OptionalKey<OperationProgress, "completedBytes">, false>>,
   Assert<OptionalKey<IpcCommands["verify_endpoint_models"]["args"], "allowSameOriginRedirects">>,
   Assert<Equal<OptionalKey<IpcCommands["verify_endpoint_models"]["args"], "baseUrl">, false>>,
+  Assert<OptionalKey<IpcCommands["launch_verified_installer"]["result"], "portableSyncNote">>,
 ];

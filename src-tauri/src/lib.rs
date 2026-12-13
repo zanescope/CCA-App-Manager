@@ -172,6 +172,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::install_antigravity_app_plugin,
             commands::get_connection_status,
             commands::preview_connection_switch,
+            commands::verify_connection_preview,
             commands::confirm_connection_switch,
             commands::discard_connection_preview,
             commands::recover_connection_switch,

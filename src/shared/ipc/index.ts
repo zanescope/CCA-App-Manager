@@ -149,6 +149,10 @@ export function previewConnectionSwitch(client: ConnectionClient, selection: Con
   return invokeCommand("preview_connection_switch", { client, selection });
 }
 
+export function verifyConnectionPreview(client: ConnectionClient, confirmation: string) {
+  return invokeCommand("verify_connection_preview", { client, confirmation });
+}
+
 export function confirmConnectionSwitch(client: ConnectionClient, confirmation: string) {
   return invokeCommand("confirm_connection_switch", { client, confirmation });
 }
@@ -311,11 +315,15 @@ export async function getActivePackSummaries(): Promise<PackSummary[]> {
 
 export async function syncRemoteI18nPacks(
   manifestUrl: string,
-  expectedManifestSha256: string,
+  expectedManifestSha256?: string | null,
+  mirrorPrefix?: string | null,
 ): Promise<RemotePackSyncReport> {
+  const trimmedSha = expectedManifestSha256?.trim() || null;
+  const trimmedMirror = mirrorPrefix?.trim() || null;
   return invokeCommand("sync_remote_i18n_packs", {
     manifestUrl,
-    expectedManifestSha256,
+    expectedManifestSha256: trimmedSha,
+    mirrorPrefix: trimmedMirror,
   });
 }
 

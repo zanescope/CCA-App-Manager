@@ -35,6 +35,11 @@ const i18nEnabled = statsig.get("enable_i18n", false);
 const menu = [{ label: "New Thread" }, { label: "Quit Codex" }];
 "#;
 
+fn file_sha256_hex(path: &Path) -> String {
+    let bytes = fs::read(path).unwrap();
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes))
+}
+
 fn make_codex_zip(out_zip: &Path, version: &str) {
     let stage = out_zip.with_extension("stage");
     let _ = fs::remove_dir_all(&stage);
@@ -235,11 +240,28 @@ fn desktop_ipc_exercises_codex_archive_install_managed_list_and_tiered_uninstall
 
     let zip_v2 = downloads.join("codex-1.5.0.zip");
     make_codex_zip(&zip_v2, "1.5.0");
+    let missing_sha_err = invoke(
+        "import_local_codex_archive",
+        serde_json::json!({
+            "archivePath": &zip_v2,
+            "destRoot": &dest,
+            "autoRelocalize": true,
+            "acceptUnverifiedUpgrade": true,
+            "locale": "zh-CN",
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        missing_sha_err.to_string().contains("SHA-256"),
+        "acceptUnverifiedUpgrade without expectedSha256 must fail closed, got {missing_sha_err}"
+    );
+    let zip_v2_sha = file_sha256_hex(&zip_v2);
     let upgraded: CodexArchiveInstallResult = invoke(
         "import_local_codex_archive",
         serde_json::json!({
             "archivePath": &zip_v2,
             "destRoot": &dest,
+            "expectedSha256": &zip_v2_sha,
             "autoRelocalize": true,
             "acceptUnverifiedUpgrade": true,
             "locale": "zh-CN",
@@ -436,11 +458,13 @@ fn desktop_ipc_rejects_stale_plan_after_same_version_different_content_republish
     .unwrap();
 
     // Republish SAME version string "1.4.0" with different build-B package bytes!
+    let zip_b_sha = file_sha256_hex(&zip_b);
     let _: CodexArchiveInstallResult = invoke(
         "import_local_codex_archive",
         serde_json::json!({
             "archivePath": &zip_b,
             "destRoot": &dest,
+            "expectedSha256": &zip_b_sha,
             "autoRelocalize": false,
             "acceptUnverifiedUpgrade": true,
             "locale": "zh-CN",

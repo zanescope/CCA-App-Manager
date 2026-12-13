@@ -589,17 +589,16 @@ mod tests {
             OperationPhase::Downloading,
         );
         ag.report_bytes(40, 100);
-        let codex = tracker.enter(
-            "codex-store-upgrade",
-            "tx-codex",
-            OperationPhase::Preparing,
-        );
+        let codex = tracker.enter("codex-store-upgrade", "tx-codex", OperationPhase::Preparing);
 
         let snap = tracker.snapshot();
         assert!(snap.busy);
         assert_eq!(snap.active_count, 2);
         assert_eq!(snap.operations.len(), 2);
-        assert_eq!(snap.operations[0].operation_kind, "catalog-download:antigravity");
+        assert_eq!(
+            snap.operations[0].operation_kind,
+            "catalog-download:antigravity"
+        );
         assert_eq!(snap.operations[0].completed_bytes, Some(40));
         assert_eq!(snap.operations[0].total_bytes, Some(100));
         assert_eq!(snap.operations[1].operation_kind, "codex-store-upgrade");

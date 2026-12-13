@@ -23,6 +23,7 @@ const kinds: Record<string, string> = {
   "managed-uninstall": "卸载",
   "codex-portable-clone": "准备 Codex 运行目录",
   "claude-portable-clone": "准备 Claude 运行目录",
+  "claude-portable-sync": "同步 Claude 便携副本",
   "codex-sidebar-install": "安装账户侧栏",
   "codex-sidebar-remove": "移除账户侧栏",
   "codex-native-mcp-install": "安装 Codex 侧栏插件",
@@ -34,6 +35,8 @@ const kinds: Record<string, string> = {
   "claude-statusline-remove": "移除 Claude Code 状态栏",
   "i18n-pack-sync": "同步远程词库",
   "i18n-pack-clear": "恢复内置词库",
+  "connection-switch": "切换接口配置",
+  "antigravity-route-save": "保存网关配置",
 };
 
 const phases: Record<OperationPhase, string> = {

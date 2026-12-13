@@ -1009,15 +1009,21 @@ export function useLifecycle({
             const observed = await refreshAndRead(true);
             const actual = client && observed?.[client];
             if (launch.exitCode === 0 && actual?.detected && compareVersions(actual.appVersion, result!.version) === 0) {
+              const syncNote = launch.portableSyncNote ? ` ${launch.portableSyncNote}` : "";
+              const autoRelocalized = Boolean(launch.portableSyncNote?.includes("重新应用汉化增强"));
+              const syncWarn = Boolean(launch.portableSyncNote?.includes("未完成"));
               setStatusMessage(
-                hadBackupBefore
-                  ? `${result!.appId} v${result!.version} 已更新；官方更新会恢复英文界面，可点击「一键汉化」重新汉化。`
-                  : `${result!.appId} v${result!.version} 安装完成。`,
-                { persist: true, ...scopeOpt },
+                autoRelocalized
+                  ? `${result!.appId} v${result!.version} 已更新。${syncNote}`
+                  : hadBackupBefore
+                    ? `${result!.appId} v${result!.version} 已更新；官方更新会恢复英文界面，可点击「一键汉化」重新汉化。${syncNote}`
+                    : `${result!.appId} v${result!.version} 安装完成。${syncNote}`,
+                { persist: true, level: syncWarn ? "warning" : "info", ...scopeOpt },
               );
             } else {
               const codeDetail = launch.exitCode !== null ? `（退出码 ${launch.exitCode}）` : "";
-              setStatusMessage(`安装程序已退出${codeDetail}，尚未确认目标版本 v${result!.version}，请稍后重新扫描。`, {
+              const syncNote = launch.portableSyncNote ? ` ${launch.portableSyncNote}` : "";
+              setStatusMessage(`安装程序已退出${codeDetail}，尚未确认目标版本 v${result!.version}，请稍后重新扫描。${syncNote}`, {
                 persist: true,
                 level: "warning",
                 ...scopeOpt,
@@ -1158,8 +1164,13 @@ export function useLifecycle({
         });
         return;
       }
-      if (!isCodexStoreCatalogEntry(entry) && hasNoClientUpdate(info.status)) {
-        setStatusMessage(NO_UPDATE_LABEL, { scope: client });
+      if (hasNoClientUpdate(info.status)) {
+        setStatusMessage(
+          isCodexStoreCatalogEntry(entry)
+            ? `当前微软商店原版 Codex 已是最新或更高版本（${info.localVersion ? `v${info.localVersion}` : NO_UPDATE_LABEL}${info.inAppVersion ? `，应用内 ${info.inAppVersion}` : ""}），无需关闭应用或重复升级。`
+            : NO_UPDATE_LABEL,
+          { scope: client },
+        );
         return;
       }
       const chosenSourceUrl = selectPreferredSourceUrl(entry, source.mirrorPrefix);
@@ -1210,13 +1221,14 @@ export function useLifecycle({
         params.expectedSha256,
       );
       if (result.waited) {
+        const syncNote = result.portableSyncNote ? ` ${result.portableSyncNote}` : "";
+        await refreshAll(true);
         if (result.exitCode === 0) {
-          setStatusMessage(`安装程序 ${result.fileName} 已退出，请核对扫描到的版本。`, noticeOpts);
+          setStatusMessage(`安装程序 ${result.fileName} 已退出，请核对扫描到的版本。${syncNote}`, noticeOpts);
         } else {
           const codeDetail = result.exitCode !== null ? `（退出码 ${result.exitCode}）` : "";
-          setStatusMessage(`安装程序 ${result.fileName} 已退出${codeDetail}，已重新扫描。`, noticeOpts);
+          setStatusMessage(`安装程序 ${result.fileName} 已退出${codeDetail}，已重新扫描。${syncNote}`, noticeOpts);
         }
-        await refreshAll(true);
       } else {
         setStatusMessage(`已打开安装程序 ${result.fileName}，安装完成后点击「重新扫描」即可。`, noticeOpts);
         await refreshAuditLogs(() => true);

@@ -244,6 +244,26 @@ fn managed(v: &Value) -> bool {
     v.get("id").and_then(Value::as_str) == Some(ID)
 }
 
+/// If `_meta.json` points `appliedId` at a non-CCA single-segment entry ID, return its
+/// relative path under `configLibrary/` so the caller can read it safely for inspection.
+pub(crate) fn desktop_applied_entry_rel_path(
+    current: &ProfileFiles,
+) -> Result<Option<String>, ProfileError> {
+    let meta = object(file(current, META)?, META)?;
+    let Some(id) = meta.get("appliedId").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if id.is_empty()
+        || id == ID
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Ok(None);
+    }
+    Ok(Some(format!("configLibrary/{id}.json")))
+}
+
 pub(crate) fn desktop_probe_route(
     current: &ProfileFiles,
 ) -> Result<Option<super::ProbeRoute>, ProfileError> {
@@ -316,6 +336,7 @@ pub(super) fn desktop_provider(
     api_key: &str,
     previous: Option<(&ProfileFiles, &str)>,
     dormant: Option<&DormantGateway>,
+    applied_entry: Option<&[u8]>,
 ) -> Result<ProfileFiles, ProfileError> {
     let mut settings = object(file(current, DESKTOP)?, DESKTOP)?;
     let mut meta = object(file(current, META)?, META)?;
@@ -348,7 +369,7 @@ pub(super) fn desktop_provider(
         }
         _ => return Err(ProfileError::Conflict(GATEWAY)),
     };
-    check_desktop_mode(&settings, &meta)?;
+    check_desktop_mode(&settings, &meta, applied_entry)?;
     // The applied entry controls inference. The separate 3p preference also covers
     // releases that remember the user's last choice at sign-in.
     let gateway = json!({"inferenceProvider":"gateway","deploymentMode":"3p","inferenceCredentialKind":"static","inferenceGatewayBaseUrl":base_url_without_v1(&profile.base_url),
@@ -453,6 +474,7 @@ impl DormantGateway {
 /// Native restart can re-encode the gateway key independently of both selector files.
 /// Compare each owned selector and entry with the recorded alternatives, retaining
 /// unrelated Desktop settings, preference order and the exact bytes of an opaque key.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn interrupted_desktop_official(
     live: &ProfileFiles,
     before: &ProfileFiles,
@@ -461,6 +483,7 @@ pub(crate) fn interrupted_desktop_official(
     before_key: Option<&str>,
     after_key: &str,
     last_provider: Option<&str>,
+    applied_entry: Option<&[u8]>,
 ) -> Result<ProfileFiles, ProfileError> {
     let mut out = live.clone();
     let raw = file(live, GATEWAY)?;
@@ -527,7 +550,7 @@ pub(crate) fn interrupted_desktop_official(
         }
         store_restored(&mut out, path, saved, &now)?;
     }
-    validate_official(Client::ClaudeDesktop, &out)?;
+    validate_official_with_entry(Client::ClaudeDesktop, &out, applied_entry)?;
     Ok(out)
 }
 
@@ -587,15 +610,41 @@ fn desktop_official(
     Ok(())
 }
 
-fn check_desktop_mode(settings: &Object, meta: &Object) -> Result<(), ProfileError> {
+fn is_official_desktop_entry(bytes: Option<&[u8]>) -> Result<bool, ProfileError> {
+    let Some(bytes) = bytes else {
+        return Ok(false);
+    };
+    let entry = object(Some(bytes), DESKTOP)?;
+    match entry.get("deploymentMode").map(Value::as_str) {
+        Some(Some("1p")) => return Ok(true),
+        None | Some(Some("any")) => {}
+        _ => return Ok(false),
+    }
+    // Stock Claude Desktop creates an empty `{}` "Default" entry in `configLibrary/`.
+    // Treat it as official only when it contains zero third-party inference routing keys.
+    let has_third_party_key = entry.keys().any(|key| {
+        let lower = key.to_ascii_lowercase();
+        lower.starts_with("inference") || lower.contains("gateway") || lower.contains("apikey")
+    });
+    Ok(!has_third_party_key)
+}
+
+fn check_desktop_mode(
+    settings: &Object,
+    meta: &Object,
+    applied_entry: Option<&[u8]>,
+) -> Result<(), ProfileError> {
     match settings.get("deploymentMode").map(Value::as_str) {
         Some(Some("1p")) => Ok(()),
-        None | Some(Some("any"))
-            if meta
+        None | Some(Some("any")) => {
+            let applied_empty = meta
                 .get("appliedId")
-                .is_none_or(|v| v.is_null() || v.as_str() == Some("")) =>
-        {
-            Ok(())
+                .is_none_or(|v| v.is_null() || v.as_str() == Some(""));
+            if applied_empty || is_official_desktop_entry(applied_entry)? {
+                Ok(())
+            } else {
+                Err(ProfileError::Conflict(DESKTOP))
+            }
         }
         _ => Err(ProfileError::Conflict(DESKTOP)),
     }
@@ -612,9 +661,10 @@ fn has_api_route(settings: &Object, vars: &Object) -> bool {
         .any(|k| vars.contains_key(*k))
 }
 
-pub(super) fn validate_official(
+pub(super) fn validate_official_with_entry(
     client: Client,
     current: &ProfileFiles,
+    applied_entry: Option<&[u8]>,
 ) -> Result<(), ProfileError> {
     match client {
         Client::ClaudeCode => {
@@ -633,8 +683,9 @@ pub(super) fn validate_official(
         Client::ClaudeDesktop => check_desktop_mode(
             &object(file(current, DESKTOP)?, DESKTOP)?,
             &object(file(current, META)?, META)?,
+            applied_entry,
         ),
-        Client::Codex => unreachable!(),
+        Client::Codex | Client::Antigravity => unreachable!(),
     }
 }
 
@@ -645,13 +696,14 @@ pub(super) fn official(
     applied: &ProfileFiles,
     key: Option<&str>,
     last_provider: Option<&str>,
+    applied_entry: Option<&[u8]>,
 ) -> Result<ProfileFiles, ProfileError> {
     let mut out = current.clone();
     match client {
         Client::ClaudeCode => code_official(&mut out, saved, applied)?,
         Client::ClaudeDesktop => desktop_official(&mut out, saved, applied, key, last_provider)?,
-        Client::Codex => unreachable!(),
+        Client::Codex | Client::Antigravity => unreachable!(),
     }
-    validate_official(client, &out)?;
+    validate_official_with_entry(client, &out, applied_entry)?;
     Ok(out)
 }

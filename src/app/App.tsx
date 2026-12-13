@@ -7,7 +7,6 @@ import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import { OperationProgressBar } from "./OperationProgressBar";
 import { AdvancedToolsPage } from "../features/advanced/AdvancedToolsPage";
 import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
-import { ManagedUninstallSection } from "../features/lifecycle/InstallationPage";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
 import { LocalizationPage, PackUpdaterCard, type ClientKey } from "../features/localization/LocalizationPage";
 import { CLIENT_DISPLAY_NAMES } from "../features/localization/clientMetadata";
@@ -207,6 +206,8 @@ function Workbench() {
       setSelectedClient("claude");
     } else if (request?.client === "codex") {
       setSelectedClient("codex");
+    } else if (request?.client === "antigravity") {
+      setSelectedClient("antigravity");
     } else {
       setSelectedClient("claude");
     }
@@ -315,7 +316,9 @@ function Workbench() {
           connectionImport.pending.client === "claude-code" ||
           connectionImport.pending.client === "claude-desktop"
             ? "claude"
-            : "codex";
+            : connectionImport.pending.client === "antigravity"
+              ? "antigravity"
+              : "codex";
         if (next !== importClient) {
           connectionImport.dismiss(connectionImport.pending.id);
         }
@@ -398,6 +401,7 @@ function Workbench() {
   }, [audit, dismissNotice, publishNotice]);
 
   const handleRescan = useCallback(async () => {
+    window.dispatchEvent(new Event("cca:connection-refresh-requested"));
     await lifecycle.refreshAll?.(true);
   }, [lifecycle]);
 
@@ -410,7 +414,6 @@ function Workbench() {
     privacyDisabled: privacy.disabled,
   });
 
-  const managedCount = (lifecycle.managedInstalls ?? []).length;
   const detectedCount = [
     lifecycle.scan?.claude.detected,
     lifecycle.scan?.codex.detected,
@@ -621,8 +624,12 @@ function Workbench() {
                 )}
 
                 {sidebarTab === "audit" && (
-                  <div className="stack-md">
-                    <PackUpdaterCard privacyMode={privacyMode} actions={localization} />
+                  <div className="stack-sm">
+                    <PackUpdaterCard
+                      privacyMode={privacyMode}
+                      actions={localization}
+                      activeSource={lifecycle.activeDownloadSource}
+                    />
                     <AuditLogPanel
                       auditLogs={audit.auditLogs}
                       privacyMode={privacyMode}
@@ -675,21 +682,7 @@ function Workbench() {
             )}
 
             {tab === "clean" && (
-              <div className="stack-md">
-                <DeepCleanSection privacyMode={privacyMode} lifecycle={lifecycle} />
-                <details className="details-box" open={managedCount > 0}>
-                  <summary>
-                    便携版卸载{managedCount > 0 ? `（${managedCount} 份）` : ""}
-                  </summary>
-                  <div className="mt-sm">
-                    <ManagedUninstallSection
-                      privacyMode={privacyMode}
-                      lifecycle={lifecycle}
-                      embedded
-                    />
-                  </div>
-                </details>
-              </div>
+              <DeepCleanSection privacyMode={privacyMode} lifecycle={lifecycle} />
             )}
 
             {tab === "portal" && portal && portalClients.length > 0 && (

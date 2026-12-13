@@ -33,6 +33,7 @@ export interface ClientUpdateInfo {
   installed: boolean;
   installKind: string | null;
   localVersion: string | null;
+  inAppVersion?: string | null;
   latestVersion: string | null;
   remoteEntry: CatalogArtifactSummary | null;
   status: ClientUpdateStatus;
@@ -278,10 +279,18 @@ export function evaluateClientUpdate(
   const isCodexStoreEntry = remoteEntry !== null && isCodexStoreCatalogEntry(remoteEntry);
   const cached = remoteEntry ? findCachedCatalogArtifact(remoteEntry, options?.cachedArtifacts) : undefined;
   const storeVersions = isCodexStoreEntry ? cached?.codexStoreVersions : undefined;
-  const installedPackageVersion = isCodexStoreEntry
-    ? scan?.codexMsixPackageVersion ?? storeVersions?.installedPackageVersion ?? null
-    : null;
+  const installedPackageVersion =
+    isCodexStoreEntry || (client === "codex" && !remoteEntry && Boolean(scan?.codexMsixPackageVersion))
+      ? scan?.codexMsixPackageVersion ?? storeVersions?.installedPackageVersion ?? null
+      : null;
   const localVersion = installedPackageVersion ?? installedClientVersion(client, scan);
+  const inAppVersion =
+    client === "codex" &&
+    installedPackageVersion &&
+    appVersion &&
+    appVersion !== installedPackageVersion
+      ? appVersion
+      : null;
   const latestVersion = remoteEntry ? catalogVersionForDisplay(remoteEntry, cached) : null;
   const registeredStoreAppOrder = compareVersions(appVersion, storeVersions?.installedAppVersion);
   const appliesToActiveInstall =
@@ -347,17 +356,24 @@ export function evaluateClientUpdate(
     }
   }
 
+  const combinedVersionNote =
+    versionNote ??
+    (inAppVersion && installedPackageVersion
+      ? `微软商店原版包 ${installedPackageVersion}（应用内「关于」显示版本 ${inAppVersion}）`
+      : null);
+
   return {
     client,
     displayName: CLIENT_LABELS[client],
     installed,
     installKind,
     localVersion,
+    inAppVersion,
     latestVersion,
     remoteEntry,
     status,
     hasBackup,
-    versionNote,
+    versionNote: combinedVersionNote,
   };
 }
 

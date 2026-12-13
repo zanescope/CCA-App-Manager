@@ -216,22 +216,42 @@ impl OperationCoordinator {
         Ok(out)
     }
 
-    /// Download, SHA-256 verify, lint, and atomically publish remote localization packs over strict HTTPS.
+    /// Download, SHA-256 verify, lint, and atomically publish remote localization packs over strict HTTPS
+    /// with a mandatory pinned manifest SHA-256 digest.
     pub async fn sync_remote_i18n_packs(
         &self,
         manifest_url: &str,
         expected_manifest_sha256: &str,
     ) -> Result<RemotePackSyncReport, WorkbenchError> {
-        self.sync_remote_i18n_packs_with_policy(
+        let pinned_sha = validate_sha256_pin(expected_manifest_sha256)?;
+        self.sync_remote_i18n_packs_with_options_and_policy(
             manifest_url,
-            expected_manifest_sha256,
+            Some(&pinned_sha),
+            None,
             AddressPolicy::PublicHttps,
         )
         .await
     }
 
-    /// Core implementation parameterized by `AddressPolicy` so loopback integration tests can
-    /// exercise every HTTP/SHA-256/lint/atomic-publish branch while production stays strict HTTPS.
+    /// Download, verify, lint, and atomically publish remote localization packs over strict HTTPS.
+    /// Supports an optional manifest SHA-256 pin (per-pack SHA-256 verification and `lint_pack` remain
+    /// strictly mandatory) and an optional HTTPS mirror proxy prefix (e.g. `https://gh-proxy.com/`).
+    pub async fn sync_remote_i18n_packs_with_options(
+        &self,
+        manifest_url: &str,
+        expected_manifest_sha256: Option<&str>,
+        mirror_prefix: Option<&str>,
+    ) -> Result<RemotePackSyncReport, WorkbenchError> {
+        self.sync_remote_i18n_packs_with_options_and_policy(
+            manifest_url,
+            expected_manifest_sha256,
+            mirror_prefix,
+            AddressPolicy::PublicHttps,
+        )
+        .await
+    }
+
+    /// Backwards-compatible loopback-test helper requiring a pinned manifest SHA-256 digest.
     pub async fn sync_remote_i18n_packs_with_policy(
         &self,
         manifest_url: &str,
@@ -239,7 +259,37 @@ impl OperationCoordinator {
         address_policy: AddressPolicy,
     ) -> Result<RemotePackSyncReport, WorkbenchError> {
         let pinned_sha = validate_sha256_pin(expected_manifest_sha256)?;
-        let parsed_manifest_url = Url::parse(manifest_url.trim())
+        self.sync_remote_i18n_packs_with_options_and_policy(
+            manifest_url,
+            Some(&pinned_sha),
+            None,
+            address_policy,
+        )
+        .await
+    }
+
+    /// Core implementation parameterized by `AddressPolicy` so loopback integration tests can
+    /// exercise every HTTP/SHA-256/mirror-prefix/lint/atomic-publish branch while production stays strict HTTPS.
+    pub async fn sync_remote_i18n_packs_with_options_and_policy(
+        &self,
+        manifest_url: &str,
+        expected_manifest_sha256: Option<&str>,
+        mirror_prefix: Option<&str>,
+        address_policy: AddressPolicy,
+    ) -> Result<RemotePackSyncReport, WorkbenchError> {
+        let pinned_sha = match expected_manifest_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(validate_sha256_pin(raw)?),
+            None => None,
+        };
+        let effective_manifest_url = crate::download::resolve_with_mirror_prefix_with_policy(
+            manifest_url,
+            mirror_prefix,
+            address_policy,
+        )?;
+        let parsed_manifest_url = Url::parse(&effective_manifest_url)
             .map_err(|e| WorkbenchError::precondition(format!("词库清单地址格式无效：{e}")))?;
         address_policy
             .validate(&parsed_manifest_url)
@@ -261,11 +311,15 @@ impl OperationCoordinator {
         .await?;
 
         let actual_manifest_sha = sha256_hex(&manifest_bytes);
-        if !actual_manifest_sha.eq_ignore_ascii_case(&pinned_sha) {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                format!("词库清单 SHA-256 不匹配：期望 {pinned_sha}，实际 {actual_manifest_sha}"),
-            ));
+        if let Some(expected_sha) = &pinned_sha {
+            if !actual_manifest_sha.eq_ignore_ascii_case(expected_sha) {
+                return Err(WorkbenchError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!(
+                        "词库清单 SHA-256 不匹配：期望 {expected_sha}，实际 {actual_manifest_sha}"
+                    ),
+                ));
+            }
         }
 
         let manifest: PackManifest = serde_json::from_slice(&manifest_bytes)
@@ -439,10 +493,15 @@ impl OperationCoordinator {
             backup_path: None,
             files: Vec::new(),
             note: format!(
-                "已同步并核验 {} 份远程词库（来源 {}，发布时间 {}）",
+                "已同步并核验 {} 份远程词库（来源 {}，发布时间 {}，{}）",
                 summaries.len(),
                 clean_manifest_url,
-                published_at
+                published_at,
+                if pinned_sha.is_some() {
+                    "已通过清单 SHA-256 钉扎校验"
+                } else {
+                    "已逐一核验各词库 SHA-256 与质量检查"
+                }
             ),
         };
         self.audit_store.try_push(record)?;

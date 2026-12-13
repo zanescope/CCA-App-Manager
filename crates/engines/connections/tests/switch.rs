@@ -83,6 +83,7 @@ fn profile() -> ProviderProfile {
         opus_model: None,
         haiku_model: None,
         subagent_model: None,
+        wire_protocol: None,
     }
 }
 fn official() -> Selection<'static> {
@@ -1680,4 +1681,84 @@ fn desktop_official_seals_presence_and_absence_while_v1_can_only_replace_an_unve
         .engine()
         .preview(&f.home, client, Selection::SavedProvider)
         .is_err());
+}
+
+#[test]
+fn claude_desktop_stock_empty_default_entry_counts_as_official_while_real_3p_entries_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let client = Client::ClaudeDesktop;
+    let default_id = "f1c72f57-931e-4f2c-9633-9684ff69ce40";
+
+    // 1. Stock Claude Desktop: no `deploymentMode`, `_meta.json` appliedId points to empty `{}` Default entry
+    let desktop_cfg = fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"coworkUserFilesPath":"C:\\Users\\demo\\Documents","preferences":{}}"#,
+    );
+    let meta = fixture_file(
+        &f.home,
+        "configLibrary/_meta.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "appliedId": default_id,
+            "entries": [{"id": default_id, "name": "Default"}]
+        }))
+        .unwrap(),
+    );
+    let default_entry = fixture_file(&f.home, &format!("configLibrary/{default_id}.json"), b"{}");
+
+    let status = f.engine().status(&f.home, client).unwrap();
+    assert_eq!(status.slot, Some(Slot::Official));
+    assert!(!status.has_saved_provider);
+
+    // Switching to Provider and back to Official succeeds and preserves the stock Default entry intact
+    let p = profile();
+    assert_eq!(
+        select_on(&f.engine(), &f.home, client, Selection::Provider(&p, KEY)),
+        Slot::Provider
+    );
+    assert_eq!(json_file(&desktop_cfg)["deploymentMode"], "3p");
+    assert_eq!(
+        select_on(&f.engine(), &f.home, client, official()),
+        Slot::Official
+    );
+    assert!(json_file(&desktop_cfg).get("deploymentMode").is_none());
+    assert_eq!(json_file(&meta)["appliedId"], default_id);
+    assert_file(&default_entry, b"{}");
+    assert_eq!(
+        f.engine().status(&f.home, client).unwrap().slot,
+        Some(Slot::Official)
+    );
+
+    // 2. Unmanaged 3P entry (e.g. configured outside CCA) must still fail closed as unrecognized
+    let tmp2 = tempfile::tempdir().unwrap();
+    let f2 = Fixture::at(tmp2.path());
+    fixture_file(
+        &f2.home,
+        "claude_desktop_config.json",
+        br#"{"preferences":{}}"#,
+    );
+    fixture_file(
+        &f2.home,
+        "configLibrary/_meta.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "appliedId": default_id,
+            "entries": [{"id": default_id, "name": "External3P"}]
+        }))
+        .unwrap(),
+    );
+    fixture_file(
+        &f2.home,
+        &format!("configLibrary/{default_id}.json"),
+        br#"{"inferenceProvider":"gateway","deploymentMode":"3p","inferenceGatewayBaseUrl":"https://other.test"}"#,
+    );
+    assert_eq!(f2.engine().status(&f2.home, client).unwrap().slot, None);
+    assert!(f2
+        .engine()
+        .preview(&f2.home, client, Selection::Provider(&p, KEY))
+        .is_err());
+
+    // 3. Dangling appliedId (missing file) must also fail closed
+    fs::remove_file(f2.home.join(format!("configLibrary/{default_id}.json"))).unwrap();
+    assert_eq!(f2.engine().status(&f2.home, client).unwrap().slot, None);
 }

@@ -6,6 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { testSidebarStatusPointer } from "./test-sidebar-status-pointer.mjs";
 
+import { checkStandaloneLabels } from "./test-antigravity-standalone-labels.mjs";
+
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function findBrowserBinary() {
@@ -48,8 +50,8 @@ function findBrowserBinary() {
   );
 }
 
-function loadProductionRuntime(standaloneApp = false) {
-  const argIndex = process.argv.indexOf(standaloneApp ? "--app-runtime-file" : "--runtime-file");
+function loadProductionRuntime(standaloneApp = false, tw = false) {
+  const argIndex = process.argv.indexOf(tw ? "--tw-app-runtime-file" : standaloneApp ? "--app-runtime-file" : "--runtime-file");
   if (argIndex !== -1 && process.argv[argIndex + 1]) {
     return fs.readFileSync(process.argv[argIndex + 1], "utf8");
   }
@@ -64,6 +66,7 @@ function loadProductionRuntime(standaloneApp = false) {
       "--example",
       "dump_runtime",
       "--",
+      ...(tw ? ["--zh-tw"] : []),
       ...(standaloneApp
         ? ["--standalone-app", "--brand-mode", "translated"]
         : ["--extra-entry", "rev.dollar|Review literal|保留 $&|menu"]),
@@ -99,6 +102,7 @@ async function main() {
   const sidebarArg = process.argv.indexOf("--sidebar-view");
   const runtime = sidebarArg === -1 ? loadProductionRuntime() : null;
   const appRuntime = sidebarArg === -1 ? loadProductionRuntime(true) : null;
+  const twRuntime = sidebarArg === -1 ? loadProductionRuntime(true, true) : null;
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-ag-dom-edge-"));
 
   const browser = spawn(
@@ -692,6 +696,9 @@ async function main() {
       { label: "restore dynamic-pattern text moved into data-markdown-root" });
     console.log("PASS standalone App: pinned chrome, dialog dynamic patterns, and new content boundaries verified");
 
+    await checkStandaloneLabels({ send, ev, runtime: appRuntime, tw: false });
+    await checkStandaloneLabels({ send, ev, runtime: twRuntime, tw: true });
+
     // A host can collapse the panel by clipping it while leaving the iframe alive.
     const visibilityPath = path.join(REPO_ROOT, "src-tauri/src/portal_package/antigravity-account-visibility.js");
     const visibilityModule = "data:text/javascript;base64," + fs.readFileSync(visibilityPath).toString("base64");
@@ -756,7 +763,7 @@ async function main() {
     }
     console.log("PASS standalone App account panel: collapsing clears balance and discards delayed replies");
 
-    console.log("ALL 9 REAL-BROWSER ANTIGRAVITY DOM REGRESSION SUITES PASSED.");
+    console.log("ALL 11 REAL-BROWSER ANTIGRAVITY DOM REGRESSION SUITES PASSED.");
   } finally {
     clearTimeout(guardTimer);
     try {

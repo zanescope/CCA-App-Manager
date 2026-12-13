@@ -793,9 +793,17 @@ export function useLocalization({
     }
   }
 
-  async function handleSyncRemotePacks(manifestUrl: string, expectedManifestSha256: string) {
+  async function handleSyncRemotePacks(
+    manifestUrl: string,
+    expectedManifestSha256?: string | null,
+    mirrorPrefix?: string | null,
+  ) {
     try {
-      const res = await syncRemoteI18nPacks(manifestUrl, expectedManifestSha256);
+      const trimmedSha = expectedManifestSha256?.trim() || null;
+      const trimmedMirror = mirrorPrefix?.trim() || null;
+      const res = trimmedMirror
+        ? await syncRemoteI18nPacks(manifestUrl, trimmedSha, trimmedMirror)
+        : await syncRemoteI18nPacks(manifestUrl, trimmedSha);
       setStatusMessage(`已同步 ${res.updatedPacks.length} 份远程词库。`);
       try {
         const packs = await getActivePackSummaries();
