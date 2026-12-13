@@ -7,9 +7,10 @@ import {
   type AntigravityAppPluginInstallResult,
   type PendingConnectionImport,
 } from "../../shared/ipc";
-import { CheckIcon, ClientBrandLogo, DownloadIcon, PlayIcon } from "../../ui/Icons";
-import { Select } from "../../ui/Select";
+import { CheckIcon, ClientBrandLogo } from "../../ui/Icons";
 import { ConnectionsPage } from "../connections/ConnectionsPage";
+import type { DownloadSourceProfile } from "../lifecycle/catalogSources";
+import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
 import { ClientLocalizationCard } from "./ClientLocalizationCard";
@@ -17,9 +18,13 @@ import {
   CLIENT_DISPLAY_NAMES,
   CLIENT_ORDER,
   firstDetectedClient,
+  isClientLocalized,
+  installedClientVersion,
   type ClientKey,
 } from "./clientMetadata";
 import { PackUpdaterCard } from "./PackUpdaterCard";
+import { RunningProcessDialog } from "./RunningProcessDialog";
+import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
 import type { LocalizationController } from "./useLocalization";
 
 export { ClientExtensionsBlock, ClientLocalizationCard, PackUpdaterCard };
@@ -58,6 +63,100 @@ function handleTabListKeyDown<T extends string>(
   if (nextIdx === null) return;
   event.preventDefault();
   onSelect(order[nextIdx]);
+}
+
+function SourceRouteMenu({
+  open,
+  onOpenChange,
+  sources,
+  activeSourceId,
+  activeSourceLabel,
+  privacyMode,
+  disabled,
+  onSelect,
+}: {
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+  sources: DownloadSourceProfile[];
+  activeSourceId: string;
+  activeSourceLabel: string | null;
+  privacyMode: boolean;
+  disabled: boolean;
+  onSelect: (id: string) => void;
+}) {
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function onPointerDown(event: MouseEvent) {
+      if (anchorRef.current && !anchorRef.current.contains(event.target as Node)) {
+        onOpenChange(false);
+      }
+    }
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onOpenChange(false);
+        triggerRef.current?.focus();
+      }
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, onOpenChange]);
+
+  return (
+    <div ref={anchorRef} className={`source-menu-anchor ${open ? "source-menu-anchor--open" : ""}`}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`btn step-inline-btn ${open ? "source-menu-trigger--open" : ""}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={activeSourceLabel ? `当前线路：${activeSourceLabel}` : undefined}
+        disabled={disabled}
+        onClick={() => onOpenChange(!open)}
+      >
+        切换线路
+      </button>
+      {open && (
+        <div role="menu" aria-label="切换下载线路" className="custom-select-menu source-menu">
+          <div className="custom-select-group-label" role="presentation">
+            下载线路
+          </div>
+          {sources.map((src) => {
+            const label = privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label;
+            const selected = src.id === activeSourceId;
+            return (
+              <button
+                key={src.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={selected}
+                className={`custom-select-option ${selected ? "selected" : ""}`}
+                onClick={() => {
+                  onSelect(src.id);
+                  onOpenChange(false);
+                  triggerRef.current?.focus();
+                }}
+              >
+                <span className="custom-select-option-label">{label}</span>
+                {selected && (
+                  <span className="custom-select-check" aria-hidden="true">
+                    <CheckIcon size={13} />
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function LocalizationPage({
@@ -130,31 +229,22 @@ export function LocalizationPage({
   };
 
   const detected = detectedByClient[focusedClient];
-  const localVersion =
-    focusedClient === "claude"
-      ? (scan?.claude.appVersion ?? null)
-      : focusedClient === "codex"
-        ? (scan?.codex.appVersion ?? null)
-        : (scan?.antigravity.appVersion ?? null);
-  const hasBackup =
-    focusedClient === "claude"
-      ? Boolean(scan?.claude.hasBackup)
-      : focusedClient === "codex"
-        ? Boolean(scan?.codex.hasBackup)
-        : Boolean(scan?.antigravity.hasBackup);
+  const isLocalized = isClientLocalized(focusedClient, scan);
 
   const updateInfo = lifecycle?.clientUpdates?.byClient?.[focusedClient] ?? null;
+  const localVersion = updateInfo?.localVersion ?? installedClientVersion(focusedClient, scan);
   const needsUpdate = updateInfo?.status === "update-available";
+  const updateCached = Boolean(needsUpdate && lifecycle?.cachedUpdatesByClient?.[focusedClient]);
   const step1Done = detected && !needsUpdate;
   const step2State: "active" | "done" | "waiting" = !detected
     ? "waiting"
-    : hasBackup
+    : isLocalized
       ? "done"
       : step1Done
         ? "active"
         : "waiting";
   const step3Active =
-    Boolean(pendingImport && pendingImport.kind !== "portalStatus") || (step1Done && hasBackup);
+    Boolean(pendingImport && pendingImport.kind !== "portalStatus") || (step1Done && isLocalized);
 
   const isCommunity = !flavor || flavor.flavorId?.toLowerCase() === "community";
   const portal = isCommunity ? null : flavor.clientPortal;
@@ -170,9 +260,22 @@ export function LocalizationPage({
       scan.codex.detected &&
       scan.codex.installRoot,
   );
+  const canLaunchCodexStore = Boolean(
+    focusedClient === "codex" &&
+      scan?.os === "windows" &&
+      scan.codex.installKind === "msix-store" &&
+      scan.codex.detected &&
+      scan.codex.installRoot &&
+      actions.handleLaunchApp,
+  );
 
   const sources = lifecycle?.allDownloadSources ?? [];
   const activeSource = lifecycle?.activeDownloadSource;
+  const activeSourceLabel = activeSource
+    ? privacyMode && activeSource.kind === "custom"
+      ? `${activeSource.label}（已隐藏）`
+      : activeSource.label
+    : null;
   const clientName = CLIENT_DISPLAY_NAMES[focusedClient];
   const canInstallOneClick = Boolean(lifecycle?.handleOneClickInstallClient && activeSource);
 
@@ -226,7 +329,7 @@ export function LocalizationPage({
       >
         {/* Step 1: Install / Update Client */}
         <section
-          className={`step-card ${step1Done ? "step-card--done" : "step-card--active"}`}
+          className={`step-card step-card--row ${step1Done ? "step-card--done" : "step-card--active"} ${showSourcePicker ? "step-card--menu-open" : ""}`}
           aria-label="第 1 步：安装客户端"
         >
           <div className="step-header">
@@ -241,14 +344,21 @@ export function LocalizationPage({
                 {step1Done ? "安装客户端" : needsUpdate ? `更新 ${clientName}` : `安装 ${clientName}`}
               </h3>
               {step1Done && (
-                <span className="step-summary">
+                <span className="step-summary" title={updateInfo?.versionNote ?? undefined}>
                   已安装{localVersion ? ` v${localVersion}` : ""}
-                  {updateInfo?.status === "up-to-date" ? " · 最新" : ""}
+                  {hasNoClientUpdate(updateInfo?.status) ? ` · ${NO_UPDATE_LABEL}` : ""}
                 </span>
               )}
-              {needsUpdate && updateInfo?.latestVersion && (
-                <span className="status-badge status-warn">
-                  v{updateInfo.latestVersion} 可用
+              {needsUpdate && (
+                <span className={`status-badge ${updateCached ? "status-ok" : "status-warn"}`}>
+                  {updateInfo?.latestVersion
+                    ? `v${updateInfo.latestVersion} ${updateCached ? "已下载" : "可用"}`
+                    : "MSIX 版本待校验"}
+                </span>
+              )}
+              {!step1Done && !needsUpdate && activeSourceLabel && (
+                <span className="step-summary step-summary--truncate" title={`当前线路：${activeSourceLabel}`}>
+                  {activeSourceLabel}
                 </span>
               )}
             </div>
@@ -257,84 +367,76 @@ export function LocalizationPage({
               <div className="step-inline-actions">
                 <BusyButton
                   busyKey={`step1:CheckUpdates:${focusedClient}`}
-                  className="btn btn-text"
-                  disabled={lifecycle.busyAction || !activeSource}
+                  className="btn step-inline-btn"
+                  disabled={
+                    (lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction) ||
+                    !activeSource
+                  }
                   onAction={() => lifecycle.handleCheckClientUpdates()}
                 >
                   检查更新
                 </BusyButton>
                 <BusyButton
                   busyKey={`step1:Reinstall:${focusedClient}`}
-                  className="btn btn-text"
-                  disabled={lifecycle.busyAction || !canInstallOneClick}
+                  className="btn step-inline-btn"
+                  disabled={
+                    (lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction) ||
+                    !canInstallOneClick
+                  }
                   onAction={() => lifecycle.handleOneClickInstallClient(focusedClient)}
                 >
                   重新安装
                 </BusyButton>
                 {sources.length > 1 && (
-                  <button
-                    type="button"
-                    className="btn btn-text"
-                    aria-expanded={showSourcePicker}
-                    onClick={() => setShowSourcePicker((prev) => !prev)}
-                  >
-                    切换线路
-                  </button>
+                  <SourceRouteMenu
+                    open={showSourcePicker}
+                    onOpenChange={setShowSourcePicker}
+                    sources={sources}
+                    activeSourceId={activeSource?.id ?? ""}
+                    activeSourceLabel={activeSourceLabel}
+                    privacyMode={privacyMode}
+                    disabled={lifecycle.busyAction}
+                    onSelect={(next) => lifecycle.selectDownloadSource(next)}
+                  />
                 )}
               </div>
             )}
-          </div>
 
-          {!step1Done && lifecycle && (
-            <div className="step-body">
-              <div className="step-action-row">
+            {!step1Done && lifecycle && (
+              <div className="step-inline-actions">
+                {sources.length > 1 && (
+                  <SourceRouteMenu
+                    open={showSourcePicker}
+                    onOpenChange={setShowSourcePicker}
+                    sources={sources}
+                    activeSourceId={activeSource?.id ?? ""}
+                    activeSourceLabel={activeSourceLabel}
+                    privacyMode={privacyMode}
+                    disabled={lifecycle.busyAction}
+                    onSelect={(next) => lifecycle.selectDownloadSource(next)}
+                  />
+                )}
                 <BusyButton
                   busyKey={`step1:Install:${focusedClient}`}
-                  className="btn btn-primary"
-                  disabled={lifecycle.busyAction || !canInstallOneClick}
+                  className="btn btn-primary step-cta-btn"
+                  title={
+                    needsUpdate
+                      ? updateCached && updateInfo?.latestVersion
+                        ? `本地已缓存 v${updateInfo.latestVersion}，更新前会刷新清单`
+                        : "刷新安装包清单并更新"
+                      : undefined
+                  }
+                  disabled={
+                    (lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction) ||
+                    !canInstallOneClick
+                  }
                   onAction={() => lifecycle.handleOneClickInstallClient(focusedClient)}
                 >
-                  <DownloadIcon size={15} />
-                  {needsUpdate && updateInfo?.latestVersion
-                    ? `一键更新到 v${updateInfo.latestVersion}`
-                    : "一键下载并安装"}
+                  {needsUpdate ? "一键更新" : "一键下载并安装"}
                 </BusyButton>
-                {sources.length > 1 && (
-                  <button
-                    type="button"
-                    className="btn btn-text"
-                    aria-expanded={showSourcePicker}
-                    onClick={() => setShowSourcePicker((prev) => !prev)}
-                  >
-                    切换线路
-                  </button>
-                )}
               </div>
-              {activeSource && (
-                <p className="inline-tip m-0">
-                  当前线路：{privacyMode && activeSource.kind === "custom" ? `${activeSource.label}（已隐藏）` : activeSource.label}
-                </p>
-              )}
-            </div>
-          )}
-
-          {showSourcePicker && lifecycle && sources.length > 0 && (
-            <div className="source-picker-popover">
-              <span className="inline-tip">下载线路</span>
-              <Select
-                ariaLabel="选择下载线路"
-                size="sm"
-                className="catalog-platform-select"
-                value={activeSource?.id ?? ""}
-                disabled={lifecycle.busyAction}
-                options={sources.map((src) => ({
-                  value: src.id,
-                  label: privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label,
-                }))}
-                onChange={(next) => lifecycle.selectDownloadSource(next)}
-              />
-            </div>
-          )}
+            )}
+          </div>
         </section>
 
         {/* Step 2: Interface Localization */}
@@ -347,7 +449,7 @@ export function LocalizationPage({
 
         {/* Step 3: API / Connection Configuration */}
         <section
-          className={`step-card ${step3Active ? "step-card--active" : ""}`}
+          className={`step-card ${focusedClient === "antigravity" ? "step-card--row" : ""} ${step3Active ? "step-card--active" : ""}`}
           aria-label="第 3 步：配置接口"
         >
           <div className="step-header">
@@ -356,104 +458,99 @@ export function LocalizationPage({
                 3
               </span>
               <h3 className="step-heading">配置接口</h3>
+              {focusedClient === "antigravity" && !canInstallAgAppPlugin && (
+                <span className="step-summary">账号与接口在应用内管理，打开应用登录后即可使用</span>
+              )}
+              {focusedClient === "antigravity" && canInstallAgAppPlugin && agPluginResult && (
+                <span role="status" className="step-summary">
+                  {agPluginResult === "installed"
+                    ? "插件已安装，请在「自定义 → 已安装」中查看"
+                    : "插件已存在，请在「自定义 → 已安装」中核对"}
+                </span>
+              )}
+              {focusedClient !== "antigravity" && detected && (
+                <span className="step-summary">使用官方账号可跳过；接入第三方 API 请在下方配置</span>
+              )}
             </div>
-          </div>
 
-          <div className="step-body">
-            {focusedClient === "claude" && (
-              <ConnectionsPage
-                embedded
-                prominent={step3Active}
-                privacyMode={privacyMode}
-                allowedClients={["claude-code", "claude-desktop"]}
-                pendingImport={
-                  pendingImport &&
-                  (pendingImport.kind === "rejected" ||
-                    pendingImport.client === "claude-code" ||
-                    pendingImport.client === "claude-desktop" ||
-                    !pendingImport.client)
-                    ? pendingImport
-                    : null
-                }
-                onBeginImportConfirm={onBeginImportConfirm}
-                onDismissImport={onDismissImport}
-                onApplied={onAuditUpdated}
-              />
-            )}
-
-            {focusedClient === "codex" && (
-              <ConnectionsPage
-                embedded
-                prominent={step3Active}
-                privacyMode={privacyMode}
-                lockedClient="codex"
-                pendingImport={
-                  pendingImport &&
-                  (pendingImport.kind === "rejected" ||
-                    pendingImport.client === "codex" ||
-                    !pendingImport.client)
-                    ? pendingImport
-                    : null
-                }
-                onBeginImportConfirm={onBeginImportConfirm}
-                onDismissImport={onDismissImport}
-                onApplied={onAuditUpdated}
-              />
-            )}
-
-            {focusedClient === "antigravity" && (
-              <div className="stack-xs">
-                {canInstallAgAppPlugin ? (
-                  <>
-                    <div className="step-action-row">
-                      <BusyButton
-                        busyKey="step3:InstallAgAppPlugin"
-                        className={step3Active ? "btn btn-primary" : "btn"}
-                        onAction={async () => {
-                          const res = await installAntigravityAppPlugin();
-                          setAgPluginResult(res);
-                          onAuditUpdated?.();
-                        }}
-                      >
-                        安装 Antigravity 插件
-                      </BusyButton>
-                    </div>
-                    {agPluginResult && (
-                      <p role="status" className="inline-tip m-0">
-                        {agPluginResult === "installed"
-                          ? "插件已安装，请在 Antigravity 的「自定义 → 已安装」中查看。"
-                          : "插件已存在，请在 Antigravity 的「自定义 → 已安装」中核对。"}
-                      </p>
-                    )}
-                  </>
-                ) : (
-                  <p className="inline-tip m-0">
-                    Antigravity 的账号与接口在应用内管理，打开 Antigravity 登录后即可使用。
-                  </p>
-                )}
-              </div>
-            )}
-
-            {canLaunchCodexPortable ? (
-              <div className="launch-ready-row">
-                <span className="inline-tip">配置完成后可直接启动 Codex。</span>
+            {focusedClient === "antigravity" && canInstallAgAppPlugin && (
+              <div className="step-inline-actions">
                 <BusyButton
-                  busyKey="codex:LaunchCodexPortable"
-                  className="btn"
-                  onAction={() => actions.handleLaunchCodexPortable(scan?.codex.installRoot ?? null)}
+                  busyKey="step3:InstallAgAppPlugin"
+                  className={step3Active ? "btn btn-primary step-cta-btn" : "btn step-cta-btn"}
+                  onAction={async () => {
+                    const res = await installAntigravityAppPlugin();
+                    setAgPluginResult(res);
+                    onAuditUpdated?.();
+                  }}
                 >
-                  <PlayIcon size={14} />
-                  启动 Codex
+                  安装 Antigravity 插件
                 </BusyButton>
               </div>
-            ) : (
-              detected && (
-                <p className="inline-tip m-0">
-                  全部就绪后，直接从桌面打开 {clientName} 即可。
-                </p>
-              )
+            )}
+
+            {(canLaunchCodexPortable || canLaunchCodexStore) && (
+              <div className="step-inline-actions">
+                <BusyButton
+                  busyKey={canLaunchCodexPortable ? "codex:LaunchCodexPortable" : "codex:LaunchApp"}
+                  className="btn step-inline-btn"
+                  title="启动 Codex"
+                  onAction={() =>
+                    canLaunchCodexPortable
+                      ? actions.handleLaunchCodexPortable(scan?.codex.installRoot ?? null)
+                      : actions.handleLaunchApp("codex", scan?.codex.installRoot ?? null)
+                  }
+                >
+                  打开应用
+                </BusyButton>
+              </div>
             )}
           </div>
+
+          {focusedClient !== "antigravity" && (
+            <div className="step-body">
+              {focusedClient === "claude" && (
+                <ConnectionsPage
+                  embedded
+                  prominent={step3Active}
+                  privacyMode={privacyMode}
+                  allowedClients={["claude-code", "claude-desktop"]}
+                  pendingImport={
+                    pendingImport &&
+                    (pendingImport.kind === "rejected" ||
+                      pendingImport.client === "claude-code" ||
+                      pendingImport.client === "claude-desktop" ||
+                      !pendingImport.client)
+                      ? pendingImport
+                      : null
+                  }
+                  onBeginImportConfirm={onBeginImportConfirm}
+                  onDismissImport={onDismissImport}
+                  onApplied={onAuditUpdated}
+                />
+              )}
+
+              {focusedClient === "codex" && (
+                <ConnectionsPage
+                  embedded
+                  prominent={step3Active}
+                  privacyMode={privacyMode}
+                  lockedClient="codex"
+                  pendingImport={
+                    pendingImport &&
+                    (pendingImport.kind === "rejected" ||
+                      pendingImport.client === "codex" ||
+                      !pendingImport.client)
+                      ? pendingImport
+                      : null
+                  }
+                  onBeginImportConfirm={onBeginImportConfirm}
+                  onDismissImport={onDismissImport}
+                  onApplied={onAuditUpdated}
+                />
+              )}
+            </div>
+          )}
         </section>
 
         {/* Optional client-specific extensions (flavor-gated portals & Claude Code statusLine) */}
@@ -465,6 +562,27 @@ export function LocalizationPage({
           codexSidebarTitleRef={codexSidebarTitle}
         />
       </div>
+
+      <RunningProcessDialog
+        prompt={actions.runningProcessPrompt}
+        onConfirm={actions.confirmCloseAndContinue}
+        onCancel={actions.dismissRunningProcessPrompt}
+      />
+
+      <UnverifiedVersionDialog
+        prompt={actions.unverifiedVersionPrompt}
+        detectedVersion={
+          actions.unverifiedVersionPrompt?.client === "claude"
+            ? (scan?.claude.appVersion ?? null)
+            : actions.unverifiedVersionPrompt?.client === "codex"
+              ? (scan?.codex.appVersion ?? null)
+              : actions.unverifiedVersionPrompt?.client === "antigravity"
+                ? (scan?.antigravity.appVersion ?? null)
+                : null
+        }
+        onConfirm={actions.confirmAcceptUnverifiedVersion}
+        onCancel={actions.dismissUnverifiedVersionPrompt}
+      />
     </div>
   );
 }

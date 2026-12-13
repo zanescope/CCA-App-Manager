@@ -53,7 +53,8 @@ fn read_appx_manifest_version(install_root: &Path) -> Option<String> {
         if ok {
             let val_start = pos + needle.len();
             let val_end = tag[val_start..].find('"')? + val_start;
-            return normalize_appx_identity_version(&tag[val_start..val_end]);
+            let version = tag[val_start..val_end].trim();
+            return (!version.is_empty()).then(|| version.to_string());
         }
         from = pos + 1;
     }
@@ -92,7 +93,10 @@ pub(crate) fn detect_local_app_version(
                 }
             }
         }
-        if let Some(ver) = read_appx_manifest_version(root) {
+        if let Some(ver) = read_appx_manifest_version(root)
+            .as_deref()
+            .and_then(normalize_appx_identity_version)
+        {
             return Some(ver);
         }
     }
@@ -138,6 +142,9 @@ pub struct AllAppsScanReport {
     pub os: String,
     pub arch: String,
     pub codex: CodexInstallation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_msix_package_version: Option<String>,
     pub claude: ClaudeInstallation,
     pub antigravity: AntigravityInstallation,
 }
@@ -411,6 +418,24 @@ fn scan_results(
     } else {
         None
     };
+    let codex_msix_package_version = originally_detected_msix_root
+        .as_deref()
+        .and_then(read_appx_manifest_version)
+        .or_else(|| {
+            // A preferred portable copy can mask the registered Store installation.
+            if codex.install_kind != "portable" {
+                return None;
+            }
+            coordinator
+                .signature_verifier_for("codex")
+                .discover_store_package_roots("OpenAI.Codex")
+                .iter()
+                .filter_map(|p| read_appx_manifest_version(p))
+                .max_by(|a, b| {
+                    crate::store_upgrade::compare_dotted_versions(a, b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
 
     let selected_custom = persisted_codex_targets
         .iter()
@@ -617,13 +642,17 @@ fn scan_results(
     claude.app_version = claude_version;
     antigravity.app_version = ag_version;
     codex.has_backup = false;
+    codex.localized = false;
     claude.has_backup = false;
+    claude.localized = false;
     antigravity.has_backup = false;
+    antigravity.localized = false;
     let mut report = AllAppsScanReport {
         scanned_at: Utc::now().to_rfc3339(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         codex,
+        codex_msix_package_version,
         claude,
         antigravity,
     };
@@ -632,20 +661,23 @@ fn scan_results(
         let probes = targets.each_ref().map(|target| {
             scope.spawn(move || {
                 let Some(target) = target else {
-                    return (false, Ok(false));
+                    return (
+                        false,
+                        Ok(electron_state::baseline::ScanBackupStatus::default()),
+                    );
                 };
                 let legacy = default_backup_path(&target.primary_asar).exists()
                     || target
                         .secondary_asar
                         .as_ref()
                         .is_some_and(|p| default_backup_path(p).exists());
-                let available = if target.primary_asar.is_file() {
+                let status = if target.primary_asar.is_file() {
                     let verifier = coordinator.signature_verifier_for(&target.app);
-                    coordinator.has_compatible_backup(target, verifier.as_ref())
+                    coordinator.scan_backup_status(target, verifier.as_ref())
                 } else {
-                    Ok(false)
+                    Ok(electron_state::baseline::ScanBackupStatus::default())
                 };
-                (legacy, available)
+                (legacy, status)
             })
         });
         probes.map(|probe| {
@@ -660,11 +692,20 @@ fn scan_results(
             })
         })
     });
-    for ((available, notes), (legacy, result)) in [
-        (&mut report.codex.has_backup, &mut report.codex.notes),
-        (&mut report.claude.has_backup, &mut report.claude.notes),
+    for ((available, localized, notes), (legacy, result)) in [
+        (
+            &mut report.codex.has_backup,
+            &mut report.codex.localized,
+            &mut report.codex.notes,
+        ),
+        (
+            &mut report.claude.has_backup,
+            &mut report.claude.localized,
+            &mut report.claude.notes,
+        ),
         (
             &mut report.antigravity.has_backup,
+            &mut report.antigravity.localized,
             &mut report.antigravity.notes,
         ),
     ]
@@ -672,7 +713,10 @@ fn scan_results(
     .zip(results)
     {
         match result {
-            Ok(ok) => *available = ok,
+            Ok(status) => {
+                *available = status.has_backup;
+                *localized = status.is_patched;
+            }
             Err(err) => notes.push(format!("版本绑定备份校验失败：{err}")),
         }
         if legacy && !*available {
@@ -757,6 +801,10 @@ mod tests {
             r#"<Package><Identity Name="OpenAI.Codex" Version="26.1201.5006.0" /></Package>"#,
         )
         .unwrap();
+        assert_eq!(
+            read_appx_manifest_version(&msix_root).as_deref(),
+            Some("26.1201.5006.0")
+        );
         let mut builder = asar_core::fixture::AsarFixtureBuilder::new();
         builder.with_package_version("openai-codex-electron", "26.1201.41126");
         builder.write_to_disk(&asar_path).unwrap();

@@ -2,7 +2,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -43,6 +43,146 @@ impl Default for ExtractLimits {
 pub struct ExtractedArchiveSummary {
     pub extracted_files: usize,
     pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MsixManifestIdentity {
+    pub name: String,
+    pub version: String,
+    pub publisher: Option<String>,
+    pub has_blockmap: bool,
+    pub has_signature: bool,
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let needle = attr_name.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() + 2 < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<')
+        {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = bytes[j];
+                    let start = j + 1;
+                    if let Some(rel_end) = bytes[start..].iter().position(|&b| b == quote) {
+                        let value = tag[start..start + rel_end].trim();
+                        if !value.is_empty() {
+                            return Some(value.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_appx_manifest_identity(xml: &str) -> Result<(String, String, Option<String>)> {
+    let start = xml
+        .find("<Identity")
+        .ok_or_else(|| invalid("AppxManifest.xml 缺少 <Identity> 节点"))?;
+    let end = xml[start..]
+        .find('>')
+        .map(|rel| start + rel)
+        .ok_or_else(|| invalid("AppxManifest.xml <Identity> 节点格式无效"))?;
+    let tag = &xml[start..=end];
+    let name = extract_xml_attr(tag, "Name")
+        .ok_or_else(|| invalid("AppxManifest.xml <Identity> 缺少 Name 属性"))?;
+    let version = extract_xml_attr(tag, "Version")
+        .ok_or_else(|| invalid("AppxManifest.xml <Identity> 缺少 Version 属性"))?;
+    let publisher = extract_xml_attr(tag, "Publisher");
+    Ok((name, version, publisher))
+}
+
+/// Inspect a local `.msix` archive read-only (without unpacking its payload) and extract its
+/// `<Identity Name/Version/Publisher>` from `AppxManifest.xml` along with signature/blockmap presence.
+pub fn inspect_msix_manifest_identity(archive_path: &Path) -> Result<MsixManifestIdentity> {
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+    if fs_guard::is_symlink_or_reparse(archive_path)? {
+        return Err(InstallerError::UnsafePath(format!(
+            "拒绝读取符号链接 MSIX 归档: {}",
+            archive_path.display()
+        )));
+    }
+    let file = File::open(archive_path)?;
+    let len = file.metadata()?.len();
+    let mut directory_buffer = vec![0u8; rawzip::MAX_CENTRAL_DIRECTORY_RECORD_SIZE];
+    let (archive, directory_end) = open_archive(FileReader::from(file), len, &mut directory_buffer)?;
+    let mut local_buffer = vec![0u8; 2 * u16::MAX as usize];
+    let mut entries = archive.entries(&mut directory_buffer);
+    let mut count = 0u64;
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut has_blockmap = false;
+    let mut has_signature = false;
+
+    while entries.next_offset() < directory_end {
+        let Some(header) = entries.next_entry().map_err(invalid)? else {
+            break;
+        };
+        count += 1;
+        if count > DEFAULT_MAX_EXTRACT_FILES as u64 || count > archive.entries_hint() {
+            return Err(invalid("MSIX 条目计数无效或超过安全上限"));
+        }
+        let Ok(name) = std::str::from_utf8(header.file_path().as_bytes()) else {
+            continue;
+        };
+        if name.contains(['/', '\\']) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("AppxBlockMap.xml") {
+            has_blockmap = true;
+        } else if name.eq_ignore_ascii_case("AppxSignature.p7x") {
+            has_signature = true;
+        } else if name.eq_ignore_ascii_case("AppxManifest.xml") {
+            if header.uncompressed_size_hint() > MAX_MANIFEST_BYTES {
+                return Err(invalid("AppxManifest.xml 体积超过安全上限"));
+            }
+            if header.flags().is_encrypted()
+                || header.flags().is_masked()
+                || header.flags().has_strong_encryption()
+            {
+                return Err(invalid("AppxManifest.xml 已加密，无法校验"));
+            }
+            let entry = archive.get_entry(header.wayfinder()).map_err(invalid)?;
+            if entry.compressed_data_range().1 > archive.directory_offset() {
+                return Err(invalid("AppxManifest.xml 条目超出归档边界"));
+            }
+            let local = entry.local_header(&mut local_buffer).map_err(invalid)?;
+            if local.flags() != header.flags()
+                || local.compression_method() != header.compression_method()
+                || local.file_path().as_bytes() != header.file_path().as_bytes()
+            {
+                return Err(invalid("AppxManifest.xml 本地头与中央目录不一致"));
+            }
+            let mut out = Vec::with_capacity(header.uncompressed_size_hint() as usize);
+            stream_entry(entry.reader(), &header, &mut out)?;
+            manifest_bytes = Some(out);
+        }
+    }
+
+    let raw_manifest = manifest_bytes
+        .ok_or_else(|| invalid("安装包不是有效的 MSIX（缺少根目录 AppxManifest.xml）"))?;
+    let xml = String::from_utf8(raw_manifest)
+        .map_err(|_| invalid("AppxManifest.xml 不是有效的 UTF-8 文本"))?;
+    let (name, version, publisher) = parse_appx_manifest_identity(&xml)?;
+    Ok(MsixManifestIdentity {
+        name,
+        version,
+        publisher,
+        has_blockmap,
+        has_signature,
+    })
 }
 
 fn invalid(message: impl std::fmt::Display) -> InstallerError {
@@ -129,6 +269,143 @@ fn open_archive<R: ReaderAt>(
         .filter(|end| *end <= bound)
         .ok_or_else(|| invalid("ZIP 中央目录超出文件边界"))?;
     Ok((archive, directory_end))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decode a single OPC/MSIX ZIP path segment (ISO/IEC 29500-2 Annex A.3).
+/// Rejects malformed `%` escapes, encoded path separators (`%2F`/`%5C`), NUL (`%00`), drive colon
+/// (`%3A`), ASCII control characters, invalid UTF-8, and encoded `.` / `..` traversal segments.
+fn decode_opc_segment(seg: &str) -> Result<String> {
+    if !seg.contains('%') {
+        return Ok(seg.to_string());
+    }
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
+                return Err(InstallerError::UnsafePath(format!(
+                    "OPC/MSIX 条目包含截断的百分号编码: {seg}"
+                )));
+            };
+            let (Some(hi), Some(lo)) = (hex_nibble(h1), hex_nibble(h2)) else {
+                return Err(InstallerError::UnsafePath(format!(
+                    "OPC/MSIX 条目包含非法百分号编码: {seg}"
+                )));
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == 0
+                || decoded == b'/'
+                || decoded == b'\\'
+                || decoded == b':'
+                || decoded < 0x20
+                || decoded == 0x7F
+            {
+                return Err(InstallerError::UnsafePath(format!(
+                    "OPC/MSIX 条目解码后包含禁止字符（0x{decoded:02x}）: {seg}"
+                )));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).map_err(|_| {
+        InstallerError::UnsafePath(format!("OPC/MSIX 条目解码后不是有效 UTF-8: {seg}"))
+    })?;
+    if decoded == "." || decoded == ".." {
+        return Err(InstallerError::UnsafePath(format!(
+            "检测到经百分号编码的路径遍历段: {seg}"
+        )));
+    }
+    Ok(decoded)
+}
+
+/// Decode OPC/MSIX percent-encoded ZIP entry names (e.g. `%40worklouder` -> `@worklouder`,
+/// `%24foo` -> `$foo`) segment-by-segment BEFORE path sanitization.
+fn decode_opc_zip_path(raw_name: &str) -> Result<String> {
+    if raw_name.is_empty() || raw_name.contains('\0') {
+        return Err(InstallerError::UnsafePath("ZIP 条目路径非法".into()));
+    }
+    if raw_name.starts_with('/') || raw_name.starts_with('\\') {
+        return Err(InstallerError::UnsafePath(format!(
+            "拒绝包含绝对路径的 ZIP 条目: {raw_name}"
+        )));
+    }
+    let normalized = raw_name.replace('\\', "/");
+    let trailing_slash = normalized.ends_with('/');
+    let mut decoded_segments = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        decoded_segments.push(decode_opc_segment(seg)?);
+    }
+    let mut joined = decoded_segments.join("/");
+    if trailing_slash && !joined.is_empty() {
+        joined.push('/');
+    }
+    Ok(joined)
+}
+
+fn normalized_collision_key(rel: &Path) -> String {
+    let posix = rel.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        posix.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        posix
+    }
+}
+
+/// Pre-scan the central directory to detect OPC/MSIX packages (containing BOTH root-level
+/// `[Content_Types].xml` and `AppxManifest.xml`) so ordinary plain ZIPs NEVER percent-decode
+/// literal `%XX` filenames.
+fn detect_opc_msix_archive<R: ReaderAt>(
+    archive: &ZipArchive<R>,
+    directory_end: u64,
+    limits: ExtractLimits,
+    directory_buffer: &mut [u8],
+) -> Result<bool> {
+    let mut has_content_types = false;
+    let mut has_appx_manifest = false;
+    let mut entries = archive.entries(directory_buffer);
+    let mut count = 0u64;
+    while entries.next_offset() < directory_end {
+        let Some(header) = entries.next_entry().map_err(invalid)? else {
+            break;
+        };
+        count += 1;
+        if count > limits.max_files as u64 || count > archive.entries_hint() {
+            return Err(invalid("ZIP 条目计数无效或超过安全上限"));
+        }
+        if let Ok(name) = std::str::from_utf8(header.file_path().as_bytes()) {
+            if !name.contains(['/', '\\']) {
+                if name.eq_ignore_ascii_case("[Content_Types].xml") {
+                    has_content_types = true;
+                } else if name.eq_ignore_ascii_case("AppxManifest.xml") {
+                    has_appx_manifest = true;
+                }
+            }
+        }
+        if has_content_types && has_appx_manifest {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn sanitize_zip_relative_path(raw_name: &str) -> Result<PathBuf> {
@@ -234,10 +511,16 @@ fn extract_zip<R: ReaderAt>(
     if archive.entries_hint() > limits.max_files as u64 {
         return Err(invalid("ZIP 条目数超过安全上限"));
     }
+    let is_opc_msix = detect_opc_msix_archive(&archive, directory_end, limits, &mut directory_buffer)?;
     reject_symlink_chain_within(dest, dest)?;
     create_synced_directories(dest)?;
+    // Canonicalize `dest` so Windows receives a `\\?\` verbatim path, avoiding legacy MAX_PATH
+    // (260-char) failures on deep MSIX `app.asar.unpacked/node_modules/...` staging paths.
+    let dest = fs::canonicalize(dest)?;
     let mut entries = archive.entries(&mut directory_buffer);
     let mut local_buffer = vec![0; 2 * u16::MAX as usize];
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
     let mut count = 0u64;
     let mut summary = ExtractedArchiveSummary {
         extracted_files: 0,
@@ -260,13 +543,18 @@ fn extract_zip<R: ReaderAt>(
         }
         let name = std::str::from_utf8(header.file_path().as_bytes())
             .map_err(|_| invalid("ZIP 文件名不是有效 UTF-8"))?;
-        let rel = sanitize_zip_relative_path(name)?;
+        let dir = name.ends_with(['/', '\\']);
+        let effective_name = if is_opc_msix {
+            std::borrow::Cow::Owned(decode_opc_zip_path(name)?)
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+        let rel = sanitize_zip_relative_path(&effective_name)?;
         if header.mode().is_symlink() {
             return Err(InstallerError::UnsafePath(format!(
                 "拒绝解压符号链接: {name}"
             )));
         }
-        let dir = name.ends_with(['/', '\\']);
         if header.uncompressed_size_hint() > limits.max_total_bytes - summary.total_bytes
             || (dir && header.uncompressed_size_hint() != 0)
         {
@@ -292,14 +580,36 @@ fn extract_zip<R: ReaderAt>(
         }
         let input = entry.reader();
         let path = dest.join(&rel);
-        reject_symlink_chain_within(dest, &path)?;
+        reject_symlink_chain_within(&dest, &path)?;
         if dir || rel.as_os_str().is_empty() {
+            if !rel.as_os_str().is_empty() {
+                let key = normalized_collision_key(&rel);
+                if seen_files.contains(&key) {
+                    return Err(invalid(format!("ZIP 目录条目与已解压文件冲突: {name}")));
+                }
+                seen_dirs.insert(key);
+            }
             if header.uncompressed_size_hint() != 0 {
                 return Err(invalid("ZIP 目录不可含文件正文"));
             }
             stream_entry(input, &header, io::sink())?;
             create_synced_directories(&path)?;
         } else {
+            let key = normalized_collision_key(&rel);
+            if seen_dirs.contains(&key) || !seen_files.insert(key) {
+                return Err(invalid(format!(
+                    "ZIP 条目解压路径存在重复或编码/大小写碰撞: {name}"
+                )));
+            }
+            let mut ancestor = rel.parent();
+            while let Some(dir_rel) = ancestor.filter(|p| !p.as_os_str().is_empty()) {
+                let dir_key = normalized_collision_key(dir_rel);
+                if seen_files.contains(&dir_key) {
+                    return Err(invalid(format!("ZIP 父目录与已解压文件冲突: {name}")));
+                }
+                seen_dirs.insert(dir_key);
+                ancestor = dir_rel.parent();
+            }
             let parent = path.parent().ok_or_else(|| invalid("ZIP 文件缺少父目录"))?;
             create_synced_directories(parent)?;
             let (mut file, temp) = PendingEntry::create(parent, &path)?;
@@ -596,5 +906,187 @@ mod tests {
         assert!(zip.read.get() < 256 * 1024, "{} bytes read", zip.read.get());
         assert_eq!(fs::read(dest.join("readme")).unwrap(), b"streamed");
         fs::remove_dir_all(dest).unwrap();
+    }
+
+    #[test]
+    fn opc_msix_archive_decodes_percent_encoded_entries_and_plain_zip_stays_literal() {
+        let mut msix_files = BTreeMap::new();
+        msix_files.insert("[Content_Types].xml".into(), b"<Types/>".to_vec());
+        msix_files.insert("AppxManifest.xml".into(), b"<Package/>".to_vec());
+        msix_files.insert(
+            "app/resources/app.asar.unpacked/node_modules/%40worklouder/device-kit-oai/node_modules/%40serialport/bindings-cpp/build/Release/bindings.node".into(),
+            b"MZ-native-addon".to_vec(),
+        );
+        msix_files.insert(
+            "app/resources/%24special/%E4%B8%AD%E6%96%87.txt".into(),
+            b"utf8-ok".to_vec(),
+        );
+        let msix_bytes = build_zip_from_files(&msix_files).unwrap();
+        let dest = std::env::temp_dir().join(format!(
+            "cca-opc-decode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let summary =
+            extract_zip_bytes_safely(&msix_bytes, &dest, ExtractLimits::default()).unwrap();
+        assert_eq!(summary.extracted_files, 4);
+        assert_eq!(
+            fs::read(dest.join(
+                "app/resources/app.asar.unpacked/node_modules/@worklouder/device-kit-oai/node_modules/@serialport/bindings-cpp/build/Release/bindings.node"
+            ))
+            .unwrap(),
+            b"MZ-native-addon"
+        );
+        assert_eq!(
+            fs::read(dest.join("app/resources/$special/中文.txt")).unwrap(),
+            b"utf8-ok"
+        );
+        assert!(!dest
+            .join("app/resources/app.asar.unpacked/node_modules/%40worklouder")
+            .exists());
+        fs::remove_dir_all(&dest).unwrap();
+
+        // Plain ZIP without OPC markers must preserve literal `%40` names unchanged.
+        let mut plain_files = BTreeMap::new();
+        plain_files.insert("dir/%40literal/file.txt".into(), b"plain".to_vec());
+        let plain_bytes = build_zip_from_files(&plain_files).unwrap();
+        let plain_dest = std::env::temp_dir().join(format!(
+            "cca-plain-pct-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        extract_zip_bytes_safely(&plain_bytes, &plain_dest, ExtractLimits::default()).unwrap();
+        assert_eq!(
+            fs::read(plain_dest.join("dir/%40literal/file.txt")).unwrap(),
+            b"plain"
+        );
+        fs::remove_dir_all(&plain_dest).unwrap();
+    }
+
+    #[test]
+    fn opc_msix_archive_rejects_encoded_traversal_separators_nul_and_collisions() {
+        let bad_entries = [
+            "%2e%2e/escape.txt",
+            "app/%2e/same.txt",
+            "app/sub%2fevil.txt",
+            "app/sub%5cevil.txt",
+            "app/bad%00name.txt",
+            "app/C%3a/evil.txt",
+            "app/ctrl%0a.txt",
+            "app/truncated%2",
+            "app/invalid%ZZ.txt",
+            "app/nonutf8%FF.txt",
+        ];
+        for bad in bad_entries {
+            let mut files = BTreeMap::new();
+            files.insert("[Content_Types].xml".into(), b"<Types/>".to_vec());
+            files.insert("AppxManifest.xml".into(), b"<Package/>".to_vec());
+            files.insert(bad.into(), b"x".to_vec());
+            let bytes = build_zip_from_files(&files).unwrap();
+            let dest = std::env::temp_dir().join(format!(
+                "cca-opc-bad-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let err = extract_zip_bytes_safely(&bytes, &dest, ExtractLimits::default())
+                .expect_err(&format!("must reject dangerous OPC entry {bad}"));
+            assert!(
+                matches!(err, InstallerError::UnsafePath(_)),
+                "expected UnsafePath for {bad}, got {err:?}"
+            );
+            let _ = fs::remove_dir_all(&dest);
+        }
+
+        // Encoded collision (`@scope/a.txt` + `%40scope/a.txt`) must be rejected.
+        let mut colliding = BTreeMap::new();
+        colliding.insert("[Content_Types].xml".into(), b"<Types/>".to_vec());
+        colliding.insert("AppxManifest.xml".into(), b"<Package/>".to_vec());
+        colliding.insert("app/@scope/a.txt".into(), b"first".to_vec());
+        colliding.insert("app/%40scope/a.txt".into(), b"second".to_vec());
+        let bytes = build_zip_from_files(&colliding).unwrap();
+        let dest = std::env::temp_dir().join(format!(
+            "cca-opc-collide-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let err = extract_zip_bytes_safely(&bytes, &dest, ExtractLimits::default())
+            .expect_err("must reject decoded OPC path collision");
+        assert!(matches!(err, InstallerError::InvalidArchive(_)));
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn inspect_msix_manifest_identity_reads_identity_without_unpacking_payload() {
+        let mut files = BTreeMap::new();
+        files.insert("[Content_Types].xml".into(), b"<Types/>".to_vec());
+        files.insert(
+            "AppxManifest.xml".into(),
+            br#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Identity Name="OpenAI.Codex" ProcessorArchitecture="x64" Version="26.1209.2433.0" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" />
+</Package>"#
+                .to_vec(),
+        );
+        files.insert("AppxBlockMap.xml".into(), b"<BlockMap/>".to_vec());
+        files.insert("AppxSignature.p7x".into(), b"sig".to_vec());
+        // Incompressible payload larger than 65,557 bytes (FIXED EOCD + u16::MAX) exercises the full tail buffer.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let incompressible: Vec<u8> = (0..80 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xFF) as u8
+            })
+            .collect();
+        files.insert("app/resources/app.asar".into(), incompressible);
+        let bytes = build_zip_from_files(&files).unwrap();
+        assert!(bytes.len() > 65_557);
+        let msix_path = std::env::temp_dir().join(format!(
+            "cca-msix-inspect-{}-{}.msix",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&msix_path, &bytes).unwrap();
+
+        let id = inspect_msix_manifest_identity(&msix_path).expect("must parse MSIX identity");
+        assert_eq!(id.name, "OpenAI.Codex");
+        assert_eq!(id.version, "26.1209.2433.0");
+        assert_eq!(
+            id.publisher.as_deref(),
+            Some("CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B")
+        );
+        assert!(id.has_blockmap);
+        assert!(id.has_signature);
+
+        let _ = fs::remove_file(&msix_path);
+    }
+
+    #[test]
+    #[ignore = "Set CCA_LIVE_CODEX_MSIX to verify inspect_msix_manifest_identity against a real 700+ MiB MSIX"]
+    fn live_inspect_real_codex_msix_manifest_identity() {
+        let path = PathBuf::from(
+            std::env::var("CCA_LIVE_CODEX_MSIX").expect("CCA_LIVE_CODEX_MSIX must be set"),
+        );
+        let id = inspect_msix_manifest_identity(&path).expect("must inspect real MSIX");
+        assert_eq!(id.name, "OpenAI.Codex");
+        assert!(!id.version.is_empty());
+        assert!(id.has_blockmap);
+        assert!(id.has_signature);
     }
 }

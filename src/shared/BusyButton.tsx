@@ -65,6 +65,10 @@ export function BusyProvider({ children }: { children: ReactNode }) {
   return <BusyContext.Provider value={storeRef.current}>{children}</BusyContext.Provider>;
 }
 
+export function useOptionalBusyStore(): BusyStore | null {
+  return useContext(BusyContext);
+}
+
 type Props = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick"> & {
   busyKey: string;
   onAction: () => Promise<unknown>;

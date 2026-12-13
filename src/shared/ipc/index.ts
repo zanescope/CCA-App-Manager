@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AcceptUnverifiedVersionReport,
   AllAppsScanReport as WireScanReport,
   ActiveOperationSnapshot,
   AntigravityLocalizeResult,
@@ -10,6 +11,7 @@ import type {
   AsarSummary,
   AuditRecord,
   BrandTitleMode,
+  CachedCatalogArtifact,
   CancelOutcome,
   CatalogDownloadResult,
   ClaudeLocalizeResult,
@@ -19,18 +21,21 @@ import type {
   ClaudeStatusLineApplyResult,
   ClaudeStatusLineRemoveResult,
   ClearOverridePacksReport,
+  CloseAppProcessesReport,
   CodexArchiveInstallResult,
   CodexLocalizeResult,
   CodexNativeMcpInstallReport,
   CodexPortableCloneReport,
   CodexPortableLaunchSpec,
   CodexRestoreResult,
+  CodexStoreUpgradeResult,
   ConfigHealthReport,
   DeepCleanExecutionReport,
   DeepCleanPlan,
   DeepCleanSelection,
   FetchedCatalogManifest,
   IpcCommands,
+  LaunchDesktopAppReport,
   ManagedInstallRecord,
   ModelsCheckReport,
   OperationProgress,
@@ -177,6 +182,7 @@ export async function scanAllApps(
         exePath: null,
         appVersion: null,
         hasBackup: false,
+        localized: false,
         cliDetected: false,
         portableRecommended: false,
         notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
@@ -190,6 +196,7 @@ export async function scanAllApps(
         exePath: null,
         appVersion: null,
         hasBackup: false,
+        localized: false,
         cliDetected: false,
         settingsPath: null,
         hasStaleApiKeyHelper: false,
@@ -202,6 +209,7 @@ export async function scanAllApps(
         asarPath: null,
         appVersion: null,
         hasBackup: false,
+        localized: false,
         cacheDirsFound: 0,
         notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
       },
@@ -228,6 +236,13 @@ export async function createAsarBackup(app: string, asarPath: string): Promise<A
 
 export async function restoreAsarBackup(app: string, asarPath: string): Promise<AuditRecord> {
   return invokeCommand("restore_asar_backup", { app, asarPath });
+}
+
+export async function acceptUnverifiedVersion(
+  app: string,
+  asarPath: string,
+): Promise<AcceptUnverifiedVersionReport> {
+  return invokeCommand("accept_unverified_version", { app, asarPath });
 }
 
 export async function prepareCodexPortableCopy(
@@ -464,6 +479,16 @@ export async function localizeAntigravity(
   });
 }
 
+export async function closeAppProcesses(
+  app: string,
+  installRoot?: string | null,
+): Promise<CloseAppProcessesReport> {
+  return invokeCommand("close_app_processes", {
+    app,
+    installRoot: installRoot?.trim() ? installRoot.trim() : null,
+  });
+}
+
 export async function restoreAntigravityLocalization(
   asarPath: string,
   clearCaches = true,
@@ -567,6 +592,13 @@ export async function launchCodexPortable(
   return invokeCommand("launch_codex_portable", { installRoot });
 }
 
+export async function launchDesktopApp(
+  app: string,
+  installRoot: string,
+): Promise<LaunchDesktopAppReport> {
+  return invokeCommand("launch_desktop_app", { app, installRoot });
+}
+
 export async function fetchCatalogManifest(
   manifestUrl: string,
   options?: { expectedManifestSha256?: string | null; mirrorPrefix?: string | null },
@@ -600,6 +632,15 @@ export async function downloadAndStageCatalogArtifact(params: {
   });
 }
 
+export async function listCachedCatalogArtifacts(
+  codexStoreCandidateSha256?: string,
+): Promise<CachedCatalogArtifact[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invokeCommand("list_cached_catalog_artifacts", { codexStoreCandidateSha256 });
+}
+
 export async function revealDownloadedArtifact(
   fileName: string,
   expectedSha256: string,
@@ -616,6 +657,28 @@ export async function launchVerifiedInstaller(
     appId,
     fileName,
     expectedSha256,
+  });
+}
+
+export async function upgradeCodexMsixStore(params: {
+  archivePath?: string | null;
+  expectedSha256?: string | null;
+  catalogVersion?: string | null;
+  storeProductId?: string | null;
+  syncPortableIfPresent?: boolean | null;
+  autoRelocalize?: boolean | null;
+  acceptUnverifiedUpgrade?: boolean | null;
+  openStoreOnFallback?: boolean | null;
+}): Promise<CodexStoreUpgradeResult> {
+  return invokeCommand("upgrade_codex_msix_store", {
+    archivePath: params.archivePath ?? null,
+    expectedSha256: params.expectedSha256 ?? null,
+    catalogVersion: params.catalogVersion ?? null,
+    storeProductId: params.storeProductId ?? null,
+    syncPortableIfPresent: params.syncPortableIfPresent ?? true,
+    autoRelocalize: params.autoRelocalize ?? true,
+    acceptUnverifiedUpgrade: params.acceptUnverifiedUpgrade ?? false,
+    openStoreOnFallback: params.openStoreOnFallback ?? true,
   });
 }
 

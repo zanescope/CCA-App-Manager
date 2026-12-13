@@ -6,22 +6,37 @@ import { useVerification } from "../features/verification/useVerification";
 import { parseStatusBanner } from "../shared/errorCopy";
 import { listenQuitBlocked } from "../shared/ipc";
 
+export interface StatusNoticeOptions {
+  persist?: boolean;
+  level?: "error" | "warning" | "info";
+  scope?: string;
+}
+
 // Keep feature state mounted across tab changes, including unfinished verifier inputs.
 export function useWorkbench(privacyMode = false) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  type Notice = { source: string; message: string; level: "error" | "warning" | "info" };
+  type Notice = {
+    source: string;
+    message: string;
+    level: "error" | "warning" | "info";
+    persist?: boolean;
+  };
   const [notices, setNotices] = useState<Notice[]>([]);
   const statusOwnerRef = useRef<{ source: string; message: string } | null>(null);
   const statusGeneration = useRef(0);
   const getStatusGeneration = () => statusGeneration.current;
 
-  function publishStatus(source: string, message: string) {
+  function publishStatus(source: string, message: string, options?: StatusNoticeOptions) {
+    const effectiveSource = options?.scope ? `${source}:${options.scope}` : source;
     statusGeneration.current += 1;
-    statusOwnerRef.current = message ? { source, message } : null;
-    const level = parseStatusBanner(message).isError ? "error" : source === "quit-guard" ? "warning" : "info";
+    statusOwnerRef.current = message ? { source: effectiveSource, message } : null;
+    const level =
+      options?.level ??
+      (parseStatusBanner(message).isError ? "error" : source === "quit-guard" ? "warning" : "info");
+    const persist = Boolean(options?.persist);
     setNotices((previous) => {
-      const others = previous.filter((notice) => notice.source !== source);
-      return message ? [...others, { source, message, level }] : others;
+      const others = previous.filter((notice) => notice.source !== effectiveSource);
+      return message ? [...others, { source: effectiveSource, message, level, persist }] : others;
     });
     setStatusMessage(message);
   }
@@ -48,7 +63,7 @@ export function useWorkbench(privacyMode = false) {
   });
   const lifecycle = useLifecycle({
     getStatusGeneration,
-    onStatus: (msg) => publishStatus("lifecycle", msg),
+    onStatus: (msg, options) => publishStatus("lifecycle", msg, options),
     clearOwnedStatus: (expected) => clearOwnedStatus("lifecycle", expected),
     refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
   });
@@ -87,5 +102,14 @@ export function useWorkbench(privacyMode = false) {
 
   const priority = { error: 0, warning: 1, info: 2 };
   const notifications = [...notices].reverse().sort((a, b) => priority[a.level] - priority[b.level]);
-  return { statusMessage, notifications, dismissNotice: clearOwnedStatus, audit, lifecycle, localization, verification };
+  return {
+    statusMessage,
+    notifications,
+    publishNotice: publishStatus,
+    dismissNotice: clearOwnedStatus,
+    audit,
+    lifecycle,
+    localization,
+    verification,
+  };
 }

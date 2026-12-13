@@ -1,12 +1,22 @@
-import { useState } from "react";
-import { formatFailureBanner } from "../../shared/errorCopy";
+import { useCallback, useRef, useState } from "react";
+import { useOptionalBusyStore } from "../../shared/BusyButton";
+import {
+  extractRunningProcessNames,
+  formatFailureBanner,
+  isBackgroundOnlyProcessError,
+  isSignatureFailedError,
+  isUnverifiedVersionChangeError,
+  resolveFailure,
+} from "../../shared/errorCopy";
 import {
   AsarSummary,
   PackSummary,
+  acceptUnverifiedVersion,
   applyAntigravityInProcessPortal,
   applyClaudeCodeStatusline,
   applyClaudeInProcessPortal,
   clearOverrideI18nPacks,
+  closeAppProcesses,
   createAsarBackup,
   getActivePackSummaries,
   inspectAsarSummary,
@@ -14,6 +24,7 @@ import {
   type CodexAccountSidebarAction,
   type CodexAccountSidebarPreview,
   launchCodexPortable,
+  launchDesktopApp,
   localizeAntigravity,
   localizeClaude,
   localizeCodex,
@@ -30,6 +41,26 @@ import {
   restoreCodexLocalization,
   syncRemoteI18nPacks,
 } from "../../shared/ipc";
+import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
+import type { RunningProcessPrompt } from "./RunningProcessDialog";
+import type { UnverifiedVersionPrompt } from "./UnverifiedVersionDialog";
+
+interface InternalRunningProcessPrompt extends RunningProcessPrompt {
+  asarPath: string | null;
+  busyKey: string;
+  failurePrefix: string;
+  retry: () => Promise<void>;
+  onCancel?: () => Promise<void> | void;
+}
+
+interface InternalUnverifiedVersionPrompt extends UnverifiedVersionPrompt {
+  asarPath: string;
+  installRoot: string | null;
+  busyKey: string;
+  failurePrefix: string;
+  retry: () => Promise<void>;
+  onCancel?: () => Promise<void> | void;
+}
 
 interface LocalizationDependencies {
   onStatus: (message: string) => void;
@@ -42,8 +73,245 @@ export function useLocalization({
   refreshAll,
   refreshAuditLogs,
 }: LocalizationDependencies) {
+  const busyStore = useOptionalBusyStore();
   const [asarPreview, setAsarPreview] = useState<AsarSummary | null>(null);
   const [activePacks, setActivePacks] = useState<PackSummary[] | null>(null);
+  const [runningProcessPrompt, setRunningProcessPrompt] =
+    useState<InternalRunningProcessPrompt | null>(null);
+  const promptRef = useRef<InternalRunningProcessPrompt | null>(null);
+  const [unverifiedVersionPrompt, setUnverifiedVersionPrompt] =
+    useState<InternalUnverifiedVersionPrompt | null>(null);
+  const unverifiedPromptRef = useRef<InternalUnverifiedVersionPrompt | null>(null);
+
+  function setPrompt(next: InternalRunningProcessPrompt | null) {
+    promptRef.current = next;
+    setRunningProcessPrompt(next);
+  }
+
+  function setUnverifiedPrompt(next: InternalUnverifiedVersionPrompt | null) {
+    unverifiedPromptRef.current = next;
+    setUnverifiedVersionPrompt(next);
+  }
+
+  function maybePromptProcessClose(
+    err: unknown,
+    params: {
+      client: ClientKey;
+      asarPath?: string | null;
+      installRoot: string | null;
+      busyKey: string;
+      failurePrefix: string;
+      actionLabel?: string;
+      retry: () => Promise<void>;
+      onCancel?: () => Promise<void> | void;
+    },
+  ): boolean {
+    if (resolveFailure(err).code !== "process_running") {
+      return false;
+    }
+    setPrompt({
+      client: params.client,
+      clientName: CLIENT_DISPLAY_NAMES[params.client],
+      asarPath: params.asarPath ?? null,
+      installRoot: params.installRoot,
+      processes: extractRunningProcessNames(err),
+      backgroundOnly: isBackgroundOnlyProcessError(err),
+      mode: "continue",
+      actionLabel: params.actionLabel ?? "汉化",
+      closing: false,
+      busyKey: params.busyKey,
+      failurePrefix: params.failurePrefix,
+      retry: params.retry,
+      onCancel: params.onCancel,
+    });
+    return true;
+  }
+
+  function maybePromptUnverifiedVersion(
+    err: unknown,
+    params: {
+      client: ClientKey;
+      asarPath: string | null;
+      installRoot: string | null;
+      busyKey: string;
+      failurePrefix: string;
+      actionLabel?: string;
+      retry: () => Promise<void>;
+      onCancel?: () => Promise<void> | void;
+    },
+  ): boolean {
+    if (!params.asarPath || !isUnverifiedVersionChangeError(err)) {
+      return false;
+    }
+    setUnverifiedPrompt({
+      client: params.client,
+      clientName: CLIENT_DISPLAY_NAMES[params.client],
+      asarPath: params.asarPath,
+      installRoot: params.installRoot,
+      actionLabel: params.actionLabel ?? "汉化",
+      signatureFailed: isSignatureFailedError(err),
+      accepting: false,
+      busyKey: params.busyKey,
+      failurePrefix: params.failurePrefix,
+      retry: params.retry,
+      onCancel: params.onCancel,
+    });
+    return true;
+  }
+
+  function maybePromptActionRecovery(
+    err: unknown,
+    params: {
+      client: ClientKey;
+      asarPath?: string | null;
+      installRoot: string | null;
+      busyKey: string;
+      failurePrefix: string;
+      actionLabel?: string;
+      retry: () => Promise<void>;
+      onCancel?: () => Promise<void> | void;
+    },
+  ): boolean {
+    return (
+      maybePromptProcessClose(err, params) ||
+      maybePromptUnverifiedVersion(err, {
+        ...params,
+        asarPath: params.asarPath ?? null,
+      })
+    );
+  }
+
+  const dismissRunningProcessPrompt = useCallback(() => {
+    const current = promptRef.current;
+    if (!current || current.closing) return;
+    setPrompt(null);
+    void current.onCancel?.();
+  }, []);
+
+  const dismissUnverifiedVersionPrompt = useCallback(() => {
+    const current = unverifiedPromptRef.current;
+    if (!current || current.accepting) return;
+    setUnverifiedPrompt(null);
+    void current.onCancel?.();
+  }, []);
+
+  const confirmCloseAndContinue = useCallback(async () => {
+    const current = promptRef.current;
+    if (!current || current.closing) return;
+    setPrompt({ ...current, closing: true });
+    try {
+      await closeAppProcesses(current.client, current.installRoot);
+      if (refreshAuditLogs) {
+        void refreshAuditLogs();
+      }
+    } catch (closeErr) {
+      setPrompt(null);
+      setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr));
+      return;
+    }
+
+    setPrompt(null);
+    const runRetry = async () => {
+      try {
+        await current.retry();
+      } catch (retryErr) {
+        if (
+          current.asarPath &&
+          isUnverifiedVersionChangeError(retryErr)
+        ) {
+          setUnverifiedPrompt({
+            client: current.client,
+            clientName: current.clientName,
+            asarPath: current.asarPath,
+            installRoot: current.installRoot,
+            actionLabel: current.actionLabel ?? "汉化",
+            signatureFailed: isSignatureFailedError(retryErr),
+            accepting: false,
+            busyKey: current.busyKey,
+            failurePrefix: current.failurePrefix,
+            retry: current.retry,
+            onCancel: current.onCancel,
+          });
+          return;
+        }
+        setStatusMessage(formatFailureBanner(current.failurePrefix, retryErr));
+      }
+    };
+    if (busyStore) {
+      await busyStore.run(current.busyKey, runRetry);
+    } else {
+      await runRetry();
+    }
+  }, [busyStore, refreshAuditLogs, setStatusMessage]);
+
+  const confirmAcceptUnverifiedVersion = useCallback(async () => {
+    const current = unverifiedPromptRef.current;
+    if (!current || current.accepting) return;
+    setUnverifiedPrompt({ ...current, accepting: true });
+    try {
+      await acceptUnverifiedVersion(current.client, current.asarPath);
+      if (refreshAuditLogs) {
+        void refreshAuditLogs();
+      }
+    } catch (acceptErr) {
+      setUnverifiedPrompt(null);
+      if (resolveFailure(acceptErr).code === "process_running") {
+        setPrompt({
+          client: current.client,
+          clientName: current.clientName,
+          asarPath: current.asarPath,
+          installRoot: current.installRoot,
+          processes: extractRunningProcessNames(acceptErr),
+          backgroundOnly: isBackgroundOnlyProcessError(acceptErr),
+          mode: "continue",
+          actionLabel: current.actionLabel,
+          closing: false,
+          busyKey: current.busyKey,
+          failurePrefix: current.failurePrefix,
+          retry: async () => {
+            await acceptUnverifiedVersion(current.client, current.asarPath);
+            await current.retry();
+          },
+          onCancel: current.onCancel,
+        });
+        return;
+      }
+      setStatusMessage(formatFailureBanner(`接纳 ${current.clientName} 新版本失败`, acceptErr));
+      return;
+    }
+
+    setUnverifiedPrompt(null);
+    const runRetry = async () => {
+      try {
+        await current.retry();
+      } catch (retryErr) {
+        if (resolveFailure(retryErr).code === "process_running") {
+          setPrompt({
+            client: current.client,
+            clientName: current.clientName,
+            asarPath: current.asarPath,
+            installRoot: current.installRoot,
+            processes: extractRunningProcessNames(retryErr),
+            backgroundOnly: isBackgroundOnlyProcessError(retryErr),
+            mode: "continue",
+            actionLabel: current.actionLabel,
+            closing: false,
+            busyKey: current.busyKey,
+            failurePrefix: current.failurePrefix,
+            retry: current.retry,
+            onCancel: current.onCancel,
+          });
+          return;
+        }
+        setStatusMessage(formatFailureBanner(current.failurePrefix, retryErr));
+      }
+    };
+    if (busyStore) {
+      await busyStore.run(current.busyKey, runRetry);
+    } else {
+      await runRetry();
+    }
+  }, [busyStore, refreshAuditLogs, setStatusMessage]);
 
   async function handleInspectAsar(asarPath: string | null) {
     if (!asarPath) return;
@@ -56,20 +324,37 @@ export function useLocalization({
     }
   }
 
-  async function handleBackup(app: string, asarPath: string | null) {
+  async function handleBackup(app: string, asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
-    try {
+    const execute = async () => {
       await createAsarBackup(app, asarPath);
       setStatusMessage("原版备份已创建。");
       await refreshAll();
+    };
+    try {
+      await execute();
     } catch (err) {
+      if (
+        (app === "codex" || app === "claude" || app === "antigravity") &&
+        maybePromptActionRecovery(err, {
+          client: app,
+          asarPath,
+          installRoot: installRoot ?? null,
+          busyKey: `${app}:Backup`,
+          failurePrefix: "备份失败",
+          actionLabel: "备份",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("备份失败", err));
     }
   }
 
-  async function handleRestore(app: string, asarPath: string | null) {
+  async function handleRestore(app: string, asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
-    try {
+    const execute = async () => {
       if (app === "codex") {
         const res = await restoreCodexLocalization(asarPath);
         setStatusMessage(`Codex 已还原为原版界面（${res.localeDetail}）。`);
@@ -84,78 +369,201 @@ export function useLocalization({
         setStatusMessage(`已还原备份：${rec.note}`);
       }
       await refreshAll();
+    };
+    try {
+      await execute();
     } catch (err) {
+      if (
+        (app === "codex" || app === "claude" || app === "antigravity") &&
+        maybePromptProcessClose(err, {
+          client: app,
+          installRoot: installRoot ?? null,
+          busyKey: `${app}:Restore`,
+          failurePrefix: "还原失败",
+          actionLabel: "还原",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("还原失败", err));
     }
   }
 
-  async function handleLocalizeCodex(asarPath: string | null) {
+  async function handleLocalizeCodex(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
-    try {
+    const execute = async () => {
       const res = await localizeCodex(asarPath);
       setStatusMessage(`Codex 汉化完成（替换 ${res.menuStats.replacedCount} 处菜单文案）。`);
       await refreshAll();
+    };
+    try {
+      await execute();
     } catch (err) {
+      if (
+        maybePromptActionRecovery(err, {
+          client: "codex",
+          asarPath,
+          installRoot: installRoot ?? null,
+          busyKey: "codex:LocalizeCodex",
+          failurePrefix: "Codex 汉化失败",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("Codex 汉化失败", err));
     }
   }
 
   async function handleOneClickLocalizeMsixCodex(sourceRoot: string | null) {
     if (!sourceRoot) return;
-    try {
+    const executeFull = async () => {
       setStatusMessage("正在准备 Codex 汉化环境，请稍候…");
       const report = await prepareCodexPortableCopy(sourceRoot);
-      try {
+      const executeLocalizeOnly = async () => {
         await localizeCodex(report.asarPath);
         setStatusMessage(`Codex 汉化完成（v${report.appVersion}）。`);
+        await refreshAll(true);
+      };
+      try {
+        await executeLocalizeOnly();
       } catch (locErr) {
+        if (
+          maybePromptActionRecovery(locErr, {
+            client: "codex",
+            asarPath: report.asarPath,
+            installRoot: report.destRoot,
+            busyKey: "codex:CodexPortableClone",
+            failurePrefix: "环境已就绪，请重试一键汉化",
+            retry: executeLocalizeOnly,
+            onCancel: () => refreshAll(true),
+          })
+        ) {
+          return;
+        }
         setStatusMessage(formatFailureBanner("环境已就绪，请重试一键汉化", locErr));
+        await refreshAll(true);
       }
-      await refreshAll(true);
+    };
+    try {
+      await executeFull();
     } catch (err) {
+      if (
+        maybePromptProcessClose(err, {
+          client: "codex",
+          installRoot: sourceRoot,
+          busyKey: "codex:CodexPortableClone",
+          failurePrefix: "Codex 汉化失败",
+          retry: executeFull,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("Codex 汉化失败", err));
     }
   }
 
-  async function handleLocalizeClaude(asarPath: string | null) {
+  async function handleLocalizeClaude(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
-    try {
+    const execute = async () => {
       const res = await localizeClaude(asarPath);
       setStatusMessage(`Claude 汉化完成（替换 ${res.totalStats.replacedCount} 处文案）。`);
       await refreshAll();
+    };
+    try {
+      await execute();
     } catch (err) {
+      if (
+        maybePromptActionRecovery(err, {
+          client: "claude",
+          asarPath,
+          installRoot: installRoot ?? null,
+          busyKey: "claude:LocalizeClaude",
+          failurePrefix: "Claude 汉化失败",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("Claude 汉化失败", err));
     }
   }
 
   async function handleOneClickLocalizeMsixClaude(sourceRoot: string | null) {
     if (!sourceRoot) return;
-    try {
+    const executeFull = async () => {
       setStatusMessage("正在准备 Claude 汉化环境，请稍候…");
       const report = await prepareClaudePortableCopy(sourceRoot);
       const targetAsar = report.secondaryAsarPath ?? report.primaryAsarPath;
-      try {
+      const executeLocalizeOnly = async () => {
         const res = await localizeClaude(targetAsar);
         setStatusMessage(`Claude 汉化完成（v${report.appVersion}，替换 ${res.totalStats.replacedCount} 处文案）。`);
+        await refreshAll(true);
+      };
+      try {
+        await executeLocalizeOnly();
       } catch (locErr) {
+        if (
+          maybePromptActionRecovery(locErr, {
+            client: "claude",
+            asarPath: targetAsar,
+            installRoot: report.destRoot,
+            busyKey: "claude:ClaudePortableClone",
+            failurePrefix: "环境已就绪，请重试一键汉化",
+            retry: executeLocalizeOnly,
+            onCancel: () => refreshAll(true),
+          })
+        ) {
+          return;
+        }
         setStatusMessage(formatFailureBanner("环境已就绪，请重试一键汉化", locErr));
+        await refreshAll(true);
       }
-      await refreshAll(true);
+    };
+    try {
+      await executeFull();
     } catch (err) {
+      if (
+        maybePromptProcessClose(err, {
+          client: "claude",
+          installRoot: sourceRoot,
+          busyKey: "claude:ClaudePortableClone",
+          failurePrefix: "Claude 汉化失败",
+          retry: executeFull,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("Claude 汉化失败", err));
     }
   }
 
-  async function handleLocalizeAntigravity(asarPath: string | null) {
+  async function handleLocalizeAntigravity(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
-    try {
+    const execute = async () => {
       const res = await localizeAntigravity(asarPath, {
         brandTitleMode: "english",
         clearCaches: true,
       });
       setStatusMessage(`Antigravity 汉化完成（加载 ${res.entryCount} 条词库，清理 ${res.clearedCacheDirs.length} 处缓存）。`);
       await refreshAll();
+    };
+    try {
+      await execute();
     } catch (err) {
+      if (
+        maybePromptActionRecovery(err, {
+          client: "antigravity",
+          asarPath,
+          installRoot: installRoot ?? null,
+          busyKey: "antigravity:LocalizeAntigravity",
+          failurePrefix: "Antigravity 汉化失败",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("Antigravity 汉化失败", err));
     }
   }
@@ -170,6 +578,20 @@ export function useLocalization({
       }
     } catch (err) {
       setStatusMessage(formatFailureBanner("启动 Codex 失败", err));
+    }
+  }
+
+  async function handleLaunchApp(client: ClientKey, installRoot: string | null) {
+    if (!installRoot) return;
+    const name = CLIENT_DISPLAY_NAMES[client];
+    try {
+      await launchDesktopApp(client, installRoot);
+      setStatusMessage(`已打开 ${name}。`);
+      if (refreshAuditLogs) {
+        await refreshAuditLogs();
+      }
+    } catch (err) {
+      setStatusMessage(formatFailureBanner(`打开 ${name} 失败`, err));
     }
   }
 
@@ -216,9 +638,9 @@ export function useLocalization({
     }
   }
 
-  async function handleApplyClaudeInProcessPortal(asarPath: string | null) {
+  async function handleApplyClaudeInProcessPortal(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
-    try {
+    const execute = async () => {
       const res = await applyClaudeInProcessPortal(asarPath, true);
       setStatusMessage(
         res.alreadyUpToDate
@@ -226,14 +648,30 @@ export function useLocalization({
           : `已安装 Claude 桌面端进程内入口（更新 ${res.touchedEntries.length} 项）。`,
       );
       await refreshAll(true);
+    };
+    try {
+      await execute();
     } catch (err) {
+      if (
+        maybePromptActionRecovery(err, {
+          client: "claude",
+          asarPath,
+          installRoot: installRoot ?? null,
+          busyKey: "claude:InProcessPortal",
+          failurePrefix: "安装 Claude 进程内入口失败",
+          actionLabel: "安装应用内入口",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("安装 Claude 进程内入口失败", err));
     }
   }
 
-  async function handleRemoveClaudeInProcessPortal(asarPath: string | null) {
+  async function handleRemoveClaudeInProcessPortal(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
-    try {
+    const execute = async () => {
       const res = await removeClaudeInProcessPortal(asarPath);
       setStatusMessage(
         res.alreadyClean
@@ -243,14 +681,29 @@ export function useLocalization({
             : "已移除 Claude 进程内入口并还原原版文件。",
       );
       await refreshAll(true);
+    };
+    try {
+      await execute();
     } catch (err) {
+      if (
+        maybePromptProcessClose(err, {
+          client: "claude",
+          installRoot: installRoot ?? null,
+          busyKey: "claude:InProcessPortal",
+          failurePrefix: "移除 Claude 进程内入口失败",
+          actionLabel: "移除应用内入口",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("移除 Claude 进程内入口失败", err));
     }
   }
 
-  async function handleApplyAntigravityInProcessPortal(asarPath: string | null) {
+  async function handleApplyAntigravityInProcessPortal(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
-    try {
+    const execute = async () => {
       const res = await applyAntigravityInProcessPortal(asarPath, true);
       setStatusMessage(
         res.alreadyUpToDate
@@ -258,14 +711,30 @@ export function useLocalization({
           : `已安装 Antigravity 应用内底栏（更新 ${res.touchedEntries.length} 项）。`,
       );
       await refreshAll(true);
+    };
+    try {
+      await execute();
     } catch (err) {
+      if (
+        maybePromptActionRecovery(err, {
+          client: "antigravity",
+          asarPath,
+          installRoot: installRoot ?? null,
+          busyKey: "antigravity:InProcessPortal",
+          failurePrefix: "安装 Antigravity 应用内底栏失败",
+          actionLabel: "安装应用内底栏",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("安装 Antigravity 应用内底栏失败", err));
     }
   }
 
-  async function handleRemoveAntigravityInProcessPortal(asarPath: string | null) {
+  async function handleRemoveAntigravityInProcessPortal(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
-    try {
+    const execute = async () => {
       const res = await removeAntigravityInProcessPortal(asarPath);
       setStatusMessage(
         res.alreadyClean
@@ -275,7 +744,22 @@ export function useLocalization({
             : "已移除 Antigravity 应用内底栏并还原原版文件。",
       );
       await refreshAll(true);
+    };
+    try {
+      await execute();
     } catch (err) {
+      if (
+        maybePromptProcessClose(err, {
+          client: "antigravity",
+          installRoot: installRoot ?? null,
+          busyKey: "antigravity:InProcessPortal",
+          failurePrefix: "移除 Antigravity 应用内底栏失败",
+          actionLabel: "移除应用内底栏",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("移除 Antigravity 应用内底栏失败", err));
     }
   }
@@ -338,9 +822,39 @@ export function useLocalization({
     }
   }
 
+  const publicPrompt: RunningProcessPrompt | null = runningProcessPrompt
+    ? {
+        client: runningProcessPrompt.client,
+        clientName: runningProcessPrompt.clientName,
+        installRoot: runningProcessPrompt.installRoot,
+        processes: runningProcessPrompt.processes,
+        backgroundOnly: runningProcessPrompt.backgroundOnly,
+        mode: runningProcessPrompt.mode,
+        actionLabel: runningProcessPrompt.actionLabel,
+        closing: runningProcessPrompt.closing,
+      }
+    : null;
+
+  const publicUnverifiedPrompt: UnverifiedVersionPrompt | null = unverifiedVersionPrompt
+    ? {
+        client: unverifiedVersionPrompt.client,
+        clientName: unverifiedVersionPrompt.clientName,
+        actionLabel: unverifiedVersionPrompt.actionLabel,
+        signatureFailed: unverifiedVersionPrompt.signatureFailed,
+        accepting: unverifiedVersionPrompt.accepting,
+        detectedVersion: unverifiedVersionPrompt.detectedVersion,
+      }
+    : null;
+
   return {
     asarPreview,
     activePacks,
+    runningProcessPrompt: publicPrompt,
+    confirmCloseAndContinue,
+    dismissRunningProcessPrompt,
+    unverifiedVersionPrompt: publicUnverifiedPrompt,
+    confirmAcceptUnverifiedVersion,
+    dismissUnverifiedVersionPrompt,
     handleInspectAsar,
     handleBackup,
     handleRestore,
@@ -350,6 +864,7 @@ export function useLocalization({
     handleOneClickLocalizeMsixClaude,
     handleLocalizeAntigravity,
     handleLaunchCodexPortable,
+    handleLaunchApp,
     handlePreviewCodexAccountSidebar,
     handleApplyCodexAccountSidebar,
     handleApplyClaudeCodeStatusline,

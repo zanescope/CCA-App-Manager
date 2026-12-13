@@ -165,6 +165,104 @@ fn windows_authenticode_accepts_official_openai_opco_exe_and_blocks_wrong_produc
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn windows_authenticode_accepts_official_google_antigravity_exe_and_blocks_wrong_product() {
+    let pin = OfficialPublisherPin::google_antigravity_windows();
+    let google_exe = parse_authenticode_json(
+        r#"{
+          "status":"Valid",
+          "statusMessage":"Signature verified.",
+          "subject":"CN=Google LLC, O=Google LLC, L=Mountain View, S=California, C=US, SERIALNUMBER=3582691, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.2=Delaware, OID.1.3.6.1.4.1.311.60.2.1.3=US",
+          "issuer":"CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\", C=US",
+          "thumbprint":"ABCDEF123456"
+        }"#,
+    )
+    .unwrap();
+
+    let tmp = std::env::temp_dir().join(format!("cca_ag_sig_product_check_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let ag_dir = tmp.join("antigravity");
+    let other_google_dir = tmp.join("other_google");
+    std::fs::create_dir_all(ag_dir.join("resources")).unwrap();
+    std::fs::create_dir_all(other_google_dir.join("resources")).unwrap();
+
+    let mut ag_builder = asar_core::fixture::AsarFixtureBuilder::new();
+    ag_builder.add_text(
+        "package.json",
+        r#"{"name":"antigravity","productName":"Antigravity","version":"2.39.0"}"#,
+    );
+    ag_builder
+        .write_to_disk(&ag_dir.join("resources").join("app.asar"))
+        .unwrap();
+
+    let mut other_builder = asar_core::fixture::AsarFixtureBuilder::new();
+    other_builder.add_text(
+        "package.json",
+        r#"{"name":"other-google-electron-app","productName":"Other App","version":"1.0.0"}"#,
+    );
+    other_builder
+        .write_to_disk(&other_google_dir.join("resources").join("app.asar"))
+        .unwrap();
+
+    // 1. Official Google LLC + DigiCert G4 + Antigravity package metadata -> VerifiedOfficial
+    assert!(matches!(
+        evaluate_authenticode_report_with_root(&google_exe, &pin, Some(&ag_dir)),
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+
+    // 2. Same Google LLC signer, WRONG Electron product -> VerificationFailed
+    assert!(matches!(
+        evaluate_authenticode_report_with_root(&google_exe, &pin, Some(&other_google_dir)),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+
+    // 3. Rogue CA issuer -> VerificationFailed
+    let mut wrong_issuer = google_exe.clone();
+    wrong_issuer.issuer = "CN=SelfSigned CA, O=Untrusted, C=US".into();
+    assert!(matches!(
+        evaluate_authenticode_report_with_root(&wrong_issuer, &pin, Some(&ag_dir)),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+
+    // 4. Unsigned binary -> UnsignedOrUnverified
+    let unsigned = parse_authenticode_json(
+        r#"{"status":"NotSigned","statusMessage":"","subject":"","issuer":"","thumbprint":""}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate_authenticode_report_with_root(&unsigned, &pin, Some(&ag_dir)),
+        CodeSignatureStatus::UnsignedOrUnverified
+    );
+
+    // 5. macOS gate accepts com.google.antigravity and excludes Antigravity IDE
+    assert!(matches!(
+        evaluate_macos_codesign_gate(
+            true,
+            "",
+            Some("com.google.antigravity"),
+            Some("EQHXZ8M8AV"),
+            true,
+            "",
+            &pin
+        ),
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+    assert!(matches!(
+        evaluate_macos_codesign_gate(
+            true,
+            "",
+            Some("com.google.antigravity-ide"),
+            Some("EQHXZ8M8AV"),
+            true,
+            "",
+            &pin
+        ),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_authenticode_script_runs_under_constrained_language_mode() {

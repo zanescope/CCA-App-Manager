@@ -124,47 +124,191 @@ fn pack_rejects_ambiguous_keys_and_unsafe_anchor_paths() {
 }
 
 #[test]
-fn standalone_app_shape_requires_an_exact_anchor_and_uses_app_branding() {
-    let (archive, _) = AsarFixtureBuilder::new()
+fn standalone_app_prefers_exact_anchor_and_falls_back_structurally_with_app_branding() {
+    // 1. Realistic unanchored standalone App (e.g. older v2.30.0 or future v2.99.0) with helper
+    //    windows (`catcherPreload.js`, `wizardPreload.js`, dynamic `CAPTURE_PRELOAD_PATH`) and
+    //    `dist/main.js -> require('./utils') -> createWindow` referencing `dist/preload.js`.
+    let (realistic_unanchored, _) = AsarFixtureBuilder::new()
+        .add_text(
+            "package.json",
+            r#"{"name":"antigravity","productName":"Antigravity","version":"2.99.0","main":"dist/main.js"}"#,
+        )
+        .add_text(
+            "dist/main.js",
+            r#"
+            const utils_1 = require("./utils");
+            const wizard_1 = require("./ideInstall/wizard");
+            const capture_1 = require("./browserStream/captureWindow");
+            utils_1.createWindow();
+            "#,
+        )
+        .add_text(
+            "dist/utils.js",
+            r#"
+            const electron_1 = require("electron");
+            const path_1 = { default: require("path") };
+            function createWindow() {
+                const windowOptions = {
+                    webPreferences: {
+                        nodeIntegration: false,
+                        contextIsolation: true,
+                        preload: path_1.default.join(__dirname, 'preload.js'),
+                    },
+                };
+                const catcherWcv = new electron_1.WebContentsView({
+                    webPreferences: {
+                        preload: path_1.default.join(__dirname, 'catcherPreload.js'),
+                    },
+                });
+                return new electron_1.BrowserWindow(windowOptions);
+            }
+            exports.createWindow = createWindow;
+            "#,
+        )
+        .add_text(
+            "dist/ideInstall/wizard.js",
+            r#"
+            const { BrowserWindow } = require("electron");
+            const path = require("path");
+            exports.openWizard = () => new BrowserWindow({
+                webPreferences: { preload: path.join(__dirname, "wizardPreload.js") },
+            });
+            "#,
+        )
+        .add_text(
+            "dist/browserStream/captureWindow.js",
+            r#"
+            const { BrowserWindow } = require("electron");
+            exports.openCapture = () => new BrowserWindow({
+                webPreferences: { preload: exports.CAPTURE_PRELOAD_PATH },
+            });
+            "#,
+        )
+        .add_text("dist/preload.js", "// primary App window\n")
+        .add_text("dist/catcherPreload.js", "// helper catcher\n")
+        .add_text("dist/ideInstall/wizardPreload.js", "// helper wizard\n")
+        .add_text("dist/mcpAppViews.js", "// separate MCP views\n")
+        .add_text("dist/desktopHost/main.js", "// desktop host\n")
+        .build_bytes()
+        .unwrap();
+
+    let mode = BrandTitleMode::Translated;
+    let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+    let fallback_plan =
+        build_antigravity_asar_patch_plan(&realistic_unanchored, &pack, mode).unwrap();
+    assert_eq!(fallback_plan.preload_entry_path, "dist/preload.js");
+    assert_eq!(fallback_plan.spec.replacements.len(), 1);
+    let fallback_replacement = fallback_plan.spec.replacements["dist/preload.js"]
+        .read_bytes()
+        .unwrap();
+    let fallback_source = std::str::from_utf8(&fallback_replacement).unwrap();
+    assert!(fallback_source.contains(r#"const BRAND_ZH = "\u53cd\u91cd\u529b App";"#));
+
+    // 2. When an exact `(clientVersion, asarSha256)` anchor IS provided, it takes precedence
+    //    even for a non-standard preload entry path and pins `source_archive_sha256`.
+    let (anchored_archive, _) = AsarFixtureBuilder::new()
         .add_text(
             "package.json",
             r#"{"name":"antigravity","version":"2.37.0","main":"dist/main.js"}"#,
         )
         .add_text(
             "dist/main.js",
-            "new (require('electron').BrowserWindow)({webPreferences:{preload:require('path').join(__dirname,'preload.js')}})",
+            "new (require('electron').BrowserWindow)({webPreferences:{preload:chooseAtRuntime()}})",
         )
-        .add_text("dist/preload.js", "// primary App window")
+        .add_text("dist/customEntry.cjs", "// anchored primary App window")
         .add_text("dist/mcpAppViews.js", "// separate MCP views")
         .add_text("dist/desktopHost/main.js", "// desktop host")
         .build_bytes()
         .unwrap();
 
-    let mode = BrandTitleMode::Translated;
-    let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
     assert!(matches!(
-        build_antigravity_asar_patch_plan(&archive, &pack, mode),
+        build_antigravity_asar_patch_plan(&anchored_archive, &pack, mode),
         Err(AntigravityError::UnverifiedAppBuild)
     ));
 
     pack.preload_anchors = vec![PreloadAnchor {
         client_version: "2.37.0".into(),
-        asar_sha256: sha256_hex(&archive),
-        preload_entry_path: "dist/preload.js".into(),
+        asar_sha256: sha256_hex(&anchored_archive),
+        preload_entry_path: "dist/customEntry.cjs".into(),
     }];
-    let plan = build_antigravity_asar_patch_plan(&archive, &pack, mode).unwrap();
-    assert_eq!(plan.preload_entry_path, "dist/preload.js");
-    assert_eq!(plan.spec.replacements.len(), 1);
-    let replacement = plan.spec.replacements["dist/preload.js"]
-        .read_bytes()
-        .unwrap();
-    let source = std::str::from_utf8(&replacement).unwrap();
-    assert!(source.contains(r#"const BRAND_ZH = "\u53cd\u91cd\u529b App";"#));
+    let anchored_plan = build_antigravity_asar_patch_plan(&anchored_archive, &pack, mode).unwrap();
+    assert_eq!(anchored_plan.preload_entry_path, "dist/customEntry.cjs");
+    assert!(anchored_plan.spec.source_archive_sha256.is_some());
 
-    let mut changed = archive;
-    changed.extend_from_slice(b"other build");
+    let mut mutated_anchored = anchored_archive;
+    mutated_anchored.extend_from_slice(b"other build");
+    assert!(patch_asar_with_spec(mutated_anchored.clone(), &anchored_plan.spec).is_err());
     assert!(matches!(
-        build_antigravity_asar_patch_plan(&changed, &pack, mode),
+        build_antigravity_asar_patch_plan(&mutated_anchored, &pack, mode),
+        Err(AntigravityError::UnverifiedAppBuild)
+    ));
+
+    // 3. Structurally broken / ambiguous unanchored standalone builds MUST fail closed!
+    pack.preload_anchors.clear();
+
+    // 3a. Two distinct `*/preload.js` files both wired into main-process windows -> UnverifiedAppBuild
+    let (ambiguous_two_main, _) = AsarFixtureBuilder::new()
+        .add_text(
+            "package.json",
+            r#"{"name":"antigravity","version":"2.99.1","main":"dist/main.js"}"#,
+        )
+        .add_text(
+            "dist/main.js",
+            r#"
+            const { BrowserWindow } = require("electron");
+            const path = require("path");
+            new BrowserWindow({ webPreferences: { preload: path.join(__dirname, "preload.js") } });
+            new BrowserWindow({ webPreferences: { preload: path.join(__dirname, "../ui/preload.js") } });
+            "#,
+        )
+        .add_text("dist/preload.js", "// one")
+        .add_text("ui/preload.js", "// two")
+        .add_text("dist/mcpAppViews.js", "// mcp")
+        .add_text("dist/desktopHost/main.js", "// host")
+        .build_bytes()
+        .unwrap();
+    assert!(matches!(
+        build_antigravity_asar_patch_plan(&ambiguous_two_main, &pack, mode),
+        Err(AntigravityError::UnverifiedAppBuild)
+    ));
+
+    // 3b. `dist/preload.js` is unpacked -> NOT an embedded ASAR script -> UnverifiedAppBuild
+    let (unpacked_preload, _) = AsarFixtureBuilder::new()
+        .add_text(
+            "package.json",
+            r#"{"name":"antigravity","version":"2.99.2","main":"dist/main.js"}"#,
+        )
+        .add_text(
+            "dist/main.js",
+            "new (require('electron').BrowserWindow)({webPreferences:{preload:require('path').join(__dirname,'preload.js')}})",
+        )
+        .add_unpacked_file("dist/preload.js", b"// unpacked".to_vec())
+        .add_text("dist/mcpAppViews.js", "// mcp")
+        .add_text("dist/desktopHost/main.js", "// host")
+        .build_bytes()
+        .unwrap();
+    assert!(matches!(
+        build_antigravity_asar_patch_plan(&unpacked_preload, &pack, mode),
+        Err(AntigravityError::UnverifiedAppBuild)
+    ));
+
+    // 3c. Missing BrowserWindow/WebContentsView reference -> UnverifiedAppBuild
+    let (no_window_ctor, _) = AsarFixtureBuilder::new()
+        .add_text(
+            "package.json",
+            r#"{"name":"antigravity","version":"2.99.3","main":"dist/main.js"}"#,
+        )
+        .add_text(
+            "dist/main.js",
+            "const opts = { preload: require('path').join(__dirname, 'preload.js') };",
+        )
+        .add_text("dist/preload.js", "// never attached to a window")
+        .add_text("dist/mcpAppViews.js", "// mcp")
+        .add_text("dist/desktopHost/main.js", "// host")
+        .build_bytes()
+        .unwrap();
+    assert!(matches!(
+        build_antigravity_asar_patch_plan(&no_window_ctor, &pack, mode),
         Err(AntigravityError::UnverifiedAppBuild)
     ));
 }

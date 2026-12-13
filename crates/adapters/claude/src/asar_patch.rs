@@ -17,7 +17,7 @@ use i18n_pack::js_patch::{
     scan_over_budget_readonly_imports, visit_js_module_patches, ArchiveAnalysisLimits,
     ArchiveJsModule, JsPatchOptions, OverBudgetReadonlyScan,
 };
-use i18n_pack::{lint_pack, LocalizationPack, TargetApp};
+use i18n_pack::{lint_pack, LocalizationPack, PackLocale, TargetApp};
 
 use crate::{should_skip_js_replacement, ClaudeError, Result, STRUCTURAL_JS_LITERALS};
 
@@ -58,8 +58,233 @@ pub fn patch_claude_js_literals(
 
 const MAX_READONLY_NM_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OVER_BUDGET_SCAN_BYTES: usize = 32 * 1024 * 1024;
+const MAX_I18N_JSON_BYTES: usize = 16 * 1024 * 1024;
 const FULL_LOAD_NM_THRESHOLD: usize = 64;
 const MAX_DEMAND_NM_FILES: usize = 256;
+
+fn read_embedded_json_object(
+    parsed: &asar_core::ParsedAsar,
+    rel_path: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let entry = parsed.entry(rel_path)?;
+    if entry.unpacked
+        || entry.is_symlink
+        || entry.offset.is_none()
+        || entry.size > MAX_I18N_JSON_BYTES
+    {
+        return None;
+    }
+    let raw = parsed.read_entry_utf8(rel_path).ok()?;
+    match serde_json::from_str::<serde_json::Value>(&raw).ok()? {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+struct JsonCatalogTarget<'a> {
+    spec: &'a mut AsarPatchSpec,
+    stats: &'a mut JsLiteralPatchStats,
+    patched_entries: &'a mut Vec<String>,
+    diagnostics: &'a mut Vec<String>,
+    sink: &'a asar_core::ReplacementSink<'a>,
+}
+
+const CLAUDE_BASE_LANGUAGE_LIST: &str =
+    r#"["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID""#;
+
+fn claude_runtime_locale(locale: PackLocale) -> &'static str {
+    match locale {
+        PackLocale::ZhCn => "zh-Hans",
+        PackLocale::ZhTw => "zh-Hant",
+    }
+}
+
+/// Idempotently add `"zh-Hans"` or `"zh-Hant"` to Claude Desktop `ion-dist.asar` language
+/// allowlist arrays (`["en-US","de-DE","fr-FR","ko-KR","ja-JP",...]`) found in `assets/v1/*.js`
+/// and `index.html`. Returns `(replaced_count, already_localized_count, Option<updated_source>)`.
+fn patch_claude_language_whitelist(
+    source: &str,
+    runtime_locale: &str,
+) -> (usize, usize, Option<String>) {
+    if !source.contains(CLAUDE_BASE_LANGUAGE_LIST) {
+        return (0, 0, None);
+    }
+    let desired = format!(r#"{CLAUDE_BASE_LANGUAGE_LIST},"{runtime_locale}"]"#);
+    let mut out = String::with_capacity(source.len() + 32);
+    let mut cursor = 0usize;
+    let mut replaced = 0usize;
+    let mut already = 0usize;
+
+    while let Some(rel_pos) = source[cursor..].find(CLAUDE_BASE_LANGUAGE_LIST) {
+        let start = cursor + rel_pos;
+        let mut end = start + CLAUDE_BASE_LANGUAGE_LIST.len();
+        let rest = &source[end..];
+        let mut scan = 0usize;
+        let mut valid_tail = false;
+        loop {
+            let tail = &rest[scan..];
+            if tail.starts_with(']') {
+                end += scan + 1;
+                valid_tail = true;
+                break;
+            }
+            let mut matched_tag = None;
+            for tag in [
+                r#","zh-CN""#,
+                r#","zh-TW""#,
+                r#","zh-HK""#,
+                r#","zh-Hans""#,
+                r#","zh-Hant""#,
+            ] {
+                if tail.starts_with(tag) {
+                    matched_tag = Some(tag.len());
+                    break;
+                }
+            }
+            if let Some(len) = matched_tag {
+                scan += len;
+            } else {
+                break;
+            }
+        }
+        if !valid_tail {
+            out.push_str(&source[cursor..start + CLAUDE_BASE_LANGUAGE_LIST.len()]);
+            cursor = start + CLAUDE_BASE_LANGUAGE_LIST.len();
+            continue;
+        }
+        let matched = &source[start..end];
+        out.push_str(&source[cursor..start]);
+        if matched == desired {
+            out.push_str(matched);
+            already += 1;
+        } else {
+            out.push_str(&desired);
+            replaced += 1;
+        }
+        cursor = end;
+    }
+
+    if replaced == 0 {
+        return (0, already, None);
+    }
+    out.push_str(&source[cursor..]);
+    (replaced, already, Some(out))
+}
+
+struct JsonCatalogPatchArgs<'a> {
+    target_rel_path: &'a str,
+    sibling_locale_path: Option<&'a str>,
+    emit_locale_path: Option<&'a str>,
+    pack_json_catalog: &'a BTreeMap<String, String>,
+    full_dictionary: &'a BTreeMap<String, String>,
+    full_targets: &'a HashSet<&'a str>,
+}
+
+fn patch_json_i18n_catalog(
+    parsed: &asar_core::ParsedAsar,
+    args: &JsonCatalogPatchArgs<'_>,
+    target: &mut JsonCatalogTarget<'_>,
+) -> Result<()> {
+    let Some(mut catalog) = read_embedded_json_object(parsed, args.target_rel_path) else {
+        return Ok(());
+    };
+    let sibling = args
+        .sibling_locale_path
+        .and_then(|p| read_embedded_json_object(parsed, p));
+    let mut replaced = 0usize;
+    let mut already_localized = 0usize;
+
+    for (key, value) in &mut catalog {
+        let Some(current) = value.as_str() else {
+            continue;
+        };
+        if let Some(sibling_str) = sibling
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty() && i18n_pack::bundled_message_compatible(current, s))
+        {
+            if current == sibling_str {
+                already_localized += 1;
+            } else {
+                *value = serde_json::Value::String(sibling_str.to_owned());
+                replaced += 1;
+            }
+            continue;
+        }
+        if let Some(catalog_str) = args.pack_json_catalog.get(key).map(String::as_str) {
+            if catalog_str.trim().is_empty() || !i18n_pack::message_compatible(current, catalog_str)
+            {
+                target
+                    .diagnostics
+                    .push(format!("i18n-arguments:{}:{}", args.target_rel_path, key));
+                continue;
+            }
+            if current == catalog_str {
+                already_localized += 1;
+            } else {
+                *value = serde_json::Value::String(catalog_str.to_owned());
+                replaced += 1;
+            }
+            continue;
+        }
+        if let Some(mapped) = args
+            .full_dictionary
+            .get(current)
+            .filter(|s| i18n_pack::message_compatible(current, s))
+        {
+            if mapped != current {
+                *value = serde_json::Value::String(mapped.clone());
+                replaced += 1;
+            } else {
+                already_localized += 1;
+            }
+        } else if args.full_targets.contains(current) {
+            already_localized += 1;
+        }
+    }
+
+    target.stats.replaced_count += replaced;
+    target.stats.already_localized_count += already_localized;
+    let catalog_bytes = if replaced > 0 || args.emit_locale_path.is_some() {
+        Some(
+            serde_json::to_vec(&serde_json::Value::Object(catalog))
+                .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    if replaced > 0 {
+        if let Some(bytes) = catalog_bytes.clone() {
+            target.patched_entries.push(args.target_rel_path.to_owned());
+            target
+                .spec
+                .replace_output(args.target_rel_path.to_owned(), bytes, target.sink)?;
+        }
+    }
+    if let (Some(locale_path), Some(bytes)) = (args.emit_locale_path, catalog_bytes) {
+        if replaced > 0 || already_localized > 0 {
+            let existing_matches = parsed
+                .entry(locale_path)
+                .filter(|e| !e.unpacked && !e.is_symlink && e.offset.is_some())
+                .and_then(|_| parsed.read_entry_bytes(locale_path).ok())
+                .is_some_and(|existing| existing == bytes);
+            if !existing_matches {
+                target.patched_entries.push(locale_path.to_owned());
+                if parsed.entry(locale_path).is_some() {
+                    target
+                        .spec
+                        .replace_output(locale_path.to_owned(), bytes, target.sink)?;
+                } else {
+                    target
+                        .spec
+                        .insert_output(locale_path.to_owned(), bytes, target.sink)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 fn is_js_file_path(relative_path: &str) -> bool {
     let lower = relative_path.to_ascii_lowercase();
@@ -102,7 +327,10 @@ fn plan_combined_asars(
     parsed_primary: asar_core::ParsedAsar,
     parsed_secondary: Option<asar_core::ParsedAsar>,
     sink: &asar_core::ReplacementSink<'_>,
+    locale: PackLocale,
     dictionary: &BTreeMap<String, String>,
+    full_dictionary: &BTreeMap<String, String>,
+    pack_json_catalog: &BTreeMap<String, String>,
 ) -> Result<CombinedPatchPlan> {
     let dual = parsed_secondary.is_some();
 
@@ -499,17 +727,28 @@ fn plan_combined_asars(
     let mut secondary_stats = JsLiteralPatchStats::default();
     let mut patched_secondary = Vec::new();
 
+    let runtime_locale = claude_runtime_locale(locale);
     let conservative_export_protection = visit_js_module_patches(
         &modules,
         &package_jsons,
         dictionary,
         &options,
         &limits,
-        |idx, stats, updated| {
+        |idx, mut stats, updated| {
             if modules[idx].read_only {
                 return Ok::<(), ClaudeError>(());
             }
             let (is_sec, path) = &module_origins[idx];
+            let final_body = if *is_sec {
+                let current_src = updated.as_deref().unwrap_or(&modules[idx].source);
+                let (wl_rep, wl_already, wl_updated) =
+                    patch_claude_language_whitelist(current_src, runtime_locale);
+                stats.replaced_count += wl_rep;
+                stats.already_localized_count += wl_already;
+                wl_updated.or(updated)
+            } else {
+                updated
+            };
             let (spec, total, entries) = if *is_sec {
                 (
                     &mut secondary_spec,
@@ -520,13 +759,88 @@ fn plan_combined_asars(
                 (&mut primary_spec, &mut primary_stats, &mut patched_primary)
             };
             total.add_assign(&stats);
-            if let Some(body) = updated {
+            if let Some(body) = final_body {
                 entries.push(path.clone());
                 spec.replace_output(path.clone(), body.into_bytes(), sink)?;
             }
             Ok(())
         },
     )?;
+
+    let full_targets: HashSet<&str> = full_dictionary.values().map(String::as_str).collect();
+    let official_primary_sibling = format!("resources/i18n/{runtime_locale}.json");
+    let mut primary_json_target = JsonCatalogTarget {
+        spec: &mut primary_spec,
+        stats: &mut primary_stats,
+        patched_entries: &mut patched_primary,
+        diagnostics: &mut limits.degraded_reasons,
+        sink,
+    };
+    patch_json_i18n_catalog(
+        &parsed_primary,
+        &JsonCatalogPatchArgs {
+            target_rel_path: "resources/i18n/en-US.json",
+            sibling_locale_path: Some(&official_primary_sibling),
+            emit_locale_path: None,
+            pack_json_catalog,
+            full_dictionary,
+            full_targets: &full_targets,
+        },
+        &mut primary_json_target,
+    )?;
+    if let Some(ref parsed_sec) = parsed_secondary {
+        if let Some(entry) = parsed_sec.entry("index.html") {
+            if !entry.unpacked && !entry.is_symlink && entry.offset.is_some() {
+                if let Ok(index_html) = parsed_sec.read_entry_utf8("index.html") {
+                    let (wl_rep, wl_already, wl_updated) =
+                        patch_claude_language_whitelist(&index_html, runtime_locale);
+                    secondary_stats.replaced_count += wl_rep;
+                    secondary_stats.already_localized_count += wl_already;
+                    if let Some(body) = wl_updated {
+                        patched_secondary.push("index.html".to_owned());
+                        secondary_spec.replace_output(
+                            "index.html".to_owned(),
+                            body.into_bytes(),
+                            sink,
+                        )?;
+                    }
+                }
+            }
+        }
+        let mut secondary_json_target = JsonCatalogTarget {
+            spec: &mut secondary_spec,
+            stats: &mut secondary_stats,
+            patched_entries: &mut patched_secondary,
+            diagnostics: &mut limits.degraded_reasons,
+            sink,
+        };
+        let ion_locale_path = format!("i18n/{runtime_locale}.json");
+        patch_json_i18n_catalog(
+            parsed_sec,
+            &JsonCatalogPatchArgs {
+                target_rel_path: "i18n/en-US.json",
+                sibling_locale_path: None,
+                emit_locale_path: Some(&ion_locale_path),
+                pack_json_catalog,
+                full_dictionary,
+                full_targets: &full_targets,
+            },
+            &mut secondary_json_target,
+        )?;
+        let ion_dynamic_locale_path = format!("i18n/dynamic/{runtime_locale}.json");
+        patch_json_i18n_catalog(
+            parsed_sec,
+            &JsonCatalogPatchArgs {
+                target_rel_path: "i18n/dynamic/en-US.json",
+                sibling_locale_path: None,
+                emit_locale_path: Some(&ion_dynamic_locale_path),
+                pack_json_catalog,
+                full_dictionary,
+                full_targets: &full_targets,
+            },
+            &mut secondary_json_target,
+        )?;
+    }
 
     let secondary_out = if dual {
         Some((secondary_spec, secondary_stats, patched_secondary))
@@ -604,12 +918,40 @@ fn plan_claude(
     }
 
     let mut dictionary = BTreeMap::new();
+    let mut full_dictionary = BTreeMap::new();
     for entry in &pack.entries {
+        full_dictionary.insert(entry.source.clone(), entry.target.clone());
         if entry.static_js {
             dictionary.insert(entry.source.clone(), entry.target.clone());
         }
     }
 
+    // The standalone planner can receive already translated, unkeyed labels.
+    // Only reverse a built-in translation when all matching sources agree.
+    let opposite = match pack.locale {
+        PackLocale::ZhCn => PackLocale::ZhTw,
+        PackLocale::ZhTw => PackLocale::ZhCn,
+    };
+    if let Ok(previous) = i18n_pack::builtin_pack(TargetApp::Claude, opposite) {
+        let mut aliases = BTreeMap::<String, Option<String>>::new();
+        for old in previous.entries {
+            if let Some(value) = full_dictionary.get(&old.source) {
+                aliases
+                    .entry(old.target)
+                    .and_modify(|v| {
+                        if v.as_ref() != Some(value) {
+                            *v = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(value.clone()));
+            }
+        }
+        for (label, value) in aliases {
+            if let Some(value) = value {
+                full_dictionary.entry(label).or_insert(value);
+            }
+        }
+    }
     let (primary, secondary) = open()?;
     let (
         primary_spec,
@@ -618,7 +960,15 @@ fn plan_claude(
         secondary_out,
         analysis_degradations,
         conservative_export_protection,
-    ) = plan_combined_asars(primary, secondary, sink, &dictionary)?;
+    ) = plan_combined_asars(
+        primary,
+        secondary,
+        sink,
+        pack.locale,
+        &dictionary,
+        &full_dictionary,
+        &pack.json_catalog,
+    )?;
 
     let mut total_stats = primary_stats.clone();
     let (secondary_spec, secondary_stats, patched_secondary_entries) =
@@ -2412,5 +2762,212 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
                 serde_json::json!([17, true, "新建对话", "新建对话"]),
             );
         }
+    }
+
+    #[test]
+    fn merges_official_app_i18n_catalogs_and_patches_ion_json_idempotently() {
+        let mut primary = AsarFixtureBuilder::new();
+        primary
+            .with_package_version("@ant/desktop", "18.35363.2")
+            .add_text(
+                "resources/i18n/en-US.json",
+                r#"{"DQTgg21B7g":"Show App","7fdcqxofEs":"Exit","3KbALjoPbx":"Claude needs to fix file ownership so auto-updates can work correctly."}"#,
+            )
+            .add_text(
+                "resources/i18n/zh-Hans.json",
+                r#"{"DQTgg21B7g":"显示应用","7fdcqxofEs":"退出"}"#,
+            )
+            .add_text(
+                "resources/i18n/zh-Hant.json",
+                r#"{"DQTgg21B7g":"顯示應用程式","7fdcqxofEs":"結束"}"#,
+            );
+        let (primary_bytes, _) = primary.build_bytes().unwrap();
+
+        let mut secondary = AsarFixtureBuilder::new();
+        secondary
+            .add_text(
+                "assets/v1/main.js",
+                r#"const m = { defaultMessage: "Try again", label: "Settings" };"#,
+            )
+            .add_text(
+                "i18n/en-US.json",
+                r#"{"abc1234567":"Settings","def1234567":"Cancel","ghi1234567":"Try again"}"#,
+            );
+        let (secondary_bytes, _) = secondary.build_bytes().unwrap();
+
+        let zh_cn = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+        let plan1 =
+            build_claude_asar_patch_plan(&primary_bytes, Some(&secondary_bytes), &zh_cn).unwrap();
+        assert_eq!(plan1.primary_stats.replaced_count, 3);
+        assert_eq!(
+            plan1.patched_primary_entries,
+            vec!["resources/i18n/en-US.json"]
+        );
+        // JS replaces "Try again" (1), skips protected "Settings"; JSON replaces all 3 including protected "Settings"/"Cancel"!
+        assert_eq!(plan1.secondary_stats.as_ref().unwrap().replaced_count, 4);
+
+        let patched_primary =
+            asar_core::patch_asar_with_spec(primary_bytes, &plan1.primary_spec).unwrap();
+        let patched_secondary = asar_core::patch_asar_with_spec(
+            secondary_bytes,
+            plan1.secondary_spec.as_ref().unwrap(),
+        )
+        .unwrap();
+
+        let parsed_p = parse_asar_bytes(patched_primary.bytes.clone()).unwrap();
+        let en_after: serde_json::Value = serde_json::from_str(
+            &parsed_p
+                .read_entry_utf8("resources/i18n/en-US.json")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(en_after["DQTgg21B7g"], "显示应用");
+        assert_eq!(en_after["7fdcqxofEs"], "退出");
+        assert_eq!(
+            en_after["3KbALjoPbx"],
+            "Claude 需要修复文件所有权以确保自动更新正常工作。"
+        );
+
+        let parsed_s = parse_asar_bytes(patched_secondary.bytes.clone()).unwrap();
+        let js_after = parsed_s.read_entry_utf8("assets/v1/main.js").unwrap();
+        assert!(js_after.contains(r#"defaultMessage: "重试""#));
+        assert!(js_after.contains(r#"label: "Settings""#));
+        let ion_after: serde_json::Value =
+            serde_json::from_str(&parsed_s.read_entry_utf8("i18n/en-US.json").unwrap()).unwrap();
+        assert_eq!(ion_after["abc1234567"], "设置");
+        assert_eq!(ion_after["def1234567"], "取消");
+        assert_eq!(ion_after["ghi1234567"], "重试");
+
+        // Repeat with zh-CN is 100% zero-rewrite idempotent!
+        let plan2 = build_claude_asar_patch_plan(
+            &patched_primary.bytes,
+            Some(&patched_secondary.bytes),
+            &zh_cn,
+        )
+        .unwrap();
+        assert!(plan2.primary_spec.is_empty());
+        assert!(plan2.secondary_spec.as_ref().unwrap().is_empty());
+        assert_eq!(plan2.primary_stats.replaced_count, 0);
+        assert_eq!(plan2.primary_stats.already_localized_count, 3);
+        assert_eq!(plan2.secondary_stats.as_ref().unwrap().replaced_count, 0);
+        assert_eq!(
+            plan2
+                .secondary_stats
+                .as_ref()
+                .unwrap()
+                .already_localized_count,
+            4
+        );
+
+        // Switching to zh-TW cleanly merges official zh-Hant.json!
+        let zh_tw = builtin_pack(TargetApp::Claude, PackLocale::ZhTw).unwrap();
+        let plan_tw = build_claude_asar_patch_plan(
+            &patched_primary.bytes,
+            Some(&patched_secondary.bytes),
+            &zh_tw,
+        )
+        .unwrap();
+        let patched_tw =
+            asar_core::patch_asar_with_spec(patched_primary.bytes, &plan_tw.primary_spec).unwrap();
+        let parsed_tw = parse_asar_bytes(patched_tw.bytes).unwrap();
+        let en_tw: serde_json::Value = serde_json::from_str(
+            &parsed_tw
+                .read_entry_utf8("resources/i18n/en-US.json")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(en_tw["DQTgg21B7g"], "顯示應用程式");
+        assert_eq!(en_tw["7fdcqxofEs"], "結束");
+    }
+
+    #[test]
+    fn patches_claude_language_whitelist_and_keyed_json_catalog_idempotently() {
+        let mut primary = AsarFixtureBuilder::new();
+        primary
+            .with_package_version("@ant/desktop", "18.35363.2")
+            .add_text("resources/i18n/en-US.json", r#"{"DQTgg21B7g":"Show App"}"#)
+            .add_text(
+                "resources/i18n/zh-Hans.json",
+                r#"{"DQTgg21B7g":"显示应用"}"#,
+            );
+        let (primary_bytes, _) = primary.build_bytes().unwrap();
+
+        let whitelist = r#"["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID"]"#;
+        let mut secondary = AsarFixtureBuilder::new();
+        secondary
+            .add_text(
+                "index.html",
+                format!(
+                    r#"<!doctype html><script>const a={whitelist};const b={whitelist};</script>"#
+                ),
+            )
+            .add_text(
+                "assets/v1/shared-0.js",
+                format!(r#"const langs={whitelist};const btn={{label:"Try again"}};"#),
+            )
+            .add_text(
+                "i18n/en-US.json",
+                r#"{"customKey1":"Unique frontend prompt","abc1234567":"Settings"}"#,
+            );
+        let (secondary_bytes, _) = secondary.build_bytes().unwrap();
+
+        let mut zh_cn = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+        zh_cn
+            .json_catalog
+            .insert("customKey1".into(), "专属前端提示".into());
+
+        let plan1 =
+            build_claude_asar_patch_plan(&primary_bytes, Some(&secondary_bytes), &zh_cn).unwrap();
+        let patched_s1 = asar_core::patch_asar_with_spec(
+            secondary_bytes,
+            plan1.secondary_spec.as_ref().unwrap(),
+        )
+        .unwrap();
+        let parsed_s1 = parse_asar_bytes(patched_s1.bytes.clone()).unwrap();
+        let html_after = parsed_s1.read_entry_utf8("index.html").unwrap();
+        assert_eq!(html_after.matches(r#","zh-Hans"]"#).count(), 2);
+        let js_after = parsed_s1.read_entry_utf8("assets/v1/shared-0.js").unwrap();
+        assert!(js_after.contains(r#","zh-Hans"]"#));
+        assert!(js_after.contains(r#"label:"重试""#));
+        let zh_hans_json: serde_json::Value =
+            serde_json::from_str(&parsed_s1.read_entry_utf8("i18n/zh-Hans.json").unwrap()).unwrap();
+        assert_eq!(zh_hans_json["customKey1"], "专属前端提示");
+        assert_eq!(zh_hans_json["abc1234567"], "设置");
+
+        // Second pass must be a true zero-rewrite no-op!
+        let patched_p1 =
+            asar_core::patch_asar_with_spec(primary_bytes, &plan1.primary_spec).unwrap();
+        let plan2 =
+            build_claude_asar_patch_plan(&patched_p1.bytes, Some(&patched_s1.bytes), &zh_cn)
+                .unwrap();
+        assert!(plan2.primary_spec.is_empty());
+        assert!(plan2.secondary_spec.as_ref().unwrap().is_empty());
+
+        // Switching locale to zh-TW cleanly updates whitelist to zh-Hant and emits i18n/zh-Hant.json!
+        let mut zh_tw = builtin_pack(TargetApp::Claude, PackLocale::ZhTw).unwrap();
+        zh_tw
+            .json_catalog
+            .insert("customKey1".into(), "專屬前端提示".into());
+        let plan_tw =
+            build_claude_asar_patch_plan(&patched_p1.bytes, Some(&patched_s1.bytes), &zh_tw)
+                .unwrap();
+        let patched_s_tw = asar_core::patch_asar_with_spec(
+            patched_s1.bytes,
+            plan_tw.secondary_spec.as_ref().unwrap(),
+        )
+        .unwrap();
+        let parsed_s_tw = parse_asar_bytes(patched_s_tw.bytes).unwrap();
+        assert_eq!(
+            parsed_s_tw
+                .read_entry_utf8("index.html")
+                .unwrap()
+                .matches(r#","zh-Hant"]"#)
+                .count(),
+            2
+        );
+        let zh_hant_json: serde_json::Value =
+            serde_json::from_str(&parsed_s_tw.read_entry_utf8("i18n/zh-Hant.json").unwrap())
+                .unwrap();
+        assert_eq!(zh_hant_json["customKey1"], "專屬前端提示");
     }
 }

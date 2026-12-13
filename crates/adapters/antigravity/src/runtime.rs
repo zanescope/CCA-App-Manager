@@ -17,14 +17,39 @@ use crate::{AntigravityError, BrandTitleMode, Result};
 pub const CCA_I18N_BEGIN: &str = "/* CCA_I18N_BEGIN */";
 pub const CCA_I18N_END: &str = "/* CCA_I18N_END */";
 
-// Native controls verified in the release-pinned standalone App shell.
+// Full standalone App UI shell plus Base UI / Radix portals mounted on `body.theme-standalone`,
+// relying on `DEFAULT_CONTENT_SKIP_SELECTORS` (which isolates user messages, planner responses,
+// sidebar conversation rows, project names, breadcrumbs, code/diff/file viewers, and terminals)
+// to keep user content strictly untouched while translating all application chrome.
 const STANDALONE_APP_CHROME_SELECTORS: &[&str] = &[
-    "body.theme-standalone > #root .agy-shell [data-testid='title-menu-bar'] button[data-testid='title-menu-bar-item']",
-    "body.theme-standalone > #root .agy-shell [role='navigation'] button[data-testid='settings-button']",
-    "body.theme-standalone > #root .agy-shell .agy-inset-shell button[data-testid='app-icon-new-conversation-button']",
+    "body.theme-standalone > #root .agy-shell",
+    "body.theme-standalone [data-testid='settings-main-scroller']",
+    "body.theme-standalone [data-testid='settings-sidebar']",
+    "body.theme-standalone [data-testid='settings-search-results']",
+    "body.theme-standalone [data-testid='settings-search-empty']",
+    "body.theme-standalone [data-base-ui-portal]",
+    "body.theme-standalone [data-radix-popper-content-wrapper]",
+    "body.theme-standalone [data-slot$='-overlay']",
+    "body.theme-standalone [role='dialog']",
+    "body.theme-standalone [role='alertdialog']",
+    "body.theme-standalone [role='menu']",
+    "body.theme-standalone [role='menubar']",
+    "body.theme-standalone [role='listbox']",
+    "body.theme-standalone [role='tooltip']",
+    "body.theme-standalone [data-cca-i18n-scope]",
 ];
 
 pub(crate) const DEFAULT_CONTENT_SKIP_SELECTORS: &[&str] = &[
+    "script",
+    "style",
+    "noscript",
+    "[data-testid='automation-instructions-text']",
+    "[data-testid='automation-command-text']",
+    "[data-testid='automation-name']",
+    "[data-testid='sidebar-agent-hover-card-title']",
+    "[data-testid='sidebar-agent-hover-card-description']",
+    "[data-testid='chat-composer-context-files']",
+    "[data-testid='chat-composer-attachment']",
     "pre",
     "code",
     "kbd",
@@ -47,6 +72,7 @@ pub(crate) const DEFAULT_CONTENT_SKIP_SELECTORS: &[&str] = &[
     "[data-user-input-step]",
     "[data-testid='user-input-step']",
     "[data-testid*='user-input-step']",
+    ".user-message-content",
     "planner-response-text",
     ".planner-response-text",
     "[data-planner-response-text]",
@@ -60,9 +86,39 @@ pub(crate) const DEFAULT_CONTENT_SKIP_SELECTORS: &[&str] = &[
     ".chat-message",
     ".prose",
     ".markdown-body",
+    "[data-markdown-root]",
     "[data-file-tree]",
+    "[role='tree']",
+    "[role='treeitem']",
     "[data-breadcrumb]",
+    ".breadcrumb-segment",
+    "[data-project-label]",
+    ".conversation-row-sidebar",
+    "[data-uri][data-quotable-inline]",
     "[data-cca-no-i18n]",
+    "[data-testid='conversation-row-sidebar']",
+    "[data-testid='conversation-row-history']",
+    "[data-project-name]",
+    "[data-testid='project-header-name']",
+    "[data-testid='project-header-machine']",
+    "[data-testid='user-message']",
+    "[data-testid='user-message-bubble']",
+    "[data-testid='user-message-content']",
+    ".agy-user-bubble",
+    "[data-testid='agent-message-bubble']",
+    "[data-testid='agent-response']",
+    "[data-testid='progress-update-response-text']",
+    "[data-testid='teammate-message-bubble']",
+    "[data-testid='voice-transcript-card']",
+    "[data-testid='topic-route-thought-summary']",
+    "[data-testid='breadcrumb-segment']",
+    "[data-testid='breadcrumb-collapsible-label']",
+    "[data-testid='standalone-terminal-view']",
+    "[data-testid='terminal-tab-surface']",
+    "[data-testid='csv-file-viewer']",
+    "[data-testid='code-gutter-diff']",
+    "[data-testid='vcs-commit-message']",
+    "[data-testid='automation-instructions-markdown']",
 ];
 
 fn brand_mode_token(mode: BrandTitleMode) -> &'static str {
@@ -128,8 +184,15 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     }
     let total_skip_count = mandatory_selectors.len() + extra_selectors.len();
 
+    let pattern_defs: Vec<(&str, &str)> = pack
+        .dynamic_patterns
+        .iter()
+        .map(|p| (p.pattern.as_str(), p.replacement.as_str()))
+        .collect();
     let dict_json =
         serde_json::to_string(&dict).map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
+    let patterns_json = serde_json::to_string(&pattern_defs)
+        .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
     let mandatory_json = serde_json::to_string(&mandatory_selectors)
         .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
     let extra_json = serde_json::to_string(&extra_selectors)
@@ -155,11 +218,22 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     const CCA_PACK_VERSION = {version_json};
     const CCA_BRAND_MODE = {mode_json};
     const CCA_DICT = {dict_json};
+    const CCA_PATTERN_DEFS = {patterns_json};
     const CCA_MANDATORY_SKIP_SELECTORS = {mandatory_json};
     const CCA_EXTRA_SKIP_SELECTORS = {extra_json};
     if (typeof globalThis === "undefined") return;
     if (globalThis.__CCA_AG_I18N_KEY__ === CCA_PACK_VERSION + ":" + CCA_BRAND_MODE) return;
     globalThis.__CCA_AG_I18N_KEY__ = CCA_PACK_VERSION + ":" + CCA_BRAND_MODE;
+
+    const CCA_PATTERNS = [];
+    for (let i = 0; i < CCA_PATTERN_DEFS.length; i++) {{
+      try {{
+        const def = CCA_PATTERN_DEFS[i];
+        if (Array.isArray(def) && typeof def[0] === "string" && typeof def[1] === "string") {{
+          CCA_PATTERNS.push({{ re: new RegExp(def[0]), rep: def[1] }});
+        }}
+      }} catch (_) {{}}
+    }}
 
     const MANDATORY_SKIP_QUERY = CCA_MANDATORY_SKIP_SELECTORS.join(",");
     const VALID_EXTRA_SKIP_SELECTORS = CCA_EXTRA_SKIP_SELECTORS.filter((sel) => {{
@@ -484,17 +558,20 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     }}
 
     const MAX_COMPOSED_ANCESTOR_STEPS = 4096;
-    function isSkippedNode(startNode) {{
+    const SEARCH_FIELDS = "input[data-testid='settings-search-input'],input[data-testid='dictation-languages-search-input'],input[data-testid='marketplace-search-bundles'],input[data-testid='project-selector-search']";
+    function isSkippedNode(startNode, searchLabel = false) {{
       if (!startNode) return true;
       if (startNode.isConnected === false) return true;
       const el = startNode.nodeType === 1 ? startNode : startNode.parentElement;
       const verifiedAppChrome = Boolean(APP_CHROME_QUERY && el && el.closest(APP_CHROME_QUERY));
       if (APP_CHROME_QUERY && !verifiedAppChrome) return true;
+      // An unmarked navigation button can contain a user-supplied conversation title.
+      if (verifiedAppChrome && el.closest("[role='navigation'] button:not([data-testid]),[role='navigation'] [role='button']:not([data-testid])")) return true;
       let cur = startNode;
       const path = [];
       while (cur) {{
         if (path.length >= MAX_COMPOSED_ANCESTOR_STEPS ||
-            (cur.nodeType === 1 && matchesSkipSelectorSelf(cur))) return true;
+            (cur.nodeType === 1 && !(searchLabel && cur === startNode) && matchesSkipSelectorSelf(cur))) return true;
         path.push(cur);
         cur = getComposedParent(cur);
       }}
@@ -506,9 +583,29 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     }}
 
     function isSkippedElement(el) {{
-      return isSkippedNode(el);
+      // Only static labels on known search fields are eligible. Never read or write a value.
+      return isSkippedNode(el, Boolean(APP_CHROME_QUERY && el?.matches?.(SEARCH_FIELDS) &&
+        !el.matches("[data-cca-no-i18n],[data-message-role],[data-message-content],[contenteditable]") &&
+        !VALID_EXTRA_SKIP_SELECTORS.some(s => {{ try {{ return el.matches(s); }} catch (_) {{ return true; }} }})));
     }}
 
+    function applyPatternReplacement(template, match) {{
+      return template.replace(/\$([1-9$])/g, (_, token) => {{
+        if (token === "$") return "$";
+        const idx = Number(token);
+        return match[idx] !== undefined ? match[idx] : "";
+      }});
+    }}
+
+    // UI components alternate typography and inject line breaks between words. Do not
+    // guess when two differently written keys normalize to different translations.
+    const normalizeLabel = s => s.replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
+      .replace(/…/g, "...").replace(/\s+/g, " ").toLowerCase();
+    const variants = new Map();
+    for (const [source, target] of Object.entries(CCA_DICT)) {{
+      const k = normalizeLabel(source.trim());
+      variants.set(k, variants.has(k) && variants.get(k) !== target ? null : target);
+    }}
     function translateValue(raw) {{
       if (typeof raw !== "string") return null;
       const trimmed = raw.trim();
@@ -522,6 +619,22 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
         const mapped = CCA_DICT[trimmed];
         if (mapped && mapped !== trimmed) {{
           return raw.replace(trimmed, () => mapped);
+        }}
+      }}
+      if (APP_CHROME_QUERY && trimmed.length <= 1600 && trimmed.length > 2) {{
+        const mapped = variants.get(normalizeLabel(trimmed));
+        if (mapped && mapped !== trimmed) return raw.replace(trimmed, () => mapped);
+      }}
+      if (CCA_PATTERNS.length > 0 && trimmed.length <= 240) {{
+        for (let i = 0; i < CCA_PATTERNS.length; i++) {{
+          const rule = CCA_PATTERNS[i];
+          const m = rule.re.exec(trimmed);
+          if (m) {{
+            const mapped = applyPatternReplacement(rule.rep, m);
+            if (mapped && mapped !== trimmed) {{
+              return raw.replace(trimmed, () => mapped);
+            }}
+          }}
         }}
       }}
       return null;
@@ -856,6 +969,10 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
         "data-user-input-step",
         "data-planner-response-text",
         "data-testid",
+        "data-project-name",
+        "data-project-label",
+        "data-base-ui-portal",
+        "data-radix-popper-content-wrapper",
         "data-file-tree",
         "data-breadcrumb",
         "data-cca-no-i18n",

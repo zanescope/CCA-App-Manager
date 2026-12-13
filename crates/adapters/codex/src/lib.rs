@@ -6,8 +6,10 @@
 
 pub mod account_portal;
 pub mod asar_patch;
+mod native_menu;
 pub mod launch;
 pub mod locale_toml;
+pub mod plugins;
 pub mod portable;
 
 use std::fs;
@@ -32,6 +34,11 @@ pub use locale_toml::{
     default_codex_config_path, plan_apply_locale_override, plan_revert_locale_override,
     read_current_locale_override, read_local_codex_route_summary, LocalCodexRouteSummary,
     LocaleApplyPlan, LocaleFieldPatch, LocaleRevertPlan,
+};
+pub use plugins::{
+    discover_codex_bundled_plugin_files, plan_codex_bundled_plugins, plan_codex_plugin_json_text,
+    BundledPluginBackupEntry, BundledPluginBackupRecord, BundledPluginFilePlan,
+    CODEX_BUNDLED_MARKETPLACE_KEY,
 };
 pub use portable::{
     find_codex_exe, parse_appx_manifest_main_executable, resolve_codex_main_exe,
@@ -80,6 +87,8 @@ pub struct CodexInstallation {
     #[serde(default)]
     pub app_version: Option<String>,
     pub has_backup: bool,
+    #[serde(default)]
+    pub localized: bool,
     pub cli_detected: bool,
     pub portable_recommended: bool,
     pub notes: Vec<String>,
@@ -294,6 +303,7 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
                 exe_path: exe.map(|p| p.display().to_string()),
                 app_version: None,
                 has_backup: false,
+                localized: false,
                 cli_detected,
                 portable_recommended: false,
                 notes,
@@ -329,6 +339,7 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
                     exe_path: exe.map(|p| p.display().to_string()),
                     app_version: None,
                     has_backup: false,
+                    localized: false,
                     cli_detected,
                     portable_recommended: false,
                     notes,
@@ -358,6 +369,7 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
                     exe_path: resolved_exe.map(|p| p.display().to_string()),
                     app_version: None,
                     has_backup: false,
+                    localized: false,
                     cli_detected,
                     portable_recommended: true,
                     notes,
@@ -377,6 +389,7 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
             exe_path: None,
             app_version: None,
             has_backup: false,
+            localized: false,
             cli_detected,
             portable_recommended: false,
             notes,
@@ -392,6 +405,7 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
         exe_path: None,
         app_version: None,
         has_backup: false,
+        localized: false,
         cli_detected,
         portable_recommended: false,
         notes,

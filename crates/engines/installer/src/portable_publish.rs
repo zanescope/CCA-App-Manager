@@ -99,17 +99,28 @@ pub enum PublishKind {
     PortableZipUpgrade,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StagingValidation {
+    pub version: Option<String>,
+    pub verified_store_credential: Option<VerifiedStoreCredential>,
+}
+
 pub type LegacyStagingFinalizer<'a> = dyn Fn(&TargetLockGuard) -> Result<()> + 'a;
 pub type ZipCleanup<'a> = dyn Fn(&TargetLockGuard) -> std::result::Result<(), String> + 'a;
 pub type StoreFinalizer<'a> =
     dyn Fn(&TargetLockGuard, &DirPublishJournal, &StoreClonePayload) -> Result<()> + 'a;
+pub type MsixProvenanceFinalizer<'a> =
+    dyn Fn(&TargetLockGuard, &DirPublishJournal, &VerifiedStoreCredential) -> Result<()> + 'a;
 pub type StagingValidator<'a> = dyn Fn(&Path) -> Result<Option<String>> + 'a;
+pub type RichStagingValidator<'a> = dyn Fn(&Path) -> Result<StagingValidation> + 'a;
 
 #[derive(Default, Clone, Copy)]
 pub struct PublishHooks<'a> {
     pub zip_cleanup: Option<&'a ZipCleanup<'a>>,
     pub legacy_staging: Option<&'a LegacyStagingFinalizer<'a>>,
     pub store_finalize: Option<&'a StoreFinalizer<'a>>,
+    pub msix_provenance_finalize: Option<&'a MsixProvenanceFinalizer<'a>>,
+    pub rich_staging_validator: Option<&'a RichStagingValidator<'a>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +150,8 @@ pub struct DirPublishJournal {
     pub audit_committed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserved_user_files_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_store_credential: Option<VerifiedStoreCredential>,
 }
 
 impl DirPublishJournal {
@@ -181,10 +194,28 @@ impl DirPublishJournal {
                 });
             }
             (2, Some(PublishKind::PortableZipInstall), false)
-            | (2, Some(PublishKind::PortableZipUpgrade), true) => {}
-            (2, Some(PublishKind::StoreClone { provenance_payload }), false)
+            | (2, Some(PublishKind::PortableZipUpgrade), true)
+                if jrn
+                    .verified_store_credential
+                    .as_ref()
+                    .is_none_or(|verified| {
+                        !verified.publisher.trim().is_empty()
+                            && verified.blockmap_sha256.len() == 64
+                            && verified
+                                .blockmap_sha256
+                                .bytes()
+                                .all(|byte| byte.is_ascii_hexdigit())
+                    }) => {}
+            (2, Some(PublishKind::StoreClone { provenance_payload }), previous)
                 if jrn.app_id == "codex"
-                    && jrn.phase != DirPublishPhase::OldMovedAside
+                    && (previous || jrn.phase != DirPublishPhase::OldMovedAside)
+                    && match (&jrn.previous_old_fingerprint, previous) {
+                        (Some(fp), true) => {
+                            fp.len() == 64 && fp.bytes().all(|c| c.is_ascii_hexdigit())
+                        }
+                        (None, false) => true,
+                        _ => false,
+                    }
                     && !provenance_payload.source_root.is_empty()
                     && !provenance_payload.payload_root.is_empty()
                     && !provenance_payload.header_sha256.is_empty()
@@ -512,6 +543,30 @@ fn validate_journal_paths(
     Ok((expected_new, expected_old))
 }
 
+fn retire_previous_generation(
+    dest: &Path,
+    old_backup_dir: &Path,
+    jrn: &mut DirPublishJournal,
+    marker: &Path,
+) -> Result<()> {
+    if old_backup_dir.try_exists()? {
+        if !jrn.had_previous_install {
+            return Err(InstallerError::ManualReviewRequired(
+                "首次安装发现意外的旧目录，已保留。".into(),
+            ));
+        }
+        if let Some(preserved) =
+            preserve_unowned_user_files_before_cleanup(dest, old_backup_dir, &jrn.tx_id)?
+        {
+            jrn.preserved_user_files_dir = Some(preserved.display().to_string());
+            write_atomic_json(marker, jrn, &format!("pub-{}", jrn.tx_id))?;
+        }
+        retry_transient_fs(|| fs::remove_dir_all(old_backup_dir))?;
+        sync_parent(old_backup_dir)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_published_generation(
     shared: &SharedStateRoot,
@@ -542,7 +597,17 @@ fn finalize_published_generation(
                 "Store 克隆需要工作台校验并写入来源凭据；已保留恢复日志。".into(),
             )
         })?;
+        if old_backup_dir.try_exists()?
+            && (!jrn.had_previous_install
+                || Some(compute_dir_tree_fingerprint(old_backup_dir)?)
+                    != jrn.previous_old_fingerprint)
+        {
+            return Err(InstallerError::ManualReviewRequired(
+                "商店同步的旧目录已变化，保留两代目录和恢复记录以供核对。".into(),
+            ));
+        }
         finalize(lock, &jrn, provenance_payload)?;
+        retire_previous_generation(&dest, old_backup_dir, &mut jrn, marker)?;
         remove_marker(marker)?;
         return Ok(DirPublishOutcome {
             tx_id: jrn.tx_id,
@@ -553,7 +618,7 @@ fn finalize_published_generation(
             new_fingerprint: expected_fp,
             recovered_from_interrupted_publish: recovered,
             rolled_back_to_previous: false,
-            preserved_user_files_dir: None,
+            preserved_user_files_dir: jrn.preserved_user_files_dir.map(PathBuf::from),
         });
     }
     let now = Utc::now().to_rfc3339();
@@ -593,16 +658,7 @@ fn finalize_published_generation(
         )?;
     }
 
-    if old_backup_dir.exists() {
-        if let Some(preserved_dir) =
-            preserve_unowned_user_files_before_cleanup(&dest, old_backup_dir, &jrn.tx_id)?
-        {
-            jrn.preserved_user_files_dir = Some(preserved_dir.display().to_string());
-            write_atomic_json(marker, &jrn, &format!("pub-{}", jrn.tx_id))?;
-        }
-        retry_transient_fs(|| fs::remove_dir_all(old_backup_dir))?;
-        sync_parent(old_backup_dir)?;
-    }
+    retire_previous_generation(&dest, old_backup_dir, &mut jrn, marker)?;
 
     if !jrn.audit_committed {
         let action = if jrn.had_previous_install {
@@ -644,15 +700,37 @@ fn finalize_published_generation(
         write_atomic_json(marker, &jrn, &format!("pub-{}", jrn.tx_id))?;
     }
 
-    // Run caller-provided post-publish cleanup (e.g. clearing stale Store provenance after a
-    // Store clone upgrades to a portable ZIP) BEFORE removing `dir-publish.json`. If cleanup
-    // fails, `dir-publish.json` stays on disk so subsequent recovery deterministically retries it!
-    if let Some(cleanup) = hooks.zip_cleanup {
-        cleanup(lock).map_err(InstallerError::PreconditionFailed)?;
+    // Run caller-provided post-publish provenance persistence (for authenticated MSIX archives)
+    // OR cleanup (clearing stale Store provenance when upgrading to a non-MSIX portable ZIP)
+    // BEFORE removing `dir-publish.json`, so crash recovery deterministically replays it!
+    if let Some(ref cred) = jrn.verified_store_credential {
+        let bm_path = dest.join("AppxBlockMap.xml");
+        if !bm_path.is_file() || is_symlink_or_reparse(&bm_path)? {
+            return Err(InstallerError::ManualReviewRequired(
+                "已发布的 MSIX 目录缺少与来源凭据绑定的 AppxBlockMap.xml，已保留恢复记录。".into(),
+            ));
+        }
+        let actual_bm_sha = file_sha256_hex(&bm_path)?;
+        if !actual_bm_sha.eq_ignore_ascii_case(&cred.blockmap_sha256) {
+            return Err(InstallerError::ManualReviewRequired(format!(
+                "已发布的 MSIX 目录 AppxBlockMap.xml 摘要与发布日志不一致（期望 {}，实际 {}），已保留恢复记录。",
+                cred.blockmap_sha256, actual_bm_sha
+            )));
+        }
+        let finalize_msix = hooks.msix_provenance_finalize.ok_or_else(|| {
+            InstallerError::ManualReviewRequired(
+                "MSIX 便携发布需要工作台写入来源凭据 store-provenance.json；已保留恢复日志。"
+                    .into(),
+            )
+        })?;
+        finalize_msix(lock, &jrn, cred)?;
+    } else {
+        if let Some(cleanup) = hooks.zip_cleanup {
+            cleanup(lock).map_err(InstallerError::PreconditionFailed)?;
+        }
+        // This invariant also applies to callers using the standalone installer API.
+        remove_if_present(&lock.install_state_dir().join("store-provenance.json"))?;
     }
-
-    // This invariant also applies to callers using the standalone installer API.
-    remove_if_present(&lock.install_state_dir().join("store-provenance.json"))?;
     let preserved_user_files_dir = jrn.preserved_user_files_dir.map(PathBuf::from);
     remove_marker(marker)?;
     Ok(DirPublishOutcome {
@@ -1297,16 +1375,31 @@ pub fn publish_portable_zip_controlled_with_hooks(
         record_persisted: false,
         audit_committed: false,
         preserved_user_files_dir: None,
+        verified_store_credential: None,
     };
     write_atomic_json(&marker, &jrn, &format!("pub-{tx_id}"))?;
 
     // Extract safely into `staging_dir` and run optional client-specific validation (which may also
-    // return the real detected app version so the audit record never logs a placeholder version).
+    // return the real detected app version and any cryptographically verified MSIX Store credential
+    // so both the audit record and `store-provenance.json` capture authoritative facts immediately).
     if let Err(err) = extract_zip_file_safely(zip_path, &staging_dir, ExtractLimits::default()) {
         discard_stage(&staging_dir, &marker)?;
         return Err(err);
     }
-    if let Some(validator) = staging_validator {
+    if let Some(rich_validator) = hooks.rich_staging_validator {
+        match rich_validator(&staging_dir) {
+            Ok(validated) => {
+                if let Some(detected_ver) = validated.version.filter(|v| !v.trim().is_empty()) {
+                    jrn.version = detected_ver;
+                }
+                jrn.verified_store_credential = validated.verified_store_credential;
+            }
+            Err(err) => {
+                discard_stage(&staging_dir, &marker)?;
+                return Err(err);
+            }
+        }
+    } else if let Some(validator) = staging_validator {
         match validator(&staging_dir) {
             Ok(Some(detected_ver)) if !detected_ver.trim().is_empty() => {
                 jrn.version = detected_ver;

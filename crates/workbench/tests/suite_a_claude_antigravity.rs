@@ -486,6 +486,8 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
     );
     // Main binary MUST remain 100% byte-identical!
     assert_eq!(fs::read(&exe_path).unwrap(), orig_exe_bytes);
+    let patched_status = coord.scan_backup_status(&target, &sig).unwrap();
+    assert!(patched_status.has_backup && patched_status.is_patched);
 
     // Verify unpacked & symlink entries preserved inside patched ASAR!
     let parsed = parse_asar_file(&target.primary_asar).unwrap();
@@ -563,6 +565,12 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
         orig_snap,
         snapshot_dir_sha256(&app_root, false).unwrap(),
         "Suite A golden roundtrip MUST restore 100% byte-identical Antigravity installation"
+    );
+    let restored_status = coord.scan_backup_status(&target, &sig).unwrap();
+    assert!(restored_status.has_backup);
+    assert!(
+        !restored_status.is_patched,
+        "after restore, backup remains intact while localized/patched state MUST flip back to false"
     );
 
     let _ = fs::remove_dir_all(&base);
@@ -1651,4 +1659,141 @@ fn guarded_localization_keeps_signing_cancellable_and_cleans_up_failed_preparati
             fs::remove_dir_all(base).unwrap();
         }
     }
+}
+
+#[test]
+fn antigravity_unverified_upgrade_accept_and_structural_standalone_localize_preserve_pure_asar() {
+    let base = temp_case_dir("ag_unverified_upgrade_accept");
+    let app_root = base.join("Antigravity");
+    let (target, exe_path) = build_antigravity_fixture(&app_root);
+    let orig_exe = fs::read(&exe_path).unwrap();
+
+    let build_standalone_asar = |version: &str| {
+        let mut builder = AsarFixtureBuilder::new();
+        builder
+            .add_text(
+                "package.json",
+                &format!(
+                    r#"{{"name":"antigravity","productName":"Antigravity","version":"{version}","main":"dist/main.js"}}"#
+                ),
+            )
+            .add_text(
+                "dist/main.js",
+                r#"const utils_1 = require("./utils"); utils_1.createWindow();"#,
+            )
+            .add_text(
+                "dist/utils.js",
+                r#"
+                const electron_1 = require("electron");
+                const path_1 = { default: require("path") };
+                exports.createWindow = () => {
+                    const opts = {
+                        webPreferences: {
+                            preload: path_1.default.join(__dirname, "preload.js"),
+                        },
+                    };
+                    new electron_1.WebContentsView({
+                        webPreferences: {
+                            preload: path_1.default.join(__dirname, "catcherPreload.js"),
+                        },
+                    });
+                    return new electron_1.BrowserWindow(opts);
+                };
+                "#,
+            )
+            .add_text("dist/preload.js", &format!("// antigravity {version}\n"))
+            .add_text("dist/catcherPreload.js", "// catcher\n")
+            .add_text("dist/mcpAppViews.js", "// mcp\n")
+            .add_text("dist/desktopHost/main.js", "// host\n");
+        builder.write_to_disk(&target.primary_asar).unwrap();
+    };
+
+    // 1. Install v2.38.0 (unanchored synthetic build) and localize once under unsigned verifier.
+    build_standalone_asar("2.38.0");
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared_state")),
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    );
+    coord
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+    let opts = AntigravityLocalizeOptions {
+        clear_caches: false,
+        ..Default::default()
+    };
+
+    let first = coord
+        .execute_guarded_antigravity_localize(&target, &opts, "ag-v238", &sig, &stopped)
+        .unwrap();
+    assert_eq!(first.preload_entry_path, "dist/preload.js");
+    assert_eq!(fs::read(&exe_path).unwrap(), orig_exe);
+
+    // 2. Simulate upstream unsigned update to v2.40.0 (unanchored!) -> must block as UnverifiedVersionChange.
+    build_standalone_asar("2.40.0");
+    let blocked = coord
+        .execute_guarded_antigravity_localize(&target, &opts, "ag-v240-blocked", &sig, &stopped)
+        .unwrap_err();
+    assert!(
+        blocked.message.contains("UnverifiedVersionChange"),
+        "expected UnverifiedVersionChange refusal, got: {blocked}"
+    );
+
+    // 3. Explicitly accept the unverified version -> creates RecordedLocalInitialBaseline (pure-ASAR: 1 file)
+    //    and records an audit entry while archiving the v2.38.0 backup.
+    let accepted = coord
+        .execute_accept_unverified_version_by_asar_path(
+            "antigravity",
+            &target.primary_asar,
+            &sig,
+            &stopped,
+        )
+        .unwrap();
+    assert_eq!(accepted.app, "antigravity");
+    assert_eq!(accepted.app_version, "2.40.0");
+    assert_eq!(
+        accepted.baseline_provenance,
+        electron_state::BaselineProvenance::RecordedLocalInitialBaseline
+    );
+    assert_eq!(accepted.file_count, 1);
+    assert_eq!(fs::read(&exe_path).unwrap(), orig_exe);
+
+    let logs = coord.audit_store.list().unwrap();
+    assert!(
+        logs.iter().any(|r| r.action == "accept-local-baseline"),
+        "expected accept-local-baseline audit record"
+    );
+
+    // 4. Subsequent localization on unanchored v2.40.0 succeeds cleanly via structural standalone resolver!
+    let second = coord
+        .execute_guarded_antigravity_localize(&target, &opts, "ag-v240-ok", &sig, &stopped)
+        .unwrap();
+    assert_eq!(second.preload_entry_path, "dist/preload.js");
+    assert_eq!(fs::read(&exe_path).unwrap(), orig_exe);
+
+    // 5. Launch desktop app inside authorized root succeeds & logs `launch-app`, while rejecting unauthorized roots.
+    let mut spawned_program: Option<String> = None;
+    let launched = coord
+        .launch_desktop_app_with_spawner("antigravity", &target.install_root, |cmd| {
+            spawned_program = Some(cmd.get_program().to_string_lossy().to_string());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(launched.app, "antigravity");
+    assert!(spawned_program.is_some());
+    assert!(coord
+        .launch_desktop_app_with_spawner("claude", &target.install_root, |_| Ok(()))
+        .is_err());
+    assert!(coord
+        .launch_desktop_app_with_spawner("antigravity", &base.join("unscanned"), |_| Ok(()))
+        .is_err());
+    let logs_after = coord.audit_store.list().unwrap();
+    assert!(logs_after.iter().any(|r| r.action == "launch-app"));
+
+    let _ = fs::remove_dir_all(base);
 }

@@ -17,12 +17,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use adapter_codex::{
-    plan_apply_locale_override, plan_codex_asar_file, plan_revert_locale_override,
-    resolve_codex_payload_root, validate_codex_portable_source,
+    plan_apply_locale_override, plan_codex_asar_file, plan_codex_bundled_plugins,
+    plan_revert_locale_override, resolve_codex_payload_root,
     validate_codex_portable_source_with_trusted_blockmap,
-    verify_codex_portable_destination_with_trusted_blockmap, CodexPortableCloneReport,
-    ExpectedCodexPortableDigest, I18nGateResult, JsLiteralPatchStats, LocaleApplyPlan,
-    LocaleFieldPatch, LocaleRevertPlan,
+    verify_codex_portable_destination_with_trusted_blockmap, BundledPluginBackupEntry,
+    BundledPluginBackupRecord, CodexPortableCloneReport, ExpectedCodexPortableDigest,
+    I18nGateResult, JsLiteralPatchStats, LocaleApplyPlan, LocaleFieldPatch, LocaleRevertPlan,
 };
 use asar_core::AsarPatchSpec;
 use electron_state::{
@@ -36,9 +36,91 @@ use electron_state::{
     InstallTargetFiles, RecoveryOutcome, SharedStateRoot, SignatureVerifier, StagedFileWrite,
     TargetLockGuard, TxJournal, TxState, VersionedPatchResult,
 };
-use i18n_pack::{resolve_pack, PackLocale, TargetApp};
+use i18n_pack::{PackLocale, TargetApp};
 use serde::{Deserialize, Serialize};
 use tx_engine::sha256_hex;
+
+// Re-translation must start from this build's authenticated English archive. The
+// transaction still backs up and checks the *live* bytes, including existing edits.
+struct TranslationInput {
+    path: PathBuf,
+    original_sha: String,
+    live_sha: String,
+}
+
+impl TranslationInput {
+    fn new(
+        lock: &TargetLockGuard,
+        app: &str,
+        role: &str,
+        live: &Path,
+    ) -> Result<Self, WorkbenchError> {
+        let live_sha = tx_engine::file_sha256_hex(live)?;
+        let dir = lock.backups_dir();
+        let active = load_active_backup(&dir)?.filter(|b| {
+            !b.archived
+                && b.root_id == lock.root_id()
+                && b.app == app
+                && b.last_patched_files.get(role) == Some(&live_sha)
+        });
+        if let Some(backup) = active {
+            let entry = backup
+                .files
+                .iter()
+                .find(|f| f.role == role)
+                .ok_or_else(|| WorkbenchError::precondition("活动备份缺少待汉化的原始文件。"))?;
+            let path = electron_state::baseline::backup_stored_file_path(
+                &dir,
+                &backup.backup_id,
+                &entry.stored_filename,
+            );
+            if tx_engine::file_sha256_hex(&path)? != entry.original_sha256 {
+                return Err(WorkbenchError::new(
+                    ErrorCode::IntegrityMismatch,
+                    "原始汉化备份摘要不一致。",
+                ));
+            }
+            return Ok(Self {
+                path,
+                original_sha: entry.original_sha256.clone(),
+                live_sha,
+            });
+        }
+        Ok(Self {
+            path: live.into(),
+            original_sha: live_sha.clone(),
+            live_sha,
+        })
+    }
+
+    fn bind(&self, live: &Path, spec: &mut AsarPatchSpec) -> Result<(), WorkbenchError> {
+        if self.path != live {
+            if tx_engine::file_sha256_hex(&self.path)? != self.original_sha {
+                return Err(WorkbenchError::new(
+                    ErrorCode::IntegrityMismatch,
+                    "规划期间原始备份已变化。",
+                ));
+            }
+            let archive = asar_core::open_header(live)?;
+            spec.source_header_sha256 = AsarPatchSpec::for_archive(&archive).source_header_sha256;
+            let mut replacements = std::mem::take(&mut spec.replacements);
+            for (name, data) in std::mem::take(&mut spec.insertions) {
+                if archive.entry(&name).is_some() {
+                    replacements.insert(name, data);
+                } else {
+                    spec.insertions.insert(name, data);
+                }
+            }
+            for (name, data) in replacements {
+                if archive.read_entry_bytes(&name)? != data.read_bytes()? {
+                    spec.replacements.insert(name, data);
+                }
+            }
+        }
+        spec.source_archive_sha256 = Some(self.live_sha.clone());
+        Ok(())
+    }
+}
 
 use crate::audit_store::AuditStore;
 use crate::operation_guard::{
@@ -86,11 +168,20 @@ pub use codex::{
 };
 pub use codex_account_sidebar::{CodexAccountSidebarAction, CodexAccountSidebarPreview};
 pub use codex_native_mcp::CodexNativeMcpInstallReport;
+pub use installations::AcceptUnverifiedVersionReport;
 pub use lifecycle::{
     default_managed_app_dir, CodexArchiveInstallOptions, CodexArchiveInstallResult,
     RelocalizeHandoffStatus,
 };
 pub use portable::{PortableCopyFault, RegisteredPortableEntry};
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchDesktopAppReport {
+    pub app: String,
+    pub install_root: String,
+    pub launched_path: String,
+}
 
 use crate::client_adapter::ClientAdapter;
 use mutation::InstallMutation;
@@ -126,6 +217,7 @@ pub struct OperationCoordinator {
     pub operation_tracker: OperationStateTracker,
     pub signature_verifiers: SignatureVerifierRegistry,
     bundle_signer: std::sync::Arc<dyn electron_state::PreCommitBundleSigner>,
+    pub(crate) catalog_evidence: crate::installer_trust::CatalogEvidence,
     pub(super) scan_digests: electron_state::ScanDigestCache,
 }
 
@@ -146,6 +238,7 @@ impl OperationCoordinator {
             signature_verifiers: SignatureVerifierRegistry::conservative(),
             bundle_signer: std::sync::Arc::new(electron_state::PlatformBundleSigner),
             scan_digests: Default::default(),
+            catalog_evidence: Default::default(),
         }
     }
     pub fn with_codex_config_path(mut self, path: PathBuf) -> Self {
@@ -332,6 +425,165 @@ impl OperationCoordinator {
         });
         Ok(spec)
     }
+    /// Safely launch a detected desktop client (`claude`, `codex`, or `antigravity`) inside an
+    /// authorized `PathGuard` installation root (delegating portable Windows Codex copies to
+    /// `launch_codex_portable` so child-only CLI and no-auto-update isolation are preserved).
+    pub fn launch_desktop_app(
+        &self,
+        app: &str,
+        install_root: &Path,
+    ) -> Result<LaunchDesktopAppReport, WorkbenchError> {
+        self.launch_desktop_app_with_spawner(app, install_root, |cmd| {
+            cmd.spawn()
+                .map(|_| ())
+                .map_err(|e| format!("启动客户端失败：{e}"))
+        })
+    }
+
+    /// Same as `launch_desktop_app`, accepting an injectable spawner for deterministic tests
+    /// without spawning external GUI processes.
+    pub fn launch_desktop_app_with_spawner<F>(
+        &self,
+        app: &str,
+        install_root: &Path,
+        spawner: F,
+    ) -> Result<LaunchDesktopAppReport, WorkbenchError>
+    where
+        F: FnOnce(&mut std::process::Command) -> Result<(), String>,
+    {
+        let adapter = ClientAdapter::for_install(app)?;
+        let detected = self.path_guard.install_root(install_root)?;
+        if detected.app != app {
+            return Err(WorkbenchError::precondition(
+                "应用与已扫描的安装目录不匹配。",
+            ));
+        }
+
+        if cfg!(windows) && adapter.kind == TargetApp::Codex && !detected.read_only {
+            let spec = self.launch_codex_portable_with_spawner(&detected.path, spawner)?;
+            return Ok(LaunchDesktopAppReport {
+                app: app.to_string(),
+                install_root: spec.install_root.display().to_string(),
+                launched_path: spec.exe_path.display().to_string(),
+            });
+        }
+
+        let canonical_root = self.path_guard.validate_allowed(&detected.path)?;
+        let working_dir = user_home_dir_for_launch(&canonical_root);
+
+        #[cfg(windows)]
+        if adapter.kind == TargetApp::Codex && detected.read_only {
+            if let Some(aumid) = resolve_windows_store_aumid(&canonical_root) {
+                let mut cmd = std::process::Command::new("explorer.exe");
+                cmd.arg(format!("shell:AppsFolder\\{aumid}"))
+                    .current_dir(&working_dir);
+                spawner(&mut cmd).map_err(WorkbenchError::unknown)?;
+                let (_, root_id) = tx_engine::canonical_install_root_id(&canonical_root)?;
+                let _ = self.audit_store.try_push(AuditRecord {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    app: app.to_string(),
+                    action: "launch-app".into(),
+                    root_id: Some(root_id),
+                    tx_id: None,
+                    target_path: format!("shell:AppsFolder\\{aumid}"),
+                    before_sha256: None,
+                    after_sha256: None,
+                    backup_path: None,
+                    files: vec![],
+                    note: format!("已通过微软商店入口打开 {app}（{aumid}）"),
+                });
+                return Ok(LaunchDesktopAppReport {
+                    app: app.to_string(),
+                    install_root: canonical_root.display().to_string(),
+                    launched_path: format!("shell:AppsFolder\\{aumid}"),
+                });
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        let (mut cmd, launched_path) = {
+            if fs_guard::is_symlink_or_reparse(&canonical_root)? || !canonical_root.is_dir() {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "目标应用包目录不可信或不存在，已拒绝启动。",
+                ));
+            }
+            let mut c = std::process::Command::new("/usr/bin/open");
+            c.arg("-a").arg(&canonical_root).current_dir(&working_dir);
+            (c, canonical_root.clone())
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let (mut cmd, launched_path) = {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(recorded) = self.path_guard.installation_by_root(app, &detected.path) {
+                if let Some(exe) = recorded.exe_path {
+                    candidates.push(exe);
+                }
+            }
+            #[cfg(windows)]
+            let rel_candidates: &[&str] = match adapter.kind {
+                TargetApp::Antigravity => &["Antigravity.exe"],
+                TargetApp::Claude => &["Claude.exe", "app/Claude.exe"],
+                TargetApp::Codex => &["Codex.exe", "app/Codex.exe"],
+            };
+            #[cfg(not(windows))]
+            let rel_candidates: &[&str] = match adapter.kind {
+                TargetApp::Antigravity => &["antigravity", "Antigravity"],
+                TargetApp::Claude => &["claude-desktop", "claude", "Claude"],
+                TargetApp::Codex => &["codex", "Codex"],
+            };
+            for rel in rel_candidates {
+                candidates.push(canonical_root.join(rel));
+            }
+
+            let mut resolved_exe: Option<PathBuf> = None;
+            for cand in candidates {
+                if !cand.is_file() || fs_guard::is_symlink_or_reparse(&cand).unwrap_or(true) {
+                    continue;
+                }
+                if let Ok(canon) = self.path_guard.validate_allowed(&cand) {
+                    if canon.starts_with(&canonical_root) {
+                        resolved_exe = Some(canon);
+                        break;
+                    }
+                }
+            }
+            let exe = resolved_exe.ok_or_else(|| {
+                WorkbenchError::precondition(format!(
+                    "未在安装目录 {} 中找到可启动的 {app} 主程序，请刷新扫描后重试。",
+                    canonical_root.display()
+                ))
+            })?;
+            let mut c = std::process::Command::new(&exe);
+            c.current_dir(&working_dir);
+            (c, exe)
+        };
+
+        spawner(&mut cmd).map_err(WorkbenchError::unknown)?;
+        let (_, root_id) = tx_engine::canonical_install_root_id(&canonical_root)?;
+        let _ = self.audit_store.try_push(AuditRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            app: app.to_string(),
+            action: "launch-app".into(),
+            root_id: Some(root_id),
+            tx_id: None,
+            target_path: launched_path.display().to_string(),
+            before_sha256: None,
+            after_sha256: None,
+            backup_path: None,
+            files: vec![],
+            note: format!(
+                "已从汉化工作台打开 {app}（工作目录 {}）",
+                working_dir.display()
+            ),
+        });
+        Ok(LaunchDesktopAppReport {
+            app: app.to_string(),
+            install_root: canonical_root.display().to_string(),
+            launched_path: launched_path.display().to_string(),
+        })
+    }
     fn ensure_writable_installation(
         &self,
         target: &InstallTargetFiles,
@@ -365,4 +617,149 @@ impl OperationCoordinator {
         self.ensure_writable_installation(&target)?;
         Ok(target)
     }
+
+    /// Explicitly close running processes belonging to a supported desktop client after user
+    /// confirmation, scoped to authorized installation root(s) in `PathGuard`, and record an
+    /// audit entry when processes are terminated.
+    pub fn close_app_processes(
+        &self,
+        app: &str,
+        install_root: Option<&Path>,
+        probe: &dyn ProcessProbe,
+    ) -> Result<crate::process_guard::CloseAppProcessesReport, WorkbenchError> {
+        let adapter = ClientAdapter::for_install(app)?;
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut target_exes: Vec<PathBuf> = Vec::new();
+
+        if let Some(root) = install_root {
+            let detected = self.path_guard.install_root(root)?;
+            if detected.app != app {
+                return Err(WorkbenchError::precondition(
+                    "应用与已扫描的安装目录不匹配。",
+                ));
+            }
+            if let Some(target) = self.path_guard.installation_by_root(app, &detected.path) {
+                if let Some(exe) = target.exe_path {
+                    target_exes.push(exe);
+                }
+            }
+            roots.push(detected.path.clone());
+            // When cloning a read-only Store copy into the default portable destination,
+            // `prepare_codex_portable_copy` also guards the portable destination root.
+            if adapter.kind == TargetApp::Codex && detected.read_only {
+                if let Some(default_portable) = adapter_codex::default_codex_portable_dir() {
+                    if let Ok(validated) = self.path_guard.validate_allowed(&default_portable) {
+                        if !roots.contains(&validated) {
+                            roots.push(validated);
+                        }
+                    }
+                }
+            }
+        } else {
+            for detected in self.path_guard.snapshot_roots() {
+                if detected.app == app {
+                    if let Some(target) = self.path_guard.installation_by_root(app, &detected.path)
+                    {
+                        if let Some(exe) = target.exe_path {
+                            if !target_exes.contains(&exe) {
+                                target_exes.push(exe);
+                            }
+                        }
+                    }
+                    if !roots.contains(&detected.path) {
+                        roots.push(detected.path);
+                    }
+                }
+            }
+        }
+
+        let report = probe.close_matching_processes(app, &roots, &target_exes)?;
+        if !report.closed_processes.is_empty() {
+            let primary_root = roots.first();
+            let root_id = primary_root
+                .and_then(|p| tx_engine::canonical_install_root_id(p).ok())
+                .map(|(_, id)| id);
+            let target_path = primary_root
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| app.to_string());
+            let mode = if report.used_force {
+                "优雅退出后强制清理残留进程"
+            } else {
+                "优雅退出"
+            };
+            let _ = self.audit_store.try_push(AuditRecord {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                app: app.to_string(),
+                action: "close-app-processes".into(),
+                root_id,
+                tx_id: None,
+                target_path,
+                before_sha256: None,
+                after_sha256: None,
+                backup_path: None,
+                files: vec![],
+                note: format!(
+                    "用户确认后关闭运行中的应用进程（{}；方式：{}）",
+                    report.closed_processes.join("、"),
+                    mode
+                ),
+            });
+        }
+        Ok(report)
+    }
+}
+
+fn user_home_dir_for_launch(fallback_root: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let path = PathBuf::from(profile);
+        if path.is_dir() {
+            return path;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home);
+        if path.is_dir() {
+            return path;
+        }
+    }
+    fallback_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| fallback_root.to_path_buf())
+}
+
+#[cfg(windows)]
+fn resolve_windows_store_aumid(install_root: &Path) -> Option<String> {
+    let manifest_path = install_root.join("AppxManifest.xml");
+    if !manifest_path.is_file() || fs_guard::is_symlink_or_reparse(&manifest_path).unwrap_or(true) {
+        return None;
+    }
+    let dir_name = install_root.file_name()?.to_str()?;
+    let (prefix, publisher_id) = dir_name.rsplit_once("__")?;
+    let pkg_name = prefix.split('_').next()?;
+    let valid_token = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    if !valid_token(pkg_name) || !valid_token(publisher_id) {
+        return None;
+    }
+    let xml = std::fs::read_to_string(&manifest_path).ok()?;
+    let app_id = xml
+        .find("<Application ")
+        .and_then(|start| {
+            let end = xml[start..].find('>')? + start;
+            let tag = &xml[start..=end];
+            let needle = "Id=\"";
+            let pos = tag.find(needle)?;
+            let rest = &tag[pos + needle.len()..];
+            let close = rest.find('"')?;
+            let id = rest[..close].trim();
+            valid_token(id).then(|| id.to_string())
+        })
+        .unwrap_or_else(|| "App".to_string());
+    Some(format!("{pkg_name}_{publisher_id}!{app_id}"))
 }

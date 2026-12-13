@@ -8,6 +8,10 @@ pub struct AuthenticodeProbeOutput {
     pub subject: String,
     pub issuer: String,
     pub thumbprint: String,
+    #[serde(default)]
+    pub product_name: String,
+    #[serde(default)]
+    pub product_version: String,
 }
 
 /// Parse an X.500 / RFC 4514 Distinguished Name respecting quoted values containing commas
@@ -134,7 +138,7 @@ pub fn verify_windows_product_identity(
             install_root.join("app").join("resources").join("app.asar"),
         ];
         if let Some(asar_path) = asar_candidates.into_iter().find(|p| p.is_file()) {
-            let parsed = asar_core::parse_asar_file(&asar_path)
+            let parsed = asar_core::open_header(&asar_path)
                 .map_err(|e| format!("无法解析 app.asar 以核验产品身份：{e}"))?;
             let pkg_raw = parsed
                 .read_entry_utf8("package.json")
@@ -180,6 +184,8 @@ pub fn parse_authenticode_json(json: &str) -> std::result::Result<AuthenticodePr
         subject: field("subject"),
         issuer: field("issuer"),
         thumbprint: field("thumbprint"),
+        product_name: field("productName"),
+        product_version: field("productVersion"),
     })
 }
 
@@ -281,7 +287,10 @@ pub fn build_windows_authenticode_ps_script(path: &Path) -> String {
 $securityModule = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
 Import-Module $securityModule -ErrorAction Stop
 $sig = Get-AuthenticodeSignature -LiteralPath {quoted_path}
+$info = (Get-Item -LiteralPath {quoted_path}).VersionInfo
 @{{
+  productName = [string]$info.ProductName
+  productVersion = [string]$info.ProductVersion
   status = [string]$sig.Status
   statusMessage = [string]$sig.StatusMessage
   subject = if ($sig.SignerCertificate) {{ [string]$sig.SignerCertificate.Subject }} else {{ '' }}
@@ -307,11 +316,9 @@ pub(super) fn powershell_executable() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
-pub(super) fn verify_windows_authenticode(
-    install_root: &Path,
+pub fn probe_windows_authenticode(
     path: &Path,
-    pin: &OfficialPublisherPin,
-) -> CodeSignatureStatus {
+) -> std::result::Result<AuthenticodeProbeOutput, String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Duration;
@@ -328,22 +335,23 @@ pub(super) fn verify_windows_authenticode(
     let cfg = ProcessCaptureConfig::default()
         .with_total_timeout(Duration::from_secs(20))
         .with_max_bytes(256 * 1024, 256 * 1024);
-    let output = match run_command_captured(&mut cmd, &cfg) {
-        Ok(out) => out,
-        Err(err) => {
-            return CodeSignatureStatus::VerificationFailed {
-                reason: format!("执行 PowerShell Authenticode 校验失败：{err}"),
-            };
-        }
-    };
+    let output = run_command_captured(&mut cmd, &cfg)
+        .map_err(|err| format!("执行 PowerShell Authenticode 校验失败：{err}"))?;
     if !output.success {
         let stderr = output.stderr_text().trim().to_string();
-        return CodeSignatureStatus::VerificationFailed {
-            reason: format!("Authenticode 校验命令失败：{stderr}"),
-        };
+        return Err(format!("Authenticode 校验命令失败：{stderr}"));
     }
     let stdout = output.stdout_text().trim().to_string();
-    match parse_authenticode_json(&stdout) {
+    parse_authenticode_json(&stdout)
+}
+
+#[cfg(windows)]
+pub(super) fn verify_windows_authenticode(
+    install_root: &Path,
+    path: &Path,
+    pin: &OfficialPublisherPin,
+) -> CodeSignatureStatus {
+    match probe_windows_authenticode(path) {
         Ok(report) => evaluate_authenticode_report_with_root(&report, pin, Some(install_root)),
         Err(err) => CodeSignatureStatus::VerificationFailed { reason: err },
     }

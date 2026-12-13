@@ -1,14 +1,19 @@
-import { useId, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { resolveFailure } from "../../shared/errorCopy";
-import type {
-  DeepCleanCategory,
-  DeepCleanItemKind,
-  DeepCleanMode,
-  TargetApp,
+import {
+  closeAppProcesses,
+  type DeepCleanCategory,
+  type DeepCleanItemKind,
+  type DeepCleanMode,
+  type TargetApp,
 } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { ClientBrandLogo } from "../../ui/Icons";
+import {
+  RunningProcessDialog,
+  type RunningProcessPrompt,
+} from "../localization/RunningProcessDialog";
 import { defaultDeepCleanSelection } from "./deepCleanState";
 import type { LifecycleController } from "./useLifecycle";
 
@@ -88,11 +93,28 @@ export function DeepCleanSection({
     handleExecuteDeepClean,
   } = lifecycle;
 
+  const uid = useId();
+  const [closePrompt, setClosePrompt] = useState<RunningProcessPrompt | null>(null);
+  const closePromptRef = useRef<RunningProcessPrompt | null>(null);
+  closePromptRef.current = closePrompt;
+  const [closeError, setCloseError] = useState<string | null>(null);
+
+  const activeApp: TargetApp = lockedApp ?? deepCleanApp ?? "claude";
+  const activeAppName = APP_META.find((item) => item.id === activeApp)?.name ?? activeApp;
+
+  useEffect(() => {
+    setCloseError(null);
+  }, [activeApp, deepCleanPlan?.planDigest]);
+
+  const handleCancelClose = useCallback(() => {
+    if (closePromptRef.current?.closing) return;
+    setClosePrompt(null);
+  }, []);
+
   if (!deepCleanSelection || !handlePreviewDeepClean) {
     return null;
   }
 
-  const activeApp: TargetApp = lockedApp ?? deepCleanApp ?? "claude";
   const isLockedMismatch = Boolean(lockedApp && deepCleanApp && lockedApp !== deepCleanApp);
   const effectiveSelection = isLockedMismatch
     ? defaultDeepCleanSelection(deepCleanSelection.mode)
@@ -104,6 +126,33 @@ export function DeepCleanSection({
   const activeReport =
     lastDeepCleanReport && lastDeepCleanReport.app === activeApp ? lastDeepCleanReport : null;
   const canConfirm = !isLockedMismatch && Boolean(canConfirmDeepClean);
+
+  const installRootFor = (app: TargetApp): string | null => {
+    if (app === "claude") return scan?.claude?.installRoot ?? null;
+    if (app === "codex") return scan?.codex?.installRoot ?? null;
+    return scan?.antigravity?.installRoot ?? null;
+  };
+
+  async function handleConfirmCloseAndRescan() {
+    const current = closePromptRef.current;
+    if (!current || current.closing) return;
+    const closingState = { ...current, closing: true };
+    closePromptRef.current = closingState;
+    setClosePrompt(closingState);
+    setCloseError(null);
+    try {
+      await closeAppProcesses(current.client, current.installRoot);
+    } catch (err) {
+      closePromptRef.current = null;
+      setClosePrompt(null);
+      const surface = resolveFailure(err, `关闭 ${current.clientName} 失败`);
+      setCloseError(surface.detail ? `${surface.message}（${surface.detail}）` : surface.message);
+      return;
+    }
+    closePromptRef.current = null;
+    setClosePrompt(null);
+    await handlePreviewDeepClean?.(current.client, effectiveSelection);
+  }
 
   const isDetected = (app: TargetApp): boolean => {
     if (app === "claude") return Boolean(scan?.claude?.detected);
@@ -128,7 +177,6 @@ export function DeepCleanSection({
     handleSelectDeepCleanMode?.(mode);
   };
 
-  const uid = useId();
   const isUninstallMode = effectiveSelection.mode === "uninstall-and-clean";
   const hasRunningProcesses = Boolean(activePlan && activePlan.runningProcesses.length > 0);
   const willRemoveItems = [...(activePlan?.items.filter((i) => i.willRemove) ?? [])].sort(
@@ -469,9 +517,34 @@ export function DeepCleanSection({
 
             {hasRunningProcesses && (
               <div className="banner mt-sm" data-level="error">
-                <strong>
-                  检测到客户端正在运行（{activePlan.runningProcesses.join("、")}），请先完全退出后重新扫描。
-                </strong>
+                <div className="row-between">
+                  <strong>
+                    检测到客户端正在运行（{activePlan.runningProcesses.join("、")}），请先完全退出后重新扫描。
+                  </strong>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busyAction || Boolean(closePrompt?.closing)}
+                    onClick={() => {
+                      setCloseError(null);
+                      setClosePrompt({
+                        client: activeApp,
+                        clientName: activeAppName,
+                        installRoot: installRootFor(activeApp),
+                        processes: activePlan.runningProcesses,
+                        mode: "rescan",
+                        closing: false,
+                      });
+                    }}
+                  >
+                    关闭 {activeAppName} 并重新扫描
+                  </button>
+                </div>
+                {closeError && (
+                  <div className="mt-xs" role="alert">
+                    {maskSensitive(closeError, privacyMode)}
+                  </div>
+                )}
               </div>
             )}
 
@@ -611,6 +684,12 @@ export function DeepCleanSection({
           </div>
         )}
       </div>
+
+      <RunningProcessDialog
+        prompt={closePrompt}
+        onConfirm={handleConfirmCloseAndRescan}
+        onCancel={handleCancelClose}
+      />
     </div>
   );
 

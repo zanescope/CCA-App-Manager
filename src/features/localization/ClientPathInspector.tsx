@@ -8,6 +8,7 @@ import {
   CLIENT_DISPLAY_NAMES,
   CLIENT_ORDER,
   formatInstallKind,
+  installedClientVersion,
   needsPortableCopy,
   type ClientKey,
 } from "./clientMetadata";
@@ -58,11 +59,7 @@ export function ClientPathInspector({
       ? (scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
       : (scan?.antigravity.asarPath ?? null);
 
-  const version = isCodex
-    ? (scan?.codex.appVersion ?? null)
-    : isClaude
-      ? (scan?.claude.appVersion ?? null)
-      : (scan?.antigravity.appVersion ?? null);
+  const version = installedClientVersion(client, scan);
 
   const hasBackup = isCodex
     ? Boolean(scan?.codex.hasBackup)

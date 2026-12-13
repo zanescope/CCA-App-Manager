@@ -119,6 +119,7 @@ test("cold activation subscribes before discovery; a locked provider import requ
 });
 
 test("hot activations coalesce while a descriptor read is outstanding and release an unrelated manual preview", async () => {
+  ipc.getConnectionStatus.mockResolvedValue({ slot: "Official", hasSavedProvider: true, recoveryPending: false });
   await render();
   await act(async () => wake({ payload: { rawUrl: apiKey, confirm: true } }));
   expect(external()).toBeNull();

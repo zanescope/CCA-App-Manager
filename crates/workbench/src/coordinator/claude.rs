@@ -85,24 +85,41 @@ impl OperationCoordinator {
         let target = &session.target;
 
         // Load verified i18n pack (explicit override, managed hot-update override, or builtin).
-        let effective_pack_dir =
-            self.resolve_effective_pack_dir(options.override_pack_dir.as_deref());
-        let (pack, pack_source_kind) = resolve_pack(
-            effective_pack_dir.as_deref(),
+        let (pack, pack_source_kind) = self.resolve_localization_pack(
+            options.override_pack_dir.as_deref(),
             session.adapter.kind,
             options.locale,
         )?;
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
-        let plan = plan_claude_asar_files(
-            &target.primary_asar,
-            target.secondary_asar.as_deref(),
+        let primary = TranslationInput::new(lock, "claude", "primary_asar", &target.primary_asar)?;
+        let secondary = target
+            .secondary_asar
+            .as_deref()
+            .map(|path| TranslationInput::new(lock, "claude", "secondary_asar", path))
+            .transpose()?;
+        let mut plan = plan_claude_asar_files(
+            &primary.path,
+            secondary.as_ref().map(|s| s.path.as_path()),
             &pack,
             &asar_core::spooled_replacements(scratch.path()),
         )?;
 
-        let note = format!(
+        primary.bind(&target.primary_asar, &mut plan.primary_spec)?;
+        if let (Some(input), Some(path), Some(spec)) =
+            (&secondary, &target.secondary_asar, &mut plan.secondary_spec)
+        {
+            input.bind(path, spec)?;
+        }
+        if plan.primary_spec.is_empty() && plan.secondary_spec.as_ref().is_none_or(|s| s.is_empty())
+        {
+            plan.total_stats.already_localized_count += plan.total_stats.replaced_count;
+            plan.total_stats.replaced_count = 0;
+            plan.patched_primary_entries.clear();
+            plan.patched_secondary_entries.clear();
+        }
+        let mut note = format!(
             "Claude Desktop 汉化（词库 {} / {}，替换 {} 处，跳过结构陷阱 {} 处，主包 {} 文件 / 前端包 {} 文件）",
             plan.pack_version,
             pack_source_kind,
@@ -112,6 +129,23 @@ impl OperationCoordinator {
             plan.patched_secondary_entries.len(),
         );
 
+        let mismatches = plan
+            .analysis_degradations
+            .iter()
+            .filter_map(|reason| reason.strip_prefix("i18n-arguments:"))
+            .collect::<Vec<_>>();
+        if !mismatches.is_empty() {
+            let ids = mismatches
+                .iter()
+                .take(5)
+                .map(|s| s.chars().take(80).collect::<String>())
+                .collect::<Vec<_>>();
+            note.push_str(&format!(
+                "，{} 条消息参数不匹配，已保留原文（{}）",
+                mismatches.len(),
+                ids.join("、")
+            ));
+        }
         let secondary_spec_for_tx = plan.secondary_spec.as_ref().filter(|s| !s.is_empty());
 
         // True zero-rewrite idempotent fast path when both packages already match target patch

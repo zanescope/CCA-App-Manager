@@ -612,12 +612,61 @@ enum SpanDecision {
     AlreadyLocalized,
 }
 
+/// Positions of direct string-valued UI properties, for adapters which have
+/// independently verified the complete build and reviewed its consumers.
+pub struct DisplayLiteral {
+    pub start: usize,
+    pub end: usize,
+    pub source: String,
+    pub message_id: Option<String>,
+}
+
+fn collect_display_literals(obj: &ObjectExpression<'_>, out: &mut Vec<DisplayLiteral>) {
+    let mut message_id = None;
+    let mut message = None;
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
+        let (PropertyKey::StaticIdentifier(key), Expression::StringLiteral(literal)) = (&p.key,&p.value) else {continue};
+        let Some(value) = literal.value.as_str() else {continue};
+        let display = || DisplayLiteral {
+            start: literal.span.start as usize,
+            end: literal.span.end as usize,
+            source: value.to_owned(),
+            message_id: None,
+        };
+        match key.name.as_str() {
+            "label" | "title" | "menuTitle" => out.push(display()),
+            "id" | "messageId" => message_id = Some(value),
+            "defaultMessage" => message = Some(display()),
+            _ => {}
+        }
+    }
+    if let (Some(mut field),Some(id))=(message,message_id) {
+        field.message_id=Some(id.to_owned());
+        out.push(field);
+    }
+}
+
+/// This is a read-only inventory. Unrecognized builds must still use the
+/// archive-wide key-taint analysis, as property names alone do not imply safety.
+pub fn display_literals(source:&str) -> Vec<DisplayLiteral> {
+    let allocator=Allocator::default();
+    let Some(program)=parse_js(&allocator,source) else {return Vec::new()};
+    let dictionary=BTreeMap::new();
+    let options=JsPatchOptions::default();
+    let mut visitor=AstPatcher::new(source,&dictionary,&options);
+    visitor.display_fields=Some(Vec::new());
+    visitor.visit_program(&program);
+    visitor.display_fields.unwrap_or_default()
+}
+
 struct AstPatcher<'a, 'opt> {
     source: &'a str,
     dictionary: &'opt BTreeMap<String, String>,
     target_values: HashSet<&'opt str>,
     options: &'opt JsPatchOptions<'opt>,
     decisions: BTreeMap<(u32, u32), SpanDecision>,
+    display_fields: Option<Vec<DisplayLiteral>>,
 }
 
 impl<'a, 'opt> AstPatcher<'a, 'opt> {
@@ -633,6 +682,7 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
             target_values,
             options,
             decisions: BTreeMap::new(),
+            display_fields: None,
         }
     }
 
@@ -1535,6 +1585,9 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
                 }
             }
             Expression::ObjectExpression(obj) => {
+                if let Some(fields) = &mut self.display_fields {
+                    collect_display_literals(obj, fields);
+                }
                 for prop_kind in &obj.properties {
                     match prop_kind {
                         ObjectPropertyKind::ObjectProperty(prop) => {
@@ -2165,6 +2218,10 @@ struct KeyTaintAnalyzer {
 impl KeyTaintAnalyzer {
     const MAX_PTS_PER_NODE: usize = 128;
     const MAX_SOLVE_ROUNDS: usize = 24;
+    const MAX_WRITES_PER_KEY: usize = 128;
+    const MAX_TOTAL_WRITES_PER_ALLOC: usize = 2048;
+    const MAX_SOLVE_EDGES: usize = 4_000_000;
+    const MAX_SOLVE_DYNAMIC_WRITES: usize = 1_000_000;
 
     fn new() -> Self {
         let mut analyzer = Self {
@@ -5888,7 +5945,11 @@ impl KeyTaintAnalyzer {
         let mut truncated = vec![false; self.pts.len()];
         let mut extra_sinks: Vec<usize> = Vec::new();
         let mut added_edges: HashSet<(usize, usize)> = self.value_edges.iter().copied().collect();
+        let mut budget_exceeded = false;
         let mut push_edge = |edges: &mut Vec<(usize, usize)>, src: usize, dst: usize| -> bool {
+            if edges.len() >= Self::MAX_SOLVE_EDGES {
+                return false;
+            }
             if src != dst && added_edges.insert((src, dst)) {
                 edges.push((src, dst));
                 true
@@ -5904,6 +5965,9 @@ impl KeyTaintAnalyzer {
                               target_alloc: usize,
                               key: TaintPropKey|
          -> bool {
+            if writes.len() >= Self::MAX_SOLVE_DYNAMIC_WRITES {
+                return false;
+            }
             if added_writes.insert((val_src, target_alloc, key.clone())) {
                 writes.push((val_src, target_alloc, key));
                 true
@@ -5911,6 +5975,65 @@ impl KeyTaintAnalyzer {
                 false
             }
         };
+
+        #[derive(Default)]
+        struct AllocWrites {
+            all: Vec<(TaintPropKey, usize)>,
+            named: HashMap<String, Vec<usize>>,
+            any_vals: Vec<usize>,
+        }
+        impl AllocWrites {
+            fn insert(&mut self, key: TaintPropKey, val_src: usize) {
+                match &key {
+                    TaintPropKey::Named(name) => {
+                        self.named.entry(name.clone()).or_default().push(val_src);
+                    }
+                    TaintPropKey::Any => {
+                        self.any_vals.push(val_src);
+                    }
+                }
+                self.all.push((key, val_src));
+            }
+        }
+        let mut indexed_writes: HashSet<(usize, usize, TaintPropKey)> = HashSet::new();
+        let mut writes_by_alloc: HashMap<usize, AllocWrites> = HashMap::new();
+        let mut index_alloc_write =
+            |map: &mut HashMap<usize, AllocWrites>,
+             truncated: &mut [bool],
+             alloc: usize,
+             key: &TaintPropKey,
+             val_src: usize|
+             -> bool {
+                if alloc < truncated.len() && truncated[alloc] {
+                    return false;
+                }
+                if !indexed_writes.insert((alloc, val_src, key.clone())) {
+                    return false;
+                }
+                let entry = map.entry(alloc).or_default();
+                let key_over = match key {
+                    TaintPropKey::Named(name) => entry
+                        .named
+                        .get(name)
+                        .is_some_and(|v| v.len() >= Self::MAX_WRITES_PER_KEY),
+                    TaintPropKey::Any => entry.any_vals.len() >= Self::MAX_WRITES_PER_KEY,
+                };
+                if key_over || entry.all.len() >= Self::MAX_TOTAL_WRITES_PER_ALLOC {
+                    if alloc < truncated.len() && !truncated[alloc] {
+                        truncated[alloc] = true;
+                        return true;
+                    }
+                    return false;
+                }
+                entry.insert(key.clone(), val_src);
+                false
+            };
+        let mut edge_pts_cursor: Vec<u8> = Vec::new();
+        let mut edge_trunc_propagated: Vec<bool> = Vec::new();
+        let mut prop_write_pts_cursor: Vec<u8> = Vec::new();
+        let mut dyn_write_indexed_cursor: usize = 0;
+        let mut prop_read_any_cursor: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut call_callee_cursor: Vec<u8> = Vec::new();
         let mut materialized_static_calls: HashSet<(u8, usize, usize)> = HashSet::new();
         let mut materialized_apply_calls: HashSet<(usize, usize, Option<usize>)> = HashSet::new();
         let mut bound_allocs: HashMap<(usize, usize), usize> = HashMap::new();
@@ -5941,23 +6064,33 @@ impl KeyTaintAnalyzer {
         // container resolution. Any node hitting `MAX_PTS_PER_NODE` sets `truncated[dst] = true`
         // (seeding `opaque`) and non-convergence fails closed so lookups NEVER break at any scale.
         let mut converged = false;
+        let mut src_buf = [0usize; Self::MAX_PTS_PER_NODE];
         for _round in 0..Self::MAX_SOLVE_ROUNDS {
             let mut changed = false;
 
-            // 1. Propagate points-to allocations & truncation markers along value edges.
+            // 1. Incrementally propagate points-to allocations & truncation markers along value edges
+            //    with zero heap allocations and O(delta) work per edge.
+            if edge_pts_cursor.len() < self.value_edges.len() {
+                edge_pts_cursor.resize(self.value_edges.len(), 0);
+                edge_trunc_propagated.resize(self.value_edges.len(), false);
+            }
             for idx in 0..self.value_edges.len() {
                 let (src, dst) = self.value_edges[idx];
-                if self.pts[src].is_empty() && !truncated[src] {
-                    continue;
+                if truncated[src] && !edge_trunc_propagated[idx] {
+                    edge_trunc_propagated[idx] = true;
+                    if !truncated[dst] {
+                        truncated[dst] = true;
+                        changed = true;
+                    }
                 }
-                if truncated[src] && !truncated[dst] {
-                    truncated[dst] = true;
-                    changed = true;
-                }
-                if !self.pts[src].is_empty() {
-                    let src_allocs = self.pts[src].clone();
+                let seen = edge_pts_cursor[idx] as usize;
+                let src_len = self.pts[src].len();
+                if seen < src_len {
+                    let count = src_len - seen;
+                    src_buf[..count].copy_from_slice(&self.pts[src][seen..src_len]);
+                    edge_pts_cursor[idx] = src_len as u8;
                     let dst_pts = &mut self.pts[dst];
-                    for alloc in src_allocs {
+                    for &alloc in &src_buf[..count] {
                         if !dst_pts.contains(&alloc) {
                             if dst_pts.len() >= Self::MAX_PTS_PER_NODE {
                                 if !truncated[dst] {
@@ -5973,28 +6106,49 @@ impl KeyTaintAnalyzer {
                 }
             }
 
-            // 2. Index property writes (direct + container dynamic writes) by target allocation.
-            let mut writes_by_alloc: HashMap<usize, Vec<(TaintPropKey, usize)>> = HashMap::new();
-            for (val_src, obj, key) in &self.prop_writes {
-                for &alloc in &self.pts[*obj] {
-                    writes_by_alloc
-                        .entry(alloc)
-                        .or_default()
-                        .push((key.clone(), *val_src));
+            // 2. Incrementally index property writes (direct + container dynamic writes) by target
+            //    allocation with O(1) key lookup for `TaintPropKey::Named`.
+            if prop_write_pts_cursor.len() < self.prop_writes.len() {
+                prop_write_pts_cursor.resize(self.prop_writes.len(), 0);
+            }
+            for (w_idx, (val_src, obj, key)) in self.prop_writes.iter().enumerate() {
+                let seen = prop_write_pts_cursor[w_idx] as usize;
+                let obj_pts = &self.pts[*obj];
+                if seen < obj_pts.len() {
+                    for &alloc in &obj_pts[seen..] {
+                        if index_alloc_write(
+                            &mut writes_by_alloc,
+                            &mut truncated,
+                            alloc,
+                            key,
+                            *val_src,
+                        ) {
+                            changed = true;
+                        }
+                    }
+                    prop_write_pts_cursor[w_idx] = obj_pts.len() as u8;
                 }
             }
-            for (val_src, alloc, key) in &dynamic_writes {
-                writes_by_alloc
-                    .entry(*alloc)
-                    .or_default()
-                    .push((key.clone(), *val_src));
+            if dyn_write_indexed_cursor < dynamic_writes.len() {
+                for (val_src, alloc, key) in &dynamic_writes[dyn_write_indexed_cursor..] {
+                    if index_alloc_write(
+                        &mut writes_by_alloc,
+                        &mut truncated,
+                        *alloc,
+                        key,
+                        *val_src,
+                    ) {
+                        changed = true;
+                    }
+                }
+                dyn_write_indexed_cursor = dynamic_writes.len();
             }
             for &(source, target) in &self.property_copies {
                 for source_alloc in &self.pts[source] {
                     let Some(writes) = writes_by_alloc.get(source_alloc) else {
                         continue;
                     };
-                    for (key, value) in writes {
+                    for (key, value) in &writes.all {
                         // Getter results are recorded under their public key. The synthetic
                         // descriptor slots are metadata and do not survive Object.assign.
                         if matches!(key, TaintPropKey::Named(k) if k.starts_with("\0__getter__:")) {
@@ -6013,10 +6167,9 @@ impl KeyTaintAnalyzer {
             //     so `ns.default` ALWAYS stays `module.exports` even when `module.exports` defines
             //     its own `.default` property, while named CJS exports (`ns.cfg`) still propagate!
             for &(cjs_exp_node, cjs_esm_ns) in &self.cjs_ns_bridges {
-                let exp_allocs = self.pts[cjs_exp_node].clone();
-                for exp_alloc in exp_allocs {
+                for &exp_alloc in &self.pts[cjs_exp_node] {
                     if let Some(writes) = writes_by_alloc.get(&exp_alloc) {
-                        for (write_key, val_src) in writes {
+                        for (write_key, val_src) in &writes.all {
                             if *write_key != TaintPropKey::Named("default".to_owned())
                                 && push_write(
                                     &mut dynamic_writes,
@@ -6033,7 +6186,7 @@ impl KeyTaintAnalyzer {
             }
             for &(src_ns, dst_ns) in &self.export_star_bridges {
                 if let Some(writes) = writes_by_alloc.get(&src_ns) {
-                    for (write_key, val_src) in writes {
+                    for (write_key, val_src) in &writes.all {
                         if *write_key != TaintPropKey::Named("default".to_owned())
                             && push_write(&mut dynamic_writes, *val_src, dst_ns, write_key.clone())
                         {
@@ -6042,18 +6195,42 @@ impl KeyTaintAnalyzer {
                     }
                 }
             }
-            for (obj, read_key, val_dst) in &self.prop_reads {
+            for (read_idx, (obj, read_key, val_dst)) in self.prop_reads.iter().enumerate() {
                 for &alloc in &self.pts[*obj] {
                     let mut matched_own = false;
                     if let Some(writes) = writes_by_alloc.get(&alloc) {
-                        for (write_key, val_src) in writes {
-                            let matches = *read_key == TaintPropKey::Any
-                                || *write_key == TaintPropKey::Any
-                                || read_key == write_key;
-                            if matches {
-                                matched_own = true;
-                                if push_edge(&mut self.value_edges, *val_src, *val_dst) {
-                                    changed = true;
+                        match read_key {
+                            TaintPropKey::Named(name) => {
+                                if let Some(vals) = writes.named.get(name) {
+                                    matched_own = true;
+                                    for &val_src in vals {
+                                        if push_edge(&mut self.value_edges, val_src, *val_dst) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                if !writes.any_vals.is_empty() {
+                                    matched_own = true;
+                                    for &val_src in &writes.any_vals {
+                                        if push_edge(&mut self.value_edges, val_src, *val_dst) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            TaintPropKey::Any => {
+                                if !writes.all.is_empty() {
+                                    matched_own = true;
+                                    let entry =
+                                        prop_read_any_cursor.entry((read_idx, alloc)).or_insert(0);
+                                    if *entry < writes.all.len() {
+                                        for &(_, val_src) in &writes.all[*entry..] {
+                                            if push_edge(&mut self.value_edges, val_src, *val_dst) {
+                                                changed = true;
+                                            }
+                                        }
+                                        *entry = writes.all.len();
+                                    }
                                 }
                             }
                         }
@@ -6121,15 +6298,31 @@ impl KeyTaintAnalyzer {
                 }
             }
 
-            // 3. Resolve direct and indirect user calls / `new` / first-class static built-ins
-            //    into `this`, param, & return edges.
+            // 3. Incrementally resolve direct and indirect user calls / `new` / first-class static
+            //    built-ins into `this`, param, & return edges (each callee alloc wired once per call).
             let pending_len = self.pending_calls.len();
+            if call_callee_cursor.len() < pending_len {
+                call_callee_cursor.resize(pending_len, 0);
+            }
             for call_idx in 0..pending_len {
                 let (callee, receiver, is_new, result) = {
                     let c = &self.pending_calls[call_idx];
                     (c.callee, c.receiver, c.is_new, c.result)
                 };
-                let callees = self.pts[callee].clone();
+                let seen = call_callee_cursor[call_idx] as usize;
+                let callee_len = self.pts[callee].len();
+                let has_unbound_req = receiver.is_some()
+                    && self.pts[callee]
+                        .iter()
+                        .any(|a| self.unbound_module_require_allocs.contains(a));
+                let start = if has_unbound_req { 0 } else { seen };
+                if start >= callee_len {
+                    continue;
+                }
+                let callees: Vec<usize> = self.pts[callee][start..callee_len].to_vec();
+                if !has_unbound_req {
+                    call_callee_cursor[call_idx] = callee_len as u8;
+                }
                 for alloc in callees {
                     if is_new {
                         if let Some(csig) = self.class_sigs.get(&alloc).cloned() {
@@ -6499,14 +6692,27 @@ impl KeyTaintAnalyzer {
                                     extra_sinks.push(ka);
                                 }
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
-                                    for (wk, val_src) in writes {
-                                        let matches = *key == TaintPropKey::Any
-                                            || *wk == TaintPropKey::Any
-                                            || key == wk;
-                                        if matches
-                                            && push_edge(&mut self.value_edges, *val_src, *result)
-                                        {
-                                            changed = true;
+                                    match key {
+                                        TaintPropKey::Named(name) => {
+                                            if let Some(vals) = writes.named.get(name) {
+                                                for &val_src in vals {
+                                                    if push_edge(&mut self.value_edges, val_src, *result) {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            }
+                                            for &val_src in &writes.any_vals {
+                                                if push_edge(&mut self.value_edges, val_src, *result) {
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                        TaintPropKey::Any => {
+                                            for &(_, val_src) in &writes.all {
+                                                if push_edge(&mut self.value_edges, val_src, *result) {
+                                                    changed = true;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -6589,7 +6795,7 @@ impl KeyTaintAnalyzer {
                                     }
                                 }
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
-                                    for (_, val_src) in writes {
+                                    for (_, val_src) in &writes.all {
                                         if push_write(
                                             &mut dynamic_writes,
                                             *val_src,
@@ -6616,7 +6822,7 @@ impl KeyTaintAnalyzer {
                             if self.container_kinds.get(&alloc) == Some(&ContainerKind::Array) {
                                 builtin_matched[op_idx] = true;
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
-                                    for (_, val_src) in writes {
+                                    for (_, val_src) in &writes.all {
                                         if push_edge(&mut self.value_edges, *val_src, *result) {
                                             changed = true;
                                         }
@@ -6640,7 +6846,7 @@ impl KeyTaintAnalyzer {
                             if self.container_kinds.contains_key(&alloc) {
                                 builtin_matched[op_idx] = true;
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
-                                    for (_, val_src) in writes {
+                                    for (_, val_src) in &writes.all {
                                         if push_write(
                                             &mut dynamic_writes,
                                             *val_src,
@@ -6667,7 +6873,7 @@ impl KeyTaintAnalyzer {
                             if self.container_kinds.contains_key(&alloc) {
                                 builtin_matched[op_idx] = true;
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
-                                    for (_, val_src) in writes {
+                                    for (_, val_src) in &writes.all {
                                         if push_write(
                                             &mut dynamic_writes,
                                             *val_src,
@@ -6728,7 +6934,7 @@ impl KeyTaintAnalyzer {
                                 matched_arr = true;
                                 builtin_matched[op_idx] = true;
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
-                                    for (_, val_src) in writes {
+                                    for (_, val_src) in &writes.all {
                                         if push_write(
                                             &mut dynamic_writes,
                                             *val_src,
@@ -6745,7 +6951,7 @@ impl KeyTaintAnalyzer {
                                                     if let Some(inner_writes) =
                                                         writes_by_alloc.get(&inner_alloc)
                                                     {
-                                                        for (_, iv) in inner_writes {
+                                                        for (_, iv) in &inner_writes.all {
                                                             if push_write(
                                                                 &mut dynamic_writes,
                                                                 *iv,
@@ -6782,7 +6988,7 @@ impl KeyTaintAnalyzer {
                                         {
                                             copied_arr = true;
                                             if let Some(writes) = writes_by_alloc.get(&a_alloc) {
-                                                for (_, val_src) in writes {
+                                                for (_, val_src) in &writes.all {
                                                     if push_write(
                                                         &mut dynamic_writes,
                                                         *val_src,
@@ -6845,7 +7051,7 @@ impl KeyTaintAnalyzer {
                                 matched = true;
                                 builtin_matched[op_idx] = true;
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
-                                    for (_, val_src) in writes {
+                                    for (_, val_src) in &writes.all {
                                         if push_edge(&mut self.value_edges, *val_src, *elem) {
                                             changed = true;
                                         }
@@ -6975,7 +7181,7 @@ impl KeyTaintAnalyzer {
                                 matched = true;
                                 builtin_matched[op_idx] = true;
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
-                                    for (_, val_src) in writes {
+                                    for (_, val_src) in &writes.all {
                                         if push_edge(&mut self.value_edges, *val_src, *elem) {
                                             changed = true;
                                         }
@@ -7406,7 +7612,7 @@ impl KeyTaintAnalyzer {
                                     let mut elem_srcs = Vec::new();
                                     for &a_alloc in &self.pts[arr_node] {
                                         if let Some(writes) = writes_by_alloc.get(&a_alloc) {
-                                            for (_, val_src) in writes {
+                                            for (_, val_src) in &writes.all {
                                                 elem_srcs.push(*val_src);
                                             }
                                         }
@@ -7454,7 +7660,7 @@ impl KeyTaintAnalyzer {
                                     if let Some(arr_node) = *args_arr {
                                         for &a_alloc in &self.pts[arr_node] {
                                             if let Some(writes) = writes_by_alloc.get(&a_alloc) {
-                                                for (_, val_src) in writes {
+                                                for (_, val_src) in &writes.all {
                                                     call_spreads.push(*val_src);
                                                 }
                                             }
@@ -7917,12 +8123,18 @@ impl KeyTaintAnalyzer {
                 }
             }
 
+            if self.value_edges.len() >= Self::MAX_SOLVE_EDGES
+                || dynamic_writes.len() >= Self::MAX_SOLVE_DYNAMIC_WRITES
+            {
+                budget_exceeded = true;
+                break;
+            }
             if !changed {
                 converged = true;
                 break;
             }
         }
-        let solver_incomplete = !converged;
+        let solver_incomplete = !converged || budget_exceeded;
         let n_nodes = self.pts.len();
         truncated.resize(n_nodes, false);
 
@@ -7939,6 +8151,11 @@ impl KeyTaintAnalyzer {
         };
         for (node, &is_trunc) in truncated.iter().enumerate() {
             if is_trunc {
+                mark_opaque(node, &mut opaque, &mut op_stack);
+            }
+        }
+        for (node, allocs) in self.pts.iter().enumerate() {
+            if allocs.iter().any(|&a| a < n_nodes && truncated[a]) {
                 mark_opaque(node, &mut opaque, &mut op_stack);
             }
         }
@@ -13352,8 +13569,115 @@ impl<'s, 'a> EnableI18nGateVisitor<'s, 'a> {
     }
 }
 
+fn decode_js_escape_char(bytes: &[u8], i: usize) -> Option<(u32, usize)> {
+    let next = *bytes.get(i + 1)?;
+    match next {
+        b'x' => {
+            let h1 = (bytes.get(i + 2).copied()? as char).to_digit(16)?;
+            let h2 = (bytes.get(i + 3).copied()? as char).to_digit(16)?;
+            Some(((h1 << 4) | h2, 4))
+        }
+        b'u' => {
+            if bytes.get(i + 2) == Some(&b'{') {
+                let mut pos = i + 3;
+                let mut val = 0u32;
+                let mut digits = 0usize;
+                while pos < bytes.len() && bytes[pos] != b'}' {
+                    let d = (bytes[pos] as char).to_digit(16)?;
+                    val = val.checked_mul(16)?.checked_add(d)?;
+                    pos += 1;
+                    digits += 1;
+                    if digits > 6 {
+                        return None;
+                    }
+                }
+                if digits > 0 && bytes.get(pos) == Some(&b'}') {
+                    Some((val, pos - i + 1))
+                } else {
+                    None
+                }
+            } else {
+                let mut val = 0u32;
+                for off in 0..4 {
+                    let d = (bytes.get(i + 2 + off).copied()? as char).to_digit(16)?;
+                    val = (val << 4) | d;
+                }
+                Some((val, 6))
+            }
+        }
+        b'0'..=b'7' => {
+            let mut val = (next - b'0') as u32;
+            let mut len = 2;
+            if let Some(&b2 @ b'0'..=b'7') = bytes.get(i + 2) {
+                val = (val << 3) | (b2 - b'0') as u32;
+                len = 3;
+                if next <= b'3' {
+                    if let Some(&b3 @ b'0'..=b'7') = bytes.get(i + 3) {
+                        val = (val << 3) | (b3 - b'0') as u32;
+                        len = 4;
+                    }
+                }
+            }
+            Some((val, len))
+        }
+        b'\n' => Some((u32::MAX, 2)), // line continuation (ignored)
+        b'\r' => {
+            if bytes.get(i + 2) == Some(&b'\n') {
+                Some((u32::MAX, 3))
+            } else {
+                Some((u32::MAX, 2))
+            }
+        }
+        0xE2 if bytes.get(i + 2) == Some(&0x80)
+            && matches!(bytes.get(i + 3), Some(0xA8 | 0xA9)) =>
+        {
+            Some((u32::MAX, 4))
+        }
+        b'n' | b'r' | b't' | b'b' | b'f' | b'v' => Some((0, 2)),
+        other => Some((other as u32, 2)),
+    }
+}
+
+/// Fast, zero-false-negative prefilter for whether `source` could contain a JS string or template
+/// literal decoding to `"enable_i18n"` (including `\x69`, `\u0069`, `\u{69}`, octal, identity, and
+/// line-continuation escapes) without triggering on ordinary `\n`/`\"` escapes in huge bundles.
 fn may_contain_enable_i18n_literal(source: &str) -> bool {
-    source.contains("enable_i18n") || source.contains('\\')
+    const TARGET: &[u8; 11] = b"enable_i18n";
+    const PI: [usize; 11] = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+    if source.contains("enable_i18n") {
+        return true;
+    }
+    if !source.contains('\\') {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut matched = 0usize;
+    while i < bytes.len() {
+        let (ch, step) = if bytes[i] == b'\\' {
+            match decode_js_escape_char(bytes, i) {
+                Some((u32::MAX, s)) => {
+                    i += s;
+                    continue;
+                }
+                Some((val, s)) => (val, s),
+                None => (b'\\' as u32, 1),
+            }
+        } else {
+            (bytes[i] as u32, 1)
+        };
+        while matched > 0 && ch != TARGET[matched] as u32 {
+            matched = PI[matched - 1];
+        }
+        if ch == TARGET[matched] as u32 {
+            matched += 1;
+            if matched == TARGET.len() {
+                return true;
+            }
+        }
+        i += step;
+    }
+    false
 }
 
 fn finalize_enable_i18n_gate_visitor(
@@ -13502,9 +13826,14 @@ pub fn patch_enable_i18n_gate_modules_ast(
     let mut worklist: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
     let mut in_worklist: HashSet<usize> = HashSet::new();
 
+    let allocator = Allocator::default();
+    let parsed: Vec<Option<Program<'_>>> = modules
+        .iter()
+        .map(|m| parse_js_for_path(&allocator, &m.relative_path, &m.source))
+        .collect();
+
     for (idx, m) in modules.iter().enumerate() {
-        let allocator = Allocator::default();
-        let Some(program) = parse_js_for_path(&allocator, &m.relative_path, &m.source) else {
+        let Some(program) = parsed[idx].as_ref() else {
             continue;
         };
         let rel = &norm_paths[idx];
@@ -13518,7 +13847,7 @@ pub fn patch_enable_i18n_gate_modules_ast(
             module_exports: &module_exports,
         };
         let mut v = EnableI18nGateVisitor::new_with_archive(&m.source, Some(&ctx));
-        v.collect_module_exports(&program);
+        v.collect_module_exports(program);
         for target in v.imported_targets.into_inner() {
             let list = dependents.entry(target).or_default();
             if !list.contains(&idx) {
@@ -13557,8 +13886,7 @@ pub fn patch_enable_i18n_gate_modules_ast(
         }
         visits += 1;
         let m = &modules[idx];
-        let allocator = Allocator::default();
-        let Some(program) = parse_js_for_path(&allocator, &m.relative_path, &m.source) else {
+        let Some(program) = parsed[idx].as_ref() else {
             continue;
         };
         let rel = &norm_paths[idx];
@@ -13573,7 +13901,7 @@ pub fn patch_enable_i18n_gate_modules_ast(
             module_exports: &module_exports,
         };
         let mut v = EnableI18nGateVisitor::new_with_archive(&m.source, Some(&ctx));
-        v.collect_module_exports(&program);
+        v.collect_module_exports(program);
         for target in v.imported_targets.into_inner() {
             let list = dependents.entry(target).or_default();
             if !list.contains(&idx) {
@@ -13637,8 +13965,7 @@ pub fn patch_enable_i18n_gate_modules_ast(
             };
             continue;
         }
-        let allocator = Allocator::default();
-        let Some(program) = parse_js_for_path(&allocator, &m.relative_path, &m.source) else {
+        let Some(program) = parsed[idx].as_ref() else {
             if m.source.contains("enable_i18n") {
                 results[idx].0 = EnableI18nGateScan {
                     recognized_count: 0,
@@ -13659,7 +13986,7 @@ pub fn patch_enable_i18n_gate_modules_ast(
             module_exports: &module_exports,
         };
         let mut visitor = EnableI18nGateVisitor::new_with_archive(&m.source, Some(&ctx));
-        visitor.scan_program(&program);
+        visitor.scan_program(program);
         results[idx] = finalize_enable_i18n_gate_visitor(&m.source, visitor);
     }
 

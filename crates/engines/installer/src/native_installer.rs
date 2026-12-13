@@ -173,7 +173,15 @@ pub fn run_or_reconcile_native_installer(
     //    already deleted after a crash, query the OS version before touching `installer_path`!
     if intent_path.try_exists()? {
         let mut prev: NativeInstallerIntent = serde_json::from_slice(&fs::read(&intent_path)?)?;
-        if prev.state == NativeIntentState::Pending {
+        if prev.product_id != product_id || prev.app_id != app_id || prev.install_id != install_id {
+            return Err(InstallerError::ManualReviewRequired(
+                "原生安装记录与当前产品不匹配。".into(),
+            ));
+        }
+        if matches!(
+            prev.state,
+            NativeIntentState::Pending | NativeIntentState::NeedsManualReview
+        ) {
             let observed = driver.query_installed_version(&prev.product_id)?;
             if observed.as_deref() == Some(prev.expected_version.as_str()) {
                 persist_native_completion(shared, &lock, &prev, audit_sink, true)?;
@@ -181,12 +189,15 @@ pub fn run_or_reconcile_native_installer(
                 prev.updated_at = Utc::now().to_rfc3339();
                 write_atomic_json(&intent_path, &prev, &format!("intent-{}", prev.tx_id))?;
                 let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
-                return Ok(NativeInstallResolution::ReconciledAlreadyInstalled {
-                    version: prev.expected_version,
-                    invoked_installer: false,
-                });
-            }
-            if let Some(other_ver) = observed {
+                if prev.expected_version == expected_version {
+                    return Ok(NativeInstallResolution::ReconciledAlreadyInstalled {
+                        version: prev.expected_version,
+                        invoked_installer: false,
+                    });
+                }
+                // The previous version finished late. The caller requested another
+                // release, so verify its artifact and proceed with that request below.
+            } else if let Some(other_ver) = observed {
                 if other_ver != expected_version {
                     prev.state = NativeIntentState::NeedsManualReview;
                     prev.updated_at = Utc::now().to_rfc3339();
@@ -227,10 +238,6 @@ pub fn run_or_reconcile_native_installer(
                 }
             }
             let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
-        } else if prev.state == NativeIntentState::NeedsManualReview {
-            return Err(InstallerError::ManualReviewRequired(
-                "存在待人工核对的历史原生安装记录，已拒绝盲目重试。".into(),
-            ));
         }
     }
 
@@ -254,7 +261,10 @@ pub fn run_or_reconcile_native_installer(
         )));
     }
 
-    // 2. Persist durable `Pending` intent BEFORE invoking external installer.
+    // A cancelled wizard can return zero. Keep it retryable when the installed
+    // version is demonstrably unchanged, including a cancelled first install.
+    let before = driver.query_installed_version(product_id)?;
+    // 3. Persist durable `Pending` intent BEFORE invoking external installer.
     let now = Utc::now().to_rfc3339();
     let mut intent = NativeInstallerIntent {
         schema_version: 1,
@@ -275,6 +285,12 @@ pub fn run_or_reconcile_native_installer(
         NativeExecOutcome::Succeeded => {
             let observed = driver.query_installed_version(product_id)?;
             if observed.as_deref() != Some(expected_version) {
+                if observed == before {
+                    retry_transient_fs(|| fs::remove_file(&intent_path))?;
+                    return Err(InstallerError::PreconditionFailed(format!(
+                        "安装程序已退出，但未检测到目标版本 {expected_version}。请稍后重新扫描后再决定是否重试。"
+                    )));
+                }
                 intent.state = NativeIntentState::NeedsManualReview;
                 intent.updated_at = Utc::now().to_rfc3339();
                 write_atomic_json(&intent_path, &intent, &format!("intent-{tx_id}"))?;

@@ -11,7 +11,11 @@ use heck::ToLowerCamelCase;
 use syn::{FnArg, GenericArgument, Item, Pat, PathArguments, ReturnType, Type};
 use ts_rs::{Config, TypeVisitor, TS};
 use workbench::{
-    coordinator::*, process_guard::ProcessCheckReport, queries::*, scan::AllAppsScanReport, *,
+    coordinator::*,
+    process_guard::{CloseAppProcessesReport, ProcessCheckReport},
+    queries::*,
+    scan::AllAppsScanReport,
+    *,
 };
 
 struct Declarations {
@@ -192,6 +196,7 @@ pub fn generated() -> String {
     };
     macro_rules! roots { ($($ty:ty),+ $(,)?) => { $( declarations.visit::<$ty>(); )+ } }
     roots!(
+        AcceptUnverifiedVersionReport,
         AllAppsScanReport,
         AsarSummary,
         AuditRecord,
@@ -206,14 +211,17 @@ pub fn generated() -> String {
         VerificationEstimate,
         VerificationEvidence,
         ProcessCheckReport,
+        CloseAppProcessesReport,
         PackSummary,
         RemotePackSyncReport,
         ClearOverridePacksReport,
         ManagedInstallRecord,
         FetchedCatalogManifest,
+        CachedCatalogArtifact,
         CatalogDownloadResult,
         VerifiedInstallerLaunchResult,
         CodexArchiveInstallResult,
+        CodexStoreUpgradeResult,
         UninstallSelection,
         UninstallPlan,
         UninstallExecutionReport,
@@ -225,6 +233,7 @@ pub fn generated() -> String {
         OperationProgress,
         CancelOutcome,
         CodexPortableLaunchSpec,
+        LaunchDesktopAppReport,
         CodexNativeMcpInstallReport,
         ClaudeLocalizeResult,
         ClaudePortalApplyResult,

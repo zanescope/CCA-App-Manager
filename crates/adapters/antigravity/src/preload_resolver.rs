@@ -776,7 +776,7 @@ fn is_absolute_path_segment(seg: &str) -> bool {
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
-fn normalize_archive_rel_path(base_dir: &str, raw_rel: &str) -> Option<String> {
+pub(crate) fn normalize_archive_rel_path(base_dir: &str, raw_rel: &str) -> Option<String> {
     let cleaned = raw_rel.replace('\\', "/");
     if cleaned.is_empty() {
         return None;
@@ -803,7 +803,7 @@ fn normalize_archive_rel_path(base_dir: &str, raw_rel: &str) -> Option<String> {
     }
 }
 
-fn parse_js<'a>(allocator: &'a Allocator, source: &'a str) -> Option<Program<'a>> {
+pub(crate) fn parse_js<'a>(allocator: &'a Allocator, source: &'a str) -> Option<Program<'a>> {
     for source_type in [
         SourceType::mjs().with_jsx(true),
         SourceType::cjs().with_jsx(true),
@@ -834,7 +834,7 @@ fn pattern_has_deferred_effect(pat: &BindingPattern<'_>) -> bool {
     }
 }
 
-fn unwrap_paren<'a, 'b>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
+pub(crate) fn unwrap_paren<'a, 'b>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
     loop {
         match expr {
             Expression::ParenthesizedExpression(p) => expr = &p.expression,
@@ -848,7 +848,7 @@ fn unwrap_paren<'a, 'b>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
     }
 }
 
-fn static_string_expr(expr: &Expression<'_>) -> Option<String> {
+pub(crate) fn static_string_expr(expr: &Expression<'_>) -> Option<String> {
     match unwrap_paren(expr) {
         Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
         Expression::NumericLiteral(n) => {
@@ -869,7 +869,7 @@ fn static_string_expr(expr: &Expression<'_>) -> Option<String> {
     }
 }
 
-fn expr_is_import_meta_url(expr: &Expression<'_>) -> bool {
+pub(crate) fn expr_is_import_meta_url(expr: &Expression<'_>) -> bool {
     match unwrap_paren(expr) {
         Expression::StaticMemberExpression(m) if m.property.name.as_str() == "url" => {
             matches!(unwrap_paren(&m.object), Expression::ImportMeta(_))
@@ -11756,7 +11756,7 @@ fn resolve_file_or_index(
     None
 }
 
-fn resolve_main_js_entry(parsed: &asar_core::ParsedAsar) -> (bool, Option<(String, String)>) {
+pub(crate) fn resolve_main_js_entry(parsed: &asar_core::ParsedAsar) -> (bool, Option<(String, String)>) {
     let declared_main = parsed
         .read_entry_utf8("package.json")
         .ok()
@@ -11788,10 +11788,11 @@ pub fn find_primary_preload_entry(asar_bytes: &[u8]) -> Result<(String, String)>
 }
 
 pub(crate) fn resolve_preload_entry(parsed: &asar_core::ParsedAsar) -> Result<(String, String)> {
-    // The standalone shell has several dedicated preload roles. Its release-bound anchor
-    // is resolved by the planner before this fallback for older shells and the IDE.
+    // The standalone shell has several dedicated helper preload roles alongside its primary Hub
+    // preload. Exact `(clientVersion, asarSha256)` anchors are checked first by `asar_patch`;
+    // unanchored builds (older or newer releases) fall back to structural AST verification.
     if crate::is_standalone_app_archive(parsed) {
-        return Err(AntigravityError::UnverifiedAppBuild);
+        return crate::standalone_preload::resolve_standalone_preload_entry(parsed);
     }
     let mut js_entries: Vec<String> = parsed
         .list_entries()?

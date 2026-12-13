@@ -29,6 +29,7 @@ export type WireShape = [
   Assert<Equal<IpcError["code"], ErrorCode>>,
   Assert<Equal<ActiveOperationSnapshot["activeCount"], number>>,
   Assert<OptionalKey<ActiveOperationSnapshot, "progress">>,
+  Assert<OptionalKey<ActiveOperationSnapshot, "operations">>,
   Assert<OptionalKey<Block, "operationKind">>,
   Assert<Equal<OperationProgress["completedBytes"], number | null>>,
   Assert<Equal<OptionalKey<OperationProgress, "completedBytes">, false>>,

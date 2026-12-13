@@ -64,7 +64,9 @@ async function click(label) {
   await act(async () => el.click());
 }
 async function customForm() {
-  await select("connection-mode", "provider");
+  if (byId("connection-mode")) {
+    await select("connection-mode", "provider");
+  }
   await input("connection-url", preset.baseUrl);
   await input("connection-model", "test-model");
   await input("connection-api-key", fakeKey);
@@ -93,6 +95,9 @@ test("custom preview clears the password before the reply, displays the diff, an
   const result = Promise.withResolvers();
   ipc.previewConnectionSwitch.mockReturnValue(result.promise);
   await render();
+  // On official slot with no saved provider, official option & 切回官方默认 button are omitted and provider form renders directly.
+  expect(byId("connection-mode")).toBeNull();
+  expect(button("切回官方默认")).toBeUndefined();
   await customForm();
   expect(byId("connection-api-key").type).toBe("password");
   expect(container.innerHTML).not.toContain(fakeKey);
@@ -127,7 +132,8 @@ test("locked release offers only configured lines, including their Claude model 
   ipc.getConnectionStatus.mockResolvedValue(provider);
   await render();
   await select("connection-client", "claude-code");
-  await select("connection-mode", "provider");
+  expect(byId("connection-mode").dataset.value).toBe("provider");
+  expect((await readOptions("connection-mode")).map((o) => o.dataset.value)).toEqual(["provider", "savedProvider"]);
   expect(byId("connection-url")).toBeNull();
   expect(await readOptions("connection-preset")).toHaveLength(1);
   expect(byId("connection-preset").textContent.trim()).toBe("测试线路");
@@ -141,9 +147,8 @@ test("locked release offers only configured lines, including their Claude model 
   await select("connection-mode","savedProvider");
   await click("预览变更");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-code",{kind:"savedProvider"});
-  await select("connection-mode","official");
-  expect(button("确认切换")).toBeUndefined();
-  await click("预览变更");
+  // On Provider slot, 切回官方默认 lives on the status bar rather than as a fake dropdown mode.
+  await click("切回官方默认");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-code",{kind:"official"});
 });
 
@@ -152,13 +157,13 @@ test("empty locked release and a failed policy read both permit official with an
   ipc.getConnectionStatus.mockResolvedValue({slot:null,hasSavedProvider:false,recoveryPending:false});
   await render();
   expect(container.textContent).toContain("当前槽位尚未识别");
-  expect(await readOptions("connection-mode")).toHaveLength(1);
-  expect(button("预览变更").disabled).toBe(false);
+  expect(byId("connection-mode")).toBeNull();
+  expect(button("切回官方默认").disabled).toBe(false);
   expect(container.innerHTML).not.toContain(fakeKey);
   await click("重新读取线路");
-  expect(await readOptions("connection-mode")).toHaveLength(1);
+  expect(button("切回官方默认").disabled).toBe(false);
   await select("connection-client","claude-desktop");
-  await click("预览变更");
+  await click("切回官方默认");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-desktop",{kind:"official"});
 });
 
@@ -176,7 +181,8 @@ test("restarts discover a pending switch, retain a safe actionable recovery erro
   expect(ipc.recoverConnectionSwitch.mock.calls).toEqual([["codex"],["codex"]]);
   expect(applied).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("恢复完成");
-  expect(byId("connection-mode").dataset.value).toBe("official");
+  expect(container.textContent).toContain("当前槽位 · 官方订阅");
+  expect(button("切回官方默认")).toBeUndefined();
   expect(container.querySelector('[role="alert"]')).toBeNull();
 });
 
@@ -184,6 +190,9 @@ test("switching clients or editing a route disposes stale native previews even w
   const old = Promise.withResolvers();
   ipc.previewConnectionSwitch.mockReturnValueOnce(old.promise);
   await render();
+  // On official slot with no saved provider, official option & 切回官方默认 button are omitted and provider form renders directly.
+  expect(byId("connection-mode")).toBeNull();
+  expect(button("切回官方默认")).toBeUndefined();
   await customForm();
   await click("预览变更");
   await select("connection-client","claude-desktop");
@@ -209,7 +218,7 @@ test("an abandoned tab discards its outstanding preview and ignores a stale asyn
   await act(async () => stale.resolve(pending));
   expect(container.textContent).toContain("当前槽位 · 第三方 API");
   expect(button("恢复未完成的切换")).toBeUndefined();
-  await click("预览变更");
+  await click("切回官方默认");
   await act(async () => root.render(null));
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
 });
@@ -218,6 +227,9 @@ test("failed preview and expired confirmation never expose raw transport details
   ipc.previewConnectionSwitch.mockRejectedValueOnce(new Error(fakeKey)).mockResolvedValue(preview);
   ipc.confirmConnectionSwitch.mockRejectedValue(JSON.stringify({code:"precondition_failed",message:fakeKey}));
   await render();
+  // On official slot with no saved provider, official option & 切回官方默认 button are omitted and provider form renders directly.
+  expect(byId("connection-mode")).toBeNull();
+  expect(button("切回官方默认")).toBeUndefined();
   await customForm();
   await click("预览变更");
   expect(container.querySelector('[role="alert"]')).toBeTruthy();
@@ -237,6 +249,7 @@ test("a write finishing after navigation refreshes the remounted view and publis
   const committed = Promise.withResolvers();
   ipc.confirmConnectionSwitch.mockReturnValue(committed.promise);
   await render();
+  await customForm();
   await click("预览变更");
   await click("确认切换");
   await act(async () => root.render(null));
@@ -277,7 +290,6 @@ test("privacy mode hides all custom endpoint and model values, including closed 
 
 test("pasted URL credentials and recognized keys are cleared; matching an opaque secret to a public field stops preview", async () => {
   await render();
-  await select("connection-mode","provider");
   for (const value of [
     "https://user:" + fakeKey + "@" + host, "https://" + host + "?key=" + fakeKey,
     "https://" + host + "#" + fakeKey, fakeKey,
@@ -304,7 +316,6 @@ test("an authorized return from a pending locked switch previews official regard
   ipc.getBuildFlavor.mockResolvedValue({...community, allowCustomEndpoints:false});
   ipc.getConnectionStatus.mockResolvedValue(provider);
   await render();
-  await select("connection-mode","savedProvider");
   ipc.getConnectionStatus.mockResolvedValue({...pending,canReturnOfficial:true});
   await act(async () => window.dispatchEvent(new Event("focus")));
   expect(button("预览切回官方")).toBeTruthy();

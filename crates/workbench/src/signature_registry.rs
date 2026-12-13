@@ -32,6 +32,15 @@ impl SignatureVerifier for ArcSignatureVerifier {
             .verify_store_package_provenance(package_root, expected_package_name)
     }
 
+    fn verify_extracted_msix_provenance(
+        &self,
+        package_root: &Path,
+        expected_package_name: &str,
+    ) -> CodeSignatureStatus {
+        self.0
+            .verify_extracted_msix_provenance(package_root, expected_package_name)
+    }
+
     fn discover_store_package_roots(&self, expected_package_name: &str) -> Vec<PathBuf> {
         self.0.discover_store_package_roots(expected_package_name)
     }
@@ -40,9 +49,9 @@ impl SignatureVerifier for ArcSignatureVerifier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureVerifierPolicy {
     /// Production desktop policy: routes apps with hardware-verified official publisher anchors
-    /// (`codex`, plus any explicitly registered custom pins for `claude` / `antigravity`) through
+    /// (`claude`, `codex`, `antigravity`, plus any explicitly registered custom pins) through
     /// real OS Authenticode / macOS `codesign`+`spctl` verification, and falls back conservatively
-    /// to `UnsignedOrUnverified` for apps whose official cert anchors are awaiting M4 hardware verification.
+    /// to `UnsignedOrUnverified` for any unknown or unpinned app.
     Production,
     /// Conservative deterministic policy for synthetic unsigned test fixtures.
     Conservative,
@@ -148,19 +157,21 @@ mod tests {
         assert_eq!(prod.policy(), SignatureVerifierPolicy::Production);
         assert!(prod.has_active_pin("codex"));
         assert!(prod.has_active_pin("claude"));
-        assert!(!prod.has_active_pin("antigravity"));
+        assert!(prod.has_active_pin("antigravity"));
+        assert!(!prod.has_active_pin("unknown-app"));
 
         // Unpinned apps remain conservative (`UnsignedOrUnverified`).
-        let ag = prod.verifier_for("antigravity");
+        let unpinned = prod.verifier_for("unknown-app");
         assert_eq!(
-            ag.verify_installation(std::path::Path::new("."), None),
+            unpinned.verify_installation(std::path::Path::new("."), None),
             CodeSignatureStatus::UnsignedOrUnverified
         );
-        // Codex & Claude route to PlatformSignatureVerifier and fail safely (never VerifiedOfficial):
+        // Codex, Claude & Antigravity route to PlatformSignatureVerifier and fail safely (never VerifiedOfficial):
         // on macOS `codesign --verify` inspects the bundle root `"."` and reports VerificationFailed;
         // on Windows/Linux a missing `exe_path` returns UnsignedOrUnverified.
         let codex = prod.verifier_for("codex");
         let claude = prod.verifier_for("claude");
+        let ag = prod.verifier_for("antigravity");
         #[cfg(target_os = "macos")]
         {
             assert!(matches!(
@@ -169,6 +180,10 @@ mod tests {
             ));
             assert!(matches!(
                 claude.verify_installation(std::path::Path::new("."), None),
+                CodeSignatureStatus::VerificationFailed { .. }
+            ));
+            assert!(matches!(
+                ag.verify_installation(std::path::Path::new("."), None),
                 CodeSignatureStatus::VerificationFailed { .. }
             ));
         }
@@ -180,6 +195,10 @@ mod tests {
             );
             assert_eq!(
                 claude.verify_installation(std::path::Path::new("."), None),
+                CodeSignatureStatus::UnsignedOrUnverified
+            );
+            assert_eq!(
+                ag.verify_installation(std::path::Path::new("."), None),
                 CodeSignatureStatus::UnsignedOrUnverified
             );
         }
@@ -205,8 +224,8 @@ mod tests {
             CodeSignatureStatus::VerifiedOfficial { .. }
         ));
 
-        let with_ag = prod.with_pin(
-            "antigravity",
+        let with_custom = prod.with_pin(
+            "custom-app",
             OfficialPublisherPin::antigravity(
                 vec!["cn=google llc".into(), "o=google llc".into()],
                 vec!["o=digicert, inc.".into()],
@@ -214,7 +233,7 @@ mod tests {
                 vec![],
             ),
         );
-        assert!(with_ag.has_active_pin("antigravity"));
+        assert!(with_custom.has_active_pin("custom-app"));
 
         let cons = SignatureVerifierRegistry::conservative();
         assert_eq!(cons.policy(), SignatureVerifierPolicy::Conservative);

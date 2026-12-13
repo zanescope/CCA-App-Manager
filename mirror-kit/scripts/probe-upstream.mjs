@@ -27,6 +27,7 @@ import { pathToFileURL } from "node:url";
 
 import { parseSparkleAppcast } from "./lib/sparkle.mjs";
 import { sanitizeObjectKey } from "./lib/catalog.mjs";
+import { isTrustedMsDeliveryHost, resolveMsStorePackageDownload } from "./lib/msstore.mjs";
 
 const MAX_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 6;
@@ -49,10 +50,17 @@ function isPrivateOrLoopbackHost(hostname) {
   return false;
 }
 
-export function validateUpstreamUrl(rawUrl, { allowLocalTest = false } = {}) {
+export function validateUpstreamUrl(
+  rawUrl,
+  { allowLocalTest = false, allowTrustedDeliveryHttp = false } = {},
+) {
   const parsed = new URL(String(rawUrl || "").trim());
   const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
-  if (parsed.protocol !== "https:" && !(allowLocalTest && parsed.protocol === "http:" && isLoopback)) {
+  const allowedHttp =
+    parsed.protocol === "http:" &&
+    ((allowLocalTest && isLoopback) ||
+      (allowTrustedDeliveryHttp && isTrustedMsDeliveryHost(parsed.hostname)));
+  if (parsed.protocol !== "https:" && !allowedHttp) {
     throw new Error(`Upstream URL must use https://: ${rawUrl}`);
   }
   if (!allowLocalTest && isPrivateOrLoopbackHost(parsed.hostname)) {
@@ -252,22 +260,84 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
     };
   }
 
+  if (strategy === "msstore") {
+    const productId = target.productId || target.systemProductId;
+    const resolved = await resolveMsStorePackageDownload({
+      productId,
+      architecture: target.architecture || (String(target.platform || "").includes("arm64") ? "arm64" : "x64"),
+      market: target.market || "US",
+      languages: target.languages || "en-us",
+      fetchImpl,
+    });
+    let version = resolved.packageVersion;
+    if (target.versionFeedUrl && target.buildVersionPath && target.releaseVersionPath) {
+      try {
+        const feedText = await fetchBoundedText(target.versionFeedUrl, { fetchImpl, allowLocalTest });
+        const feedJson = JSON.parse(feedText);
+        const feedBuild = String(getByDotPath(feedJson, target.buildVersionPath) || "").trim();
+        const feedRelease = String(getByDotPath(feedJson, target.releaseVersionPath) || "").trim();
+        // Only adopt the marketing/app.asar releaseVersion when the feed's buildVersion matches
+        // the exact Store MSIX package version — prevents mislabeling a package when feeds drift.
+        if (feedBuild && feedRelease && feedBuild === resolved.packageVersion) {
+          version = feedRelease;
+        }
+      } catch {
+        // Optional feed lookup failed; fall back cleanly to authoritative Store packageVersion.
+      }
+    }
+    return {
+      url: resolved.url,
+      version,
+      expectedSizeBytes: resolved.sizeBytes,
+      expectedSha256: resolved.expectedSha256,
+      expectedSha512: null,
+      expectedSha1Base64: resolved.expectedSha1Base64,
+      allowTrustedDeliveryHttp: resolved.allowTrustedDeliveryHttp,
+      etag: resolved.packageFullName,
+      releaseNotesUrl: target.releaseNotesUrl || null,
+    };
+  }
+
   if (strategy === "json-feed") {
     const rawText = await fetchBoundedText(target.feedUrl, { fetchImpl, allowLocalTest });
     const json = JSON.parse(rawText);
     const urlValue = target.urlPath ? getByDotPath(json, target.urlPath) : target.staticUrl;
-    const versionValue = getByDotPath(json, target.versionPath);
+    let versionValue = getByDotPath(json, target.versionPath);
     const shaValue = target.sha256Path ? getByDotPath(json, target.sha256Path) : null;
     if (!urlValue || !versionValue) {
       throw new Error(`JSON feed missing url (${target.urlPath || "staticUrl"}) or version (${target.versionPath}) for ${target.id}`);
     }
     const validUrl = validateUpstreamUrl(String(urlValue), { allowLocalTest }).toString();
+    // Guard static CDN URLs (such as OpenAI's ChatGPT-x64.msix) against lagging behind JSON feeds:
+    // if Azure Blob metadata reports `x-ms-meta-package_version` and it disagrees with the feed's
+    // `buildVersionPath`, refuse to stamp the newer feed version onto the stale binary.
+    if (!target.urlPath && target.staticUrl) {
+      try {
+        const headResp = await fetchImpl(validUrl, {
+          method: "HEAD",
+          redirect: "manual",
+          headers: { "User-Agent": "cca-mirror-prober/1.0" },
+        });
+        await headResp.body?.cancel?.().catch(() => {});
+        const blobPkgVer = headResp.headers?.get?.("x-ms-meta-package_version")?.trim();
+        const feedBuildVer = target.buildVersionPath
+          ? String(getByDotPath(json, target.buildVersionPath) || "").trim()
+          : "";
+        if (blobPkgVer && feedBuildVer && blobPkgVer !== feedBuildVer) {
+          versionValue = blobPkgVer;
+        }
+      } catch {
+        // Ignore non-fatal HEAD probe failures when servers disallow HEAD.
+      }
+    }
     return {
       url: validUrl,
       version: String(versionValue).trim(),
       expectedSizeBytes: null,
       expectedSha256: typeof shaValue === "string" && /^[0-9a-fA-F]{64}$/.test(shaValue.trim()) ? shaValue.trim().toLowerCase() : null,
       expectedSha512: null,
+      expectedSha1Base64: null,
+      allowTrustedDeliveryHttp: false,
       etag: null,
       releaseNotesUrl: target.releaseNotesUrl || null,
     };
@@ -318,9 +388,14 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
 export async function downloadAndHashFile(
   urlStr,
   destPath,
-  { fetchImpl = globalThis.fetch, allowLocalTest = false, maxBytes = DEFAULT_MAX_INSTALLER_BYTES } = {},
+  {
+    fetchImpl = globalThis.fetch,
+    allowLocalTest = false,
+    allowTrustedDeliveryHttp = false,
+    maxBytes = DEFAULT_MAX_INSTALLER_BYTES,
+  } = {},
 ) {
-  let current = validateUpstreamUrl(urlStr, { allowLocalTest }).toString();
+  let current = validateUpstreamUrl(urlStr, { allowLocalTest, allowTrustedDeliveryHttp }).toString();
   let resp = null;
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
     const candidate = await fetchImpl(current, {
@@ -331,7 +406,10 @@ export async function downloadAndHashFile(
     if (candidate.status >= 300 && candidate.status < 400) {
       const location = candidate.headers.get("location");
       if (!location) throw new Error(`Download redirect ${candidate.status} missing Location header.`);
-      current = validateUpstreamUrl(new URL(location, current).toString(), { allowLocalTest }).toString();
+      current = validateUpstreamUrl(new URL(location, current).toString(), {
+        allowLocalTest,
+        allowTrustedDeliveryHttp,
+      }).toString();
       continue;
     }
     if (!candidate.ok || !candidate.body) {
@@ -346,6 +424,7 @@ export async function downloadAndHashFile(
   const tempPath = `${destPath}.part`;
   const hasher256 = crypto.createHash("sha256");
   const hasher512 = crypto.createHash("sha512");
+  const hasher1 = crypto.createHash("sha1");
   let sizeBytes = 0;
 
   try {
@@ -359,6 +438,7 @@ export async function downloadAndHashFile(
       }
       hasher256.update(chunk);
       hasher512.update(chunk);
+      hasher1.update(chunk);
     });
     await pipeline(nodeStream, out);
     fs.renameSync(tempPath, destPath);
@@ -376,6 +456,7 @@ export async function downloadAndHashFile(
     sizeBytes,
     sha256: hasher256.digest("hex"),
     sha512Base64: hasher512.digest("base64"),
+    sha1Base64: hasher1.digest("base64"),
   };
 }
 
@@ -454,9 +535,14 @@ export async function runProbeCycle({
     }
 
     const localPath = path.join(outDir, ...objectKey.split("/"));
+    const requireDigest = Boolean(candidate.allowTrustedDeliveryHttp);
+    if (requireDigest && !candidate.expectedSha256 && !candidate.expectedSha1Base64) {
+      throw new Error(`Refusing unverified HTTP delivery download without digest for ${slotKey}`);
+    }
     const downloaded = await downloadAndHashFile(candidate.url, localPath, {
       fetchImpl,
       allowLocalTest,
+      allowTrustedDeliveryHttp: Boolean(candidate.allowTrustedDeliveryHttp),
       maxBytes: config.maxInstallerBytes || DEFAULT_MAX_INSTALLER_BYTES,
     });
     if (candidate.expectedSizeBytes && downloaded.sizeBytes !== candidate.expectedSizeBytes) {
@@ -472,6 +558,11 @@ export async function runProbeCycle({
     if (candidate.expectedSha512 && downloaded.sha512Base64 !== candidate.expectedSha512) {
       throw new Error(
         `SHA-512 mismatch for ${slotKey}: expected ${candidate.expectedSha512}, got ${downloaded.sha512Base64}`,
+      );
+    }
+    if (candidate.expectedSha1Base64 && downloaded.sha1Base64 !== candidate.expectedSha1Base64) {
+      throw new Error(
+        `SHA-1 mismatch for ${slotKey}: expected ${candidate.expectedSha1Base64}, got ${downloaded.sha1Base64}`,
       );
     }
 

@@ -11,9 +11,8 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use adapter_antigravity::{
-    default_antigravity_userdata_roots, discover_cache_dirs,
-    plan_antigravity_asar_file_with_record, BrandTitleMode, RecordedAsarPatch,
-    ALLOWED_CACHE_DIR_NAMES,
+    default_antigravity_userdata_roots, discover_cache_dirs, plan_antigravity_asar_file,
+    BrandTitleMode, ALLOWED_CACHE_DIR_NAMES,
 };
 
 use super::*;
@@ -221,44 +220,34 @@ impl OperationCoordinator {
         let lock = &session.locks.install;
         let pure_target = &session.target;
 
-        let effective_pack_dir =
-            self.resolve_effective_pack_dir(options.override_pack_dir.as_deref());
-        let (pack, pack_source_kind) = resolve_pack(
-            effective_pack_dir.as_deref(),
+        let (pack, pack_source_kind) = self.resolve_localization_pack(
+            options.override_pack_dir.as_deref(),
             session.adapter.kind,
             options.locale,
         )?;
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
-        // A second localization sees a different digest. Bind it to the exact output of
-        // this installation's previous committed operation before reusing its original anchor.
-        let active = if pack.preload_anchors.is_empty() {
-            None
-        } else {
-            load_active_backup(&lock.backups_dir())?
-        };
-        let record = active
-            .as_ref()
-            .filter(|b| b.root_id == lock.root_id() && b.app == pure_target.app && !b.archived)
-            .and_then(|b| {
-                Some(RecordedAsarPatch {
-                    client_version: &b.app_version,
-                    patched_sha256: b.last_patched_files.get("primary_asar")?,
-                    original_sha256: &b
-                        .files
-                        .iter()
-                        .find(|f| f.role == "primary_asar")?
-                        .original_sha256,
-                })
-            });
-        let plan = plan_antigravity_asar_file_with_record(
+        let input = TranslationInput::new(
+            lock,
+            "antigravity",
+            "primary_asar",
             &pure_target.primary_asar,
+        )?;
+        let mut plan = plan_antigravity_asar_file(
+            &input.path,
             &pack,
             options.brand_title_mode,
             &asar_core::spooled_replacements(scratch.path()),
-            record,
         )?;
+        if input.path != pure_target.primary_asar {
+            plan.preserve_active_portal(
+                &pure_target.primary_asar,
+                &asar_core::spooled_replacements(scratch.path()),
+            )?;
+        }
+        input.bind(&pure_target.primary_asar, &mut plan.spec)?;
+        plan.already_up_to_date = plan.spec.is_empty();
 
         let cache_roots = options
             .cache_data_roots

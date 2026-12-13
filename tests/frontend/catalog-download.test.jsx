@@ -5,15 +5,18 @@ import { BusyProvider } from "../../src/shared/BusyButton";
 import { FlavorProvider } from "../../src/app/FlavorContext";
 import { InstallerCatalogSection } from "../../src/features/lifecycle/InstallerCatalogSection";
 import { LocalizationPage } from "../../src/features/localization/LocalizationPage";
+import { RunningProcessDialog } from "../../src/features/localization/RunningProcessDialog";
+import { SidebarAppManagementPage } from "../../src/features/localization/SidebarAppManagementPage";
 import {
   BUILTIN_GITHUB_MIRROR_PROXIES,
   DEFAULT_GITHUB_CATALOG_URL,
+  LAST_FETCHED_CATALOG_STORAGE_KEY,
   buildDefaultDownloadSources,
   isGitHubHostedUrl,
   resolveStandaloneManifestUrl,
   validateCustomSourceInput,
 } from "../../src/features/lifecycle/catalogSources";
-import { compareVersions, evaluateAllClientUpdates } from "../../src/features/lifecycle/clientUpdates";
+import { compareVersions, evaluateAllClientUpdates, hasNoClientUpdate } from "../../src/features/lifecycle/clientUpdates";
 import { useLifecycle } from "../../src/features/lifecycle/useLifecycle";
 import * as ipc from "../../src/shared/ipc";
 
@@ -27,6 +30,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   window.localStorage.removeItem("cca.ui.catalogSources.v1");
   window.localStorage.removeItem("cca.ui.selectedCatalogSource.v1");
+  window.localStorage.removeItem(LAST_FETCHED_CATALOG_STORAGE_KEY);
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -37,6 +41,7 @@ afterEach(async () => {
   container.remove();
   window.localStorage.removeItem("cca.ui.catalogSources.v1");
   window.localStorage.removeItem("cca.ui.selectedCatalogSource.v1");
+  window.localStorage.removeItem(LAST_FETCHED_CATALOG_STORAGE_KEY);
 });
 
 function CatalogHarness({ privacyMode = false, onStatus = vi.fn() }) {
@@ -102,17 +107,15 @@ test("buildDefaultDownloadSources treats flavor mirrorBaseUrls as standalone man
   expect(isGitHubHostedUrl("https://github.com/org/repo/releases/download/v1/app.msix")).toBe(true);
   expect(isGitHubHostedUrl("https://downloads.claude.ai/releases/Claude.exe")).toBe(false);
 
-  // Community edition prioritizes domestic GitHub mirrors before direct GitHub
+  // Community edition prioritizes domestic GitHub mirror before direct GitHub
   const communitySources = buildDefaultDownloadSources(null);
   expect(communitySources.map((s) => s.label)).toEqual([
     "国内镜像 · gh-proxy.com",
-    "国内镜像 · ghfast.top",
     "GitHub 直连",
   ]);
   expect(communitySources[0].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[0].mirrorPrefix);
-  expect(communitySources[1].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[1].mirrorPrefix);
-  expect(communitySources[2].manifestUrl).toBe(DEFAULT_GITHUB_CATALOG_URL);
-  expect(communitySources[2].mirrorPrefix).toBeNull();
+  expect(communitySources[1].manifestUrl).toBe(DEFAULT_GITHUB_CATALOG_URL);
+  expect(communitySources[1].mirrorPrefix).toBeNull();
 
   // Proxy prefix validation rejects non-standard explicit ports
   const badPort = validateCustomSourceInput({
@@ -235,7 +238,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     exportedPath: `C:/Users/demo/Downloads/${params.appId}-${params.version}-windows-x64.${params.appId === "codex-desktop" ? "zip" : "exe"}`,
     fileName: `${params.appId}-${params.version}-windows-x64.${params.appId === "codex-desktop" ? "zip" : "exe"}`,
     sourceUrl: params.selectedSourceUrl,
-    sizeBytes: 1024,
+    sizeBytes: sampleManifest.apps.find((entry) => entry.id === params.appId).sizeBytes,
     sha256: params.appId === "codex-desktop" ? codexSha : claudeSha,
     resumedFromBytes: 0,
   }));
@@ -276,7 +279,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
   await act(async () => selectEl.click());
   const sourceMenu = selectEl.closest(".custom-select")?.querySelector('[role="listbox"]');
   expect(sourceMenu.textContent).toContain("国内镜像 · gh-proxy.com");
-  expect(sourceMenu.textContent).toContain("国内镜像 · ghfast.top");
+  expect(sourceMenu.textContent).not.toContain("ghfast.top");
   expect(sourceMenu.textContent).toContain("GitHub 直连");
   await act(async () => selectEl.click());
 
@@ -351,6 +354,8 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
   const saveBtn2 = [...addBox2.querySelectorAll("button")].find((b) => b.textContent === "保存并切换至此源");
   await act(async () => saveBtn2.click());
 
+  expect(container.querySelector(".catalog-item-card")).toBeNull();
+  await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent === "检查更新并拉取列表").click());
   // Non-GitHub entries (Claude downloads.claude.ai) display a clear warning under proxy prefix mode
   expect(container.textContent).toContain("当前节点非 GitHub 域名");
 
@@ -413,6 +418,8 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
   const manifestSha = "1".repeat(64);
   const msixSha = "2".repeat(64);
   const dmgSha = "3".repeat(64);
+  const msixPackageVersion = "26.1201.5006.0";
+  const msixFileName = `codex-desktop-${msixPackageVersion}-windows-x64.msix`;
   ipc.fetchCatalogManifest.mockResolvedValue({
     manifestSource: "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json",
     publishedAt: "2026-12-08T00:00:00Z",
@@ -465,16 +472,17 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
   ipc.downloadAndStageCatalogArtifact.mockImplementation(async (params) => ({
     appId: params.appId,
     version: params.version,
+    msixPackageVersion: params.platform === "windows-x64" ? msixPackageVersion : undefined,
     platform: params.platform,
     installerKind: "native-installer",
     verifiedPath: `C:/state/downloads/${params.platform === "windows-x64" ? msixSha : dmgSha}.verified`,
-    exportedPath: `C:/Users/demo/Downloads/${params.platform === "windows-x64" ? "codex-desktop-26.1201.41126-windows-x64.msix" : "claude-desktop-18.35363.2-macos-arm64.dmg"}`,
+    exportedPath: `C:/Users/demo/Downloads/${params.platform === "windows-x64" ? msixFileName : "claude-desktop-18.35363.2-macos-arm64.dmg"}`,
     fileName:
       params.platform === "windows-x64"
-        ? "codex-desktop-26.1201.41126-windows-x64.msix"
+        ? msixFileName
         : "claude-desktop-18.35363.2-macos-arm64.dmg",
     sourceUrl: params.selectedSourceUrl,
-    sizeBytes: 1024,
+    sizeBytes: params.platform === "windows-x64" ? 727816422 : 120000000,
     sha256: params.platform === "windows-x64" ? msixSha : dmgSha,
     resumedFromBytes: 0,
   }));
@@ -487,8 +495,8 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
   });
   ipc.launchVerifiedInstaller.mockResolvedValue({
     appId: "codex-desktop",
-    fileName: "codex-desktop-26.1201.41126-windows-x64.msix",
-    targetPath: "C:/Users/demo/Downloads/codex-desktop-26.1201.41126-windows-x64.msix",
+    fileName: msixFileName,
+    targetPath: `C:/Users/demo/Downloads/${msixFileName}`,
     sha256: msixSha,
     launchMode: "system-open",
     exitCode: null,
@@ -512,6 +520,8 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
     (b) => b.textContent.includes("仅下载") || b.textContent.includes("下载安装包"),
   );
   await act(async () => dlWinBtn.click());
+  expect(container.textContent).toContain(`v${msixPackageVersion}`);
+  expect(container.textContent).not.toContain("v26.1201.41126");
 
   // Codex MSIX on Windows offers BOTH one-click portable install AND optional system MSIX install
   const portableBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "一键便携安装并汉化");
@@ -530,7 +540,7 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
   await act(async () => sysInstallBtn.click());
   expect(ipc.launchVerifiedInstaller).toHaveBeenCalledWith(
     "codex-desktop",
-    "codex-desktop-26.1201.41126-windows-x64.msix",
+    msixFileName,
     msixSha,
   );
 
@@ -761,12 +771,18 @@ test("compareVersions and client update check drive one-click update across Loca
     sha256: params.appId === "codex-desktop" ? codexSha : agSha,
     resumedFromBytes: 0,
   }));
-  ipc.importLocalCodexArchive.mockResolvedValue({
-    installId: "codex-managed-1",
-    installRoot: "C:/Apps/codex",
-    detectedVersion: "26.1201.41126",
+  ipc.upgradeCodexMsixStore.mockResolvedValue({
+    method: "mirror-msix-appx",
+    beforeVersion: "26.1101.0",
+    afterVersion: "26.1201.41126",
+    beforePackageVersion: "26.1101.0.0",
+    afterPackageVersion: "26.1201.5006.0",
+    storeInstallRoot: "C:/Program Files/WindowsApps/OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0",
+    mirrorSkippedReason: null,
+    portableSynced: true,
+    portableInstallRoot: "C:/Apps/codex",
     relocalizeStatus: "applied",
-    relocalizeDetail: "已完成版本 26.1201.41126 的升级交接并重新应用汉化",
+    summary: "已通过镜像源原地升级微软商店版 Codex（v26.1101.0 → v26.1201.41126）。已同步更新便携副本并重新应用汉化增强。",
   });
   ipc.launchVerifiedInstaller.mockResolvedValue({
     appId: "antigravity-desktop",
@@ -846,17 +862,23 @@ test("compareVersions and client update check drive one-click update across Loca
   });
 
   // Claude is up-to-date
-  expect(container.textContent).toContain("最新");
+  expect(container.querySelector(".step-summary").textContent).toContain("暂无更新");
+  const claudeCard = [...container.querySelectorAll(".catalog-item-card")].find(
+    (card) => card.textContent.includes("Claude 桌面端"),
+  );
+  expect([...claudeCard.querySelectorAll(".status-badge")].map((badge) => badge.textContent.trim())).toContain("暂无更新");
 
-  // Switch to Codex tab -> sees v26.1201.41126 update & one-click upgrades managed portable dir in-place!
+  // The Store package version is only available after the verified MSIX is inspected.
   const codexTab = container.querySelector('[data-client-switch="codex"]');
   await act(async () => codexTab.click());
-  expect(container.textContent).toContain("v26.1201.41126 可用");
+  expect(container.textContent).toContain("MSIX 版本待校验");
+  expect(container.textContent).not.toContain("v26.1201.41126 可用");
 
   const codexUpdateBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent.includes("一键更新到 v26.1201.41126"),
+    b.textContent.trim() === "一键更新",
   );
   expect(codexUpdateBtn).toBeTruthy();
+  expect(codexUpdateBtn.textContent).not.toContain("26.1201.41126");
   await act(async () => codexUpdateBtn.click());
   expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -866,11 +888,12 @@ test("compareVersions and client update check drive one-click update across Loca
       exportToDownloads: true,
     }),
   );
-  expect(ipc.importLocalCodexArchive).toHaveBeenCalledWith(
+  expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledWith(
     expect.objectContaining({
       archivePath: `C:/state/downloads/${codexSha}.verified`,
-      destRoot: "C:/Apps/codex",
       expectedSha256: codexSha,
+      catalogVersion: "26.1201.41126",
+      syncPortableIfPresent: true,
       autoRelocalize: true,
     }),
   );
@@ -879,9 +902,10 @@ test("compareVersions and client update check drive one-click update across Loca
   const agTab = container.querySelector('[data-client-switch="antigravity"]');
   await act(async () => agTab.click());
   const agUpdateBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent.includes("一键更新到 v2.38.0"),
+    b.textContent.trim() === "一键更新",
   );
   expect(agUpdateBtn).toBeTruthy();
+  expect(agUpdateBtn.textContent).not.toContain("2.38.0");
   await act(async () => agUpdateBtn.click());
   expect(ipc.launchVerifiedInstaller).toHaveBeenCalledWith(
     "antigravity-desktop",
@@ -905,9 +929,12 @@ test("compareVersions and client update check drive one-click update across Loca
   expect(summary.byClient.codex.status).toBe("up-to-date");
   expect(summary.byClient.claude.status).toBe("up-to-date");
   expect(summary.byClient.antigravity.status).toBe("ahead");
+  expect(Object.values(summary.byClient).every((item) => hasNoClientUpdate(item.status))).toBe(true);
+  expect(hasNoClientUpdate("unchecked")).toBe(false);
+  expect(hasNoClientUpdate("not-installed")).toBe(false);
 });
 
-test("Step 1 一键下载并安装 chains manifest fetch -> artifact download -> installer launch even when privacyMode is true", async () => {
+test("Step 1 downloads in privacy mode and leaves an unpinned macOS installer for manual review", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
@@ -1045,9 +1072,931 @@ test("Step 1 一键下载并安装 chains manifest fetch -> artifact download ->
       exportToDownloads: true,
     }),
   );
-  expect(ipc.launchVerifiedInstaller).toHaveBeenCalledWith(
-    "claude-desktop",
-    "Claude-1.2.3-macos-arm64.dmg",
-    claudeSha,
+  expect(ipc.launchVerifiedInstaller).not.toHaveBeenCalled();
+
+  // Floating route menu switches route in one click without inserting an in-flow block
+  const switchBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "切换线路");
+  expect(switchBtn).toBeTruthy();
+  await act(async () => switchBtn.click());
+  expect(container.querySelector(".source-picker-popover")).toBeNull();
+  const routeMenu = container.querySelector('[role="menu"][aria-label="切换下载线路"]');
+  expect(routeMenu).toBeTruthy();
+  const routeItems = [...routeMenu.querySelectorAll('[role="menuitemradio"]')];
+  expect(routeItems.map((el) => el.textContent?.trim())).toEqual([
+    "国内镜像 · gh-proxy.com",
+    "GitHub 直连",
+  ]);
+  expect(routeItems[0].getAttribute("aria-checked")).toBe("true");
+  await act(async () => routeItems[1].click());
+  expect(container.querySelector('[role="menu"][aria-label="切换下载线路"]')).toBeNull();
+  expect(switchBtn.getAttribute("title")).toBe("当前线路：GitHub 直连");
+});
+
+test("Codex one-click update opens RunningProcessDialog on process_running, closes Codex, and retries install without re-downloading", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.scanAllApps.mockResolvedValue({
+    os: "windows",
+    arch: "x86_64",
+    codex: {
+      detected: true,
+      installKind: "portable",
+      installRoot: "C:/Apps/codex",
+      asarPath: "C:/Apps/codex/resources/app.asar",
+      appVersion: "26.1201.41126",
+      hasBackup: false,
+      localized: false,
+      cliDetected: false,
+      portableRecommended: false,
+      notes: [],
+    },
+    claude: { detected: false, cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+    antigravity: { detected: false, cacheDirsFound: 0, hasBackup: false, notes: [] },
+  });
+  ipc.listManagedInstallations.mockResolvedValue([
+    {
+      installId: "codex-1",
+      appId: "codex",
+      installMethod: "portable-zip",
+      installRoot: "C:/Apps/codex",
+    },
+  ]);
+  ipc.getConfigHealth.mockResolvedValue({ status: "healthy", issues: [], pendingTransactions: [], blockedTransactions: [] });
+
+  const codexSha = "a".repeat(64);
+  const manifestSha = "b".repeat(64);
+  ipc.fetchCatalogManifest.mockResolvedValue({
+    manifestSource: DEFAULT_GITHUB_CATALOG_URL,
+    publishedAt: "2026-12-11T00:00:00Z",
+    manifestSha256: manifestSha,
+    pinned: false,
+    rawCatalog: "{}",
+    apps: [
+      {
+        id: "codex-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: "26.1209.21055",
+        installerKind: "portable-zip",
+        sizeBytes: 1024,
+        sha256: codexSha,
+        releaseNotesUrl: null,
+        binaryName: null,
+        sources: [{ kind: "mirror", regionHint: "global", priority: 1, host: "github.com", url: "https://github.com/zanescope/cca-app-mirror/releases/download/v1/Codex.msix" }],
+      },
+    ],
+  });
+  ipc.downloadAndStageCatalogArtifact.mockResolvedValue({
+    appId: "codex-desktop",
+    version: "26.1209.21055",
+    platform: "windows-x64",
+    installerKind: "portable-zip",
+    verifiedPath: `C:/state/downloads/${codexSha}.verified`,
+    exportedPath: "C:/Downloads/Codex.msix",
+    fileName: "Codex.msix",
+    sourceUrl: "https://github.com/zanescope/cca-app-mirror/releases/download/v1/Codex.msix",
+    sizeBytes: 1024,
+    sha256: codexSha,
+    resumedFromBytes: 0,
+  });
+  ipc.importLocalCodexArchive
+    .mockRejectedValueOnce({
+      code: "process_running",
+      message: "检测到目标进程正在运行（Codex.exe），当前均为后台无窗口进程（可能驻留在系统托盘或后台服务），请先完全退出应用后再执行操作。",
+    })
+    .mockResolvedValueOnce({
+      relocalizeDetail: "已更新 Codex 到 v26.1209.21055 并完成汉化。",
+    });
+  ipc.closeAppProcesses.mockResolvedValue({
+    app: "codex",
+    closedProcesses: ["Codex.exe"],
+    remainingProcesses: [],
+    alreadyStopped: false,
+    usedForce: false,
+    guidance: "",
+  });
+
+  const statuses = [];
+  function UpdateProcessHarness() {
+    const lifecycle = useLifecycle({
+      onStatus: (msg) => statuses.push(msg),
+      getStatusGeneration: () => 0,
+      clearOwnedStatus: () => {},
+      refreshAuditLogs: async () => {},
+    });
+    return (
+      <>
+        <LocalizationPage
+          scan={lifecycle.scan}
+          privacyMode={false}
+          actions={{}}
+          lifecycle={lifecycle}
+          selectedClient="codex"
+        />
+        <RunningProcessDialog
+          prompt={lifecycle.runningProcessPrompt}
+          onConfirm={lifecycle.confirmCloseAndContinue}
+          onCancel={lifecycle.dismissRunningProcessPrompt}
+        />
+      </>
+    );
+  }
+
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <UpdateProcessHarness />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
   );
+
+  // Trigger check updates first so Codex shows 一键更新
+  const checkBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "检查更新");
+  await act(async () => checkBtn.click());
+  const updateBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "一键更新");
+  expect(updateBtn).toBeTruthy();
+  await act(async () => updateBtn.click());
+
+  // ProcessRunning MUST open the confirmation modal instead of showing a failure toast!
+  expect(statuses.some((m) => m.includes("下载并安装失败"))).toBe(false);
+  const dialog = container.querySelector('[role="alertdialog"]');
+  expect(dialog).toBeTruthy();
+  expect(dialog.textContent).toContain("Codex 仍有后台进程运行");
+  expect(dialog.textContent).toContain("Codex.exe");
+  const confirmBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "关闭并继续更新");
+  expect(confirmBtn).toBeTruthy();
+
+  await act(async () => confirmBtn.click());
+
+  // Closes Codex, retries importLocalCodexArchive directly without re-downloading, and reports success!
+  expect(ipc.closeAppProcesses).toHaveBeenCalledWith("codex", "C:/Apps/codex");
+  expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledTimes(1);
+  expect(ipc.importLocalCodexArchive).toHaveBeenCalledTimes(2);
+  expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(statuses[statuses.length - 1]).toContain("已更新 Codex 到 v26.1209.21055");
+});
+
+test.each([
+  { scenario: "a portable update", installerKind: "portable-zip", cachedPackageVersion: null },
+  { scenario: "the installed Store package with a newer directory label", installerKind: "native-installer", cachedPackageVersion: "26.1209.2770.0" },
+  { scenario: "a genuinely newer Store package", installerKind: "native-installer", cachedPackageVersion: "26.1209.4107.0" },
+  {
+    scenario: "a new artifact digest with the same directory label",
+    installerKind: "native-installer",
+    cachedPackageVersion: "26.1209.2770.0",
+    hasNewDigest: true,
+  },
+])("reopening checks $scenario without startup network calls", async ({ installerKind, cachedPackageVersion, hasNewDigest }) => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  const codexSha = "c".repeat(64);
+  const manifestSha = "d".repeat(64);
+  const isStore = installerKind === "native-installer";
+  const catalogVersion = isStore ? "26.1209.32027" : "26.1209.21055";
+  const savedManifest = {
+    manifestSource: DEFAULT_GITHUB_CATALOG_URL,
+    publishedAt: "2026-12-11T00:00:00Z",
+    manifestSha256: manifestSha,
+    pinned: false,
+    rawCatalog: "{}",
+    apps: [
+      {
+        id: "codex-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: catalogVersion,
+        installerKind,
+        sizeBytes: 727000000,
+        sha256: codexSha,
+        releaseNotesUrl: null,
+        binaryName: null,
+        sources: [{ kind: "mirror", regionHint: "global", priority: 1, host: "github.com", url: "https://github.com/zanescope/cca-app-mirror/releases/download/v1/Codex.msix" }],
+      },
+    ],
+  };
+  window.localStorage.setItem(
+    LAST_FETCHED_CATALOG_STORAGE_KEY,
+    JSON.stringify({ sourceId: "github-mirror-gh-proxy", manifest: savedManifest }),
+  );
+  ipc.scanAllApps.mockResolvedValue({
+    os: "windows",
+    arch: "x86_64",
+    codexMsixPackageVersion: isStore ? "26.1209.2770.0" : undefined,
+    codex: {
+      detected: true,
+      installKind: isStore ? "msix-store" : "portable",
+      installRoot: "C:/Apps/codex",
+      asarPath: "C:/Apps/codex/resources/app.asar",
+      appVersion: isStore ? "26.1209.22210" : "26.1201.41126",
+      hasBackup: false,
+      localized: false,
+      cliDetected: false,
+      portableRecommended: false,
+      notes: [],
+    },
+    claude: { detected: false, cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+    antigravity: { detected: false, cacheDirsFound: 0, hasBackup: false, notes: [] },
+  });
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({ status: "healthy", issues: [], pendingTransactions: [], blockedTransactions: [] });
+  ipc.listCachedCatalogArtifacts.mockResolvedValue([
+    {
+      sha256: hasNewDigest ? "9".repeat(64) : codexSha,
+      sizeBytes: 727000000,
+      ...(cachedPackageVersion && {
+        codexStoreVersions: {
+          cachedPackageVersion,
+          installedPackageVersion: "26.1209.2770.0",
+          installedAppVersion: "26.1209.22210",
+        },
+      }),
+    },
+  ]);
+
+  function RestartHarness({ sidebar = false }) {
+    const lifecycle = useLifecycle({
+      onStatus: () => {},
+      getStatusGeneration: () => 0,
+      clearOwnedStatus: () => {},
+      refreshAuditLogs: async () => {},
+    });
+    if (sidebar) {
+      return (
+        <SidebarAppManagementPage
+          scan={lifecycle.scan}
+          privacyMode={false}
+          actions={{}}
+          lifecycle={lifecycle}
+          selectedClient="codex"
+          handleCodexPortableClone={lifecycle.handleCodexPortableClone}
+        />
+      );
+    }
+    return (
+      <LocalizationPage
+        scan={lifecycle.scan}
+        privacyMode={false}
+        actions={{}}
+        lifecycle={lifecycle}
+        selectedClient="codex"
+      />
+    );
+  }
+
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <RestartHarness />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+
+  expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
+  expect(ipc.listCachedCatalogArtifacts).toHaveBeenCalledWith(isStore ? codexSha : undefined);
+  const updateBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "一键更新");
+  if (isStore) expect(container.textContent).not.toContain("v26.1209.32027");
+  if (cachedPackageVersion === "26.1209.2770.0" && !hasNewDigest) {
+    expect(container.textContent).toContain("已安装 v26.1209.2770.0 · 暂无更新");
+    expect(updateBtn).toBeUndefined();
+
+    await act(async () => root.render(
+      <FlavorProvider><BusyProvider><RestartHarness sidebar /></BusyProvider></FlavorProvider>,
+    ));
+    expect(container.querySelector('[data-client-switch="codex"] .switcher-meta').textContent).toContain("暂无更新");
+    const heroLabels = [...container.querySelectorAll(".client-hero-row .status-badge")]
+      .map((badge) => badge.textContent.trim());
+    expect(heroLabels).toContain("暂无更新");
+  } else {
+    expect(container.textContent).toContain(
+      hasNewDigest ? "MSIX 版本待校验" : `v${cachedPackageVersion ?? catalogVersion} 已下载`,
+    );
+    expect(updateBtn).toBeTruthy();
+    expect(updateBtn.getAttribute("title")).toContain(hasNewDigest ? "刷新安装包清单" : "本地已缓存");
+  }
+});
+
+test("Windows Codex one-click update fetches the latest catalog before trying its mirror and then the Store", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  const events = [];
+  let scanCount = 0;
+  ipc.scanAllApps.mockImplementation(async () => {
+    scanCount += 1;
+    events.push(`scan:${scanCount}`);
+    const upgraded = scanCount >= 2;
+    return {
+      os: "windows",
+      arch: "x86_64",
+      codexMsixPackageVersion: upgraded ? "26.1209.2433.0" : "26.1201.5006.0",
+      codex: {
+        detected: true,
+        installKind: "msix-store",
+        installRoot: upgraded
+          ? "C:/Program Files/WindowsApps/OpenAI.Codex_26.1209.2433.0_x64__2p2nqsd0c76g0"
+          : "C:/Program Files/WindowsApps/OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0",
+        asarPath: upgraded
+          ? "C:/Program Files/WindowsApps/OpenAI.Codex_26.1209.2433.0_x64__2p2nqsd0c76g0/app/resources/app.asar"
+          : "C:/Program Files/WindowsApps/OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0/app/resources/app.asar",
+        appVersion: upgraded ? "26.1209.21633" : "26.1201.41126",
+        hasBackup: false,
+        localized: false,
+        cliDetected: false,
+        portableRecommended: true,
+        notes: [],
+      },
+      claude: { detected: false, cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+      antigravity: { detected: false, cacheDirsFound: 0, hasBackup: false, notes: [] },
+    };
+  });
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.listCachedCatalogArtifacts.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({ status: "healthy", issues: [], pendingTransactions: [], blockedTransactions: [] });
+
+  const codexSha = "e".repeat(64);
+  const manifestSha = "f".repeat(64);
+  const initialManifest = {
+    manifestSource: DEFAULT_GITHUB_CATALOG_URL,
+    publishedAt: "2026-12-11T00:00:00Z",
+    manifestSha256: manifestSha,
+    pinned: false,
+    rawCatalog: "{}",
+    apps: [
+      {
+        id: "codex-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: "26.1209.21055",
+        installerKind: "native-installer",
+        systemProductId: "9PLM9XGG6VKS",
+        sizeBytes: 727000000,
+        sha256: codexSha,
+        releaseNotesUrl: null,
+        binaryName: null,
+        sources: [{ kind: "mirror", regionHint: "global", priority: 1, host: "github.com", url: "https://github.com/zanescope/cca-app-mirror/releases/download/v1/Codex.msix" }],
+      },
+    ],
+  };
+  const latestApps = [{ ...initialManifest.apps[0], sha256: "a".repeat(64) }];
+  const latestManifest = {
+    ...initialManifest,
+    manifestSha256: "b".repeat(64),
+    rawCatalog: JSON.stringify({ apps: latestApps }),
+    apps: latestApps,
+  };
+  ipc.fetchCatalogManifest.mockResolvedValueOnce(initialManifest).mockResolvedValueOnce(latestManifest);
+  // Simulate mirror download timeout -> must fall back seamlessly to winget/Store upgrade!
+  ipc.downloadAndStageCatalogArtifact.mockRejectedValueOnce({
+    code: "timeout",
+    message: "镜像下载超时",
+  });
+  ipc.upgradeCodexMsixStore.mockResolvedValueOnce({
+    method: "winget-msstore",
+    beforeVersion: "26.1201.41126",
+    afterVersion: "26.1209.21633",
+    beforePackageVersion: "26.1201.5006.0",
+    afterPackageVersion: "26.1209.2433.0",
+    storeInstallRoot: "C:/Program Files/WindowsApps/OpenAI.Codex_26.1209.2433.0_x64__2p2nqsd0c76g0",
+    mirrorSkippedReason: "镜像源安装包尚未同步新版",
+    portableSynced: false,
+    portableInstallRoot: null,
+    relocalizeStatus: null,
+    summary: "已自动通过微软商店（winget）原地升级 Codex（v26.1201.5006.0 → v26.1209.2433.0）。",
+  });
+
+  const notices = [];
+  function StoreUpgradeHarness() {
+    const lifecycle = useLifecycle({
+      onStatus: (msg, opts) => {
+        events.push(`notice:${msg}`);
+        notices.push({ msg, opts });
+      },
+      getStatusGeneration: () => 0,
+      clearOwnedStatus: () => {},
+      refreshAuditLogs: async () => {},
+    });
+    return (
+      <LocalizationPage
+        scan={lifecycle.scan}
+        privacyMode={false}
+        actions={{ handleLaunchApp: vi.fn() }}
+        lifecycle={lifecycle}
+        selectedClient="codex"
+      />
+    );
+  }
+
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <StoreUpgradeHarness />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+
+  const checkBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "检查更新");
+  await act(async () => checkBtn.click());
+  const updateBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "一键更新");
+  expect(updateBtn).toBeTruthy();
+  await act(async () => updateBtn.click());
+
+  expect(ipc.fetchCatalogManifest).toHaveBeenCalledTimes(2);
+  expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledWith(
+    expect.objectContaining({
+      catalog: latestManifest.rawCatalog,
+      manifestSha256: latestManifest.manifestSha256,
+    }),
+  );
+  expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledWith(
+    expect.objectContaining({
+      archivePath: null,
+      storeProductId: "9PLM9XGG6VKS",
+      catalogVersion: "26.1209.21055",
+      syncPortableIfPresent: true,
+      openStoreOnFallback: true,
+    }),
+  );
+  // Rescan MUST occur BEFORE publishing the completion notice!
+  const scan2Idx = events.indexOf("scan:2");
+  const doneNoticeIdx = events.findIndex((e) => e.includes("已自动通过微软商店（winget）原地升级"));
+  expect(scan2Idx).toBeGreaterThan(-1);
+  expect(doneNoticeIdx).toBeGreaterThan(scan2Idx);
+  // Completion notice MUST be persistent (never auto-dismiss in 5s)
+  const finalNotice = notices[notices.length - 1];
+  expect(finalNotice.opts?.persist).toBe(true);
+  expect(finalNotice.opts?.level).toBe("warning");
+  expect(container.textContent).toContain("v26.1209.2433.0");
+  expect(container.textContent).not.toContain("v26.1209.21633");
+  expect([...container.querySelectorAll("button")].some((b) => b.textContent?.trim() === "打开应用")).toBe(true);
+});
+
+test("evaluateAllClientUpdates breaks infinite update loops when managed SHA-256 or confirmed Store SHA matches", () => {
+  const sha = "1".repeat(64);
+  const manifest = {
+    manifestSource: DEFAULT_GITHUB_CATALOG_URL,
+    publishedAt: "2026-12-11T00:00:00Z",
+    manifestSha256: "2".repeat(64),
+    pinned: false,
+    rawCatalog: "{}",
+    apps: [
+      {
+        id: "codex-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: "26.1209.21055",
+        installerKind: "portable-zip",
+        sizeBytes: 727000000,
+        sha256: sha,
+        releaseNotesUrl: null,
+        binaryName: null,
+        sources: [],
+      },
+    ],
+  };
+  const scan = {
+    os: "windows",
+    arch: "x86_64",
+    codex: {
+      detected: true,
+      installKind: "portable",
+      installRoot: "C:\\Apps\\codex",
+      appVersion: "26.1201.41126",
+      hasBackup: false,
+    },
+    claude: { detected: false, hasBackup: false },
+    antigravity: { detected: false, hasBackup: false },
+  };
+
+  // Without managed SHA match, version mismatch reports update-available
+  const before = evaluateAllClientUpdates(scan, manifest, "windows-x64");
+  expect(before.byClient.codex.status).toBe("update-available");
+
+  // With matching managed artifactSha256 on the active installRoot, breaks infinite loop
+  const after = evaluateAllClientUpdates(scan, manifest, "windows-x64", {
+    managedInstalls: [
+      {
+        installId: "codex-1",
+        appId: "codex",
+        installMethod: "portable-zip",
+        artifactSha256: sha,
+        installRoot: "\\\\?\\C:\\Apps\\codex",
+      },
+    ],
+  });
+  expect(after.byClient.codex.status).toBe("up-to-date");
+  expect(after.byClient.codex.versionNote).toContain("26.1209.21055");
+  expect(after.availableCount).toBe(0);
+
+  // Even when an older localStorage cache omits systemProductId, Windows Codex native-installer
+  // remains update-available so the user can still trigger the winget/Store fallback upgrade!
+  const storeManifestWithoutId = {
+    ...manifest,
+    apps: [{ ...manifest.apps[0], installerKind: "native-installer" }],
+  };
+  const storeEval = evaluateAllClientUpdates(scan, storeManifestWithoutId, "windows-x64", {
+    managedInstalls: [
+      {
+        installId: "codex-1",
+        appId: "codex",
+        installMethod: "portable-zip",
+        artifactSha256: sha,
+        installRoot: "\\\\?\\C:\\Apps\\codex",
+      },
+    ],
+  });
+  expect(storeEval.byClient.codex.status).toBe("update-available");
+});
+
+test("updating Antigravity keeps Codex buttons enabled, completes both concurrently, and preserves scoped notices", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.listCachedCatalogArtifacts.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({
+    status: "healthy",
+    issueCount: 0,
+    pendingTransactionCount: 0,
+    issues: [],
+    pendingTransactions: [],
+  });
+
+  const scan = {
+    os: "windows",
+    arch: "x86_64",
+    codex: {
+      detected: true,
+      installKind: "msix-store",
+      installRoot: "C:/Program Files/WindowsApps/OpenAI.Codex_26.1201.5006.0",
+      appVersion: "26.1201.41126",
+      cliDetected: true,
+      hasBackup: false,
+      notes: [],
+    },
+    claude: { detected: false, cliDetected: false, hasStaleApiKeyHelper: false, hasBackup: false, notes: [] },
+    antigravity: {
+      detected: true,
+      installKind: "official-installer",
+      installRoot: "C:/Users/demo/AppData/Local/Programs/Antigravity",
+      appVersion: "2.38.0",
+      cacheDirsFound: 0,
+      hasBackup: false,
+      notes: [],
+    },
+  };
+  let agUpdated = false;
+  let codexUpdated = false;
+  ipc.scanAllApps.mockImplementation(async () => ({
+    ...scan,
+    codex: {
+      ...scan.codex,
+      appVersion: codexUpdated ? "26.1209.21055" : "26.1201.41126",
+    },
+    antigravity: {
+      ...scan.antigravity,
+      appVersion: agUpdated ? "2.39.0" : "2.38.0",
+    },
+  }));
+
+  const agSha = "a".repeat(64);
+  const codexSha = "b".repeat(64);
+  const manifestRaw = JSON.stringify({ schemaVersion: 1, publishedAt: "2026-12-13T00:00:00Z", apps: [] });
+  const manifest = {
+    manifestSource: DEFAULT_GITHUB_CATALOG_URL,
+    publishedAt: "2026-12-13T00:00:00Z",
+    manifestSha256: "f".repeat(64),
+    pinned: false,
+    rawCatalog: manifestRaw,
+    apps: [
+      {
+        id: "antigravity-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: "2.39.0",
+        installerKind: "native-installer",
+        sizeBytes: 180 * 1024 * 1024,
+        sha256: agSha,
+        releaseNotesUrl: null,
+        binaryName: null,
+        sources: [
+          {
+            kind: "mirror",
+            regionHint: "global",
+            priority: 1,
+            host: "github.com",
+            url: "https://github.com/example/releases/download/ag/Antigravity-Setup.exe",
+          },
+        ],
+      },
+      {
+        id: "codex-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: "26.1209.21055",
+        installerKind: "native-installer",
+        systemProductId: "9PLM9XGG6VKS",
+        sizeBytes: 700 * 1024 * 1024,
+        sha256: codexSha,
+        releaseNotesUrl: null,
+        binaryName: null,
+        sources: [
+          {
+            kind: "mirror",
+            regionHint: "global",
+            priority: 1,
+            host: "github.com",
+            url: "https://github.com/example/releases/download/codex/Codex.msix",
+          },
+        ],
+      },
+    ],
+  };
+  ipc.fetchCatalogManifest.mockResolvedValue(manifest);
+
+  const agDownload = Promise.withResolvers();
+  const codexDownload = Promise.withResolvers();
+  ipc.downloadAndStageCatalogArtifact.mockImplementation(async (params) => {
+    if (params.appId === "antigravity-desktop") {
+      return agDownload.promise;
+    }
+    return codexDownload.promise;
+  });
+  ipc.launchVerifiedInstaller.mockImplementation(async (appId, fileName, sha256) => {
+    agUpdated = true;
+    return {
+      appId,
+      fileName,
+      targetPath: `C:/Users/demo/Downloads/${fileName}`,
+      sha256,
+      launchMode: "direct-exe",
+      exitCode: 0,
+      waited: true,
+    };
+  });
+  ipc.upgradeCodexMsixStore.mockImplementation(async () => {
+    codexUpdated = true;
+    return {
+      method: "winget-msstore",
+      beforePackageVersion: "26.1201.5006.0",
+      afterPackageVersion: "26.1209.2433.0",
+      storeInstallRoot: "C:/Program Files/WindowsApps/OpenAI.Codex_26.1209.2433.0",
+      mirrorSkippedReason: null,
+      portableSynced: false,
+      portableInstallRoot: null,
+      relocalizeStatus: null,
+      summary: "已通过微软商店升级 Codex。",
+    };
+  });
+
+  const notices = [];
+  let latestLifecycle;
+  let switchClient;
+  function ParallelHarness() {
+    const [client, setClient] = React.useState("antigravity");
+    switchClient = setClient;
+    const lifecycle = useLifecycle({
+      onStatus: (msg, opts) => notices.push({ msg, opts }),
+      getStatusGeneration: () => 0,
+      clearOwnedStatus: () => {},
+      refreshAuditLogs: async () => {},
+    });
+    latestLifecycle = lifecycle;
+    return (
+      <LocalizationPage
+        scan={lifecycle.scan}
+        privacyMode={false}
+        actions={{ handleLaunchApp: vi.fn() }}
+        lifecycle={lifecycle}
+        selectedClient={client}
+        onSelectClient={setClient}
+      />
+    );
+  }
+
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <ParallelHarness />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+
+  // Check updates once so both clients show 一键更新
+  await act(async () => {
+    await latestLifecycle.handleCheckClientUpdates();
+  });
+
+  // Start Antigravity update (held in-flight during download)
+  const agUpdateBtn = [...container.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "一键更新",
+  );
+  expect(agUpdateBtn).toBeTruthy();
+  await act(async () => {
+    agUpdateBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(latestLifecycle.busyByClient.antigravity).toBe(true);
+  expect(latestLifecycle.busyByClient.codex).toBe(false);
+
+  // Switch to Codex tab while Antigravity is still downloading — Codex's 一键更新 MUST be enabled!
+  await act(async () => switchClient("codex"));
+  const codexUpdateBtn = [...container.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "一键更新",
+  );
+  expect(codexUpdateBtn).toBeTruthy();
+  expect(codexUpdateBtn.disabled).toBe(false);
+
+  // Start Codex update concurrently while Antigravity is still downloading
+  await act(async () => {
+    codexUpdateBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(latestLifecycle.busyByClient.antigravity).toBe(true);
+  expect(latestLifecycle.busyByClient.codex).toBe(true);
+  expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledTimes(2);
+
+  // Resolve Codex first, then Antigravity — neither should cancel or overwrite the other's completion!
+  await act(async () => {
+    codexDownload.resolve({
+      appId: "codex-desktop",
+      version: "26.1209.21055",
+      platform: "windows-x64",
+      installerKind: "native-installer",
+      verifiedPath: "C:/state/downloads/codex.verified",
+      exportedPath: "C:/Users/demo/Downloads/Codex.msix",
+      fileName: "Codex.msix",
+      sourceUrl: "https://github.com/example/releases/download/codex/Codex.msix",
+      sizeBytes: 700 * 1024 * 1024,
+      sha256: codexSha,
+      resumedFromBytes: 0,
+    });
+    await Promise.resolve();
+  });
+  expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledTimes(1);
+  expect(latestLifecycle.busyByClient.codex).toBe(false);
+  expect(latestLifecycle.busyByClient.antigravity).toBe(true);
+
+  await act(async () => {
+    agDownload.resolve({
+      appId: "antigravity-desktop",
+      version: "2.39.0",
+      platform: "windows-x64",
+      installerKind: "native-installer",
+      verifiedPath: "C:/state/downloads/ag.verified",
+      exportedPath: "C:/Users/demo/Downloads/Antigravity-Setup.exe",
+      fileName: "Antigravity-Setup.exe",
+      sourceUrl: "https://github.com/example/releases/download/ag/Antigravity-Setup.exe",
+      sizeBytes: 180 * 1024 * 1024,
+      sha256: agSha,
+      resumedFromBytes: 0,
+    });
+    await Promise.resolve();
+  });
+  expect(ipc.launchVerifiedInstaller).toHaveBeenCalledWith(
+    "antigravity-desktop",
+    "Antigravity-Setup.exe",
+    agSha,
+  );
+  expect(latestLifecycle.busyByClient.antigravity).toBe(false);
+  expect(latestLifecycle.busyAction).toBe(false);
+
+  // Scoped notices keep Codex and Antigravity completion messages in separate slots
+  expect(notices.some((n) => n.opts?.scope === "codex" && n.msg.includes("升级 Codex"))).toBe(true);
+  expect(
+    notices.some((n) => n.opts?.scope === "antigravity" && n.msg.includes("antigravity-desktop")),
+  ).toBe(true);
+});
+
+test("concurrent process_running failures queue running-process dialogs instead of dropping the second client", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.listCachedCatalogArtifacts.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({
+    status: "healthy",
+    issueCount: 0,
+    pendingTransactionCount: 0,
+    issues: [],
+    pendingTransactions: [],
+  });
+  ipc.scanAllApps.mockResolvedValue({
+    os: "windows",
+    arch: "x86_64",
+    codex: { detected: true, installKind: "msix-store", installRoot: "C:/Codex", appVersion: "1.0.0", notes: [] },
+    claude: { detected: false, notes: [] },
+    antigravity: { detected: true, installKind: "official-installer", installRoot: "C:/AG", appVersion: "1.0.0", notes: [] },
+  });
+
+  const agSha = "a".repeat(64);
+  const codexSha = "b".repeat(64);
+  const manifest = {
+    manifestSource: DEFAULT_GITHUB_CATALOG_URL,
+    publishedAt: "2026-12-13T00:00:00Z",
+    manifestSha256: "e".repeat(64),
+    pinned: false,
+    rawCatalog: JSON.stringify({ schemaVersion: 1, publishedAt: "2026-12-13T00:00:00Z", apps: [] }),
+    apps: [
+      {
+        id: "antigravity-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: "2.0.0",
+        installerKind: "native-installer",
+        sizeBytes: 100,
+        sha256: agSha,
+        sources: [{ kind: "mirror", priority: 1, host: "github.com", url: "https://github.com/o/r/releases/download/v2/AG.exe" }],
+      },
+      {
+        id: "codex-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: "2.0.0",
+        installerKind: "native-installer",
+        systemProductId: "9PLM9XGG6VKS",
+        sizeBytes: 100,
+        sha256: codexSha,
+        sources: [{ kind: "mirror", priority: 1, host: "github.com", url: "https://github.com/o/r/releases/download/v2/Codex.msix" }],
+      },
+    ],
+  };
+  ipc.fetchCatalogManifest.mockResolvedValue(manifest);
+  ipc.downloadAndStageCatalogArtifact.mockImplementation(async (params) => ({
+    appId: params.appId,
+    version: params.version,
+    platform: params.platform,
+    installerKind: "native-installer",
+    verifiedPath: `C:/state/${params.appId}.verified`,
+    exportedPath: `C:/Downloads/${params.appId === "antigravity-desktop" ? "AG.exe" : "Codex.msix"}`,
+    fileName: params.appId === "antigravity-desktop" ? "AG.exe" : "Codex.msix",
+    sourceUrl: params.selectedSourceUrl,
+    sizeBytes: 100,
+    sha256: params.appId === "antigravity-desktop" ? agSha : codexSha,
+    resumedFromBytes: 0,
+  }));
+  ipc.launchVerifiedInstaller.mockRejectedValueOnce({
+    code: "process_running",
+    message: "检测到目标进程正在运行（Antigravity.exe）",
+  });
+  ipc.upgradeCodexMsixStore.mockRejectedValueOnce({
+    code: "process_running",
+    message: "检测到目标进程正在运行（Codex.exe）",
+  });
+
+  let latestLifecycle;
+  function QueueHarness() {
+    const lifecycle = useLifecycle({
+      onStatus: vi.fn(),
+      getStatusGeneration: () => 0,
+      clearOwnedStatus: () => {},
+      refreshAuditLogs: async () => {},
+    });
+    latestLifecycle = lifecycle;
+    return (
+      <RunningProcessDialog
+        prompt={lifecycle.runningProcessPrompt}
+        onConfirm={lifecycle.confirmCloseAndContinue}
+        onCancel={lifecycle.dismissRunningProcessPrompt}
+      />
+    );
+  }
+
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <QueueHarness />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+
+  await act(async () => {
+    await Promise.all([
+      latestLifecycle.handleOneClickInstallClient("antigravity"),
+      latestLifecycle.handleOneClickInstallClient("codex"),
+    ]);
+  });
+
+  expect(latestLifecycle.runningProcessPrompt?.client).toBe("antigravity");
+  expect(container.textContent).toContain("Antigravity 正在运行");
+
+  await act(async () => {
+    latestLifecycle.dismissRunningProcessPrompt();
+  });
+
+  expect(latestLifecycle.runningProcessPrompt?.client).toBe("codex");
+  expect(container.textContent).toContain("Codex 正在运行");
+
+  await act(async () => {
+    latestLifecycle.dismissRunningProcessPrompt();
+  });
+  expect(latestLifecycle.runningProcessPrompt).toBeNull();
 });

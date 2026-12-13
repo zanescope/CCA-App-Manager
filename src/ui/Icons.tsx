@@ -227,6 +227,24 @@ export function CheckIcon(props: IconProps) {
   );
 }
 
+export function LayoutSidebarIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect width="18" height="18" x="3" y="3" rx="2" />
+      <path d="M9 3v18" />
+    </BaseIcon>
+  );
+}
+
+export function LayoutTopbarIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect width="18" height="18" x="3" y="3" rx="2" />
+      <path d="M3 9h18" />
+    </BaseIcon>
+  );
+}
+
 export function DownloadIcon(props: IconProps) {
   return (
     <BaseIcon {...props}>

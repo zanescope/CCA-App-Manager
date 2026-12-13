@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod asar_patch;
+mod native_menu;
 pub mod gateway;
 pub mod portal_patch;
 pub mod preload_resolver;
 pub mod runtime;
+mod standalone_preload;
 
 pub use asar_patch::{
     build_antigravity_asar_patch_plan, plan_antigravity_asar_file,
@@ -90,6 +92,8 @@ pub struct AntigravityInstallation {
     #[serde(default)]
     pub app_version: Option<String>,
     pub has_backup: bool,
+    #[serde(default)]
+    pub localized: bool,
     pub cache_dirs_found: usize,
     pub notes: Vec<String>,
 }
@@ -285,6 +289,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
                     asar_path: asar.is_file().then(|| asar.display().to_string()),
                     app_version: None,
                     has_backup: false,
+                    localized: false,
                     cache_dirs_found,
                     notes: vec!["检测到 Windows 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记，不修改主程序文件。".into()],
                 };
@@ -315,6 +320,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
                     asar_path: Some(asar.display().to_string()),
                     app_version: None,
                     has_backup: false,
+                    localized: false,
                     cache_dirs_found,
                     notes: vec!["检测到 Linux 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记。".into()],
                 };
@@ -335,6 +341,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
             asar_path: asar.is_file().then(|| asar.display().to_string()),
             app_version: None,
             has_backup: false,
+            localized: false,
             cache_dirs_found,
             notes: vec!["检测到 macOS 版 Antigravity App。写入前须通过代码签名校验。".into()],
         };
@@ -347,6 +354,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
         asar_path: None,
         app_version: None,
         has_backup: false,
+        localized: false,
         cache_dirs_found,
         notes: vec![
             "未在本机默认目录检测到 Antigravity Desktop，可手动指定安装目录或 app.asar。".into(),

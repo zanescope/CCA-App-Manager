@@ -601,3 +601,153 @@ test("electron-updater-yml strategy selects matching artifact and enforces offic
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("msstore strategy resolves signed Store MSIX via DisplayCatalog + FE3 and verifies digest", async () => {
+  const msixBytes = Buffer.from("official-store-signed-codex-msix-26.1209");
+  const msixSha1Base64 = crypto.createHash("sha1").update(msixBytes).digest("base64");
+  const msixSha256 = sha256(msixBytes);
+
+  const mockFetch = async (urlStr, init = {}) => {
+    if (urlStr.startsWith("https://displaycatalog.mp.microsoft.com/v7.0/products")) {
+      return new Response(
+        JSON.stringify({
+          Products: [
+            {
+              DisplaySkuAvailabilities: [
+                {
+                  Sku: {
+                    Properties: {
+                      Packages: [
+                        {
+                          PackageFullName: "OpenAI.Codex_26.1209.2433.0_x64__2p2nqsd0c76g0",
+                          Architectures: ["x64"],
+                          PackageFormat: "Msix",
+                          FulfillmentData: { WuCategoryId: "fdf7dba1-a7bc-4592-ad8e-04aa3b974675" },
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (urlStr === "https://fe3.delivery.mp.microsoft.com/ClientWebService/client.asmx") {
+      const body = String(init.body || "");
+      if (body.includes("GetCookie")) {
+        return new Response(
+          "<r><EncryptedData>COOKIE123</EncryptedData><Expiration>2026-12-12T00:00:00Z</Expiration></r>",
+          { status: 200 },
+        );
+      }
+      return new Response(
+        `<r>&lt;UpdateIdentity UpdateID="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" RevisionNumber="1"/&gt;&lt;File FileName="pkg.msix" Digest="${msixSha1Base64}" DigestAlgorithm="SHA1" Size="${msixBytes.length}" InstallerSpecificIdentifier="OpenAI.Codex_26.1209.2433.0_x64__2p2nqsd0c76g0"/&gt;</r>`,
+        { status: 200 },
+      );
+    }
+    if (urlStr === "https://fe3.delivery.mp.microsoft.com/ClientWebService/client.asmx/secured") {
+      return new Response(
+        `<r><FileLocation><FileDigest>${msixSha1Base64}</FileDigest><Url>http://tlu.dl.delivery.mp.microsoft.com/filestreamingservice/files/codex-26.1209.msix</Url></FileLocation></r>`,
+        { status: 200 },
+      );
+    }
+    if (urlStr === "https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json") {
+      return new Response(
+        JSON.stringify({ buildVersion: "26.1209.2433.0", releaseVersion: "26.1209.21633" }),
+        { status: 200 },
+      );
+    }
+    if (urlStr === "http://tlu.dl.delivery.mp.microsoft.com/filestreamingservice/files/codex-26.1209.msix") {
+      return new Response(msixBytes, { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-msstore-probe-"));
+  try {
+    const res = await runProbeCycle({
+      config: {
+        targets: [
+          {
+            id: "codex-desktop",
+            kind: "desktop",
+            platform: "windows-x64",
+            installerKind: "native-installer",
+            enabled: true,
+            strategy: "msstore",
+            productId: "9PLM9XGG6VKS",
+            architecture: "x64",
+            versionFeedUrl: "https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json",
+            buildVersionPath: "buildVersion",
+            releaseVersionPath: "releaseVersion",
+            systemProductId: "9PLM9XGG6VKS",
+            fileNameTemplate: "Codex-{version}-windows-x64.msix",
+            extension: ".msix",
+          },
+        ],
+      },
+      outDir: tmpDir,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(res.changed.length, 1);
+    assert.equal(res.changed[0].version, "26.1209.21633");
+    assert.equal(res.changed[0].sha256, msixSha256);
+    assert.equal(res.changed[0].systemProductId, "9PLM9XGG6VKS");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("json-feed staticUrl refuses to stamp newer feed version when x-ms-meta-package_version lags", async () => {
+  const staleBytes = Buffer.from("stale-26.1201-msix");
+  const mockFetch = async (urlStr, init = {}) => {
+    if (urlStr.endsWith("windows-store-update.json")) {
+      return new Response(
+        JSON.stringify({ buildVersion: "26.1209.2433.0", releaseVersion: "26.1209.21633" }),
+        { status: 200 },
+      );
+    }
+    if (urlStr.endsWith("ChatGPT-x64.msix") && init.method === "HEAD") {
+      return new Response(null, {
+        status: 200,
+        headers: { "x-ms-meta-package_version": "26.1201.5006.0" },
+      });
+    }
+    if (urlStr.endsWith("ChatGPT-x64.msix")) {
+      return new Response(staleBytes, { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-stale-guard-"));
+  try {
+    const res = await runProbeCycle({
+      config: {
+        targets: [
+          {
+            id: "codex-desktop",
+            kind: "desktop",
+            platform: "windows-x64",
+            installerKind: "native-installer",
+            enabled: true,
+            strategy: "json-feed",
+            feedUrl: "https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json",
+            versionPath: "releaseVersion",
+            buildVersionPath: "buildVersion",
+            staticUrl: "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+            fileNameTemplate: "Codex-{version}-windows-x64.msix",
+          },
+        ],
+      },
+      outDir: tmpDir,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(res.changed.length, 1);
+    assert.equal(res.changed[0].version, "26.1201.5006.0");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

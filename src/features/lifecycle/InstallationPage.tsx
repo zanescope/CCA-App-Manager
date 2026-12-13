@@ -391,10 +391,10 @@ export function CodexArchiveImportSection({
           <input
             type="checkbox"
             checked={acceptUnverifiedUpgrade}
-            disabled={busyAction}
+            disabled={busyAction || !archivePath.trim() || !/^[a-f0-9]{64}$/i.test(expectedSha256.trim())}
             onChange={(e) => setAcceptUnverifiedUpgrade(e.target.checked)}
           />
-          <span>允许未签名版本作为新的本地基准</span>
+          <span>仅本次允许此未签名版本作为新的本地基准（需填入 SHA-256）</span>
         </label>
       </div>
 

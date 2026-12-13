@@ -14,9 +14,15 @@ import {
   type CatalogPlatform,
 } from "./catalogSources";
 import {
+  catalogVersionForDisplay,
   clientKeyForAppId,
+  evaluateClientUpdate,
+  findCachedCatalogArtifact,
+  hasNoClientUpdate,
   isCurrentHostPlatform,
   isDirectlyLaunchableInstaller,
+  matchesCatalogDownload,
+  NO_UPDATE_LABEL,
   selectPreferredSourceUrl,
 } from "./clientUpdates";
 import type { LifecycleController } from "./useLifecycle";
@@ -88,7 +94,10 @@ export function InstallerCatalogSection({
   const {
     scan,
     busyAction,
+    globalBusy,
+    busyByClient,
     fetchedCatalog,
+    cachedArtifacts,
     downloadedArtifacts,
     allDownloadSources: rawSources,
     activeDownloadSource,
@@ -361,7 +370,7 @@ export function InstallerCatalogSection({
             <BusyButton
               busyKey="catalog:Fetch"
               className={fetchedCatalog ? "btn btn-sm" : "btn btn-primary btn-sm"}
-              disabled={busyAction || !activeSource || !handleFetchCatalogManifest}
+              disabled={(globalBusy ?? busyAction) || !activeSource || !handleFetchCatalogManifest}
               onAction={async () => {
                 if (!activeSource || !handleFetchCatalogManifest) return;
                 await handleFetchCatalogManifest(activeSource.manifestUrl, {
@@ -394,7 +403,7 @@ export function InstallerCatalogSection({
             <BusyButton
               busyKey="catalog:Fetch"
               className="btn btn-primary btn-sm"
-              disabled={busyAction || !activeSource || !handleFetchCatalogManifest}
+              disabled={(globalBusy ?? busyAction) || !activeSource || !handleFetchCatalogManifest}
               onAction={async () => {
                 if (!activeSource || !handleFetchCatalogManifest) return;
                 await handleFetchCatalogManifest(activeSource.manifestUrl, {
@@ -418,37 +427,54 @@ export function InstallerCatalogSection({
             {visibleApps.map((app) => {
               const itemKey = `${app.id}:${app.version}:${app.platform}`;
               const chosenSourceUrl = resolveEntrySourceUrl(app);
-              const downloaded = downloadedArtifacts?.[itemKey];
+              const savedDownload = downloadedArtifacts?.[itemKey];
+              const downloaded = matchesCatalogDownload(app, savedDownload) ? savedDownload : undefined;
+              const version = catalogVersionForDisplay(
+                app,
+                findCachedCatalogArtifact(app, cachedArtifacts),
+                downloaded?.msixPackageVersion,
+              );
               const downloadedLower = downloaded?.fileName.toLowerCase() ?? "";
               const hostMatches = isCurrentHostPlatform(scan, app.platform);
               const clientKey = clientKeyForAppId(app.id);
+              const entryBusy = clientKey ? (busyByClient?.[clientKey] ?? busyAction) : busyAction;
               const updateInfo =
                 hostMatches && clientKey && app.kind === "desktop"
-                  ? (clientUpdates?.byClient?.[clientKey] ?? null)
+                  ? clientUpdates?.byClient?.[clientKey]?.remoteEntry?.sha256 === app.sha256
+                    ? clientUpdates.byClient[clientKey]
+                    : evaluateClientUpdate(clientKey, scan, { ...fetchedCatalog, apps: [app] }, detectedPlatform, {
+                        cachedArtifacts, managedInstalls: lifecycle.managedInstalls,
+                      })
                   : null;
+              const showNoUpdate = hasNoClientUpdate(updateInfo?.status) &&
+                (updateInfo?.status !== "no-newer-mirror-package" ||
+                  updateInfo.remoteEntry?.sha256.toLowerCase() === app.sha256.toLowerCase());
               const isCodexEntry =
-                hostMatches &&
+                hostMatches && scan?.os?.toLowerCase() === "windows" &&
                 clientKey === "codex" &&
                 (app.installerKind === "portable-zip" ||
-                  (chosenSourceUrl?.toLowerCase().endsWith(".msix") ?? false) ||
-                  (chosenSourceUrl?.toLowerCase().endsWith(".zip") ?? false) ||
+                  /\.(?:zip|msix)(?:[?#]|$)/i.test(chosenSourceUrl ?? "") ||
                   downloadedLower.endsWith(".msix") ||
                   downloadedLower.endsWith(".zip"));
               const isCodexPortableCandidate =
-                hostMatches &&
+                hostMatches && scan?.os?.toLowerCase() === "windows" &&
                 app.id.toLowerCase().includes("codex") &&
                 !app.id.toLowerCase().includes("cli") &&
                 (app.installerKind === "portable-zip" ||
                   downloadedLower.endsWith(".msix") ||
                   downloadedLower.endsWith(".zip"));
+              const platformCanVerify = scan?.os?.toLowerCase() === "windows" || fetchedCatalog.pinned;
               const canLaunchDirectly = Boolean(
+                platformCanVerify &&
                 downloaded &&
                   downloaded.exportedPath &&
                   hostMatches &&
                   isDirectlyLaunchableInstaller(downloaded.fileName, scan?.os),
               );
+              const unsupportedArchive = clientKey === "codex" && !isCodexEntry &&
+                (app.installerKind === "portable-zip" || /\.(?:zip|msix)(?:[?#]|$)/i.test(chosenSourceUrl ?? ""));
               const showDirectUpdatePrimary =
-                hostMatches &&
+                hostMatches && platformCanVerify && !unsupportedArchive &&
                 app.kind === "desktop" &&
                 (updateInfo?.status === "update-available" || updateInfo?.status === "not-installed");
               return (
@@ -461,12 +487,19 @@ export function InstallerCatalogSection({
                       <div className="min-w-0">
                         <div className="row-wrap">
                           <strong className="extension-title">{formatAppName(app.id)}</strong>
-                          <span className="status-badge status-missing">v{app.version}</span>
-                          {updateInfo?.status === "update-available" && (
+                          <span className="status-badge status-missing">
+                            {version ? `v${version}` : "MSIX 版本待校验"}
+                          </span>
+                          {lifecycle.isCatalogArtifactCached?.(app) && (
+                            <span className="status-badge status-ok">已下载</span>
+                          )}
+                          {updateInfo?.status === "update-available" && version && (
                             <span className="status-badge status-warn">可更新</span>
                           )}
-                          {updateInfo?.status === "up-to-date" && (
-                            <span className="status-badge status-ok">已是最新</span>
+                          {showNoUpdate && (
+                            <span className="status-badge status-ok" title={updateInfo?.versionNote ?? undefined}>
+                              {NO_UPDATE_LABEL}
+                            </span>
                           )}
                           <span className="inline-tip">
                             {INSTALLER_KIND_LABELS[app.installerKind]} · {formatBytes(app.sizeBytes)}
@@ -481,7 +514,7 @@ export function InstallerCatalogSection({
                           ariaLabel={`选择 ${formatAppName(app.id)} 节点`}
                           size="sm"
                           className="catalog-node-select"
-                          disabled={busyAction}
+                          disabled={entryBusy}
                           value={chosenSourceUrl ?? ""}
                           options={[...app.sources]
                             .sort((a, b) => a.priority - b.priority)
@@ -507,12 +540,13 @@ export function InstallerCatalogSection({
                         <BusyButton
                           busyKey={`catalog:InstallOrUpdate:${itemKey}`}
                           className="btn btn-primary btn-sm"
-                          disabled={busyAction || !chosenSourceUrl}
+                          disabled={entryBusy || !chosenSourceUrl}
                           onAction={async () => {
                             await handleInstallOrUpdateCatalogArtifact({
                               catalog: fetchedCatalog.rawCatalog,
                               manifestSha256: fetchedCatalog.manifestSha256,
                               entry: app,
+                              installMode: isCodexEntry && updateInfo?.status === "not-installed" ? "portable" : "system",
                               selectedSourceUrl: chosenSourceUrl,
                               mirrorPrefix: activeSource?.mirrorPrefix ?? null,
                             });
@@ -531,7 +565,7 @@ export function InstallerCatalogSection({
                       <BusyButton
                         busyKey={`catalog:Download:${itemKey}`}
                         className={showDirectUpdatePrimary ? "btn btn-sm" : "btn btn-primary btn-sm"}
-                        disabled={busyAction || !chosenSourceUrl || !handleDownloadCatalogArtifact}
+                        disabled={entryBusy || !chosenSourceUrl || !handleDownloadCatalogArtifact}
                         onAction={async () => {
                           if (!handleDownloadCatalogArtifact) return;
                           await handleDownloadCatalogArtifact({
@@ -564,9 +598,14 @@ export function InstallerCatalogSection({
                         <span className="mono" style={{ marginLeft: 8 }}>
                           {privacyMode ? "文件名已隐藏" : downloaded.fileName}
                         </span>
+                        {hostMatches && !platformCanVerify && (
+                          <div className="inline-tip mt-xxs">
+                            此平台尚未核实发布者，请先核对来源再手动安装。
+                          </div>
+                        )}
                         {!hostMatches && (
                           <div className="inline-tip mt-xxs">
-                            该安装包属于其他操作系统，可打开所在目录复制到目标设备。
+                            该安装包属于其他操作系统或架构，可打开所在目录复制到目标设备。
                           </div>
                         )}
                       </div>
@@ -575,7 +614,7 @@ export function InstallerCatalogSection({
                           <BusyButton
                             busyKey={`catalog:InstallCodex:${itemKey}`}
                             className="btn btn-primary btn-sm"
-                            disabled={busyAction}
+                            disabled={entryBusy}
                             onAction={() =>
                               handleImportCodexArchive({
                                 archivePath: downloaded.verifiedPath,
@@ -590,7 +629,7 @@ export function InstallerCatalogSection({
                           <BusyButton
                             busyKey={`catalog:LaunchInstaller:${itemKey}`}
                             className={isCodexPortableCandidate ? "btn btn-sm" : "btn btn-primary btn-sm"}
-                            disabled={busyAction}
+                            disabled={entryBusy}
                             onAction={() =>
                               handleLaunchVerifiedInstaller({
                                 appId: app.id,

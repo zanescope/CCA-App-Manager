@@ -206,7 +206,11 @@ svg {
 /* Focus rings */
 .btn:focus-visible,
 .nav-item:focus-visible,
+.sidebar-tab:focus-visible,
+.sidebar-utility-btn:focus-visible,
+.client-switcher-card:focus-visible,
 .seg-tab:focus-visible,
+.subtab-item:focus-visible,
 .seg button:focus-visible,
 .mode-option:focus-visible,
 .preset-chip:focus-visible,
@@ -287,6 +291,7 @@ svg {
   display: inline-grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
+  align-self: flex-start;
   gap: 4px;
   padding: 4px;
   border-radius: 10px;
@@ -298,6 +303,54 @@ svg {
 .segmented-well--full {
   display: grid;
   width: 100%;
+  align-self: stretch;
+}
+
+/* Clean underline sub-tab bar (clearly subordinate to top floating dock pills) */
+.subtab-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 0;
+  overflow-x: auto;
+}
+
+.subtab-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 14px 8px;
+  border: 0;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 140ms var(--ease-out-expo);
+}
+
+.subtab-item:hover:not(.active):not(:disabled) {
+  color: var(--text-primary);
+}
+
+.subtab-item.active {
+  color: var(--text-primary);
+}
+
+.subtab-item.active::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--brand-primary);
 }
 
 .seg-tab {
@@ -517,7 +570,7 @@ label.field {
 .field input:not([type="checkbox"]):hover:not(:disabled),
 .field select:hover:not(:disabled),
 .input:hover:not(:disabled) {
-  border-color: var(--border-strong);
+  border-color: color-mix(in srgb, var(--border-strong) 58%, var(--border-subtle));
 }
 
 .field input:not([type="checkbox"]):focus,
@@ -581,8 +634,15 @@ label.field {
 }
 
 .probe-option.disabled {
-  opacity: 0.45;
+  background: var(--bg-canvas);
+  border-color: var(--border-subtle);
+  color: var(--text-tertiary);
+  opacity: 0.85;
   cursor: not-allowed;
+}
+
+.probe-option.disabled .probe-option-desc {
+  color: var(--text-tertiary);
 }
 
 .probe-option-text {
@@ -701,11 +761,43 @@ pre {
   color: var(--text-primary);
 }
 
+.op-progress-toast {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.op-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.op-progress-status {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.op-progress-bytes {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.op-progress-cancel {
+  flex-shrink: 0;
+}
+
 .op-progress {
   appearance: none;
   -webkit-appearance: none;
-  width: 164px;
-  height: 6px;
+  display: block;
+  width: 100%;
+  height: 5px;
   border: 0;
   border-radius: 999px;
   overflow: hidden;
@@ -720,11 +812,43 @@ pre {
 .op-progress::-webkit-progress-value {
   background: var(--brand-primary);
   border-radius: 999px;
+  transition: width 160ms var(--ease-out-expo);
 }
 
 .op-progress::-moz-progress-bar {
   background: var(--brand-primary);
   border-radius: 999px;
+}
+
+.op-progress:indeterminate {
+  background: linear-gradient(
+    90deg,
+    var(--bg-well) 0%,
+    var(--border-strong) 50%,
+    var(--bg-well) 100%
+  );
+  background-size: 200% 100%;
+  animation: opProgressPulse 1.4s ease-in-out infinite;
+}
+
+.op-progress:indeterminate::-webkit-progress-bar {
+  background: transparent;
+}
+
+@keyframes opProgressPulse {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .op-progress:indeterminate {
+    animation: none;
+    background: var(--bg-well);
+  }
 }
 
 .toast-stack {
@@ -774,6 +898,16 @@ pre {
   min-width: 0;
   flex: 1;
   overflow-wrap: anywhere;
+}
+
+.toast-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.banner[data-level="error"] .btn {
+  color: var(--text-primary);
 }
 
 .notice-dismiss {
@@ -991,7 +1125,10 @@ pre {
 }
 
 .skeleton-w-45 { width: 45%; }
+.skeleton-w-58 { width: 58%; }
 .skeleton-w-70 { width: 70%; }
+.skeleton-w-82 { width: 82%; }
+.skeleton-thin { height: 10px; }
 
 .portal-notices-list {
   margin: 4px 0 6px;
@@ -1234,4 +1371,146 @@ pre {
 .custom-select-check {
   flex-shrink: 0;
   color: var(--text-primary);
+}
+
+/* =============================================================================
+   Modal Confirmation Dialog (LampAPI Calm Surface Overlay)
+   ============================================================================= */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgb(24 26 24 / 0.42);
+  backdrop-filter: blur(3px);
+  animation: modalFadeIn 140ms var(--ease-out-expo);
+}
+
+html.dark .modal-backdrop,
+:root[data-theme="dark"] .modal-backdrop {
+  background: rgb(0 0 0 / 0.62);
+}
+
+.modal-dialog {
+  width: min(440px, 100%);
+  padding: 22px 24px 20px;
+  border-radius: var(--radius-dialog);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-floating);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  animation: modalPopIn 160ms var(--ease-out-expo);
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.modal-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.modal-emblem {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modal-lead {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+
+.modal-process-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.modal-process-label {
+  color: var(--text-secondary);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.modal-actions .btn-primary {
+  min-height: 38px;
+  padding: 0 18px;
+  font-size: 13.5px;
+}
+
+.modal-actions .btn {
+  min-height: 38px;
+}
+
+@keyframes modalFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modalPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }

@@ -17,8 +17,8 @@ pub mod records;
 pub mod uninstall;
 
 pub use archive::{
-    build_zip_from_files, extract_zip_bytes_safely, extract_zip_file_safely, ExtractLimits,
-    ExtractedArchiveSummary,
+    build_zip_from_files, extract_zip_bytes_safely, extract_zip_file_safely,
+    inspect_msix_manifest_identity, ExtractLimits, ExtractedArchiveSummary, MsixManifestIdentity,
 };
 pub use cli_manager::{
     install_or_upgrade_cli_binary, install_or_upgrade_cli_binary_with_fault, uninstall_managed_cli,

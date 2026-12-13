@@ -1,5 +1,6 @@
 import { useEffect } from "react";
-import type { TabKey } from "./WorkbenchNavigation";
+import type { LayoutMode } from "../ui/usePreferences";
+import type { SidebarTabKey, TabKey } from "./WorkbenchNavigation";
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -10,15 +11,19 @@ function isEditableElement(target: EventTarget | null): boolean {
 }
 
 interface DesktopShortcutsOptions {
+  layout: LayoutMode;
   hasPortal: boolean;
   onSelectTab: (tab: TabKey) => void;
+  onSelectSidebarTab: (tab: SidebarTabKey) => void;
   onTogglePrivacy: () => void;
   privacyDisabled: boolean;
 }
 
 export function useDesktopShortcuts({
+  layout,
   hasPortal,
   onSelectTab,
+  onSelectSidebarTab,
   onTogglePrivacy,
   privacyDisabled,
 }: DesktopShortcutsOptions) {
@@ -39,6 +44,22 @@ export function useDesktopShortcuts({
 
       if (event.shiftKey) return;
 
+      if (layout === "sidebar") {
+        const map: Record<string, SidebarTabKey> = {
+          "1": "localize",
+          "2": "connect",
+          "3": "verify",
+          "4": "audit",
+          ...(hasPortal ? { "5": "portal" as const } : {}),
+        };
+        const target = map[key];
+        if (target) {
+          event.preventDefault();
+          onSelectSidebarTab(target);
+        }
+        return;
+      }
+
       const map: Record<string, TabKey> = hasPortal
         ? { "1": "start", "2": "clean", "3": "portal", "4": "advanced" }
         : { "1": "start", "2": "clean", "3": "advanced" };
@@ -51,5 +72,5 @@ export function useDesktopShortcuts({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [hasPortal, onSelectTab, onTogglePrivacy, privacyDisabled]);
+  }, [layout, hasPortal, onSelectTab, onSelectSidebarTab, onTogglePrivacy, privacyDisabled]);
 }

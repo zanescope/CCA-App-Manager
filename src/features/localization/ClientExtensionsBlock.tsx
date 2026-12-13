@@ -128,9 +128,9 @@ export function ClientExtensionsBlock({
                     const action = confirmClaudePortal;
                     try {
                       if (action === "install") {
-                        await handleApplyClaudeInProcessPortal(scan.claude.appAsarPath);
+                        await handleApplyClaudeInProcessPortal(scan.claude.appAsarPath, scan.claude.installRoot);
                       } else {
-                        await handleRemoveClaudeInProcessPortal(scan.claude.appAsarPath);
+                        await handleRemoveClaudeInProcessPortal(scan.claude.appAsarPath, scan.claude.installRoot);
                       }
                     } finally {
                       setConfirmClaudePortal(null);
@@ -183,9 +183,9 @@ export function ClientExtensionsBlock({
                     const action = confirmAgPortal;
                     try {
                       if (action === "install") {
-                        await handleApplyAntigravityInProcessPortal(scan.antigravity.asarPath);
+                        await handleApplyAntigravityInProcessPortal(scan.antigravity.asarPath, scan.antigravity.installRoot);
                       } else {
-                        await handleRemoveAntigravityInProcessPortal(scan.antigravity.asarPath);
+                        await handleRemoveAntigravityInProcessPortal(scan.antigravity.asarPath, scan.antigravity.installRoot);
                       }
                     } finally {
                       setConfirmAgPortal(null);

@@ -95,6 +95,8 @@ pub struct ActiveOperationSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub progress: Option<OperationProgress>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<OperationProgress>,
 }
 
 /// Per-operation event. A final Idle closes only this ID. Revisions order
@@ -326,11 +328,13 @@ impl OperationStateTracker {
         else {
             return ActiveOperationSnapshot::default();
         };
+        let operations = active.iter().map(|op| op.progress.clone()).collect();
         ActiveOperationSnapshot {
             busy: top.progress.phase != OperationPhase::Idle,
             phase: top.progress.phase,
             operation_kind: Some(top.progress.operation_kind.clone()),
             progress: Some(top.progress.clone()),
+            operations,
             tx_id: (!top.tx_id.is_empty()).then(|| top.tx_id.clone()),
             active_count: active.len(),
         }
@@ -572,5 +576,50 @@ mod tests {
             tracker.evaluate_quit_policy(false, false),
             QuitPolicy::Allow
         );
+    }
+
+    #[test]
+    fn snapshot_exposes_all_concurrent_operations_and_cancels_independently() {
+        let tracker = OperationStateTracker::new();
+        assert!(tracker.snapshot().operations.is_empty());
+
+        let ag = tracker.enter(
+            "catalog-download:antigravity",
+            "tx-ag",
+            OperationPhase::Downloading,
+        );
+        ag.report_bytes(40, 100);
+        let codex = tracker.enter(
+            "codex-store-upgrade",
+            "tx-codex",
+            OperationPhase::Preparing,
+        );
+
+        let snap = tracker.snapshot();
+        assert!(snap.busy);
+        assert_eq!(snap.active_count, 2);
+        assert_eq!(snap.operations.len(), 2);
+        assert_eq!(snap.operations[0].operation_kind, "catalog-download:antigravity");
+        assert_eq!(snap.operations[0].completed_bytes, Some(40));
+        assert_eq!(snap.operations[0].total_bytes, Some(100));
+        assert_eq!(snap.operations[1].operation_kind, "codex-store-upgrade");
+
+        let ag_id = snap.operations[0].operation_id.clone();
+        assert_eq!(tracker.cancel(&ag_id), CancelOutcome::Accepted);
+        assert!(ag.checkpoint().is_err());
+        assert!(codex.checkpoint().is_ok());
+
+        drop(ag);
+        let after_ag = tracker.snapshot();
+        assert!(after_ag.busy);
+        assert_eq!(after_ag.active_count, 1);
+        assert_eq!(after_ag.operations.len(), 1);
+        assert_eq!(after_ag.operations[0].operation_kind, "codex-store-upgrade");
+
+        drop(codex);
+        let idle = tracker.snapshot();
+        assert!(!idle.busy);
+        assert_eq!(idle.active_count, 0);
+        assert!(idle.operations.is_empty());
     }
 }

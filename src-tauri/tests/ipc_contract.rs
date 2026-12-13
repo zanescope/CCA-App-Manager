@@ -35,6 +35,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("inspect_asar_summary", "asarPath"),
     ("create_asar_backup", "app asarPath"),
     ("restore_asar_backup", "app asarPath"),
+    ("accept_unverified_version", "app asarPath"),
     ("prepare_codex_portable_copy", "sourceRoot destRoot?"),
     ("prepare_claude_portable_copy", "sourceRoot destRoot?"),
     ("preview_codex_account_sidebar", "asarPath action"),
@@ -64,6 +65,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("get_audit_logs", "privacyMode?"),
     ("export_audit_logs", "privacyMode"),
     ("check_app_processes", "app"),
+    ("close_app_processes", "app installRoot?"),
     ("get_builtin_pack_summaries", ""),
     ("get_active_pack_summaries", ""),
     (
@@ -94,14 +96,20 @@ const LEGACY: &[(&str, &str)] = &[
         "download_and_stage_catalog_artifact",
         "catalog manifestSha256 appId version platform selectedSourceUrl? mirrorPrefix? exportToDownloads?",
     ),
+    ("list_cached_catalog_artifacts", "codexStoreCandidateSha256?"),
     ("reveal_downloaded_artifact", "fileName expectedSha256"),
     (
         "launch_verified_installer",
         "appId fileName expectedSha256",
     ),
+    (
+        "upgrade_codex_msix_store",
+        "archivePath? expectedSha256? catalogVersion? storeProductId? syncPortableIfPresent? autoRelocalize? acceptUnverifiedUpgrade? openStoreOnFallback?",
+    ),
     ("evaluate_quit_policy", "forceQuit? confirmClose?"),
     ("plan_codex_portable_launch", "installRoot"),
     ("launch_codex_portable", "installRoot"),
+    ("launch_desktop_app", "app installRoot"),
     ("localize_claude", "asarPath locale? overridePackDir?"),
     ("restore_claude_localization", "asarPath"),
     (
@@ -309,6 +317,9 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         }
         if name == "import_local_codex_archive" {
             safe.insert("locale".into(), json!("unsupported-fixture-locale"));
+        }
+        if name == "upgrade_codex_msix_store" {
+            safe.insert("storeProductId".into(), json!("INVALID"));
         }
         if let Err(e) = invoke(&view, name, &safe) {
             assert!(

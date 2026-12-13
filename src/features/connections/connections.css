@@ -1,7 +1,7 @@
 .connection-layout {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
 }
 
 .connection-layout h3 {
@@ -21,10 +21,17 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 8px 12px;
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
+}
+
+.connection-status-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .connection-client-row {
@@ -33,18 +40,16 @@
 
 .connection-fields {
   margin: 0;
-  padding: 14px 16px;
+  padding: 12px 14px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
   min-width: 0;
 }
 
-.connection-fields legend {
-  padding: 0 6px;
+.connection-fields-legend {
+  padding: 0;
+  margin: 0 0 10px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-secondary);

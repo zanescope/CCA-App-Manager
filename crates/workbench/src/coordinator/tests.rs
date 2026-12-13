@@ -671,3 +671,120 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn close_app_processes_enforces_path_guard_scopes_target_and_writes_audit() {
+    use crate::process_guard::CloseAppProcessesReport;
+    use std::sync::Mutex;
+
+    struct RecordingCloseProbe {
+        calls: Mutex<Vec<(String, Vec<PathBuf>, Vec<PathBuf>)>>,
+        closed: Vec<String>,
+        used_force: bool,
+    }
+    impl ProcessProbe for RecordingCloseProbe {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn close_matching_processes(
+            &self,
+            app: &str,
+            install_roots: &[PathBuf],
+            target_exe_paths: &[PathBuf],
+        ) -> Result<CloseAppProcessesReport, WorkbenchError> {
+            self.calls.lock().unwrap().push((
+                app.to_string(),
+                install_roots.to_vec(),
+                target_exe_paths.to_vec(),
+            ));
+            Ok(CloseAppProcessesReport {
+                app: app.to_string(),
+                closed_processes: self.closed.clone(),
+                remaining_processes: vec![],
+                already_stopped: self.closed.is_empty(),
+                used_force: self.used_force,
+                guidance: if self.closed.is_empty() {
+                    "目标应用当前未在运行。".into()
+                } else {
+                    format!("已关闭目标应用进程（{}）。", self.closed.join("、"))
+                },
+            })
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "cca-close-app-processes-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    let ag_root = base.join("antigravity");
+    let claude_root = base.join("claude");
+    fs::create_dir_all(ag_root.join("resources")).unwrap();
+    fs::create_dir_all(claude_root.join("resources")).unwrap();
+    fs::write(ag_root.join("resources/app.asar"), b"ag").unwrap();
+    fs::write(claude_root.join("resources/app.asar"), b"cl").unwrap();
+
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    );
+    let ag_target = InstallTargetFiles {
+        app: "antigravity".into(),
+        install_root: ag_root.clone(),
+        primary_asar: ag_root.join("resources/app.asar"),
+        secondary_asar: None,
+        exe_path: None,
+        explicit_app_version: None,
+    };
+    coord
+        .path_guard
+        .set_detected_installations(vec![ag_target])
+        .unwrap();
+
+    let probe = RecordingCloseProbe {
+        calls: Mutex::new(vec![]),
+        closed: vec!["Antigravity.exe".into()],
+        used_force: true,
+    };
+
+    // Unsupported app rejected before touching probe.
+    let bad_app = coord
+        .close_app_processes("notepad", None, &probe)
+        .unwrap_err();
+    assert_eq!(bad_app.code, ErrorCode::PreconditionFailed);
+
+    // Unscanned root rejected by PathGuard.
+    let unauth = coord
+        .close_app_processes("antigravity", Some(&claude_root), &probe)
+        .unwrap_err();
+    assert_eq!(unauth.code, ErrorCode::UnsafePath);
+
+    // App mismatch against scanned root rejected.
+    let mismatch = coord
+        .close_app_processes("claude", Some(&ag_root), &probe)
+        .unwrap_err();
+    assert_eq!(mismatch.code, ErrorCode::PreconditionFailed);
+    assert!(probe.calls.lock().unwrap().is_empty());
+
+    // Valid authorized root succeeds, passes normalized root, and appends audit record.
+    let report = coord
+        .close_app_processes("antigravity", Some(&ag_root), &probe)
+        .unwrap();
+    assert!(!report.already_stopped);
+    assert!(report.used_force);
+    assert_eq!(report.closed_processes, vec!["Antigravity.exe"]);
+
+    let recorded = probe.calls.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "antigravity");
+    assert_eq!(recorded[0].1, vec![ag_root.canonicalize().unwrap()]);
+
+    let audits = coord.audit_store.list().unwrap();
+    assert!(audits
+        .iter()
+        .any(|r| r.app == "antigravity" && r.action == "close-app-processes"));
+
+    let _ = fs::remove_dir_all(&base);
+}

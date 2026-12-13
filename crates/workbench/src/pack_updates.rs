@@ -17,7 +17,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use fs_guard::{is_symlink_or_reparse, metadata_is_link};
+use fs_guard::metadata_is_link;
 use i18n_pack::{
     lint_pack, resolve_pack, verify_pack_file_sha256, LocalizationPack, PackLocale, PackManifest,
     PackSummary, TargetApp,
@@ -174,19 +174,43 @@ impl OperationCoordinator {
         }
     }
 
+    pub(crate) fn resolve_localization_pack(
+        &self,
+        explicit: Option<&Path>,
+        app: TargetApp,
+        locale: PackLocale,
+    ) -> Result<(LocalizationPack, String), WorkbenchError> {
+        let dir = self.resolve_effective_pack_dir(explicit);
+        match resolve_pack(dir.as_deref(), app, locale) {
+            // A previous installation may have cached a complete, signed-off
+            // snapshot that predates the bundled UI. Never let it hide newer
+            // built-in messages. Same-version hotfixes and explicit paths win.
+            Ok((candidate, source)) if explicit.is_none() && source == "verified-override" => {
+                let builtin = i18n_pack::builtin_pack(app, locale)?;
+                if crate::store_upgrade::compare_dotted_versions(
+                    &candidate.pack_version,
+                    &builtin.pack_version,
+                ) == Some(std::cmp::Ordering::Less)
+                {
+                    Ok((builtin, "builtin".into()))
+                } else {
+                    Ok((candidate, source))
+                }
+            }
+            Ok(found) => Ok(found),
+            Err(_) if explicit.is_none() && dir.is_some() => Ok(resolve_pack(None, app, locale)?),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Return active localization pack summaries for all three clients (`verified-override` or `builtin`).
     /// If a managed override entry is corrupted on disk, gracefully degrades to the builtin pack
     /// instead of permanently breaking the localization overview page.
     pub fn get_active_pack_summaries(&self) -> Result<Vec<PackSummary>, WorkbenchError> {
-        let override_dir = self.resolve_effective_pack_dir(None);
         let mut out = Vec::with_capacity(3);
         for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
             let (pack, source_kind) =
-                match resolve_pack(override_dir.as_deref(), app, PackLocale::ZhCn) {
-                    Ok(found) => found,
-                    Err(_) if override_dir.is_some() => resolve_pack(None, app, PackLocale::ZhCn)?,
-                    Err(e) => return Err(e.into()),
-                };
+                self.resolve_localization_pack(None, app, PackLocale::ZhCn)?;
             out.push(pack.summarize(&source_kind)?);
         }
         Ok(out)
@@ -345,31 +369,62 @@ impl OperationCoordinator {
         check_no_symlink_dir(&packs_dir)?;
         create_synced_directories(&packs_dir)?;
 
-        // Write every verified pack payload first; commit manifest.json LAST so crash recovery
-        // never observes a manifest pointing to missing or half-written pack files.
-        for (filename, bytes, _) in &staged_packs {
-            write_verified_temp_and_replace(&packs_dir, filename, bytes, &tx_id)?;
+        // Publish immutable payloads. The pinned network manifest stays the audit source;
+        // only the local filenames change. Until the atomic index swap every old digest
+        // continues to resolve, including when another process is reading the old index.
+        let mut local = manifest.clone();
+        let index = packs_dir.join("manifest.json");
+        let mut retained = HashSet::new();
+        if check_no_symlink_file(&index, "manifest.json")?
+            && index.metadata()?.len() <= MAX_MANIFEST_BYTES as u64
+        {
+            if let Ok(previous) = serde_json::from_slice::<PackManifest>(&fs::read(&index)?) {
+                retained.extend(
+                    previous
+                        .files
+                        .into_iter()
+                        .map(|f| f.filename.to_ascii_lowercase()),
+                );
+            }
         }
-        write_verified_temp_and_replace(&packs_dir, "manifest.json", &manifest_bytes, &tx_id)?;
-
-        // Best-effort cleanup of stale pack JSON files no longer referenced by manifest.json.
+        for (entry, (remote_name, bytes, _)) in local.files.iter_mut().zip(&staged_packs) {
+            check_no_symlink_file(&packs_dir.join(remote_name), remote_name)?;
+            let name = format!("pack-{}.json", sha256_hex(bytes));
+            let file = packs_dir.join(&name);
+            if !check_no_symlink_file(&file, &name)?
+                || file.metadata()?.len() != bytes.len() as u64
+                || sha256_hex(&fs::read(&file)?) != sha256_hex(bytes)
+            {
+                write_verified_temp_and_replace(&packs_dir, &name, bytes, &tx_id)?;
+            }
+            retained.insert(name.clone());
+            entry.filename = name;
+        }
+        write_verified_temp_and_replace(
+            &packs_dir,
+            "manifest.json",
+            &serde_json::to_vec(&local)?,
+            &tx_id,
+        )?;
+        // Keep the preceding generation; only collect our own unreferenced payloads.
         if let Ok(entries) = fs::read_dir(&packs_dir) {
             for item in entries.flatten() {
                 let path = item.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".json")
-                    && lower != "manifest.json"
-                    && !seen_files_lower.contains(&lower)
-                    && !is_symlink_or_reparse(&path).unwrap_or(true)
+                let owned = name
+                    .strip_prefix("pack-")
+                    .and_then(|s| s.strip_suffix(".json"))
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                if owned
+                    && !retained.contains(name)
+                    && matches!(check_no_symlink_file(&path, name), Ok(true))
                 {
                     let _ = fs::remove_file(path);
                 }
             }
         }
-
         guard.transition(OperationPhase::Finishing)?;
         let summaries: Vec<PackSummary> = staged_packs.into_iter().map(|(_, _, s)| s).collect();
         let record = AuditRecord {

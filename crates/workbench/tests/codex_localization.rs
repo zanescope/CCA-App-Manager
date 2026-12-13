@@ -2087,3 +2087,90 @@ fn shared_config_claim_covers_generic_patch_restore_and_precommit_cancel() {
     }
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn codex_bundled_plugins_localize_switch_and_restore_byte_identically() {
+    let base = new_test_base("codex_bundled_plugins");
+    let install_root = base.join("CodexPortable");
+    let target = build_synthetic_codex_install(&install_root, "26.1201.5006.0", CODEX_SYNTHETIC_MAIN_JS);
+
+    let mkt_dir = install_root.join("resources/plugins/openai-bundled/.agents/plugins");
+    let browser_dir = install_root.join("resources/plugins/openai-bundled/plugins/browser/.codex-plugin");
+    fs::create_dir_all(&mkt_dir).unwrap();
+    fs::create_dir_all(&browser_dir).unwrap();
+    let mkt_path = mkt_dir.join("marketplace.json");
+    let plugin_path = browser_dir.join("plugin.json");
+
+    let orig_mkt = "{\n  \"name\": \"openai-bundled\",\n  \"interface\": { \"displayName\": \"OpenAI Bundled\" },\n  \"plugins\": [{ \"name\": \"browser\", \"category\": \"Engineering\" }]\n}\n";
+    let orig_plugin = "{\n  \"name\": \"browser\",\n  \"version\": \"26.1201.41126\",\n  \"hooks\": { \"Stop\": [{ \"server\": \"node_repl\" }] },\n  \"interface\": {\n    \"displayName\": \"Browser\",\n    \"shortDescription\": \"Control the in-app browser\",\n    \"longDescription\": \"English long desc\",\n    \"category\": \"Engineering\",\n    \"defaultPrompt\": [\"Test my checkout flow on localhost\"]\n  }\n}\n";
+    fs::write(&mkt_path, orig_mkt).unwrap();
+    fs::write(&plugin_path, orig_plugin).unwrap();
+
+    let orig_snap = snapshot_dir_sha256(&install_root, false).unwrap();
+
+    let guard = PathGuard::empty();
+    guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    );
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+
+    let cn_opts = CodexLocalizeOptions {
+        locale: i18n_pack::PackLocale::ZhCn,
+        patch_config_toml: false,
+        ..Default::default()
+    };
+    coordinator
+        .execute_guarded_codex_localize(&target, &cn_opts, "tx-plugins-cn-1", &sig, &stopped)
+        .unwrap();
+
+    let mkt_cn: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mkt_path).unwrap()).unwrap();
+    let plugin_cn: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&plugin_path).unwrap()).unwrap();
+    assert_eq!(mkt_cn["interface"]["displayName"], "OpenAI 内置");
+    assert_eq!(mkt_cn["plugins"][0]["category"], "工程");
+    assert_eq!(plugin_cn["interface"]["displayName"], "浏览器");
+    assert_eq!(plugin_cn["hooks"]["Stop"][0]["server"], "node_repl");
+
+    // Second zh-CN call must perform zero rewrites!
+    let snap_after_cn = snapshot_dir_sha256(&install_root, false).unwrap();
+    let res2 = coordinator
+        .execute_guarded_codex_localize(&target, &cn_opts, "tx-plugins-cn-2", &sig, &stopped)
+        .unwrap();
+    assert_eq!(res2.patch.replaced_count, 0);
+    assert_eq!(snap_after_cn, snapshot_dir_sha256(&install_root, false).unwrap());
+
+    // Switch to zh-TW cleanly updates plugin metadata while preserving original English backup!
+    let tw_opts = CodexLocalizeOptions {
+        locale: i18n_pack::PackLocale::ZhTw,
+        patch_config_toml: false,
+        ..Default::default()
+    };
+    coordinator
+        .execute_guarded_codex_localize(&target, &tw_opts, "tx-plugins-tw-1", &sig, &stopped)
+        .unwrap();
+    let mkt_tw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mkt_path).unwrap()).unwrap();
+    let plugin_tw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&plugin_path).unwrap()).unwrap();
+    assert_eq!(mkt_tw["interface"]["displayName"], "OpenAI 內建");
+    assert_eq!(plugin_tw["interface"]["displayName"], "瀏覽器");
+
+    // Restore brings ASAR, EXE, marketplace.json, and plugin.json back 100% byte-identical!
+    coordinator
+        .execute_guarded_codex_restore(&target, "tx-plugins-rst-1", &sig, &stopped)
+        .unwrap();
+    assert_eq!(
+        orig_snap,
+        snapshot_dir_sha256(&install_root, false).unwrap(),
+        "Codex restore must restore bundled plugin JSON files byte-identically"
+    );
+    let _ = fs::remove_dir_all(base);
+}

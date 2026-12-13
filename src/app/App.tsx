@@ -1,53 +1,85 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { FlavorProvider, useFlavor } from "./FlavorContext";
 import { WorkbenchFooter } from "./WorkbenchFooter";
+import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { availablePortalClients, ClientPortalPage } from "../features/connections/ClientPortalPage";
+import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import { OperationProgressBar } from "./OperationProgressBar";
 import { AdvancedToolsPage } from "../features/advanced/AdvancedToolsPage";
 import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
 import { ManagedUninstallSection } from "../features/lifecycle/InstallationPage";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
-import { LocalizationPage, type ClientKey } from "../features/localization/LocalizationPage";
+import { LocalizationPage, PackUpdaterCard, type ClientKey } from "../features/localization/LocalizationPage";
+import { CLIENT_DISPLAY_NAMES } from "../features/localization/clientMetadata";
+import {
+  RunningProcessDialog,
+  type RunningProcessPrompt,
+} from "../features/localization/RunningProcessDialog";
+import {
+  SidebarAppManagementPage,
+  type SidebarClientSubTab,
+} from "../features/localization/SidebarAppManagementPage";
+import { VerificationPanel } from "../features/verification/VerificationPanel";
 import { ErrorBoundary } from "../shared/ErrorBoundary";
-import { parseStatusBanner } from "../shared/errorCopy";
+import {
+  extractRunningProcessNames,
+  formatFailureBanner,
+  inferClientFromProcessError,
+  isBackgroundOnlyProcessError,
+  parseStatusBanner,
+} from "../shared/errorCopy";
 import { maskSensitive } from "../shared/privacy";
-import type { PendingConnectionImport, PortalClient } from "../shared/ipc";
-import { useThemeMode } from "../ui/usePreferences";
+import { closeAppProcesses, type PendingConnectionImport, type PortalClient } from "../shared/ipc";
+import { useLayoutMode, useThemeMode } from "../ui/usePreferences";
 import { useWorkbench } from "./useWorkbench";
 import { useConnectionImport } from "./useConnectionImport";
 import { useDesktopShortcuts } from "./useDesktopShortcuts";
 import { usePrivacyMode } from "./usePrivacyMode";
-import { WorkbenchHeader } from "./WorkbenchHeader";
-import type { TabKey } from "./WorkbenchNavigation";
+import { SidebarTopbar, SidebarUtilityBar, WorkbenchHeader } from "./WorkbenchHeader";
+import { SidebarNavigation, type SidebarTabKey, type TabKey } from "./WorkbenchNavigation";
+
+interface ToastCloseRequest {
+  client: ClientKey;
+  processes: string[];
+  backgroundOnly: boolean;
+  source: string;
+  message: string;
+}
 
 interface ToastNotificationProps {
   source: string;
   message: string;
   level: "error" | "warning" | "info";
+  persist?: boolean;
   privacyMode: boolean;
   extraSecrets: string[];
   onDismiss: (source: string, message: string) => void;
+  onRequestCloseClient?: (request: ToastCloseRequest) => void;
 }
 
 function ToastNotification({
   source,
   message,
   level,
+  persist = false,
   privacyMode,
   extraSecrets,
   onDismiss,
+  onRequestCloseClient,
 }: ToastNotificationProps) {
   const [hovered, setHovered] = useState(false);
   const dismissRef = useRef(onDismiss);
   dismissRef.current = onDismiss;
 
   useEffect(() => {
-    if (level !== "info" || hovered) return;
+    if (level !== "info" || persist || hovered) return;
     const timer = setTimeout(() => dismissRef.current(source, message), 5000);
     return () => clearTimeout(timer);
-  }, [level, hovered, source, message]);
+  }, [level, persist, hovered, source, message]);
 
   const parsedBanner = parseStatusBanner(message);
+  const inferredClient =
+    parsedBanner.code === "process_running" ? inferClientFromProcessError(message) : null;
   return (
     <div
       className="banner toast-item"
@@ -59,6 +91,25 @@ function ToastNotification({
       <div className="toast-row">
         <div className="toast-body">
           <div>{maskSensitive(parsedBanner.primary, privacyMode, extraSecrets)}</div>
+          {inferredClient && onRequestCloseClient && (
+            <div className="toast-actions mt-xs">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() =>
+                  onRequestCloseClient({
+                    client: inferredClient,
+                    processes: extractRunningProcessNames(message),
+                    backgroundOnly: isBackgroundOnlyProcessError(message),
+                    source,
+                    message,
+                  })
+                }
+              >
+                关闭 {CLIENT_DISPLAY_NAMES[inferredClient]}
+              </button>
+            </div>
+          )}
           {parsedBanner.detail && (
             <details className="mt-xs">
               <summary style={{ cursor: "pointer", fontSize: 12 }}>查看技术详情</summary>
@@ -94,6 +145,17 @@ function accentStyle(accent?: string | null): CSSProperties | undefined {
   return { "--accent": accent } as CSSProperties;
 }
 
+const SIDEBAR_PAGE_HEADINGS: Record<SidebarTabKey, [string, string]> = {
+  localize: ["应用管理", "统一管理 Claude、Codex 与 Antigravity 的安装更新、汉化增强、版本备份与残留清理"],
+  connect: ["接口配置与切换", "在官方订阅与第三方 API 之间安全切换，密钥仅保存在系统凭据库中"],
+  verify: [
+    "模型与协议核验",
+    "快速检查接口连通性与可用模型，按需验证协议真实性、Token 计量与长上下文（绝不保存 API Key）",
+  ],
+  audit: ["操作日志与词库管理", "查看本地操作记录与 SHA-256 校验值、导出脱敏诊断包，以及管理离线或远程中文词库"],
+  portal: ["客户端快捷入口", "管理当前发行版提供的客户端快捷入口、账户余额查看与线路切换"],
+};
+
 function Workbench() {
   const { flavor, failed: flavorFailed } = useFlavor();
   const branding = flavor?.branding;
@@ -112,10 +174,14 @@ function Workbench() {
   }, [brandedTitle]);
 
   const [theme, toggleTheme] = useThemeMode();
+  const [layout, changeLayout] = useLayoutMode();
   const [tab, setTab] = useState<TabKey>("start");
+  const [sidebarTab, setSidebarTab] = useState<SidebarTabKey>("localize");
   const [advancedMounted, setAdvancedMounted] = useState(false);
+  const [sidebarVerifyMounted, setSidebarVerifyMounted] = useState(false);
   const [selectedClient, setSelectedClient] = useState<ClientKey | null>(null);
   const [focusCodexSetup, setFocusCodexSetup] = useState(false);
+  const [requestedSidebarSubTab, setRequestedSidebarSubTab] = useState<SidebarClientSubTab | null>(null);
   const [portalEntry, setPortalEntry] = useState<{ id: string; client: PortalClient } | null>(null);
   const scrollRef = useRef<HTMLElement>(null);
 
@@ -123,15 +189,20 @@ function Workbench() {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0;
     }
-  }, [tab]);
+  }, [layout, tab, sidebarTab]);
 
   const handleFocusCodexHandled = useCallback(() => {
     setFocusCodexSetup(false);
   }, []);
 
+  const handleRequestedSubTabHandled = useCallback(() => {
+    setRequestedSidebarSubTab(null);
+  }, []);
+
   const openConnections = useCallback((request?: PendingConnectionImport) => {
     setPortalEntry(null);
     setTab("start");
+    setSidebarTab("connect");
     if (request?.client === "claude-code" || request?.client === "claude-desktop") {
       setSelectedClient("claude");
     } else if (request?.client === "codex") {
@@ -148,6 +219,7 @@ function Workbench() {
       if (client && portal?.statusEnabled && availablePortalClients(portal).includes(client)) {
         setPortalEntry({ id: request.id, client });
         setTab("portal");
+        setSidebarTab("portal");
       }
     },
     [portal],
@@ -177,6 +249,65 @@ function Workbench() {
     [connectionImport],
   );
 
+  const navigateSidebar = useCallback(
+    (next: SidebarTabKey, focusCodex = false) => {
+      if (
+        connectionImport.pending &&
+        (next !== "connect" || connectionImport.pending.kind === "portalStatus")
+      ) {
+        connectionImport.dismiss(connectionImport.pending.id);
+      }
+      if (next !== "portal") setPortalEntry(null);
+      if (next === "verify") setSidebarVerifyMounted(true);
+      if (focusCodex) {
+        setSelectedClient("codex");
+      }
+      setFocusCodexSetup(focusCodex);
+      setSidebarTab(next);
+    },
+    [connectionImport],
+  );
+
+  const handleSelectSidebarTab = useCallback(
+    (next: SidebarTabKey) => navigateSidebar(next),
+    [navigateSidebar],
+  );
+
+  const handleOpenAudit = useCallback(() => navigateSidebar("audit"), [navigateSidebar]);
+
+  const handleToggleLayout = useCallback(() => {
+    if (layout === "dock") {
+      if (connectionImport.pending && connectionImport.pending.kind !== "portalStatus") {
+        setSidebarTab("connect");
+      } else if (tab === "portal" && portalClients.length > 0) {
+        setSidebarTab("portal");
+      } else if (tab === "advanced") {
+        setSidebarTab((prev) => {
+          const next = prev === "verify" || prev === "audit" ? prev : "verify";
+          if (next === "verify") setSidebarVerifyMounted(true);
+          return next;
+        });
+      } else if (tab === "clean") {
+        setRequestedSidebarSubTab("clean");
+        setSidebarTab("localize");
+      } else {
+        setSidebarTab("localize");
+      }
+      changeLayout("sidebar");
+      return;
+    }
+
+    if (sidebarTab === "portal" && portalClients.length > 0) {
+      setTab("portal");
+    } else if (sidebarTab === "verify" || sidebarTab === "audit") {
+      setAdvancedMounted(true);
+      setTab("advanced");
+    } else {
+      setTab("start");
+    }
+    changeLayout("dock");
+  }, [changeLayout, connectionImport.pending, layout, portalClients.length, sidebarTab, tab]);
+
   const handleSelectClient = useCallback(
     (next: ClientKey) => {
       if (connectionImport.pending && connectionImport.pending.kind !== "portalStatus") {
@@ -197,61 +328,332 @@ function Workbench() {
   const privacy = usePrivacyMode();
   const privacyMode = privacy.hidden;
   const workbench = useWorkbench(privacyMode);
-  const { notifications, dismissNotice, audit, lifecycle, localization, verification } = workbench;
+  const { notifications, publishNotice, dismissNotice, audit, lifecycle, localization, verification } = workbench;
   const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
+  const [toastCloseState, setToastCloseState] = useState<{
+    prompt: RunningProcessPrompt;
+    source: string;
+    message: string;
+  } | null>(null);
+  const toastCloseRef = useRef(toastCloseState);
+  toastCloseRef.current = toastCloseState;
+
+  const handleRequestToastClose = useCallback(
+    (req: ToastCloseRequest) => {
+      const scan = lifecycle.scan;
+      const installRoot =
+        req.client === "claude"
+          ? (scan?.claude.installRoot ?? null)
+          : req.client === "codex"
+            ? (scan?.codex.installRoot ?? null)
+            : (scan?.antigravity.installRoot ?? null);
+      setToastCloseState({
+        source: req.source,
+        message: req.message,
+        prompt: {
+          client: req.client,
+          clientName: CLIENT_DISPLAY_NAMES[req.client],
+          installRoot,
+          processes: req.processes,
+          backgroundOnly: req.backgroundOnly,
+          mode: "close-only",
+          closing: false,
+        },
+      });
+    },
+    [lifecycle.scan],
+  );
+
+  const handleCancelToastClose = useCallback(() => {
+    if (toastCloseRef.current?.prompt.closing) return;
+    setToastCloseState(null);
+  }, []);
+
+  const handleConfirmToastClose = useCallback(async () => {
+    const current = toastCloseRef.current;
+    if (!current || current.prompt.closing) return;
+    const closingState = {
+      ...current,
+      prompt: { ...current.prompt, closing: true },
+    };
+    toastCloseRef.current = closingState;
+    setToastCloseState(closingState);
+    try {
+      await closeAppProcesses(current.prompt.client, current.prompt.installRoot);
+      toastCloseRef.current = null;
+      setToastCloseState(null);
+      dismissNotice(current.source, current.message);
+      publishNotice(
+        "process-close",
+        `已关闭 ${current.prompt.clientName}，现在可以重试刚才的操作。`,
+      );
+      if (audit.refreshAuditLogs) {
+        void audit.refreshAuditLogs();
+      }
+    } catch (err) {
+      toastCloseRef.current = null;
+      setToastCloseState(null);
+      publishNotice("process-close", formatFailureBanner(`关闭 ${current.prompt.clientName} 失败`, err));
+    }
+  }, [audit, dismissNotice, publishNotice]);
 
   const handleRescan = useCallback(async () => {
     await lifecycle.refreshAll?.(true);
   }, [lifecycle]);
 
   useDesktopShortcuts({
+    layout,
     hasPortal: portalClients.length > 0,
     onSelectTab: navigate,
+    onSelectSidebarTab: handleSelectSidebarTab,
     onTogglePrivacy: privacy.onClick,
     privacyDisabled: privacy.disabled,
   });
 
   const managedCount = (lifecycle.managedInstalls ?? []).length;
+  const detectedCount = [
+    lifecycle.scan?.claude.detected,
+    lifecycle.scan?.codex.detected,
+    lifecycle.scan?.antigravity.detected,
+  ].filter(Boolean).length;
+
+  const isCustomBrand = Boolean(flavor?.flavorId && flavor.flavorId.toLowerCase() !== "community");
+  const appName = branding?.appName ?? "CCA-App-Manager";
+  const badgeText = branding?.badgeText ?? "";
+  const appSubtitle = branding?.subtitle ?? "";
+  const monogram = appName.slice(0, 2).toUpperCase();
+  const [sidebarPageTitle, sidebarPageSubtitle] =
+    sidebarTab === "portal" && portal?.displayName
+      ? [portal.displayName, SIDEBAR_PAGE_HEADINGS.portal[1]]
+      : SIDEBAR_PAGE_HEADINGS[sidebarTab];
+
+  const statusBanners = (
+    <>
+      {privacy.notice && (
+        <div className="banner row-between" data-level="warning" role="alert">
+          <span>{privacy.notice}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={privacy.disabled}
+            onClick={privacy.onClick}
+          >
+            {privacy.label}
+          </button>
+        </div>
+      )}
+
+      <ConfigHealthBanner
+        health={lifecycle.configHealth ?? null}
+        privacyMode={privacyMode}
+        onRecoverPending={localization.handleRecoverPending}
+        onResolveBlocked={localization.handleResolveBlocked}
+      />
+    </>
+  );
+
+  const floatingToasts = (
+    <div className="toast-stack" aria-label="系统通知" aria-live="polite">
+      <OperationProgressBar />
+      {notifications.length > 2 && (
+        <div className="toast-clear-row">
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              for (const item of notifications) {
+                dismissNotice(item.source, item.message);
+              }
+            }}
+          >
+            清除全部通知（{notifications.length}）
+          </button>
+        </div>
+      )}
+      {notifications.map(({ source, message, level, persist }) => (
+        <ToastNotification
+          key={`${source}:${message}`}
+          source={source}
+          message={message}
+          level={level}
+          persist={persist}
+          privacyMode={privacyMode}
+          extraSecrets={extraSecrets}
+          onDismiss={dismissNotice}
+          onRequestCloseClient={handleRequestToastClose}
+        />
+      ))}
+    </div>
+  );
 
   return (
-    <div className="app-shell" style={accentStyle(branding?.themeAccent)}>
-      <main className="workspace-scroll" ref={scrollRef}>
-        <WorkbenchHeader
-          privacy={privacy}
-          scanning={Boolean(lifecycle.scanning)}
-          onRescan={handleRescan}
-          tab={tab}
-          setTab={navigate}
-          updateCount={lifecycle.clientUpdates?.availableCount ?? 0}
-          portalLabel={portalClients.length ? portal?.displayName : undefined}
-          theme={theme}
-          onToggleTheme={toggleTheme}
-          wide={tab === "advanced"}
-        />
-
-        <div className={`workspace-inner ${tab === "advanced" ? "workspace-wide" : ""}`}>
-            {privacy.notice && (
-              <div className="banner row-between" data-level="warning" role="alert">
-                <span>{privacy.notice}</span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={privacy.disabled}
-                  onClick={privacy.onClick}
-                >
-                  {privacy.label}
-                </button>
+    <div
+      className={`app-shell ${layout === "sidebar" ? "layout-sidebar" : "layout-dock"}`}
+      data-layout={layout}
+      style={accentStyle(branding?.themeAccent)}
+    >
+      {layout === "sidebar" ? (
+        <>
+          <aside className="sidebar">
+            <div className="sidebar-top">
+              <div className="brand-block" title={isCustomBrand ? undefined : "开源协议：AGPL-3.0-only"}>
+                <div className="brand-row">
+                  {branding?.logoDataUrl ? (
+                    <img className="brand-logo" src={branding.logoDataUrl} alt="" />
+                  ) : (
+                    <span className="brand-mark" aria-hidden="true">
+                      {monogram}
+                    </span>
+                  )}
+                  <h1 className="brand-title">
+                    <span className="brand-name-text">{appName}</span>
+                    {isCustomBrand && badgeText && <span className="license-pill">{badgeText}</span>}
+                  </h1>
+                </div>
+                {isCustomBrand && appSubtitle && <p className="brand-sub">{appSubtitle}</p>}
               </div>
-            )}
 
-            <OperationProgressBar />
+              <SidebarNavigation
+                tab={sidebarTab}
+                setTab={handleSelectSidebarTab}
+                auditCount={audit.auditLogs.length}
+                updateCount={lifecycle.clientUpdates?.availableCount ?? 0}
+                portalLabel={portalClients.length ? portal?.displayName : undefined}
+              />
+            </div>
 
-            <ConfigHealthBanner
-              health={lifecycle.configHealth ?? null}
-              privacyMode={privacyMode}
-              onRecoverPending={localization.handleRecoverPending}
-              onResolveBlocked={localization.handleResolveBlocked}
+            <div className="sidebar-bottom">
+              <SidebarUtilityBar
+                onSwitchToDock={handleToggleLayout}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+              />
+              <div className="sidebar-meta">
+                <span>{lifecycle.scan ? `${lifecycle.scan.os} · ${lifecycle.scan.arch}` : "本地离线"}</span>
+                <span className="telemetry-dot">● 无数据上报 · {detectedCount}/3</span>
+              </div>
+              {branding && <WorkbenchFooter branding={branding} />}
+            </div>
+          </aside>
+
+          <div className="main-column">
+            <SidebarTopbar
+              privacy={privacy}
+              scanning={Boolean(lifecycle.scanning)}
+              onRescan={handleRescan}
+              pageTitle={sidebarPageTitle}
+              pageSubtitle={sidebarPageSubtitle}
             />
+
+            <main className="workspace-scroll" ref={scrollRef}>
+              <div className="workspace-inner">
+                {statusBanners}
+
+                {sidebarTab === "localize" && (
+                  <SidebarAppManagementPage
+                    scan={lifecycle.scan}
+                    privacyMode={privacyMode}
+                    actions={localization}
+                    lifecycle={lifecycle}
+                    selectedClient={selectedClient}
+                    onSelectClient={handleSelectClient}
+                    requestedSubTab={requestedSidebarSubTab}
+                    onRequestedSubTabHandled={handleRequestedSubTabHandled}
+                    focusCodex={focusCodexSetup}
+                    onFocusCodexHandled={handleFocusCodexHandled}
+                    onOpenAudit={handleOpenAudit}
+                    handleCodexPortableClone={lifecycle.handleCodexPortableClone}
+                    handleClaudePortableClone={lifecycle.handleClaudePortableClone}
+                  />
+                )}
+
+                {sidebarTab === "connect" && (
+                  <ConnectionsPage
+                    privacyMode={privacyMode}
+                    pendingImport={connectionImport.pending}
+                    onBeginImportConfirm={connectionImport.beginConfirm}
+                    onDismissImport={connectionImport.dismiss}
+                    onApplied={() => {
+                      void audit.refreshAuditLogs?.();
+                    }}
+                  />
+                )}
+
+                {sidebarTab === "portal" && portal && portalClients.length > 0 && (
+                  <ClientPortalPage
+                    key={portalEntry?.id}
+                    initialClient={portalEntry?.client}
+                    portal={portal}
+                    available={portalClients}
+                    privacyMode={privacyMode}
+                    canInstallAntigravityApp={
+                      lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux"
+                    }
+                    canInstallCodexNativeMcp={Boolean(
+                      lifecycle.scan?.os && lifecycle.scan.os !== "browser-preview",
+                    )}
+                    canConfigureCodexSidebar={
+                      portal.codexInProcessSidebar &&
+                      lifecycle.scan?.os === "windows" &&
+                      lifecycle.scan.arch === "x86_64"
+                    }
+                    onConfigureCodexSidebar={() => navigateSidebar("localize", true)}
+                    onSwitchQueued={connectionImport.refreshPending}
+                    onAuditUpdated={() => {
+                      void audit.refreshAuditLogs?.();
+                    }}
+                  />
+                )}
+
+                {sidebarVerifyMounted && (
+                  <div
+                    hidden={sidebarTab !== "verify"}
+                    style={{ display: sidebarTab === "verify" ? "block" : "none" }}
+                  >
+                    <VerificationPanel
+                      privacyMode={privacyMode}
+                      verification={verification}
+                      onAuditUpdated={() => {
+                        void audit.refreshAuditLogs?.();
+                      }}
+                    />
+                  </div>
+                )}
+
+                {sidebarTab === "audit" && (
+                  <div className="stack-md">
+                    <PackUpdaterCard privacyMode={privacyMode} actions={localization} />
+                    <AuditLogPanel
+                      auditLogs={audit.auditLogs}
+                      privacyMode={privacyMode}
+                      exportPreview={audit.exportPreview}
+                      onExportAuditLogs={audit.handleExportAuditLogs}
+                      onCollectDiagnostics={audit.handleCollectDiagnostics}
+                    />
+                  </div>
+                )}
+              </div>
+            </main>
+          </div>
+        </>
+      ) : (
+        <main className="workspace-scroll" ref={scrollRef}>
+          <WorkbenchHeader
+            privacy={privacy}
+            scanning={Boolean(lifecycle.scanning)}
+            onRescan={handleRescan}
+            tab={tab}
+            setTab={navigate}
+            updateCount={lifecycle.clientUpdates?.availableCount ?? 0}
+            portalLabel={portalClients.length ? portal?.displayName : undefined}
+            layout={layout}
+            onToggleLayout={handleToggleLayout}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+          />
+
+          <div className="workspace-inner">
+            {statusBanners}
 
             {tab === "start" && (
               <LocalizationPage
@@ -331,36 +733,24 @@ function Workbench() {
 
             {branding && <WorkbenchFooter branding={branding} />}
           </div>
-      </main>
+        </main>
+      )}
 
-      <div className="toast-stack" aria-label="系统通知" aria-live="polite">
-        {notifications.length > 2 && (
-          <div className="toast-clear-row">
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                for (const item of notifications) {
-                  dismissNotice(item.source, item.message);
-                }
-              }}
-            >
-              清除全部通知（{notifications.length}）
-            </button>
-          </div>
-        )}
-        {notifications.map(({ source, message, level }) => (
-          <ToastNotification
-            key={`${source}:${message}`}
-            source={source}
-            message={message}
-            level={level}
-            privacyMode={privacyMode}
-            extraSecrets={extraSecrets}
-            onDismiss={dismissNotice}
-          />
-        ))}
-      </div>
+      {floatingToasts}
+
+      <RunningProcessDialog
+        prompt={lifecycle.runningProcessPrompt ?? toastCloseState?.prompt ?? null}
+        onConfirm={
+          lifecycle.runningProcessPrompt
+            ? lifecycle.confirmCloseAndContinue
+            : handleConfirmToastClose
+        }
+        onCancel={
+          lifecycle.runningProcessPrompt
+            ? lifecycle.dismissRunningProcessPrompt
+            : handleCancelToastClose
+        }
+      />
     </div>
   );
 }

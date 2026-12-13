@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,8 @@ use sha2::{Digest, Sha256};
 
 pub mod js_module_resolver;
 pub mod js_patch;
+mod message;
+pub use message::{bundled_message_compatible, message_compatible};
 
 /// Structural JS literals that must never be statically replaced in minified bundles
 /// (icons, event names, enum tokens). Referenced from `javaht/claude-desktop-zh-cn` (MIT).
@@ -39,8 +42,11 @@ pub const PROTECTED_JS_LITERALS: &[&str] = &[
 ];
 
 const BUILTIN_CODEX_ZH_CN: &str = include_str!("../packs/codex.zh-CN.json");
+const BUILTIN_CODEX_ZH_TW: &str = include_str!("../packs/codex.zh-TW.json");
 const BUILTIN_CLAUDE_ZH_CN: &str = include_str!("../packs/claude.zh-CN.json");
+const BUILTIN_CLAUDE_ZH_TW: &str = include_str!("../packs/claude.zh-TW.json");
 const BUILTIN_ANTIGRAVITY_ZH_CN: &str = include_str!("../packs/antigravity.zh-CN.json");
+const BUILTIN_ANTIGRAVITY_ZH_TW: &str = include_str!("../packs/antigravity.zh-TW.json");
 
 #[derive(Debug, thiserror::Error)]
 pub enum PackError {
@@ -119,6 +125,30 @@ pub struct PackEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct DynamicPatternRule {
+    pub key: String,
+    pub pattern: String,
+    pub replacement: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMetadataEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_prompt: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalizationPack {
     pub schema_version: u32,
     pub app: TargetApp,
@@ -130,6 +160,16 @@ pub struct LocalizationPack {
     /// A reviewed preload location for one exact upstream Antigravity archive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preload_anchors: Vec<PreloadAnchor>,
+    /// Optional key-based JSON i18n catalog (`message_id -> translation`) for bulk remote or
+    /// bundled catalogs such as Claude Desktop's `i18n/en-US.json`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub json_catalog: BTreeMap<String, String>,
+    /// Optional anchored regex template rules (`^...$`) for runtime DOM translation (Antigravity).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_patterns: Vec<DynamicPatternRule>,
+    /// Optional bundled plugin UI metadata translations keyed by plugin identifier (e.g. Codex).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_metadata: BTreeMap<String, PluginMetadataEntry>,
     pub entries: Vec<PackEntry>,
 }
 
@@ -209,15 +249,21 @@ impl LocalizationPack {
             locale: self.locale,
             pack_version: self.pack_version.clone(),
             source_kind: source_kind.to_string(),
-            entry_count: self.entries.len(),
+            entry_count: self.entries.len()
+                + self.json_catalog.len()
+                + self.dynamic_patterns.len()
+                + self.plugin_metadata.len(),
             sha256: self.fingerprint_sha256()?,
         })
     }
 }
 
 fn extract_placeholders(text: &str) -> BTreeMap<String, usize> {
-    let re = Regex::new(r"(?:\$\{[^}]+\}|\{\{[^}]+\}\}|\{[A-Za-z0-9_]+\}|%(?:\d+\$)?[sdifuxXo])")
-        .expect("valid placeholder regex");
+    static PLACEHOLDER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PLACEHOLDER_RE.get_or_init(|| {
+        Regex::new(r"(?:\$\{[^}]+\}|\{\{[^}]+\}\}|\{[A-Za-z0-9_]+\}|%(?:\d+\$)?[sdifuxXo])")
+            .expect("valid placeholder regex")
+    });
     let mut counts = BTreeMap::new();
     for m in re.find_iter(text) {
         *counts.entry(m.as_str().to_string()).or_insert(0) += 1;
@@ -544,6 +590,162 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
         }
     }
 
+    for (msg_id, target) in &pack.json_catalog {
+        if msg_id.trim().is_empty() || target.trim().is_empty() {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: format!("<jsonCatalog[{msg_id}]>"),
+                message: "jsonCatalog keys and values must both be non-empty".into(),
+            });
+            continue;
+        }
+        if contains_reserved_sentinel(msg_id) || contains_reserved_sentinel(target) {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: format!("<jsonCatalog[{msg_id}]>"),
+                message: "jsonCatalog entries cannot contain reserved CCA sentinel markers".into(),
+            });
+        }
+    }
+
+    let mut seen_pattern_keys = HashSet::new();
+    for (idx, rule) in pack.dynamic_patterns.iter().enumerate() {
+        let label = if rule.key.trim().is_empty() {
+            format!("<dynamicPatterns[{idx}]>")
+        } else {
+            rule.key.clone()
+        };
+        if pack.app != TargetApp::Antigravity {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label,
+                message: "dynamicPatterns apply only to Antigravity".into(),
+            });
+            continue;
+        }
+        if rule.key.trim().is_empty() {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label,
+                message: "dynamicPattern key cannot be empty".into(),
+            });
+            continue;
+        }
+        if !seen_pattern_keys.insert(rule.key.clone()) {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label.clone(),
+                message: format!("duplicate dynamicPattern key '{}'", rule.key),
+            });
+        }
+        if rule.pattern.trim().is_empty()
+            || rule.replacement.trim().is_empty()
+            || rule.scope.trim().is_empty()
+        {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label,
+                message: "dynamicPattern pattern, replacement, and scope must be non-empty".into(),
+            });
+            continue;
+        }
+        if contains_reserved_sentinel(&rule.pattern)
+            || contains_reserved_sentinel(&rule.replacement)
+        {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label,
+                message: "dynamicPattern cannot contain reserved CCA sentinel markers".into(),
+            });
+            continue;
+        }
+        if rule.pattern.len() > 256
+            || !rule.pattern.starts_with('^')
+            || !rule.pattern.ends_with('$')
+        {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label,
+                message: "dynamicPattern must be anchored with ^...$ and at most 256 bytes".into(),
+            });
+            continue;
+        }
+        if rule.pattern.contains("(?=")
+            || rule.pattern.contains("(?!")
+            || rule.pattern.contains("(?<=")
+            || rule.pattern.contains("(?<!")
+        {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label,
+                message: "dynamicPattern forbids lookaround assertions".into(),
+            });
+            continue;
+        }
+        if let Err(err) = Regex::new(&rule.pattern) {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label,
+                message: format!("invalid regex in dynamicPattern: {err}"),
+            });
+        }
+    }
+
+    for (plugin_id, meta) in &pack.plugin_metadata {
+        let label = format!("<pluginMetadata[{plugin_id}]>");
+        if plugin_id.trim().is_empty() {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label,
+                message: "pluginMetadata key cannot be empty".into(),
+            });
+            continue;
+        }
+        let has_any = meta
+            .display_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || meta
+                .short_description
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || meta
+                .long_description
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || meta
+                .category
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || !meta.default_prompt.is_empty();
+        if !has_any {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label.clone(),
+                message: "pluginMetadata entry must define at least one translated field".into(),
+            });
+        }
+        let fields = [
+            meta.display_name.as_deref(),
+            meta.short_description.as_deref(),
+            meta.long_description.as_deref(),
+            meta.category.as_deref(),
+        ];
+        if fields
+            .into_iter()
+            .flatten()
+            .chain(meta.default_prompt.iter().map(String::as_str))
+            .any(contains_reserved_sentinel)
+            || meta.default_prompt.iter().any(|p| p.trim().is_empty())
+        {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: label,
+                message: "pluginMetadata fields must be non-empty and cannot contain reserved CCA sentinel markers".into(),
+            });
+        }
+    }
+
     let mut trimmed_source_map: HashMap<String, String> = HashMap::new();
 
     for entry in &pack.entries {
@@ -673,14 +875,11 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
 pub fn builtin_pack(app: TargetApp, locale: PackLocale) -> Result<LocalizationPack> {
     let raw = match (app, locale) {
         (TargetApp::Codex, PackLocale::ZhCn) => BUILTIN_CODEX_ZH_CN,
+        (TargetApp::Codex, PackLocale::ZhTw) => BUILTIN_CODEX_ZH_TW,
         (TargetApp::Claude, PackLocale::ZhCn) => BUILTIN_CLAUDE_ZH_CN,
+        (TargetApp::Claude, PackLocale::ZhTw) => BUILTIN_CLAUDE_ZH_TW,
         (TargetApp::Antigravity, PackLocale::ZhCn) => BUILTIN_ANTIGRAVITY_ZH_CN,
-        _ => {
-            return Err(PackError::UnsupportedPack {
-                app: app.as_str().into(),
-                locale: locale.as_str().into(),
-            })
-        }
+        (TargetApp::Antigravity, PackLocale::ZhTw) => BUILTIN_ANTIGRAVITY_ZH_TW,
     };
     let pack: LocalizationPack = serde_json::from_str(raw)?;
     Ok(pack)
@@ -852,14 +1051,98 @@ mod tests {
     #[test]
     fn all_builtin_packs_pass_quality_linter() {
         for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
-            let pack = builtin_pack(app, PackLocale::ZhCn).expect("load builtin pack");
-            let report = lint_pack(&pack);
-            assert!(
-                report.ok,
-                "builtin pack for {:?} failed lint: {:?}",
-                app, report.issues
+            let mut by_locale = Vec::new();
+            for locale in [PackLocale::ZhCn, PackLocale::ZhTw] {
+                let pack = builtin_pack(app, locale).expect("load builtin pack");
+                assert_eq!(pack.app, app);
+                assert_eq!(pack.locale, locale);
+                let report = lint_pack(&pack);
+                assert!(
+                    report.ok,
+                    "builtin pack for {:?}/{:?} failed lint: {:?}",
+                    app, locale, report.issues
+                );
+                assert!(!pack.entries.is_empty());
+                for entry in &pack.entries {
+                    let prefix = entry.key.split('.').next().unwrap_or("");
+                    assert_eq!(
+                        prefix, entry.scope,
+                        "key prefix must align with scope for {:?}/{:?} entry '{}'",
+                        app, locale, entry.key
+                    );
+                }
+                by_locale.push(pack);
+            }
+            let cn_keys: Vec<(&str, &str, &str, bool)> = by_locale[0]
+                .entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.key.as_str(),
+                        e.source.as_str(),
+                        e.scope.as_str(),
+                        e.static_js,
+                    )
+                })
+                .collect();
+            let tw_keys: Vec<(&str, &str, &str, bool)> = by_locale[1]
+                .entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.key.as_str(),
+                        e.source.as_str(),
+                        e.scope.as_str(),
+                        e.static_js,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                cn_keys, tw_keys,
+                "zh-CN and zh-TW builtin packs for {:?} must cover identical keys/sources/scopes",
+                app
             );
-            assert!(!pack.entries.is_empty());
+            if app == TargetApp::Antigravity {
+                for pack in &by_locale {
+                    let versions: Vec<&str> = pack
+                        .preload_anchors
+                        .iter()
+                        .map(|a| a.client_version.as_str())
+                        .collect();
+                    assert!(versions.contains(&"2.37.0"));
+                    assert!(versions.contains(&"2.38.0"));
+                    assert!(versions.contains(&"2.39.0"));
+                    assert!(versions.contains(&"2.40.0"));
+                    assert!(!pack.dynamic_patterns.is_empty());
+                }
+                let cn_patterns: Vec<(&str, &str, &str)> = by_locale[0]
+                    .dynamic_patterns
+                    .iter()
+                    .map(|p| (p.key.as_str(), p.pattern.as_str(), p.scope.as_str()))
+                    .collect();
+                let tw_patterns: Vec<(&str, &str, &str)> = by_locale[1]
+                    .dynamic_patterns
+                    .iter()
+                    .map(|p| (p.key.as_str(), p.pattern.as_str(), p.scope.as_str()))
+                    .collect();
+                assert_eq!(cn_patterns, tw_patterns);
+            }
+            if app == TargetApp::Claude {
+                assert!(by_locale[0]
+                    .json_catalog
+                    .keys()
+                    .eq(by_locale[1].json_catalog.keys()));
+                for pack in &by_locale {
+                    assert!(pack.json_catalog.len() >= 52_000);
+                    assert!(pack.json_catalog.contains_key("+9uYwvHcT/"));
+                }
+            }
+            if app == TargetApp::Codex {
+                let cn_plugins: Vec<&String> = by_locale[0].plugin_metadata.keys().collect();
+                let tw_plugins: Vec<&String> = by_locale[1].plugin_metadata.keys().collect();
+                assert!(!cn_plugins.is_empty());
+                assert_eq!(cn_plugins, tw_plugins);
+            }
         }
     }
 
@@ -873,6 +1156,9 @@ mod tests {
             description: "bad".into(),
             content_skip_selectors: vec![],
             preload_anchors: vec![],
+            json_catalog: BTreeMap::new(),
+            dynamic_patterns: vec![],
+            plugin_metadata: BTreeMap::new(),
             entries: vec![
                 PackEntry {
                     key: "bad.ph".into(),
@@ -1085,5 +1371,41 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.error_count, 1);
         assert!(report.issues[0].message.contains("invalid CSS selector"));
+    }
+
+    #[test]
+    fn linter_validates_dynamic_patterns_json_catalog_and_plugin_metadata() {
+        let mut ag = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+        ag.dynamic_patterns.push(DynamicPatternRule {
+            key: "bad.unanchored".into(),
+            pattern: r"Version (\d+)".into(),
+            replacement: "版本 $1".into(),
+            scope: "ui".into(),
+        });
+        ag.dynamic_patterns.push(DynamicPatternRule {
+            key: "bad.lookahead".into(),
+            pattern: r"^(?=foo)bar$".into(),
+            replacement: "甲".into(),
+            scope: "ui".into(),
+        });
+        let report = lint_pack(&ag);
+        assert!(!report.ok);
+        assert_eq!(report.error_count, 2);
+
+        let mut claude = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+        claude
+            .json_catalog
+            .insert("abc123".into(), "合法词条".into());
+        assert!(lint_pack(&claude).ok);
+        claude
+            .json_catalog
+            .insert("badSentinel".into(), "CCA_I18N_BEGIN".into());
+        assert!(!lint_pack(&claude).ok);
+
+        let mut codex = builtin_pack(TargetApp::Codex, PackLocale::ZhCn).unwrap();
+        codex
+            .plugin_metadata
+            .insert("empty_plugin".into(), PluginMetadataEntry::default());
+        assert!(!lint_pack(&codex).ok);
     }
 }

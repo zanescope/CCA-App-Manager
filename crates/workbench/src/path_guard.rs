@@ -227,6 +227,29 @@ impl PathGuard {
         Ok(())
     }
 
+    /// Register a newly detected OS-managed read-only installation root (such as an upgraded
+    /// WindowsApps Store MSIX package directory) without discarding other scanned apps.
+    pub fn register_read_only_root(
+        &self,
+        app: &str,
+        install_root: &Path,
+    ) -> Result<PathBuf, WorkbenchError> {
+        let normalized_root = normalize_for_prefix(install_root)?;
+        let mut inventory = self
+            .installations
+            .lock()
+            .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
+        inventory
+            .roots
+            .retain(|r| !(r.app == app && r.path == normalized_root));
+        inventory.roots.push(DetectedRoot {
+            app: app.to_string(),
+            path: normalized_root.clone(),
+            read_only: true,
+        });
+        Ok(normalized_root)
+    }
+
     /// Remove a previously registered installation root (e.g. after a managed uninstall completes).
     pub fn unregister_installation(
         &self,

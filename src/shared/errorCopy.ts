@@ -215,6 +215,66 @@ export function resolveFailure(cause: unknown, actionPrefix?: string): FailureSu
 }
 
 /**
+ * Extract concrete process image names from a `process_running` failure message
+ * (e.g. `检测到目标进程正在运行（Antigravity.exe）...` -> `["Antigravity.exe"]`).
+ */
+export function extractRunningProcessNames(cause: unknown): string[] {
+  const surface = resolveFailure(cause);
+  const raw = surface.detail ?? surface.message;
+  const match = raw.match(/检测到目标进程正在运行[（(]([^）)]+)[）)]/);
+  if (!match) return [];
+  return match[1]
+    .split(/[、,，]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Whether a `process_running` error indicates that only windowless background processes
+ * (e.g. tray residents or orphaned sidecar runtimes) remain active.
+ */
+export function isBackgroundOnlyProcessError(cause: unknown): boolean {
+  const surface = resolveFailure(cause);
+  const raw = surface.detail ?? surface.message;
+  return raw.includes("后台无窗口进程");
+}
+
+/**
+ * Whether an error represents an `UnverifiedVersionChange` baseline refusal that can be resolved
+ * by explicitly accepting the new version as a local baseline (`accept_unverified_version`).
+ */
+export function isUnverifiedVersionChangeError(cause: unknown): boolean {
+  const surface = resolveFailure(cause);
+  const raw = `${surface.detail ?? ""} ${surface.message}`;
+  const lower = raw.toLowerCase();
+  return lower.includes("unverifiedversionchange") || raw.includes("未通过官方来源验签");
+}
+
+/**
+ * Whether an error carries the structured `signature_failed` code (e.g. signer cert mismatch or
+ * verification error, as opposed to an unsigned / unpinned binary).
+ */
+export function isSignatureFailedError(cause: unknown): boolean {
+  return resolveFailure(cause).code === "signature_failed";
+}
+
+/**
+ * Infer the managed desktop client from a `process_running` failure so generic banners
+ * can offer a targeted close action without guessing unrelated apps.
+ */
+export function inferClientFromProcessError(
+  cause: unknown,
+): "claude" | "codex" | "antigravity" | null {
+  const surface = resolveFailure(cause);
+  const names = extractRunningProcessNames(cause).map((name) => name.toLowerCase());
+  const hay = `${names.join(" ")} ${surface.message} ${surface.detail ?? ""}`.toLowerCase();
+  if (hay.includes("antigravity")) return "antigravity";
+  if (hay.includes("claude") || hay.includes("cowork-svc")) return "claude";
+  if (hay.includes("codex") || hay.includes("chatgpt.exe")) return "codex";
+  return null;
+}
+
+/**
  * Inspect a status banner string: if it reports a failure (`...失败：...`), split it into a
  * concise localized primary headline plus optional collapsible technical detail.
  */

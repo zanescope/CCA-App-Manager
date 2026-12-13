@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useFlavor } from "../../app/FlavorContext";
+import type { StatusNoticeOptions } from "../../app/useWorkbench";
+import { useOptionalBusyStore } from "../../shared/BusyButton";
 import {
   AllAppsScanReport,
+  CachedCatalogArtifact,
   CatalogArtifactSummary,
   CatalogDownloadResult,
   CodexArchiveInstallResult,
@@ -14,6 +17,7 @@ import {
   TargetApp,
   UninstallExecutionReport,
   UninstallSelection,
+  closeAppProcesses,
   downloadAndStageCatalogArtifact,
   executeDeepClean,
   executeUninstallPlan,
@@ -21,6 +25,7 @@ import {
   getConfigHealth,
   importLocalCodexArchive,
   launchVerifiedInstaller,
+  listCachedCatalogArtifacts,
   listManagedInstallations,
   prepareClaudePortableCopy,
   prepareCodexPortableCopy,
@@ -28,23 +33,43 @@ import {
   previewUninstallPlan,
   revealDownloadedArtifact,
   scanAllApps,
+  upgradeCodexMsixStore,
 } from "../../shared/ipc";
-import { formatFailureBanner, serializeErrorForBanner } from "../../shared/errorCopy";
+import {
+  extractRunningProcessNames,
+  formatFailureBanner,
+  isBackgroundOnlyProcessError,
+  resolveFailure,
+  serializeErrorForBanner,
+} from "../../shared/errorCopy";
+import { CLIENT_DISPLAY_NAMES, type ClientKey } from "../localization/clientMetadata";
+import type { RunningProcessPrompt } from "../localization/RunningProcessDialog";
 import {
   buildDefaultDownloadSources,
   detectCurrentPlatform,
+  loadCachedCatalogManifest,
+  catalogSourceKey,
   loadCustomDownloadSources,
   loadSelectedDownloadSourceId,
+  saveCachedCatalogManifest,
   saveCustomDownloadSources,
   saveSelectedDownloadSourceId,
   type DownloadSourceProfile,
 } from "./catalogSources";
 import {
   clientKeyForAppId,
+  compareVersions,
+  normalizePathForCompare,
   evaluateAllClientUpdates,
   evaluateClientUpdate,
+  findCachedCatalogArtifact,
+  hasNoClientUpdate,
+  isCodexStoreCatalogEntry,
   isCurrentHostPlatform,
   isDirectlyLaunchableInstaller,
+  matchesCatalogDownload,
+  NO_UPDATE_LABEL,
+  selectClientCatalogEntry,
   selectPreferredSourceUrl,
   type ClientKeyId,
 } from "./clientUpdates";
@@ -139,8 +164,17 @@ export async function runLifecycleRefresh(deps: LifecycleRefreshDeps, manual = f
   }
 }
 
+type BusyScope = ClientKeyId | "global";
+
+interface InternalLifecycleProcessPrompt extends RunningProcessPrompt {
+  busyKey?: string;
+  busyScope?: BusyScope;
+  failurePrefix: string;
+  retry: () => Promise<void>;
+}
+
 interface LifecycleDependencies {
-  onStatus: (message: string) => void;
+  onStatus: (message: string, options?: StatusNoticeOptions) => void;
   getStatusGeneration: () => number;
   clearOwnedStatus: (expected: string) => void;
   refreshAuditLogs: (isCurrent: () => boolean) => Promise<void>;
@@ -152,11 +186,55 @@ export function useLifecycle({
   clearOwnedStatus,
   refreshAuditLogs,
 }: LifecycleDependencies) {
+  const busyStore = useOptionalBusyStore();
   const [scan, setScan] = useState<AllAppsScanReport | null>(null);
   const [managedInstalls, setManagedInstalls] = useState<ManagedInstallRecord[]>([]);
   const [configHealth, setConfigHealth] = useState<ConfigHealthReport | null>(null);
   const [scanning, setScanning] = useState(false);
-  const [busyAction, setBusyAction] = useState(false);
+  const busyCountsRef = useRef<Record<BusyScope, number>>({
+    claude: 0,
+    codex: 0,
+    antigravity: 0,
+    global: 0,
+  });
+  const [busyCounts, setBusyCounts] = useState<Record<BusyScope, number>>({
+    claude: 0,
+    codex: 0,
+    antigravity: 0,
+    global: 0,
+  });
+  const beginBusy = useCallback((scope: BusyScope) => {
+    const next = { ...busyCountsRef.current, [scope]: busyCountsRef.current[scope] + 1 };
+    busyCountsRef.current = next;
+    setBusyCounts(next);
+  }, []);
+  const endBusy = useCallback((scope: BusyScope) => {
+    const next = {
+      ...busyCountsRef.current,
+      [scope]: Math.max(0, busyCountsRef.current[scope] - 1),
+    };
+    busyCountsRef.current = next;
+    setBusyCounts(next);
+  }, []);
+  const globalBusy = busyCounts.global > 0;
+  const busyByClient = useMemo<Record<ClientKeyId, boolean>>(
+    () => ({
+      claude: globalBusy || busyCounts.claude > 0,
+      codex: globalBusy || busyCounts.codex > 0,
+      antigravity: globalBusy || busyCounts.antigravity > 0,
+    }),
+    [busyCounts.antigravity, busyCounts.claude, busyCounts.codex, globalBusy],
+  );
+  const busyAction =
+    globalBusy || busyCounts.claude > 0 || busyCounts.codex > 0 || busyCounts.antigravity > 0;
+  const isClientBusy = useCallback(
+    (client: ClientKeyId | null | undefined): boolean =>
+      client ? busyByClient[client] : busyAction,
+    [busyAction, busyByClient],
+  );
+  const [processPromptQueue, setProcessPromptQueue] = useState<InternalLifecycleProcessPrompt[]>([]);
+  const processPromptQueueRef = useRef<InternalLifecycleProcessPrompt[]>([]);
+  const runningProcessPrompt = processPromptQueue[0] ?? null;
   const lastRefreshError = useRef<string | null>(null);
   const scanGeneration = useRef(0);
 
@@ -177,9 +255,10 @@ export function useLifecycle({
   );
   const deepCleanStateRef = useRef<DeepCleanPreviewState>(deepCleanState);
   const [lastDeepCleanReport, setLastDeepCleanReport] = useState<DeepCleanExecutionReport | null>(null);
-  const [fetchedCatalog, setFetchedCatalog] = useState<FetchedCatalogManifest | null>(null);
-  const fetchedCatalogSourceId = useRef<string | null>(null);
+  const cacheGeneration = useRef(0);
+  const [cachedArtifacts, setCachedArtifacts] = useState<CachedCatalogArtifact[]>([]);
   const [downloadedArtifacts, setDownloadedArtifacts] = useState<Record<string, CatalogDownloadResult>>({});
+  const [confirmedUpToDateShas, setConfirmedUpToDateShas] = useState<Partial<Record<ClientKeyId, string>>>({});
 
   const { flavor } = useFlavor();
   const defaultSources = useMemo(() => buildDefaultDownloadSources(flavor), [flavor]);
@@ -196,13 +275,80 @@ export function useLifecycle({
     [allDownloadSources, selectedSourceId],
   );
 
+  const initialCachedManifest = useMemo(() => loadCachedCatalogManifest(activeDownloadSource?.id, activeDownloadSource), []);
+  const fetchedCatalogRef = useRef(initialCachedManifest?.manifest ?? null);
+  const [fetchedCatalog, setFetchedCatalog] = useState<FetchedCatalogManifest | null>(
+    () => fetchedCatalogRef.current,
+  );
+  const fetchedCatalogSourceId = useRef<string | null>(initialCachedManifest?.sourceId ?? null);
+  const sourceGeneration = useRef(0);
+  const fetchSeq = useRef(0);
+  const activeSourceKey = activeDownloadSource && catalogSourceKey(activeDownloadSource);
+  const catalogKey = useRef(initialCachedManifest ? activeSourceKey : null);
   const hostPlatform = detectCurrentPlatform(scan);
   const clientUpdates = useMemo(
-    () => evaluateAllClientUpdates(scan, fetchedCatalog, hostPlatform),
-    [scan, fetchedCatalog, hostPlatform],
+    () =>
+      evaluateAllClientUpdates(scan, fetchedCatalog, hostPlatform, {
+        managedInstalls,
+        confirmedUpToDateShas,
+        cachedArtifacts,
+      }),
+    [scan, fetchedCatalog, hostPlatform, managedInstalls, confirmedUpToDateShas, cachedArtifacts],
   );
 
+  const isCatalogArtifactCached = useCallback(
+    (entry: CatalogArtifactSummary | null | undefined): boolean => {
+      if (!entry) return false;
+      const itemKey = `${entry.id}:${entry.version}:${entry.platform}`;
+      return matchesCatalogDownload(entry, downloadedArtifacts[itemKey]) ||
+        Boolean(findCachedCatalogArtifact(entry, cachedArtifacts));
+    },
+    [cachedArtifacts, downloadedArtifacts],
+  );
+
+  const cachedUpdatesByClient = useMemo<Record<ClientKeyId, boolean>>(
+    () => ({
+      claude: isCatalogArtifactCached(clientUpdates.byClient.claude.remoteEntry),
+      codex: isCatalogArtifactCached(clientUpdates.byClient.codex.remoteEntry),
+      antigravity: isCatalogArtifactCached(clientUpdates.byClient.antigravity.remoteEntry),
+    }),
+    [clientUpdates, isCatalogArtifactCached],
+  );
+
+  async function refreshCachedArtifacts(report = scan): Promise<CachedCatalogArtifact[]> {
+    const generation = ++cacheGeneration.current;
+    const entry = selectClientCatalogEntry("codex", fetchedCatalogRef.current, detectCurrentPlatform(report));
+    const storeCandidateSha = entry && isCodexStoreCatalogEntry(entry) ? entry.sha256 : undefined;
+    try {
+      const items = (await listCachedCatalogArtifacts?.(storeCandidateSha)) ?? [];
+      if (cacheGeneration.current === generation) setCachedArtifacts(items);
+      return items;
+    } catch {
+      // Read-only cache hint failure should never disrupt scanning or updates.
+      return [];
+    }
+  }
+
+  function invalidateCatalog() {
+    sourceGeneration.current++;
+    fetchSeq.current++;
+    cacheGeneration.current++;
+    fetchedCatalogRef.current = null;
+    fetchedCatalogSourceId.current = null;
+    catalogKey.current = null;
+    setFetchedCatalog(null);
+    setDownloadedArtifacts({});
+    setConfirmedUpToDateShas({});
+    setAcceptUnverifiedUpgrade(false);
+  }
+
+  useEffect(() => {
+    if (catalogKey.current && catalogKey.current !== activeSourceKey) invalidateCatalog();
+    return () => { sourceGeneration.current++; };
+  }, [activeSourceKey]);
+
   function selectDownloadSource(id: string) {
+    if (activeDownloadSource?.id !== id) invalidateCatalog();
     setSelectedSourceId(id);
     saveSelectedDownloadSourceId(id);
   }
@@ -234,8 +380,13 @@ export function useLifecycle({
   }
 
   async function refreshAll(manual = false) {
+    await refreshAndRead(manual);
+  }
+
+  async function refreshAndRead(manual = false) {
     const generation = ++scanGeneration.current;
     const statusAtStart = getStatusGeneration();
+    let refreshedScan = scan;
     setScanning(true);
     try {
       await runLifecycleRefresh(
@@ -246,7 +397,10 @@ export function useLifecycle({
           getConfigHealth,
           refreshAuditLogs: () => refreshAuditLogs(() => scanGeneration.current === generation),
           setScan: (report) => {
-            if (scanGeneration.current === generation) setScan(report);
+            if (scanGeneration.current === generation) {
+              refreshedScan = report;
+              setScan(report);
+            }
           },
           setManagedInstalls,
           setConfigHealth,
@@ -265,70 +419,331 @@ export function useLifecycle({
         },
         manual,
       );
+      if (scanGeneration.current === generation) await refreshCachedArtifacts(refreshedScan);
     } finally {
       if (scanGeneration.current === generation) setScanning(false);
     }
+    return scanGeneration.current === generation ? refreshedScan : null;
   }
 
   useEffect(() => {
     void refreshAll();
     return () => {
       scanGeneration.current += 1;
+      cacheGeneration.current += 1;
     };
   }, []);
 
+  function commitProcessPromptQueue(next: InternalLifecycleProcessPrompt[]) {
+    processPromptQueueRef.current = next;
+    setProcessPromptQueue(next);
+  }
+
+  function maybePromptProcessClose(
+    err: unknown,
+    params: {
+      client: ClientKey;
+      installRoot: string | null;
+      actionLabel: string;
+      failurePrefix: string;
+      busyKey?: string;
+      busyScope?: BusyScope;
+      retry: () => Promise<void>;
+    },
+  ): boolean {
+    if (resolveFailure(err).code !== "process_running") {
+      return false;
+    }
+    const nextPrompt: InternalLifecycleProcessPrompt = {
+      client: params.client,
+      clientName: CLIENT_DISPLAY_NAMES[params.client],
+      installRoot: params.installRoot,
+      processes: extractRunningProcessNames(err),
+      backgroundOnly: isBackgroundOnlyProcessError(err),
+      mode: "continue",
+      actionLabel: params.actionLabel,
+      closing: false,
+      busyKey: params.busyKey,
+      busyScope: params.busyScope ?? params.client,
+      failurePrefix: params.failurePrefix,
+      retry: params.retry,
+    };
+    const existing = processPromptQueueRef.current;
+    const existingIdx = existing.findIndex(
+      (item) => item.client === params.client && !item.closing,
+    );
+    const nextQueue =
+      existingIdx >= 0
+        ? existing.map((item, idx) => (idx === existingIdx ? nextPrompt : item))
+        : [...existing, nextPrompt];
+    commitProcessPromptQueue(nextQueue);
+    return true;
+  }
+
+  const dismissRunningProcessPrompt = useCallback(() => {
+    const [current, ...rest] = processPromptQueueRef.current;
+    if (!current || current.closing) return;
+    commitProcessPromptQueue(rest);
+  }, []);
+
+  const confirmCloseAndContinue = useCallback(async () => {
+    const current = processPromptQueueRef.current[0];
+    if (!current || current.closing) return;
+    commitProcessPromptQueue([
+      { ...current, closing: true },
+      ...processPromptQueueRef.current.slice(1),
+    ]);
+    try {
+      await closeAppProcesses(current.client, current.installRoot);
+      void refreshAuditLogs(() => true);
+    } catch (closeErr) {
+      commitProcessPromptQueue(
+        processPromptQueueRef.current.filter((item) => item.client !== current.client),
+      );
+      setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr), {
+        scope: current.client,
+      });
+      return;
+    }
+
+    commitProcessPromptQueue(
+      processPromptQueueRef.current.filter((item) => item.client !== current.client),
+    );
+    const retryScope = current.busyScope ?? current.client;
+    const runRetry = async () => {
+      beginBusy(retryScope);
+      try {
+        await current.retry();
+      } catch (retryErr) {
+        setStatusMessage(formatFailureBanner(current.failurePrefix, retryErr), {
+          scope: current.client,
+        });
+      } finally {
+        endBusy(retryScope);
+      }
+    };
+    if (busyStore && current.busyKey) {
+      await busyStore.run(current.busyKey, runRetry);
+    } else {
+      await runRetry();
+    }
+  }, [beginBusy, busyStore, endBusy, refreshAuditLogs, setStatusMessage]);
+
   async function handleCodexPortableClone(sourceRoot: string | null) {
     if (!sourceRoot) return;
-    setBusyAction(true);
-    try {
+    const execute = async () => {
       const report = await prepareCodexPortableCopy(sourceRoot);
-      setStatusMessage(`已准备 Codex 本地运行目录（v${report.appVersion}）。`);
+      setStatusMessage(`已准备 Codex 本地运行目录（v${report.appVersion}）。`, {
+        scope: "codex",
+      });
       await refreshAll();
+    };
+    beginBusy("codex");
+    try {
+      await execute();
     } catch (err) {
-      setStatusMessage(formatFailureBanner("准备 Codex 运行目录失败", err));
+      if (
+        maybePromptProcessClose(err, {
+          client: "codex",
+          installRoot: null,
+          actionLabel: "安装",
+          failurePrefix: "准备 Codex 运行目录失败",
+          busyKey: "codex:CodexPortableClone",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
+      setStatusMessage(formatFailureBanner("准备 Codex 运行目录失败", err), { scope: "codex" });
     } finally {
-      setBusyAction(false);
+      endBusy("codex");
     }
   }
 
   async function handleClaudePortableClone(sourceRoot: string | null) {
     if (!sourceRoot) return;
-    setBusyAction(true);
-    try {
+    const execute = async () => {
       const report = await prepareClaudePortableCopy(sourceRoot);
-      setStatusMessage(`已准备 Claude 本地运行目录（v${report.appVersion}）。`);
+      setStatusMessage(`已准备 Claude 本地运行目录（v${report.appVersion}）。`, {
+        scope: "claude",
+      });
       await refreshAll();
+    };
+    beginBusy("claude");
+    try {
+      await execute();
     } catch (err) {
-      setStatusMessage(formatFailureBanner("准备 Claude 运行目录失败", err));
+      if (
+        maybePromptProcessClose(err, {
+          client: "claude",
+          installRoot: null,
+          actionLabel: "安装",
+          failurePrefix: "准备 Claude 运行目录失败",
+          busyKey: "claude:ClaudePortableClone",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
+      setStatusMessage(formatFailureBanner("准备 Claude 运行目录失败", err), { scope: "claude" });
     } finally {
-      setBusyAction(false);
+      endBusy("claude");
     }
   }
 
+  // Both the primary button and the downloaded row must target the same active
+  // portable copy. The manual import form's destination belongs to that form only.
+  function catalogPortableDestination(): string | undefined | null {
+    const active = scan?.codex.installKind === "portable" ? scan.codex.installRoot : null;
+    const portable = managedInstalls.filter(
+      (rec) => clientKeyForAppId(rec.appId) === "codex" && rec.installMethod === "portable-zip",
+    );
+    if (active) {
+      return portable.find((rec) =>
+        normalizePathForCompare(rec.installRoot) === normalizePathForCompare(active),
+      )?.installRoot ?? active;
+    }
+    if (portable.length > 1) {
+      setStatusMessage("检测到多个便携副本，请从本地导入选择目标目录。", { level: "warning" });
+      return null;
+    }
+    return portable[0]?.installRoot;
+  }
+
   async function handleImportCodexArchive(override?: { archivePath: string; expectedSha256?: string }) {
+    const sourceGen = sourceGeneration.current;
+    const destination = override ? catalogPortableDestination() : destRoot.trim() || undefined;
+    if (destination === null) return;
     const effectivePath = (override?.archivePath ?? archivePath).trim();
-    const effectiveSha = (override?.expectedSha256 ?? expectedSha256).trim();
+    const effectiveSha = (override ? override.expectedSha256 ?? "" : expectedSha256).trim();
+    const allowThisArchive = !override && acceptUnverifiedUpgrade && /^[a-f0-9]{64}$/i.test(effectiveSha);
+    setAcceptUnverifiedUpgrade(false);
     if (!effectivePath) {
-      setStatusMessage("请先填写本地 Codex 安装包（.zip 或 .msix）路径。");
+      setStatusMessage("请先填写本地 Codex 安装包（.zip 或 .msix）路径。", { scope: "codex" });
       return;
     }
-    setBusyAction(true);
-    try {
+    const execute = async () => {
+      if (override && sourceGen !== sourceGeneration.current) return;
       const res = await importLocalCodexArchive({
         archivePath: effectivePath,
-        destRoot: destRoot.trim() || undefined,
+        destRoot: destination,
         expectedSha256: effectiveSha || undefined,
         autoRelocalize,
-        acceptUnverifiedUpgrade,
+        acceptUnverifiedUpgrade: allowThisArchive,
       });
       setLastInstallResult(res);
       commitUninstallState(createInitialUninstallState());
-      setStatusMessage(res.relocalizeDetail);
-      await refreshAll();
+      await refreshAll(true);
+      const isWarning =
+        res.relocalizeStatus === "skipped-incompatible-client" ||
+        res.relocalizeStatus === "awaiting-baseline-confirmation";
+      setStatusMessage(res.relocalizeDetail, {
+        persist: true,
+        level: isWarning ? "warning" : "info",
+        scope: "codex",
+      });
+    };
+    beginBusy("codex");
+    try {
+      await execute();
     } catch (err) {
-      setStatusMessage(formatFailureBanner("导入并安装 Codex 失败", err));
+      if (
+        maybePromptProcessClose(err, {
+          client: "codex",
+          installRoot: destination ?? null,
+          actionLabel: scan?.codex.detected ? "更新" : "安装",
+          failurePrefix: "导入并安装 Codex 失败",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
+      setStatusMessage(formatFailureBanner("导入并安装 Codex 失败", err), { scope: "codex" });
     } finally {
-      setBusyAction(false);
+      endBusy("codex");
+    }
+  }
+
+  async function fetchCatalogManifestInternal(
+    manifestUrl: string,
+    options?: {
+      expectedManifestSha256?: string | null;
+      mirrorPrefix?: string | null;
+      sourceLabel?: string;
+      sourceId?: string;
+      silentStatus?: boolean;
+      statusScope?: ClientKeyId;
+    },
+  ): Promise<{ manifest: FetchedCatalogManifest | null; terminalFailure: boolean }> {
+    const sourceGen = sourceGeneration.current;
+    const seq = ++fetchSeq.current;
+    try {
+      const manifest = await fetchCatalogManifest(manifestUrl, {
+        expectedManifestSha256: options?.expectedManifestSha256 ?? null,
+        mirrorPrefix: options?.mirrorPrefix ?? null,
+      });
+      if (sourceGen !== sourceGeneration.current) {
+        return { manifest: null, terminalFailure: true };
+      }
+      if (seq !== fetchSeq.current) {
+        return { manifest: fetchedCatalogRef.current ?? manifest, terminalFailure: false };
+      }
+      catalogKey.current = activeSourceKey;
+      fetchedCatalogRef.current = manifest;
+      setFetchedCatalog(manifest);
+      const resolvedSourceId = options?.sourceId ?? activeDownloadSource?.id ?? null;
+      fetchedCatalogSourceId.current = resolvedSourceId;
+      if (resolvedSourceId) {
+        saveCachedCatalogManifest(resolvedSourceId, manifest, activeDownloadSource);
+      }
+      const catalogCache = await refreshCachedArtifacts();
+      if (sourceGen !== sourceGeneration.current) {
+        return { manifest: null, terminalFailure: true };
+      }
+      if (seq !== fetchSeq.current) {
+        return { manifest: fetchedCatalogRef.current ?? manifest, terminalFailure: false };
+      }
+      if (!options?.silentStatus) {
+        const summary = evaluateAllClientUpdates(scan, manifest, hostPlatform, {
+          managedInstalls,
+          confirmedUpToDateShas,
+          cachedArtifacts: catalogCache,
+        });
+        const srcTag = options?.sourceLabel ? `（${options.sourceLabel}）` : "";
+        const clientsWithoutUpdates = Object.values(summary.byClient).filter(
+          (item) => hasNoClientUpdate(item.status),
+        );
+        if (summary.availableCount > 0) {
+          const names = summary.availableUpdates
+            .map((item) => item.latestVersion
+              ? `${item.displayName}${item.localVersion ? ` v${item.localVersion} →` : ""} v${item.latestVersion}`
+              : `${item.displayName}（MSIX 版本待校验）`)
+            .join("、");
+          setStatusMessage(`检查完成${srcTag}。发现 ${summary.availableCount} 个更新候选（${names}）。`);
+        } else if (clientsWithoutUpdates.length > 0) {
+          const names = clientsWithoutUpdates.map((item) => item.displayName).join("、");
+          setStatusMessage(`检查完成${srcTag}。${names} ${NO_UPDATE_LABEL}。`);
+        } else {
+          setStatusMessage(`已获取安装包列表${srcTag}（共 ${manifest.apps.length} 项）。`);
+        }
+      }
+      await refreshAuditLogs(() => true);
+      if (sourceGen !== sourceGeneration.current) {
+        return { manifest: null, terminalFailure: true };
+      }
+      return { manifest: fetchedCatalogRef.current ?? manifest, terminalFailure: false };
+    } catch (err) {
+      if (sourceGen !== sourceGeneration.current) {
+        return { manifest: null, terminalFailure: true };
+      }
+      const { code } = resolveFailure(err);
+      setStatusMessage(
+        formatFailureBanner("获取安装包列表失败", err),
+        options?.statusScope ? { scope: options.statusScope } : undefined,
+      );
+      // A cancellation or failed integrity check is terminal, even when a cache exists.
+      const terminalFailure = code !== "network" && code !== "timeout";
+      return { manifest: null, terminalFailure };
     }
   }
 
@@ -342,47 +757,38 @@ export function useLifecycle({
       silentStatus?: boolean;
     },
   ): Promise<FetchedCatalogManifest | null> {
-    try {
-      const manifest = await fetchCatalogManifest(manifestUrl, {
-        expectedManifestSha256: options?.expectedManifestSha256 ?? null,
-        mirrorPrefix: options?.mirrorPrefix ?? null,
-      });
-      setFetchedCatalog(manifest);
-      fetchedCatalogSourceId.current = options?.sourceId ?? activeDownloadSource?.id ?? null;
-      if (!options?.silentStatus) {
-        const summary = evaluateAllClientUpdates(scan, manifest, hostPlatform);
-        const srcTag = options?.sourceLabel ? `（${options.sourceLabel}）` : "";
-        if (summary.availableCount > 0) {
-          const names = summary.availableUpdates
-            .map((item) => `${item.displayName} ${item.localVersion} → ${item.latestVersion}`)
-            .join("、");
-          setStatusMessage(`检查完成${srcTag}：发现 ${summary.availableCount} 个可更新版本（${names}）。`);
-        } else if (
-          Object.values(summary.byClient).some(
-            (item) => item.status === "up-to-date" || item.status === "ahead",
-          )
-        ) {
-          setStatusMessage(`检查完成${srcTag}：当前已安装的客户端已是最新。`);
-        } else {
-          setStatusMessage(`已获取安装包列表${srcTag}（共 ${manifest.apps.length} 项）。`);
-        }
-      }
-      await refreshAuditLogs(() => true);
-      return manifest;
-    } catch (err) {
-      setStatusMessage(formatFailureBanner("获取安装包列表失败", err));
-      return null;
-    }
+    const { manifest } = await fetchCatalogManifestInternal(manifestUrl, options);
+    return manifest;
   }
 
   async function handleCheckClientUpdates() {
     if (!activeDownloadSource) return;
+    setConfirmedUpToDateShas({});
     await handleFetchCatalogManifest(activeDownloadSource.manifestUrl, {
       expectedManifestSha256: activeDownloadSource.expectedManifestSha256 ?? null,
       mirrorPrefix: activeDownloadSource.mirrorPrefix ?? null,
       sourceLabel: activeDownloadSource.label,
       sourceId: activeDownloadSource.id,
     });
+  }
+
+  function isCurrentCatalog(
+    params: { catalog: string; manifestSha256: string },
+    entry?: Pick<CatalogArtifactSummary, "id" | "version" | "platform" | "sha256">,
+  ) {
+    const active = fetchedCatalogRef.current;
+    if (catalogKey.current !== activeSourceKey || !active) return false;
+    if (active.rawCatalog === params.catalog && active.manifestSha256 === params.manifestSha256) {
+      return true;
+    }
+    if (!entry) return false;
+    return active.apps.some(
+      (candidate) =>
+        candidate.id === entry.id &&
+        candidate.version === entry.version &&
+        candidate.platform === entry.platform &&
+        candidate.sha256.toLowerCase() === entry.sha256.toLowerCase(),
+    );
   }
 
   async function handleDownloadCatalogArtifact(params: {
@@ -394,20 +800,27 @@ export function useLifecycle({
     selectedSourceUrl?: string | null;
     mirrorPrefix?: string | null;
   }) {
-    setBusyAction(true);
+    if (!isCurrentCatalog(params)) return;
+    const sourceGen = sourceGeneration.current;
+    const client = clientKeyForAppId(params.appId);
+    const scope: BusyScope = client ?? "global";
+    const noticeOpts = client ? { scope: client } : undefined;
+    beginBusy(scope);
     try {
       const result = await downloadAndStageCatalogArtifact({
         ...params,
         exportToDownloads: true,
       });
+      if (sourceGen !== sourceGeneration.current) return;
       const key = `${result.appId}:${result.version}:${result.platform}`;
       setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
-      setStatusMessage(`已下载 ${result.appId} v${result.version}（${result.fileName}）。`);
+      void refreshCachedArtifacts();
+      setStatusMessage(`已下载 ${result.fileName}。`, noticeOpts);
       await refreshAuditLogs(() => true);
     } catch (err) {
-      setStatusMessage(formatFailureBanner("下载安装包失败", err));
+      setStatusMessage(formatFailureBanner("下载安装包失败", err), noticeOpts);
     } finally {
-      setBusyAction(false);
+      endBusy(scope);
     }
   }
 
@@ -415,56 +828,173 @@ export function useLifecycle({
     catalog: string;
     manifestSha256: string;
     entry: CatalogArtifactSummary;
+    installMode?: "portable" | "system";
     selectedSourceUrl?: string | null;
     mirrorPrefix?: string | null;
   }) {
-    setBusyAction(true);
+    if (!isCurrentCatalog(params, params.entry)) return;
+    const sourceGen = sourceGeneration.current;
+    const client = clientKeyForAppId(params.entry.id);
+    const scope: BusyScope = client ?? "global";
+    const scopeOpt = client ? { scope: client } : {};
+    setAcceptUnverifiedUpgrade(false);
+    beginBusy(scope);
     try {
-      const result = await downloadAndStageCatalogArtifact({
-        catalog: params.catalog,
-        manifestSha256: params.manifestSha256,
-        appId: params.entry.id,
-        version: params.entry.version,
-        platform: params.entry.platform,
-        selectedSourceUrl: params.selectedSourceUrl ?? null,
-        mirrorPrefix: params.mirrorPrefix ?? null,
-        exportToDownloads: true,
-      });
-      const key = `${result.appId}:${result.version}:${result.platform}`;
-      setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
+      const isCodexStoreUpgrade = params.installMode !== "portable" &&
+        (scan?.os ?? "").toLowerCase() === "windows" &&
+        isCurrentHostPlatform(scan, params.entry.platform) &&
+        isCodexStoreCatalogEntry(params.entry);
 
-      if (!isCurrentHostPlatform(scan, result.platform)) {
-        setStatusMessage(`已下载跨平台安装包 ${result.fileName}，可打开所在目录复制到目标设备。`);
-        await refreshAuditLogs(() => true);
+      let result: CatalogDownloadResult | null = null;
+      try {
+        result = await downloadAndStageCatalogArtifact({
+          catalog: params.catalog,
+          manifestSha256: params.manifestSha256,
+          appId: params.entry.id,
+          version: params.entry.version,
+          platform: params.entry.platform,
+          selectedSourceUrl: params.selectedSourceUrl ?? null,
+          mirrorPrefix: params.mirrorPrefix ?? null,
+          exportToDownloads: true,
+        });
+        if (sourceGen !== sourceGeneration.current) return;
+        const key = `${result.appId}:${result.version}:${result.platform}`;
+        setDownloadedArtifacts((prev) => ({ ...prev, [key]: result! }));
+        void refreshCachedArtifacts();
+      } catch (downloadErr) {
+        // Hybrid fallback: for Windows Codex Store entries, if the mirror download fails
+        // (and wasn't cancelled by the user), continue seamlessly into winget / Microsoft Store.
+        if (sourceGen !== sourceGeneration.current) return;
+        if (isCodexStoreUpgrade && ["timeout", "network"].includes(resolveFailure(downloadErr).code)) {
+          result = null;
+        } else {
+          throw downloadErr;
+        }
+      }
+
+      if (isCodexStoreUpgrade) {
+        const runStoreUpgrade = async () => {
+          if (sourceGen !== sourceGeneration.current || !isCurrentCatalog(params, params.entry)) return;
+          const res = await upgradeCodexMsixStore({
+            archivePath: result?.verifiedPath ?? null,
+            expectedSha256: result?.sha256 ?? null,
+            catalogVersion: params.entry.version,
+            storeProductId: params.entry.systemProductId ?? "9PLM9XGG6VKS",
+            syncPortableIfPresent: true,
+            autoRelocalize,
+            acceptUnverifiedUpgrade: false,
+            openStoreOnFallback: true,
+          });
+          const alreadyUpToDate = res.method === "already-up-to-date";
+          if (alreadyUpToDate) {
+            setConfirmedUpToDateShas((prev) => ({
+              ...prev,
+              codex: params.entry.sha256.toLowerCase(),
+            }));
+          }
+          commitUninstallState(createInitialUninstallState());
+          await refreshAll(true);
+          const isWarning =
+            res.method === "opened-msstore" ||
+            res.method === "portable-fallback" ||
+            Boolean(res.mirrorSkippedReason) ||
+            res.relocalizeStatus === "skipped-incompatible-client";
+          setStatusMessage(res.summary || NO_UPDATE_LABEL, {
+            persist: true,
+            level: isWarning ? "warning" : "info",
+            scope: "codex",
+          });
+        };
+        try {
+          await runStoreUpgrade();
+        } catch (err) {
+          if (
+            maybePromptProcessClose(err, {
+              client: "codex",
+              installRoot: null,
+              actionLabel: scan?.codex.detected ? "更新" : "安装",
+              failurePrefix: "更新 Codex 失败",
+              busyKey: "step1:Install:codex",
+              retry: runStoreUpgrade,
+            })
+          ) {
+            return;
+          }
+          throw err;
+        }
         return;
       }
 
-      const client = clientKeyForAppId(result.appId);
+      if (!result) return;
+
+      if (!isCurrentHostPlatform(scan, result.platform)) {
+        await refreshAuditLogs(() => true);
+        setStatusMessage(`已下载跨平台安装包 ${result.fileName}，可打开所在目录复制到目标设备。`, {
+          persist: true,
+          ...scopeOpt,
+        });
+        return;
+      }
+
       const lowerName = result.fileName.toLowerCase();
       const isCodexPortable =
-        client === "codex" &&
+        client === "codex" && scan?.os?.toLowerCase() === "windows" &&
         (params.entry.installerKind === "portable-zip" ||
           lowerName.endsWith(".msix") ||
           lowerName.endsWith(".zip"));
 
       if (isCodexPortable) {
-        const managedCodex = managedInstalls.find(
-          (rec) => rec.appId.toLowerCase() === "codex" && rec.installMethod === "portable-zip",
-        );
-        const res = await importLocalCodexArchive({
-          archivePath: result.verifiedPath,
-          destRoot: managedCodex?.installRoot ?? (destRoot.trim() || undefined),
-          expectedSha256: result.sha256,
-          autoRelocalize,
-          acceptUnverifiedUpgrade,
-        });
-        setLastInstallResult(res);
-        commitUninstallState(createInitialUninstallState());
-        setStatusMessage(res.relocalizeDetail);
-        await refreshAll(true);
+        const destination = catalogPortableDestination();
+        if (destination === null) return;
+        const applyCodexArchive = async () => {
+          if (sourceGen !== sourceGeneration.current || !isCurrentCatalog(params, params.entry)) return;
+          const res = await importLocalCodexArchive({
+            archivePath: result!.verifiedPath,
+            destRoot: destination,
+            expectedSha256: result!.sha256,
+            autoRelocalize,
+            acceptUnverifiedUpgrade: false,
+          });
+          setLastInstallResult(res);
+          commitUninstallState(createInitialUninstallState());
+          await refreshAll(true);
+          const isWarning =
+            res.relocalizeStatus === "skipped-incompatible-client" ||
+            res.relocalizeStatus === "awaiting-baseline-confirmation";
+          setStatusMessage(res.relocalizeDetail, {
+            persist: true,
+            level: isWarning ? "warning" : "info",
+            scope: "codex",
+          });
+        };
+        try {
+          await applyCodexArchive();
+        } catch (err) {
+          if (
+            maybePromptProcessClose(err, {
+              client: "codex",
+              installRoot: destination ?? null,
+              actionLabel: scan?.codex.detected ? "更新" : "安装",
+              failurePrefix: "下载并安装失败",
+              busyKey: "step1:Install:codex",
+              retry: applyCodexArchive,
+            })
+          ) {
+            return;
+          }
+          throw err;
+        }
         return;
       }
 
+      if (scan?.os?.toLowerCase() !== "windows" && !fetchedCatalogRef.current?.pinned) {
+        setStatusMessage("安装包已下载。此平台尚未核实发布者，请先核对来源再手动安装。", {
+          persist: true,
+          level: "warning",
+          ...scopeOpt,
+        });
+        return;
+      }
       if (result.exportedPath && isDirectlyLaunchableInstaller(result.fileName, scan?.os)) {
         const hadBackupBefore =
           client === "claude"
@@ -472,75 +1002,183 @@ export function useLifecycle({
             : client === "antigravity"
               ? Boolean(scan?.antigravity.hasBackup)
               : false;
-        const launch = await launchVerifiedInstaller(result.appId, result.fileName, result.sha256);
-        if (launch.waited) {
-          if (launch.exitCode === 0) {
-            setStatusMessage(
-              hadBackupBefore
-                ? `${result.appId} v${result.version} 已更新；官方更新会恢复英文界面，可点击「一键汉化」重新汉化。`
-                : `${result.appId} v${result.version} 安装完成。`,
-            );
+        const runInstaller = async () => {
+          if (sourceGen !== sourceGeneration.current || !isCurrentCatalog(params, params.entry)) return;
+          const launch = await launchVerifiedInstaller(result!.appId, result!.fileName, result!.sha256);
+          if (launch.waited) {
+            const observed = await refreshAndRead(true);
+            const actual = client && observed?.[client];
+            if (launch.exitCode === 0 && actual?.detected && compareVersions(actual.appVersion, result!.version) === 0) {
+              setStatusMessage(
+                hadBackupBefore
+                  ? `${result!.appId} v${result!.version} 已更新；官方更新会恢复英文界面，可点击「一键汉化」重新汉化。`
+                  : `${result!.appId} v${result!.version} 安装完成。`,
+                { persist: true, ...scopeOpt },
+              );
+            } else {
+              const codeDetail = launch.exitCode !== null ? `（退出码 ${launch.exitCode}）` : "";
+              setStatusMessage(`安装程序已退出${codeDetail}，尚未确认目标版本 v${result!.version}，请稍后重新扫描。`, {
+                persist: true,
+                level: "warning",
+                ...scopeOpt,
+              });
+            }
           } else {
-            const codeDetail = launch.exitCode !== null ? `（退出码 ${launch.exitCode}）` : "";
-            setStatusMessage(`安装程序已退出${codeDetail}，已重新扫描安装状态。`);
+            await refreshAuditLogs(() => true);
+            setStatusMessage(`已打开安装程序 ${result!.fileName}，安装完成后点击右上角「重新扫描」即可。`, {
+              persist: true,
+              ...scopeOpt,
+            });
           }
-          await refreshAll(true);
-        } else {
-          setStatusMessage(`已打开安装程序 ${result.fileName}，安装完成后点击右上角「重新扫描」即可。`);
-          await refreshAuditLogs(() => true);
+        };
+        try {
+          await runInstaller();
+        } catch (err) {
+          if (
+            client &&
+            maybePromptProcessClose(err, {
+              client,
+              installRoot: scan?.[client]?.installRoot ?? null,
+              actionLabel:
+                (client === "claude" ? scan?.claude.detected : scan?.antigravity.detected)
+                  ? "更新"
+                  : "安装",
+              failurePrefix: "下载并安装失败",
+              busyKey: `step1:Install:${client}`,
+              retry: runInstaller,
+            })
+          ) {
+            return;
+          }
+          throw err;
         }
         return;
       }
 
-      setStatusMessage(`已下载 ${result.appId} v${result.version}，可到系统下载目录运行安装。`);
       await refreshAuditLogs(() => true);
+      setStatusMessage(`已下载 ${result.fileName}，可到系统下载目录运行安装。`, {
+        persist: true,
+        ...scopeOpt,
+      });
     } catch (err) {
-      setStatusMessage(formatFailureBanner("下载并安装失败", err));
+      setStatusMessage(formatFailureBanner("下载并安装失败", err), client ? { scope: client } : undefined);
     } finally {
-      setBusyAction(false);
+      endBusy(scope);
     }
   }
 
   /**
    * One-click serial flow for Step 1:
    * fetch_catalog_manifest -> match host platform entry -> download_and_stage_catalog_artifact
-   * -> Codex import_local_codex_archive / Claude & Antigravity launch_verified_installer -> rescan.
+   * -> Windows Codex hybrid Store upgrade (mirror MSIX -> winget -> Store) / portable archive /
+   *    Claude & Antigravity launch_verified_installer -> rescan -> persistent notice.
    */
   async function handleOneClickInstallClient(client: ClientKeyId) {
-    if (!activeDownloadSource) return;
-    let manifest =
-      fetchedCatalog && fetchedCatalogSourceId.current === activeDownloadSource.id
-        ? fetchedCatalog
-        : null;
-    if (!manifest) {
-      manifest = await handleFetchCatalogManifest(activeDownloadSource.manifestUrl, {
-        expectedManifestSha256: activeDownloadSource.expectedManifestSha256 ?? null,
-        mirrorPrefix: activeDownloadSource.mirrorPrefix ?? null,
-        sourceLabel: activeDownloadSource.label,
-        sourceId: activeDownloadSource.id,
-        silentStatus: true,
-      });
-      if (!manifest) return;
-    }
+    const source = activeDownloadSource;
+    if (!source) return;
+    const sourceGen = sourceGeneration.current;
+    const saved = fetchedCatalogRef.current;
+    const matchesSourcePin = !source.expectedManifestSha256 ||
+      saved?.manifestSha256.toLowerCase() === source.expectedManifestSha256.toLowerCase();
+    const cachedManifest = fetchedCatalogSourceId.current === source.id && matchesSourcePin
+      ? saved
+      : null;
+    beginBusy(client);
+    try {
+      const { manifest: freshManifest, terminalFailure } = await fetchCatalogManifestInternal(
+        source.manifestUrl,
+        {
+          expectedManifestSha256: source.expectedManifestSha256 ?? null,
+          mirrorPrefix: source.mirrorPrefix ?? null,
+          sourceLabel: source.label,
+          sourceId: source.id,
+          silentStatus: true,
+          statusScope: client,
+        },
+      );
+      if (terminalFailure || sourceGen !== sourceGeneration.current) return;
+      const manifest = freshManifest ?? cachedManifest;
+      if (!freshManifest && cachedManifest) {
+        setStatusMessage("未能刷新所选线路，将使用上次校验过的清单。", {
+          level: "warning",
+          scope: client,
+        });
+      }
+      if (!manifest) {
+        if (client === "codex" && (scan?.os ?? "").toLowerCase() === "windows") {
+          const runFallbackStoreUpgrade = async () => {
+            if (sourceGen !== sourceGeneration.current) return;
+            const res = await upgradeCodexMsixStore({
+              archivePath: null,
+              storeProductId: "9PLM9XGG6VKS",
+              syncPortableIfPresent: true,
+              autoRelocalize,
+              acceptUnverifiedUpgrade: false,
+              openStoreOnFallback: true,
+            });
+            commitUninstallState(createInitialUninstallState());
+            await refreshAll(true);
+            const alreadyUpToDate = res.method === "already-up-to-date";
+            setStatusMessage(res.summary || NO_UPDATE_LABEL, {
+              persist: true,
+              level: alreadyUpToDate ? "info" : "warning",
+              scope: "codex",
+            });
+          };
+          try {
+            await runFallbackStoreUpgrade();
+          } catch (err) {
+            if (
+              maybePromptProcessClose(err, {
+                client: "codex",
+                installRoot: null,
+                actionLabel: scan?.codex.detected ? "更新" : "安装",
+                failurePrefix: "更新 Codex 失败",
+                busyKey: "step1:Install:codex",
+                retry: runFallbackStoreUpgrade,
+              })
+            ) {
+              return;
+            }
+            setStatusMessage(formatFailureBanner("更新 Codex 失败", err), { scope: "codex" });
+          }
+        }
+        return;
+      }
 
-    const info = evaluateClientUpdate(client, scan, manifest, hostPlatform);
-    const entry = info.remoteEntry;
-    if (!entry) {
-      setStatusMessage(`当前线路暂无适配当前系统的 ${info.displayName} 安装包，可切换线路重试。`);
-      return;
+      const info = evaluateClientUpdate(client, scan, manifest, hostPlatform, {
+        managedInstalls,
+        confirmedUpToDateShas,
+        cachedArtifacts,
+      });
+      const entry = info.remoteEntry;
+      if (!entry) {
+        setStatusMessage(`当前线路暂无适配当前系统的 ${info.displayName} 安装包，可切换线路重试。`, {
+          scope: client,
+        });
+        return;
+      }
+      if (!isCodexStoreCatalogEntry(entry) && hasNoClientUpdate(info.status)) {
+        setStatusMessage(NO_UPDATE_LABEL, { scope: client });
+        return;
+      }
+      const chosenSourceUrl = selectPreferredSourceUrl(entry, source.mirrorPrefix);
+      if (!chosenSourceUrl) {
+        setStatusMessage(`当前线路缺少可用的 ${info.displayName} 下载地址，请切换线路重试。`, {
+          scope: client,
+        });
+        return;
+      }
+      await handleInstallOrUpdateCatalogArtifact({
+        catalog: manifest.rawCatalog,
+        manifestSha256: manifest.manifestSha256,
+        entry,
+        selectedSourceUrl: chosenSourceUrl,
+        mirrorPrefix: source.mirrorPrefix ?? null,
+      });
+    } finally {
+      endBusy(client);
     }
-    const chosenSourceUrl = selectPreferredSourceUrl(entry, activeDownloadSource.mirrorPrefix);
-    if (!chosenSourceUrl) {
-      setStatusMessage(`当前线路缺少可用的 ${info.displayName} 下载地址，请切换线路重试。`);
-      return;
-    }
-    await handleInstallOrUpdateCatalogArtifact({
-      catalog: manifest.rawCatalog,
-      manifestSha256: manifest.manifestSha256,
-      entry,
-      selectedSourceUrl: chosenSourceUrl,
-      mirrorPrefix: activeDownloadSource.mirrorPrefix ?? null,
-    });
   }
 
   async function handleUpdateClient(client: ClientKeyId) {
@@ -560,8 +1198,12 @@ export function useLifecycle({
     fileName: string;
     expectedSha256: string;
   }) {
-    setBusyAction(true);
-    try {
+    const client = clientKeyForAppId(params.appId);
+    const scope: BusyScope = client ?? "global";
+    const noticeOpts = client ? { scope: client } : undefined;
+    const sourceGen = sourceGeneration.current;
+    const execute = async () => {
+      if (sourceGen !== sourceGeneration.current) return;
       const result = await launchVerifiedInstaller(
         params.appId,
         params.fileName,
@@ -569,20 +1211,36 @@ export function useLifecycle({
       );
       if (result.waited) {
         if (result.exitCode === 0) {
-          setStatusMessage(`安装程序 ${result.fileName} 已完成，已重新扫描。`);
+          setStatusMessage(`安装程序 ${result.fileName} 已退出，请核对扫描到的版本。`, noticeOpts);
         } else {
           const codeDetail = result.exitCode !== null ? `（退出码 ${result.exitCode}）` : "";
-          setStatusMessage(`安装程序 ${result.fileName} 已退出${codeDetail}，已重新扫描。`);
+          setStatusMessage(`安装程序 ${result.fileName} 已退出${codeDetail}，已重新扫描。`, noticeOpts);
         }
         await refreshAll(true);
       } else {
-        setStatusMessage(`已打开安装程序 ${result.fileName}，安装完成后点击「重新扫描」即可。`);
+        setStatusMessage(`已打开安装程序 ${result.fileName}，安装完成后点击「重新扫描」即可。`, noticeOpts);
         await refreshAuditLogs(() => true);
       }
+    };
+    beginBusy(scope);
+    try {
+      await execute();
     } catch (err) {
-      setStatusMessage(formatFailureBanner("运行安装程序失败", err));
+      if (
+        client &&
+        maybePromptProcessClose(err, {
+          client,
+          installRoot: null,
+          actionLabel: "安装",
+          failurePrefix: "运行安装程序失败",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
+      setStatusMessage(formatFailureBanner("运行安装程序失败", err), noticeOpts);
     } finally {
-      setBusyAction(false);
+      endBusy(scope);
     }
   }
 
@@ -617,8 +1275,9 @@ export function useLifecycle({
     if (!canExecuteUninstall(current, busyAction) || !current.plan) return;
     const planSnapshot = current.plan;
     const selectionSnapshot = current.selection;
-    setBusyAction(true);
-    try {
+    const targetRecord = managedInstalls.find((rec) => rec.installId === planSnapshot.installId);
+    const uninstallClient = targetRecord ? clientKeyForAppId(targetRecord.appId) : null;
+    const execute = async () => {
       const report = await executeUninstallPlan(
         planSnapshot.installId,
         planSnapshot,
@@ -630,10 +1289,27 @@ export function useLifecycle({
         `卸载完成：已清理 ${report.removedPaths.length} 项，保留 ${report.preservedUserData.length} 项个人数据。`,
       );
       await refreshAll();
+    };
+    beginBusy("global");
+    try {
+      await execute();
     } catch (err) {
+      if (
+        uninstallClient &&
+        maybePromptProcessClose(err, {
+          client: uninstallClient,
+          installRoot: null,
+          actionLabel: "卸载",
+          failurePrefix: "执行卸载失败",
+          busyScope: "global",
+          retry: execute,
+        })
+      ) {
+        return;
+      }
       setStatusMessage(formatFailureBanner("执行卸载失败", err));
     } finally {
-      setBusyAction(false);
+      endBusy("global");
     }
   }
 
@@ -678,7 +1354,7 @@ export function useLifecycle({
     if (!canExecuteDeepClean(current, busyAction) || !current.plan) return;
     const planSnapshot = current.plan;
     const selectionSnapshot = current.selection;
-    setBusyAction(true);
+    beginBusy("global");
     try {
       const report = await executeDeepClean(
         planSnapshot.app,
@@ -697,7 +1373,7 @@ export function useLifecycle({
     } catch (err) {
       setStatusMessage(formatFailureBanner("执行清理失败", err));
     } finally {
-      setBusyAction(false);
+      endBusy("global");
     }
   }
 
@@ -707,12 +1383,15 @@ export function useLifecycle({
     configHealth,
     scanning,
     busyAction,
+    globalBusy,
+    busyByClient,
+    isClientBusy,
     archivePath,
-    setArchivePath,
+    setArchivePath: (value: string) => { setAcceptUnverifiedUpgrade(false); setArchivePath(value); },
     destRoot,
-    setDestRoot,
+    setDestRoot: (value: string) => { setAcceptUnverifiedUpgrade(false); setDestRoot(value); },
     expectedSha256,
-    setExpectedSha256,
+    setExpectedSha256: (value: string) => { setAcceptUnverifiedUpgrade(false); setExpectedSha256(value); },
     autoRelocalize,
     setAutoRelocalize,
     acceptUnverifiedUpgrade,
@@ -733,6 +1412,9 @@ export function useLifecycle({
     canConfirmDeepClean: canExecuteDeepClean(deepCleanState, busyAction),
     lastDeepCleanReport,
     fetchedCatalog,
+    cachedArtifacts,
+    cachedUpdatesByClient,
+    isCatalogArtifactCached,
     downloadedArtifacts,
     allDownloadSources,
     activeDownloadSource,
@@ -763,6 +1445,9 @@ export function useLifecycle({
     handleCloseDeepCleanPreview,
     handlePreviewDeepClean,
     handleExecuteDeepClean,
+    runningProcessPrompt,
+    confirmCloseAndContinue,
+    dismissRunningProcessPrompt,
   };
 }
 

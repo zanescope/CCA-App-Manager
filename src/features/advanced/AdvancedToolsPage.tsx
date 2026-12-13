@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type KeyboardEvent } from "react";
 import type { PrivacyControl } from "../../app/WorkbenchHeader";
 import { AuditLogPanel } from "../audit/AuditLogPanel";
 import type { AuditController } from "../audit/useAuditLogs";
@@ -47,16 +47,35 @@ export function AdvancedToolsPage({
     setSection(next);
   }
 
+  function handleTabKeyDown(event: KeyboardEvent<HTMLElement>) {
+    const idx = SECTIONS.findIndex((item) => item.id === section);
+    if (idx < 0) return;
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % SECTIONS.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + SECTIONS.length) % SECTIONS.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = SECTIONS.length - 1;
+    if (nextIdx === null) return;
+    event.preventDefault();
+    selectSection(SECTIONS[nextIdx].id);
+  }
+
   return (
     <div className="stack-md">
-      <div className="segmented-well" role="tablist" aria-label="高级工具分类">
+      <div
+        className="subtab-bar"
+        role="tablist"
+        aria-label="高级工具分类"
+        onKeyDown={handleTabKeyDown}
+      >
         {SECTIONS.map((item) => (
           <button
             key={item.id}
             type="button"
             role="tab"
             aria-selected={section === item.id}
-            className={`seg-tab ${section === item.id ? "active" : ""}`}
+            tabIndex={section === item.id ? 0 : -1}
+            className={`subtab-item ${section === item.id ? "active" : ""}`}
             onClick={() => selectSection(item.id)}
           >
             {item.label}

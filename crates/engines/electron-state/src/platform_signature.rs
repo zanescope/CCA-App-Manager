@@ -139,6 +139,39 @@ impl OfficialPublisherPin {
         }
     }
 
+    /// Hardware-verified official publisher anchor for Google Antigravity Desktop on Windows
+    /// (verified against stock Windows `Antigravity.exe` v2.39.0 signed by
+    /// `CN=Google LLC, O=Google LLC` via `DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1`),
+    /// corroborated with product identity (`antigravity` in `app.asar` `package.json`) so other
+    /// Google LLC binaries cannot spoof Antigravity.
+    /// Pre-pins the official macOS App bundle ID (`com.google.antigravity`, excluding
+    /// `com.google.antigravity-ide`).
+    pub fn google_antigravity_windows() -> Self {
+        Self {
+            display_name: "Google Antigravity Official".into(),
+            windows_subject_exact: vec![],
+            windows_subject_required_components: vec![],
+            windows_issuer_required_prefixes: vec![],
+            windows_issuer_required_exact: vec![],
+            windows_additional_profiles: vec![WindowsPublisherProfile {
+                label: "Google LLC (DigiCert Trusted G4 Code Signing)".into(),
+                subject_exact: vec![],
+                subject_required_components: vec![
+                    "cn=google llc".into(),
+                    "o=google llc".into(),
+                ],
+                issuer_required_prefixes: vec!["cn=digicert trusted g4 code signing".into()],
+                issuer_required_exact: vec!["o=digicert, inc.".into()],
+                require_product_identity: true,
+            }],
+            windows_expected_appx_identity: None,
+            windows_expected_package_marker: Some("antigravity".into()),
+            windows_allow_developer_msix: false,
+            macos_team_id: None,
+            macos_bundle_ids: vec!["com.google.antigravity".into()],
+        }
+    }
+
     /// Build a verified publisher pin for Antigravity Desktop from hardware-verified
     /// Windows Authenticode Subject/Issuer DN components and/or macOS Team ID + Bundle IDs.
     pub fn antigravity(
@@ -199,6 +232,10 @@ impl PlatformSignatureVerifier {
     pub fn for_anthropic_claude() -> Self {
         Self::new(OfficialPublisherPin::anthropic_claude_windows())
     }
+
+    pub fn for_google_antigravity() -> Self {
+        Self::new(OfficialPublisherPin::google_antigravity_windows())
+    }
 }
 
 impl SignatureVerifier for PlatformSignatureVerifier {
@@ -236,6 +273,22 @@ impl SignatureVerifier for PlatformSignatureVerifier {
         #[cfg(windows)]
         {
             verify_windows_store_package_provenance(package_root, expected_package_name, &self.pin)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (package_root, expected_package_name);
+            CodeSignatureStatus::UnsignedOrUnverified
+        }
+    }
+
+    fn verify_extracted_msix_provenance(
+        &self,
+        package_root: &Path,
+        expected_package_name: &str,
+    ) -> CodeSignatureStatus {
+        #[cfg(windows)]
+        {
+            verify_windows_extracted_msix_provenance(package_root, expected_package_name, &self.pin)
         }
         #[cfg(not(windows))]
         {

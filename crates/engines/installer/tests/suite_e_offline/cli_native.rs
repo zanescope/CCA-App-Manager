@@ -800,3 +800,56 @@ fn p2_2_cli_single_read_uses_one_open_and_matching_verified_bytes_for_wal_and_re
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exit_zero_does_not_certify_an_unchanged_version_or_block_a_manual_retry() {
+    struct CancelledWizard(AtomicUsize);
+    impl NativeInstallerDriver for CancelledWizard {
+        fn query_installed_version(&self, _: &str) -> installer::Result<Option<String>> {
+            Ok(Some("1.0.0".into()))
+        }
+        fn run_installer(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> installer::Result<NativeExecOutcome> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(NativeExecOutcome::Succeeded)
+        }
+        fn run_uninstaller(&self, _: &str) -> installer::Result<NativeExecOutcome> {
+            unreachable!()
+        }
+    }
+    let dir = fresh_temp_dir("cancelled-wizard");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let file = dir.join("setup.exe");
+    fs::write(&file, b"test fixture").unwrap();
+    let digest = sha256_hex(b"test fixture");
+    let audit = MemoryAuditSink::new();
+    let driver = CancelledWizard(AtomicUsize::new(0));
+    for tx in ["first-attempt", "user-retry"] {
+        let result = run_or_reconcile_native_installer(
+            &shared,
+            "claude-desktop",
+            "claude",
+            "anthropic.claude",
+            "2.0.0",
+            &file,
+            &digest,
+            ManifestProvenance::UserSuppliedLocal {
+                source_path: file.clone(),
+                manifest_sha256: digest.clone(),
+            },
+            &driver,
+            tx,
+            "community",
+            &audit,
+        );
+        assert!(matches!(result, Err(InstallerError::PreconditionFailed(_))));
+        assert!(get_managed_install(&shared, "claude-desktop")
+            .unwrap()
+            .is_none());
+    }
+    assert_eq!(driver.0.load(Ordering::SeqCst), 2);
+}

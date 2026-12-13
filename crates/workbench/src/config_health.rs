@@ -397,7 +397,10 @@ pub(crate) fn inspect_config_health_with_preloaded_tail(
                     continue;
                 };
                 if dir_name.starts_with('.')
-                    || matches!(dir_name, "codex-locale" | "native-products")
+                    || matches!(
+                        dir_name,
+                        "codex-locale" | "codex-plugins" | "i18n-packs" | "native-products"
+                    )
                     || visited_state_dirs.contains(dir_name)
                 {
                     continue;

@@ -116,6 +116,25 @@ impl OperationCoordinator {
     /// finalizes the interrupted publish cleanly — even if the original `.zip` was deleted or
     /// `dest` was temporarily moved aside during an upgrade — instead of mutating the directory
     /// before `dir-publish.json` finishes!
+    fn validate_published_codex_dir(
+        &self,
+        dest_root: &Path,
+        sig_verifier: &dyn SignatureVerifier,
+    ) -> Result<adapter_codex::ValidatedCodexSource, WorkbenchError> {
+        let (_, state_dir) = self.shared_state.install_dir_for(dest_root)?;
+        let backups_dir = self.shared_state.backups_dir_for(&state_dir);
+        let trusted_bm = electron_state::load_verified_store_blockmap_for_backups_dir(
+            dest_root,
+            &backups_dir,
+            sig_verifier,
+        )?;
+        let trusted_bm_ref = trusted_bm
+            .as_ref()
+            .map(|(bm_root, bm_xml)| (bm_root.as_path(), bm_xml.as_str()));
+        validate_codex_portable_source_with_trusted_blockmap(dest_root, trusted_bm_ref)
+            .map_err(WorkbenchError::from)
+    }
+
     pub(super) fn reconcile_all_pending_publishes_under_lock(
         &self,
         lock: &TargetLockGuard,
@@ -136,12 +155,16 @@ impl OperationCoordinator {
         });
         let mut recovered_any = false;
         let mut refreshed_codex_target: Option<InstallTargetFiles> = None;
+        let codex_sig_verifier = (app == "codex").then(|| self.signature_verifier_for("codex"));
         if app == "codex" {
             if let Some(report) = self.reconcile_existing_portable_staging(lock)? {
                 recovered_any = true;
                 let dest_root = PathBuf::from(&report.dest_root);
                 if dest_root.is_dir() {
-                    if let Ok(validated) = validate_codex_portable_source(&dest_root) {
+                    if let Ok(validated) = self.validate_published_codex_dir(
+                        &dest_root,
+                        codex_sig_verifier.as_deref().unwrap(),
+                    ) {
                         refreshed_codex_target = Some(InstallTargetFiles {
                             app: "codex".into(),
                             install_root: dest_root,
@@ -168,7 +191,10 @@ impl OperationCoordinator {
         if let Some(outcome) = outcome {
             recovered_any = true;
             if app == "codex" && refreshed_codex_target.is_none() && outcome.dest_root.is_dir() {
-                if let Ok(validated) = validate_codex_portable_source(&outcome.dest_root) {
+                if let Ok(validated) = self.validate_published_codex_dir(
+                    &outcome.dest_root,
+                    codex_sig_verifier.as_deref().unwrap(),
+                ) {
                     let target = InstallTargetFiles {
                         app: "codex".into(),
                         install_root: outcome.dest_root.clone(),
@@ -1001,11 +1027,18 @@ impl OperationCoordinator {
         )?;
         let staged_zip_path = imported.path.clone();
 
-        let provenance =
+        // Cache artifacts reached via the catalog have never been manually selected.
+        // A hash supplied by the same mirror is not an independent publisher check.
+        let from_catalog = archive_path.starts_with(self.shared_state.base_dir().join("downloads"));
+        let provenance = if from_catalog {
+            self.catalog_evidence.codex_archive(&imported.sha256)?
+        } else {
             provenance_override.unwrap_or_else(|| ManifestProvenance::UserSuppliedLocal {
                 source_path: archive_path.to_path_buf(),
                 manifest_sha256: imported.sha256.clone(),
-            });
+            })
+        };
+        let needs_publisher = matches!(&provenance, ManifestProvenance::UnverifiedRemote { .. });
         let declared_version = options
             .app_version
             .as_deref()
@@ -1015,10 +1048,61 @@ impl OperationCoordinator {
 
         // Validate Codex payload layout, integrity AND launch readiness (including mandatory
         // bundled CLI when `codexWindowsAppContainedCore` is enabled) BEFORE swapping directories!
-        let validator = |staging_dir: &Path| -> installer::Result<Option<String>> {
-            let validated = validate_codex_portable_source(staging_dir).map_err(|e| {
-                InstallerError::PreconditionFailed(format!("安装包不是有效的 Codex 便携目录：{e}"))
-            })?;
+        // When the archive is an official signed MSIX package, cryptographically verify its
+        // `AppxSignature.p7x` -> `AXBM` -> `AppxBlockMap.xml` -> `AppxManifest.xml` chain first so
+        // Store-resigned PE binaries under `app.asar.unpacked/` are authenticated and recorded in
+        // `store-provenance.json` upon publication.
+        let rich_validator = |staging_dir: &Path| -> installer::Result<
+            installer::portable_publish::StagingValidation,
+        > {
+            let verified_msix =
+                match sig_verifier.verify_extracted_msix_provenance(staging_dir, "OpenAI.Codex") {
+                    electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } => {
+                        let bm_path = staging_dir.join("AppxBlockMap.xml");
+                        if !bm_path.is_file()
+                            || fs_guard::is_symlink_or_reparse(&bm_path).unwrap_or(true)
+                        {
+                            return Err(InstallerError::PreconditionFailed(
+                                "已验证的 MSIX 暂存目录缺少安全 AppxBlockMap.xml".into(),
+                            ));
+                        }
+                        let bm_bytes = fs::read(&bm_path)?;
+                        let bm_sha256 = tx_engine::sha256_hex(&bm_bytes);
+                        let bm_xml = String::from_utf8(bm_bytes).map_err(|_| {
+                            InstallerError::PreconditionFailed(
+                                "MSIX AppxBlockMap.xml 不是有效的 UTF-8 文本".into(),
+                            )
+                        })?;
+                        Some((
+                            bm_xml,
+                            installer::portable_publish::VerifiedStoreCredential {
+                                blockmap_sha256: bm_sha256,
+                                publisher,
+                            },
+                        ))
+                    }
+                    _ => None,
+                };
+            if needs_publisher && verified_msix.is_none() {
+                return Err(InstallerError::PreconditionFailed(
+                        "无法确认此便携包的发布者。已保留下载文件，请核对独立的清单摘要或手动验证后再导入。".into(),
+                    ));
+            }
+            let trusted_bm_ref = verified_msix
+                .as_ref()
+                .map(|(bm_xml, _)| (staging_dir, bm_xml.as_str()));
+            let validated =
+                validate_codex_portable_source_with_trusted_blockmap(staging_dir, trusted_bm_ref)
+                    .map_err(|e| {
+                    InstallerError::PreconditionFailed(format!(
+                        "安装包不是有效的 Codex 便携目录：{e}"
+                    ))
+                })?;
+            crate::store_upgrade::ensure_no_portable_downgrade(
+                &validated_dest,
+                &validated.app_version,
+            )
+            .map_err(|e| InstallerError::PreconditionFailed(e.message))?;
             adapter_codex::plan_codex_portable_launch_with_process_env(staging_dir).map_err(
                 |e| {
                     InstallerError::PreconditionFailed(format!(
@@ -1026,7 +1110,10 @@ impl OperationCoordinator {
                     ))
                 },
             )?;
-            Ok(Some(validated.app_version))
+            Ok(installer::portable_publish::StagingValidation {
+                version: Some(validated.app_version),
+                verified_store_credential: verified_msix.map(|(_, cred)| cred),
+            })
         };
 
         let mut protected_user_data = Vec::new();
@@ -1040,6 +1127,13 @@ impl OperationCoordinator {
              payload: &installer::portable_publish::StoreClonePayload| {
                 self.finalize_store_publish(lk, jrn, payload)
                     .map(|_| ())
+                    .map_err(|e| InstallerError::Hook(Box::new(e)))
+            };
+        let finalize_msix =
+            |lk: &TargetLockGuard,
+             jrn: &installer::DirPublishJournal,
+             cred: &installer::portable_publish::VerifiedStoreCredential| {
+                self.finalize_msix_provenance_publish(lk, jrn, cred)
                     .map_err(|e| InstallerError::Hook(Box::new(e)))
             };
         let finalize_legacy = |lk: &TargetLockGuard| {
@@ -1065,10 +1159,12 @@ impl OperationCoordinator {
             &publish_tx_id,
             &self.flavor_id,
             &self.audit_store,
-            Some(&validator),
+            None,
             installer::portable_publish::PublishHooks {
                 store_finalize: Some(&finalize_store),
+                msix_provenance_finalize: Some(&finalize_msix),
                 legacy_staging: Some(&finalize_legacy),
+                rich_staging_validator: Some(&rich_validator),
                 ..Default::default()
             },
             &begin_publication,
@@ -1084,10 +1180,11 @@ impl OperationCoordinator {
         };
         phase_guard.transition(OperationPhase::Finishing)?;
 
-        // Inspect published Codex installation and confirm detected version consistency.
-        let validated = validate_codex_portable_source(&outcome.dest_root).map_err(|e| {
-            WorkbenchError::from(e).context("已发布目录未通过 Codex 启动完整性校验")
-        })?;
+        // Inspect published Codex installation and confirm detected version consistency
+        // (honoring authenticated `store-provenance.json` written for official MSIX packages).
+        let validated = self
+            .validate_published_codex_dir(&outcome.dest_root, sig_verifier)
+            .map_err(|e| e.context("已发布目录未通过 Codex 启动完整性校验"))?;
         let detected_version = validated.app_version.clone();
         if outcome.version != detected_version {
             outcome.version = detected_version.clone();

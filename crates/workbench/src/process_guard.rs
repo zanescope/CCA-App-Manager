@@ -4,6 +4,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -26,6 +27,33 @@ pub struct ProcessCheckReport {
     pub running_processes: Vec<String>,
     pub blocking: bool,
     pub guidance: String,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseAppProcessesReport {
+    pub app: String,
+    pub closed_processes: Vec<String>,
+    pub remaining_processes: Vec<String>,
+    pub already_stopped: bool,
+    pub used_force: bool,
+    pub guidance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunningProcessEntry {
+    pid: u32,
+    name: String,
+    executable_path: Option<PathBuf>,
+}
+
+impl RunningProcessEntry {
+    fn as_active(&self) -> ActiveProcessInfo {
+        ActiveProcessInfo {
+            name: self.name.clone(),
+            executable_path: self.executable_path.clone(),
+        }
+    }
 }
 
 impl ProcessCheckReport {
@@ -64,6 +92,48 @@ pub trait ProcessProbe {
     fn list_connection_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
         self.list_active_processes()
     }
+
+    /// Optional hint reporting whether any matched process currently owns a visible top-level
+    /// window (`Some(false)` means all matched processes are background/windowless, e.g. tray
+    /// residents, services, or orphaned sidecar runtimes).
+    fn has_visible_window_for_target(
+        &self,
+        _app: &str,
+        _install_root: Option<&Path>,
+        _target_exe_path: Option<&Path>,
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Explicitly close running target processes matching `(app, install_roots, target_exe_paths)`.
+    /// Non-system test probes default to a safe read-only check so tests never terminate host
+    /// processes; `SystemProcessProbe` implements real OS two-stage shutdown.
+    fn close_matching_processes(
+        &self,
+        app: &str,
+        install_roots: &[PathBuf],
+        target_exe_paths: &[PathBuf],
+    ) -> Result<CloseAppProcessesReport, crate::WorkbenchError> {
+        let active = self.list_active_processes().map_err(|err| {
+            crate::WorkbenchError::unknown(format!("无法检查目标进程状态：{err}"))
+        })?;
+        let report =
+            evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &active);
+        if !report.blocking {
+            return Ok(CloseAppProcessesReport {
+                app: app.to_string(),
+                closed_processes: vec![],
+                remaining_processes: vec![],
+                already_stopped: true,
+                used_force: false,
+                guidance: "目标应用当前未在运行。".into(),
+            });
+        }
+        Err(crate::WorkbenchError::new(
+            crate::ErrorCode::ProcessRunning,
+            report.guidance,
+        ))
+    }
 }
 
 pub struct SystemProcessProbe;
@@ -81,6 +151,41 @@ impl ProcessProbe for SystemProcessProbe {
         let mut active = self.list_active_processes()?;
         connection_cli::include_hosted_clients(&mut active)?;
         Ok(active)
+    }
+
+    fn close_matching_processes(
+        &self,
+        app: &str,
+        install_roots: &[PathBuf],
+        target_exe_paths: &[PathBuf],
+    ) -> Result<CloseAppProcessesReport, crate::WorkbenchError> {
+        close_system_processes_for_targets(app, install_roots, target_exe_paths)
+    }
+
+    fn has_visible_window_for_target(
+        &self,
+        app: &str,
+        install_root: Option<&Path>,
+        target_exe_path: Option<&Path>,
+    ) -> Option<bool> {
+        #[cfg(target_os = "windows")]
+        {
+            let entries = enumerate_windows_process_entries_win32().ok()?;
+            let roots: Vec<PathBuf> = install_root.map(Path::to_path_buf).into_iter().collect();
+            let exes: Vec<PathBuf> = target_exe_path.map(Path::to_path_buf).into_iter().collect();
+            let matched =
+                matching_target_process_entries(app, &roots, &exes, &entries, std::process::id());
+            if matched.is_empty() {
+                return None;
+            }
+            let pids: HashSet<u32> = matched.iter().map(|e| e.pid).collect();
+            Some(win32_close::has_visible_window_for_pids(&pids))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (app, install_root, target_exe_path);
+            None
+        }
     }
 }
 
@@ -230,7 +335,11 @@ pub fn evaluate_running_processes_for_target(
 
     // 1. Standard app process name checks.
     for target in targets {
-        if active.iter().any(|p| p.name.eq_ignore_ascii_case(target)) {
+        if active.iter().any(|p| {
+            p.name.eq_ignore_ascii_case(target)
+                && (p.executable_path.is_none()
+                    || (install_root.is_none() && target_exe_path.is_none()))
+        }) {
             push_unique(&mut running, (*target).to_string());
         }
     }
@@ -298,6 +407,168 @@ pub fn evaluate_running_processes_for_target(
     }
 }
 
+pub fn evaluate_running_processes_for_targets(
+    app: &str,
+    install_roots: &[PathBuf],
+    target_exe_paths: &[PathBuf],
+    active: &[ActiveProcessInfo],
+) -> ProcessCheckReport {
+    if install_roots.is_empty() && target_exe_paths.is_empty() {
+        return evaluate_running_processes_for_target(app, None, None, active);
+    }
+
+    let targets = expected_process_names(app);
+    let mut running: Vec<String> = Vec::new();
+    let mut push_unique = |label: String| {
+        if !running
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&label))
+        {
+            running.push(label);
+        }
+    };
+
+    let count = install_roots.len().max(target_exe_paths.len());
+    for idx in 0..count {
+        let root = install_roots.get(idx).map(PathBuf::as_path);
+        let exe = target_exe_paths.get(idx).map(PathBuf::as_path);
+        let report = evaluate_running_processes_for_target(app, root, exe, active);
+        for name in report.running_processes {
+            push_unique(name);
+        }
+    }
+
+    let blocking = targets.is_empty() || !running.is_empty();
+    let guidance = if targets.is_empty() {
+        "未知目标应用，无法确认进程状态。".into()
+    } else if blocking {
+        format!(
+            "检测到目标进程正在运行（{}），为防止文件锁冲突与补丁损坏，请先完全退出应用后再执行操作。",
+            running.join("、")
+        )
+    } else {
+        "未检测到冲突进程，可安全执行文件操作。".into()
+    };
+
+    ProcessCheckReport {
+        app: app.to_string(),
+        running_processes: running,
+        blocking,
+        guidance,
+    }
+}
+
+fn is_protected_system_pid(pid: u32, current_pid: u32) -> bool {
+    if pid == 0 || pid == current_pid {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if pid == 4 {
+        return true;
+    }
+    #[cfg(not(target_os = "windows"))]
+    if pid == 1 {
+        return true;
+    }
+    false
+}
+
+/// Match processes that can be positively identified as belonging to `(app, install_roots,
+/// target_exe_paths)` for explicit user-confirmed shutdown.
+///
+/// Safety invariants:
+/// - Never matches PID 0, system PID (4 on Windows / 1 on Unix), or `current_pid`.
+/// - Never blindly terminates an unknown-path `alternate_gui` (e.g. standalone `ChatGPT.exe`
+///   when its full path cannot be queried).
+fn matching_target_process_entries(
+    app: &str,
+    install_roots: &[PathBuf],
+    target_exe_paths: &[PathBuf],
+    entries: &[RunningProcessEntry],
+    current_pid: u32,
+) -> Vec<RunningProcessEntry> {
+    let targets = expected_process_names(app);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let roots: Vec<String> = install_roots
+        .iter()
+        .map(|p| normalize_path_cmp(p))
+        .collect();
+    let target_exes: Vec<String> = target_exe_paths
+        .iter()
+        .map(|p| normalize_path_cmp(p))
+        .collect();
+
+    let mut matched = Vec::new();
+    let mut seen_pids = HashSet::new();
+    for entry in entries {
+        if is_protected_system_pid(entry.pid, current_pid) || seen_pids.contains(&entry.pid) {
+            continue;
+        }
+        // A name can justify a warning, never a request to terminate an unrelated process.
+        let by_path = entry.executable_path.as_deref().is_some_and(|exe| {
+            let norm = normalize_path_cmp(exe);
+            roots
+                .iter()
+                .any(|root| path_is_inside_or_equal(&norm, root))
+                || target_exes.iter().any(|target| target == &norm)
+        });
+        #[cfg(any(target_os = "macos", test))]
+        let by_macos_bundle = app == "codex"
+            && entry.executable_path.is_some()
+            && macos_codex_chatgpt_process(&entry.as_active(), None);
+        #[cfg(not(any(target_os = "macos", test)))]
+        let by_macos_bundle = false;
+
+        if by_path || (roots.is_empty() && target_exes.is_empty() && by_macos_bundle) {
+            seen_pids.insert(entry.pid);
+            matched.push(entry.clone());
+        }
+    }
+    matched
+}
+
+fn collect_unique_names(entries: &[RunningProcessEntry]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        if !names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&entry.name))
+        {
+            names.push(entry.name.clone());
+        }
+    }
+    names
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn parse_unix_ps_pid_comm(stdout: &str) -> Vec<RunningProcessEntry> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (pid_str, comm_raw) = trimmed.split_once(|c: char| c.is_ascii_whitespace())?;
+            let pid = pid_str.parse::<u32>().ok()?;
+            let comm = comm_raw.trim();
+            if comm.is_empty() {
+                return None;
+            }
+            let name = comm.rsplit('/').next().unwrap_or(comm).to_string();
+            let executable_path = comm.starts_with('/').then(|| PathBuf::from(comm));
+            Some(RunningProcessEntry {
+                pid,
+                name,
+                executable_path,
+            })
+        })
+        .collect()
+}
+
 fn process_list_capture_config() -> ProcessCaptureConfig {
     ProcessCaptureConfig::default()
         .with_total_timeout(Duration::from_secs(15))
@@ -306,9 +577,9 @@ fn process_list_capture_config() -> ProcessCaptureConfig {
 
 #[cfg(target_os = "windows")]
 fn list_system_processes_with_paths() -> Result<Vec<ActiveProcessInfo>, String> {
-    if let Ok(list) = enumerate_windows_processes_win32() {
+    if let Ok(list) = enumerate_windows_process_entries_win32() {
         if !list.is_empty() {
-            return Ok(list);
+            return Ok(list.into_iter().map(|e| e.as_active()).collect());
         }
     }
     Ok(list_system_process_names()?
@@ -321,7 +592,7 @@ fn list_system_processes_with_paths() -> Result<Vec<ActiveProcessInfo>, String> 
 }
 
 #[cfg(target_os = "windows")]
-fn enumerate_windows_processes_win32() -> Result<Vec<ActiveProcessInfo>, String> {
+fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
@@ -413,7 +684,8 @@ fn enumerate_windows_processes_win32() -> Result<Vec<ActiveProcessInfo>, String>
         };
 
         if !name.is_empty() {
-            out.push(ActiveProcessInfo {
+            out.push(RunningProcessEntry {
+                pid: entry.th32_process_id,
                 name,
                 executable_path,
             });
@@ -424,28 +696,462 @@ fn enumerate_windows_processes_win32() -> Result<Vec<ActiveProcessInfo>, String>
     Ok(out)
 }
 
+#[cfg(target_os = "windows")]
+mod win32_close {
+    use std::collections::HashSet;
+
+    const WM_CLOSE: u32 = 0x0010;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(h_wnd: isize) -> i32;
+        fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn TerminateProcess(h_process: isize, u_exit_code: u32) -> i32;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    struct EnumContext<'a> {
+        pids: &'a HashSet<u32>,
+        posted: usize,
+    }
+
+    unsafe extern "system" fn enum_window_cb(hwnd: isize, l_param: isize) -> i32 {
+        let ctx = &mut *(l_param as *mut EnumContext<'_>);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0
+            && ctx.pids.contains(&pid)
+            && IsWindowVisible(hwnd) != 0
+            && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+        {
+            ctx.posted += 1;
+        }
+        1
+    }
+
+    struct VisibleCheckContext<'a> {
+        pids: &'a HashSet<u32>,
+        found: bool,
+    }
+
+    unsafe extern "system" fn enum_visible_cb(hwnd: isize, l_param: isize) -> i32 {
+        let ctx = &mut *(l_param as *mut VisibleCheckContext<'_>);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 && ctx.pids.contains(&pid) && IsWindowVisible(hwnd) != 0 {
+            ctx.found = true;
+            return 0;
+        }
+        1
+    }
+
+    pub(super) fn has_visible_window_for_pids(pids: &HashSet<u32>) -> bool {
+        if pids.is_empty() {
+            return false;
+        }
+        let mut ctx = VisibleCheckContext { pids, found: false };
+        // SAFETY: `ctx` lives for the entire synchronous `EnumWindows` traversal on this thread.
+        unsafe {
+            EnumWindows(
+                enum_visible_cb,
+                (&mut ctx as *mut VisibleCheckContext<'_>) as isize,
+            );
+        }
+        ctx.found
+    }
+
+    pub(super) fn post_wm_close_to_pids(pids: &HashSet<u32>) -> usize {
+        if pids.is_empty() {
+            return 0;
+        }
+        let mut ctx = EnumContext { pids, posted: 0 };
+        // SAFETY: `ctx` lives for the entire synchronous `EnumWindows` traversal on this thread.
+        unsafe {
+            EnumWindows(enum_window_cb, (&mut ctx as *mut EnumContext<'_>) as isize);
+        }
+        ctx.posted
+    }
+
+    pub(super) fn terminate_pids(pids: &[u32]) -> bool {
+        let mut access_denied = false;
+        for &pid in pids {
+            // SAFETY: Standard Win32 process handle lifecycle; closed before returning.
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+            if handle == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_ACCESS_DENIED {
+                    access_denied = true;
+                }
+                continue;
+            }
+            let terminated = unsafe { TerminateProcess(handle, 1) };
+            if terminated == 0 {
+                let err = unsafe { GetLastError() };
+                let exited = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+                if !exited && err == ERROR_ACCESS_DENIED {
+                    access_denied = true;
+                }
+            } else {
+                unsafe {
+                    WaitForSingleObject(handle, 500);
+                }
+            }
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+        access_denied
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn close_system_processes_for_targets(
+    app: &str,
+    install_roots: &[PathBuf],
+    target_exe_paths: &[PathBuf],
+) -> Result<CloseAppProcessesReport, crate::WorkbenchError> {
+    let current_pid = std::process::id();
+    let list_entries = || {
+        enumerate_windows_process_entries_win32()
+            .map_err(|err| crate::WorkbenchError::unknown(format!("无法枚举系统进程：{err}")))
+    };
+
+    let initial_entries = list_entries()?;
+    let initial_matched = matching_target_process_entries(
+        app,
+        install_roots,
+        target_exe_paths,
+        &initial_entries,
+        current_pid,
+    );
+
+    if initial_matched.is_empty() {
+        let active: Vec<ActiveProcessInfo> = initial_entries
+            .iter()
+            .map(RunningProcessEntry::as_active)
+            .collect();
+        let check =
+            evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &active);
+        if !check.blocking {
+            return Ok(CloseAppProcessesReport {
+                app: app.to_string(),
+                closed_processes: vec![],
+                remaining_processes: vec![],
+                already_stopped: true,
+                used_force: false,
+                guidance: "目标应用当前未在运行。".into(),
+            });
+        }
+        return Err(crate::WorkbenchError::new(
+            crate::ErrorCode::Permission,
+            format!(
+                "检测到疑似目标进程正在运行（{}），但无法确认其安装路径或权限不足，请手动退出后再试。",
+                check.running_processes.join("、")
+            ),
+        ));
+    }
+
+    let mut closed_names = collect_unique_names(&initial_matched);
+    let initial_pids: HashSet<u32> = initial_matched.iter().map(|e| e.pid).collect();
+
+    // Stage 1: Request graceful close on any visible top-level windows belonging to matched PIDs.
+    let posted = win32_close::post_wm_close_to_pids(&initial_pids);
+    if posted > 0 {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(150));
+            let now = list_entries()?;
+            let remaining = matching_target_process_entries(
+                app,
+                install_roots,
+                target_exe_paths,
+                &now,
+                current_pid,
+            );
+            if remaining.is_empty() {
+                break;
+            }
+        }
+    }
+
+    // Stage 2: Force-terminate remaining matched processes (e.g. tray-resident, service, or
+    // headless orphan sidecar processes that do not close on WM_CLOSE).
+    let mut used_force = false;
+    let mut access_denied = false;
+    for _round in 0..2 {
+        let now = list_entries()?;
+        let remaining = matching_target_process_entries(
+            app,
+            install_roots,
+            target_exe_paths,
+            &now,
+            current_pid,
+        );
+        if remaining.is_empty() {
+            break;
+        }
+        used_force = true;
+        for name in collect_unique_names(&remaining) {
+            if !closed_names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                closed_names.push(name);
+            }
+        }
+        let pids: Vec<u32> = remaining.iter().map(|e| e.pid).collect();
+        if win32_close::terminate_pids(&pids) {
+            access_denied = true;
+        }
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(120));
+            let after = list_entries()?;
+            let left = matching_target_process_entries(
+                app,
+                install_roots,
+                target_exe_paths,
+                &after,
+                current_pid,
+            );
+            if left.is_empty() {
+                break;
+            }
+        }
+    }
+
+    // Brief settle so Windows releases kernel file handles before immediate ASAR mutation.
+    std::thread::sleep(Duration::from_millis(150));
+
+    let final_entries = list_entries()?;
+    let final_active: Vec<ActiveProcessInfo> = final_entries
+        .iter()
+        .map(RunningProcessEntry::as_active)
+        .collect();
+    let final_check =
+        evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &final_active);
+    if !final_check.blocking {
+        return Ok(CloseAppProcessesReport {
+            app: app.to_string(),
+            closed_processes: closed_names.clone(),
+            remaining_processes: vec![],
+            already_stopped: false,
+            used_force,
+            guidance: format!("已关闭目标应用进程（{}）。", closed_names.join("、")),
+        });
+    }
+
+    if access_denied {
+        return Err(crate::WorkbenchError::new(
+            crate::ErrorCode::Permission,
+            format!(
+                "未能关闭目标进程（{}）：权限不足（可能以管理员身份运行），请手动退出后重试。",
+                final_check.running_processes.join("、")
+            ),
+        ));
+    }
+
+    Err(crate::WorkbenchError::new(
+        crate::ErrorCode::ProcessRunning,
+        format!(
+            "仍有目标进程未能自动关闭（{}），请在任务管理器中手动结束后重试。",
+            final_check.running_processes.join("、")
+        ),
+    ))
+}
+
 #[cfg(not(target_os = "windows"))]
-fn list_system_processes_with_paths() -> Result<Vec<ActiveProcessInfo>, String> {
+fn enumerate_unix_process_entries() -> Result<Vec<RunningProcessEntry>, String> {
     let mut cmd = Command::new("ps");
-    cmd.args(["-A", "-o", "comm="]).stdin(Stdio::null());
+    cmd.args(["-A", "-o", "pid=,comm="]).stdin(Stdio::null());
     let output = run_command_captured(&mut cmd, &process_list_capture_config())
         .map_err(|err| err.to_string())?;
     let stdout = checked_stdout(output)?;
-    Ok(stdout
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
-            let executable_path = trimmed.starts_with('/').then(|| PathBuf::from(trimmed));
-            Some(ActiveProcessInfo {
-                name,
-                executable_path,
-            })
-        })
+    Ok(parse_unix_ps_pid_comm(&stdout))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn list_system_processes_with_paths() -> Result<Vec<ActiveProcessInfo>, String> {
+    Ok(enumerate_unix_process_entries()?
+        .into_iter()
+        .map(|entry| entry.as_active())
         .collect())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn send_unix_signal(signal: &str, pids: &[u32]) -> bool {
+    if pids.is_empty() {
+        return false;
+    }
+    let mut cmd = Command::new("kill");
+    cmd.arg(signal).stdin(Stdio::null());
+    for pid in pids {
+        cmd.arg(pid.to_string());
+    }
+    match run_command_captured(&mut cmd, &process_list_capture_config()) {
+        Ok(output) => {
+            let stderr = output.stderr_text().to_ascii_lowercase();
+            !output.success && (stderr.contains("not permitted") || stderr.contains("eperm"))
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn close_system_processes_for_targets(
+    app: &str,
+    install_roots: &[PathBuf],
+    target_exe_paths: &[PathBuf],
+) -> Result<CloseAppProcessesReport, crate::WorkbenchError> {
+    let current_pid = std::process::id();
+    let list_entries = || {
+        enumerate_unix_process_entries()
+            .map_err(|err| crate::WorkbenchError::unknown(format!("无法枚举系统进程：{err}")))
+    };
+
+    let initial_entries = list_entries()?;
+    let initial_matched = matching_target_process_entries(
+        app,
+        install_roots,
+        target_exe_paths,
+        &initial_entries,
+        current_pid,
+    );
+
+    if initial_matched.is_empty() {
+        let active: Vec<ActiveProcessInfo> = initial_entries
+            .iter()
+            .map(RunningProcessEntry::as_active)
+            .collect();
+        let check =
+            evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &active);
+        if !check.blocking {
+            return Ok(CloseAppProcessesReport {
+                app: app.to_string(),
+                closed_processes: vec![],
+                remaining_processes: vec![],
+                already_stopped: true,
+                used_force: false,
+                guidance: "目标应用当前未在运行。".into(),
+            });
+        }
+        return Err(crate::WorkbenchError::new(
+            crate::ErrorCode::Permission,
+            format!(
+                "检测到疑似目标进程正在运行（{}），但无法确认其安装路径或权限不足，请手动退出后再试。",
+                check.running_processes.join("、")
+            ),
+        ));
+    }
+
+    let mut closed_names = collect_unique_names(&initial_matched);
+    let initial_pids: Vec<u32> = initial_matched.iter().map(|e| e.pid).collect();
+
+    // Stage 1: SIGTERM graceful exit.
+    let mut access_denied = send_unix_signal("-TERM", &initial_pids);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(150));
+        let now = list_entries()?;
+        let remaining = matching_target_process_entries(
+            app,
+            install_roots,
+            target_exe_paths,
+            &now,
+            current_pid,
+        );
+        if remaining.is_empty() {
+            break;
+        }
+    }
+
+    // Stage 2: SIGKILL fallback for stubborn or headless background processes.
+    let mut used_force = false;
+    for _round in 0..2 {
+        let now = list_entries()?;
+        let remaining = matching_target_process_entries(
+            app,
+            install_roots,
+            target_exe_paths,
+            &now,
+            current_pid,
+        );
+        if remaining.is_empty() {
+            break;
+        }
+        used_force = true;
+        for name in collect_unique_names(&remaining) {
+            if !closed_names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                closed_names.push(name);
+            }
+        }
+        let pids: Vec<u32> = remaining.iter().map(|e| e.pid).collect();
+        if send_unix_signal("-KILL", &pids) {
+            access_denied = true;
+        }
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(120));
+            let after = list_entries()?;
+            let left = matching_target_process_entries(
+                app,
+                install_roots,
+                target_exe_paths,
+                &after,
+                current_pid,
+            );
+            if left.is_empty() {
+                break;
+            }
+        }
+    }
+
+    std::thread::sleep(Duration::from_millis(150));
+
+    let final_entries = list_entries()?;
+    let final_active: Vec<ActiveProcessInfo> = final_entries
+        .iter()
+        .map(RunningProcessEntry::as_active)
+        .collect();
+    let final_check =
+        evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &final_active);
+    if !final_check.blocking {
+        return Ok(CloseAppProcessesReport {
+            app: app.to_string(),
+            closed_processes: closed_names.clone(),
+            remaining_processes: vec![],
+            already_stopped: false,
+            used_force,
+            guidance: format!("已关闭目标应用进程（{}）。", closed_names.join("、")),
+        });
+    }
+
+    if access_denied {
+        return Err(crate::WorkbenchError::new(
+            crate::ErrorCode::Permission,
+            format!(
+                "未能关闭目标进程（{}）：权限不足，请手动退出后重试。",
+                final_check.running_processes.join("、")
+            ),
+        ));
+    }
+
+    Err(crate::WorkbenchError::new(
+        crate::ErrorCode::ProcessRunning,
+        format!(
+            "仍有目标进程未能自动关闭（{}），请手动结束后重试。",
+            final_check.running_processes.join("、")
+        ),
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -513,7 +1219,19 @@ pub fn check_app_processes_for_target_with_probe(
 ) -> ProcessCheckReport {
     match probe.list_active_processes() {
         Ok(active) => {
-            evaluate_running_processes_for_target(app, install_root, target_exe_path, &active)
+            let mut report =
+                evaluate_running_processes_for_target(app, install_root, target_exe_path, &active);
+            if report.blocking
+                && !report.running_processes.is_empty()
+                && probe.has_visible_window_for_target(app, install_root, target_exe_path)
+                    == Some(false)
+            {
+                report.guidance = format!(
+                    "检测到目标进程正在运行（{}），当前均为后台无窗口进程（可能驻留在系统托盘或后台服务），为防止文件锁冲突与补丁损坏，请先完全退出应用后再执行操作。",
+                    report.running_processes.join("、")
+                );
+            }
+            report
         }
         Err(err) => ProcessCheckReport {
             app: app.into(),
@@ -674,5 +1392,132 @@ mod tests {
             "deleted executable under existing ancestor must match canonicalized root"
         );
         assert_eq!(rep.running_processes, vec!["ChatGPT.exe"]);
+    }
+
+    #[test]
+    fn target_process_matching_excludes_self_system_and_standalone_chatgpt() {
+        let codex_root = PathBuf::from(r"C:\Managed\CodexPortable");
+        let codex_gui = codex_root.join("app").join("ChatGPT.exe");
+        let standalone = PathBuf::from(r"C:\Program Files\ChatGPT\ChatGPT.exe");
+        let ag_root = PathBuf::from(r"C:\Users\demo\AppData\Local\Programs\Antigravity");
+        let ag_exe = ag_root.join("Antigravity.exe");
+        let current_pid = 9001;
+
+        let entries = vec![
+            RunningProcessEntry {
+                pid: 0,
+                name: "Antigravity.exe".into(),
+                executable_path: Some(ag_exe.clone()),
+            },
+            RunningProcessEntry {
+                pid: current_pid,
+                name: "Antigravity.exe".into(),
+                executable_path: Some(ag_exe.clone()),
+            },
+            RunningProcessEntry {
+                pid: 21352,
+                name: "Antigravity.exe".into(),
+                executable_path: Some(ag_exe.clone()),
+            },
+            RunningProcessEntry {
+                pid: 31001,
+                name: "ChatGPT.exe".into(),
+                executable_path: Some(standalone),
+            },
+            RunningProcessEntry {
+                pid: 31002,
+                name: "ChatGPT.exe".into(),
+                executable_path: None,
+            },
+            RunningProcessEntry {
+                pid: 31003,
+                name: "ChatGPT.exe".into(),
+                executable_path: Some(codex_gui.clone()),
+            },
+        ];
+
+        let ag_matched = matching_target_process_entries(
+            "antigravity",
+            std::slice::from_ref(&ag_root),
+            &[],
+            &entries,
+            current_pid,
+        );
+        assert_eq!(
+            ag_matched.iter().map(|e| e.pid).collect::<Vec<_>>(),
+            vec![21352]
+        );
+
+        let codex_matched = matching_target_process_entries(
+            "codex",
+            std::slice::from_ref(&codex_root),
+            std::slice::from_ref(&codex_gui),
+            &entries,
+            current_pid,
+        );
+        assert_eq!(
+            codex_matched.iter().map(|e| e.pid).collect::<Vec<_>>(),
+            vec![31003]
+        );
+
+        assert!(matching_target_process_entries(
+            "unknown-app",
+            std::slice::from_ref(&ag_root),
+            &[],
+            &entries,
+            current_pid,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn parses_unix_ps_pid_and_comm_including_spaces() {
+        let sample = concat!(
+            "  1 /sbin/launchd\n",
+            " 4242 /Applications/Antigravity.app/Contents/MacOS/Antigravity\n",
+            " 4243 /Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper\n",
+            " 9999 codex\n"
+        );
+        let parsed = parse_unix_ps_pid_comm(sample);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[1].pid, 4242);
+        assert_eq!(parsed[1].name, "Antigravity");
+        assert_eq!(
+            parsed[1].executable_path,
+            Some(PathBuf::from(
+                "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+            ))
+        );
+        assert_eq!(parsed[2].pid, 4243);
+        assert_eq!(parsed[2].name, "Claude Helper");
+        assert_eq!(parsed[3].pid, 9999);
+        assert_eq!(parsed[3].name, "codex");
+        assert_eq!(parsed[3].executable_path, None);
+    }
+
+    #[test]
+    fn enriches_guidance_when_only_background_windowless_processes_remain() {
+        struct BackgroundOnlyProbe;
+        impl ProcessProbe for BackgroundOnlyProbe {
+            fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+                Ok(vec!["Antigravity.exe".into()])
+            }
+            fn has_visible_window_for_target(
+                &self,
+                _app: &str,
+                _install_root: Option<&Path>,
+                _target_exe_path: Option<&Path>,
+            ) -> Option<bool> {
+                Some(false)
+            }
+        }
+
+        let report = check_app_processes_with_probe("antigravity", &BackgroundOnlyProbe);
+        assert!(report.blocking);
+        assert_eq!(report.running_processes, vec!["Antigravity.exe"]);
+        assert!(report
+            .guidance
+            .contains("检测到目标进程正在运行（Antigravity.exe）"));
+        assert!(report.guidance.contains("后台无窗口进程"));
     }
 }

@@ -2115,3 +2115,337 @@ fn m2_2h_p2_zip_upgrade_preflight_wal_audit_replay_holds_finishing_quit_block() 
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn official_codex_opc_msix_archive_install_persists_provenance_recovers_and_clears_on_plain_zip() {
+    use std::collections::BTreeMap;
+
+    fn base64_std(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn sha256_b64(bytes: &[u8]) -> String {
+        let hex = tx_engine::sha256_hex(bytes);
+        let mut raw = [0u8; 32];
+        for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            raw[i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
+        }
+        base64_std(&raw)
+    }
+
+    struct VerifiedMsixArchiveVerifier;
+    impl SignatureVerifier for VerifiedMsixArchiveVerifier {
+        fn verify_installation(
+            &self,
+            _install_root: &Path,
+            exe_path: Option<&Path>,
+        ) -> electron_state::CodeSignatureStatus {
+            if exe_path.is_some_and(Path::is_file) {
+                electron_state::CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "OpenAI Codex Official (CN=OpenAI OpCo, LLC)".into(),
+                }
+            } else {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+
+        fn verify_extracted_msix_provenance(
+            &self,
+            package_root: &Path,
+            expected_package_name: &str,
+        ) -> electron_state::CodeSignatureStatus {
+            if expected_package_name.eq_ignore_ascii_case("OpenAI.Codex")
+                && package_root.join("AppxManifest.xml").is_file()
+                && package_root.join("AppxBlockMap.xml").is_file()
+                && package_root.join("AppxSignature.p7x").is_file()
+            {
+                electron_state::CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "OpenAI Codex Official (CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B)"
+                        .into(),
+                }
+            } else {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+    }
+
+    let base = fresh_base("official_codex_opc_msix");
+    let dest_root = base.join("apps").join("codex");
+    let codex_home = base.join("codex-home");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
+
+    // Build synthetic Codex 26.1209.21055 MSIX:
+    // - OPC percent-encoded `@worklouder` & `@serialport`
+    // - Store-resigned PE `bindings.node` (+15,664 bytes Authenticode tail vs ASAR metadata)
+    // - `AppxManifest.xml` pointing to `app/ChatGPT.exe` + `app/resources/codex.exe`
+    let orig_bindings_pe = {
+        let mut v = vec![0x90u8; 4096];
+        v[0] = b'M';
+        v[1] = b'Z';
+        v
+    };
+    let mut store_signed_bindings_pe = orig_bindings_pe.clone();
+    store_signed_bindings_pe.extend(std::iter::repeat_n(0xA5u8, 15_664));
+
+    let mut asar_builder = AsarFixtureBuilder::new();
+    asar_builder
+        .add_text(
+            "package.json",
+            r#"{"name":"codex-desktop","version":"26.1209.21055","codexWindowsAppContainedCore":"1"}"#,
+        )
+        .add_text("dist/main.js", VALID_CODEX_MAIN_JS)
+        .add_unpacked_file(
+            "node_modules/@worklouder/device-kit-oai/node_modules/@serialport/bindings-cpp/build/Release/bindings.node",
+            orig_bindings_pe,
+        );
+    let (asar_bytes, header_sha) = asar_builder.build_bytes().unwrap();
+    let chatgpt_exe = build_synthetic_electron_exe(&[("app.asar", &header_sha)]);
+    let manifest_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package><Identity Name="OpenAI.Codex" Version="26.1201.5006.0" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" /><Applications><Application Id="App" Executable="app/ChatGPT.exe" /></Applications></Package>"#;
+    let blockmap_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" HashMethod="http://www.w3.org/2001/04/xmlenc#sha256">
+  <File Name="AppxManifest.xml" Size="{}" LfhSize="46"><Block Hash="{}"/></File>
+  <File Name="app\resources\app.asar.unpacked\node_modules\@worklouder\device-kit-oai\node_modules\@serialport\bindings-cpp\build\Release\bindings.node" Size="{}" LfhSize="175"><Block Hash="{}"/></File>
+</BlockMap>"#,
+        manifest_xml.len(),
+        sha256_b64(manifest_xml.as_bytes()),
+        store_signed_bindings_pe.len(),
+        sha256_b64(&store_signed_bindings_pe),
+    );
+    let expected_bm_sha = tx_engine::sha256_hex(blockmap_xml.as_bytes());
+
+    let mut msix_entries = BTreeMap::new();
+    msix_entries.insert("[Content_Types].xml".into(), b"<Types/>".to_vec());
+    msix_entries.insert("AppxManifest.xml".into(), manifest_xml.as_bytes().to_vec());
+    msix_entries.insert("AppxBlockMap.xml".into(), blockmap_xml.as_bytes().to_vec());
+    msix_entries.insert("AppxSignature.p7x".into(), b"PKCX-TEST-SIGNATURE".to_vec());
+    msix_entries.insert("app/ChatGPT.exe".into(), chatgpt_exe);
+    msix_entries.insert("app/Codex.exe".into(), b"20KB-AUX-SHIM".to_vec());
+    msix_entries.insert("app/resources/codex.exe".into(), b"BUNDLED-CLI".to_vec());
+    msix_entries.insert("app/resources/app.asar".into(), asar_bytes.clone());
+    msix_entries.insert(
+        "app/resources/app.asar.unpacked/node_modules/%40worklouder/device-kit-oai/node_modules/%40serialport/bindings-cpp/build/Release/bindings.node".into(),
+        store_signed_bindings_pe,
+    );
+    let msix_path = base.join("codex-desktop-26.1209.21055-windows-x64.msix");
+    fs::write(&msix_path, installer::build_zip_from_files(&msix_entries).unwrap()).unwrap();
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    let shared_root = SharedStateRoot::with_base_dir(base.join("shared"));
+    let coord = OperationCoordinator::new(
+        shared_root.clone(),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(codex_home.join("config.toml"))
+    .with_signature_verifiers(
+        workbench::SignatureVerifierRegistry::conservative().with_verifier_override(
+            "codex",
+            std::sync::Arc::new(VerifiedMsixArchiveVerifier),
+        ),
+    );
+    let stopped = StaticProbe(vec![]);
+
+    // 1. Forged / unverified MSIX (verifier refuses `verify_extracted_msix_provenance`) MUST fail
+    //    on the grown PE binary and NEVER persist `store-provenance.json`!
+    let forged_err = coord
+        .install_or_update_codex_portable_from_archive(
+            &msix_path,
+            &dest_root,
+            &CodexArchiveInstallOptions::default(),
+            &ConservativeDefaultSignatureVerifier,
+            &stopped,
+        )
+        .unwrap_err();
+    assert!(
+        forged_err.message.contains("size mismatch") || forged_err.message.contains("不是有效的 Codex"),
+        "expected PE size mismatch rejection without verified MSIX provenance, got: {forged_err}"
+    );
+    let (_, state_dir) = shared_root.install_dir_for(&dest_root).unwrap();
+    let prov_path = electron_state::store_provenance_path_for_state_dir(&state_dir);
+    assert!(!prov_path.exists());
+    assert!(!dest_root.exists());
+
+    // 2. Authenticated MSIX with crash right after rename (`AfterNewRenamedBeforeNewPublishedJournal`)
+    //    leaves `dir-publish.json` carrying `verified_store_credential`; retrying replays
+    //    `msix_provenance_finalize`, persists `store-provenance.json`, detects `26.1209.21055`,
+    //    classifies `VerifiedOfficialBaseline`, and auto-localizes!
+    let crash_err = coord
+        .install_or_update_codex_portable_from_archive_with_fault(
+            &msix_path,
+            &dest_root,
+            &CodexArchiveInstallOptions::default(),
+            None,
+            &VerifiedMsixArchiveVerifier,
+            &stopped,
+            installer::DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
+        )
+        .unwrap_err();
+    assert!(crash_err.message.contains("AfterNewRenamedBeforeNewPublishedJournal"));
+    assert!(state_dir.join("dir-publish.json").is_file());
+    assert!(!prov_path.exists());
+
+    let installed = coord
+        .install_or_update_codex_portable_from_archive(
+            &msix_path,
+            &dest_root,
+            &CodexArchiveInstallOptions::default(),
+            &VerifiedMsixArchiveVerifier,
+            &stopped,
+        )
+        .unwrap();
+    assert!(installed.publish.recovered_from_interrupted_publish);
+    assert_eq!(installed.detected_version, "26.1209.21055");
+    assert_eq!(
+        installed.baseline_state_after_publish,
+        InstallBaselineState::VerifiedOfficialBaseline
+    );
+    assert_eq!(
+        installed.relocalize_status,
+        workbench::coordinator::RelocalizeHandoffStatus::Applied
+    );
+    assert!(prov_path.is_file());
+    let prov: electron_state::StoreProvenanceRecord =
+        serde_json::from_slice(&fs::read(&prov_path).unwrap()).unwrap();
+    assert_eq!(prov.blockmap_sha256, expected_bm_sha);
+    assert!(dest_root
+        .join("app/resources/app.asar.unpacked/node_modules/@worklouder/device-kit-oai/node_modules/@serialport/bindings-cpp/build/Release/bindings.node")
+        .is_file());
+    assert!(!dest_root
+        .join("app/resources/app.asar.unpacked/node_modules/%40worklouder")
+        .exists());
+
+    // 3. Subsequent restore succeeds cleanly using persisted `store-provenance.json`.
+    let target = coord
+        .resolve_install_target_from_asar("codex", Path::new(&installed.asar_path))
+        .unwrap();
+    coord
+        .execute_guarded_codex_restore(&target, "tx-msix-restore", &VerifiedMsixArchiveVerifier, &stopped)
+        .unwrap();
+    assert_eq!(fs::read(&target.primary_asar).unwrap(), asar_bytes);
+
+    // 4. Upgrading to a plain non-MSIX portable ZIP MUST clear stale `store-provenance.json`.
+    let plain_zip = base.join("codex-plain-26.1210.0.zip");
+    build_codex_portable_zip(&plain_zip, "26.1210.0", VALID_CODEX_MAIN_JS);
+    let plain_res = coord
+        .install_or_update_codex_portable_from_archive(
+            &plain_zip,
+            &dest_root,
+            &CodexArchiveInstallOptions {
+                install_id: Some(installed.publish.install_id),
+                auto_relocalize: false,
+                ..CodexArchiveInstallOptions::default()
+            },
+            &VerifiedMsixArchiveVerifier,
+            &stopped,
+        )
+        .unwrap();
+    assert_eq!(plain_res.detected_version, "26.1210.0");
+    assert!(
+        !prov_path.exists(),
+        "upgrading from MSIX to plain portable ZIP MUST clear stale store-provenance.json"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+#[ignore = "Set CCA_LIVE_CODEX_MSIX to a local official Codex .msix file to run live production verification in an isolated temp dir"]
+fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
+    let msix_path = PathBuf::from(
+        std::env::var("CCA_LIVE_CODEX_MSIX")
+            .expect("CCA_LIVE_CODEX_MSIX env var must point to a local official Codex .msix"),
+    );
+    assert!(msix_path.is_file(), "MSIX not found: {}", msix_path.display());
+
+    let base = fresh_base("live_official_codex_msix");
+    let dest_root = base.join("Apps").join("codex");
+    let codex_home = base.join("codex-home");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
+
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    let shared_root = SharedStateRoot::with_base_dir(base.join("shared"));
+    let coord = OperationCoordinator::new(
+        shared_root.clone(),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(codex_home.join("config.toml"))
+    .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
+    let prod_verifier = coord.signature_verifier_for("codex");
+    let stopped = StaticProbe(vec![]);
+
+    let res = coord
+        .install_or_update_codex_portable_from_archive(
+            &msix_path,
+            &dest_root,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: true,
+                ..CodexArchiveInstallOptions::default()
+            },
+            prod_verifier.as_ref(),
+            &stopped,
+        )
+        .expect("live official Codex MSIX install + auto-localize must succeed end-to-end");
+
+    eprintln!(
+        "LIVE MSIX RESULT: version={}, baseline={:?}, relocalize={:?}, detail={}",
+        res.detected_version,
+        res.baseline_state_after_publish,
+        res.relocalize_status,
+        res.relocalize_detail
+    );
+    assert_eq!(
+        res.baseline_state_after_publish,
+        InstallBaselineState::VerifiedOfficialBaseline
+    );
+    let (_, state_dir) = shared_root.install_dir_for(&dest_root).unwrap();
+    assert!(electron_state::store_provenance_path_for_state_dir(&state_dir).is_file());
+    assert!(dest_root
+        .join("app/resources/app.asar.unpacked/node_modules/@worklouder/device-kit-oai/node_modules/@serialport/bindings-cpp/build/Release/bindings.node")
+        .is_file());
+
+    if res.relocalize_status == workbench::coordinator::RelocalizeHandoffStatus::Applied {
+        let target = coord
+            .resolve_install_target_from_asar("codex", Path::new(&res.asar_path))
+            .unwrap();
+        coord
+            .execute_guarded_codex_restore(
+                &target,
+                "tx-live-msix-restore",
+                prod_verifier.as_ref(),
+                &stopped,
+            )
+            .expect("restore on live official Codex MSIX must succeed");
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

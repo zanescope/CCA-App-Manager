@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 
 export type ThemeMode = "light" | "dark";
+export type LayoutMode = "dock" | "sidebar";
 
 const THEME_STORAGE_KEY = "cca.ui.theme";
+const LAYOUT_STORAGE_KEY = "cca.ui.layout";
 
 function readStorage<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -45,4 +47,26 @@ export function useThemeMode(): [ThemeMode, () => void] {
   }, []);
 
   return [theme, toggle];
+}
+
+export function useLayoutMode(): [LayoutMode, (next?: LayoutMode) => void] {
+  const [layout, setLayout] = useState<LayoutMode>(() =>
+    readStorage(LAYOUT_STORAGE_KEY, ["dock", "sidebar"] as const, "dock"),
+  );
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.layout = layout;
+    }
+  }, [layout]);
+
+  const changeLayout = useCallback((explicit?: LayoutMode) => {
+    setLayout((prev) => {
+      const next: LayoutMode = explicit ?? (prev === "dock" ? "sidebar" : "dock");
+      writeStorage(LAYOUT_STORAGE_KEY, next);
+      return next;
+    });
+  }, []);
+
+  return [layout, changeLayout];
 }

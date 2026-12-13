@@ -323,8 +323,248 @@ pub fn evaluate_windows_store_package_provenance(
     }
 }
 
-#[cfg(windows)]
 use fs_guard::is_symlink_or_reparse;
+
+fn unescape_basic_xml_entities(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_identity_attr(manifest_xml: &str, attr: &str) -> Option<String> {
+    let lower = manifest_xml.to_ascii_lowercase();
+    let start = lower.find("<identity")?;
+    let end = lower[start..].find('>')? + start;
+    let tag = &manifest_xml[start..=end];
+    let tag_lower = &lower[start..=end];
+    let needle = format!("{}=\"", attr.to_ascii_lowercase());
+    let mut from = 0usize;
+    while let Some(rel) = tag_lower[from..].find(&needle) {
+        let pos = from + rel;
+        let boundary_ok = pos == 0
+            || tag.as_bytes()[pos - 1].is_ascii_whitespace()
+            || tag.as_bytes()[pos - 1] == b'<';
+        if boundary_ok {
+            let val_start = pos + needle.len();
+            let val_end = tag[val_start..].find('"')? + val_start;
+            let decoded = unescape_basic_xml_entities(tag[val_start..val_end].trim());
+            return (!decoded.is_empty()).then_some(decoded);
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+/// Evaluate an extracted MSIX `AppxSignature.p7x` Authenticode report and `AppxManifest.xml`
+/// `<Identity Publisher="..."/>` against `pin` (strictly Store Marketplace pin, or Developer MSIX
+/// pin only when `pin.windows_allow_developer_msix` is true; NEVER `windows_additional_profiles`).
+pub fn evaluate_extracted_msix_signature_report(
+    report: &AuthenticodeProbeOutput,
+    manifest_publisher: &str,
+    pin: &OfficialPublisherPin,
+) -> CodeSignatureStatus {
+    let supports_store = !pin.windows_subject_exact.is_empty();
+    let supports_developer =
+        pin.windows_allow_developer_msix && !pin.windows_subject_required_components.is_empty();
+    if !supports_store && !supports_developer {
+        return CodeSignatureStatus::UnsignedOrUnverified;
+    }
+    if report.status.eq_ignore_ascii_case("NotSigned") {
+        return CodeSignatureStatus::UnsignedOrUnverified;
+    }
+    if !report.status.eq_ignore_ascii_case("Valid") {
+        let msg = if report.status_message.is_empty() {
+            report.status.clone()
+        } else {
+            format!("{} ({})", report.status, report.status_message)
+        };
+        return CodeSignatureStatus::VerificationFailed {
+            reason: format!("MSIX AppxSignature.p7x 签名未通过校验：{msg}"),
+        };
+    }
+
+    let subj_components = normalized_dn_components(&report.subject);
+    let iss_components = normalized_dn_components(&report.issuer);
+    let pub_components = normalized_dn_components(manifest_publisher);
+
+    let iss_prefix_ok = pin
+        .windows_issuer_required_prefixes
+        .iter()
+        .all(|prefix| iss_components.iter().any(|c| c.starts_with(prefix)));
+    let iss_exact_ok = pin
+        .windows_issuer_required_exact
+        .iter()
+        .all(|exact| iss_components.iter().any(|c| c == exact));
+    if !(iss_prefix_ok && iss_exact_ok) {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: format!(
+                "MSIX AppxSignature.p7x 签发者不在受信锚点内（Issuer={}）",
+                report.issuer
+            ),
+        };
+    }
+
+    let store_ok = supports_store
+        && pin
+            .windows_subject_exact
+            .iter()
+            .any(|expected| subj_components.iter().any(|c| c == expected))
+        && pin
+            .windows_subject_exact
+            .iter()
+            .any(|expected| pub_components.iter().any(|c| c == expected));
+    let dev_ok = supports_developer
+        && pin
+            .windows_subject_required_components
+            .iter()
+            .all(|req| subj_components.iter().any(|c| c == req))
+        && pin
+            .windows_subject_required_components
+            .iter()
+            .all(|req| pub_components.iter().any(|c| c == req));
+
+    if !(store_ok || dev_ok) {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: format!(
+                "MSIX 签名发布者与清单位点不匹配（Subject={}；ManifestPublisher={}）",
+                report.subject, manifest_publisher
+            ),
+        };
+    }
+
+    CodeSignatureStatus::VerifiedOfficial {
+        publisher: format!("{} ({})", pin.display_name, report.subject.trim()),
+    }
+}
+
+/// Cryptographically verify a standalone extracted MSIX directory (`AppxManifest.xml` +
+/// `AppxBlockMap.xml` + `AppxSignature.p7x`) using an injectable Authenticode probe on
+/// `AppxSignature.p7x`:
+/// 1. `AppxManifest.xml` confirms `<Identity Name="<expected_package_name>">`;
+/// 2. `AppxManifest.xml` matches `AppxBlockMap.xml` 64 KiB block hashes;
+/// 3. `AppxSignature.p7x` binds `AppxBlockMap.xml`'s exact SHA-256 via `AXBM`;
+/// 4. `AppxSignature.p7x` passes Authenticode (`Valid`) with Subject/Issuer and Manifest Publisher
+///    matching `pin`.
+pub fn verify_extracted_msix_artifacts<F>(
+    package_root: &Path,
+    expected_package_name: &str,
+    pin: &OfficialPublisherPin,
+    sig_probe: F,
+) -> CodeSignatureStatus
+where
+    F: FnOnce(&Path) -> std::result::Result<AuthenticodeProbeOutput, String>,
+{
+    const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_BLOCKMAP_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_P7X_BYTES: u64 = 2 * 1024 * 1024;
+
+    let supports_store = !pin.windows_subject_exact.is_empty();
+    let supports_developer =
+        pin.windows_allow_developer_msix && !pin.windows_subject_required_components.is_empty();
+    if !supports_store && !supports_developer {
+        return CodeSignatureStatus::UnsignedOrUnverified;
+    }
+
+    let manifest_path = package_root.join("AppxManifest.xml");
+    let bm_path = package_root.join("AppxBlockMap.xml");
+    let p7x_path = package_root.join("AppxSignature.p7x");
+    if !manifest_path.exists() || !bm_path.exists() || !p7x_path.exists() {
+        return CodeSignatureStatus::UnsignedOrUnverified;
+    }
+    for (path, max_len, label) in [
+        (&manifest_path, MAX_MANIFEST_BYTES, "AppxManifest.xml"),
+        (&bm_path, MAX_BLOCKMAP_BYTES, "AppxBlockMap.xml"),
+        (&p7x_path, MAX_P7X_BYTES, "AppxSignature.p7x"),
+    ] {
+        if is_symlink_or_reparse(path).unwrap_or(true) {
+            return CodeSignatureStatus::VerificationFailed {
+                reason: format!("{label} 为不安全的符号链接或重解析点"),
+            };
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return CodeSignatureStatus::VerificationFailed {
+                reason: format!("无法读取 {label} 元数据"),
+            };
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > max_len {
+            return CodeSignatureStatus::VerificationFailed {
+                reason: format!("{label} 不是有效常规文件或体积异常"),
+            };
+        }
+    }
+
+    let Ok(manifest_bytes) = std::fs::read(&manifest_path) else {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: "无法读取 AppxManifest.xml".into(),
+        };
+    };
+    let Ok(manifest_xml) = std::str::from_utf8(&manifest_bytes) else {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: "AppxManifest.xml 不是有效 UTF-8".into(),
+        };
+    };
+    let Some(actual_name) = extract_identity_attr(manifest_xml, "Name") else {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: "AppxManifest.xml 缺少 Identity Name 字段".into(),
+        };
+    };
+    if !actual_name.eq_ignore_ascii_case(expected_package_name) {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: format!(
+                "MSIX 包身份名称不匹配（期望 {expected_package_name}，实际 {actual_name}）"
+            ),
+        };
+    }
+    let Some(manifest_publisher) = extract_identity_attr(manifest_xml, "Publisher") else {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: "AppxManifest.xml 缺少 Identity Publisher 字段".into(),
+        };
+    };
+
+    let Ok(bm_bytes) = std::fs::read(&bm_path) else {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: "无法读取 AppxBlockMap.xml".into(),
+        };
+    };
+    let Ok(bm_xml) = std::str::from_utf8(&bm_bytes) else {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: "AppxBlockMap.xml 不是有效 UTF-8".into(),
+        };
+    };
+    if asar_core::verify_file_against_appx_blockmap(bm_xml, &["AppxManifest.xml"], &manifest_bytes)
+        != Some(true)
+    {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: "AppxManifest.xml 未通过 AppxBlockMap.xml 分块哈希校验".into(),
+        };
+    }
+
+    let Ok(p7x_bytes) = std::fs::read(&p7x_path) else {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: "无法读取 AppxSignature.p7x".into(),
+        };
+    };
+    let bm_sha = tx_engine::sha256_hex(&bm_bytes);
+    if let Err(reason) = verify_p7x_bytes_bind_blockmap_sha256(&p7x_bytes, &bm_sha) {
+        return CodeSignatureStatus::VerificationFailed { reason };
+    }
+
+    match sig_probe(&p7x_path) {
+        Ok(report) => evaluate_extracted_msix_signature_report(&report, &manifest_publisher, pin),
+        Err(reason) => CodeSignatureStatus::VerificationFailed { reason },
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn verify_windows_extracted_msix_provenance(
+    package_root: &Path,
+    expected_package_name: &str,
+    pin: &OfficialPublisherPin,
+) -> CodeSignatureStatus {
+    verify_extracted_msix_artifacts(package_root, expected_package_name, pin, |p7x_path| {
+        probe_windows_authenticode(p7x_path)
+    })
+}
 
 #[cfg(windows)]
 pub(super) fn verify_windows_store_package_provenance(
@@ -527,5 +767,149 @@ mod p7x_and_discovery_tests {
         assert!(verify_dev.contains("AppxSignature.p7x"));
         assert!(verify_dev.contains("CodeIntegrity.cat"));
         assert!(!verify_dev.contains("Claude.exe"));
+    }
+
+    fn base64_std(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn synthetic_p7x_for_blockmap(blockmap_bytes: &[u8]) -> Vec<u8> {
+        let bm_sha = tx_engine::sha256_hex(blockmap_bytes);
+        let mut raw = [0u8; 32];
+        for (i, chunk) in bm_sha.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            raw[i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
+        }
+        let mut p7x = Vec::new();
+        p7x.extend_from_slice(b"PKCX");
+        p7x.extend_from_slice(&[0x30, 0x82, 0x01, 0x00]);
+        p7x.extend_from_slice(&[
+            0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x04,
+        ]);
+        p7x.extend_from_slice(b"APPX");
+        p7x.extend_from_slice(b"AXBM");
+        p7x.extend_from_slice(&raw);
+        p7x
+    }
+
+    #[test]
+    fn verify_extracted_msix_artifacts_authenticates_full_chain_and_rejects_tampering() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "cca-msix-verify-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package><Identity Name="OpenAI.Codex" Version="26.1201.5006.0" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" /></Package>"#;
+        let manifest_sha_hex = tx_engine::sha256_hex(manifest.as_bytes());
+        let mut manifest_sha_raw = [0u8; 32];
+        for (i, chunk) in manifest_sha_hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            manifest_sha_raw[i] =
+                u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
+        }
+        let bm_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" HashMethod="http://www.w3.org/2001/04/xmlenc#sha256">
+  <File Name="AppxManifest.xml" Size="{}" LfhSize="46"><Block Hash="{}"/></File>
+</BlockMap>"#,
+            manifest.len(),
+            base64_std(&manifest_sha_raw)
+        );
+        let p7x = synthetic_p7x_for_blockmap(bm_xml.as_bytes());
+
+        std::fs::write(dir.join("AppxManifest.xml"), manifest).unwrap();
+        std::fs::write(dir.join("AppxBlockMap.xml"), &bm_xml).unwrap();
+        std::fs::write(dir.join("AppxSignature.p7x"), &p7x).unwrap();
+
+        let pin = OfficialPublisherPin::openai_codex();
+        let valid_report = AuthenticodeProbeOutput {
+            status: "Valid".into(),
+            status_message: "Signature verified.".into(),
+            subject: "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B".into(),
+            issuer: "CN=Microsoft Marketplace CA G 028, OU=EOC, O=Microsoft Corporation, L=Redmond, S=Washington, C=US".into(),
+            thumbprint: "B4F96185".into(),
+            product_name: String::new(),
+            product_version: String::new(),
+        };
+
+        // Full valid chain succeeds
+        assert!(matches!(
+            verify_extracted_msix_artifacts(&dir, "OpenAI.Codex", &pin, |_| Ok(
+                valid_report.clone()
+            )),
+            CodeSignatureStatus::VerifiedOfficial { .. }
+        ));
+
+        // Wrong expected package name fails
+        assert!(matches!(
+            verify_extracted_msix_artifacts(&dir, "OpenAI.ChatGPT", &pin, |_| Ok(
+                valid_report.clone()
+            )),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+
+        // Wrong Authenticode issuer fails
+        let mut wrong_issuer = valid_report.clone();
+        wrong_issuer.issuer = "CN=Untrusted SelfSigned CA, O=Evil Corp".into();
+        assert!(matches!(
+            verify_extracted_msix_artifacts(&dir, "OpenAI.Codex", &pin, |_| Ok(wrong_issuer)),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+
+        // Tampered AppxBlockMap.xml fails AXBM digest binding before trusting blockmap
+        std::fs::write(
+            dir.join("AppxBlockMap.xml"),
+            format!("{bm_xml}\n<!--tampered-->"),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_extracted_msix_artifacts(&dir, "OpenAI.Codex", &pin, |_| Ok(
+                valid_report.clone()
+            )),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+        std::fs::write(dir.join("AppxBlockMap.xml"), &bm_xml).unwrap();
+
+        // Tampered AppxManifest.xml fails blockmap hash verification
+        std::fs::write(dir.join("AppxManifest.xml"), format!("{manifest} ")).unwrap();
+        assert!(matches!(
+            verify_extracted_msix_artifacts(&dir, "OpenAI.Codex", &pin, |_| Ok(valid_report)),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

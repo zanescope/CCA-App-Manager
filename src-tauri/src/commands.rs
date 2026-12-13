@@ -10,14 +10,17 @@ use std::path::PathBuf;
 use tauri::State;
 use workbench::queries::{AsarSummary, PackSummary};
 use workbench::{
-    default_codex_portable_dir, ActiveOperationSnapshot, AntigravityAppPluginInstallResult,
+    default_codex_portable_dir, AcceptUnverifiedVersionReport, ActiveOperationSnapshot,
+    AntigravityAppPluginInstallResult,
     AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AuditRecord, BrandTitleMode,
-    CatalogDownloadResult, ClaudePortableCloneReport, ClaudePortalApplyResult,
+    CachedCatalogArtifact, CatalogDownloadResult, ClaudePortableCloneReport, ClaudePortalApplyResult,
     ClaudePortalRemoveResult, ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult,
     ClearOverridePacksReport, CodexAccountSidebarAction, CodexAccountSidebarPreview,
     CodexNativeMcpInstallReport, CodexPortableCloneReport, CodexPortableLaunchSpec,
+    CodexStoreUpgradeOptions, CodexStoreUpgradeResult,
     ConfigHealthReport, DeepCleanExecutionReport, DeepCleanPlan, DeepCleanSelection,
-    FetchedCatalogManifest, IpcError, ManagedInstallRecord, ModelsCheckReport, PackLocale,
+    FetchedCatalogManifest, IpcError, LaunchDesktopAppReport, ManagedInstallRecord,
+    ModelsCheckReport, PackLocale,
     QuitPolicy, RecoveryOutcome, RemotePackSyncReport, TargetApp, TxJournal,
     UninstallExecutionReport, UninstallPlan, UninstallSelection, VerifiedInstallerLaunchResult,
     CCA_STATUSLINE_MARKER,
@@ -37,7 +40,9 @@ use crate::coordinator::{
 use crate::flavor::{BuildFlavor, PortalPresentation};
 use crate::portal::{self, Destination, PortalClient, PortalDesktop};
 use crate::portal_account::{PortalAccountMode, PortalAccountStatus, Read};
-use crate::process_guard::{check_app_processes as run_process_check, ProcessCheckReport};
+use crate::process_guard::{
+    check_app_processes as run_process_check, CloseAppProcessesReport, ProcessCheckReport,
+};
 use crate::AppState;
 use workbench::{ConnectionClient, ConnectionSlot, ConnectionStatus, SwitchPreview};
 
@@ -103,6 +108,24 @@ pub fn restore_asar_backup(
     state
         .coordinator
         .execute_guarded_versioned_restore_by_asar_path(
+            &app,
+            &PathBuf::from(&asar_path),
+            verifier.as_ref(),
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn accept_unverified_version(
+    app: String,
+    asar_path: String,
+    state: State<'_, AppState>,
+) -> IpcResult<AcceptUnverifiedVersionReport> {
+    let verifier = state.coordinator.signature_verifier_for(&app);
+    state
+        .coordinator
+        .execute_accept_unverified_version_by_asar_path(
             &app,
             &PathBuf::from(&asar_path),
             verifier.as_ref(),
@@ -375,6 +398,21 @@ pub fn check_app_processes(app: String) -> ProcessCheckReport {
     run_process_check(&app)
 }
 
+#[tauri::command(async)]
+pub fn close_app_processes(
+    app: String,
+    install_root: Option<String>,
+    state: State<'_, AppState>,
+) -> IpcResult<CloseAppProcessesReport> {
+    let root = install_root
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    state
+        .coordinator
+        .close_app_processes(&app, root.as_deref(), state.process_probe.as_ref())
+        .map_err(Into::into)
+}
+
 #[tauri::command]
 pub fn get_builtin_pack_summaries() -> IpcResult<Vec<PackSummary>> {
     workbench::queries::get_builtin_pack_summaries().map_err(Into::into)
@@ -432,6 +470,14 @@ pub fn import_local_codex_archive(
     locale: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<CodexArchiveInstallResult> {
+    if accept_unverified_upgrade == Some(true)
+        && !expected_sha256.as_deref().is_some_and(|sha| {
+            let sha = sha.trim();
+            sha.len() == 64 && sha.bytes().all(|b|b.is_ascii_hexdigit())
+        })
+    {
+        return Err(WorkbenchError::precondition("确认未验证的升级前，请先填写该安装包的 SHA-256。").into());
+    }
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
@@ -616,6 +662,17 @@ pub fn reveal_downloaded_artifact(
 }
 
 #[tauri::command(async)]
+pub fn list_cached_catalog_artifacts(
+    codex_store_candidate_sha256: Option<String>,
+    state: State<'_, AppState>,
+) -> IpcResult<Vec<CachedCatalogArtifact>> {
+    state
+        .coordinator
+        .list_cached_catalog_artifacts(codex_store_candidate_sha256.as_deref())
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
 pub fn launch_verified_installer(
     app_id: String,
     file_name: String,
@@ -623,11 +680,50 @@ pub fn launch_verified_installer(
     state: State<'_, AppState>,
     desktop: State<'_, PortalDesktop>,
 ) -> IpcResult<VerifiedInstallerLaunchResult> {
-    let result = desktop.launch_verified_installer(&app_id, &file_name, &expected_sha256)?;
+    let result = desktop.launch_verified_installer(&state, &app_id, &file_name, &expected_sha256)?;
     state
         .coordinator
         .record_verified_installer_launch(&result)?;
     Ok(result)
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub fn upgrade_codex_msix_store(
+    archive_path: Option<String>,
+    expected_sha256: Option<String>,
+    catalog_version: Option<String>,
+    store_product_id: Option<String>,
+    sync_portable_if_present: Option<bool>,
+    auto_relocalize: Option<bool>,
+    accept_unverified_upgrade: Option<bool>,
+    open_store_on_fallback: Option<bool>,
+    state: State<'_, AppState>,
+) -> IpcResult<CodexStoreUpgradeResult> {
+    let options = CodexStoreUpgradeOptions {
+        archive_path: archive_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        expected_sha256: expected_sha256
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        catalog_version: catalog_version
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        store_product_id: store_product_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        sync_portable_if_present: sync_portable_if_present.unwrap_or(true),
+        auto_relocalize: auto_relocalize.unwrap_or(true),
+        accept_unverified_upgrade: accept_unverified_upgrade.unwrap_or(false),
+        open_store_on_fallback: open_store_on_fallback.unwrap_or(true),
+    };
+    let verifier = state.coordinator.signature_verifier_for("codex");
+    state
+        .coordinator
+        .upgrade_codex_msix_store(&options, verifier.as_ref(), state.process_probe.as_ref())
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -673,6 +769,18 @@ pub fn launch_codex_portable(
     state
         .coordinator
         .launch_codex_portable(&PathBuf::from(&install_root))
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn launch_desktop_app(
+    app: String,
+    install_root: String,
+    state: State<'_, AppState>,
+) -> IpcResult<LaunchDesktopAppReport> {
+    state
+        .coordinator
+        .launch_desktop_app(&app, &PathBuf::from(&install_root))
         .map_err(Into::into)
 }
 

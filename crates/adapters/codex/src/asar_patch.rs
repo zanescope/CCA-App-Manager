@@ -178,6 +178,9 @@ fn plan_codex(
     }
 
     let parsed = open()?;
+    if let Some(plan) = crate::native_menu::reviewed_menu(&parsed, pack, &dictionary, sink)? {
+        return Ok(plan);
+    }
     let entries = parsed.list_entries()?;
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
@@ -577,7 +580,11 @@ fn plan_codex(
         && menu_stats.replaced_count == 0
         && menu_stats.already_localized_count == 0
     {
-        return Err(CodexError::NoPatchTargetsFound);
+        // Gate-free clients can still use the official locale via localeOverride.
+        let Some((_, native)) = crate::native_menu::native_locale(&parsed, pack) else {
+            return Err(CodexError::NoPatchTargetsFound);
+        };
+        menu_stats.already_localized_count = native.len();
     }
 
     let pack_sha256 = pack

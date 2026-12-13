@@ -692,6 +692,27 @@ impl OperationCoordinator {
         )
     }
 
+    pub(super) fn finalize_msix_provenance_publish(
+        &self,
+        lock: &TargetLockGuard,
+        journal: &DirPublishJournal,
+        cred: &VerifiedStoreCredential,
+    ) -> Result<(), WorkbenchError> {
+        electron_state::write_store_provenance(
+            lock,
+            &electron_state::StoreProvenanceRecord {
+                schema_version: 1,
+                root_id: lock.root_id().to_string(),
+                app: journal.app_id.clone(),
+                source_root: format!("msix-archive:{}", journal.artifact_sha256),
+                blockmap_sha256: cred.blockmap_sha256.clone(),
+                verified_publisher: cred.publisher.clone(),
+                recorded_at: chrono::Utc::now().to_rfc3339(),
+            },
+        )?;
+        Ok(())
+    }
+
     pub(super) fn recover_directory_generation(
         &self,
         lock: &TargetLockGuard,
@@ -711,12 +732,19 @@ impl OperationCoordinator {
                 *report.borrow_mut() = Some(value);
                 Ok(())
             };
+        let finish_msix = |lock: &TargetLockGuard,
+                           journal: &DirPublishJournal,
+                           cred: &VerifiedStoreCredential| {
+            self.finalize_msix_provenance_publish(lock, journal, cred)
+                .map_err(|e| installer::InstallerError::Hook(Box::new(e)))
+        };
         let outcome = recover_dir_publish_with_hooks(
             &self.shared_state,
             lock,
             &self.audit_store,
             PublishHooks {
                 store_finalize: Some(&finish),
+                msix_provenance_finalize: Some(&finish_msix),
                 ..Default::default()
             },
         )?;
@@ -1062,6 +1090,25 @@ impl OperationCoordinator {
         self.prepare_codex_portable_copy_with_hooks(source_root, dest_root, probe, fault, None)
     }
 
+    /// Upgrade an existing registered/managed Codex portable copy in-place from a verified
+    /// Windows Store installation using atomic two-generation replacement (`OldMovedAside` -> `NewPublished`).
+    /// Never overwrites an arbitrary unmanaged non-empty directory.
+    pub fn sync_codex_portable_from_store_root(
+        &self,
+        source_root: &Path,
+        dest_root: &Path,
+        probe: &dyn ProcessProbe,
+    ) -> Result<CodexPortableCloneReport, WorkbenchError> {
+        self.prepare_or_sync_codex_portable_with_hooks(
+            source_root,
+            dest_root,
+            probe,
+            PortableCopyFault::None,
+            None,
+            true,
+        )
+    }
+
     /// Same as `prepare_codex_portable_copy_with_fault`, additionally allowing a deterministic
     /// mid-copy hook (`mid_copy_hook(payload_root)`) to test rejection of mixed-version copies
     /// when a writable source directory changes while non-core files (DLL/PAK) are being copied.
@@ -1072,6 +1119,25 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
         fault: PortableCopyFault,
         mid_copy_hook: Option<&MidCopyHook<'_>>,
+    ) -> Result<CodexPortableCloneReport, WorkbenchError> {
+        self.prepare_or_sync_codex_portable_with_hooks(
+            source_root,
+            dest_root,
+            probe,
+            fault,
+            mid_copy_hook,
+            false,
+        )
+    }
+
+    fn prepare_or_sync_codex_portable_with_hooks(
+        &self,
+        source_root: &Path,
+        dest_root: &Path,
+        probe: &dyn ProcessProbe,
+        fault: PortableCopyFault,
+        mid_copy_hook: Option<&MidCopyHook<'_>>,
+        allow_managed_upgrade: bool,
     ) -> Result<CodexPortableCloneReport, WorkbenchError> {
         let detected = self.path_guard.install_root(source_root)?;
         if detected.app != "codex" {
@@ -1142,6 +1208,8 @@ impl OperationCoordinator {
         }
 
         let canonical_dest = lock.install_root().to_path_buf();
+        let mut had_previous_install = false;
+        let mut previous_old_fingerprint: Option<String> = None;
         let dest_existed_empty = if canonical_dest.try_exists()? {
             if !canonical_dest.is_dir() {
                 return Err(WorkbenchError::new(
@@ -1150,12 +1218,39 @@ impl OperationCoordinator {
                 ));
             }
             if fs::read_dir(&canonical_dest)?.next().is_some() {
-                return Err(WorkbenchError::new(
-                    ErrorCode::PreconditionFailed,
-                    format!("目标便携目录非空，已拒绝覆盖: {}", canonical_dest.display()),
-                ));
+                if !allow_managed_upgrade {
+                    return Err(WorkbenchError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!("目标便携目录非空，已拒绝覆盖: {}", canonical_dest.display()),
+                    ));
+                }
+                let dest_key = normalize_registry_key(&canonical_dest.display().to_string());
+                let is_managed = self.list_managed_installations()?.iter().any(|r| {
+                    r.app_id.eq_ignore_ascii_case("codex")
+                        && normalize_registry_key(&r.install_root.display().to_string()) == dest_key
+                }) || self
+                    .load_registered_portable_installations_checked()?
+                    .iter()
+                    .any(|r| {
+                        r.app.eq_ignore_ascii_case("codex")
+                            && normalize_registry_key(&r.install_root) == dest_key
+                    });
+                if !is_managed {
+                    return Err(WorkbenchError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!(
+                            "目标便携目录非空且未登记为受管 Codex 副本，已拒绝覆盖: {}",
+                            canonical_dest.display()
+                        ),
+                    ));
+                }
+                had_previous_install = true;
+                previous_old_fingerprint =
+                    Some(installer::compute_dir_tree_fingerprint(&canonical_dest)?);
+                false
+            } else {
+                true
             }
-            true
         } else {
             false
         };
@@ -1167,6 +1262,12 @@ impl OperationCoordinator {
         let sig_verifier = self.signature_verifier_for("codex");
         let (validated_source, verified_store_blockmap) =
             self.validate_codex_source_with_signature(&detected.path, sig_verifier.as_ref())?;
+        if had_previous_install {
+            crate::store_upgrade::ensure_no_portable_downgrade(
+                &canonical_dest,
+                &validated_source.app_version,
+            )?;
+        }
         let canonical_source = &validated_source.canonical_source;
         let canonical_payload = &validated_source.payload_root;
         if canonical_dest.starts_with(canonical_source)
@@ -1230,12 +1331,13 @@ impl OperationCoordinator {
             old_backup_dir: tx_scoped_sibling_path(&canonical_dest, &tx_id, "old")
                 .display()
                 .to_string(),
-            had_previous_install: false,
-            previous_old_fingerprint: None,
+            had_previous_install,
+            previous_old_fingerprint,
             expected_new_fingerprint: None,
             record_persisted: false,
             audit_committed: false,
             preserved_user_files_dir: None,
+            verified_store_credential: None,
         };
         phase_guard.transition(OperationPhase::Committing)?;
         write_atomic_json(&marker_path, &journal, &tx_id)?;

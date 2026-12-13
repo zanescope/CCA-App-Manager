@@ -627,8 +627,23 @@ async function main() {
         ' id="new" aria-label="New Conversation"></button></div>' +
         '<div role="navigation"><div><button data-testid="settings-button" id="settings">Settings</button>' +
         '<button id="conversation">Settings</button></div></div>' +
+      '<section data-testid="settings-main-scroller"><span id="pin240">Pin Entire Project</span>' +
+      '<input data-testid="settings-search-input" id="field240" placeholder="Settings" value="Settings">' +
+      '<span data-testid="automation-name" id="user240">Pin Entire Project</span></section>' +
         '<div data-message-role="assistant" id="chat"><button data-testid="app-icon-new-conversation-button"' +
-        ' id="chat-label" aria-label="New Conversation">Settings</button></div></div></div></div></div>' +
+        ' id="chat-label" aria-label="New Conversation">Settings</button></div></div></div></div>' +
+        '<div role="dialog" id="dlg">' +
+        '<button id="dlg-ver">Version 2.39.0</button>' +
+        '<button id="dlg-files">3 files changed</button>' +
+        '<button id="dlg-dollar">Resets in $& min</button>' +
+    '<span id="dlg-progress" aria-label="Plan, 2 of 5 steps done">Show 3 more (10 remaining)</span>' +
+    '<span id="dlg-update">You have 3 conversations in progress. Updating will cancel them and you&apos;ll need to manually restart them.</span>' +
+    '<span id="dlg-resume">You have 2 conversations in progress. Updating will interrupt them, and they will automatically resume once the update completes.</span>' +
+    '<button id="dlg-branch">Push 2 commits to feature/$&</button>' +
+        '<section data-markdown-root id="dlg-md"><span id="dlg-md-txt">Version 2.39.0</span></section>' +
+        '<li class="conversation-row-sidebar" id="dlg-sidebar"><span id="dlg-sidebar-txt">3 files changed</span></li>' +
+        '<li role="treeitem" id="dlg-tree"><span id="dlg-tree-txt">Settings</span></li>' +
+        '</div></div>' +
         '<button data-testid="title-menu-bar-item" id="unscoped">Antigravity</button>';
       document.getElementById('projector').attachShadow({ mode: 'closed' }).innerHTML = '<slot></slot>';
     })()`);
@@ -640,19 +655,42 @@ async function main() {
     await appEval(appRuntime, appWorld);
     await waitForCondition(() => appEval(`(() => {
       const byId = id => document.getElementById(id);
-      return byId('brand').textContent === '反重力 App' && byId('moving').textContent === '视图' &&
-        byId('settings').textContent === '设置' && byId('new').getAttribute('aria-label') === '新建对话';
-    })()`), { label: "standalone App title menu and native buttons" });
+      return byId('pin240').textContent === '置顶整个项目' && byId('user240').textContent === 'Pin Entire Project' &&
+        byId('field240').placeholder === '设置' && byId('field240').value === 'Settings' &&
+        byId('brand').textContent === '反重力 App' && byId('moving').textContent === '视图' &&
+        byId('settings').textContent === '设置' && byId('new').getAttribute('aria-label') === '新建对话' &&
+        byId('dlg-ver').textContent === '版本 2.39.0' &&
+        byId('dlg-files').textContent === '已更改 3 个文件' &&
+        byId('dlg-progress').getAttribute('aria-label') === '计划，共 5 步，已完成 2 步' &&
+    byId('dlg-progress').textContent === '再显示 3 项（剩余 10 项）' &&
+    byId('dlg-update').textContent === '有 3 个对话正在进行。更新会取消这些对话，之后需要手动重新启动。' &&
+    byId('dlg-resume').textContent === '有 2 个对话正在进行。更新会暂时中断这些对话，完成后将自动恢复。' &&
+    byId('dlg-branch').textContent === '将 2 次提交推送到 feature/$&' &&
+    byId('dlg-dollar').textContent === '将在 $& min 后重置';
+    })()`), { label: "standalone App title menu, native buttons, and dialog dynamic patterns" });
     const protectedLabels = await appEval(`(() => {
       const byId = id => document.getElementById(id);
-      return ['projected', 'conversation', 'chat-label', 'unscoped'].map(id => byId(id).textContent)
+      return ['projected', 'conversation', 'chat-label', 'unscoped', 'dlg-md-txt', 'dlg-sidebar-txt', 'dlg-tree-txt']
+        .map(id => byId(id).textContent)
         .concat(byId('chat-label').getAttribute('aria-label'));
     })()`);
-    assert.deepEqual(protectedLabels, ["Settings", "Settings", "Settings", "Antigravity", "New Conversation"]);
+    assert.deepEqual(protectedLabels, [
+      "Settings",
+      "Settings",
+      "Settings",
+      "Antigravity",
+      "Version 2.39.0",
+      "3 files changed",
+      "Settings",
+      "New Conversation",
+    ]);
     await appEval("document.getElementById('chat').append(document.getElementById('moving'))");
     await waitForCondition(() => appEval("document.getElementById('moving').textContent === 'View'"),
       { label: "restore App chrome text moved into user content" });
-    console.log("PASS standalone App: pinned chrome translates, with content and closed slots protected");
+    await appEval("document.getElementById('dlg-md').append(document.getElementById('dlg-ver'))");
+    await waitForCondition(() => appEval("document.getElementById('dlg-ver').textContent === 'Version 2.39.0'"),
+      { label: "restore dynamic-pattern text moved into data-markdown-root" });
+    console.log("PASS standalone App: pinned chrome, dialog dynamic patterns, and new content boundaries verified");
 
     // A host can collapse the panel by clipping it while leaving the iframe alive.
     const visibilityPath = path.join(REPO_ROOT, "src-tauri/src/portal_package/antigravity-account-visibility.js");

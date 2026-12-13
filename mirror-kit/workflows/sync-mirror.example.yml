@@ -61,7 +61,7 @@ jobs:
           if [ -n "${{ github.event.inputs.filter_id }}" ]; then
             FILTER_ARGS="--filter ${{ github.event.inputs.filter_id }}"
           fi
-          node scripts/probe-upstream.mjs \
+          node --use-system-ca scripts/probe-upstream.mjs \
             --config upstream-sources.json \
             --state state/manifest-state.json \
             --out-dir staging/downloads \

@@ -127,6 +127,12 @@ fn plan_antigravity(
             sink,
         )?;
     }
+    // Native display fields are pinned to a known standalone build. Unknown
+    // versions still use the renderer-only, structurally verified fallback.
+    if spec.source_archive_sha256.is_some() && crate::is_standalone_app_archive(&parsed) {
+        crate::native_menu::patch_native_menu(&parsed, pack, &mut spec, sink)?;
+    }
+    let already_up_to_date = spec.is_empty();
     let pack_sha256 = pack
         .fingerprint_sha256()
         .map_err(|e| AntigravityError::InvalidPack(e.to_string()))?;
@@ -137,10 +143,36 @@ fn plan_antigravity(
         brand_title_mode,
         entry_count,
         skip_selector_count,
-        already_up_to_date: !changed,
+        already_up_to_date,
         pack_version: pack.pack_version.clone(),
         pack_sha256,
     })
+}
+
+impl AntigravityAsarPatchPlan {
+    pub fn preserve_active_portal(
+        &mut self,
+        live: &std::path::Path,
+        sink: &asar_core::ReplacementSink<'_>,
+    ) -> Result<()> {
+        let archive = asar_core::open_header(live)?;
+        for path in [self.preload_entry_path.as_str(), "dist/main.js"] {
+            if let Some(payload) = self.spec.replacements.get(path) {
+                let source = String::from_utf8(payload.read_bytes()?)
+                    .map_err(|_| AntigravityError::CorruptSentinelBlock(path.into()))?;
+                let updated = crate::portal_patch::preserve_portal(
+                    path,
+                    &source,
+                    &archive.read_entry_utf8(path)?,
+                )?;
+                if updated != source {
+                    self.spec
+                        .replace_output(path.to_owned(), updated.into_bytes(), sink)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct AnchoredPreload {
@@ -4618,6 +4650,375 @@ assert.equal(projBtn.getAttribute("title"), "设置", "unprotecting shadow ances
         assert!(
             out.status.success(),
             "r9 DOM runtime test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn dynamic_patterns_translate_templates_safely_and_respect_content_boundaries() {
+        let mut pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+        pack.dynamic_patterns.push(i18n_pack::DynamicPatternRule {
+            key: "test.dynamic.echo".into(),
+            pattern: r"^Search for (.+)$".into(),
+            replacement: "搜索 $1".into(),
+            scope: "ui".into(),
+        });
+        let (runtime_block, _, _) =
+            render_antigravity_i18n_runtime(&pack, BrandTitleMode::English).unwrap();
+
+        let harness = format!(
+            r#"
+const assert = require("node:assert/strict");
+class MockText {{
+  constructor(v) {{ this.nodeType = 3; this.nodeValue = v; this.parentNode = null; this.parentElement = null; }}
+  get isConnected() {{ return true; }}
+}}
+class MockEl {{
+  constructor(tag, attrs = {{}}) {{
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this.localName = tag.toLowerCase();
+    this.attrs = {{ ...attrs }};
+    this.childNodes = [];
+    this.parentNode = null;
+    this.parentElement = null;
+    this.adoptedStyleSheets = [];
+  }}
+  get isConnected() {{ return true; }}
+  appendChild(c) {{ c.parentNode = this; c.parentElement = this; this.childNodes.push(c); return c; }}
+  removeChild(c) {{
+    const idx = this.childNodes.indexOf(c);
+    if (idx !== -1) this.childNodes.splice(idx, 1);
+    c.parentNode = c.parentElement = null;
+  }}
+  getRootNode() {{
+    let node = this;
+    while (node.parentNode) node = node.parentNode;
+    return node;
+  }}
+  getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  hasAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k); }}
+  matches(sel) {{
+    return sel.split(",").map(s => s.trim()).filter(Boolean).some(part => {{
+      if (part === "[role='toolbar']") return this.attrs.role === "toolbar";
+      if (part === "[data-markdown-root]") return this.hasAttribute("data-markdown-root");
+      if (part === ".conversation-row-sidebar") return (this.attrs.class || "").split(/\s+/).includes("conversation-row-sidebar");
+      if (part === "[role='treeitem']") return this.attrs.role === "treeitem";
+      if (part === "[role='dialog']") return this.attrs.role === "dialog";
+      return false;
+    }});
+  }}
+  closest(sel) {{
+    let cur = this;
+    while (cur) {{ if (cur.nodeType === 1 && cur.matches(sel)) return cur; cur = cur.parentElement; }}
+    return null;
+  }}
+}}
+const root = new MockEl("html");
+const uiToolbar = root.appendChild(new MockEl("div", {{ role: "toolbar" }}));
+const btnVer = uiToolbar.appendChild(new MockEl("button"));
+const txtVer = btnVer.appendChild(new MockText("Version 2.39.0"));
+const btnFiles = uiToolbar.appendChild(new MockEl("button"));
+const txtFiles = btnFiles.appendChild(new MockText("3 files changed"));
+const btnDollar = uiToolbar.appendChild(new MockEl("button"));
+const txtDollar = btnDollar.appendChild(new MockText("Search for $& token"));
+
+// Even inside a verified UI scope, newly added user-content boundaries MUST block translation.
+const md = uiToolbar.appendChild(new MockEl("section", {{ "data-markdown-root": "" }}));
+const mdTxt = md.appendChild(new MockText("Version 2.39.0"));
+const sidebar = uiToolbar.appendChild(new MockEl("li", {{ class: "conversation-row-sidebar" }}));
+const sidebarTxt = sidebar.appendChild(new MockText("3 files changed"));
+const treeItem = uiToolbar.appendChild(new MockEl("li", {{ role: "treeitem" }}));
+const treeTxt = treeItem.appendChild(new MockText("Settings"));
+
+global.NodeFilter = {{ SHOW_ELEMENT: 1, SHOW_TEXT: 4 }};
+global.Element = MockEl;
+global.MutationObserver = class {{ constructor() {{}} observe() {{}} disconnect() {{}} }};
+global.ResizeObserver = class {{ observe() {{}} disconnect() {{}} }};
+global.window = {{
+  addEventListener() {{}},
+  setTimeout: () => 1,
+  clearTimeout() {{}},
+  setInterval: () => 1,
+  clearInterval() {{}},
+}};
+global.document = {{
+  readyState: "complete",
+  title: "Antigravity",
+  documentElement: root,
+  adoptedStyleSheets: [],
+  addEventListener() {{}},
+  defaultView: {{
+    crypto: globalThis.crypto,
+    CSS: {{ registerProperty() {{}} }},
+    CSSStyleSheet: class {{ replaceSync() {{}} }},
+    getComputedStyle: () => ({{ width: "1px" }}),
+  }},
+  createElement(name) {{
+    const probe = new MockEl(name);
+    probe.getClientRects = () => [{{}}];
+    probe.style = {{ setProperty() {{}} }};
+    return probe;
+  }},
+  createTreeWalker(start, what) {{
+    const flat = [];
+    (function walk(n) {{
+      if (n.nodeType === 1) {{
+        if (what & 1) flat.push(n);
+        for (const c of n.childNodes || []) walk(c);
+      }} else if (n.nodeType === 3 && (what & 4)) {{
+        flat.push(n);
+      }}
+    }})(start);
+    let idx = 0;
+    return {{ nextNode: () => (idx < flat.length ? flat[idx++] : null) }};
+  }},
+}};
+MockEl.prototype.ownerDocument = global.document;
+
+{runtime_block}
+
+assert.equal(txtVer.nodeValue, "版本 2.39.0", "built-in dynamic pattern must translate version string");
+assert.equal(txtFiles.nodeValue, "已更改 3 个文件", "built-in dynamic pattern must translate plural file count");
+assert.equal(txtDollar.nodeValue, "搜索 $& token", "literal $& inside captured text must never expand");
+assert.equal(mdTxt.nodeValue, "Version 2.39.0", "data-markdown-root must stay protected");
+assert.equal(sidebarTxt.nodeValue, "3 files changed", "conversation-row-sidebar must stay protected");
+assert.equal(treeTxt.nodeValue, "Settings", "role=treeitem must stay protected");
+"#
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cca-ag-dynamic-patterns-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script_path = tmp.join("run_dynamic_patterns_test.cjs");
+        std::fs::write(&script_path, harness).unwrap();
+        let out = std::process::Command::new("node")
+            .arg(&script_path)
+            .output()
+            .expect("node must be available");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            out.status.success(),
+            "dynamic patterns DOM test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn standalone_app_chrome_and_base_ui_portals_translate_while_protecting_user_content() {
+        let pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+        let (runtime_block, _, _) = crate::runtime::render_antigravity_i18n_runtime_for_shell(
+            &pack,
+            BrandTitleMode::English,
+            true,
+        )
+        .unwrap();
+
+        let harness = format!(
+            r##"
+const assert = require("node:assert/strict");
+class MockText {{
+  constructor(v) {{ this.nodeType = 3; this.nodeValue = v; this.parentNode = null; this.parentElement = null; this.isConnected = true; }}
+  getRootNode() {{ let n = this; while (n.parentNode) n = n.parentNode; return n; }}
+}}
+class MockEl {{
+  constructor(tag, attrs = {{}}) {{
+    this.nodeType = 1;
+    this.localName = tag.toLowerCase();
+    this.tagName = tag.toUpperCase();
+    this.attrs = {{ ...attrs }};
+    this.childNodes = [];
+    this.parentNode = null;
+    this.parentElement = null;
+    this.isConnected = true;
+    this.isContentEditable = attrs.contenteditable === "true" || attrs.contenteditable === "";
+  }}
+  appendChild(c) {{ c.parentNode = this; c.parentElement = this; this.childNodes.push(c); return c; }}
+  removeChild(c) {{ const i = this.childNodes.indexOf(c); if (i >= 0) this.childNodes.splice(i, 1); c.parentNode = c.parentElement = null; }}
+  getRootNode() {{ let n = this; while (n.parentNode) n = n.parentNode; return n; }}
+  getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  hasAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k); }}
+  matchesSingle(tok) {{
+    if (tok === "body.theme-standalone") return this.localName === "body" && (this.attrs.class || "").split(/\s+/).includes("theme-standalone");
+    if (tok === "#root") return this.attrs.id === "root";
+    if (tok === ".agy-shell") return (this.attrs.class || "").split(/\s+/).includes("agy-shell");
+    if (tok === "[data-base-ui-portal]") return this.hasAttribute("data-base-ui-portal");
+    if (tok === "[data-project-name]") return this.hasAttribute("data-project-name");
+    const attrEq = /^\[([a-zA-Z0-9_-]+)='([^']+)'\]$/.exec(tok);
+    if (attrEq) return this.attrs[attrEq[1]] === attrEq[2];
+    return false;
+  }}
+  matches(sel) {{
+    return sel.split(",").map(s => s.trim()).filter(Boolean).some(part => {{
+      if (part === "body.theme-standalone > #root .agy-shell") {{
+        return this.matchesSingle(".agy-shell")
+          && this.closest("#root")?.parentElement?.matchesSingle("body.theme-standalone");
+      }}
+      if (part === "body.theme-standalone [data-base-ui-portal]") {{
+        return this.matchesSingle("[data-base-ui-portal]")
+          && Boolean(this.closest("body.theme-standalone"));
+      }}
+      return this.matchesSingle(part);
+    }});
+  }}
+  closest(sel) {{
+    let cur = this;
+    while (cur) {{ if (cur.nodeType === 1 && cur.matches(sel)) return cur; cur = cur.parentElement; }}
+    return null;
+  }}
+}}
+
+const html = new MockEl("html");
+const body = html.appendChild(new MockEl("body", {{ class: "theme-standalone" }}));
+const appRoot = body.appendChild(new MockEl("div", {{ id: "root" }}));
+const shell = appRoot.appendChild(new MockEl("div", {{ class: "agy-shell" }}));
+
+const mkText = (parent, tag, attrs, text) => parent.appendChild(new MockEl(tag, attrs)).appendChild(new MockText(text));
+
+// Chrome inside .agy-shell
+const tNewConv = mkText(shell, "span", {{}}, "New Conversation");
+const tAutomations = mkText(shell, "span", {{}}, "Automations");
+const tPlugins = mkText(shell, "span", {{}}, "Plugins");
+const tProjects = mkText(shell, "span", {{}}, "Projects");
+const tConvs = mkText(shell, "span", {{}}, "Conversations");
+const tGreeting = mkText(shell, "h1", {{}}, "Hey AI, what should we build today?");
+const tThisComp = mkText(shell, "span", {{}}, "This Computer");
+const tLocalChk = mkText(shell, "span", {{}}, "Local Checkout");
+const tCfgBranch = mkText(shell, "span", {{}}, "Configure Branches");
+const tPlaceholder = mkText(shell, "p", {{ "data-lexical-placeholder": "true" }}, "Ask anything, @ to mention, / for actions");
+const tAuto = mkText(shell, "span", {{}}, "Auto");
+const tExtraHigh = mkText(shell, "span", {{}}, "Extra High");
+const tFilesChanged = mkText(shell, "span", {{}}, "26 files changed");
+const tReview = mkText(shell, "span", {{}}, "Review");
+const tFileErr = mkText(shell, "p", {{}}, "Failed to read file content");
+const tFileLimit = mkText(shell, "p", {{}}, "File exceeds the 20MB display limit (22MB), so it can't be opened or downloaded here.");
+const tExplorer = mkText(shell, "span", {{}}, "Show in File Explorer");
+
+// Base UI portal mounted directly on body.theme-standalone
+const portal = body.appendChild(new MockEl("div", {{ "data-base-ui-portal": "" }}));
+const menu = portal.appendChild(new MockEl("div", {{ "data-testid": "customize-sidebar-menu" }}));
+const tGroupBy = mkText(menu, "span", {{}}, "Group By");
+const tSortBy = mkText(menu, "span", {{}}, "Sort By");
+const tManual = mkText(menu, "span", {{}}, "Manual Order");
+const tArchived = mkText(menu, "span", {{}}, "Archived Only");
+const tAdvanced = mkText(menu, "span", {{}}, "Advanced");
+const tFilters = mkText(menu, "span", {{}}, "Filters");
+const tAutoPin = mkText(menu, "span", {{}}, "Auto Pin");
+const tMarkRead = mkText(menu, "span", {{}}, "Mark All as Read");
+
+// Protected user content zones MUST remain untouched!
+const pConvoRow = mkText(shell.appendChild(new MockEl("div", {{ "data-testid": "conversation-row-sidebar" }})), "span", {{}}, "Settings");
+const pProjItem = mkText(portal.appendChild(new MockEl("div", {{ "data-project-name": "Plugins" }})), "span", {{}}, "Plugins");
+const pUserMsg = mkText(shell.appendChild(new MockEl("div", {{ "data-testid": "user-message-content" }})), "p", {{}}, "New Conversation");
+const pAgentMsg = mkText(shell.appendChild(new MockEl("div", {{ "data-testid": "agent-message-bubble" }})), "p", {{}}, "Review");
+const pBreadcrumb = mkText(shell.appendChild(new MockEl("span", {{ "data-testid": "breadcrumb-segment" }})), "span", {{}}, "Projects");
+const pEditable = mkText(shell.appendChild(new MockEl("div", {{ contenteditable: "true" }})), "p", {{}}, "Auto");
+
+global.NodeFilter = {{ SHOW_ELEMENT: 1, SHOW_TEXT: 4 }};
+global.Element = MockEl;
+global.MutationObserver = class {{ constructor() {{}} observe() {{}} disconnect() {{}} }};
+global.ResizeObserver = class {{ observe() {{}} disconnect() {{}} }};
+global.window = {{ addEventListener() {{}}, setTimeout: () => 1, clearTimeout() {{}}, setInterval: () => 1, clearInterval() {{}} }};
+global.document = {{
+  readyState: "complete",
+  title: "Antigravity",
+  body,
+  documentElement: html,
+  adoptedStyleSheets: [],
+  addEventListener() {{}},
+  defaultView: {{
+    crypto: globalThis.crypto,
+    CSS: {{ registerProperty() {{}} }},
+    CSSStyleSheet: class {{ replaceSync() {{}} }},
+    getComputedStyle: () => ({{ width: "1px" }}),
+  }},
+  createElement(name) {{
+    const probe = new MockEl(name);
+    probe.getClientRects = () => [{{}}];
+    probe.style = {{ setProperty() {{}} }};
+    return probe;
+  }},
+  createTreeWalker(start, what) {{
+    const flat = [];
+    (function walk(n) {{
+      if (n.nodeType === 1) {{
+        if (what & 1) flat.push(n);
+        for (const c of n.childNodes || []) walk(c);
+      }} else if (n.nodeType === 3 && (what & 4)) {{
+        flat.push(n);
+      }}
+    }})(start);
+    let idx = 0;
+    return {{ nextNode: () => (idx < flat.length ? flat[idx++] : null) }};
+  }},
+}};
+MockEl.prototype.ownerDocument = global.document;
+
+{runtime_block}
+
+assert.equal(tNewConv.nodeValue, "新建对话");
+assert.equal(tAutomations.nodeValue, "自动化");
+assert.equal(tPlugins.nodeValue, "插件");
+assert.equal(tProjects.nodeValue, "项目列表");
+assert.equal(tConvs.nodeValue, "对话列表");
+assert.equal(tGreeting.nodeValue, "你好，AI，今天想构建什么？");
+assert.equal(tThisComp.nodeValue, "此电脑");
+assert.equal(tLocalChk.nodeValue, "本地检出");
+assert.equal(tCfgBranch.nodeValue, "配置分支");
+assert.equal(tPlaceholder.nodeValue, "输入任何问题，输入 @ 提及，输入 / 执行操作");
+assert.equal(tAuto.nodeValue, "自动");
+assert.equal(tExtraHigh.nodeValue, "超高");
+assert.equal(tFilesChanged.nodeValue, "已更改 26 个文件");
+assert.equal(tReview.nodeValue, "审查");
+assert.equal(tFileErr.nodeValue, "读取文件内容失败");
+assert.equal(tFileLimit.nodeValue, "文件超过 20MB 显示上限（当前 22MB），无法在此打开或下载。");
+assert.equal(tExplorer.nodeValue, "在文件资源管理器中显示");
+
+assert.equal(tGroupBy.nodeValue, "分组依据");
+assert.equal(tSortBy.nodeValue, "排序方式");
+assert.equal(tManual.nodeValue, "手动排序");
+assert.equal(tArchived.nodeValue, "仅已归档");
+assert.equal(tAdvanced.nodeValue, "高级");
+assert.equal(tFilters.nodeValue, "筛选条件");
+assert.equal(tAutoPin.nodeValue, "自动置顶");
+assert.equal(tMarkRead.nodeValue, "全部标为已读");
+
+assert.equal(pConvoRow.nodeValue, "Settings", "sidebar conversation row title must stay protected");
+assert.equal(pProjItem.nodeValue, "Plugins", "project dropdown item name must stay protected");
+assert.equal(pUserMsg.nodeValue, "New Conversation", "user message must stay protected");
+assert.equal(pAgentMsg.nodeValue, "Review", "agent message bubble must stay protected");
+assert.equal(pBreadcrumb.nodeValue, "Projects", "breadcrumb segment must stay protected");
+assert.equal(pEditable.nodeValue, "Auto", "contenteditable input must stay protected");
+"##
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cca-ag-standalone-dom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script_path = tmp.join("run_standalone_dom_test.cjs");
+        std::fs::write(&script_path, harness).unwrap();
+        let out = std::process::Command::new("node")
+            .arg(&script_path)
+            .output()
+            .expect("node must be available");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            out.status.success(),
+            "standalone DOM test failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

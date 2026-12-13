@@ -1,5 +1,27 @@
 import { useEffect, useRef, useState } from "react";
-import { getOperationSnapshot, listenOperationProgress, type ActiveOperationSnapshot } from "../shared/ipc";
+import {
+  getOperationSnapshot,
+  listenOperationProgress,
+  type ActiveOperationSnapshot,
+  type OperationProgress,
+} from "../shared/ipc";
+
+function sameProgress(
+  a: OperationProgress | undefined,
+  b: OperationProgress | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.operationId === b.operationId &&
+    a.operationKind === b.operationKind &&
+    a.phase === b.phase &&
+    a.cancellable === b.cancellable &&
+    a.completedBytes === b.completedBytes &&
+    a.totalBytes === b.totalBytes &&
+    a.revision === b.revision
+  );
+}
 
 function sameSnapshot(a: ActiveOperationSnapshot | null, b: ActiveOperationSnapshot | null): boolean {
   if (a === b) return true;
@@ -12,19 +34,11 @@ function sameSnapshot(a: ActiveOperationSnapshot | null, b: ActiveOperationSnaps
   ) {
     return false;
   }
-  const pa = a.progress;
-  const pb = b.progress;
-  if (pa === pb) return true;
-  if (!pa || !pb) return false;
-  return (
-    pa.operationId === pb.operationId &&
-    pa.operationKind === pb.operationKind &&
-    pa.phase === pb.phase &&
-    pa.cancellable === pb.cancellable &&
-    pa.completedBytes === pb.completedBytes &&
-    pa.totalBytes === pb.totalBytes &&
-    pa.revision === pb.revision
-  );
+  if (!sameProgress(a.progress, b.progress)) return false;
+  const oa = a.operations ?? [];
+  const ob = b.operations ?? [];
+  if (oa.length !== ob.length) return false;
+  return oa.every((item, idx) => sameProgress(item, ob[idx]));
 }
 
 // Subscribe before querying so a completion during attachment cannot leave a stale banner.

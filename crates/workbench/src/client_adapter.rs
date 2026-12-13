@@ -48,7 +48,7 @@ static CLIENTS: [ClientAdapter; 3] = [
     ClientAdapter {
         kind: TargetApp::Antigravity,
         process_names: &["Antigravity.exe", "Antigravity"],
-        pinned_verifier: None,
+        pinned_verifier: Some(PlatformSignatureVerifier::for_google_antigravity),
         alternate_gui: None,
         bundle_sync: MacosBundleSyncMode::PlistOnly,
         #[cfg(windows)]

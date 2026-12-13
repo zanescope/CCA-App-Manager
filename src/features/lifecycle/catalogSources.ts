@@ -1,4 +1,4 @@
-import type { AllAppsScanReport, BuildFlavor } from "../../shared/ipc";
+import type { AllAppsScanReport, BuildFlavor, FetchedCatalogManifest } from "../../shared/ipc";
 
 export const DEFAULT_GITHUB_CATALOG_URL =
   "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json";
@@ -12,11 +12,6 @@ export const BUILTIN_GITHUB_MIRROR_PROXIES: ReadonlyArray<{
     id: "github-mirror-gh-proxy",
     label: "国内镜像 · gh-proxy.com",
     mirrorPrefix: "https://gh-proxy.com/",
-  },
-  {
-    id: "github-mirror-ghfast",
-    label: "国内镜像 · ghfast.top",
-    mirrorPrefix: "https://ghfast.top/",
   },
 ];
 
@@ -40,6 +35,7 @@ export interface DownloadSourceProfile {
 
 const CUSTOM_SOURCES_STORAGE_KEY = "cca.ui.catalogSources.v1";
 const SELECTED_SOURCE_STORAGE_KEY = "cca.ui.selectedCatalogSource.v1";
+export const LAST_FETCHED_CATALOG_STORAGE_KEY = "cca.ui.lastFetchedCatalog.v1";
 const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 const GITHUB_HOSTS = new Set([
   "github.com",
@@ -215,6 +211,64 @@ export function saveSelectedDownloadSourceId(id: string): void {
     }
   } catch {
     // Ignore restricted storage environments.
+  }
+}
+
+export function catalogSourceKey(source: DownloadSourceProfile): string {
+  return JSON.stringify([source.id, source.manifestUrl, source.mirrorPrefix ?? "", source.expectedManifestSha256?.toLowerCase() ?? ""]);
+}
+
+export function loadCachedCatalogManifest(expectedSourceId?: string | null, source?: DownloadSourceProfile): {
+  sourceId: string;
+  manifest: FetchedCatalogManifest;
+} | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(LAST_FETCHED_CATALOG_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { sourceId?: unknown; manifest?: unknown; sourceKey?: unknown };
+    if (!parsed || typeof parsed !== "object" || typeof parsed.sourceId !== "string" || !parsed.sourceId.trim()) {
+      return null;
+    }
+    if (expectedSourceId && parsed.sourceId !== expectedSourceId) {
+      return null;
+    }
+    const manifest = parsed.manifest as Partial<FetchedCatalogManifest> | null | undefined;
+    if (
+      !manifest ||
+      typeof manifest !== "object" ||
+      typeof manifest.manifestSource !== "string" ||
+      typeof manifest.manifestSha256 !== "string" ||
+      typeof manifest.rawCatalog !== "string" ||
+      !Array.isArray(manifest.apps)
+    ) {
+      return null;
+    }
+    if (source) {
+      // Migrate only the original, fixed built-in URL. Never inherit a custom source's pin.
+      if (parsed.sourceKey ? parsed.sourceKey !== catalogSourceKey(source)
+        : source.kind !== "builtin" || source.manifestUrl !== manifest.manifestSource) return null;
+      if (source.expectedManifestSha256 && manifest.manifestSha256.toLowerCase() !== source.expectedManifestSha256.toLowerCase()) return null;
+    }
+    return {
+      sourceId: parsed.sourceId,
+      manifest: manifest as FetchedCatalogManifest,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedCatalogManifest(sourceId: string, manifest: FetchedCatalogManifest, source?: DownloadSourceProfile): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(
+        LAST_FETCHED_CATALOG_STORAGE_KEY,
+        JSON.stringify({ sourceId, manifest, sourceKey: source && catalogSourceKey(source) }),
+      );
+    }
+  } catch {
+    // Ignore restricted storage environments or quota limits.
   }
 }
 

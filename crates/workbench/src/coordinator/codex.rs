@@ -87,6 +87,13 @@ impl OperationCoordinator {
         let base = tx_engine::checked_path(self.shared_state.base_dir())?;
         Ok(base.join("codex-locale").join(format!("{cfg_id}.json")))
     }
+    /// Per-installation immutable first-write backup for localized Codex bundled plugin manifests
+    /// (`<shared_state>/codex-plugins/<root_id>.json`).
+    pub fn codex_plugin_backup_path(&self, root_id: &str) -> Result<PathBuf, WorkbenchError> {
+        tx_engine::validate_id(root_id)?;
+        let base = tx_engine::checked_path(self.shared_state.base_dir())?;
+        Ok(base.join("codex-plugins").join(format!("{root_id}.json")))
+    }
     pub(super) fn authorize_codex_external_files(
         &self,
         lock: &mut TargetLockGuard,
@@ -95,6 +102,8 @@ impl OperationCoordinator {
         if app != "codex" {
             return Ok(None);
         }
+        let plugin_backup_path = self.codex_plugin_backup_path(lock.root_id())?;
+        lock.allow_external_file(&plugin_backup_path)?;
         let Some(raw_cfg) = self.codex_config_path.as_ref() else {
             return Ok(None);
         };
@@ -507,21 +516,30 @@ impl OperationCoordinator {
         let external_codex_files = session.locks.codex_external_files.clone();
 
         // Load verified i18n pack (explicit override, managed hot-update override, or builtin).
-        let effective_pack_dir =
-            self.resolve_effective_pack_dir(options.override_pack_dir.as_deref());
-        let (pack, pack_source_kind) = resolve_pack(
-            effective_pack_dir.as_deref(),
+        let (pack, pack_source_kind) = self.resolve_localization_pack(
+            options.override_pack_dir.as_deref(),
             session.adapter.kind,
             options.locale,
         )?;
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
-        let plan = plan_codex_asar_file(
-            &target.primary_asar,
+        let input = TranslationInput::new(lock, "codex", "primary_asar", &target.primary_asar)?;
+        let mut plan = plan_codex_asar_file(
+            &input.path,
             &pack,
             &asar_core::spooled_replacements(scratch.path()),
         )?;
+
+        input.bind(&target.primary_asar, &mut plan.spec)?;
+        if plan.spec.is_empty() && input.path != target.primary_asar {
+            if plan.i18n_gate.status == adapter_codex::I18nGateStatus::Patched {
+                plan.i18n_gate.status = adapter_codex::I18nGateStatus::AlreadyEnabled;
+                plan.i18n_gate.changed_count = 0;
+            }
+            plan.menu_stats.already_localized_count += plan.menu_stats.replaced_count;
+            plan.menu_stats.replaced_count = 0;
+        }
 
         // Plan semantic `toml_edit` `config.toml` update + immutable `LocaleFieldPatch` baseline,
         // binding exact pre-plan SHA-256 hashes to defeat any TOCTOU concurrent config edit!
@@ -613,15 +631,103 @@ impl OperationCoordinator {
             )
         };
 
-        let note = format!(
-            "Codex 汉化（词库 {} / {}，enable_i18n={:?}，菜单替换 {} 处，跳过结构陷阱 {} 处）；{}",
-            plan.pack_version,
-            pack_source_kind,
-            plan.i18n_gate.status,
-            plan.menu_stats.replaced_count,
-            plan.menu_stats.skipped_trap_count,
-            locale_detail
-        );
+        let mut plugin_patched_count = 0usize;
+        if let Some(payload_root) = target.primary_asar.parent().and_then(Path::parent) {
+            let plugin_plans = plan_codex_bundled_plugins(payload_root, &pack.plugin_metadata);
+            if !plugin_plans.is_empty() {
+                let plugin_backup_path = self.codex_plugin_backup_path(lock.root_id())?;
+                let (mut backup_record, current_backup_sha) = if plugin_backup_path.is_file() {
+                    let raw = fs::read(&plugin_backup_path)?;
+                    let sha = sha256_hex(&raw);
+                    let parsed: BundledPluginBackupRecord =
+                        serde_json::from_slice(&raw).map_err(|e| {
+                            WorkbenchError::new(
+                                ErrorCode::ManualReviewRequired,
+                                format!("解析既有 Codex 内置插件备份记录失败: {e}"),
+                            )
+                        })?;
+                    (parsed, Some(sha))
+                } else {
+                    (BundledPluginBackupRecord::default(), None)
+                };
+
+                if backup_record
+                    .primary_original_sha256
+                    .as_ref()
+                    .is_some_and(|sha| sha != &input.original_sha)
+                    || (backup_record.primary_original_sha256.is_none()
+                        && input.path == target.primary_asar)
+                {
+                    backup_record.entries.clear();
+                }
+                backup_record.primary_original_sha256 = Some(input.original_sha.clone());
+                for (idx, item) in plugin_plans.into_iter().enumerate() {
+                    if let Some(existing) = backup_record.entries.get(&item.rel_path) {
+                        if sha256_hex(existing.original_text.as_bytes()) != existing.original_sha256
+                            || (existing.last_patched_sha256 != item.current_sha256
+                                && existing.original_sha256 != item.current_sha256)
+                        {
+                            return Err(WorkbenchError::new(
+                                ErrorCode::ManualReviewRequired,
+                                format!("插件清单已被外部修改，已保留当前内容：{}", item.rel_path),
+                            ));
+                        }
+                    }
+                    self.path_guard.validate_allowed(&item.target_path)?;
+                    let role = format!("codex_plugin_{idx}");
+                    extra_expected_before.insert(role.clone(), Some(item.current_sha256.clone()));
+                    extra_writes.push(StagedFileWrite {
+                        role,
+                        target_path: item.target_path,
+                        payload: Some(item.patched_bytes.into()),
+                    });
+                    if let Some(existing) = backup_record.entries.get_mut(&item.rel_path) {
+                        existing.last_patched_sha256 = item.patched_sha256;
+                    } else {
+                        backup_record.entries.insert(
+                            item.rel_path,
+                            BundledPluginBackupEntry {
+                                original_text: item.original_text,
+                                original_sha256: item.current_sha256,
+                                last_patched_sha256: item.patched_sha256,
+                            },
+                        );
+                    }
+                    plugin_patched_count += 1;
+                }
+
+                let backup_bytes = serde_json::to_vec_pretty(&backup_record)?;
+                extra_expected_before.insert("codex_plugin_backup".into(), current_backup_sha);
+                extra_writes.push(StagedFileWrite {
+                    role: "codex_plugin_backup".into(),
+                    target_path: plugin_backup_path,
+                    payload: Some(backup_bytes.into()),
+                });
+            }
+        }
+
+        let note = if plugin_patched_count > 0 {
+            format!(
+                "Codex 汉化（词库 {} / {}，enable_i18n={:?}，菜单替换 {} 处，内置插件 {} 处，跳过结构陷阱 {} 处）；{}",
+                plan.pack_version,
+                pack_source_kind,
+                plan.i18n_gate.status,
+                plan.menu_stats.replaced_count,
+                plugin_patched_count,
+                plan.menu_stats.skipped_trap_count,
+                locale_detail
+            )
+        } else {
+            format!(
+                "Codex 汉化（词库 {} / {}，enable_i18n={:?}，菜单替换 {} 处，跳过结构陷阱 {} 处）；{}",
+                plan.pack_version,
+                pack_source_kind,
+                plan.i18n_gate.status,
+                plan.menu_stats.replaced_count,
+                plan.menu_stats.skipped_trap_count,
+                locale_detail
+            )
+        };
 
         // True idempotent zero-rewrite fast path: when ASAR already matches target patch AND
         // config.toml needs zero writes AND baseline is already verified `PatchedByCca` with intact
@@ -845,6 +951,79 @@ impl OperationCoordinator {
                 "未配置 config.toml 路径，仅还原版本绑定二进制文件".into(),
             )
         };
+
+        let plugin_backup_path = self.codex_plugin_backup_path(lock.root_id())?;
+        if plugin_backup_path.is_file() {
+            let raw_backup = fs::read(&plugin_backup_path)?;
+            let backup_sha = sha256_hex(&raw_backup);
+            let backup_record: BundledPluginBackupRecord = serde_json::from_slice(&raw_backup)
+                .map_err(|e| {
+                    WorkbenchError::new(
+                        ErrorCode::ManualReviewRequired,
+                        format!("解析既有 Codex 内置插件备份记录失败: {e}"),
+                    )
+                })?;
+            let active = load_active_backup(&lock.backups_dir())?;
+            let same_build = active
+                .as_ref()
+                .filter(|backup| {
+                    !backup.archived && backup.app == "codex" && backup.root_id == lock.root_id()
+                })
+                .and_then(|backup| backup.files.iter().find(|f| f.role == "primary_asar"))
+                .is_some_and(|file| {
+                    backup_record
+                        .primary_original_sha256
+                        .as_ref()
+                        .is_none_or(|sha| sha == &file.original_sha256)
+                });
+            if let Some(payload_root) = target
+                .primary_asar
+                .parent()
+                .and_then(Path::parent)
+                .filter(|_| same_build)
+            {
+                for (idx, (rel_path, entry)) in backup_record.entries.iter().enumerate() {
+                    if rel_path.contains("..")
+                        || rel_path.starts_with('/')
+                        || rel_path.contains('\\')
+                    {
+                        continue;
+                    }
+                    let file_path = payload_root.join(rel_path);
+                    if !file_path.is_file()
+                        || fs_guard::is_symlink_or_reparse(&file_path).unwrap_or(true)
+                        || self.path_guard.validate_allowed(&file_path).is_err()
+                    {
+                        continue;
+                    }
+                    let Ok(cur_bytes) = fs::read(&file_path) else {
+                        continue;
+                    };
+                    let cur_sha = sha256_hex(&cur_bytes);
+                    if sha256_hex(entry.original_text.as_bytes()) != entry.original_sha256 {
+                        return Err(WorkbenchError::new(
+                            ErrorCode::IntegrityMismatch,
+                            "插件原始备份摘要不一致，已中止还原。",
+                        ));
+                    }
+                    if cur_sha == entry.last_patched_sha256 && cur_sha != entry.original_sha256 {
+                        let role = format!("codex_plugin_restore_{idx}");
+                        extra_expected_before.insert(role.clone(), Some(cur_sha));
+                        extra_writes.push(StagedFileWrite {
+                            role,
+                            target_path: file_path,
+                            payload: Some(entry.original_text.as_bytes().to_vec().into()),
+                        });
+                    }
+                }
+            }
+            extra_expected_before.insert("codex_plugin_backup".into(), Some(backup_sha));
+            extra_writes.push(StagedFileWrite {
+                role: "codex_plugin_backup".into(),
+                target_path: plugin_backup_path,
+                payload: None,
+            });
+        }
 
         let _shared_claim = self.claim_for_writes(&session, &extra_writes)?;
 

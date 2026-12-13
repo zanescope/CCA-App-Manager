@@ -12,6 +12,7 @@ pub mod coordinator;
 pub mod deep_clean;
 pub mod diagnostics;
 mod download;
+mod installer_trust;
 pub mod error;
 pub mod operation_guard;
 pub mod pack_updates;
@@ -23,6 +24,7 @@ pub mod queries;
 pub mod redaction;
 pub mod scan;
 pub mod signature_registry;
+pub mod store_upgrade;
 pub mod verification;
 
 pub use adapter_antigravity::{
@@ -55,11 +57,11 @@ pub use connections::{
     Selection as ConnectionSelection, Slot as ConnectionSlot, SwitchPreview,
 };
 pub use coordinator::{
-    default_claude_portable_dir, AntigravityAppPluginInstallResult, AntigravityPortalApplyResult,
-    AntigravityPortalRemoveResult, AntigravityPortalRouteState, ClaudePortableCloneReport,
-    ClaudePortalApplyResult, ClaudePortalRemoveResult, ClaudeStatusLineApplyResult,
-    ClaudeStatusLineRemoveResult, CodexAccountSidebarAction, CodexAccountSidebarPreview,
-    CodexNativeMcpInstallReport,
+    default_claude_portable_dir, AcceptUnverifiedVersionReport, AntigravityAppPluginInstallResult,
+    AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AntigravityPortalRouteState,
+    ClaudePortableCloneReport, ClaudePortalApplyResult, ClaudePortalRemoveResult,
+    ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, CodexAccountSidebarAction,
+    CodexAccountSidebarPreview, CodexNativeMcpInstallReport, LaunchDesktopAppReport,
 };
 pub use deep_clean::{
     DeepCleanCategory, DeepCleanExecutionReport, DeepCleanFailure, DeepCleanItemKind,
@@ -71,8 +73,8 @@ pub use diagnostics::{
 pub use download::{
     allowed_installer_extension_for_platform, validate_app_id_for_launch,
     validate_verified_download_file, validate_verified_installer_for_execution,
-    CatalogArtifactSummary, CatalogDownloadResult, CatalogSourceInfo, FetchedCatalogManifest,
-    VerifiedInstallerFile, VerifiedInstallerLaunchResult,
+    CachedCatalogArtifact, CatalogArtifactSummary, CatalogDownloadResult, CatalogSourceInfo,
+    FetchedCatalogManifest, VerifiedInstallerFile, VerifiedInstallerLaunchResult,
 };
 pub use electron_state::{
     ConservativeDefaultSignatureVerifier, InstallTargetFiles, OfficialPublisherPin,
@@ -93,6 +95,10 @@ pub use pack_updates::{ClearOverridePacksReport, RemotePackSyncReport};
 pub use privacy_mode::PrivacyMode;
 pub use probe_cooldown::PortalProbeCooldown;
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
+pub use store_upgrade::{
+    CodexStorePackageVersions, CodexStoreUpgradeMethod, CodexStoreUpgradeOptions,
+    CodexStoreUpgradeResult, DEFAULT_CODEX_STORE_PRODUCT_ID,
+};
 pub use tx_engine::{
     file_sha256_hex, next_tx_id, sha256_hex, AuditRecord, CrashPoint, RecoveryOutcome,
     SharedStateRoot, TxJournal,

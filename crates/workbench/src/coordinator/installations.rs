@@ -3,6 +3,16 @@
 use super::antigravity::ReadOnlyExeFallbackVerifier;
 use super::*;
 
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptUnverifiedVersionReport {
+    pub app: String,
+    pub app_version: String,
+    pub backup_id: String,
+    pub baseline_provenance: BaselineProvenance,
+    pub file_count: usize,
+}
+
 impl OperationCoordinator {
     /// Re-read & finalize any terminal WAL journals (`Committed` / `RolledBack` with pending
     /// audit, temp cleanup, or backup state sync) under `OperationPhase::Finishing` quit
@@ -74,8 +84,22 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<BackupSetManifest, WorkbenchError> {
+        let pure_target;
+        let effective_target = if target.app == "antigravity" {
+            pure_target = InstallTargetFiles {
+                app: target.app.clone(),
+                install_root: target.install_root.clone(),
+                primary_asar: target.primary_asar.clone(),
+                secondary_asar: None,
+                exe_path: None,
+                explicit_app_version: target.explicit_app_version.clone(),
+            };
+            &pure_target
+        } else {
+            target
+        };
         let session = self.begin_mutation(
-            target,
+            effective_target,
             InstallMutation::AcceptBaseline,
             backup_id,
             [],
@@ -95,8 +119,69 @@ impl OperationCoordinator {
         )
         .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
         session.enter_finishing()?;
+        let manifest_path = lock
+            .backups_dir()
+            .join(&manifest.backup_id)
+            .join("backup-manifest.json");
+        let primary_sha = manifest
+            .files
+            .iter()
+            .find(|f| f.role == "primary_asar")
+            .map(|f| f.original_sha256.clone());
+        let rec = AuditRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            app: target.app.clone(),
+            action: "accept-local-baseline".to_string(),
+            root_id: Some(lock.root_id().into()),
+            tx_id: Some(manifest.backup_id.clone()),
+            target_path: target.primary_asar.display().to_string(),
+            before_sha256: primary_sha.clone(),
+            after_sha256: primary_sha,
+            backup_path: Some(manifest_path.display().to_string()),
+            files: manifest
+                .files
+                .iter()
+                .map(|f| AuditFileRecord {
+                    target_path: target
+                        .install_root
+                        .join(&f.relative_path)
+                        .display()
+                        .to_string(),
+                    before_sha256: Some(f.original_sha256.clone()),
+                    after_sha256: Some(f.original_sha256.clone()),
+                })
+                .collect(),
+            note: format!(
+                "用户显式接纳未验签新版本 {} 并建档为本机初始基线（备份集 {}，已封存旧基线，共 {} 个文件）",
+                manifest.app_version,
+                manifest.backup_id,
+                manifest.files.len()
+            ),
+        };
+        self.audit_store.try_push(rec)?;
         electron_state::collect_archived_backups(lock, &self.audit_store)?;
         Ok(manifest)
+    }
+
+    /// Resolve the authorized installation target from `asar_path` and explicitly accept an
+    /// `UnverifiedVersionChange` as a new `RecordedLocalInitialBaseline` (archiving the old backup).
+    pub fn execute_accept_unverified_version_by_asar_path(
+        &self,
+        app: &str,
+        asar_path: &Path,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+    ) -> Result<AcceptUnverifiedVersionReport, WorkbenchError> {
+        let target = self.resolve_install_target_from_asar(app, asar_path)?;
+        let backup_id = tx_engine::next_tx_id("bak-local");
+        let manifest = self.accept_unverified_version(&target, &backup_id, sig_verifier, probe)?;
+        Ok(AcceptUnverifiedVersionReport {
+            app: manifest.app,
+            app_version: manifest.app_version,
+            backup_id: manifest.backup_id,
+            baseline_provenance: manifest.baseline_provenance,
+            file_count: manifest.files.len(),
+        })
     }
     /// Execute a guarded versioned ASAR + EXE patch through the full unified safety pipeline.
     #[allow(clippy::too_many_arguments)]
@@ -256,26 +341,36 @@ impl OperationCoordinator {
             Err(err) => WorkbenchError::new(code, format!("{reason}；拒止审计未能持久化：{err}")),
         }
     }
+    /// Scan is read-only. Returns both backup availability and whether the current
+    /// on-disk installation is actively patched (`PatchedByCca`) rather than clean/restored.
+    pub fn scan_backup_status(
+        &self,
+        target: &InstallTargetFiles,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<electron_state::baseline::ScanBackupStatus, WorkbenchError> {
+        let (_, dir) = self.shared_state.install_dir_for(&target.install_root)?;
+        let backups = self.shared_state.backups_dir_for(&dir);
+        if load_active_backup(&backups)?.is_none() {
+            return Ok(electron_state::baseline::ScanBackupStatus::default());
+        }
+        self.validate_target_paths(target)?;
+        let verifier = ReadOnlyExeFallbackVerifier::for_target(target, verifier);
+        electron_state::baseline::scan_backup_status(
+            target,
+            &backups,
+            &verifier,
+            &|| self.inspection_blockmap(target, &dir, &verifier),
+            &self.scan_digests,
+        )
+        .map_err(WorkbenchError::from)
+    }
     /// Scan is read-only. The restore command repeats these checks under the target lock.
     pub fn has_compatible_backup(
         &self,
         target: &InstallTargetFiles,
         verifier: &dyn SignatureVerifier,
     ) -> Result<bool, WorkbenchError> {
-        let (_, dir) = self.shared_state.install_dir_for(&target.install_root)?;
-        let backups = self.shared_state.backups_dir_for(&dir);
-        if load_active_backup(&backups)?.is_none() {
-            return Ok(false);
-        }
-        self.validate_target_paths(target)?;
-        electron_state::baseline::scan_restore_availability(
-            target,
-            &backups,
-            verifier,
-            &|| self.inspection_blockmap(target, &dir, verifier),
-            &self.scan_digests,
-        )
-        .map_err(WorkbenchError::from)
+        Ok(self.scan_backup_status(target, verifier)?.has_backup)
     }
     /// Guarded version-bound backup routed through:
     /// `PathGuard` -> `TargetLock` -> lock-inner journal re-read -> `ProcessGuard`

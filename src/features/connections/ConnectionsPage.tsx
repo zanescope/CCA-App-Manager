@@ -234,7 +234,7 @@ function ConnectionPanel({
 }: PanelProps) {
   const [status, setStatus] = useState<Status | null>(null);
   const [statusError, setStatusError] = useState(false);
-  const [mode, setMode] = useState<Selection["kind"]>("official");
+  const [mode, setMode] = useState<"provider" | "savedProvider">("provider");
   const [chosenPreset, setChosenPreset] = useState<string | null>(null);
   const [route, setRoute] = useState<RouteFields>(blankRoute);
   const password = useRef<HTMLInputElement>(null);
@@ -296,7 +296,7 @@ function ConnectionPanel({
       lastStatus.current = result;
       setStatus(result);
       setStatusError(false);
-      if (!result.hasSavedProvider) setMode((old) => (old === "savedProvider" ? "official" : old));
+      if (!result.hasSavedProvider) setMode((old) => (old === "savedProvider" ? "provider" : old));
     } catch {
       if (id !== readId.current) return;
       setStatusError(true);
@@ -412,15 +412,27 @@ function ConnectionPanel({
     [invalidate, readStatus],
   );
 
-  function requestPreview(target = mode) {
+  const activeFormMode: "provider" | "savedProvider" | null =
+    mode === "savedProvider" && status?.hasSavedProvider
+      ? "savedProvider"
+      : canUseNew
+        ? "provider"
+        : status?.hasSavedProvider
+          ? "savedProvider"
+          : null;
+
+  function requestPreview(target?: Selection["kind"]) {
+    const resolvedTarget = target ?? activeFormMode ?? "official";
     if (pendingImport) importStage.current = "previewRequested";
-    return showPreview(() => sendPreview(target));
+    return showPreview(() => sendPreview(resolvedTarget));
   }
 
   const savedPortalReady = status?.slot === "Official" && status.hasSavedProvider && !statusError;
   const allowPreview = pending
     ? Boolean(status?.canReturnOfficial && pendingImport?.kind === "official")
-    : !savedPortal || savedPortalReady;
+    : pendingImport
+      ? !savedPortal || savedPortalReady
+      : activeFormMode !== null;
   const automaticPortal = savedPortal
     ? client === "codex" || client === "claude-desktop"
     : pendingImport?.kind === "official" && client === "codex";
@@ -492,19 +504,24 @@ function ConnectionPanel({
     }
   }
 
+  const canSwitchToOfficial = Boolean(
+    status && !statusError && !pending && !pendingImport && status.slot !== "Official",
+  );
+  const showModeSelector = Boolean(canUseNew && status?.hasSavedProvider);
+
   const canPreview = pendingImport
     ? pendingImport.kind !== "provider" || hasKey
-    : mode === "provider"
+    : activeFormMode === "provider"
       ? canUseNew && hasKey && Boolean(preset || (route.baseUrl.trim() && route.model.trim()))
-      : mode === "savedProvider"
+      : activeFormMode === "savedProvider"
         ? Boolean(status?.hasSavedProvider)
-        : true;
+        : false;
 
   const previewDisabledHint = pendingImport
     ? pendingImport.kind === "provider" && !hasKey
       ? "请输入 API 密钥后预览变更"
       : null
-    : mode === "provider" && canUseNew
+    : activeFormMode === "provider" && canUseNew
       ? !preset && (!route.baseUrl.trim() || !route.model.trim()) && !hasKey
         ? "请填写接口地址、默认模型与 API 密钥"
         : !preset && !route.baseUrl.trim()
@@ -540,15 +557,27 @@ function ConnectionPanel({
                   ? "当前槽位尚未识别"
                   : "正在读取当前配置…"}
         </span>
-        <BusyButton
-          busyKey={`ConnectionStatus:${client}`}
-          className="btn btn-text"
-          disabled={mutating}
-          onAction={readStatus}
-        >
-          <RefreshIcon size={13} />
-          刷新状态
-        </BusyButton>
+        <div className="connection-status-actions">
+          {canSwitchToOfficial && (
+            <BusyButton
+              busyKey={busyKey}
+              className="btn btn-sm"
+              disabled={mutating || phase !== null}
+              onAction={() => requestPreview("official")}
+            >
+              切回官方默认
+            </BusyButton>
+          )}
+          <BusyButton
+            busyKey={`ConnectionStatus:${client}`}
+            className="btn btn-text"
+            disabled={mutating}
+            onAction={readStatus}
+          >
+            <RefreshIcon size={13} />
+            刷新状态
+          </BusyButton>
+        </div>
       </div>
 
       {pendingImport && pendingImport.kind !== "rejected" ? (
@@ -603,25 +632,26 @@ function ConnectionPanel({
         </div>
       ) : (
         <>
-          <div className="field">
-            <label htmlFor="connection-mode">连接方式</label>
-            <Select
-              id="connection-mode"
-              ariaLabel="连接方式"
-              disabled={mutating}
-              value={mode}
-              options={[
-                { value: "official", label: "官方订阅" },
-                ...(status?.hasSavedProvider ? [{ value: "savedProvider", label: "已保存的 API 线路" }] : []),
-                ...(canUseNew ? [{ value: "provider", label: "配置服务商 API" }] : []),
-              ]}
-              onChange={(next) => {
-                edit(true);
-                setMode(next as Selection["kind"]);
-              }}
-            />
-          </div>
-          {mode === "provider" && flavor && canUseNew && (
+          {showModeSelector && (
+            <div className="field">
+              <label htmlFor="connection-mode">线路来源</label>
+              <Select
+                id="connection-mode"
+                ariaLabel="线路来源"
+                disabled={mutating}
+                value={activeFormMode ?? "provider"}
+                options={[
+                  { value: "provider", label: "配置服务商 API" },
+                  { value: "savedProvider", label: "已保存的 API 线路" },
+                ]}
+                onChange={(next) => {
+                  edit(true);
+                  setMode(next as "provider" | "savedProvider");
+                }}
+              />
+            </div>
+          )}
+          {activeFormMode === "provider" && flavor && canUseNew && (
             <ProviderFields
               client={client}
               flavor={flavor}
@@ -637,6 +667,9 @@ function ConnectionPanel({
               privacyMode={privacyMode}
               disabled={mutating}
             />
+          )}
+          {!showModeSelector && activeFormMode === "savedProvider" && (
+            <div className="inline-tip">当前存在已保存的 API 线路，点击「预览变更」即可切回该线路。</div>
           )}
           {!canUseNew && flavor && <div className="inline-tip">当前发行版未开放新增服务商线路。</div>}
         </>

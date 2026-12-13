@@ -13,6 +13,21 @@ impl OperationCoordinator {
             return Ok(());
         }
         if app == "codex" {
+            if let Ok(base) = tx_engine::checked_path(self.shared_state.base_dir()) {
+                let plugins_dir = base.join("codex-plugins");
+                if path.parent() == Some(plugins_dir.as_path()) {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        let valid_name = !name.contains("..")
+                            && (name.ends_with(".json")
+                                || name.ends_with(&format!(".{tx_id}.tmp"))
+                                || name.ends_with(&format!(".{tx_id}.prev"))
+                                || name.ends_with(&format!(".{tx_id}.rb.tmp")));
+                        if valid_name {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             if let Some(raw_cfg) = self.codex_config_path.as_ref() {
                 if let Ok(patch_path) = self.codex_locale_patch_path(raw_cfg) {
                     let allowed_artifacts = [

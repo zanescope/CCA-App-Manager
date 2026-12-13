@@ -196,6 +196,15 @@ impl AsarPatchSpec {
         self.replacements.insert(path.into(), sink(bytes)?);
         Ok(())
     }
+    pub fn insert_output(
+        &mut self,
+        path: impl Into<String>,
+        bytes: Vec<u8>,
+        sink: &ReplacementSink<'_>,
+    ) -> Result<()> {
+        self.insertions.insert(path.into(), sink(bytes)?);
+        Ok(())
+    }
     pub fn is_empty(&self) -> bool {
         self.replacements.is_empty() && self.insertions.is_empty()
     }

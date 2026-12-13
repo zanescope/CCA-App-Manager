@@ -90,8 +90,9 @@ export function ProviderFields({
     ),
   ];
   return (
-    <fieldset disabled={disabled} className="connection-fields">
-      <legend>服务商配置</legend>
+    <div className="connection-fields">
+      <fieldset disabled={disabled} className="clean-fieldset">
+        <legend className="connection-fields-legend">服务商配置</legend>
       {presets.length > 0 && (
         <div className="field">
           <label htmlFor="connection-preset">服务商线路</label>
@@ -174,6 +175,7 @@ export function ProviderFields({
         )
       )}
       <ApiKeyField password={password} onKeyInput={onKeyInput} />
-    </fieldset>
+      </fieldset>
+    </div>
   );
 }

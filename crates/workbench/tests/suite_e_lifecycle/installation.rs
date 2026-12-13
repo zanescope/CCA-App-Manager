@@ -312,6 +312,7 @@ fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_roo
         record_persisted: false,
         audit_committed: false,
         preserved_user_files_dir: None,
+        verified_store_credential: None,
     };
     fs::write(
         b_state_dir.join("dir-publish.json"),

@@ -84,6 +84,23 @@ pub trait SignatureVerifier {
         CodeSignatureStatus::UnsignedOrUnverified
     }
 
+    /// Verify a standalone extracted MSIX package directory (`AppxManifest.xml` +
+    /// `AppxBlockMap.xml` + `AppxSignature.p7x`) WITHOUT requiring OS registration under
+    /// `WindowsApps`. MUST cryptographically verify:
+    /// 1. `AppxSignature.p7x` passes platform Authenticode (`Status == Valid`) signed by the
+    ///    pinned official Store/developer publisher anchor;
+    /// 2. `AppxSignature.p7x` binds `AppxBlockMap.xml`'s exact SHA-256 via `AXBM` inside its
+    ///    authenticated `SPC_INDIRECT_DATA_CONTENT` `APPX` digest table;
+    /// 3. `AppxManifest.xml` matches `AppxBlockMap.xml` 64 KiB block hashes and confirms
+    ///    `<Identity Name="<expected_package_name>">`.
+    fn verify_extracted_msix_provenance(
+        &self,
+        _package_root: &Path,
+        _expected_package_name: &str,
+    ) -> CodeSignatureStatus {
+        CodeSignatureStatus::UnsignedOrUnverified
+    }
+
     /// Discover OS-registered Windows Store / MSIX `InstallLocation` roots for
     /// `expected_package_name` (e.g. via `Get-AppxPackage`) without needing directory-listing
     /// permission on the protected `WindowsApps` parent folder.
@@ -720,16 +737,25 @@ impl Inspection<'_> {
     }
 }
 
-/// Read-only UI projection. Restore requires a match with the active backup's
-/// original or last-patched contents. Signed and unsigned upstream upgrades both
-/// disable Restore. Trusted Store blockmaps still require package verification.
-pub fn scan_restore_availability(
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanBackupStatus {
+    /// A compatible version-bound BackupSet exists on disk for the current installation.
+    pub has_backup: bool,
+    /// Current on-disk files match CCA's last patched/localized hashes (`PatchedByCca`),
+    /// as opposed to the clean/restored original baseline.
+    pub is_patched: bool,
+}
+
+/// Read-only UI projection. Returns whether a compatible version-bound BackupSet exists
+/// AND whether the current on-disk installation is actively patched (`PatchedByCca`)
+/// rather than clean/restored. Signed and unsigned upstream upgrades both disable Restore.
+pub fn scan_backup_status(
     target: &InstallTargetFiles,
     backups_dir: &Path,
     verifier: &dyn SignatureVerifier,
     legacy_blockmap: &dyn Fn() -> Option<(PathBuf, String)>,
     cache: &crate::ScanDigestCache,
-) -> Result<bool> {
+) -> Result<ScanBackupStatus> {
     let inspection = Inspection::Scan {
         cache,
         legacy_blockmap,
@@ -741,13 +767,29 @@ pub fn scan_restore_availability(
             | InstallBaselineState::VerifiedOfficialBaseline
             | InstallBaselineState::RecordedLocalInitialBaseline
     ) {
-        return Ok(false);
+        return Ok(ScanBackupStatus::default());
     }
     let Some(active) = result.active_backup else {
-        return Ok(false);
+        return Ok(ScanBackupStatus::default());
     };
     verify_backup_files(backups_dir, &active, inspection)?;
-    Ok(true)
+    Ok(ScanBackupStatus {
+        has_backup: true,
+        is_patched: result.state == InstallBaselineState::PatchedByCca,
+    })
+}
+
+/// Read-only UI projection. Restore requires a match with the active backup's
+/// original or last-patched contents. Signed and unsigned upstream upgrades both
+/// disable Restore. Trusted Store blockmaps still require package verification.
+pub fn scan_restore_availability(
+    target: &InstallTargetFiles,
+    backups_dir: &Path,
+    verifier: &dyn SignatureVerifier,
+    legacy_blockmap: &dyn Fn() -> Option<(PathBuf, String)>,
+    cache: &crate::ScanDigestCache,
+) -> Result<bool> {
+    Ok(scan_backup_status(target, backups_dir, verifier, legacy_blockmap, cache)?.has_backup)
 }
 
 fn classify_baseline(

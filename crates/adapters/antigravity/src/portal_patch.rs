@@ -148,6 +148,37 @@ fn contains_portal_sentinel(raw: &str) -> bool {
     .any(|m| raw.contains(m))
 }
 
+/// Transplant the committed portal hook into a fresh localization of the same build.
+/// The caller has verified both the original and active archive hashes.
+pub(super) fn preserve_portal(entry: &str, original: &str, live: &str) -> Result<String> {
+    if !live.contains(CCA_AG_PORTAL_BEGIN) && !live.contains(CCA_AG_PORTAL_END) {
+        return strip_portal_sentinels(original);
+    }
+    let (_, tail) = live
+        .split_once(CCA_AG_PORTAL_BEGIN)
+        .ok_or_else(|| AntigravityError::CorruptSentinelBlock(entry.into()))?;
+    let (payload, _) = tail
+        .split_once(CCA_AG_PORTAL_END)
+        .filter(|_| {
+            live.matches(CCA_AG_PORTAL_BEGIN).count() == 1
+                && live.matches(CCA_AG_PORTAL_END).count() == 1
+        })
+        .ok_or_else(|| AntigravityError::CorruptSentinelBlock(entry.into()))?;
+    if entry == MAIN_ENTRY {
+        inject_after_unique_anchor(
+            entry,
+            &original.replace("\r\n", "\n"),
+            MAIN_BOOT_ANCHOR,
+            payload.trim_matches('\n'),
+        )
+    } else {
+        Ok(format!(
+            "{}\n{CCA_AG_PORTAL_BEGIN}{payload}{CCA_AG_PORTAL_END}",
+            strip_portal_sentinels(original)?
+        ))
+    }
+}
+
 fn patch_main(source: &str, config: &AntigravityPortalConfig) -> Result<String> {
     let clean = strip_portal_sentinels(source)?;
     let normalized = clean.replace("\r\n", "\n");

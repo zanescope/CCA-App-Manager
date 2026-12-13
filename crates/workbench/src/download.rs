@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use tx_engine::{file_sha256_hex, next_tx_id, AuditRecord};
 use url::Url;
 
+use crate::store_upgrade::{
+    cached_codex_store_versions, codex_msix_package_version, CodexStorePackageVersions,
+    WindowsStoreUpgradeDriver,
+};
 use crate::{
     coordinator::OperationCoordinator, operation_guard::OperationPhase, ErrorCode, WorkbenchError,
 };
@@ -45,6 +49,9 @@ pub struct CatalogArtifactSummary {
     pub size_bytes: u64,
     pub sha256: String,
     pub release_notes_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub system_product_id: Option<String>,
     pub binary_name: Option<String>,
     pub sources: Vec<CatalogSourceInfo>,
 }
@@ -62,9 +69,22 @@ pub struct FetchedCatalogManifest {
 
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct CachedCatalogArtifact {
+    pub sha256: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_store_versions: Option<CodexStorePackageVersions>,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct CatalogDownloadResult {
     pub app_id: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub msix_package_version: Option<String>,
     pub platform: String,
     pub installer_kind: InstallerKind,
     pub verified_path: String,
@@ -358,18 +378,18 @@ fn infer_artifact_extension(
 
 fn build_export_filename(
     app_id: &str,
-    version: &str,
+    version: Option<&str>,
     platform: &str,
-    source_url: &str,
-    installer_kind: InstallerKind,
+    extension: &str,
 ) -> String {
-    let ext = infer_artifact_extension(source_url, installer_kind, platform);
+    let version_suffix = version
+        .map(|value| format!("-{}", sanitize_filename_segment(value)))
+        .unwrap_or_default();
     format!(
-        "{}-{}-{}{}",
+        "{}{version_suffix}-{}{}",
         sanitize_filename_segment(app_id),
-        sanitize_filename_segment(version),
         sanitize_filename_segment(platform),
-        ext
+        extension
     )
 }
 
@@ -444,6 +464,19 @@ fn export_verified_to_downloads(
     ))
 }
 
+fn catalog_download_operation_kind(app_id: &str) -> String {
+    let lower = app_id.trim().to_ascii_lowercase();
+    if lower.contains("claude") {
+        "catalog-download:claude".into()
+    } else if lower.contains("codex") {
+        "catalog-download:codex".into()
+    } else if lower.contains("antigravity") {
+        "catalog-download:antigravity".into()
+    } else {
+        "catalog-download".into()
+    }
+}
+
 impl OperationCoordinator {
     /// Fetch and validate a remote `CatalogManifest` strictly on explicit user action.
     /// Uses ONLY the specified source (optionally via a user-selected HTTPS mirror prefix)
@@ -490,6 +523,7 @@ impl OperationCoordinator {
                 require_pinned_digest: cleaned_pin.is_some(),
             },
         )?;
+        self.catalog_evidence.remember_manifest(&verified)?;
         let apps = verified
             .manifest
             .apps
@@ -503,6 +537,7 @@ impl OperationCoordinator {
                 size_bytes: entry.size_bytes,
                 sha256: entry.sha256.to_ascii_lowercase(),
                 release_notes_url: entry.release_notes_url.clone(),
+                system_product_id: entry.system_product_id.clone(),
                 binary_name: entry.binary_name.clone(),
                 sources: entry
                     .sources
@@ -564,18 +599,12 @@ impl OperationCoordinator {
         version: &str,
         platform: &str,
     ) -> Result<PathBuf, WorkbenchError> {
-        let guard = self
-            .operation_tracker
-            .enter("catalog-download", "", OperationPhase::Preparing);
-        let catalog = verify_and_parse_manifest(
-            catalog.as_bytes(),
-            "user-pinned",
-            None,
-            &CatalogTrustPolicy {
-                expected_manifest_sha256: Some(manifest_sha256.into()),
-                require_pinned_digest: true,
-            },
-        )?;
+        let guard = self.operation_tracker.enter(
+            catalog_download_operation_kind(app_id),
+            "",
+            OperationPhase::Preparing,
+        );
+        let catalog = self.catalog_evidence.recheck(catalog, manifest_sha256)?;
         let mut matches = catalog
             .manifest
             .apps
@@ -613,14 +642,25 @@ impl OperationCoordinator {
                 .collect::<Result<_, _>>()?,
             ..DownloadOptions::default()
         };
-        guard.transition(OperationPhase::Downloading)?;
+        let cached_candidate = staging.join(format!("{id}.verified"));
+        let started_as_cache = cached_candidate.is_file();
+        guard.transition(if started_as_cache {
+            OperationPhase::Verifying
+        } else {
+            OperationPhase::Downloading
+        })?;
         let artifact = download_verified_artifact_controlled(
             entry,
             &staging,
             &id,
             &options,
             guard.token(),
-            &|received, total| guard.report_bytes(received, total),
+            &|received, total| {
+                if started_as_cache && total > 0 && received < total {
+                    let _ = guard.transition(OperationPhase::Downloading);
+                }
+                guard.report_bytes(received, total);
+            },
         )
         .await?;
         // A completed, verified content-addressed artifact remains reusable if cancellation
@@ -644,18 +684,12 @@ impl OperationCoordinator {
         mirror_prefix: Option<&str>,
         downloads_dir: Option<&Path>,
     ) -> Result<CatalogDownloadResult, WorkbenchError> {
-        let guard = self
-            .operation_tracker
-            .enter("catalog-download", "", OperationPhase::Preparing);
-        let parsed = verify_and_parse_manifest(
-            catalog.as_bytes(),
-            "user-pinned",
-            None,
-            &CatalogTrustPolicy {
-                expected_manifest_sha256: Some(manifest_sha256.into()),
-                require_pinned_digest: true,
-            },
-        )?;
+        let guard = self.operation_tracker.enter(
+            catalog_download_operation_kind(app_id),
+            "",
+            OperationPhase::Preparing,
+        );
+        let parsed = self.catalog_evidence.recheck(catalog, manifest_sha256)?;
         let mut matches = parsed
             .manifest
             .apps
@@ -719,24 +753,60 @@ impl OperationCoordinator {
             ..DownloadOptions::default()
         };
 
-        guard.transition(OperationPhase::Downloading)?;
+        let cached_candidate = staging.join(format!("{id}.verified"));
+        let started_as_cache = cached_candidate.is_file();
+        guard.transition(if started_as_cache {
+            OperationPhase::Verifying
+        } else {
+            OperationPhase::Downloading
+        })?;
         let artifact = download_verified_artifact_controlled(
             &single_source_entry,
             &staging,
             &id,
             &options,
             guard.token(),
-            &|received, total| guard.report_bytes(received, total),
+            &|received, total| {
+                if started_as_cache && total > 0 && received < total {
+                    let _ = guard.transition(OperationPhase::Downloading);
+                }
+                guard.report_bytes(received, total);
+            },
         )
         .await?;
 
         guard.transition(OperationPhase::Finishing)?;
-        let preferred_name = build_export_filename(
-            &single_source_entry.id,
-            &single_source_entry.version,
-            &single_source_entry.platform,
+        let inferred_extension = infer_artifact_extension(
             &original_source_url,
             single_source_entry.installer_kind,
+            &single_source_entry.platform,
+        );
+        let is_codex_msix_candidate = single_source_entry.platform.starts_with("windows")
+            && single_source_entry.kind == CatalogAppKind::Desktop
+            && matches!(
+                single_source_entry.id.to_ascii_lowercase().as_str(),
+                "codex" | "codex-desktop"
+            )
+            && (single_source_entry.installer_kind == InstallerKind::NativeInstaller
+                || single_source_entry.system_product_id.is_some()
+                || inferred_extension == ".msix");
+        let msix_package_version = is_codex_msix_candidate
+            .then(|| codex_msix_package_version(&artifact.path))
+            .flatten();
+        let export_version = if is_codex_msix_candidate {
+            msix_package_version.as_deref()
+        } else {
+            Some(single_source_entry.version.as_str())
+        };
+        let preferred_name = build_export_filename(
+            &single_source_entry.id,
+            export_version,
+            &single_source_entry.platform,
+            if msix_package_version.is_some() {
+                ".msix"
+            } else {
+                inferred_extension
+            },
         );
         let (file_name, exported_path) = match downloads_dir {
             Some(dir) => {
@@ -750,7 +820,17 @@ impl OperationCoordinator {
             }
             None => (preferred_name, None),
         };
+        if exported_path.is_some() && single_source_entry.kind == CatalogAppKind::Desktop {
+            self.catalog_evidence.remember_download(
+                &file_name,
+                &single_source_entry,
+                parsed.provenance.clone(),
+            )?;
+        }
         let clean_source = sanitize_url_without_query(&artifact.source_url);
+        let version_label = export_version
+            .map(|version| format!(" v{version}"))
+            .unwrap_or_default();
         self.audit_store.try_push(AuditRecord {
             timestamp: Utc::now().to_rfc3339(),
             app: single_source_entry.id.clone(),
@@ -764,11 +844,8 @@ impl OperationCoordinator {
             after_sha256: Some(artifact.sha256.clone()),
             backup_path: None,
             note: format!(
-                "已从所选源下载并校验 {} {}（{} 字节，来源 {}）",
-                single_source_entry.id,
-                single_source_entry.version,
-                artifact.size_bytes,
-                clean_source
+                "已从所选源下载并校验 {}{version_label}（{} 字节，来源 {}）",
+                single_source_entry.id, artifact.size_bytes, clean_source
             ),
             files: Vec::new(),
         })?;
@@ -776,6 +853,7 @@ impl OperationCoordinator {
         Ok(CatalogDownloadResult {
             app_id: single_source_entry.id,
             version: single_source_entry.version,
+            msix_package_version,
             platform: single_source_entry.platform,
             installer_kind: single_source_entry.installer_kind,
             verified_path: artifact.path.to_string_lossy().into_owned(),
@@ -786,6 +864,56 @@ impl OperationCoordinator {
             sha256: artifact.sha256,
             resumed_from_bytes: artifact.resumed_from_bytes,
         })
+    }
+
+    /// List locally staged artifacts without returning host paths or making network requests.
+    /// Inspect and rehash only the selected Codex Store candidate for the version comparison.
+    pub fn list_cached_catalog_artifacts(
+        &self,
+        codex_store_candidate_sha256: Option<&str>,
+    ) -> Result<Vec<CachedCatalogArtifact>, WorkbenchError> {
+        let staging = self.shared_state.base_dir().join("downloads");
+        if !staging.is_dir() || is_symlink_or_reparse(&staging)? {
+            return Ok(Vec::new());
+        }
+        let mut items = Vec::new();
+        for entry in fs::read_dir(&staging)? {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(hex) = name.strip_suffix(".verified") else {
+                continue;
+            };
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let codex_store_versions = if cfg!(windows)
+                && codex_store_candidate_sha256.is_some_and(|sha| sha.eq_ignore_ascii_case(hex))
+            {
+                let driver = WindowsStoreUpgradeDriver::new(staging.clone());
+                cached_codex_store_versions(&entry.path(), hex, &driver)
+            } else {
+                None
+            };
+            items.push(CachedCatalogArtifact {
+                sha256: hex.to_ascii_lowercase(),
+                size_bytes: meta.len(),
+                codex_store_versions,
+            });
+        }
+        items.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+        Ok(items)
     }
 
     pub fn record_verified_installer_launch(
@@ -852,7 +980,7 @@ mod tests {
         let old = Arc::new(std::sync::Mutex::new(String::new()));
         let remember = old.clone();
         coord.operation_tracker.set_progress_observer(move |p| {
-            if p.phase == OperationPhase::Downloading && p.cancellable {
+            if p.phase == OperationPhase::Verifying && p.cancellable {
                 *remember.lock().unwrap() = p.operation_id.clone();
                 assert_eq!(
                     weak.upgrade()
@@ -867,7 +995,7 @@ mod tests {
         assert_eq!(run().await.unwrap_err().code, ErrorCode::OperationCancelled);
         let weak = Arc::downgrade(&coord);
         coord.operation_tracker.set_progress_observer(move |p| {
-            if p.phase == OperationPhase::Downloading {
+            if p.phase == OperationPhase::Verifying {
                 assert_eq!(
                     weak.upgrade()
                         .unwrap()
@@ -979,6 +1107,60 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[tokio::test]
+    async fn verified_codex_msix_export_uses_its_manifest_version_and_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let staging = state.join("downloads");
+        fs::create_dir_all(&staging).unwrap();
+        let archive = installer::build_zip_from_files(&std::collections::BTreeMap::from([(
+            "AppxManifest.xml".to_owned(),
+            br#"<Package><Identity Name="OpenAI.Codex" Version="26.1209.2770.0" /></Package>"#
+                .to_vec(),
+        )]))
+        .unwrap();
+        let digest = tx_engine::sha256_hex(&archive);
+        fs::write(staging.join(format!("{digest}.verified")), &archive).unwrap();
+        let catalog = serde_json::json!({
+            "schemaVersion": 1, "publishedAt": "2026-12-12T00:00:00Z", "apps": [{
+                "id": "codex-desktop", "version": "26.1209.32027", "kind": "desktop",
+                "platform": "windows-x64", "installerKind": "native-installer",
+                "sizeBytes": archive.len(), "sha256": digest,
+                "sources": [{ "kind": "official", "url": "https://downloads.example.invalid/codex" }]
+            }]
+        }).to_string();
+        let coordinator = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(state),
+            PathGuard::empty(),
+            AuditStore::open(temp.path().join("audit.jsonl")),
+            "community",
+        );
+        let downloads = temp.path().join("export");
+        let result = coordinator
+            .download_and_stage_catalog_artifact(
+                &catalog,
+                &tx_engine::sha256_hex(catalog.as_bytes()),
+                "codex-desktop",
+                "26.1209.32027",
+                "windows-x64",
+                None,
+                None,
+                Some(&downloads),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.version, "26.1209.32027");
+        assert_eq!(
+            result.msix_package_version.as_deref(),
+            Some("26.1209.2770.0")
+        );
+        assert_eq!(
+            result.file_name,
+            "codex-desktop-26.1209.2770.0-windows-x64.msix"
+        );
+        assert_eq!(fs::read(downloads.join(result.file_name)).unwrap(), archive);
+    }
+
     #[test]
     fn mirror_prefix_rejects_http_loopback_and_credentials() {
         assert!(resolve_with_mirror_prefix(
@@ -1021,20 +1203,26 @@ mod tests {
         assert_eq!(
             build_export_filename(
                 "codex-desktop",
-                "26.1120.0",
+                Some("26.1120.0"),
                 "windows-x64",
-                "https://mirror.example.invalid/dl/codex-desktop/26.1120.0/Codex-win-x64.msix",
-                InstallerKind::NativeInstaller,
+                infer_artifact_extension(
+                    "https://mirror.example.invalid/dl/codex-desktop/26.1120.0/Codex-win-x64.msix",
+                    InstallerKind::NativeInstaller,
+                    "windows-x64",
+                ),
             ),
             "codex-desktop-26.1120.0-windows-x64.msix"
         );
         assert_eq!(
             build_export_filename(
                 "claude-desktop",
-                "1.2.0",
+                Some("1.2.0"),
                 "windows-x64",
-                "https://mirror.example.invalid/dl/claude-desktop/1.2.0/Claude-win.msixbundle",
-                InstallerKind::NativeInstaller,
+                infer_artifact_extension(
+                    "https://mirror.example.invalid/dl/claude-desktop/1.2.0/Claude-win.msixbundle",
+                    InstallerKind::NativeInstaller,
+                    "windows-x64",
+                ),
             ),
             "claude-desktop-1.2.0-windows-x64.msixbundle"
         );
@@ -1198,6 +1386,48 @@ mod tests {
         assert_eq!(records[0].app, "claude-desktop");
         assert_eq!(records[0].after_sha256.as_deref(), Some(sha.as_str()));
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn list_cached_catalog_artifacts_returns_only_valid_verified_files() {
+        let root = std::env::temp_dir().join(format!(
+            "cca-cached-list-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let state_dir = root.join("state");
+        let downloads = state_dir.join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+
+        let sha_a = "a".repeat(64);
+        let sha_b = "B".repeat(64);
+        fs::write(downloads.join(format!("{sha_a}.verified")), b"12345").unwrap();
+        fs::write(downloads.join(format!("{sha_b}.verified")), b"12345678").unwrap();
+        fs::write(downloads.join(format!("{sha_a}.part")), b"partial").unwrap();
+        fs::write(downloads.join("not-a-sha.verified"), b"ignore").unwrap();
+
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(state_dir),
+            PathGuard::empty(),
+            AuditStore::open(root.join("audit.jsonl")),
+            "community",
+        );
+        let items = coord.list_cached_catalog_artifacts(None).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                CachedCatalogArtifact {
+                    sha256: "a".repeat(64),
+                    size_bytes: 5,
+                    codex_store_versions: None,
+                },
+                CachedCatalogArtifact {
+                    sha256: "b".repeat(64),
+                    size_bytes: 8,
+                    codex_store_versions: None,
+                },
+            ]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }

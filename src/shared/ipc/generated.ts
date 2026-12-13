@@ -2,15 +2,17 @@
 // Edit the Rust declarations and regenerate this file.
 import type { Channel } from "@tauri-apps/api/core";
 
-export type ActiveOperationSnapshot = { busy: boolean, phase: OperationPhase, operationKind?: string, txId?: string, activeCount: number, progress?: OperationProgress, };
+export type AcceptUnverifiedVersionReport = { app: string, appVersion: string, backupId: string, baselineProvenance: BaselineProvenance, fileCount: number, };
 
-export type AllAppsScanReport = { scannedAt: string, os: string, arch: string, codex: CodexInstallation, claude: ClaudeInstallation, antigravity: AntigravityInstallation, };
+export type ActiveOperationSnapshot = { busy: boolean, phase: OperationPhase, operationKind?: string, txId?: string, activeCount: number, progress?: OperationProgress, operations?: Array<OperationProgress>, };
+
+export type AllAppsScanReport = { scannedAt: string, os: string, arch: string, codex: CodexInstallation, codexMsixPackageVersion?: string, claude: ClaudeInstallation, antigravity: AntigravityInstallation, };
 
 export type AntigravityAppOAuth = { clientId: string, };
 
 export type AntigravityAppPluginInstallResult = "installed" | "already-exists";
 
-export type AntigravityInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, appVersion: string | null, hasBackup: boolean, cacheDirsFound: number, notes: Array<string>, };
+export type AntigravityInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, cacheDirsFound: number, notes: Array<string>, };
 
 export type AntigravityLocalizeResult = { patch: VersionedPatchResult, preloadEntryPath: string, brandTitleMode: BrandTitleMode, entryCount: number, skipSelectorCount: number, clearedCacheDirs: Array<string>, skippedCacheDirs: Array<string>, packVersion: string, packSourceKind: string, };
 
@@ -44,19 +46,21 @@ export type Branding = { appName: string, subtitle: string, badgeText: string, f
 
 export type BuildFlavor = { schemaVersion: number, flavorId: string, allowCustomEndpoints: boolean, alwaysAllowOfficialSubscription: boolean, allowedEndpointHosts: Array<string>, defaultPresetId: string | null, presets: Array<ConnectionPreset>, catalogManifestUrl?: string, catalogVerifySha256?: string, mirrorBaseUrls?: Array<string>, branding: Branding, clientPortal: ClientPortal | null, };
 
+export type CachedCatalogArtifact = { sha256: string, sizeBytes: number, codexStoreVersions?: CodexStorePackageVersions, };
+
 export type CancelOutcome = "accepted" | "past-boundary" | "not-active";
 
 export type CatalogAppKind = "desktop" | "cli";
 
-export type CatalogArtifactSummary = { id: string, kind: CatalogAppKind, platform: string, version: string, installerKind: InstallerKind, sizeBytes: number, sha256: string, releaseNotesUrl: string | null, binaryName: string | null, sources: Array<CatalogSourceInfo>, };
+export type CatalogArtifactSummary = { id: string, kind: CatalogAppKind, platform: string, version: string, installerKind: InstallerKind, sizeBytes: number, sha256: string, releaseNotesUrl: string | null, systemProductId?: string, binaryName: string | null, sources: Array<CatalogSourceInfo>, };
 
-export type CatalogDownloadResult = { appId: string, version: string, platform: string, installerKind: InstallerKind, verifiedPath: string, exportedPath: string | null, fileName: string, sourceUrl: string, sizeBytes: number, sha256: string, resumedFromBytes: number, };
+export type CatalogDownloadResult = { appId: string, version: string, msixPackageVersion?: string, platform: string, installerKind: InstallerKind, verifiedPath: string, exportedPath: string | null, fileName: string, sourceUrl: string, sizeBytes: number, sha256: string, resumedFromBytes: number, };
 
 export type CatalogSourceInfo = { kind: string, regionHint: string | null, priority: number, host: string, url: string, };
 
 export type ClaudeAppOAuth = { clientId: string, scope?: string, authorizationServer?: Array<string>, };
 
-export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
+export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
 
@@ -74,13 +78,15 @@ export type ClearOverridePacksReport = { removedFiles: number, activePacks: Arra
 
 export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, claudeAppMcpUrl: string | null, claudeAppOAuth?: ClaudeAppOAuth, antigravityAppMcpUrl: string | null, antigravityAppOAuth?: AntigravityAppOAuth, actions: Array<PortalAction>, };
 
+export type CloseAppProcessesReport = { app: string, closedProcesses: Array<string>, remainingProcesses: Array<string>, alreadyStopped: boolean, usedForce: boolean, guidance: string, };
+
 export type CodexAccountSidebarAction = "install" | "remove";
 
 export type CodexAccountSidebarPreview = { action: CodexAccountSidebarAction, version: string, installRoot: string, providerOrigin: string | null, balanceOrigin: string | null, confirmation: string, };
 
 export type CodexArchiveInstallResult = { publish: DirPublishOutcome, installRoot: string, asarPath: string, exePath: string, detectedVersion: string, baselineStateAfterPublish: InstallBaselineState, relocalizeStatus: RelocalizeHandoffStatus, relocalizeDetail: string, localizeResult: CodexLocalizeResult | null, };
 
-export type CodexInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, cliDetected: boolean, portableRecommended: boolean, notes: Array<string>, };
+export type CodexInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, cliDetected: boolean, portableRecommended: boolean, notes: Array<string>, };
 
 export type CodexLocaleRevertStatus = "reverted" | "already-absent" | "conflict-preserved" | "no-patch-recorded";
 
@@ -95,6 +101,12 @@ export type CodexPortableCloneReport = { sourceRoot: string, payloadRoot: string
 export type CodexPortableLaunchSpec = { installRoot: string, payloadRoot: string, exePath: string, bundledCliPath: string | null, requiresBundledCli: boolean, usesUserCliOverride: boolean, workingDir: string, disableSparkle: boolean, clearRegisteredCoreEnv: boolean, };
 
 export type CodexRestoreResult = { journal: TxJournal, localeStatus: CodexLocaleRevertStatus, localeDetail: string, };
+
+export type CodexStorePackageVersions = { cachedPackageVersion: string, installedPackageVersion: string | null, installedAppVersion: string | null, };
+
+export type CodexStoreUpgradeMethod = "mirror-msix-appx" | "winget-msstore" | "already-up-to-date" | "opened-msstore" | "portable-fallback";
+
+export type CodexStoreUpgradeResult = { method: CodexStoreUpgradeMethod, beforeVersion: string | null, afterVersion: string | null, beforePackageVersion: string | null, afterPackageVersion: string | null, storeInstallRoot: string | null, mirrorSkippedReason: string | null, portableSynced: boolean, portableInstallRoot: string | null, relocalizeStatus: RelocalizeHandoffStatus | null, summary: string, };
 
 export type ConfigHealthIssue = { code: string,
 /**
@@ -165,6 +177,8 @@ export type IpcError = { code: ErrorCode, message: string, };
 export type JsLiteralPatchStats = { replacedCount: number, alreadyLocalizedCount: number, skippedTrapCount: number, };
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
+
+export type LaunchDesktopAppReport = { app: string, installRoot: string, launchedPath: string, };
 
 export type ManagedInstallRecord = { installId: string, appId: string, kind: CatalogAppKind, scope: string, installMethod: InstallerKind, version: string, artifactSha256: string, installRoot: string, binaryPath?: string, systemProductId?: string, ownedShortcuts: Array<string>, ownedPathEntries: Array<OwnedPathEntry>, provenance: ManifestProvenance, installedAt: string, updatedAt: string, };
 
@@ -302,6 +316,7 @@ type DefaultedPlanKeys = "resumingInterruptedTx" | "filesAlreadyDeleted" | "effe
 export type UninstallPlanInput = Omit<UninstallPlan, DefaultedPlanKeys> & Partial<Pick<UninstallPlan, DefaultedPlanKeys>>;
 
 export interface IpcCommands {
+  accept_unverified_version: { args: { app: string; asarPath: string }; result: AcceptUnverifiedVersionReport };
   activate_client_portal_action: { args: { client: PortalClient; actionId: string }; result: null };
   apply_antigravity_in_process_portal: { args: { asarPath: string; allowRouteSwitch?: boolean | null }; result: AntigravityPortalApplyResult };
   apply_claude_code_statusline: { args: Record<string, never>; result: ClaudeStatusLineApplyResult };
@@ -310,6 +325,7 @@ export interface IpcCommands {
   cancel_operation: { args: { operationId: string }; result: CancelOutcome };
   check_app_processes: { args: { app: string }; result: ProcessCheckReport };
   clear_override_i18n_packs: { args: Record<string, never>; result: ClearOverridePacksReport };
+  close_app_processes: { args: { app: string; installRoot?: string | null }; result: CloseAppProcessesReport };
   collect_diagnostics: { args: Record<string, never>; result: string };
   confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionSlot };
   create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
@@ -340,7 +356,9 @@ export interface IpcCommands {
   install_antigravity_app_plugin: { args: Record<string, never>; result: AntigravityAppPluginInstallResult };
   install_codex_native_mcp_plugin: { args: Record<string, never>; result: CodexNativeMcpInstallReport };
   launch_codex_portable: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
+  launch_desktop_app: { args: { app: string; installRoot: string }; result: LaunchDesktopAppReport };
   launch_verified_installer: { args: { appId: string; fileName: string; expectedSha256: string }; result: VerifiedInstallerLaunchResult };
+  list_cached_catalog_artifacts: { args: { codexStoreCandidateSha256?: string | null }; result: Array<CachedCatalogArtifact> };
   list_managed_installations: { args: Record<string, never>; result: Array<ManagedInstallRecord> };
   localize_antigravity: { args: { asarPath: string; locale?: string | null; brandTitleMode?: BrandTitleMode | null; clearCaches?: boolean | null; overridePackDir?: string | null }; result: AntigravityLocalizeResult };
   localize_claude: { args: { asarPath: string; locale?: string | null; overridePackDir?: string | null }; result: ClaudeLocalizeResult };
@@ -372,5 +390,6 @@ export interface IpcCommands {
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };
   set_privacy_mode: { args: { privacyMode: boolean }; result: null };
   sync_remote_i18n_packs: { args: { manifestUrl: string; expectedManifestSha256: string }; result: RemotePackSyncReport };
+  upgrade_codex_msix_store: { args: { archivePath?: string | null; expectedSha256?: string | null; catalogVersion?: string | null; storeProductId?: string | null; syncPortableIfPresent?: boolean | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; openStoreOnFallback?: boolean | null }; result: CodexStoreUpgradeResult };
   verify_endpoint_models: { args: { baseUrl: string; apiKey: string; protocol: string; allowSameOriginRedirects?: boolean | null }; result: ModelsCheckReport };
 }

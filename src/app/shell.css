@@ -1,5 +1,6 @@
 /* =============================================================================
-   Floating Dock Shell — Open Warm Paper / Pure Charcoal Canvas, Zero Sidebar
+   Dual-Layout Shell — Style 1: Floating Dock (Default) + Style 2: Left Sidebar
+   Both layouts share LampAPI Warm Paper / Warm Charcoal monochrome tokens.
    ============================================================================= */
 
 .app-shell {
@@ -13,12 +14,267 @@
   position: relative;
 }
 
+.app-shell.layout-dock {
+  flex-direction: column;
+}
+
+.app-shell.layout-sidebar {
+  flex-direction: row;
+}
+
+/* -----------------------------------------------------------------------------
+   Style 2: Fixed Left Sidebar + Sticky Page Topbar
+   ----------------------------------------------------------------------------- */
+
+.sidebar {
+  width: 228px;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 14px 12px 12px;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.sidebar-top {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.sidebar .brand-block {
+  padding: 2px 6px 4px;
+  gap: 5px;
+}
+
+.sidebar .brand-sub {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow: hidden;
+  font-size: 11.5px;
+}
+
+.sidebar-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sidebar-tab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background-color 140ms var(--ease-out-expo),
+    color 140ms var(--ease-out-expo),
+    border-color 140ms var(--ease-out-expo),
+    box-shadow 140ms var(--ease-out-expo);
+}
+
+.sidebar-tab:hover:not(.active) {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.sidebar-tab.active {
+  background: var(--nav-active-bg);
+  color: var(--nav-active-text);
+  border-color: var(--border-subtle);
+  font-weight: 600;
+  box-shadow: var(--shadow-pill-active);
+}
+
+.sidebar-tab-portal {
+  margin-top: 8px;
+  padding-top: 10px;
+  position: relative;
+}
+
+.sidebar-tab-portal::before {
+  content: "";
+  position: absolute;
+  top: -4px;
+  left: 6px;
+  right: 6px;
+  height: 1px;
+  background: var(--border-subtle);
+}
+
+.nav-badge {
+  font-size: 11px;
+  font-family: var(--font-code); /* deslop-ignore 34 */
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.nav-badge-warn {
+  background: var(--warning-bg);
+  color: var(--warning);
+  border-color: var(--warning-border);
+}
+
+.sidebar-bottom {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.sidebar-utility-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sidebar-utility-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-keycap-secondary);
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-out-expo),
+    color 140ms var(--ease-out-expo),
+    border-color 140ms var(--ease-out-expo);
+}
+
+.sidebar-utility-btn:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.sidebar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 4px;
+}
+
+.telemetry-dot {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.sidebar .brand-footer {
+  margin-top: 0;
+  padding: 8px 4px 0;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+
+.main-column {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.sidebar-topbar {
+  min-height: 58px;
+  padding: 10px 24px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-shrink: 0;
+}
+
+.topbar-heading {
+  min-width: 0;
+}
+
+.topbar-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.topbar-subtitle {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.btn-privacy {
+  gap: 6px;
+}
+
+.btn-privacy-on {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.privacy-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+.btn-privacy-on .privacy-dot {
+  background: var(--success);
+  opacity: 1;
+}
+
 /* Scrollable Canvas with Sticky Top Floating Dock */
 .workspace-scroll {
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 14px 28px 44px;
+  scrollbar-gutter: stable;
+  padding: 0 28px 44px;
   container-type: inline-size;
   container-name: workspace;
 }
@@ -27,18 +283,21 @@
   position: sticky;
   top: 0;
   z-index: 45;
-  max-width: 780px;
-  margin: 0 auto 20px;
-  padding-top: 2px;
+  margin: 0 -28px 12px;
+  padding: 14px 28px 10px;
+  background: linear-gradient(
+    to bottom,
+    var(--bg-canvas) 0%,
+    var(--bg-canvas) 74%,
+    transparent 100%
+  );
   pointer-events: none;
-}
-
-.floating-chrome-wrap.floating-wide {
-  max-width: 960px;
 }
 
 .floating-dock {
   pointer-events: auto;
+  max-width: 860px;
+  margin: 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -152,7 +411,7 @@
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -168,7 +427,6 @@
 .nav-item.active {
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-weight: 600;
   box-shadow: var(--shadow-pill-active);
 }
 
@@ -241,7 +499,7 @@
 }
 
 .workspace-inner {
-  max-width: 780px;
+  max-width: 860px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -249,20 +507,27 @@
   min-width: 0;
 }
 
-.workspace-inner.workspace-wide {
-  max-width: 960px;
+.layout-sidebar .workspace-scroll {
+  padding: 18px 24px 36px;
 }
 
-.workspace-scroll::-webkit-scrollbar {
+.layout-sidebar .workspace-inner {
+  max-width: 1080px;
+}
+
+.workspace-scroll::-webkit-scrollbar,
+.sidebar::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
-.workspace-scroll::-webkit-scrollbar-track {
+.workspace-scroll::-webkit-scrollbar-track,
+.sidebar::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.workspace-scroll::-webkit-scrollbar-thumb {
+.workspace-scroll::-webkit-scrollbar-thumb,
+.sidebar::-webkit-scrollbar-thumb {
   background: var(--border-subtle);
   border-radius: 6px;
 }
@@ -350,9 +615,62 @@
   }
 }
 
+@media (max-width: 820px) {
+  .app-shell.layout-sidebar {
+    flex-direction: column;
+  }
+
+  .sidebar {
+    width: 100%;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 10px 14px;
+  }
+
+  .sidebar-tabs {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .sidebar-tab {
+    width: auto;
+  }
+
+  .sidebar-tab-portal {
+    margin-top: 0;
+    padding-top: 8px;
+  }
+
+  .sidebar-tab-portal::before {
+    display: none;
+  }
+
+  .sidebar-bottom {
+    padding-top: 8px;
+  }
+
+  .sidebar-meta {
+    display: none;
+  }
+
+  .sidebar-topbar {
+    padding: 10px 14px;
+    flex-wrap: wrap;
+  }
+
+  .layout-sidebar .workspace-scroll {
+    padding: 14px 14px 32px;
+  }
+}
+
 @media (max-width: 780px) {
   .workspace-scroll {
-    padding: 12px 14px 32px;
+    padding: 0 14px 32px;
+  }
+
+  .floating-chrome-wrap {
+    margin: 0 -14px 10px;
+    padding: 12px 14px 8px;
   }
 
   .floating-dock {

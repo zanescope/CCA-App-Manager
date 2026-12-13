@@ -1,7 +1,12 @@
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { CheckIcon } from "../../ui/Icons";
-import { CLIENT_DISPLAY_NAMES, needsPortableCopy, type ClientKey } from "./clientMetadata";
+import {
+  CLIENT_DISPLAY_NAMES,
+  isClientLocalized,
+  needsPortableCopy,
+  type ClientKey,
+} from "./clientMetadata";
 import type { LocalizationController } from "./useLocalization";
 
 export interface ClientLocalizationCardProps {
@@ -24,6 +29,7 @@ export function ClientLocalizationCard({
     handleOneClickLocalizeMsixClaude,
     handleLocalizeAntigravity,
     handleRestore,
+    handleLaunchApp,
   } = actions;
 
   const isCodex = client === "codex";
@@ -53,6 +59,7 @@ export function ClientLocalizationCard({
     : isClaude
       ? Boolean(scan?.claude.hasBackup)
       : Boolean(scan?.antigravity.hasBackup);
+  const isLocalized = isClientLocalized(client, scan);
 
   const backupPending = Boolean(scan?.backupCheckPending && detected);
   const autoPortable = needsPortableCopy(client, scan);
@@ -62,7 +69,7 @@ export function ClientLocalizationCard({
       if (autoPortable) {
         await handleOneClickLocalizeMsixCodex?.(installRoot);
       } else {
-        await handleLocalizeCodex(asarPath);
+        await handleLocalizeCodex(asarPath, installRoot);
       }
       return;
     }
@@ -70,11 +77,11 @@ export function ClientLocalizationCard({
       if (autoPortable) {
         await handleOneClickLocalizeMsixClaude?.(installRoot);
       } else {
-        await handleLocalizeClaude(asarPath);
+        await handleLocalizeClaude(asarPath, installRoot);
       }
       return;
     }
-    await handleLocalizeAntigravity(asarPath);
+    await handleLocalizeAntigravity(asarPath, installRoot);
   }
 
   const canLocalize = detected && (autoPortable ? Boolean(installRoot) : Boolean(asarPath));
@@ -88,23 +95,39 @@ export function ClientLocalizationCard({
         : "claude:LocalizeClaude"
       : "antigravity:LocalizeAntigravity";
 
-  const canRestore = detected && hasBackup && Boolean(asarPath) && !(isClaude && scan?.claude.installKind === "msix-store");
+  const canRestore =
+    detected &&
+    hasBackup &&
+    isLocalized &&
+    Boolean(asarPath) &&
+    !(isClaude && scan?.claude.installKind === "msix-store");
+  const canLaunch = detected && Boolean(installRoot) && !autoPortable && Boolean(handleLaunchApp);
 
   if (stepState === "done") {
     return (
-      <section className="step-card step-card--done" aria-label="第 2 步：界面汉化">
+      <section className="step-card step-card--row step-card--done" aria-label="第 2 步：汉化增强">
         <div className="step-header">
           <div className="step-title-group">
             <span className="step-index step-index--done" aria-hidden="true">
               <CheckIcon size={14} />
             </span>
-            <h3 className="step-heading">界面汉化</h3>
-            <span className="step-summary">{backupPending ? "校验中…" : "已存在原版备份"}</span>
+            <h3 className="step-heading">汉化增强</h3>
+            <span className="step-summary">{backupPending ? "校验中…" : "已完成汉化"}</span>
           </div>
           <div className="step-inline-actions">
+            {canLaunch && (
+              <BusyButton
+                busyKey={`${client}:LaunchApp`}
+                className="btn step-inline-btn"
+                title={`打开 ${clientName}`}
+                onAction={() => handleLaunchApp(client, installRoot)}
+              >
+                打开应用
+              </BusyButton>
+            )}
             <BusyButton
               busyKey={busyKey}
-              className="btn btn-text"
+              className="btn step-inline-btn"
               disabled={!canLocalize}
               onAction={runLocalize}
             >
@@ -113,8 +136,8 @@ export function ClientLocalizationCard({
             {canRestore && (
               <BusyButton
                 busyKey={`${client}:Restore`}
-                className="btn btn-text"
-                onAction={() => handleRestore(client, asarPath)}
+                className="btn step-inline-btn"
+                onAction={() => handleRestore(client, asarPath, installRoot)}
               >
                 一键还原
               </BusyButton>
@@ -129,44 +152,48 @@ export function ClientLocalizationCard({
 
   return (
     <section
-      className={`step-card ${isActive ? "step-card--active" : "step-card--waiting"}`}
-      aria-label="第 2 步：界面汉化"
+      className={`step-card step-card--row ${isActive ? "step-card--active" : !detected ? "step-card--waiting" : ""}`}
+      aria-label="第 2 步：汉化增强"
     >
       <div className="step-header">
         <div className="step-title-group">
           <span className={`step-index ${isActive ? "step-index--active" : ""}`} aria-hidden="true">
             2
           </span>
-          <h3 className="step-heading">界面汉化</h3>
-          {!detected && <span className="step-summary">完成第 1 步后可用</span>}
-          {backupPending && <span className="step-summary">校验备份中…</span>}
+          <h3 className="step-heading">汉化增强</h3>
+          {!detected ? (
+            <span className="step-summary">完成第 1 步后可用</span>
+          ) : backupPending ? (
+            <span className="step-summary">校验备份中…</span>
+          ) : hasBackup ? (
+            <span className="step-summary">当前为原版，已保留备份</span>
+          ) : (
+            <span className="step-summary">如正在运行将自动提示关闭</span>
+          )}
         </div>
-      </div>
 
-      {detected && (
-        <div className="step-body">
-          <div className="step-action-row">
+        {detected && (
+          <div className="step-inline-actions">
+            {canRestore && (
+              <BusyButton
+                busyKey={`${client}:Restore`}
+                className="btn step-inline-btn"
+                onAction={() => handleRestore(client, asarPath, installRoot)}
+              >
+                一键还原
+              </BusyButton>
+            )}
             <BusyButton
               busyKey={busyKey}
-              className={isActive ? "btn btn-primary" : "btn"}
+              className="btn btn-primary step-cta-btn"
               disabled={!canLocalize}
               onAction={runLocalize}
             >
               一键汉化
             </BusyButton>
-            {canRestore && (
-              <BusyButton
-                busyKey={`${client}:Restore`}
-                className="btn btn-text"
-                onAction={() => handleRestore(client, asarPath)}
-              >
-                一键还原
-              </BusyButton>
-            )}
           </div>
-          <p className="inline-tip m-0">汉化前请先退出 {clientName}。</p>
-        </div>
-      )}
+        )}
+      </div>
     </section>
   );
 }
