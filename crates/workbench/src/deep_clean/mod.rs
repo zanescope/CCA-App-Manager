@@ -407,6 +407,11 @@ fn has_symlink_or_reparse_ancestor(target: &Path) -> bool {
         if ancestor.parent().is_none() {
             continue;
         }
+        // On macOS, `/var`, `/tmp`, and `/etc` are immutable OS symlinks to `/private/*`.
+        #[cfg(target_os = "macos")]
+        if matches!(ancestor.to_str(), Some("/var" | "/tmp" | "/etc")) {
+            continue;
+        }
         if let Ok(meta) = fs::symlink_metadata(ancestor) {
             if meta.file_type().is_symlink() || is_symlink_or_reparse(ancestor).unwrap_or(true) {
                 return true;

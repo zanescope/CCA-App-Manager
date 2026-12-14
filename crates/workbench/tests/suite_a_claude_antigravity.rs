@@ -1777,6 +1777,8 @@ fn antigravity_unverified_upgrade_accept_and_structural_standalone_localize_pres
     assert_eq!(fs::read(&exe_path).unwrap(), orig_exe);
 
     // 5. Launch desktop app inside authorized root succeeds & logs `launch-app`, while rejecting unauthorized roots.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fs::write(target.install_root.join("antigravity"), b"#!/bin/sh\n").unwrap();
     let mut spawned_program: Option<String> = None;
     let launched = coord
         .launch_desktop_app_with_spawner("antigravity", &target.install_root, |cmd| {
