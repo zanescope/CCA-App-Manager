@@ -630,7 +630,11 @@ fn remove_dir_contents_no_follow(dir: &Path) -> Result<(), WorkbenchError> {
             // Remove ONLY the link/junction stub itself — NEVER recurse into link targets!
             #[cfg(windows)]
             {
-                if meta.is_dir() {
+                use std::os::windows::fs::{FileTypeExt, MetadataExt};
+                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+                let is_dir_link = meta.file_type().is_symlink_dir()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if is_dir_link {
                     let _ = retry_transient_fs(|| fs::remove_dir(&p));
                 } else {
                     let _ = retry_transient_fs(|| fs::remove_file(&p));
@@ -1512,8 +1516,20 @@ mod tests {
         fs::create_dir_all(&cache_dir).unwrap();
         fs::write(cache_dir.join("junk.bin"), b"junk").unwrap();
         #[cfg(windows)]
-        let linked =
-            std::os::windows::fs::symlink_dir(&external_precious, cache_dir.join("linked")).is_ok();
+        let linked = {
+            let link_path = cache_dir.join("linked");
+            if std::os::windows::fs::symlink_dir(&external_precious, &link_path).is_ok() {
+                true
+            } else {
+                // Non-elevated Windows without Developer Mode still allows NTFS directory junctions.
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link_path)
+                    .arg(&external_precious)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+        };
         #[cfg(unix)]
         let linked =
             std::os::unix::fs::symlink(&external_precious, cache_dir.join("linked")).is_ok();

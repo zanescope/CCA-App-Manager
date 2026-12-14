@@ -157,6 +157,7 @@ fn normalize_http_proxy_url(raw: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+#[cfg(any(windows, test))]
 fn parse_windows_proxy_server(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
