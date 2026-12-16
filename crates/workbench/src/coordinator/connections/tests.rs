@@ -139,6 +139,18 @@ fn connection_guard_blocks_native_claude_and_named_clis_and_scanned_codex_helper
     }
     c.connection_client_closed(Client::ClaudeCode, &named("node.exe", None))
         .unwrap();
+    // LocalSystem CoworkVMService (`cowork-svc.exe`) stays running after Claude Desktop exits
+    // and must NOT block saving Claude Desktop / Claude Code connection profiles.
+    c.connection_client_closed(Client::ClaudeDesktop, &named("cowork-svc.exe", None))
+        .unwrap();
+    c.connection_client_closed(Client::ClaudeCode, &named("cowork-svc.exe", None))
+        .unwrap();
+    assert_eq!(
+        c.connection_client_closed(Client::ClaudeDesktop, &named("Claude.exe", None))
+            .unwrap_err()
+            .code,
+        ErrorCode::ProcessRunning
+    );
     c.connection_client_closed(
         Client::Codex,
         &named(

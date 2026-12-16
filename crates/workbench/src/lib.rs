@@ -6,6 +6,7 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod audit_store;
+pub mod claude_protocol;
 mod client_adapter;
 pub mod config_health;
 pub mod coordinator;
@@ -13,6 +14,7 @@ pub mod deep_clean;
 pub mod diagnostics;
 mod download;
 pub mod error;
+pub mod host_integration;
 mod installer_trust;
 pub mod operation_guard;
 pub mod pack_updates;
@@ -23,6 +25,7 @@ pub mod process_guard;
 pub mod queries;
 pub mod redaction;
 pub mod scan;
+pub mod shortcut_manager;
 pub mod signature_registry;
 pub mod store_upgrade;
 pub mod verification;
@@ -46,6 +49,10 @@ pub use fs_guard::is_symlink_or_reparse;
 pub fn claude_code_settings_path_readonly() -> Option<std::path::PathBuf> {
     coordinator::connections::claude_code_home().map(|dir| dir.join("settings.json"))
 }
+pub use claude_protocol::{
+    ClaudeInstallOption, ClaudeProtocolApplyResult, ClaudeProtocolStatus, ClientProtocolStatus,
+    ANTIGRAVITY_WIN32_PROGID, CLAUDE_WIN32_PROGID, CODEX_WIN32_PROGID,
+};
 pub use config_health::{
     inspect_config_health, ConfigHealthIssue, ConfigHealthReport, ConfigHealthStatus,
     PendingTransactionSummary,
@@ -53,13 +60,14 @@ pub use config_health::{
 pub use connections::{
     vault::{CredentialVault, SystemVault},
     Client as ConnectionClient, ConnectionError, ConnectionStatus, EndpointPolicy, OfficialProfile,
-    PortalProbeContext, PortalProbeCredential, ProviderProfile, SecretBytes,
-    Selection as ConnectionSelection, Slot as ConnectionSlot, SwitchPreview,
+    PortalProbeContext, PortalProbeCredential, ProviderProfile, SavedConnectionProfile,
+    SecretBytes, Selection as ConnectionSelection, Slot as ConnectionSlot, SwitchPreview,
 };
 pub use coordinator::{
     default_claude_portable_dir, AcceptUnverifiedVersionReport, AntigravityAppPluginInstallResult,
-    AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AntigravityPortalRouteState,
-    ClaudePortableCloneReport, ClaudePortalApplyResult, ClaudePortalRemoveResult,
+    AntigravityPortalApplyResult, AntigravityPortalExtras, AntigravityPortalRemoveResult,
+    AntigravityPortalRouteState, AntigravityPortalWebAction, ClaudePortableCloneReport,
+    ClaudePortalApplyResult, ClaudePortalExtras, ClaudePortalRemoveResult, ClaudePortalWebAction,
     ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, CodexAccountSidebarAction,
     CodexAccountSidebarPreview, CodexNativeMcpInstallReport, LaunchDesktopAppReport,
 };
@@ -81,6 +89,9 @@ pub use electron_state::{
     PlatformSignatureVerifier,
 };
 pub use error::{ErrorCode, IpcError, WorkbenchError};
+pub use host_integration::{
+    HostIntegration, NoopHostIntegration, ProtocolSyncRequest, SystemHostIntegration,
+};
 pub use i18n_pack::{PackLocale, TargetApp};
 pub use installer::{
     build_zip_from_files, CatalogAppKind, DirPublishFault, DirPublishOutcome, InstallerKind,
@@ -94,6 +105,7 @@ pub use operation_guard::{
 pub use pack_updates::{ClearOverridePacksReport, RemotePackSyncReport};
 pub use privacy_mode::PrivacyMode;
 pub use probe_cooldown::PortalProbeCooldown;
+pub use shortcut_manager::{ShortcutDirs, ShortcutSyncSpec, CODEX_LAUNCHER_EXE_NAME};
 pub use signature_registry::{SignatureVerifierPolicy, SignatureVerifierRegistry};
 pub use store_upgrade::{
     CodexStorePackageVersions, CodexStoreUpgradeMethod, CodexStoreUpgradeOptions,

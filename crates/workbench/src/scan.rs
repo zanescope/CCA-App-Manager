@@ -1,5 +1,8 @@
 //! Read-only installation discovery and explicit scan audit.
 
+use crate::claude_protocol::{
+    read_preferred_claude_track, ClaudeInstallOption, ClaudeProtocolStatus, ClientProtocolStatus,
+};
 use crate::{ErrorCode, WorkbenchError};
 use adapter_antigravity::{detect_antigravity_installation, AntigravityInstallation};
 use adapter_claude::{
@@ -145,8 +148,28 @@ pub struct AllAppsScanReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub codex_msix_package_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_msix_install_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_protocol_status: Option<ClientProtocolStatus>,
     pub claude: ClaudeInstallation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub claude_msix_package_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub claude_msix_install_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_install_options: Vec<ClaudeInstallOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub claude_protocol_status: Option<ClaudeProtocolStatus>,
     pub antigravity: AntigravityInstallation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub antigravity_protocol_status: Option<ClientProtocolStatus>,
 }
 
 fn scan_target(
@@ -210,11 +233,44 @@ pub(crate) fn discover_native_claude_installation(
     )
 }
 
+/// Directly inspect the Windows Store / MSIX Claude installation regardless of whether an
+/// official Squirrel installation also coexists on the host.
+pub(crate) fn discover_store_claude_msix_installation(
+    coordinator: &crate::coordinator::OperationCoordinator,
+) -> Option<(String, PathBuf)> {
+    let roots = coordinator
+        .signature_verifier_for("claude")
+        .discover_store_package_roots("Claude");
+    if roots.is_empty() {
+        return None;
+    }
+    let found = detect_claude_installation_with_registered_store_roots(&roots);
+    if !found.detected || found.install_kind != "msix-store" {
+        return None;
+    }
+    let root = PathBuf::from(found.install_root.as_deref()?);
+    let asar = found
+        .app_asar_path
+        .as_deref()
+        .or(found.frontend_asar_path.as_deref());
+    let version = detect_local_app_version(asar, found.install_root.as_deref())?;
+    Some((version, root))
+}
+
 pub fn scan_all_apps(
     coordinator: &crate::coordinator::OperationCoordinator,
     manual: bool,
 ) -> Result<AllAppsScanReport, WorkbenchError> {
     scan_all_apps_with_preview(coordinator, manual, |_| {})
+}
+
+/// Fast discovery-only scan that updates `PathGuard` and probes protocol status without running
+/// the heavy backup/portal ASAR inspection pass (used by rapid track/protocol toggles before the
+/// UI triggers its normal refresh).
+pub(crate) fn scan_all_apps_discovery_only(
+    coordinator: &crate::coordinator::OperationCoordinator,
+) -> Result<AllAppsScanReport, WorkbenchError> {
+    scan_all_apps_inner(coordinator, false, false, |_| {})
 }
 
 /// Report discovery immediately after the native inventory is registered.
@@ -224,52 +280,104 @@ pub fn scan_all_apps_with_preview(
     manual: bool,
     preview: impl FnOnce(&AllAppsScanReport),
 ) -> Result<AllAppsScanReport, WorkbenchError> {
-    let (codex, claude, antigravity) = std::thread::scope(|scope| {
-        let claude = scope.spawn(|| {
-            let mut found = detect_claude_installation();
-            if !found.detected {
-                let roots = coordinator
-                    .signature_verifier_for("claude")
-                    .discover_store_package_roots("Claude");
-                if !roots.is_empty() {
-                    found = detect_claude_installation_with_registered_store_roots(&roots);
-                }
-            }
-            found
-        });
-        let antigravity = scope.spawn(detect_antigravity_installation);
-        let codex_home = coordinator
-            .codex_config_path
-            .as_deref()
-            .and_then(Path::parent);
-        let mut codex = detect_codex_installation_in_home(codex_home);
-        if !codex.detected {
-            let roots = coordinator
-                .signature_verifier_for("codex")
-                .discover_store_package_roots("OpenAI.Codex");
-            if !roots.is_empty() {
-                codex = detect_codex_installation_in_home_with_registered_store_roots(
-                    codex_home, &roots,
-                );
-            }
-        }
-        let claude = claude.join();
-        let antigravity = antigravity.join();
-        Ok::<_, WorkbenchError>((
-            codex,
-            claude.map_err(|_| WorkbenchError::unknown("Claude 安装探测失败"))?,
-            antigravity.map_err(|_| WorkbenchError::unknown("Antigravity 安装探测失败"))?,
-        ))
-    })?;
-    scan_results(coordinator, manual, codex, claude, antigravity, preview)
+    scan_all_apps_inner(coordinator, manual, true, preview)
 }
 
+fn scan_all_apps_inner(
+    coordinator: &crate::coordinator::OperationCoordinator,
+    manual: bool,
+    inspect_backups: bool,
+    preview: impl FnOnce(&AllAppsScanReport),
+) -> Result<AllAppsScanReport, WorkbenchError> {
+    let ((codex, codex_store_roots), (claude, claude_store_roots), antigravity) =
+        std::thread::scope(|scope| {
+            let claude = scope.spawn(|| {
+                let mut found = detect_claude_installation();
+                let store_roots = if found.install_kind != "msix-store" {
+                    let roots = coordinator
+                        .signature_verifier_for("claude")
+                        .discover_store_package_roots("Claude");
+                    if !found.detected && !roots.is_empty() {
+                        found = detect_claude_installation_with_registered_store_roots(&roots);
+                    }
+                    roots
+                } else {
+                    Vec::new()
+                };
+                (found, store_roots)
+            });
+            let antigravity = scope.spawn(detect_antigravity_installation);
+            let codex_home = coordinator
+                .codex_config_path
+                .as_deref()
+                .and_then(Path::parent);
+            let mut codex = detect_codex_installation_in_home(codex_home);
+            let codex_store_roots = if codex.install_kind != "msix-store" {
+                let roots = coordinator
+                    .signature_verifier_for("codex")
+                    .discover_store_package_roots("OpenAI.Codex");
+                if !codex.detected && !roots.is_empty() {
+                    codex = detect_codex_installation_in_home_with_registered_store_roots(
+                        codex_home, &roots,
+                    );
+                }
+                roots
+            } else {
+                Vec::new()
+            };
+            let claude = claude.join();
+            let antigravity = antigravity.join();
+            Ok::<_, WorkbenchError>((
+                (codex, codex_store_roots),
+                claude.map_err(|_| WorkbenchError::unknown("Claude 安装探测失败"))?,
+                antigravity.map_err(|_| WorkbenchError::unknown("Antigravity 安装探测失败"))?,
+            ))
+        })?;
+    scan_results_inner(
+        coordinator,
+        manual,
+        inspect_backups,
+        codex,
+        claude,
+        antigravity,
+        Some(codex_store_roots),
+        Some(claude_store_roots),
+        preview,
+    )
+}
+
+#[cfg(test)]
 fn scan_results(
     coordinator: &crate::coordinator::OperationCoordinator,
     manual: bool,
+    codex: CodexInstallation,
+    claude: ClaudeInstallation,
+    antigravity: AntigravityInstallation,
+    preview: impl FnOnce(&AllAppsScanReport),
+) -> Result<AllAppsScanReport, WorkbenchError> {
+    scan_results_inner(
+        coordinator,
+        manual,
+        true,
+        codex,
+        claude,
+        antigravity,
+        Some(Vec::new()),
+        Some(Vec::new()),
+        preview,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_results_inner(
+    coordinator: &crate::coordinator::OperationCoordinator,
+    manual: bool,
+    inspect_backups: bool,
     mut codex: CodexInstallation,
     mut claude: ClaudeInstallation,
     mut antigravity: AntigravityInstallation,
+    pre_discovered_codex_store_roots: Option<Vec<PathBuf>>,
+    pre_discovered_claude_store_roots: Option<Vec<PathBuf>>,
     preview: impl FnOnce(&AllAppsScanReport),
 ) -> Result<AllAppsScanReport, WorkbenchError> {
     // Merge persisted custom portable installations (strictly read-only on scan!)
@@ -449,26 +557,33 @@ fn scan_results(
     } else {
         None
     };
-    let discovered_codex_store_roots: Vec<PathBuf> = if codex.install_kind == "portable" {
-        coordinator
-            .signature_verifier_for("codex")
-            .discover_store_package_roots("OpenAI.Codex")
+    let discovered_codex_store_roots: Vec<PathBuf> = if codex.install_kind != "msix-store" {
+        pre_discovered_codex_store_roots.unwrap_or_else(|| {
+            coordinator
+                .signature_verifier_for("codex")
+                .discover_store_package_roots("OpenAI.Codex")
+        })
     } else {
         Vec::new()
     };
-    let codex_msix_package_version = originally_detected_msix_root
-        .as_deref()
-        .and_then(read_appx_manifest_version)
-        .or_else(|| {
-            // A preferred portable copy can mask the registered Store installation.
+    let best_codex_msix_root: Option<PathBuf> =
+        originally_detected_msix_root.clone().or_else(|| {
             discovered_codex_store_roots
                 .iter()
-                .filter_map(|p| read_appx_manifest_version(p))
                 .max_by(|a, b| {
-                    crate::store_upgrade::compare_dotted_versions(a, b)
+                    let va = read_appx_manifest_version(a).unwrap_or_default();
+                    let vb = read_appx_manifest_version(b).unwrap_or_default();
+                    crate::store_upgrade::compare_dotted_versions(&va, &vb)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
+                .cloned()
         });
+    let codex_msix_install_root = best_codex_msix_root
+        .as_ref()
+        .map(|p| p.display().to_string());
+    let codex_msix_package_version = best_codex_msix_root
+        .as_deref()
+        .and_then(read_appx_manifest_version);
 
     let selected_custom = persisted_codex_targets
         .iter()
@@ -521,21 +636,72 @@ fn scan_results(
         }
     }
 
+    let originally_detected_claude_official = if claude.install_kind == "official-installer" {
+        scan_target(
+            "claude",
+            claude.install_root.as_deref(),
+            claude.app_asar_path.as_deref(),
+            claude.frontend_asar_path.as_deref(),
+            claude.exe_path.as_deref(),
+        )
+    } else {
+        None
+    };
     let originally_detected_claude_msix_root = if claude.install_kind == "msix-store" {
         claude.install_root.as_deref().map(PathBuf::from)
     } else {
         None
     };
     let discovered_claude_store_roots: Vec<PathBuf> = if claude.install_kind != "msix-store" {
-        coordinator
-            .signature_verifier_for("claude")
-            .discover_store_package_roots("Claude")
+        pre_discovered_claude_store_roots.unwrap_or_else(|| {
+            coordinator
+                .signature_verifier_for("claude")
+                .discover_store_package_roots("Claude")
+        })
     } else {
         Vec::new()
     };
+    let best_claude_msix_root: Option<PathBuf> =
+        originally_detected_claude_msix_root.clone().or_else(|| {
+            discovered_claude_store_roots
+                .iter()
+                .filter(|root| {
+                    let res = root.join("app").join("resources");
+                    res.join("app.asar").is_file() || res.join("ion-dist.asar").is_file()
+                })
+                .max_by(|a, b| {
+                    let va = read_appx_manifest_version(a).unwrap_or_default();
+                    let vb = read_appx_manifest_version(b).unwrap_or_default();
+                    crate::store_upgrade::compare_dotted_versions(&va, &vb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .cloned()
+        });
+    let claude_msix_install_root = best_claude_msix_root
+        .as_ref()
+        .map(|p| p.display().to_string());
+    let claude_msix_package_version = best_claude_msix_root
+        .as_deref()
+        .and_then(read_appx_manifest_version)
+        .as_deref()
+        .and_then(normalize_appx_identity_version);
 
-    if let Some(latest_claude_portable) = persisted_claude_targets.last() {
-        if !claude.detected || claude.install_kind == "msix-store" {
+    // Unified 2-channel model for Claude (identical to Codex on the Store channel):
+    // - "official": Official Squirrel installer (%LOCALAPPDATA%\AnthropicClaude)
+    // - "store":    Microsoft Store channel (transparently backed by the portable copy when
+    //               created, or raw MSIX when no portable copy exists yet).
+    let preferred_claude_track = read_preferred_claude_track(&coordinator.shared_state);
+    let latest_claude_portable = persisted_claude_targets.last().cloned();
+    let has_official_track = originally_detected_claude_official.is_some();
+    let has_store_track = latest_claude_portable.is_some() || best_claude_msix_root.is_some();
+    let use_store_track = match preferred_claude_track.as_deref() {
+        Some("store") if has_store_track => true,
+        Some("official") if has_official_track => false,
+        _ => !has_official_track && has_store_track,
+    };
+
+    if use_store_track {
+        if let Some(ref latest_claude_portable) = latest_claude_portable {
             claude.detected = true;
             claude.install_kind = "portable".into();
             claude.install_root = Some(latest_claude_portable.install_root.display().to_string());
@@ -554,6 +720,79 @@ fn scan_results(
             claude.notes.push(
                 "已加载本机登记的 Claude Desktop 便携副本，可进行双 ASAR 汉化、进程内入口配置与一键还原。".into(),
             );
+        } else if let Some(ref msix_root) = best_claude_msix_root {
+            let resources = msix_root.join("app").join("resources");
+            let app_asar = resources.join("app.asar");
+            let ion_asar = resources.join("ion-dist.asar");
+            let exe = msix_root.join("app").join("Claude.exe");
+            claude.detected = true;
+            claude.install_kind = "msix-store".into();
+            claude.install_root = Some(msix_root.display().to_string());
+            claude.app_asar_path = app_asar.is_file().then(|| app_asar.display().to_string());
+            claude.frontend_asar_path = ion_asar.is_file().then(|| ion_asar.display().to_string());
+            claude.exe_path = exe.is_file().then(|| exe.display().to_string());
+            claude
+                .notes
+                .retain(|n| !n.contains("未在本机默认目录检测到"));
+            if !claude
+                .notes
+                .iter()
+                .any(|n| n.contains("MSIX") || n.contains("微软商店"))
+            {
+                claude.notes.push(
+                    "检测到微软商店版 Claude Desktop（WindowsApps 受系统只读保护），点击「一键汉化」将自动创建便携副本并完成汉化。".into(),
+                );
+            }
+        }
+    }
+
+    let mut claude_install_options: Vec<ClaudeInstallOption> = Vec::new();
+    if let Some(ref official) = originally_detected_claude_official {
+        let root_str = official.install_root.display().to_string();
+        let primary_str = official.primary_asar.display().to_string();
+        claude_install_options.push(ClaudeInstallOption {
+            track: "official".into(),
+            install_kind: "official-installer".into(),
+            label: "官网安装版".into(),
+            install_root: root_str.clone(),
+            exe_path: official.exe_path.as_ref().map(|p| p.display().to_string()),
+            app_version: detect_local_app_version(Some(&primary_str), Some(&root_str)),
+            active: !use_store_track,
+        });
+    }
+    if has_store_track {
+        if let Some(ref portable) = latest_claude_portable {
+            let root_str = portable.install_root.display().to_string();
+            let primary_str = portable.primary_asar.display().to_string();
+            claude_install_options.push(ClaudeInstallOption {
+                track: "store".into(),
+                install_kind: "portable".into(),
+                label: if best_claude_msix_root.is_some() {
+                    "微软商店版".into()
+                } else {
+                    "便携副本".into()
+                },
+                install_root: root_str.clone(),
+                exe_path: portable.exe_path.as_ref().map(|p| p.display().to_string()),
+                app_version: detect_local_app_version(Some(&primary_str), Some(&root_str))
+                    .or_else(|| claude_msix_package_version.clone()),
+                active: use_store_track,
+            });
+        } else if let Some(ref msix_root) = best_claude_msix_root {
+            let root_str = msix_root.display().to_string();
+            let app_asar = msix_root.join("app").join("resources").join("app.asar");
+            let exe = msix_root.join("app").join("Claude.exe");
+            let asar_str = app_asar.is_file().then(|| app_asar.display().to_string());
+            claude_install_options.push(ClaudeInstallOption {
+                track: "store".into(),
+                install_kind: "msix-store".into(),
+                label: "微软商店版".into(),
+                install_root: root_str.clone(),
+                exe_path: exe.is_file().then(|| exe.display().to_string()),
+                app_version: detect_local_app_version(asar_str.as_deref(), Some(&root_str))
+                    .or_else(|| claude_msix_package_version.clone()),
+                active: use_store_track,
+            });
         }
     }
 
@@ -618,6 +857,7 @@ fn scan_results(
         .into_iter()
         .chain(persisted_claude_targets)
         .chain(originally_detected_codex)
+        .chain(originally_detected_claude_official)
     {
         let p = tx_engine::checked_path(&custom.install_root)
             .unwrap_or_else(|_| custom.install_root.clone())
@@ -694,25 +934,78 @@ fn scan_results(
     antigravity.app_version = ag_version;
     codex.has_backup = false;
     codex.localized = false;
+    codex.portal_installed = false;
     claude.has_backup = false;
     claude.localized = false;
+    claude.portal_installed = false;
     antigravity.has_backup = false;
     antigravity.localized = false;
+    antigravity.portal_installed = false;
+    let codex_protocol_exe = if codex.install_kind == "portable" {
+        codex
+            .install_root
+            .as_deref()
+            .map(|r| Path::new(r).join(crate::CODEX_LAUNCHER_EXE_NAME))
+            .filter(|p| p.is_file())
+            .map(|p| p.display().to_string())
+            .or_else(|| codex.exe_path.clone())
+    } else {
+        codex.exe_path.clone()
+    };
+    let codex_protocol_status = if codex.detected {
+        coordinator
+            .host_integration
+            .probe_protocol("codex", codex_protocol_exe.as_deref())
+    } else {
+        None
+    };
+    let claude_protocol_status = if claude.detected {
+        coordinator
+            .host_integration
+            .probe_protocol("claude", claude.exe_path.as_deref())
+            .map(|s| ClaudeProtocolStatus::from(&s))
+    } else {
+        None
+    };
+    let ag_exe_for_protocol = antigravity
+        .install_root
+        .as_deref()
+        .map(|r| Path::new(r).join("Antigravity.exe"))
+        .filter(|p| p.is_file())
+        .map(|p| p.display().to_string());
+    let antigravity_protocol_status = if antigravity.detected {
+        coordinator
+            .host_integration
+            .probe_protocol("antigravity", ag_exe_for_protocol.as_deref())
+    } else {
+        None
+    };
     let mut report = AllAppsScanReport {
         scanned_at: Utc::now().to_rfc3339(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         codex,
         codex_msix_package_version,
+        codex_msix_install_root,
+        codex_protocol_status,
         claude,
+        claude_msix_package_version,
+        claude_msix_install_root,
+        claude_install_options,
+        claude_protocol_status,
         antigravity,
+        antigravity_protocol_status,
     };
     preview(&report);
+    if !inspect_backups {
+        return Ok(report);
+    }
     let results = std::thread::scope(|scope| {
         let probes = targets.each_ref().map(|target| {
             scope.spawn(move || {
                 let Some(target) = target else {
                     return (
+                        false,
                         false,
                         Ok(electron_state::baseline::ScanBackupStatus::default()),
                     );
@@ -722,18 +1015,38 @@ fn scan_results(
                         .secondary_asar
                         .as_ref()
                         .is_some_and(|p| default_backup_path(p).exists());
+                let portal_installed = if target.primary_asar.is_file() {
+                    match target.app.as_str() {
+                        "codex" => adapter_codex::account_portal::has_installed_sidebar_marker(
+                            &target.primary_asar,
+                        ),
+                        "claude" => {
+                            adapter_claude::inspect_claude_portal_installed(&target.primary_asar)
+                                .unwrap_or(false)
+                        }
+                        "antigravity" => adapter_antigravity::inspect_antigravity_portal_state(
+                            &target.primary_asar,
+                        )
+                        .map(|(has_portal, _)| has_portal)
+                        .unwrap_or(false),
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
                 let status = if target.primary_asar.is_file() {
                     let verifier = coordinator.signature_verifier_for(&target.app);
                     coordinator.scan_backup_status(target, verifier.as_ref())
                 } else {
                     Ok(electron_state::baseline::ScanBackupStatus::default())
                 };
-                (legacy, status)
+                (legacy, portal_installed, status)
             })
         });
         probes.map(|probe| {
             probe.join().unwrap_or_else(|_| {
                 (
+                    false,
                     false,
                     Err(WorkbenchError::new(
                         ErrorCode::PreconditionFailed,
@@ -743,26 +1056,30 @@ fn scan_results(
             })
         })
     });
-    for ((available, localized, notes), (legacy, result)) in [
+    for ((available, localized, portal_installed, notes), (legacy, has_portal, result)) in [
         (
             &mut report.codex.has_backup,
             &mut report.codex.localized,
+            &mut report.codex.portal_installed,
             &mut report.codex.notes,
         ),
         (
             &mut report.claude.has_backup,
             &mut report.claude.localized,
+            &mut report.claude.portal_installed,
             &mut report.claude.notes,
         ),
         (
             &mut report.antigravity.has_backup,
             &mut report.antigravity.localized,
+            &mut report.antigravity.portal_installed,
             &mut report.antigravity.notes,
         ),
     ]
     .into_iter()
     .zip(results)
     {
+        *portal_installed = has_portal;
         match result {
             Ok(status) => {
                 *available = status.has_backup;

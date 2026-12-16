@@ -1087,3 +1087,468 @@ fn claude_portable_sync_upgrades_registered_copy_and_blocks_downgrade_or_unregis
         .expect_err("must refuse downgrading a newer Claude portable copy");
     assert_eq!(err_downgrade.code, workbench::ErrorCode::PreconditionFailed);
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn claude_portable_clone_registers_managed_uninstall_and_reconciles_legacy_registered_copy() {
+    let tmp = tempdir().unwrap();
+    let store_root = tmp.path().join("store-claude");
+    let res = store_root.join("app").join("resources");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(
+        store_root.join("AppxManifest.xml"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<Package><Identity Name="Claude" Publisher="CN=Anthropic" Version="19.9903.1.0" /></Package>"#,
+    )
+    .unwrap();
+    let mut app_builder = AsarFixtureBuilder::new();
+    app_builder
+        .with_package_version("claude", "19.9903.1")
+        .add_text(
+            "dist/main.js",
+            r#"const menu = [{ label: "Quit Claude" }];"#,
+        );
+    let (app_bytes, app_sha) = app_builder.build_bytes().unwrap();
+    fs::write(res.join("app.asar"), &app_bytes).unwrap();
+    let exe = build_synthetic_electron_exe(&[("app.asar", &app_sha)]);
+    fs::write(store_root.join("app").join("Claude.exe"), &exe).unwrap();
+
+    let dest_portable = tmp.path().join("claude-portable");
+    let shared_dir = tmp.path().join("state");
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir.clone()),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "community",
+    );
+
+    // 1. Fresh Claude portable clone writes owned-files manifest AND registers managed-installs.json
+    let report = coordinator
+        .prepare_claude_portable_copy(&store_root, Some(&dest_portable), &NoProcesses)
+        .unwrap();
+    assert!(
+        dest_portable
+            .join(workbench::OWNED_FILES_MANIFEST_NAME)
+            .is_file(),
+        "Claude portable clone must write cca-owned-files manifest"
+    );
+    let managed = coordinator.list_managed_installations().unwrap();
+    assert_eq!(managed.len(), 1);
+    assert_eq!(managed[0].app_id, "claude");
+    assert_eq!(
+        managed[0].install_method,
+        installer::InstallerKind::PortableZip
+    );
+    assert_eq!(
+        workbench::claude_protocol::read_preferred_claude_track(&SharedStateRoot::with_base_dir(
+            shared_dir.clone()
+        ))
+        .as_deref(),
+        Some("store")
+    );
+
+    // 2. Simulate a pre-existing legacy Claude portable copy present ONLY in registered-installations.json
+    //    (managed-installs.json removed) and verify list -> preview -> execute uninstall all succeed cleanly!
+    let managed_json = shared_dir.join("managed-installs.json");
+    assert!(managed_json.is_file());
+    fs::remove_file(&managed_json).unwrap();
+
+    let reconciled = coordinator.list_managed_installations().unwrap();
+    assert_eq!(
+        reconciled.len(),
+        1,
+        "legacy registered Claude copy must appear in managed uninstall"
+    );
+    assert_eq!(reconciled[0].app_id, "claude");
+    assert_eq!(reconciled[0].version, "19.9903.1");
+    assert!(
+        !managed_json.exists(),
+        "list_managed_installations must remain strictly read-only"
+    );
+
+    let sel = installer::UninstallSelection::default();
+    let plan = coordinator
+        .preview_managed_uninstall(&reconciled[0].install_id, &sel, &[], &[])
+        .unwrap();
+    assert!(
+        plan.items
+            .iter()
+            .any(|i| i.will_remove && i.path == reconciled[0].install_root),
+        "uninstall plan must target Claude portable directory"
+    );
+    let exec = coordinator
+        .execute_managed_uninstall(
+            &reconciled[0].install_id,
+            &plan,
+            &sel,
+            &[],
+            &[],
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(!exec.removed_paths.is_empty());
+    assert!(
+        !Path::new(&report.dest_root).exists(),
+        "portable copy dir must be deleted"
+    );
+    assert!(coordinator.list_managed_installations().unwrap().is_empty());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn claude_portable_lifecycle_syncs_and_restores_host_protocol_and_shortcuts_via_mock_integration() {
+    use std::sync::{Arc, Mutex};
+    use workbench::{ClientProtocolStatus, HostIntegration, ProtocolSyncRequest, ShortcutSyncSpec};
+
+    #[derive(Default)]
+    struct RecordingHost {
+        events: Mutex<Vec<String>>,
+    }
+    impl HostIntegration for RecordingHost {
+        fn probe_protocol(
+            &self,
+            _app: &str,
+            _active_exe: Option<&str>,
+        ) -> Option<ClientProtocolStatus> {
+            None
+        }
+        fn sync_protocol(
+            &self,
+            _shared: &SharedStateRoot,
+            req: &ProtocolSyncRequest,
+        ) -> Result<(), workbench::WorkbenchError> {
+            self.events.lock().unwrap().push(format!(
+                "sync_protocol:{}:{}",
+                req.app,
+                req.target_exe.display()
+            ));
+            Ok(())
+        }
+        fn clear_or_restore_protocol(
+            &self,
+            _shared: &SharedStateRoot,
+            app: &str,
+            removed_root: Option<&Path>,
+            _fallback: Option<&ProtocolSyncRequest>,
+        ) -> Result<(), workbench::WorkbenchError> {
+            self.events.lock().unwrap().push(format!(
+                "clear_protocol:{}:{}",
+                app,
+                removed_root
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ));
+            Ok(())
+        }
+        fn open_default_apps_settings(&self) -> Result<(), workbench::WorkbenchError> {
+            Ok(())
+        }
+        fn sync_shortcuts(
+            &self,
+            _shared: &SharedStateRoot,
+            spec: &ShortcutSyncSpec,
+        ) -> Result<(), workbench::WorkbenchError> {
+            self.events.lock().unwrap().push(format!(
+                "sync_shortcuts:{}:{}",
+                spec.app, spec.is_portable_copy
+            ));
+            Ok(())
+        }
+        fn restore_shortcuts(
+            &self,
+            _shared: &SharedStateRoot,
+            app: &str,
+            owned_root: Option<&Path>,
+        ) -> Result<(), workbench::WorkbenchError> {
+            self.events.lock().unwrap().push(format!(
+                "restore_shortcuts:{}:{}",
+                app,
+                owned_root
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ));
+            Ok(())
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let store_root = tmp.path().join("store-claude");
+    let res = store_root.join("app").join("resources");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(
+        store_root.join("AppxManifest.xml"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<Package><Identity Name="Claude" Publisher="CN=Anthropic" Version="19.9903.1.0" /></Package>"#,
+    )
+    .unwrap();
+    let mut app_builder = AsarFixtureBuilder::new();
+    app_builder
+        .with_package_version("claude", "19.9903.1")
+        .add_text(
+            "dist/main.js",
+            r#"const menu = [{ label: "Quit Claude" }];"#,
+        );
+    let (app_bytes, app_sha) = app_builder.build_bytes().unwrap();
+    fs::write(res.join("app.asar"), &app_bytes).unwrap();
+    let exe = build_synthetic_electron_exe(&[("app.asar", &app_sha)]);
+    fs::write(store_root.join("app").join("Claude.exe"), &exe).unwrap();
+
+    let dest_portable = tmp.path().join("claude-portable");
+    let shared_dir = tmp.path().join("state");
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    let host = Arc::new(RecordingHost::default());
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "community",
+    )
+    .with_host_integration(host.clone());
+
+    let report = coordinator
+        .prepare_claude_portable_copy(&store_root, Some(&dest_portable), &NoProcesses)
+        .unwrap();
+    {
+        let evs = host.events.lock().unwrap();
+        assert!(
+            evs.iter()
+                .any(|e| e.starts_with("sync_protocol:claude:") && e.contains("Claude.exe")),
+            "cloning Claude portable copy must sync protocol via HostIntegration, got: {evs:?}"
+        );
+        assert!(
+            evs.iter().any(|e| e == "sync_shortcuts:claude:true"),
+            "cloning Claude portable copy must sync shortcuts via HostIntegration, got: {evs:?}"
+        );
+    }
+
+    let managed = coordinator.list_managed_installations().unwrap();
+    let sel = installer::UninstallSelection::default();
+    let plan = coordinator
+        .preview_managed_uninstall(&managed[0].install_id, &sel, &[], &[])
+        .unwrap();
+    coordinator
+        .execute_managed_uninstall(&managed[0].install_id, &plan, &sel, &[], &[], &NoProcesses)
+        .unwrap();
+    assert!(!Path::new(&report.dest_root).exists());
+    let evs = host.events.lock().unwrap();
+    assert!(
+        evs.iter().any(|e| e.starts_with("restore_shortcuts:claude:")),
+        "uninstalling Claude portable copy must restore shortcuts via HostIntegration, got: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|e| e.starts_with("clear_protocol:claude:")),
+        "uninstalling Claude portable copy must restore/clear protocol via HostIntegration, got: {evs:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn codex_dynamic_sidebar_coexists_with_localization_in_both_orders() {
+    use workbench::coordinator::CodexLocalizeOptions;
+    use workbench::{AccountSidebarAssets, AccountSidebarPolicy, CodexAccountSidebarAction};
+
+    let tmp = tempdir().unwrap();
+    let portable_root = tmp.path().join("CodexPortable");
+    let resources = portable_root.join("resources");
+    fs::create_dir_all(&resources).unwrap();
+
+    let orig_main_js = r#"const gate={get:(k,d)=>d};const i18n=gate.get("enable_i18n",false);this.executionHostRegistry.add("local",F),this.appServerConnectionRegistry=new tk.Qjw,this.appServerConnectionRegistry.addConnection("local",R);let e6=tm.Menu.buildFromTemplate(e5),e8=e6.getMenuItemById(tf.JzA.edit)?.submenu;console.log(i18n);"#;
+    let orig_preload_js = "(()=>{module.exports={}})();\n//# sourceMappingURL=preload.js.map";
+
+    let mut builder = AsarFixtureBuilder::new();
+    builder
+        .add_text(
+            "package.json",
+            r#"{"version":"26.1209.41427","main":".vite/build/early-bootstrap.js"}"#,
+        )
+        .add_text(".vite/build/early-bootstrap-916-test.js", orig_main_js)
+        .add_text(".vite/build/preload.js", orig_preload_js);
+    let (stock_asar_bytes, stock_hdr_sha) = builder.build_bytes().unwrap();
+
+    let asar_path = resources.join("app.asar");
+    let exe_path = portable_root.join("ChatGPT.exe");
+    fs::write(&asar_path, &stock_asar_bytes).unwrap();
+    let stock_exe_bytes = build_synthetic_electron_exe(&[("app.asar", &stock_hdr_sha)]);
+    fs::write(&exe_path, &stock_exe_bytes).unwrap();
+
+    let shared_dir = tmp.path().join("shared");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let codex_home = tmp.path().join("codex-home");
+    fs::create_dir_all(&codex_home).unwrap();
+    let codex_cfg = codex_home.join("config.toml");
+
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    let target = InstallTargetFiles {
+        app: "codex".into(),
+        install_root: portable_root.clone(),
+        primary_asar: asar_path.clone(),
+        secondary_asar: None,
+        exe_path: Some(exe_path.clone()),
+        explicit_app_version: None,
+    };
+    guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir.clone()),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "locked-test",
+    )
+    .with_codex_config_path(codex_cfg.clone());
+
+    // Register as managed portable installation via shared state registry
+    let reg_path = shared_dir.join("registered-installations.json");
+    let reg_json = serde_json::json!({
+        "schemaVersion": 1,
+        "entries": [{
+            "app": "codex",
+            "installRoot": portable_root.display().to_string(),
+            "primaryAsar": asar_path.display().to_string(),
+            "exePath": exe_path.display().to_string(),
+            "registeredAt": "2026-12-15T00:00:00Z"
+        }]
+    });
+    fs::write(&reg_path, serde_json::to_vec_pretty(&reg_json).unwrap()).unwrap();
+
+    let policy = AccountSidebarPolicy::validation_only("https://api.example.com/v1/models", 15)
+        .unwrap()
+        .with_windows_menu();
+    let preload_template = concat!(
+        "const routeSwitchEnabled = false;\n",
+        "const windowsEntrypoints = false;\n",
+        "const webActions = [];\n",
+        "const balanceEnabled = true;\n",
+    );
+    let assets = AccountSidebarAssets {
+        main: b"module.exports = { install() {}, withWindowsMenu(t) { return t; } };",
+        preload: preload_template.as_bytes(),
+        route_switch: None,
+    };
+
+    // Order A: Install sidebar FIRST on unpinned 26.1209.41427
+    let preview1 = coordinator
+        .preview_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Install,
+            Some(&policy),
+        )
+        .unwrap();
+    assert_eq!(preview1.version, "26.1209.41427");
+    coordinator
+        .apply_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Install,
+            &preview1.confirmation,
+            Some((&policy, assets)),
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(adapter_codex::account_portal::has_installed_sidebar_marker(
+        &asar_path
+    ));
+
+    // Localize AFTER sidebar install -> must succeed AND preserve sidebar hooks!
+    let verifier = coordinator.signature_verifier_for("codex");
+    coordinator
+        .execute_guarded_codex_localize(
+            &target,
+            &CodexLocalizeOptions {
+                locale: PackLocale::ZhCn,
+                override_pack_dir: None,
+                force_locale_override: false,
+                patch_config_toml: true,
+            },
+            "tx-codex-coexist-loc",
+            verifier.as_ref(),
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(adapter_codex::account_portal::has_installed_sidebar_marker(
+        &asar_path
+    ));
+    {
+        let parsed = asar_core::open_header(&asar_path).unwrap();
+        let main_js = parsed
+            .read_entry_utf8(".vite/build/early-bootstrap-916-test.js")
+            .unwrap();
+        assert!(
+            main_js.contains(r#"gate.get("enable_i18n", true)"#)
+                || main_js.contains(r#"gate.get("enable_i18n",true)"#)
+        );
+        assert!(main_js.contains("CCA_CODEX_PORTAL_BEGIN"));
+        assert!(main_js.contains("withWindowsMenu"));
+    }
+
+    // Remove sidebar -> must strip ONLY sidebar and PRESERVE localization!
+    let rm_preview = coordinator
+        .preview_codex_account_sidebar(&asar_path, CodexAccountSidebarAction::Remove, None)
+        .unwrap();
+    coordinator
+        .apply_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Remove,
+            &rm_preview.confirmation,
+            None,
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(!adapter_codex::account_portal::has_installed_sidebar_marker(&asar_path));
+    {
+        let parsed = asar_core::open_header(&asar_path).unwrap();
+        let main_js = parsed
+            .read_entry_utf8(".vite/build/early-bootstrap-916-test.js")
+            .unwrap();
+        assert!(
+            main_js.contains(r#"gate.get("enable_i18n", true)"#)
+                || main_js.contains(r#"gate.get("enable_i18n",true)"#)
+        );
+        assert!(!main_js.contains("CCA_CODEX_PORTAL_BEGIN"));
+        let preload_js = parsed.read_entry_utf8(".vite/build/preload.js").unwrap();
+        assert_eq!(preload_js, orig_preload_js);
+        assert_eq!(
+            asar_core::integrity::read_embedded_asar_hash_file(&exe_path, "app.asar").unwrap(),
+            parsed.header_sha256()
+        );
+    }
+
+    // Order B: Re-install sidebar ON TOP OF already-localized Codex!
+    let preview2 = coordinator
+        .preview_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Install,
+            Some(&policy),
+        )
+        .unwrap();
+    assert_eq!(preview2.version, "26.1209.41427");
+    coordinator
+        .apply_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Install,
+            &preview2.confirmation,
+            Some((&policy, assets)),
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(adapter_codex::account_portal::has_installed_sidebar_marker(
+        &asar_path
+    ));
+
+    // Full restore brings back byte-exact stock app.asar + ChatGPT.exe
+    coordinator
+        .execute_guarded_codex_restore(
+            &target,
+            "tx-codex-coexist-restore",
+            verifier.as_ref(),
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(!adapter_codex::account_portal::has_installed_sidebar_marker(&asar_path));
+    assert_eq!(fs::read(&asar_path).unwrap(), stock_asar_bytes);
+    assert_eq!(fs::read(&exe_path).unwrap(), stock_exe_bytes);
+}

@@ -565,6 +565,8 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
             "CCA_AG_PORTAL_END",
             "CCA_CLAUDE_PORTAL_BEGIN",
             "CCA_CLAUDE_PORTAL_END",
+            "CCA_CODEX_PORTAL_BEGIN",
+            "CCA_CODEX_PORTAL_END",
         ]
         .iter()
         .any(|m| s.contains(m))

@@ -12,6 +12,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+pub use adapter_antigravity::portal_patch::AntigravityPortalWebAction;
 use adapter_antigravity::portal_patch::{
     inspect_antigravity_portal_state, plan_antigravity_portal_file,
     plan_antigravity_portal_strip_file, AntigravityPortalConfig,
@@ -41,6 +42,14 @@ pub struct AntigravityPortalRemoveResult {
     pub tx_id: String,
     pub preserved_localization: bool,
     pub already_clean: bool,
+}
+
+/// Optional brand visuals and allowlisted web links compiled from the build flavor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AntigravityPortalExtras {
+    pub badge_icon_data_url: Option<String>,
+    pub theme_accent: Option<String>,
+    pub actions: Vec<AntigravityPortalWebAction>,
 }
 
 /// Non-secret route state file consumed by Antigravity App's `dist/cca-ag-portal.cjs`.
@@ -159,7 +168,98 @@ impl OperationCoordinator {
         Ok(state_path)
     }
 
-    /// Install or idempotently update Antigravity App's in-process fixed bottom bar, tray
+    /// Persist Antigravity's gateway API key into the OS credential store and write matching
+    /// non-secret route metadata into `antigravity-portal-route.json` with the requested active
+    /// slot (`"official"` or `"provider"`). Keeping `gatewayUrl` + `secretRef` populated even on
+    /// `"official"` allows seamless 5-hour-cycle in-window hot switches (`official <-> provider`).
+    pub fn sync_antigravity_portal_route_from_profile(
+        &self,
+        slot: &str,
+        profile: &::connections::ProviderProfile,
+        api_key: &str,
+        persist_secret: bool,
+    ) -> Result<PathBuf, WorkbenchError> {
+        let wire_protocol = match profile.wire_protocol.as_deref().map(str::trim) {
+            Some("genai") => AntigravityGatewayWireProtocol::GenAi,
+            _ => AntigravityGatewayWireProtocol::OpenAi,
+        };
+        let clean_url = validate_https_endpoint(&profile.base_url)?;
+        let normalized_url = match wire_protocol {
+            AntigravityGatewayWireProtocol::OpenAi => {
+                let after = clean_url.split_once("://").map(|(_, s)| s).unwrap_or("");
+                if after.contains('/') {
+                    clean_url.clone()
+                } else {
+                    format!("{clean_url}/v1")
+                }
+            }
+            AntigravityGatewayWireProtocol::GenAi => clean_url
+                .strip_suffix("/v1beta")
+                .map(|s| s.trim_end_matches('/').to_string())
+                .unwrap_or_else(|| clean_url.clone()),
+        };
+        let host_label = clean_url
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if persist_secret {
+            ::connections::vault::write_antigravity_portal_secret(api_key)?;
+        }
+        let tx_id = tx_engine::next_tx_id("ag-route-sync");
+        let state_path = self.antigravity_portal_route_state_path();
+        if let Some(parent) = state_path.parent() {
+            if fs::symlink_metadata(parent).is_ok() && is_symlink_or_reparse(parent).unwrap_or(true)
+            {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "Antigravity 路由状态目录为符号链接或重解析点，已拒绝写入。",
+                ));
+            }
+            tx_engine::create_synced_directories(parent)?;
+        }
+        let lock_root = state_path
+            .parent()
+            .unwrap_or_else(|| self.shared_state.base_dir());
+        let _lock = self.shared_state.try_acquire_lock(
+            lock_root,
+            &self.flavor_id,
+            &tx_id,
+            "antigravity-route-save",
+        )?;
+        if fs::symlink_metadata(&state_path).is_ok()
+            && is_symlink_or_reparse(&state_path).unwrap_or(true)
+        {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "Antigravity 路由状态文件为符号链接或重解析点，已拒绝写入。",
+            ));
+        }
+        let state = AntigravityPortalRouteState {
+            slot: if slot == "provider" {
+                "provider".into()
+            } else {
+                "official".into()
+            },
+            gateway_url: normalized_url,
+            wire_protocol: wire_protocol.as_str().into(),
+            provider_label: host_label,
+            secret_ref: ::connections::vault::ANTIGRAVITY_PORTAL_SECRET_TARGET.into(),
+            models: if profile.model.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![profile.model.trim().to_string()]
+            },
+            tier_pro: String::new(),
+            tier_flash: String::new(),
+            tier_flash_lite: String::new(),
+        };
+        tx_engine::write_atomic_json(&state_path, &state, &tx_id)?;
+        Ok(state_path)
+    }
+
+    /// Install or idempotently update Antigravity App's in-process sidebar/bottom portal, tray
     /// switcher, and in-window `language_server` gateway reload hooks via pure-ASAR WAL commit.
     pub fn apply_antigravity_in_process_portal(
         &self,
@@ -168,6 +268,30 @@ impl OperationCoordinator {
         balance_endpoint_url: Option<String>,
         website_url: Option<String>,
         allow_route_switch: bool,
+        probe: &dyn ProcessProbe,
+    ) -> Result<AntigravityPortalApplyResult, WorkbenchError> {
+        self.apply_antigravity_in_process_portal_with_extras(
+            asar_path,
+            brand_name,
+            balance_endpoint_url,
+            website_url,
+            allow_route_switch,
+            AntigravityPortalExtras::default(),
+            probe,
+        )
+    }
+
+    /// Install or idempotently update Antigravity App's in-process portal with optional brand
+    /// icon, theme accent, and allowlisted web actions from the build flavor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_antigravity_in_process_portal_with_extras(
+        &self,
+        asar_path: &Path,
+        brand_name: &str,
+        balance_endpoint_url: Option<String>,
+        website_url: Option<String>,
+        allow_route_switch: bool,
+        extras: AntigravityPortalExtras,
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityPortalApplyResult, WorkbenchError> {
         if self.flavor_id.eq_ignore_ascii_case("community") {
@@ -213,6 +337,9 @@ impl OperationCoordinator {
             balance_endpoint_url,
             website_url,
             allow_route_switch,
+            badge_icon_data_url: extras.badge_icon_data_url,
+            theme_accent: extras.theme_accent,
+            actions: extras.actions,
         };
 
         session.phase.checkpoint()?;
@@ -403,5 +530,61 @@ impl OperationCoordinator {
             preserved_localization: false,
             already_clean: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_antigravity_portal_route_writes_non_secret_metadata_for_official_and_provider_slots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coordinator = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(tmp.path().join("shared")),
+            PathGuard::empty(),
+            AuditStore::open(tmp.path().join("audit.jsonl")),
+            "fixture",
+        );
+        let secret = "sk-fixture-secret-must-never-hit-json";
+        let profile = ::connections::ProviderProfile {
+            base_url: "https://gateway.example.com".into(),
+            model: "gemini-4-carbon".into(),
+            sonnet_model: None,
+            opus_model: None,
+            haiku_model: None,
+            subagent_model: None,
+            wire_protocol: Some("openai".into()),
+        };
+
+        let path = coordinator
+            .sync_antigravity_portal_route_from_profile("official", &profile, secret, false)
+            .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(secret));
+        let parsed: AntigravityPortalRouteState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.slot, "official");
+        assert_eq!(parsed.gateway_url, "https://gateway.example.com/v1");
+        assert_eq!(parsed.wire_protocol, "openai");
+        assert_eq!(parsed.provider_label, "gateway.example.com");
+        assert_eq!(
+            parsed.secret_ref,
+            ::connections::vault::ANTIGRAVITY_PORTAL_SECRET_TARGET
+        );
+        assert_eq!(parsed.models, vec!["gemini-4-carbon".to_string()]);
+
+        let genai_profile = ::connections::ProviderProfile {
+            base_url: "https://gateway.example.com/v1beta".into(),
+            wire_protocol: Some("genai".into()),
+            ..profile
+        };
+        coordinator
+            .sync_antigravity_portal_route_from_profile("provider", &genai_profile, secret, false)
+            .unwrap();
+        let updated: AntigravityPortalRouteState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(updated.slot, "provider");
+        assert_eq!(updated.gateway_url, "https://gateway.example.com");
+        assert_eq!(updated.wire_protocol, "genai");
     }
 }

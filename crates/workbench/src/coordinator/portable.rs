@@ -556,7 +556,7 @@ impl OperationCoordinator {
                     install_method: installer::InstallerKind::PortableZip,
                     version: record.app_version.clone(),
                     artifact_sha256: published.asar_sha256.clone(),
-                    install_root: canonical_dest,
+                    install_root: canonical_dest.clone(),
                     binary_path: None,
                     system_product_id: None,
                     owned_shortcuts: Vec::new(),
@@ -589,8 +589,15 @@ impl OperationCoordinator {
                 electron_state::clear_store_provenance_in_state_dir(lock.install_state_dir())?;
             }
             self.persist_registered_portable_installation_at(&portable_target, recorded_at)?;
+            let codex_exe_for_host = portable_target.exe_path.clone();
             self.path_guard
                 .register_writable_installation(portable_target)?;
+            let _ = self.sync_client_host_bindings_for_target(
+                "codex",
+                &canonical_dest,
+                codex_exe_for_host.as_deref(),
+                "portable",
+            );
             record.registered = true;
             if let Some(marker) = legacy_marker {
                 write_atomic_json(marker, &record, &record.tx_id)?;

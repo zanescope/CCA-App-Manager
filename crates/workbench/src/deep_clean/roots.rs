@@ -153,10 +153,30 @@ pub struct DiscoveredFsCandidate {
     pub detail: String,
     pub bytes: u64,
     pub uninstaller_args: Vec<String>,
+    pub body_group: Option<String>,
+}
+
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(v) = raw.strip_prefix(r"\\?\") {
+        v.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+pub(crate) fn portable_body_group_id(path: &Path) -> String {
+    let norm = strip_verbatim_prefix(path)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    format!("portable:{norm}")
 }
 
 fn path_dedup_key(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = strip_verbatim_prefix(path).replace('\\', "/");
     #[cfg(windows)]
     {
         raw.trim_end_matches('/').to_ascii_lowercase()
@@ -222,6 +242,28 @@ impl Collector {
         detail: impl Into<String>,
         uninstaller_args: Vec<String>,
     ) {
+        self.push_existing_grouped(
+            category,
+            kind_override,
+            path,
+            label,
+            detail,
+            uninstaller_args,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_existing_grouped(
+        &mut self,
+        category: DeepCleanCategory,
+        kind_override: Option<DeepCleanItemKind>,
+        path: PathBuf,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        uninstaller_args: Vec<String>,
+        body_group: Option<String>,
+    ) {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             return;
         };
@@ -254,6 +296,7 @@ impl Collector {
             detail: detail.into(),
             bytes,
             uninstaller_args,
+            body_group,
         });
     }
 
@@ -350,13 +393,14 @@ const ELECTRON_SESSION_ENTRIES: &[(&str, &str)] = &[
 fn collect_claude(dirs: &HostDirs, out: &mut Collector) {
     // L1: Managed portable roots + Squirrel / user-scope dirs + Claude Code native CLI
     for root in &dirs.managed_install_roots {
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             root.clone(),
-            "Claude 受管便携安装目录",
-            "由本工具创建或纳管的 Claude Desktop 便携目录",
+            "Claude 便携副本目录",
+            "由本工具创建或纳管的 Claude Desktop 便携副本目录",
             Vec::new(),
+            Some(portable_body_group_id(root)),
         );
     }
 
@@ -364,31 +408,34 @@ fn collect_claude(dirs: &HostDirs, out: &mut Collector) {
         let squirrel = local.join("AnthropicClaude");
         let update_exe = squirrel.join("Update.exe");
         if update_exe.is_file() {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 Some(DeepCleanItemKind::NativeUninstaller),
                 update_exe,
-                "Claude 官方卸载器（Squirrel Update.exe）",
-                "执行官方 Update.exe --uninstall -s 卸载桌面端主体",
+                "Claude 官网安装版卸载器（Squirrel Update.exe）",
+                "执行官方 Update.exe --uninstall -s 卸载官网安装版桌面端",
                 vec!["--uninstall".into(), "-s".into()],
+                Some("official".into()),
             );
         }
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             squirrel,
-            "AnthropicClaude 安装目录",
-            "Windows 官方安装版 Claude Desktop 主目录及残留更新包",
+            "AnthropicClaude 官网安装版目录",
+            "Windows 官网安装版 Claude Desktop 主目录及残留更新包",
             Vec::new(),
+            Some("official".into()),
         );
         for user_prog in ["Claude", "claude-desktop"] {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 None,
                 local.join("Programs").join(user_prog),
                 format!("Programs\\{user_prog} 安装目录"),
                 "用户级 Claude Desktop 程序目录",
                 Vec::new(),
+                Some("official".into()),
             );
         }
 
@@ -512,13 +559,14 @@ fn collect_claude(dirs: &HostDirs, out: &mut Collector) {
 
     // macOS .app & Library paths
     for app_dir in &dirs.applications_dirs {
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             app_dir.join("Claude.app"),
             "Claude.app 应用本体",
             "macOS Claude Desktop 应用程序包",
             Vec::new(),
+            Some("official".into()),
         );
     }
     if let Some(ref lib) = dirs.macos_library {
@@ -697,22 +745,24 @@ fn collect_claude(dirs: &HostDirs, out: &mut Collector) {
         }
         // Native Claude Code CLI binaries & XDG caches
         for bin_name in ["claude.exe", "claude"] {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 None,
                 home.join(".local").join("bin").join(bin_name),
                 format!("~/.local/bin/{bin_name}"),
                 "原生安装的 Claude Code CLI 可执行文件",
                 Vec::new(),
+                Some("cli".into()),
             );
         }
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             home.join(".local").join("share").join("claude"),
             "~/.local/share/claude",
             "原生安装的 Claude Code 运行文件目录",
             Vec::new(),
+            Some("cli".into()),
         );
         out.push_existing(
             DeepCleanCategory::L3CachesAndVm,
@@ -857,33 +907,38 @@ fn collect_claude_profile_dir(profile_dir: &Path, prefix: &str, out: &mut Collec
 
 fn collect_codex(dirs: &HostDirs, out: &mut Collector) {
     for root in &dirs.managed_install_roots {
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             root.clone(),
-            "Codex 受管便携安装目录",
-            "由本工具安装或纳管的 Codex Desktop 便携目录",
+            "Codex 便携副本目录",
+            "由本工具安装或纳管的 Codex Desktop 便携副本目录",
             Vec::new(),
+            Some(portable_body_group_id(root)),
         );
     }
     if let Some(ref home) = dirs.home_dir {
-        out.push_existing(
+        let default_portable = home.join(".codex").join("zh-cn-patched");
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
-            home.join(".codex").join("zh-cn-patched"),
+            default_portable.clone(),
             "~/.codex/zh-cn-patched 便携副本",
             "Codex Desktop 便携副本目录",
             Vec::new(),
+            Some(portable_body_group_id(&default_portable)),
         );
     }
     if let Some(ref local) = dirs.local_app_data {
-        out.push_existing(
+        let legacy_portable = local.join("CCA-App-Manager").join("CodexPortable");
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
-            local.join("CCA-App-Manager").join("CodexPortable"),
-            "CodexPortable 便携目录",
-            "Codex Desktop 便携目录",
+            legacy_portable.clone(),
+            "CodexPortable 便携副本目录",
+            "Codex Desktop 便携副本目录",
             Vec::new(),
+            Some(portable_body_group_id(&legacy_portable)),
         );
         for pkg in matching_msix_package_dirs(local, &["openai.codex_"]) {
             let pkg_name = pkg
@@ -906,13 +961,14 @@ fn collect_codex(dirs: &HostDirs, out: &mut Collector) {
         collect_codex_profile_dir(&roaming.join("Codex"), "AppData\\Codex", out);
     }
     for app_dir in &dirs.applications_dirs {
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             app_dir.join("Codex.app"),
             "Codex.app 应用本体",
             "macOS Codex Desktop 应用程序包",
             Vec::new(),
+            Some("official".into()),
         );
     }
     if let Some(ref lib) = dirs.macos_library {
@@ -1061,26 +1117,39 @@ fn collect_codex_profile_dir(profile_dir: &Path, prefix: &str, out: &mut Collect
 }
 
 fn collect_antigravity(dirs: &HostDirs, out: &mut Collector) {
+    for root in &dirs.managed_install_roots {
+        out.push_existing_grouped(
+            DeepCleanCategory::L1AppBody,
+            None,
+            root.clone(),
+            "Antigravity 便携副本目录",
+            "由本工具安装或纳管的 Antigravity 便携副本目录",
+            Vec::new(),
+            Some(portable_body_group_id(root)),
+        );
+    }
     if let Some(ref local) = dirs.local_app_data {
         let prog_dir = local.join("Programs").join("Antigravity");
         let uninstaller = prog_dir.join("Uninstall Antigravity.exe");
         if uninstaller.is_file() {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 Some(DeepCleanItemKind::NativeUninstaller),
                 uninstaller,
                 "Antigravity 官方卸载程序（Uninstall Antigravity.exe）",
                 "执行官方签名卸载向导移除 Antigravity Desktop 本体",
                 Vec::new(),
+                Some("official".into()),
             );
         } else {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 None,
                 prog_dir,
                 "Programs\\Antigravity 残余程序目录",
                 "Antigravity 残余安装目录",
                 Vec::new(),
+                Some("official".into()),
             );
         }
         out.push_existing(
@@ -1102,13 +1171,14 @@ fn collect_antigravity(dirs: &HostDirs, out: &mut Collector) {
     }
 
     for app_dir in &dirs.applications_dirs {
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             app_dir.join("Antigravity.app"),
             "Antigravity.app 应用本体",
             "macOS Antigravity Desktop 应用程序包",
             Vec::new(),
+            Some("official".into()),
         );
     }
 

@@ -770,13 +770,34 @@ fn close_app_processes_enforces_path_guard_scopes_target_and_writes_audit() {
     assert_eq!(mismatch.code, ErrorCode::PreconditionFailed);
     assert!(probe.calls.lock().unwrap().is_empty());
 
-    // Valid authorized root succeeds, passes normalized root, and appends audit record.
+    let observed_phases: std::sync::Arc<Mutex<Vec<(Option<String>, OperationPhase, QuitPolicy)>>> =
+        std::sync::Arc::new(Mutex::new(Vec::new()));
+    let observed_ref = std::sync::Arc::clone(&observed_phases);
+    coord.operation_tracker.set_phase_observer(Some(
+        move |snap: &ActiveOperationSnapshot, policy: &QuitPolicy| {
+            observed_ref.lock().unwrap().push((
+                snap.operation_kind.clone(),
+                snap.phase,
+                policy.clone(),
+            ));
+        },
+    ));
+
+    // Valid authorized root succeeds, passes normalized root, tracks Applying phase, and appends audit record.
     let report = coord
         .close_app_processes("antigravity", Some(&ag_root), &probe)
         .unwrap();
     assert!(!report.already_stopped);
     assert!(report.used_force);
     assert_eq!(report.closed_processes, vec!["Antigravity.exe"]);
+
+    let phases = observed_phases.lock().unwrap();
+    assert!(phases.iter().any(|(kind, phase, policy)| {
+        kind.as_deref() == Some("close-app-processes:antigravity")
+            && *phase == OperationPhase::Applying
+            && !matches!(policy, QuitPolicy::Block { .. })
+    }));
+    assert_eq!(coord.operation_snapshot().phase, OperationPhase::Idle);
 
     let recorded = probe.calls.lock().unwrap();
     assert_eq!(recorded.len(), 1);

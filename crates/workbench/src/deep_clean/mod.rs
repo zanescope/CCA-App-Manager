@@ -93,6 +93,12 @@ pub struct DeepCleanSelection {
     pub include_l4_user_data: bool,
     /// Mandatory explicit second-confirmation flag whenever `include_l4_user_data == true`.
     pub confirm_l4_data_loss: bool,
+    /// Optional explicit allowlist of L1 app-body group IDs (e.g. `"official"`, `"store-msix"`,
+    /// `"portable:<norm-path>"`, `"cli"`). When omitted (`None`), all discovered L1 bodies are
+    /// selected when `mode == UninstallAndClean && include_l1_app_body`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selected_l1_targets: Option<Vec<String>>,
 }
 
 impl DeepCleanSelection {
@@ -100,6 +106,20 @@ impl DeepCleanSelection {
         let include_l1 = match self.mode {
             DeepCleanMode::CleanTracesOnly => false,
             DeepCleanMode::UninstallAndClean => self.include_l1_app_body,
+        };
+        let normalized_l1_targets = if include_l1 {
+            self.selected_l1_targets.as_ref().map(|items| {
+                let mut cleaned: Vec<String> = items
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                cleaned.sort();
+                cleaned.dedup();
+                cleaned
+            })
+        } else {
+            None
         };
         Self {
             mode: self.mode,
@@ -111,13 +131,28 @@ impl DeepCleanSelection {
             include_l3_credentials: self.include_l3_credentials,
             include_l4_user_data: self.include_l4_user_data,
             confirm_l4_data_loss: false,
+            selected_l1_targets: normalized_l1_targets,
         }
     }
 
-    fn selects(&self, category: DeepCleanCategory, kind: DeepCleanItemKind) -> bool {
+    fn selects(
+        &self,
+        category: DeepCleanCategory,
+        kind: DeepCleanItemKind,
+        body_group: Option<&str>,
+    ) -> bool {
         match category {
             DeepCleanCategory::L1AppBody => {
-                self.mode == DeepCleanMode::UninstallAndClean && self.include_l1_app_body
+                if self.mode != DeepCleanMode::UninstallAndClean || !self.include_l1_app_body {
+                    return false;
+                }
+                match &self.selected_l1_targets {
+                    None => true,
+                    Some(allowed) => body_group.is_some_and(|group| {
+                        let needle = group.trim().to_ascii_lowercase();
+                        allowed.iter().any(|entry| entry == &needle)
+                    }),
+                }
             }
             DeepCleanCategory::L2ToolState => self.include_l2_tool_state,
             DeepCleanCategory::L3CachesAndVm => self.include_l3_caches_and_vm,
@@ -144,6 +179,9 @@ pub struct DeepCleanPlanItem {
     pub detail: String,
     pub bytes: u64,
     pub will_remove: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub body_group: Option<String>,
 }
 
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -195,7 +233,14 @@ fn app_name(app: TargetApp) -> &'static str {
 }
 
 fn normalized_key(target: &str) -> String {
-    let raw = target.replace('\\', "/");
+    let stripped = if let Some(unc) = target.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(v) = target.strip_prefix(r"\\?\") {
+        v.to_string()
+    } else {
+        target.to_string()
+    };
+    let raw = stripped.replace('\\', "/");
     #[cfg(windows)]
     {
         raw.trim_end_matches('/').to_ascii_lowercase()
@@ -283,7 +328,7 @@ fn build_deep_clean_plan_internal(
     let msix_pkgs = backend.list_msix_packages(app);
     let hkcu_keys = backend.list_hkcu_keys(app);
     let credentials = backend.list_credentials(app);
-    let advisories = backend.inspect_advisories(app);
+    let mut advisories = backend.inspect_advisories(app);
 
     let mut items: Vec<DeepCleanPlanItem> = Vec::new();
     let mut seq = 0usize;
@@ -292,9 +337,10 @@ fn build_deep_clean_plan_internal(
                          target: String,
                          label: String,
                          detail: String,
-                         bytes: u64| {
+                         bytes: u64,
+                         body_group: Option<String>| {
         seq += 1;
-        let will_remove = effective.selects(category, kind);
+        let will_remove = effective.selects(category, kind, body_group.as_deref());
         items.push(DeepCleanPlanItem {
             id: format!("dc-{}-{seq}", app_name(app)),
             category,
@@ -304,6 +350,7 @@ fn build_deep_clean_plan_internal(
             detail,
             bytes,
             will_remove,
+            body_group,
         });
     };
 
@@ -316,6 +363,7 @@ fn build_deep_clean_plan_internal(
             pkg.label,
             pkg.detail,
             0,
+            Some("store-msix".into()),
         );
     }
 
@@ -328,6 +376,7 @@ fn build_deep_clean_plan_internal(
             cand.label.clone(),
             cand.detail.clone(),
             cand.bytes,
+            cand.body_group.clone(),
         );
     }
 
@@ -340,6 +389,7 @@ fn build_deep_clean_plan_internal(
             reg.label,
             reg.detail,
             0,
+            None,
         );
     }
 
@@ -352,7 +402,63 @@ fn build_deep_clean_plan_internal(
             cred.label,
             cred.detail,
             0,
+            None,
         );
+    }
+
+    // Partial desktop uninstall safety guard: when another desktop body of this client remains
+    // installed, never wipe shared desktop shortcuts or protocol registry keys; instead re-bind
+    // them automatically to the surviving installation after uninstall finishes.
+    let has_surviving_desktop_body = items.iter().any(|i| {
+        i.category == DeepCleanCategory::L1AppBody
+            && i.body_group.as_deref() != Some("cli")
+            && !i.will_remove
+    });
+    let has_removing_desktop_body = items.iter().any(|i| {
+        i.category == DeepCleanCategory::L1AppBody
+            && i.body_group.as_deref() != Some("cli")
+            && i.will_remove
+    });
+    if effective.mode == DeepCleanMode::UninstallAndClean
+        && effective.include_l1_app_body
+        && has_surviving_desktop_body
+        && has_removing_desktop_body
+    {
+        let mut protected_shared_bindings = false;
+        for item in &mut items {
+            if matches!(
+                item.kind,
+                DeepCleanItemKind::RegistryHkcu | DeepCleanItemKind::Shortcut
+            ) && item.will_remove
+            {
+                item.will_remove = false;
+                protected_shared_bindings = true;
+            }
+        }
+        if protected_shared_bindings {
+            advisories.insert(
+                0,
+                "检测到仍有其他桌面版本保留：已自动跳过删除全局快捷方式与协议注册表，卸载完成后会把桌面快捷方式与登录回调切回保留版本。"
+                    .into(),
+            );
+        } else {
+            advisories.insert(
+                0,
+                "检测到仍有其他桌面版本保留：卸载完成后将自动把桌面快捷方式与登录回调同步至保留版本。"
+                    .into(),
+            );
+        }
+        if effective.include_l3_caches_and_vm
+            || effective.include_l3_session_and_traces
+            || effective.include_l3_credentials
+            || effective.include_l4_user_data
+        {
+            advisories.insert(
+                1,
+                "当前仅卸载部分版本，但同时勾选了缓存、登录态、凭据或个人数据；这些目录由同客户端各版本共享，清理后保留版本也会受影响。"
+                    .into(),
+            );
+        }
     }
 
     items.sort_by(|a, b| {
@@ -842,6 +948,8 @@ impl OperationCoordinator {
         let mut removed_items = Vec::new();
         let mut launched_uninstallers = Vec::new();
         let mut failed_items = Vec::new();
+        let mut removed_desktop_groups: HashSet<String> = HashSet::new();
+        let mut removed_portable_roots: Vec<PathBuf> = Vec::new();
         let recovery_dir = self
             .shared_state
             .base_dir()
@@ -867,7 +975,14 @@ impl OperationCoordinator {
                 .map(|c| c.uninstaller_args.iter().map(String::as_str).collect())
                 .unwrap_or_default();
             match backend.run_native_uninstaller(Path::new(&item.target), &args) {
-                Ok(()) => launched_uninstallers.push(item.target.clone()),
+                Ok(()) => {
+                    launched_uninstallers.push(item.target.clone());
+                    if let Some(ref g) = item.body_group {
+                        if g != "cli" {
+                            removed_desktop_groups.insert(g.clone());
+                        }
+                    }
+                }
                 Err(err) => failed_items.push(DeepCleanFailure {
                     target: item.target.clone(),
                     kind: item.kind,
@@ -883,7 +998,14 @@ impl OperationCoordinator {
             .filter(|i| i.will_remove && i.kind == DeepCleanItemKind::MsixPackage)
         {
             match backend.remove_msix_package(app, &item.target) {
-                Ok(()) => launched_uninstallers.push(format!("msix:{}", item.target)),
+                Ok(()) => {
+                    launched_uninstallers.push(format!("msix:{}", item.target));
+                    if let Some(ref g) = item.body_group {
+                        if g != "cli" {
+                            removed_desktop_groups.insert(g.clone());
+                        }
+                    }
+                }
                 Err(err) => failed_items.push(DeepCleanFailure {
                     target: item.target.clone(),
                     kind: item.kind,
@@ -974,6 +1096,14 @@ impl OperationCoordinator {
                 Ok(()) => {
                     removed_items.push(item.target.clone());
                     if item.category == DeepCleanCategory::L1AppBody {
+                        if let Some(ref g) = item.body_group {
+                            if g != "cli" {
+                                removed_desktop_groups.insert(g.clone());
+                            }
+                            if g.starts_with("portable:") {
+                                removed_portable_roots.push(path.to_path_buf());
+                            }
+                        }
                         let _ = self.remove_registered_portable_installation(app_name(app), path);
                         let _ = self.path_guard.unregister_installation(app_name(app), path);
                         if let Ok(records) = list_managed_installs(&self.shared_state) {
@@ -1028,6 +1158,112 @@ impl OperationCoordinator {
                     kind: item.kind,
                     reason: err.message,
                 }),
+            }
+        }
+
+        // 4.5 Automatic host-binding handoff (protocol + shortcuts + Claude track) after L1 desktop removal
+        if selection.mode == DeepCleanMode::UninstallAndClean
+            && selection.include_l1_app_body
+            && !removed_desktop_groups.is_empty()
+        {
+            let has_surviving_desktop_body = live.plan.items.iter().any(|i| {
+                i.category == DeepCleanCategory::L1AppBody
+                    && i.body_group.as_deref() != Some("cli")
+                    && !i.will_remove
+            });
+            if app == TargetApp::Claude {
+                let official_survived = live.plan.items.iter().any(|i| {
+                    i.category == DeepCleanCategory::L1AppBody
+                        && i.body_group.as_deref() == Some("official")
+                        && !i.will_remove
+                });
+                let store_survived = live.plan.items.iter().any(|i| {
+                    i.category == DeepCleanCategory::L1AppBody
+                        && i.body_group
+                            .as_deref()
+                            .is_some_and(|g| g == "store-msix" || g.starts_with("portable:"))
+                        && !i.will_remove
+                });
+                if removed_desktop_groups.contains("official")
+                    && !official_survived
+                    && store_survived
+                {
+                    let _ = crate::claude_protocol::write_preferred_claude_track(
+                        &self.shared_state,
+                        "store",
+                    );
+                } else if !store_survived && official_survived {
+                    let _ = crate::claude_protocol::write_preferred_claude_track(
+                        &self.shared_state,
+                        "official",
+                    );
+                }
+            }
+            if has_surviving_desktop_body {
+                if let Ok(scan_report) = crate::scan::scan_all_apps_discovery_only(self) {
+                    let (root_opt, exe_opt, kind) = match app {
+                        TargetApp::Claude => (
+                            scan_report
+                                .claude
+                                .install_root
+                                .as_deref()
+                                .map(PathBuf::from),
+                            scan_report.claude.exe_path.as_deref().map(PathBuf::from),
+                            scan_report.claude.install_kind.as_str(),
+                        ),
+                        TargetApp::Codex => (
+                            scan_report.codex.install_root.as_deref().map(PathBuf::from),
+                            scan_report.codex.exe_path.as_deref().map(PathBuf::from),
+                            scan_report.codex.install_kind.as_str(),
+                        ),
+                        TargetApp::Antigravity => {
+                            let root = scan_report
+                                .antigravity
+                                .install_root
+                                .as_deref()
+                                .map(PathBuf::from);
+                            let exe = root
+                                .as_deref()
+                                .map(|r| r.join("Antigravity.exe"))
+                                .filter(|p| p.is_file());
+                            (root, exe, scan_report.antigravity.install_kind.as_str())
+                        }
+                    };
+                    if let Some(root) = root_opt {
+                        let _ = self.sync_client_host_bindings_for_target(
+                            app_name(app),
+                            &root,
+                            exe_opt.as_deref(),
+                            kind,
+                        );
+                    }
+                }
+            } else if !removed_portable_roots.is_empty() {
+                for removed_root in &removed_portable_roots {
+                    let _ = self.host_integration.clear_or_restore_protocol(
+                        &self.shared_state,
+                        app_name(app),
+                        Some(removed_root),
+                        None,
+                    );
+                    let _ = self.host_integration.restore_shortcuts(
+                        &self.shared_state,
+                        app_name(app),
+                        Some(removed_root),
+                    );
+                }
+            } else {
+                let _ = self.host_integration.clear_or_restore_protocol(
+                    &self.shared_state,
+                    app_name(app),
+                    None,
+                    None,
+                );
+                let _ = self.host_integration.restore_shortcuts(
+                    &self.shared_state,
+                    app_name(app),
+                    None,
+                );
             }
         }
 
@@ -1300,6 +1536,7 @@ mod tests {
             include_l3_credentials: true,
             include_l4_user_data: false,
             confirm_l4_data_loss: false,
+            selected_l1_targets: None,
         };
 
         let probe_stopped = StaticProbe(vec![]);
@@ -1453,6 +1690,7 @@ mod tests {
             include_l3_credentials: false,
             include_l4_user_data: true,
             confirm_l4_data_loss: false,
+            selected_l1_targets: None,
         };
         let plan = coord.preview_deep_clean_with_deps(
             TargetApp::Antigravity,
@@ -1557,6 +1795,7 @@ mod tests {
             include_l3_credentials: false,
             include_l4_user_data: false,
             confirm_l4_data_loss: false,
+            selected_l1_targets: None,
         };
         let plan =
             coord.preview_deep_clean_with_deps(TargetApp::Codex, &sel, &dirs, &backend, &probe);
@@ -1682,6 +1921,7 @@ mod tests {
             include_l3_credentials: false,
             include_l4_user_data: false,
             confirm_l4_data_loss: false,
+            selected_l1_targets: None,
         };
 
         let plan =
@@ -1749,5 +1989,186 @@ mod tests {
         );
         assert_eq!(scrubbed_json["customUserFlag"], 42);
         assert!(roaming_claude.join("claude_desktop_config.json").is_file());
+    }
+
+    #[test]
+    fn selective_l1_uninstall_removes_only_chosen_body_protects_surviving_shortcuts_and_preserves_cli(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dirs = make_host_dirs(tmp.path());
+        let local = dirs.local_app_data.clone().unwrap();
+        let home = dirs.home_dir.clone().unwrap();
+        let desktop = dirs.desktop_dir.clone().unwrap();
+
+        // 1. Official Squirrel Claude
+        let squirrel = local.join("AnthropicClaude");
+        fs::create_dir_all(&squirrel).unwrap();
+        fs::write(squirrel.join("Update.exe"), b"MZ-squirrel").unwrap();
+        // 2. Managed portable copy
+        let portable = home.join(".claude/portable-app");
+        fs::create_dir_all(&portable).unwrap();
+        fs::write(portable.join("Claude.exe"), b"MZ-portable").unwrap();
+        dirs.managed_install_roots.push(portable.clone());
+        // 3. Native Claude Code CLI
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::write(home.join(".local/bin/claude.exe"), b"MZ-cli").unwrap();
+        // 4. Shared Desktop shortcut + HKCU protocol + MSIX Store package
+        fs::write(desktop.join("Claude.lnk"), b"lnk").unwrap();
+
+        let backend = FakeBackend::default();
+        backend.msix.lock().unwrap().push(SystemTraceEntry {
+            target: "Claude_19.9903.1.0_x64__pzs8sxrjxfjjc".into(),
+            label: "MSIX 商店包：Claude".into(),
+            detail: "MSIX".into(),
+        });
+        backend.hkcu.lock().unwrap().push(SystemTraceEntry {
+            target: r"Software\Classes\claude".into(),
+            label: "HKCU\\Software\\Classes\\claude".into(),
+            detail: "proto".into(),
+        });
+
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(tmp.path().join("state")),
+            PathGuard::empty(),
+            AuditStore::open(tmp.path().join("audit.jsonl")),
+            "community",
+        );
+        let probe = StaticProbe(vec![]);
+        let portable_group = roots::portable_body_group_id(&portable);
+
+        // Select ONLY portable copy (keeping Official, Store MSIX, and Claude Code CLI intact)
+        let partial_sel = DeepCleanSelection {
+            mode: DeepCleanMode::UninstallAndClean,
+            include_l1_app_body: true,
+            include_l2_tool_state: false,
+            include_l3_caches_and_vm: false,
+            include_l3_session_and_traces: false,
+            include_l3_registry_and_shortcuts: true,
+            include_l3_credentials: false,
+            include_l4_user_data: false,
+            confirm_l4_data_loss: false,
+            selected_l1_targets: Some(vec![portable_group.clone()]),
+        };
+
+        let plan = coord.preview_deep_clean_with_deps(
+            TargetApp::Claude,
+            &partial_sel,
+            &dirs,
+            &backend,
+            &probe,
+        );
+        // Only portable copy is scheduled for removal; official, store-msix, cli, shortcut, and HKCU are protected!
+        assert!(plan
+            .items
+            .iter()
+            .any(|i| i.body_group.as_deref() == Some(portable_group.as_str()) && i.will_remove));
+        assert!(plan
+            .items
+            .iter()
+            .filter(|i| i.body_group.as_deref() == Some("official"))
+            .all(|i| !i.will_remove));
+        assert!(plan
+            .items
+            .iter()
+            .filter(|i| i.body_group.as_deref() == Some("store-msix"))
+            .all(|i| !i.will_remove));
+        assert!(plan
+            .items
+            .iter()
+            .filter(|i| i.body_group.as_deref() == Some("cli"))
+            .all(|i| !i.will_remove));
+        assert!(plan
+            .items
+            .iter()
+            .filter(|i| matches!(
+                i.kind,
+                DeepCleanItemKind::RegistryHkcu | DeepCleanItemKind::Shortcut
+            ))
+            .all(|i| !i.will_remove));
+        assert!(plan
+            .advisories
+            .iter()
+            .any(|a| a.contains("检测到仍有其他桌面版本保留")));
+
+        // Tampering with selected_l1_targets against old plan_digest MUST fail closed!
+        let tampered_sel = DeepCleanSelection {
+            selected_l1_targets: Some(vec!["store-msix".into()]),
+            ..partial_sel.clone()
+        };
+        let tamper_err = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Claude,
+                &plan.plan_digest,
+                &tampered_sel,
+                &dirs,
+                &backend,
+                &probe,
+            )
+            .unwrap_err();
+        assert_eq!(tamper_err.code, ErrorCode::PreconditionFailed);
+
+        // Execute the exact previewed partial uninstall
+        let report = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Claude,
+                &plan.plan_digest,
+                &partial_sel,
+                &dirs,
+                &backend,
+                &probe,
+            )
+            .unwrap();
+        assert!(report.failed_items.is_empty());
+        assert!(!portable.exists());
+        assert!(squirrel.exists());
+        assert_eq!(backend.msix.lock().unwrap().len(), 1);
+        assert!(home.join(".local/bin/claude.exe").is_file());
+        assert!(desktop.join("Claude.lnk").is_file());
+        assert_eq!(backend.hkcu.lock().unwrap().len(), 1);
+
+        // Now uninstall ALL remaining desktop bodies ("official" + "store-msix") while keeping "cli" unchecked!
+        let full_desktop_sel = DeepCleanSelection {
+            selected_l1_targets: Some(vec!["official".into(), "store-msix".into()]),
+            ..partial_sel
+        };
+        let plan2 = coord.preview_deep_clean_with_deps(
+            TargetApp::Claude,
+            &full_desktop_sel,
+            &dirs,
+            &backend,
+            &probe,
+        );
+        // No desktop body survives -> shortcut & HKCU ARE scheduled for removal, while CLI stays untouched!
+        assert!(plan2
+            .items
+            .iter()
+            .any(|i| i.kind == DeepCleanItemKind::Shortcut && i.will_remove));
+        assert!(plan2
+            .items
+            .iter()
+            .any(|i| i.kind == DeepCleanItemKind::RegistryHkcu && i.will_remove));
+        assert!(plan2
+            .items
+            .iter()
+            .filter(|i| i.body_group.as_deref() == Some("cli"))
+            .all(|i| !i.will_remove));
+
+        let report2 = coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Claude,
+                &plan2.plan_digest,
+                &full_desktop_sel,
+                &dirs,
+                &backend,
+                &probe,
+            )
+            .unwrap();
+        assert!(report2.failed_items.is_empty());
+        assert!(!squirrel.exists());
+        assert!(backend.msix.lock().unwrap().is_empty());
+        assert!(!desktop.join("Claude.lnk").exists());
+        assert!(backend.hkcu.lock().unwrap().is_empty());
+        // Claude Code CLI SURVIVED!
+        assert!(home.join(".local/bin/claude.exe").is_file());
     }
 }

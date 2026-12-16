@@ -230,10 +230,96 @@ impl OperationCoordinator {
         }
     }
 
-    /// Read-only listing of all applications and CLIs managed by this tool (`managed-installs.json`).
-    /// Performs ZERO disk writes when the registry does not exist yet.
+    /// Synthesize strictly read-only `ManagedInstallRecord` entries for pre-existing Claude
+    /// portable copies recorded in `registered-installations.json` before `claude_portable.rs`
+    /// began writing `managed-installs.json` directly, so Tab 2 managed uninstall discovers and
+    /// safely removes them without touching unrelated legacy Codex records.
+    fn synthesize_missing_claude_portable_records(
+        &self,
+        existing: &[ManagedInstallRecord],
+    ) -> Result<Vec<ManagedInstallRecord>, WorkbenchError> {
+        let mut seen_roots: std::collections::HashSet<String> = existing
+            .iter()
+            .map(|r| normalized_cmp_key(&r.install_root))
+            .collect();
+        let mut seen_ids: std::collections::HashSet<String> =
+            existing.iter().map(|r| r.install_id.clone()).collect();
+        let mut out = Vec::new();
+
+        for entry in self.load_registered_portable_installations_checked()? {
+            if !entry.app.eq_ignore_ascii_case("claude") {
+                continue;
+            }
+            let root = PathBuf::from(&entry.install_root);
+            if !root.is_dir() || fs_guard::is_symlink_or_reparse(&root).unwrap_or(true) {
+                continue;
+            }
+            let Ok((canonical_root, root_id)) = tx_engine::canonical_install_root_id(&root) else {
+                continue;
+            };
+            let root_key = normalized_cmp_key(&canonical_root);
+            let install_id = format!("claude-portable-{}", &root_id[..12.min(root_id.len())]);
+            if !seen_roots.insert(root_key) || !seen_ids.insert(install_id.clone()) {
+                continue;
+            }
+            let version = crate::scan::detect_local_app_version(
+                Some(&entry.primary_asar),
+                Some(&entry.install_root),
+            )
+            .unwrap_or_else(|| "portable".into());
+            let fingerprint = tx_engine::sha256_hex(
+                format!(
+                    "registered-claude-portable:{}:{}",
+                    root_id, entry.registered_at
+                )
+                .as_bytes(),
+            );
+            out.push(ManagedInstallRecord {
+                install_id,
+                app_id: "claude".into(),
+                kind: installer::CatalogAppKind::Desktop,
+                scope: "user".into(),
+                install_method: installer::InstallerKind::PortableZip,
+                version,
+                artifact_sha256: fingerprint.clone(),
+                install_root: canonical_root.clone(),
+                binary_path: None,
+                system_product_id: None,
+                owned_shortcuts: Vec::new(),
+                owned_path_entries: Vec::new(),
+                provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                    source_path: canonical_root,
+                    manifest_sha256: fingerprint,
+                },
+                installed_at: entry.registered_at.clone(),
+                updated_at: entry.registered_at.clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn resolve_managed_install_record(
+        &self,
+        install_id: &str,
+    ) -> Result<Option<(ManagedInstallRecord, bool)>, WorkbenchError> {
+        let existing = list_managed_installs(&self.shared_state)?;
+        if let Some(rec) = existing.iter().find(|r| r.install_id == install_id) {
+            return Ok(Some((rec.clone(), false)));
+        }
+        let synthesized = self.synthesize_missing_claude_portable_records(&existing)?;
+        Ok(synthesized
+            .into_iter()
+            .find(|r| r.install_id == install_id)
+            .map(|r| (r, true)))
+    }
+
+    /// Read-only listing of all applications and CLIs managed by this tool (`managed-installs.json`,
+    /// reconciled read-only with any legacy registered Claude portable copies).
+    /// Performs ZERO disk writes when the registries do not exist yet.
     pub fn list_managed_installations(&self) -> Result<Vec<ManagedInstallRecord>, WorkbenchError> {
-        list_managed_installs(&self.shared_state).map_err(WorkbenchError::from)
+        let mut records = list_managed_installs(&self.shared_state)?;
+        records.extend(self.synthesize_missing_claude_portable_records(&records)?);
+        Ok(records)
     }
 
     fn resolve_tier_paths_for_record(
@@ -277,9 +363,11 @@ impl OperationCoordinator {
         extra_cache_paths: &[PathBuf],
         extra_user_data_paths: &[PathBuf],
     ) -> Result<UninstallPlan, WorkbenchError> {
-        let record = get_managed_install(&self.shared_state, install_id)?.ok_or_else(|| {
-            WorkbenchError::precondition(format!("未找到受管安装记录：{install_id}"))
-        })?;
+        let (record, _) = self
+            .resolve_managed_install_record(install_id)?
+            .ok_or_else(|| {
+                WorkbenchError::precondition(format!("未找到受管安装记录：{install_id}"))
+            })?;
         let (caches, user_data) =
             self.resolve_tier_paths_for_record(&record, extra_cache_paths, extra_user_data_paths);
         let plan =
@@ -544,9 +632,11 @@ impl OperationCoordinator {
                 "提交执行的卸载预览清单与当前选中的目标安装不一致，请重新预览后再确认卸载。",
             ));
         }
-        let record = get_managed_install(&self.shared_state, install_id)?.ok_or_else(|| {
-            WorkbenchError::precondition(format!("未找到受管安装记录：{install_id}"))
-        })?;
+        let (record, needs_registry_backfill) = self
+            .resolve_managed_install_record(install_id)?
+            .ok_or_else(|| {
+                WorkbenchError::precondition(format!("未找到受管安装记录：{install_id}"))
+            })?;
 
         let _ = self.path_guard.validate_allowed(&record.install_root)?;
         let proc_report = check_app_processes_for_target_with_probe(
@@ -635,6 +725,19 @@ impl OperationCoordinator {
             self.path_guard
                 .unregister_installation(&record.app_id, &record.install_root)
                 .map_err(|e| InstallerError::Hook(Box::new(e)))?;
+            if matches!(record.app_id.as_str(), "claude" | "codex") {
+                let _ = self.host_integration.restore_shortcuts(
+                    &self.shared_state,
+                    &record.app_id,
+                    Some(&record.install_root),
+                );
+                let _ = self.host_integration.clear_or_restore_protocol(
+                    &self.shared_state,
+                    &record.app_id,
+                    Some(&record.install_root),
+                    None,
+                );
+            }
             if record.app_id == "codex" && !selection.include_l4_user_data {
                 let has_other_codex = self
                     .has_other_codex_installation(&record.install_id, &record.install_root)
@@ -662,6 +765,10 @@ impl OperationCoordinator {
             }
             Ok(())
         };
+
+        if needs_registry_backfill {
+            installer::upsert_managed_install(&self.shared_state, record.clone())?;
+        }
 
         phase_guard.transition(OperationPhase::Committing)?;
         let report = execute_uninstall_plan_with_hooks(

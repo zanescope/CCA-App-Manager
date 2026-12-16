@@ -197,9 +197,15 @@ impl OperationCoordinator {
                 &snapshot,
             ),
             Client::ClaudeCode | Client::ClaudeDesktop => {
-                let mut names = snapshot
-                    .list_active_process_names()
-                    .map_err(WorkbenchError::unknown)?;
+                // `cowork-svc.exe` (`CoworkVMService`) is a LocalSystem background service for the
+                // Cowork VM; it stays running after Claude exits, cannot be terminated by a
+                // standard user, and does not read/write connection JSON profiles.
+                let mut names: Vec<String> = snapshot
+                    .0
+                    .iter()
+                    .filter(|proc| !proc.name.eq_ignore_ascii_case("cowork-svc.exe"))
+                    .map(|proc| proc.name.clone())
+                    .collect();
                 if client == Client::ClaudeCode && snapshot.0.iter().any(check_native_cli) {
                     names.push("Claude".into());
                 }
@@ -235,6 +241,39 @@ impl OperationCoordinator {
         }
     }
 
+    pub fn sync_claude_desktop_dormant_provider_with_services(
+        &self,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<bool, WorkbenchError> {
+        ::connections::require_local_desktop_configuration()?;
+        let home = self.connection_home(Client::ClaudeDesktop)?;
+        Ok(self
+            .connection_engine(policy, vault)
+            .sync_desktop_dormant_provider(&home, Client::ClaudeDesktop)?)
+    }
+
+    pub fn sync_antigravity_portal_from_saved_with_services(
+        &self,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        persist_secret: bool,
+    ) -> Result<bool, WorkbenchError> {
+        let home = self.connection_home(Client::Antigravity)?;
+        let engine = self.connection_engine(policy, vault);
+        let Some((slot, profile, key)) =
+            engine.saved_provider_credentials(&home, Client::Antigravity)?
+        else {
+            return Ok(false);
+        };
+        let slot_str = match slot {
+            Slot::Provider => "provider",
+            Slot::Official => "official",
+        };
+        self.sync_antigravity_portal_route_from_profile(slot_str, &profile, &key, persist_secret)?;
+        Ok(true)
+    }
+
     pub fn connection_status_with_services(
         &self,
         client: Client,
@@ -242,9 +281,19 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
     ) -> Result<::connections::ConnectionStatus, WorkbenchError> {
         let home = self.connection_home(client)?;
-        Ok(self
-            .connection_engine(policy, vault)
-            .status(&home, client)?)
+        let engine = self.connection_engine(policy, vault);
+        if client == Client::ClaudeDesktop {
+            let _ = engine.sync_desktop_dormant_provider(&home, client);
+        } else if client == Client::Antigravity
+            && !self.antigravity_portal_route_state_path().exists()
+        {
+            let _ = self.sync_antigravity_portal_from_saved_with_services(
+                policy,
+                vault,
+                vault.is_system_vault(),
+            );
+        }
+        Ok(engine.status(&home, client)?)
     }
 
     /// The native caller supplies only probe URLs from the compiled distribution.
@@ -255,7 +304,7 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
         endpoint_urls: &[&str],
     ) -> Result<::connections::PortalProbeContext, WorkbenchError> {
-        if endpoint_urls.is_empty() || matches!(client, Client::ClaudeCode | Client::Antigravity) {
+        if endpoint_urls.is_empty() || client == Client::ClaudeCode {
             return Ok(::connections::PortalProbeContext::Unavailable);
         }
         if client == Client::ClaudeDesktop {
@@ -292,6 +341,120 @@ impl OperationCoordinator {
         Ok(self
             .connection_engine(policy, vault)
             .preview(&home, client, selection)?)
+    }
+
+    pub fn list_connection_profiles(
+        &self,
+        client: Client,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<Vec<::connections::SavedConnectionProfile>, WorkbenchError> {
+        let home = self.connection_home(client)?;
+        Ok(self
+            .connection_engine(policy, vault)
+            .list_provider_profiles(&home, client)?)
+    }
+
+    pub fn connection_profile_key(
+        &self,
+        client: Client,
+        id: &str,
+        base_url: &str,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<zeroize::Zeroizing<String>, WorkbenchError> {
+        let home = self.connection_home(client)?;
+        Ok(self
+            .connection_engine(policy, vault)
+            .provider_profile_key(&home, client, id, base_url)?)
+    }
+
+    pub fn with_connection_profile<T>(
+        &self,
+        client: Client,
+        id: Option<&str>,
+        name: Option<&str>,
+        selection: Selection<'_>,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        apply: impl FnOnce() -> Result<T, WorkbenchError>,
+    ) -> Result<T, WorkbenchError> {
+        let Selection::Provider(profile, key) = selection else {
+            return Err(WorkbenchError::precondition("请选择服务商配置。"));
+        };
+        let home = self.connection_home(client)?;
+        let publish = self
+            .connection_engine(policy, vault)
+            .prepare_provider_profile(&home, client, id, name, profile, key)?;
+        let result = apply()?;
+        publish()?;
+        Ok(result)
+    }
+
+    pub fn delete_connection_profile(
+        &self,
+        client: Client,
+        id: &str,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<(), WorkbenchError> {
+        let home = self.connection_home(client)?;
+        Ok(self
+            .connection_engine(policy, vault)
+            .delete_provider_profile(&home, client, id)?)
+    }
+
+    pub fn stage_connection_provider(
+        &self,
+        selection: Selection<'_>,
+        policy: &EndpointPolicy,
+    ) -> Result<Option<String>, WorkbenchError> {
+        let Selection::Provider(profile, api_key) = selection else {
+            return Err(WorkbenchError::precondition(
+                "仅第三方服务商配置支持直接保存。",
+            ));
+        };
+        Ok(self
+            .connection_engine(policy, &SystemVault)
+            .stage_provider(profile, api_key)?)
+    }
+
+    pub fn save_connection_provider_with_services(
+        &self,
+        client: Client,
+        selection: Selection<'_>,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<::connections::ConnectionStatus, WorkbenchError> {
+        let Selection::Provider(profile, api_key) = selection else {
+            return Err(WorkbenchError::precondition(
+                "仅第三方服务商配置支持直接保存。",
+            ));
+        };
+        if client == Client::ClaudeDesktop {
+            ::connections::require_local_desktop_configuration()?;
+        }
+        let home = self.connection_home(client)?;
+        let tx = tx_engine::next_tx_id("connection-save");
+        let _phase = self
+            .operation_tracker
+            .enter("connection-save", tx, OperationPhase::Applying);
+        let status = self
+            .connection_engine(policy, vault)
+            .save_provider(&home, client, profile, api_key)?;
+        if client == Client::Antigravity {
+            let slot_str = match status.slot {
+                Some(Slot::Provider) => "provider",
+                _ => "official",
+            };
+            let _ = self.sync_antigravity_portal_route_from_profile(
+                slot_str,
+                profile,
+                api_key,
+                vault.is_system_vault(),
+            );
+        }
+        Ok(status)
     }
 
     pub fn confirm_connection_switch(
@@ -344,6 +507,32 @@ impl OperationCoordinator {
             &closed,
             &commit,
         )?;
+        if client == Client::Antigravity {
+            let _ = self.sync_antigravity_portal_from_saved_with_services(
+                policy,
+                vault,
+                vault.is_system_vault(),
+            );
+        } else if client == Client::ClaudeDesktop && vault.is_system_vault() {
+            if let Ok(claude_code_home) = self.connection_home(Client::ClaudeCode) {
+                #[cfg(windows)]
+                let first_party_root = std::env::var_os("APPDATA")
+                    .map(PathBuf::from)
+                    .map(|p| p.join("Claude"));
+                #[cfg(not(windows))]
+                let first_party_root: Option<PathBuf> = None;
+                if let Some(root_1p) = first_party_root {
+                    let sync_tx = tx_engine::next_tx_id("claude-code-sync");
+                    let _ = ::connections::claude_history::sync_claude_desktop_code_sessions(
+                        &root_1p,
+                        &home,
+                        &claude_code_home,
+                        slot == Slot::Provider,
+                        &sync_tx,
+                    );
+                }
+            }
+        }
         Ok(slot)
     }
 

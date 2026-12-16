@@ -240,18 +240,6 @@ impl OperationCoordinator {
         } else {
             target.clone()
         };
-        if adapter.kind == TargetApp::Codex
-            && matches!(
-                operation,
-                InstallMutation::Localize(_) | InstallMutation::Patch
-            )
-            && adapter_codex::account_portal::has_account_sidebar(&target.primary_asar)
-                .is_ok_and(|installed| installed)
-        {
-            return Err(WorkbenchError::precondition(
-                "请先移除 Codex 原侧栏账户入口，再修改同一份资源和启动器。",
-            ));
-        }
         phase.checkpoint()?;
         Ok(GuardedMutationSession {
             locks,

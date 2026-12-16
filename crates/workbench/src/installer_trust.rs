@@ -330,20 +330,16 @@ impl OperationCoordinator {
         let (launch_mode, exit_code, waited) =
             observed.unwrap_or_else(|| ("reconciled".into(), Some(0), true));
         let portable_sync_note = if client == "claude" && waited && exit_code == Some(0) {
-            let (after_ver, after_root, is_store) =
-                crate::scan::discover_native_claude_installation(self);
-            if is_store {
-                if let (Some(store_root), Some(store_ver)) = (after_root, after_ver) {
-                    let sig_verifier = self.signature_verifier_for("claude");
-                    self.sync_existing_claude_portable_after_store_upgrade(
-                        &store_root,
-                        &store_ver,
-                        sig_verifier.as_ref(),
-                        probe,
-                    )?
-                } else {
-                    None
-                }
+            if let Some((store_ver, store_root)) =
+                crate::scan::discover_store_claude_msix_installation(self)
+            {
+                let sig_verifier = self.signature_verifier_for("claude");
+                self.sync_existing_claude_portable_after_store_upgrade(
+                    &store_root,
+                    &store_ver,
+                    sig_verifier.as_ref(),
+                    probe,
+                )?
             } else {
                 None
             }

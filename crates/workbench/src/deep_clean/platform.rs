@@ -226,6 +226,7 @@ mod win_native {
     const KEY_WRITE: u32 = 0x20006;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_MORE_DATA: i32 = 234;
     const ERROR_NO_MORE_ITEMS: i32 = 259;
 
     const CRED_TYPE_GENERIC: u32 = 1;
@@ -267,6 +268,16 @@ mod win_native {
             value_type: *mut u32,
             data: *mut u8,
             cb_data: *mut u32,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            hkey: Hkey,
+            index: u32,
+            name: *mut u16,
+            ch_name: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            ch_class: *mut u32,
+            last_write_time: *mut core::ffi::c_void,
         ) -> i32;
         fn RegDeleteValueW(hkey: Hkey, value_name: *const u16) -> i32;
         fn RegCloseKey(hkey: Hkey) -> i32;
@@ -382,6 +393,65 @@ mod win_native {
         names.sort();
         names.dedup();
         names
+    }
+
+    pub fn list_installed_msix_full_names() -> Option<Vec<String>> {
+        let wide = to_wide(
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        );
+        let mut handle: Hkey = 0;
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide.as_ptr(), 0, KEY_READ, &mut handle) };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let mut names = Vec::new();
+        let mut saw_any = false;
+        let mut index = 0u32;
+        let mut buf = vec![0u16; 512];
+        loop {
+            let mut len = buf.len() as u32;
+            let res = unsafe {
+                RegEnumKeyExW(
+                    handle,
+                    index,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if res == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if res == ERROR_MORE_DATA {
+                if buf.len() >= 4096 {
+                    index = index.saturating_add(1);
+                    continue;
+                }
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if res != ERROR_SUCCESS {
+                break;
+            }
+            index = index.saturating_add(1);
+            saw_any = true;
+            if len > 0 {
+                let s = OsString::from_wide(&buf[..len as usize])
+                    .to_string_lossy()
+                    .into_owned();
+                if !s.is_empty() {
+                    names.push(s);
+                }
+            }
+        }
+        unsafe {
+            RegCloseKey(handle);
+        }
+        saw_any.then_some(names)
     }
 
     pub fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), WorkbenchError> {
@@ -635,6 +705,24 @@ impl SystemTraceBackend for RealSystemTraceBackend {
     fn list_msix_packages(&self, app: TargetApp) -> Vec<SystemTraceEntry> {
         #[cfg(windows)]
         {
+            if matches!(app, TargetApp::Antigravity) {
+                return Vec::new();
+            }
+            if let Some(all_full_names) = win_native::list_installed_msix_full_names() {
+                let mut entries: Vec<SystemTraceEntry> = all_full_names
+                    .into_iter()
+                    .filter(|full_name| msix_package_matches_app(app, full_name))
+                    .map(|full_name| SystemTraceEntry {
+                        target: full_name.clone(),
+                        label: format!("MSIX 商店包：{full_name}"),
+                        detail: "通过 Windows Remove-AppxPackage 卸载微软商店版应用包".into(),
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.target.cmp(&b.target));
+                entries.dedup_by(|a, b| a.target.eq_ignore_ascii_case(&b.target));
+                return entries;
+            }
+
             use std::os::windows::process::CommandExt;
             use std::process::{Command, Stdio};
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -666,7 +754,7 @@ impl SystemTraceBackend for RealSystemTraceBackend {
                     entries.push(SystemTraceEntry {
                         target: full_name.to_string(),
                         label: format!("MSIX 商店包：{full_name}"),
-                        detail: "通过 Windows Remove-AppxPackage 卸载官方商店版应用包".into(),
+                        detail: "通过 Windows Remove-AppxPackage 卸载微软商店版应用包".into(),
                     });
                 }
             }

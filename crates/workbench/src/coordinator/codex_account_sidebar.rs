@@ -3,9 +3,13 @@
 
 use super::{mutation::InstallMutation, *};
 use adapter_codex::account_portal::{
-    installed_sidebar_build, plan_account_sidebar, sidebar_webview_sha256, stock_sidebar_build,
-    AccountSidebarAssets, AccountSidebarPolicy, SidebarError,
+    inspect_sidebar_layout, installed_sidebar_info, plan_account_sidebar,
+    plan_account_sidebar_strip, sidebar_webview_sha256, stock_sidebar_build,
+    strip_codex_portal_inline_sentinels, strip_codex_portal_preload_sentinels,
+    AccountSidebarAssets, AccountSidebarPolicy, SidebarError, CODEX_SIDEBAR_OWNED_ENTRIES,
+    CODEX_SIDEBAR_PRELOAD_ENTRY,
 };
+use asar_core::{integrity::read_embedded_asar_hash_file, open_header};
 use ts_rs::TS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
@@ -100,6 +104,102 @@ impl OperationCoordinator {
         Ok(launcher)
     }
 
+    fn has_coexisting_codex_localization(
+        &self,
+        lock: &TargetLockGuard,
+        target: &InstallTargetFiles,
+        external_codex_files: Option<&(PathBuf, PathBuf)>,
+        main_chunk: Option<&str>,
+    ) -> bool {
+        if external_codex_files.is_some_and(|(_, patch_path)| patch_path.is_file()) {
+            return true;
+        }
+        if self
+            .codex_plugin_backup_path(lock.root_id())
+            .ok()
+            .is_some_and(|path| path.is_file())
+        {
+            return true;
+        }
+        let backups_dir = lock.backups_dir();
+        let Ok(Some(backup)) = load_active_backup(&backups_dir) else {
+            return false;
+        };
+        let Some(entry) = backup
+            .files
+            .iter()
+            .find(|f| f.role == "primary_asar" || f.relative_path.ends_with("app.asar"))
+        else {
+            return false;
+        };
+        let backup_primary = backups_dir
+            .join(&backup.backup_id)
+            .join("files")
+            .join(&entry.stored_filename);
+        let (Ok(orig_asar), Ok(curr_asar)) = (
+            open_header(&backup_primary),
+            open_header(&target.primary_asar),
+        ) else {
+            return false;
+        };
+        for item in orig_asar.entries() {
+            if item.unpacked || item.is_symlink || item.offset.is_none() {
+                continue;
+            }
+            let rel = item.relative_path.as_str();
+            if CODEX_SIDEBAR_OWNED_ENTRIES.contains(&rel) {
+                continue;
+            }
+            if !(rel.ends_with(".js") || rel.ends_with(".json")) {
+                continue;
+            }
+            if main_chunk.is_some_and(|chunk| chunk == rel) {
+                if let (Ok(orig_s), Ok(curr_s)) = (
+                    orig_asar.read_entry_utf8(rel),
+                    curr_asar.read_entry_utf8(rel),
+                ) {
+                    let stripped = strip_codex_portal_inline_sentinels(&curr_s).unwrap_or(curr_s);
+                    if stripped != orig_s {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            if rel == CODEX_SIDEBAR_PRELOAD_ENTRY {
+                if let (Ok(orig_s), Ok(curr_s)) = (
+                    orig_asar.read_entry_utf8(rel),
+                    curr_asar.read_entry_utf8(rel),
+                ) {
+                    let stripped = strip_codex_portal_preload_sentinels(&curr_s).unwrap_or(curr_s);
+                    if stripped != orig_s {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            let Some(curr_meta) = curr_asar.entry(rel) else {
+                return true;
+            };
+            if curr_meta.size != item.size
+                || curr_meta.integrity.as_ref().map(|i| &i.hash)
+                    != item.integrity.as_ref().map(|i| &i.hash)
+            {
+                return true;
+            }
+            if item.integrity.is_none() {
+                if let (Ok(a), Ok(b)) = (
+                    orig_asar.read_entry_bytes(rel),
+                    curr_asar.read_entry_bytes(rel),
+                ) {
+                    if a != b {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn review_account_sidebar(
         &self,
         target: &InstallTargetFiles,
@@ -110,14 +210,25 @@ impl OperationCoordinator {
         let archive = asar_core::file_sha256_hex(&target.primary_asar)?;
         let exe = asar_core::file_sha256_hex(launcher)?;
         let webview = sidebar_webview_sha256(&target.primary_asar)?;
-        let build = match action {
+        let version = match action {
             CodexAccountSidebarAction::Install => {
-                stock_sidebar_build(&archive, &exe, webview.as_deref())?
+                let parsed = open_header(&target.primary_asar).map_err(SidebarError::from)?;
+                if read_embedded_asar_hash_file(launcher, "app.asar").map_err(SidebarError::from)?
+                    != parsed.header_sha256()
+                {
+                    return Err(SidebarError::InvalidLayout.into());
+                }
+                let layout = inspect_sidebar_layout(&target.primary_asar)?;
+                stock_sidebar_build(&archive, &exe, webview.as_deref())
+                    .map(|build| build.version.to_owned())
+                    .unwrap_or(layout.version)
             }
             CodexAccountSidebarAction::Remove => {
-                installed_sidebar_build(&target.primary_asar, webview.as_deref())?.ok_or_else(
-                    || WorkbenchError::precondition("未检测到管理器安装的 Codex 账户侧栏。"),
-                )?
+                installed_sidebar_info(&target.primary_asar, webview.as_deref())?
+                    .ok_or_else(|| {
+                        WorkbenchError::precondition("未检测到管理器安装的 Codex 账户侧栏。")
+                    })?
+                    .version
             }
         };
         let root_id = tx_engine::canonical_install_root_id(&target.install_root)?.1;
@@ -131,7 +242,7 @@ impl OperationCoordinator {
         Ok(SidebarReview {
             preview: CodexAccountSidebarPreview {
                 action,
-                version: build.version.into(),
+                version,
                 install_root: target.install_root.display().to_string(),
                 provider_origin: policy.map(AccountSidebarPolicy::origin),
                 balance_origin: policy.and_then(AccountSidebarPolicy::separate_balance_origin),
@@ -220,41 +331,78 @@ impl OperationCoordinator {
                 .map(|patch| patch.journal)
             }
             CodexAccountSidebarAction::Remove => {
-                let manifest = electron_state::verify_backup_compatible_for_restore(
-                    lock,
-                    &session.target,
-                    verifier.as_ref(),
-                )?;
-                let original = |role| {
-                    manifest
-                        .files
-                        .iter()
-                        .find(|file| file.role == role)
-                        .map(|file| file.original_sha256.as_str())
-                        .unwrap_or_default()
-                };
-                if !stock_sidebar_build(
-                    original("primary_asar"),
-                    original("exe"),
+                let installed = installed_sidebar_info(
+                    &session.target.primary_asar,
                     review.webview.as_deref(),
-                )
-                .is_ok_and(|build| build.version == review.preview.version)
-                {
-                    return Err(WorkbenchError::precondition(
-                        "账户侧栏的原版备份与固定构建不匹配。",
-                    ));
+                )?
+                .ok_or_else(|| {
+                    WorkbenchError::precondition("未检测到管理器安装的 Codex 账户侧栏。")
+                })?;
+                let keep_localization = installed.schema_version >= 3
+                    && self.has_coexisting_codex_localization(
+                        lock,
+                        &session.target,
+                        session.locks.codex_external_files.as_ref(),
+                        installed.main_chunk.as_deref(),
+                    );
+                if keep_localization {
+                    let strip_spec = plan_account_sidebar_strip(&session.target.primary_asar)?;
+                    execute_versioned_asar_patch_with_precommit(
+                        lock,
+                        &session.target,
+                        &strip_spec,
+                        None,
+                        &[],
+                        Some(&review.expected),
+                        session.adapter.bundle_sync,
+                        &tx_id,
+                        &self.flavor_id,
+                        "移除 Codex 原侧栏账户入口（保留既有汉化并同步 PE 哈希）",
+                        verifier.as_ref(),
+                        &self.audit_store,
+                        self.bundle_signer.as_ref(),
+                        &mut enter_commit,
+                    )
+                    .map(|patch| patch.journal)
+                } else {
+                    let manifest = electron_state::verify_backup_compatible_for_restore(
+                        lock,
+                        &session.target,
+                        verifier.as_ref(),
+                    )?;
+                    if installed.schema_version < 3 {
+                        let original = |role| {
+                            manifest
+                                .files
+                                .iter()
+                                .find(|file| file.role == role)
+                                .map(|file| file.original_sha256.as_str())
+                                .unwrap_or_default()
+                        };
+                        if !stock_sidebar_build(
+                            original("primary_asar"),
+                            original("exe"),
+                            review.webview.as_deref(),
+                        )
+                        .is_ok_and(|build| build.version == review.preview.version)
+                        {
+                            return Err(WorkbenchError::precondition(
+                                "账户侧栏的原版备份与固定构建不匹配。",
+                            ));
+                        }
+                    }
+                    execute_versioned_restore_with_precommit(
+                        lock,
+                        &session.target,
+                        &[],
+                        Some(&review.expected),
+                        &tx_id,
+                        &self.flavor_id,
+                        verifier.as_ref(),
+                        &self.audit_store,
+                        &mut enter_commit,
+                    )
                 }
-                execute_versioned_restore_with_precommit(
-                    lock,
-                    &session.target,
-                    &[],
-                    Some(&review.expected),
-                    &tx_id,
-                    &self.flavor_id,
-                    verifier.as_ref(),
-                    &self.audit_store,
-                    &mut enter_commit,
-                )
             }
         }
         .map_err(|error| self.baseline_error(&session.phase, lock, &session.target, error))?;

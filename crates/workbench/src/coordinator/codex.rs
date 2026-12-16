@@ -531,6 +531,13 @@ impl OperationCoordinator {
             &asar_core::spooled_replacements(scratch.path()),
         )?;
 
+        if input.path != target.primary_asar {
+            adapter_codex::account_portal::preserve_active_codex_sidebar_in_plan(
+                &target.primary_asar,
+                &mut plan.spec,
+                &asar_core::spooled_replacements(scratch.path()),
+            )?;
+        }
         input.bind(&target.primary_asar, &mut plan.spec)?;
         if plan.spec.is_empty() && input.path != target.primary_asar {
             if plan.i18n_gate.status == adapter_codex::I18nGateStatus::Patched {

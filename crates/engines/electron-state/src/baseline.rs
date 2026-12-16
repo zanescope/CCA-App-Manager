@@ -32,6 +32,7 @@ const LOCALIZATION_MARKERS: &[&str] = &[
     "CCA_APP_MANAGER_PATCH",
     "CCA_AG_PORTAL_BEGIN",
     "CCA_CLAUDE_PORTAL_BEGIN",
+    "CCA_CODEX_PORTAL_BEGIN",
 ];
 
 #[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

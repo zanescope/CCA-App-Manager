@@ -518,6 +518,8 @@ impl OperationCoordinator {
             ));
         }
 
+        installer::portable_publish::write_owned_files_manifest(&staging)?;
+
         phase.transition(OperationPhase::Committing)?;
         let old_backup =
             had_previous_install.then(|| tx_scoped_sibling_path(&checked_dest, &tx_id, "old"));
@@ -577,8 +579,50 @@ impl OperationCoordinator {
             }
         }
         self.persist_registered_portable_installation_at(&portable_target, &recorded_at)?;
+        let root_id = lock.root_id();
+        let install_id = format!("claude-portable-{}", &root_id[..12.min(root_id.len())]);
+        installer::verify_managed_install_binding(
+            &self.shared_state,
+            &install_id,
+            "claude",
+            installer::CatalogAppKind::Desktop,
+            installer::InstallerKind::PortableZip,
+            &canonical_dest,
+            None,
+            None,
+        )?;
+        installer::upsert_managed_install(
+            &self.shared_state,
+            installer::ManagedInstallRecord {
+                install_id,
+                app_id: "claude".into(),
+                kind: installer::CatalogAppKind::Desktop,
+                scope: "user".into(),
+                install_method: installer::InstallerKind::PortableZip,
+                version: app_version.clone(),
+                artifact_sha256: staged_primary_sha.clone(),
+                install_root: canonical_dest.clone(),
+                binary_path: None,
+                system_product_id: None,
+                owned_shortcuts: Vec::new(),
+                owned_path_entries: Vec::new(),
+                provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                    source_path: canonical_source.clone(),
+                    manifest_sha256: staged_primary_sha.clone(),
+                },
+                installed_at: recorded_at.clone(),
+                updated_at: recorded_at.clone(),
+            },
+        )?;
         self.path_guard
             .register_writable_installation(portable_target.clone())?;
+        let _ = crate::claude_protocol::write_preferred_claude_track(&self.shared_state, "store");
+        let _ = self.sync_client_host_bindings_for_target(
+            "claude",
+            &canonical_dest,
+            portable_target.exe_path.as_deref(),
+            "portable",
+        );
 
         let report = ClaudePortableCloneReport {
             source_root: canonical_source.display().to_string(),
