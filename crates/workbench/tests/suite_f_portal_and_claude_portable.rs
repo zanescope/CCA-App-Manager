@@ -662,7 +662,7 @@ fn probe_cdp_targets(port: u16) -> Option<String> {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "Launches an isolated copy of Antigravity 2.38.0 when CCA_LIVE_TEST_ANTIGRAVITY_ROOT is set"]
+#[ignore = "Launches an isolated copy of Antigravity when CCA_LIVE_TEST_ANTIGRAVITY_ROOT is set"]
 fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
     let stock_root = std::path::PathBuf::from(
         std::env::var("CCA_LIVE_TEST_ANTIGRAVITY_ROOT")
@@ -676,6 +676,12 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
     let exe_path = isolated_root.join("Antigravity.exe");
     let orig_asar_sha = asar_core::parser::file_sha256_hex(&asar_path).unwrap();
     let orig_exe_sha = asar_core::parser::file_sha256_hex(&exe_path).unwrap();
+    let package = asar_core::open_header(&asar_path)
+        .unwrap()
+        .read_entry_utf8("package.json")
+        .unwrap();
+    let package: serde_json::Value = serde_json::from_str(&package).unwrap();
+    let version = package["version"].as_str().unwrap();
 
     let guard = PathGuard::empty();
     guard.allow_root(tmp.path()).unwrap();
@@ -686,7 +692,7 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
             primary_asar: asar_path.clone(),
             secondary_asar: None,
             exe_path: None,
-            explicit_app_version: Some("2.38.0".into()),
+            explicit_app_version: Some(version.into()),
         })
         .unwrap();
 
@@ -697,16 +703,36 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
         "locked-live-test",
     );
 
-    let apply = coordinator
-        .apply_antigravity_in_process_portal(
-            &asar_path,
-            "CCA Live Probe",
-            None,
-            Some("https://portal.example.com".into()),
-            true,
-            &NoProcesses,
-        )
-        .expect("apply_antigravity_in_process_portal must succeed on stock 2.38.0");
+    let install = || {
+        coordinator
+            .apply_antigravity_in_process_portal(
+                &asar_path,
+                "CCA Live Probe",
+                None,
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .expect("apply_antigravity_in_process_portal must succeed on the isolated client")
+    };
+    assert!(!install().already_up_to_date);
+    let first_removal = coordinator
+        .remove_antigravity_in_process_portal(&asar_path, &NoProcesses)
+        .unwrap();
+    assert!(!first_removal.already_clean && !first_removal.preserved_localization);
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&asar_path).unwrap(),
+        orig_asar_sha
+    );
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&exe_path).unwrap(),
+        orig_exe_sha
+    );
+    let apply = install();
+    println!(
+        "PORTAL_REINSTALL antigravity version={} first_restore_exact=true",
+        version
+    );
     assert!(!apply.already_up_to_date);
     assert_eq!(
         asar_core::parser::file_sha256_hex(&exe_path).unwrap(),
@@ -844,17 +870,35 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
     let orig_ion_hash =
         asar_core::integrity::read_embedded_asar_hash_file(&exe_path, "ion-dist.asar").unwrap();
 
-    let apply = coordinator
-        .apply_claude_in_process_portal(
-            &asar_path,
-            "CCA Live Claude",
-            Some("https://portal.example.com".into()),
-            true,
-            &NoProcesses,
-        )
-        .expect(
-            "apply_claude_in_process_portal must succeed on real Claude 18.35363 portable copy",
-        );
+    let install = || {
+        coordinator
+            .apply_claude_in_process_portal(
+                &asar_path,
+                "CCA Live Claude",
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .expect("apply_claude_in_process_portal must succeed on the isolated client")
+    };
+    assert!(!install().already_up_to_date);
+    let first_removal = coordinator
+        .remove_claude_in_process_portal(&asar_path, &NoProcesses)
+        .unwrap();
+    assert!(!first_removal.already_clean && !first_removal.preserved_localization);
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&asar_path).unwrap(),
+        orig_asar_sha
+    );
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&exe_path).unwrap(),
+        orig_exe_sha
+    );
+    let apply = install();
+    println!(
+        "PORTAL_REINSTALL claude version={} first_restore_exact=true",
+        clone.app_version
+    );
     assert!(!apply.already_up_to_date);
     let patched_header = asar_core::open_header(&asar_path).unwrap().header_sha256();
     assert_eq!(

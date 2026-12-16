@@ -2471,6 +2471,9 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
     let original = load_active_backup(&shared_root.backups_dir_for(&state_dir))
         .unwrap()
         .expect("auto-localization must create a backup");
+    if let Some(native) = std::env::var_os("CCA_LIVE_CODEX_SIDEBAR_DLL") {
+        exercise_localized_msix_sidebar(&coord, Path::new(&res.asar_path), Path::new(&native));
+    }
     {
         let target = coord
             .resolve_install_target_from_asar("codex", Path::new(&res.asar_path))
@@ -2496,4 +2499,69 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
     }
 
     let _ = fs::remove_dir_all(&base);
+}
+
+// Optional because the native bridge is produced separately by the desktop build.
+// Operate only on the isolated, registered MSIX copy and never launch the client.
+fn exercise_localized_msix_sidebar(coord: &OperationCoordinator, asar: &Path, native: &Path) {
+    use adapter_codex::account_portal::{
+        has_account_sidebar, inspect_sidebar_layout, CODEX_SIDEBAR_PRELOAD_ENTRY,
+    };
+    use workbench::{AccountSidebarAssets, AccountSidebarPolicy, CodexAccountSidebarAction};
+
+    let native = fs::read(native).unwrap();
+    assert!(native.starts_with(b"MZ"));
+    let assets = AccountSidebarAssets {
+        main: include_bytes!("../../../adapters/codex/src/account_portal/main.cjs"),
+        preload: include_bytes!("../../../adapters/codex/src/account_portal/preload.js"),
+        route_switch: Some((
+            include_bytes!("../../../adapters/codex/src/account_portal/route-switch.cjs"),
+            &native,
+        )),
+    };
+    let policy = AccountSidebarPolicy::validation_only("https://gateway.example.com/v1/models", 60)
+        .unwrap()
+        .with_windows_menu()
+        .with_route_switch("test", false, ["gateway.example.com".to_owned()]);
+    let launcher = coord
+        .resolve_install_target_from_asar("codex", asar)
+        .unwrap()
+        .exe_path
+        .unwrap();
+    let layout = inspect_sidebar_layout(asar).unwrap();
+    let scripts = |archive: &Path| {
+        let parsed = asar_core::open_header(archive).unwrap();
+        [layout.main_chunk.as_str(), CODEX_SIDEBAR_PRELOAD_ENTRY]
+            .map(|entry| parsed.read_entry_bytes(entry).unwrap())
+    };
+    let localized = scripts(asar);
+    assert!(!has_account_sidebar(asar).unwrap());
+    use CodexAccountSidebarAction::{Install, Remove};
+    for action in [Install, Remove, Install] {
+        let installing = action == Install;
+        let preview = coord
+            .preview_codex_account_sidebar(asar, action, installing.then_some(&policy))
+            .unwrap();
+        coord
+            .apply_codex_account_sidebar(
+                asar,
+                action,
+                &preview.confirmation,
+                installing.then_some((&policy, assets)),
+                &StaticProbe(vec![]),
+            )
+            .unwrap();
+        assert_eq!(has_account_sidebar(asar).unwrap(), installing);
+        assert_eq!(
+            asar_core::integrity::read_embedded_asar_hash_file(&launcher, "app.asar").unwrap(),
+            asar_core::open_header(asar).unwrap().header_sha256()
+        );
+        if !installing {
+            assert!(
+                scripts(asar) == localized,
+                "removal changed localized scripts"
+            );
+        }
+        eprintln!("CODEX_SIDEBAR {action:?} OK {}", layout.version);
+    }
 }
