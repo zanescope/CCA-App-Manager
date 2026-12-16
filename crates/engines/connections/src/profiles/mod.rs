@@ -8,7 +8,8 @@ mod claude;
 mod codex;
 
 pub(crate) use claude::{
-    desktop_applied_entry_rel_path, displaced_gateway, interrupted_desktop_official, DormantGateway,
+    desktop_applied_entry_rel_path, displaced_gateway, interrupted_desktop_official,
+    reselected_desktop_baseline, DormantGateway,
 };
 pub(crate) use codex::{codex_live_route, is_official_auth, CodexRoute};
 pub use codex::{official_history_provider, CODEX_PROVIDER_ID};

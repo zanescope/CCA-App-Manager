@@ -2151,3 +2151,51 @@ fn claude_desktop_sync_dormant_provider_migrates_legacy_v1_saved_slot_on_empty_d
         .iter()
         .any(|e| e["id"] == "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b"));
 }
+
+#[test]
+fn native_reselection_of_the_managed_desktop_gateway_round_trips_without_trusting_the_live_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let e = f.engine();
+    let client = Client::ClaudeDesktop;
+    let cfg = fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"deploymentMode":"1p"}"#,
+    );
+    let meta = fixture_file(&f.home, "configLibrary/_meta.json", br#"{"entries":[]}"#);
+    let gateway = f.home.join(DESKTOP_GATEWAY);
+    let p = profile();
+    e.save_provider(&f.home, client, &p, KEY).unwrap();
+    let mut current = json_file(&gateway);
+    current["inferenceGatewayApiKey"] = "opaque-native-value".into();
+    let raw = serde_json::to_vec(&current).unwrap();
+    fs::write(&gateway, &raw).unwrap();
+    assert!(e
+        .preview(&f.home, client, Selection::SavedProvider)
+        .is_err());
+    fs::write(&cfg, br#"{"deploymentMode":"3p","theme":"dark"}"#).unwrap();
+    let mut list = json_file(&meta);
+    list["appliedId"] = list["entries"][0]["id"].clone();
+    fs::write(&meta, serde_json::to_vec(&list).unwrap()).unwrap();
+    let request = Selection::Provider(&p, KEY);
+    let preview = e.preview(&f.home, client, request).unwrap();
+    e.preview(&f.home, client, Selection::SavedProvider)
+        .unwrap();
+    current["inferenceGatewayApiKey"] = "changed-again".into();
+    fs::write(&gateway, serde_json::to_vec(&current).unwrap()).unwrap();
+    assert!(e
+        .confirm(&f.home, client, request, &preview.confirmation, CLOSED)
+        .is_err());
+    current["inferenceGatewayBaseUrl"] = "https://foreign.fixture.test".into();
+    fs::write(&gateway, serde_json::to_vec(&current).unwrap()).unwrap();
+    assert!(e.preview(&f.home, client, request).is_err());
+    fs::write(&gateway, &raw).unwrap();
+    assert_eq!(select_on(&e, &f.home, client, request), Slot::Provider);
+    assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], KEY);
+    assert_eq!(select_on(&e, &f.home, client, official()), Slot::Official);
+    assert_eq!(json_file(&cfg)["deploymentMode"], "1p");
+    assert_eq!(json_file(&cfg)["theme"], "dark");
+    assert!(json_file(&meta).get("appliedId").is_none());
+    assert_file(&gateway, &raw);
+}

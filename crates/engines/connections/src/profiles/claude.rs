@@ -330,6 +330,60 @@ fn same_gateway(now: &Object, expected: &Object) -> bool {
             .all(|(k, v)| k == key || expected.get(k) == Some(v))
 }
 
+/// Desktop can reselect the CCA entry itself and re-encode the gateway token
+/// while the workbench still records Official. Treat only that *active* entry
+/// like a running provider. Never accept a changed inactive file or reuse its
+/// token for authentication. Keep its exact bytes for the return to Official.
+pub(crate) fn reselected_desktop_baseline(
+    live: &ProfileFiles,
+    prior: &ProfileFiles,
+    applied: &ProfileFiles,
+) -> Result<Option<ProfileFiles>, ProfileError> {
+    let mut settings = object(file(live, DESKTOP)?, DESKTOP)?;
+    let mut meta = object(file(live, META)?, META)?;
+    if settings.get("deploymentMode").and_then(Value::as_str) != Some("3p")
+        || meta.get("appliedId").and_then(Value::as_str) != Some(ID)
+    {
+        return Ok(None);
+    }
+    let records = entries(&meta)?;
+    let old_records = entries(&object(file(applied, META)?, META)?)?;
+    let mut ours = records.iter().filter(|entry| managed(entry));
+    let mut expected = old_records.iter().filter(|entry| managed(entry));
+    let record = ours.next().ok_or(ProfileError::Conflict(META))?;
+    if expected.next() != Some(record)
+        || ours.next().is_some()
+        || expected.next().is_some()
+        || has_desktop_third_party_keys(&settings)
+        || !same_gateway(
+            &object(file(live, GATEWAY)?, GATEWAY)?,
+            &object(file(applied, GATEWAY)?, GATEWAY)?,
+        )
+    {
+        return Err(ProfileError::Conflict(GATEWAY));
+    }
+    let old_meta = object(file(prior, META)?, META)?;
+    settings.insert("deploymentMode".into(), "1p".into());
+    if let Some(id) = old_meta
+        .get("appliedId")
+        .and_then(Value::as_str)
+        .filter(|id| {
+            *id != ID
+                && records
+                    .iter()
+                    .any(|entry| entry.get("id").and_then(Value::as_str) == Some(*id))
+        })
+    {
+        meta.insert("appliedId".into(), id.into());
+    } else {
+        meta.remove("appliedId");
+    }
+    let mut baseline = live.clone();
+    set(&mut baseline, DESKTOP, &settings);
+    set(&mut baseline, META, &meta);
+    Ok(Some(baseline))
+}
+
 pub(super) fn desktop_provider(
     current: &ProfileFiles,
     profile: &ProviderProfile,

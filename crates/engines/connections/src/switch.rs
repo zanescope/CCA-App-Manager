@@ -644,7 +644,20 @@ impl ConnectionEngine<'_> {
             None
         };
         let prior_key = prior_slot.as_ref().map(|slot| slot.key.as_str());
-        let official = if active.slot == Slot::Provider {
+        let reselected = if scope.client == Client::ClaudeDesktop
+            && active.slot == Slot::Official
+            && active.format == Format::DesktopOfficialV3
+            && to == Slot::Provider
+        {
+            let prior = saved.as_ref().ok_or(Error::Invalid)?;
+            profiles::reselected_desktop_baseline(&current, &prior.official, &prior.applied)?
+        } else {
+            None
+        };
+        let native_active = reselected.is_some();
+        let official = if let Some(baseline) = reselected {
+            baseline
+        } else if active.slot == Slot::Provider {
             let previous = saved.as_ref().ok_or(Error::Invalid)?;
             let official_entry = scope.read_desktop_applied_entry(&previous.official)?;
             let official_entry = official_entry.as_deref().map(Vec::as_slice);
@@ -712,7 +725,13 @@ impl ConnectionEngine<'_> {
             self.endpoints.check(profile)?;
             let dormant = if scope.client == Client::ClaudeDesktop && active.slot == Slot::Official
             {
-                scope.dormant_gateway(self.vault, &active)?
+                let proof = scope.dormant_gateway(self.vault, &active)?;
+                // The confirmation digest binds the live preimage again at commit.
+                if native_active && matches!(proof, Some(profiles::DormantGateway::Present(_))) {
+                    Some(profiles::DormantGateway::freeze(&official)?)
+                } else {
+                    proof
+                }
             } else {
                 dormant_gateway.take()
             };
