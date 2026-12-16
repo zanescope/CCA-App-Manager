@@ -708,7 +708,7 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
             .apply_antigravity_in_process_portal(
                 &asar_path,
                 "CCA Live Probe",
-                None,
+                Some("https://gateway.example.com/api/client/balance".into()),
                 Some("https://portal.example.com".into()),
                 true,
                 &NoProcesses,
@@ -739,6 +739,29 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
         orig_exe_sha,
         "Antigravity.exe must remain 100% untouched"
     );
+
+    let patched = asar_core::open_header(&asar_path).unwrap();
+    let main = patched.read_entry_utf8("dist/main.js").unwrap();
+    // The bootstrap escapes slashes in its JSON literal. Inspect the decoded policy.
+    let (_, config) = main
+        .split_once(
+            "require('./cca-ag-portal.cjs').install({ languageServer: languageServer_1, config: ",
+        )
+        .unwrap();
+    let policy = serde_json::Deserializer::from_str(config)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        policy["balanceEndpointUrl"],
+        "https://gateway.example.com/api/client/balance"
+    );
+    assert_eq!(
+        patched.read_entry_bytes("dist/cca-ag-portal.cjs").unwrap(),
+        include_bytes!("../../adapters/antigravity/src/portal/main.cjs").as_slice()
+    );
+    drop(patched);
 
     let userdata = tmp.path().join("ag-userdata");
     let home = tmp.path().join("ag-home");

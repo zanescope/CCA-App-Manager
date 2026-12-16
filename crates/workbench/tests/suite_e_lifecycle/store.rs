@@ -2519,10 +2519,17 @@ fn exercise_localized_msix_sidebar(coord: &OperationCoordinator, asar: &Path, na
             &native,
         )),
     };
-    let policy = AccountSidebarPolicy::validation_only("https://gateway.example.com/v1/models", 60)
-        .unwrap()
-        .with_windows_menu()
-        .with_route_switch("test", false, ["gateway.example.com".to_owned()]);
+    let policy = AccountSidebarPolicy::configured_balance(
+        "https://gateway.example.com/v1/usage",
+        "https://gateway.example.com/v1/models",
+        60,
+        60,
+        workbench::AccountSidebarBalanceFormat::CnyUsage,
+        false,
+    )
+    .unwrap()
+    .with_windows_menu()
+    .with_route_switch("test", false, ["gateway.example.com".to_owned()]);
     let launcher = coord
         .resolve_install_target_from_asar("codex", asar)
         .unwrap()
@@ -2556,7 +2563,14 @@ fn exercise_localized_msix_sidebar(coord: &OperationCoordinator, asar: &Path, na
             asar_core::integrity::read_embedded_asar_hash_file(&launcher, "app.asar").unwrap(),
             asar_core::open_header(asar).unwrap().header_sha256()
         );
-        if !installing {
+        if installing {
+            let js = asar_core::open_header(asar)
+                .unwrap()
+                .read_entry_utf8(&layout.main_chunk)
+                .unwrap();
+            assert!(js.contains("https://gateway.example.com/v1/usage"));
+            assert!(js.contains("cnyUsage"));
+        } else {
             assert!(
                 scripts(asar) == localized,
                 "removal changed localized scripts"
