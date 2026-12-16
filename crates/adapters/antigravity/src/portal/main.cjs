@@ -351,6 +351,7 @@ function createRuntime(deps) {
     };
 
     // Never read provider secrets or contact provider balance endpoints while on Official OAuth.
+    if (switching) return { stale: true, seq };
     if (effectiveSlot !== 'provider') {
       lastState = Object.assign({}, base, {
         keyStatus: 'official',
@@ -377,16 +378,23 @@ function createRuntime(deps) {
 
     const token = String(readSecret(activeRoute.secretRef || '') || '').trim();
     try {
+      if (!token) throw new Error('no_key');
       const data = await fetchJson(config.balanceEndpointUrl, token);
       if (seq !== snapshotSeq) {
         return { stale: true, seq };
       }
-      const keyValid = data && data.keyValid === true;
+      const account = data && data.currency === 'CNY' && data.scope === 'accountAvailable' &&
+        Number.isFinite(data.balance) && data.balance >= 0 && data.balance !== Number(token) &&
+        !data.error && data.success !== false && data.keyValid !== false;
+      const keyValid = account || (data && data.keyValid === true);
       const keyInvalid = data && data.keyValid === false;
-      const amountText =
-        includeAmount && keyValid && typeof data.displayAmount === 'string'
-          ? data.displayAmount
-          : null;
+      let amountText = null;
+      if (includeAmount && keyValid && !isPrivacyHidden()) {
+        if (account) amountText = '¥' + data.balance.toFixed(2);
+        else if (typeof data.displayAmount === 'string' && !data.displayAmount.includes(token)) {
+          amountText = data.displayAmount;
+        }
+      }
       lastState = Object.assign({}, base, {
         keyStatus: keyValid ? 'valid' : keyInvalid ? 'invalid' : 'unverified',
         amountMasked: !includeAmount || amountText === null,
@@ -442,6 +450,7 @@ function createRuntime(deps) {
         secretCache.clear();
         disableUserConfigGatewayIfEnabled(config.userConfigPath);
       }
+      ++snapshotSeq; // Drop any in-flight balance reply for the previous route.
       activeRoute = candidateRoute;
       routeStateResult = { state: activeRoute, fromDisk: true };
       if (languageServer && typeof languageServer.ccaRestartForRoute === 'function') {

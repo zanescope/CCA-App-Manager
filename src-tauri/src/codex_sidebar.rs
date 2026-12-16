@@ -84,6 +84,7 @@ pub(crate) fn installation_policy(
             CodexBalanceResponseFormat::ReportedBalance => {
                 AccountSidebarBalanceFormat::ReportedBalance
             }
+            CodexBalanceResponseFormat::CnyUsage => AccountSidebarBalanceFormat::CnyUsage,
             CodexBalanceResponseFormat::UsdKeyBudget => AccountSidebarBalanceFormat::UsdKeyBudget,
             CodexBalanceResponseFormat::UsdKeyLimit => AccountSidebarBalanceFormat::UsdKeyLimit,
             CodexBalanceResponseFormat::Sub2ApiUsage => AccountSidebarBalanceFormat::Sub2ApiUsage,

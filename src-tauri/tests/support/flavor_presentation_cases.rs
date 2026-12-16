@@ -90,8 +90,14 @@ fn codex_native_sidebar_can_use_only_an_authorized_key_probe() {
         .unwrap()
         .remove("liveBalance");
     let absent = compile(&source).unwrap();
+    // The UI may learn whether to show the manual query button, never the
+    // credential destination or its policy.
+    let mut without_balance = full.public;
+    let portal = without_balance.client_portal.as_mut().unwrap();
+    assert!(portal.balance_enabled);
+    portal.balance_enabled = false;
     for compiled in [disabled, absent] {
-        assert_eq!(compiled.public, full.public);
+        assert_eq!(compiled.public, without_balance);
         assert!(compiled.account.balance.is_none());
         assert!(compiled.account.codex_in_process_balance.is_none());
         assert_eq!(
@@ -127,6 +133,7 @@ fn codex_balance_endpoint_has_a_separate_explicit_credential_destination() {
     assert_eq!(approved.endpoint.url, "https://balance.example/remaining");
     for format in [
         "reportedBalance",
+        "cnyUsage",
         "usdKeyBudget",
         "usdKeyLimit",
         "sub2ApiUsage",

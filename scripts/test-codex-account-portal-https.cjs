@@ -936,3 +936,26 @@ test("native New API homepage rechecks both same-origin endpoints before opening
   assert.equal(opened.length, 1);
   assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
 });
+
+test("CNY usage accepts only valid nonnegative remaining balances and masks them in privacy mode", async t => {
+  const {client,wire,setPrivacy} = await fixture(t);
+  const sidebar = client({balanceFormat:"cnyUsage"});
+  const valid = {unit:"CNY",isValid:true,remaining:12.34};
+  let body = valid;
+  wire.respond = (req,res) => json(res,req.url === "/v1/models" ? {data:[{id:"demo"}]} : body);
+  for (const amount of [0,12.34]) {
+    body = {...valid,remaining:amount};
+    assert.deepEqual(await sidebar.read(),{...status("valid"),balance:{amount,scope:"accountAvailable",currency:"CNY"}});
+    sidebar.advance(1000);
+  }
+  for (const bad of [{unit:"USD"},{isValid:false},{remaining:-1},{remaining:"123"},{error:{message:firstKey}}]) {
+    body = {...valid,...bad};
+    const reply = await sidebar.read();
+    assert.equal(reply.balance,undefined);
+    assert.ok(!JSON.stringify(reply).includes(firstKey));
+    sidebar.advance(1000);
+  }
+  body = valid;
+  await setPrivacy(true);
+  assert.equal((await sidebar.read()).balance,undefined);
+});

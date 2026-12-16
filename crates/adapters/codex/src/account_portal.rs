@@ -103,6 +103,7 @@ struct RouteSwitchPolicy {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AccountSidebarBalanceFormat {
     ReportedBalance,
+    CnyUsage,
     UsdKeyBudget,
     UsdKeyLimit,
     Sub2ApiUsage,

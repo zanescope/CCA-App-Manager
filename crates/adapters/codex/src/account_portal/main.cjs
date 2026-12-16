@@ -16,7 +16,7 @@ const maxBody = 64 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const unavailable = () => ({ mode: "unavailable", keyStatus: "unknown" });
 const hasValue = value => value !== undefined && value !== null && value !== false;
-const balanceFormats = new Set(["reportedBalance", "usdKeyBudget", "usdKeyLimit", "sub2ApiUsage"]);
+const balanceFormats = new Set(["reportedBalance", "cnyUsage", "usdKeyBudget", "usdKeyLimit", "sub2ApiUsage"]);
 const balanceScopes = new Set(["accountAvailable", "wallet", "subscription", "rebate", "keyBudget"]);
 const successCodes = [0, 200, "0", "200", "ok", "success"];
 
@@ -224,6 +224,16 @@ function newApiTokenBalance(data, quota, numeric) {
 function inspectBalance(result, format, token, newApiQuota) {
   if (result.code !== 200) return {};
   const numeric = amount => Number.isFinite(amount) && amount !== Number(token);
+  if (format === "cnyUsage") {
+    const data = result.data;
+    if (errorEnvelope(data)) return {};
+    const valid = data.isValid === true && data.unit === "CNY" &&
+      numeric(data.remaining) && data.remaining >= 0;
+    return {
+      successfulJson: true,
+      fields: valid ? { balance: { amount: data.remaining, scope: "accountAvailable", currency: "CNY" } } : undefined,
+    };
+  }
   if (format === "sub2ApiUsage") {
     const data = result.data;
     const keyStatuses = data?.mode === "quota_limited" ? ["active", "quota_exhausted"] : undefined;

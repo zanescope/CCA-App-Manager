@@ -179,6 +179,15 @@
     });
   }
 
+  function concealBalance() {
+    revealRequested = false;
+    ++activeSeq;
+    if (lastSnap) {
+      lastSnap = { ...lastSnap, amountMasked: true, amountDisplay: null };
+      renderSnapshot(lastSnap);
+    }
+  }
+
   async function refresh(includeAmount) {
     const reqSeq = ++activeSeq;
     const snap = await ipc.invoke('cca:ag-portal:snapshot', { includeAmount: Boolean(includeAmount) });
@@ -197,6 +206,7 @@
     findAnchor: findSettingsAnchor,
     onOpenChange: (open) => {
       if (!open) {
+        concealBalance();
         justSwitchedSlot = null;
       }
       if (!open && confirmPending && !busy) {
@@ -212,7 +222,7 @@
       void refresh(false);
     },
     onOpen: () => {
-      revealRequested = false;
+      concealBalance();
       confirmPending = false;
       justSwitchedSlot = null;
       noteText = '';
@@ -228,8 +238,9 @@
       return refresh(revealRequested);
     },
     onToggleMask: () => {
-      revealRequested = !revealRequested;
-      void refresh(revealRequested);
+      if (revealRequested) return concealBalance();
+      revealRequested = true;
+      void refresh(true);
     },
     onOpenAction: async (id) => {
       if (id === '__website__') {
@@ -269,7 +280,7 @@
       const target = lastSnap.activeSlot === 'provider' ? 'official' : 'provider';
       busy = true;
       confirmPending = false;
-      revealRequested = false;
+      concealBalance();
       errorText = '';
       noteText = '正在切换线路…';
       renderSnapshot(lastSnap);

@@ -395,3 +395,37 @@ test('Antigravity portal preload integrates into Settings footer row (expanded/c
 
   await win.happyDOM.close();
 });
+
+test('Antigravity presents accountAvailable CNY only for an explicit reveal on the active origin', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cca-ag-cny-'));
+  t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
+  const routeStatePath = path.join(dir,'route.json');
+  fs.writeFileSync(routeStatePath,JSON.stringify({
+    slot:'provider',gatewayUrl:'https://gateway.example.com/v1',wireProtocol:'openai',secretRef:'gw-key',models:['demo']
+  }));
+  let hidden = false, calls = 0;
+  const valid = {scope:'accountAvailable',currency:'CNY',balance:12.34};
+  let body = valid;
+  const make = (origin) => portalMain.createRuntime({
+    config:{routeStatePath,balanceEndpointUrl:origin+'/api/client/balance'},
+    readSecret:()=> 'synthetic-only',isPrivacyHidden:()=>hidden,
+    fetchJson:async()=> { calls++; return body; }
+  });
+  const runtime=make('https://gateway.example.com');
+  const read=()=>runtime.querySnapshot({includeAmount:true});
+  assert.equal((await runtime.querySnapshot({includeAmount:false})).amountDisplay,null);
+  assert.equal((await read()).amountDisplay,'¥12.34');
+  body={...valid,balance:0};
+  assert.equal((await read()).amountDisplay,'¥0.00');
+  for(const bad of [{currency:'USD'},{balance:'10'},{scope:'other'},{error:true},{keyValid:false}]){
+    body={...valid,...bad};
+    assert.equal((await read()).amountDisplay,null);
+  }
+  body=valid;
+  const pending=read();
+  hidden=true;
+  assert.equal((await pending).amountDisplay,null);
+  const before=calls;
+  await make('https://other.example.com').querySnapshot({includeAmount:true});
+  assert.equal(calls,before);
+});

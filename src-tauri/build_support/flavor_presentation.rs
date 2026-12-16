@@ -571,6 +571,7 @@ pub(super) fn portal(
             presentations,
             requested_host_placements: p.clients.requested_host_placements(),
             status_enabled: account.balance.is_some() || account.validation.is_some(),
+            balance_enabled: account.balance.is_some(),
             codex_in_process_sidebar: p.codex_in_process_sidebar,
             claude_app_mcp_url,
             claude_app_oauth: p.claude_app_oauth,
