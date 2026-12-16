@@ -23,6 +23,48 @@
   let errorText = "";
   let lastState = null;
   let widgetApi = null;
+  let remaining = "";
+  let refreshedAt = 0;
+  let generation = 0;
+  let monitor = 0;
+  let expiry = 0;
+  let focused = !document.hidden;
+  let querying = false;
+  let retry = 0;
+  let attempted = 0;
+
+  function conceal() {
+    ++generation;
+    clearTimeout(retry);
+    clearTimeout(monitor);
+    clearTimeout(expiry);
+    remaining = "";
+    querying = false;
+    if (lastState) renderState(lastState);
+  }
+
+  function watchDisplay(id) {
+    clearTimeout(expiry);
+    expiry = setTimeout(() => { if (id === generation) conceal(); }, 2000);
+    monitor = setTimeout(async () => {
+      if (id !== generation) return;
+      const allowed = await ipc.invoke("cca-claude-portal:display").catch(() => false);
+      if (id !== generation) return;
+      if (allowed !== true || document.hidden || !focused) return conceal();
+      if (Date.now() - refreshedAt >= 60000) return void refresh(false, true);
+      watchDisplay(id);
+    }, 750);
+  }
+
+  window.addEventListener("blur", () => { focused = false; conceal(); });
+  window.addEventListener("focus", () => {
+    focused = true;
+    if (lastState?.balanceEnabled) void refresh(false);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) conceal();
+    else if (focused && lastState?.balanceEnabled) void refresh(false);
+  });
 
   const ERROR_LABELS = {
     "no-saved-3p-profile": "尚未配置网关线路",
@@ -271,7 +313,10 @@
       slotBadge,
       routeText: isProvider ? `${brand} 网关` : "官方订阅",
       keyStatus: "",
-      showBalance: false,
+      showBalance: isProvider && Boolean(remaining),
+      balanceText: remaining ? "剩余额度 " + remaining : "",
+      remainingText: remaining,
+      amountMasked: !remaining,
       actions: list,
       allowSwitch: st.allowModeRelaunch !== false,
       switchLabel: isProvider ? "切回官方订阅" : `切换至 ${brand} 网关`,
@@ -285,14 +330,42 @@
     });
   }
 
-  async function refresh(reportMount) {
+  async function refresh(reportMount, force = false) {
+    const before = generation;
     const payload = reportMount
       ? { footerMounted: true, protocol: String(proto || "") }
       : undefined;
     const st = await ipc.invoke("cca-claude-portal:get-state", payload).catch(() => null);
-    if (!st || st.ok === false || typeof st.mode !== "string") return;
+    if (before !== generation && lastState) return;
+    if (!st || st.ok === false || typeof st.mode !== "string") return conceal();
     lastState = st;
+    if (st.mode !== "3p" || !st.balanceEnabled || !isLocal3p || !focused || document.hidden) return conceal();
     renderState(st);
+    if (querying || (remaining && Date.now() - refreshedAt < (force ? 3000 : 60000))) return;
+    // Refocusing within the main process cooldown must not leave a blank label.
+    clearTimeout(retry);
+    const delay = 3200 - (Date.now() - attempted);
+    if (delay > 0) {
+      retry = setTimeout(() => void refresh(false, force), delay);
+      return;
+    }
+    attempted = Date.now();
+    querying = true;
+    const id = ++generation;
+    clearTimeout(monitor);
+    clearTimeout(expiry);
+    if (remaining) {
+      remaining = "";
+      renderState(st);
+    }
+    const amount = await ipc.invoke("cca-claude-portal:balance").catch(() => null);
+    if (id !== generation) return;
+    querying = false;
+    if (!Number.isFinite(amount) || amount < 0 || !focused || document.hidden) return;
+    remaining = "¥" + amount.toFixed(2);
+    refreshedAt = Date.now();
+    renderState(lastState);
+    watchDisplay(id);
   }
 
   createCcaUnifiedPortalWidget({
@@ -324,7 +397,7 @@
       noteText = "";
       errorText = "";
       if (lastState) renderState(lastState);
-      return refresh(false);
+      return refresh(false, true);
     },
     onOpenAction: async (id) => {
       if (id === "__website__") {

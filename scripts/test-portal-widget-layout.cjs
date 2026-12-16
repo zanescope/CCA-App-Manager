@@ -618,3 +618,28 @@ test("Claude Chat relays visible turns in both directions without submitting the
     assert.deepEqual(calls, ["save-handoff", "switch-mode", target, "take-handoff", "clear-handoff"]);
   }
 });
+
+test("Claude shows remaining CNY in the existing entry and card, keeping web links and clearing on blur", async (t) => {
+  const { Window } = await import("happy-dom");
+  const win = new Window({ url: "app://-/index.html", width: 1200, height: 720 });
+  t.after(() => win.happyDOM.close());
+  const sandbox = {
+    window: win, document: win.document, setTimeout, clearTimeout,
+    NodeFilter: win.NodeFilter, MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
+    __ccaClaudePortalTestIpc: { invoke: async (ch) => {
+      if (ch.endsWith(":get-state")) return {mode:"3p", brandName:"Fixture", balanceEnabled:true,
+        actions:[{id:"balance",label:"查余额 · 充值"}]};
+      if (ch.endsWith(":balance")) return 12.34;
+      return true;
+    }},
+  };
+  vm.runInNewContext(widgetSrc + "\n" + claudePreloadSrc, sandbox);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const shadow = win.document.getElementById("cca-claude-portal-host").shadowRoot;
+  assert.equal(shadow.querySelector(".brand-label").textContent, "¥12.34");
+  assert.match(shadow.querySelector(".balance-row").textContent, /剩余额度 ¥12.34/);
+  assert.match(shadow.querySelector(".link-btn").textContent, /查余额 · 充值/);
+  win.dispatchEvent(new win.Event("blur"));
+  assert.equal(shadow.querySelector(".brand-label").textContent, "Fixture");
+  assert.doesNotMatch(shadow.innerHTML, /12\.34/);
+});

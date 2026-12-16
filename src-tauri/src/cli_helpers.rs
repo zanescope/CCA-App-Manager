@@ -41,6 +41,7 @@ const ROUTE_DISPATCH_COOLDOWN: Duration = Duration::from_secs(1);
 pub enum CliHelperCommand {
     None,
     ClaudeStatusLine,
+    ClaudePortalBalance,
     CodexMcpStdio(PathBuf),
     Invalid(&'static str),
 }
@@ -54,6 +55,13 @@ pub fn parse_cli_helper_command(args: impl IntoIterator<Item = OsString>) -> Cli
         return CliHelperCommand::None;
     };
     let first_str = first.to_string_lossy();
+    if first_str == "--cca-claude-portal-balance" {
+        return if iter.next().is_none() {
+            CliHelperCommand::ClaudePortalBalance
+        } else {
+            CliHelperCommand::Invalid("unexpected balance arguments")
+        };
+    }
     if first_str == CCA_STATUSLINE_MARKER {
         if iter.next().is_some() {
             return CliHelperCommand::Invalid("unexpected arguments for --cca-claude-statusline");
@@ -81,6 +89,29 @@ pub fn maybe_run_cli_helper(args: impl IntoIterator<Item = OsString>) -> Option<
         CliHelperCommand::Invalid(msg) => {
             let _ = writeln!(io::stderr(), "CCA CLI helper error: {msg}");
             Some(2)
+        }
+        CliHelperCommand::ClaudePortalBalance => {
+            // No renderer-controlled URL, key, profile or config path.
+            let amount = (|| -> Option<f64> {
+                let connections = crate::connections::ConnectionIpcState::production();
+                connections.account.policy.balance.as_ref()?;
+                let state = crate::AppState::production().ok()?;
+                let privacy = PrivacyMode::new(state.coordinator.shared_state.base_dir());
+                tauri::async_runtime::block_on(crate::commands::active_profile_balance(
+                    crate::portal::PortalClient::Claude,
+                    None,
+                    &privacy,
+                    &state,
+                    &connections,
+                ))
+                .ok()
+                .flatten()
+            })();
+            Some(if writeln!(io::stdout(), "{}", json!(amount)).is_ok() {
+                0
+            } else {
+                1
+            })
         }
         CliHelperCommand::ClaudeStatusLine => {
             let mut stdin_buf = String::new();
@@ -1107,6 +1138,15 @@ mod tests {
 
     #[test]
     fn parses_cli_helper_flags_and_rejects_malformed_invocations() {
+        let balance = OsString::from("--cca-claude-portal-balance");
+        assert_eq!(
+            parse_cli_helper_command([balance.clone()]),
+            CliHelperCommand::ClaudePortalBalance
+        );
+        assert!(matches!(
+            parse_cli_helper_command([balance, OsString::from("https://other.invalid")]),
+            CliHelperCommand::Invalid(_)
+        ));
         assert_eq!(
             parse_cli_helper_command(Vec::<OsString>::new()),
             CliHelperCommand::None

@@ -472,3 +472,50 @@ test("Code signature cleanup preserves a turn appended during staging", t => {
   assert.equal(portal.sanitizeClaudeCodeThinkingSignatures(home),0);
   assert.equal(fs.readFileSync(file,"utf8"),original+extra);
 });
+
+test("Claude balance checks managed route and privacy on both sides of a read", async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-balance-"));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const local = path.join(rootDir, "CCA-Shared-State");
+  const lib = path.join(rootDir, "configLibrary");
+  const id = "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b";
+  fs.mkdirSync(local);
+  fs.mkdirSync(lib);
+  const pref = path.join(local, "privacy-mode.json");
+  fs.writeFileSync(pref, "false");
+  fs.writeFileSync(path.join(local, "privacy-display.guard"), "");
+  fs.writeFileSync(path.join(rootDir, "claude_desktop_config.json"), JSON.stringify({deploymentMode:"3p"}));
+  fs.writeFileSync(path.join(lib, id + ".json"), "{}");
+  const frame = { url: "app://-/index.html" };
+  const event = { sender: { mainFrame: frame }, senderFrame: frame };
+  let count = 0;
+  const setup = (readBalance) => {
+    const { electron, inspect } = createMockElectron();
+    portal.installClaudePortalMain(electron, {
+      rootDir, force: true, env: { LOCALAPPDATA: rootDir },
+      config: { brandName: "Fixture", balanceHelper: ["private-path", "digest"], actions: [] },
+      readBalance,
+    });
+    return (key) => inspect().handlers.get("cca-claude-portal:" + key);
+  };
+  const handlers = setup(async () => { count++; return 0; });
+  const read = handlers("balance");
+  assert.equal(await read(event), null);
+  fs.writeFileSync(path.join(lib, "_meta.json"), JSON.stringify({appliedId:id}));
+  assert.equal(await read({...event, senderFrame: {url:frame.url}}), null);
+  assert.equal(count, 0);
+  assert.equal(await read(event), 0);
+  assert.equal(await handlers("display")(event), true);
+  const state = await handlers("get-state")(event);
+  assert.equal(state.balanceEnabled, true);
+  assert.doesNotMatch(JSON.stringify(state), /private-path|digest/);
+  fs.writeFileSync(pref, "true");
+  assert.equal(await handlers("display")(event), false);
+  assert.equal(await setup(async () => 1)("balance")(event), null);
+  fs.writeFileSync(pref, "false");
+  const late = setup(async () => { fs.writeFileSync(pref, "true"); return 18; });
+  assert.equal(await late("balance")(event), null);
+  fs.writeFileSync(pref, "false");
+  fs.writeFileSync(path.join(rootDir, "claude_desktop_config.json"), JSON.stringify({deploymentMode:"1p"}));
+  assert.equal(await setup(async () => 2)("balance")(event), null);
+});

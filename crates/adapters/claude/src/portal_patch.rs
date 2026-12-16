@@ -98,6 +98,9 @@ pub struct ClaudePortalWebAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudePortalConfig {
+    /// Manager executable and SHA-256, only supplied by the native installer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_helper: Option<(String, String)>,
     pub brand_name: String,
     pub website_url: Option<String>,
     pub allow_mode_relaunch: bool,
@@ -261,6 +264,7 @@ fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
         actions.push(ClaudePortalWebAction { id, label, url });
     }
     Ok(ClaudePortalConfig {
+        balance_helper: config.balance_helper.clone(),
         brand_name,
         website_url,
         allow_mode_relaunch: config.allow_mode_relaunch,
@@ -636,6 +640,7 @@ mod tests {
     fn discovers_hash_independent_claude_surfaces_and_patches_launcher_and_preload_idempotently() {
         let original = mock_claude_18_asar();
         let cfg = ClaudePortalConfig {
+            balance_helper: Some(("C:/fixture/manager.exe".into(), "a".repeat(64))),
             brand_name: "CCA Claude".into(),
             website_url: Some("https://portal.example.com".into()),
             allow_mode_relaunch: true,
@@ -673,7 +678,14 @@ mod tests {
 
             let parsed = asar_core::parse_asar_bytes(patched).unwrap();
             assert!(parsed.entry(CLAUDE_PORTAL_MAIN_MODULE_ENTRY).is_some());
-            assert!(parsed.entry(CLAUDE_PORTAL_CONFIG_ENTRY).is_some());
+            let saved: ClaudePortalConfig =
+                serde_json::from_str(&parsed.read_entry_utf8(CLAUDE_PORTAL_CONFIG_ENTRY).unwrap())
+                    .unwrap();
+            assert_eq!(saved.balance_helper, cfg.balance_helper);
+            assert!(!parsed
+                .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
+                .unwrap()
+                .contains("C:/fixture/manager.exe"));
 
             let orig_parsed = asar_core::parse_asar_bytes(original).unwrap();
             let stripped_preload = strip_claude_portal_from_preload(
@@ -706,6 +718,7 @@ mod tests {
             "javascript:alert(1)",
         ] {
             let cfg = ClaudePortalConfig {
+                balance_helper: None,
                 brand_name: "CCA Claude".into(),
                 website_url: Some(bad.into()),
                 allow_mode_relaunch: true,
@@ -726,6 +739,7 @@ mod tests {
         let original_exe = std::fs::read(&exe_path).expect("read stock Claude.exe");
 
         let cfg = ClaudePortalConfig {
+            balance_helper: None,
             brand_name: "CCA Claude".into(),
             website_url: Some("https://portal.example.com".into()),
             allow_mode_relaunch: true,

@@ -43,6 +43,7 @@ pub struct ClaudePortalRemoveResult {
 /// Optional brand visuals and allowlisted web links compiled from the build flavor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaudePortalExtras {
+    pub balance_helper: Option<(String, String)>,
     pub badge_icon_data_url: Option<String>,
     pub theme_accent: Option<String>,
     pub actions: Vec<ClaudePortalWebAction>,
@@ -182,6 +183,7 @@ impl OperationCoordinator {
         let target = &session.target;
 
         let config = ClaudePortalConfig {
+            balance_helper: extras.balance_helper,
             brand_name: brand_name.trim().to_string(),
             website_url,
             allow_mode_relaunch,

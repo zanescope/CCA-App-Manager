@@ -1209,6 +1209,16 @@ pub async fn query_profile_balance(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<Option<f64>> {
+    active_profile_balance(client, Some(&profile_id), &privacy, &state, &connections).await
+}
+
+pub(crate) async fn active_profile_balance(
+    client: PortalClient,
+    profile_id: Option<&str>,
+    privacy: &workbench::PrivacyMode,
+    state: &AppState,
+    connections: &ConnectionIpcState,
+) -> IpcResult<Option<f64>> {
     portal::enabled_portal(&connections.flavor, client).ok_or_else(portal::unavailable)?;
     let account = &connections.account;
     let Some(balance) = &account.policy.balance else {
@@ -1229,21 +1239,24 @@ pub async fn query_profile_balance(
             .list_connection_profiles(target, &policy, vault)
             .ok()?
             .into_iter()
-            .find(|entry| entry.id == profile_id && entry.is_active)?;
+            .find(|entry| entry.is_active && profile_id.is_none_or(|id| entry.id == id))?;
         let base = &saved.profile.base_url;
         if policy.validated_endpoint(base).ok()?.origin() != endpoint.origin() {
             return None;
         }
-        state
+        let key = state
             .coordinator
-            .connection_profile_key(target, &profile_id, base, &policy, vault)
-            .ok()
+            .connection_profile_key(target, &saved.id, base, &policy, vault)
+            .ok()?;
+        Some((saved.id, key))
     };
-    let Some(key) = active_key() else {
+    let Some(identity) = active_key() else {
         return Ok(None);
     };
-    let amount = account.profile_balance(&balance.endpoint.url, &key).await;
-    Ok(amount.filter(|_| active_key().as_ref() == Some(&key)))
+    let amount = account
+        .profile_balance(&balance.endpoint.url, &identity.1)
+        .await;
+    Ok(amount.filter(|_| active_key().as_ref() == Some(&identity)))
 }
 
 #[tauri::command(async)]
@@ -1744,6 +1757,12 @@ pub fn apply_claude_in_process_portal(
             })
             .collect();
         let extras = workbench::ClaudePortalExtras {
+            balance_helper: connections.account.policy.balance.as_ref().and_then(|_| {
+                let exe = std::env::current_exe().ok()?;
+                let path = exe.to_str()?;
+                let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+                Some((path.to_owned(), workbench::file_sha256_hex(&exe).ok()?))
+            }),
             badge_icon_data_url: portal
                 .badge_icon_data_url
                 .clone()

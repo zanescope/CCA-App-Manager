@@ -85,6 +85,7 @@ function loadBundledConfig(configPath) {
         badgeIconDataUrl: sanitizeBadgeIcon(parsed.badgeIconDataUrl),
         themeAccent: sanitizeThemeAccent(parsed.themeAccent),
         actions: sanitizeActions(parsed.actions),
+        balanceHelper: parsed.balanceHelper,
       };
     }
   } catch {
@@ -865,6 +866,42 @@ function detectModeFromEvent(event, rootDir) {
   return readCurrentClaudeMode(rootDir);
 }
 
+// Only a digest-pinned local manager may read the active profile from its vault.
+// No credential, executable path or endpoint crosses the renderer boundary.
+async function readManagerBalance(helper) {
+  if (!Array.isArray(helper) || helper.length !== 2 || process.platform !== "win32") return null;
+  const [exe, digest] = helper;
+  if (typeof exe !== "string" || !/^[a-z]:[\\/].+\.exe$/i.test(exe) || !/^[a-f0-9]{64}$/.test(digest)) return null;
+  const hash = require("node:crypto").createHash("sha256");
+  for await (const chunk of fs.createReadStream(exe)) hash.update(chunk);
+  if (hash.digest("hex") !== digest) return null;
+  return new Promise((resolve) => {
+    require("node:child_process").execFile(exe, ["--cca-claude-portal-balance"],
+      { windowsHide: true, timeout: 15000, maxBuffer: 1024, encoding: "utf8" },
+      (error, stdout) => {
+        try { resolve(error ? null : JSON.parse(stdout)); } catch { resolve(null); }
+      });
+  });
+}
+
+async function balanceRoute(event, rootDir, env) {
+  try {
+    if (!rootDir || !env.LOCALAPPDATA || !event?.senderFrame || event.senderFrame !== event.sender?.mainFrame ||
+        !isTrustedPortalIpcEvent(event) || !/^(app|file):/.test(event.senderFrame.url) ||
+        detectModeFromEvent(event, rootDir) !== "3p") return null;
+    const local = path.join(env.LOCALAPPDATA, "CCA-Shared-State");
+    const pref = path.join(local, "privacy-mode.json");
+    const guard = await fs.promises.lstat(path.join(local, "privacy-display.guard"));
+    const settings = await fs.promises.lstat(pref);
+    if (!guard.isFile() || guard.size || !settings.isFile() || settings.size > 64 ||
+        JSON.parse(await fs.promises.readFile(pref, "utf8")) !== false) return null;
+    const dir = path.join(rootDir, "configLibrary");
+    if (readJsonObjectSafe(path.join(dir, "_meta.json")).appliedId !== CCA_MANAGED_PROFILE_ID) return null;
+    const file = await fs.promises.stat(path.join(dir, CCA_MANAGED_PROFILE_ID + ".json"));
+    return [rootDir, file.ino, file.size, file.mtimeMs, settings.mtimeMs, guard.mtimeMs].join("|");
+  } catch { return null; }
+}
+
 function installClaudePortalMain(electron, options = {}) {
   if (!electron || typeof electron !== "object") return { installed: false };
   if (globalThis.__ccaClaudePortalMainInstalled && !options.force) {
@@ -956,6 +993,32 @@ function installClaudePortalMain(electron, options = {}) {
       }
     };
 
+    let balanceRequest = null;
+    let lastAttempt = -Infinity;
+    const displayRoutes = new WeakMap();
+    safeRegister("cca-claude-portal:balance", async (event) => {
+      if (!config.balanceHelper || !isTrustedPortalIpcEvent(event)) return null;
+      const route = await balanceRoute(event, getRootDir(), env);
+      if (!route) return null;
+      if (!balanceRequest && performance.now() - lastAttempt >= 3000) {
+        lastAttempt = performance.now();
+        balanceRequest = {
+          route,
+          value: Promise.resolve().then(() => (options.readBalance || readManagerBalance)(config.balanceHelper))
+            .catch(() => null).finally(() => { balanceRequest = null; }),
+        };
+      }
+      if (balanceRequest?.route !== route) return null;
+      const value = await balanceRequest.value;
+      if (!Number.isFinite(value) || value < 0 || route !== await balanceRoute(event, getRootDir(), env)) return null;
+      displayRoutes.set(event.sender, route);
+      return value;
+    });
+    safeRegister("cca-claude-portal:display", async (event) => {
+      const shown = displayRoutes.get(event?.sender);
+      return Boolean(shown && shown === await balanceRoute(event, getRootDir(), env));
+    });
+
     safeRegister("cca-claude-portal:get-state", async (event, report) => {
       if (!isTrustedPortalIpcEvent(event)) {
         return { ok: false, reason: "untrusted-sender" };
@@ -978,6 +1041,7 @@ function installClaudePortalMain(electron, options = {}) {
         actions: publicActions,
         hasWebsiteUrl: Boolean(config.websiteUrl),
         maskedBalance: "****",
+        balanceEnabled: mode === "3p" && Boolean(config.balanceHelper),
         appMenuHookCount: runtimeTelemetry.appMenuHookCount,
         trayMenuHookCount: runtimeTelemetry.trayMenuHookCount,
         popupHookCount: runtimeTelemetry.popupHookCount,
