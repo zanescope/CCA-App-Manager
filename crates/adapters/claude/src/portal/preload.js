@@ -46,7 +46,7 @@
       return Boolean(
         el.closest &&
           el.closest(
-            "#cca-claude-portal-host, nav, aside, header, footer, [role='navigation'], [role='dialog'], [role='menu'], [contenteditable='true'], textarea, input",
+            "#cca-claude-portal-host, nav, aside, header, footer, [role='navigation'], [role='dialog'], [role='menu'], [contenteditable='true'], textarea, input, button, [role='button'], [hidden], [aria-hidden='true'], .sr-only",
           ),
       );
     };
@@ -62,13 +62,23 @@
     for (const el of candidates) {
       if (isIgnored(el)) continue;
       if (preferred.length > 0 && preferred.some((other) => other !== el && other.contains(el))) continue;
-      const text = (el.innerText || el.textContent || "").replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+      // Desktop wraps the body in an article with a duplicate screen-reader
+      // heading and a toolbar. Never modify the live transcript.
+      const chrome = "button, [role='button'], [role='toolbar'], time, svg, [hidden], [aria-hidden='true'], .sr-only, [data-testid*='message-actions'], [data-testid*='timestamp']";
+      let body = el;
+      if (el.querySelector?.(chrome)) {
+        body = el.cloneNode(true);
+        body.querySelectorAll(chrome).forEach((node) => node.remove());
+        // Detached innerText falls back to textContent in Chromium.
+        body.querySelectorAll("p, div, li, pre, br, blockquote, h1, h2, h3").forEach((node) => node.after("\n"));
+      }
+      const text = (body.innerText || body.textContent || "").replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
       if (text.length < 2 || seen.has(text)) continue;
       seen.add(text);
       const testId = (el.getAttribute("data-testid") || "").toLowerCase();
       const cls = String(el.className || "").toLowerCase();
-      const isUser = testId.includes("user") || cls.includes("user-message");
-      const isAssistant = testId.includes("assistant") || cls.includes("claude-response") || cls.includes("claude-message");
+      const isUser = testId.includes("user") || cls.includes("user-message") || body.querySelector?.('[data-testid="user-message"], .font-user-message');
+      const isAssistant = testId.includes("assistant") || cls.includes("claude-response") || cls.includes("claude-message") || body.querySelector?.('[data-testid*="assistant-message"], .font-claude-response, .font-claude-message');
       const prefix = isUser ? "【用户】" : isAssistant ? "【Claude】" : "";
       blocks.push(prefix ? `${prefix}\n${text}` : text);
     }

@@ -553,8 +553,13 @@ test("Claude Chat relays visible turns in both directions without submitting the
       const doc = win.document;
       doc.body.innerHTML = [
         '<aside><article>private sidebar</article></aside>',
-        '<main><div data-testid="user-message">question 42</div>',
-        '<div class="font-claude-response"><p>answer 43</p></div></main>',
+        '<main><article><h2 class="sr-only">You said: question 42</h2>',
+        '<div data-testid="user-message">question 42</div>',
+        '<button>显示更多</button><time>1:22 PM</time></article>',
+        '<article><h2 class="sr-only">Claude回复：answer 43</h2>',
+        '<div class="font-claude-response"><p>answer 43</p></div>',
+        '<div role="toolbar">现在<button></button></div></article>',
+        '<div data-testid="user-message-actions"><button>复制</button></div></main>',
         '<form><textarea aria-label="Composer"></textarea></form>',
       ].join("");
       const editor = doc.querySelector("textarea");
@@ -592,6 +597,7 @@ test("Claude Chat relays visible turns in both directions without submitting the
       await new Promise((resolve) => setTimeout(resolve, 20));
       if (from === mode) {
         assert.equal(handoff.fromMode, from);
+        assert.equal(doc.querySelector("article time").textContent, "1:22 PM");
         assert.equal(handoff.content, "【用户】\nquestion 42\n\n---\n\n【Claude】\nanswer 43");
       } else {
         assert.match(editor.value, /跨线路接力[\s\S]*question 42[\s\S]*answer 43/);
