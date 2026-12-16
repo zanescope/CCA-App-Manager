@@ -221,6 +221,121 @@ fn provider_library_import_edit_isolation_and_deletion() {
         .is_err());
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "uses disposable Windows credential entries scoped to a fresh temporary client home"]
+fn native_profile_library_roundtrip_across_flavors_and_clients() {
+    use connections::vault::SystemVault;
+
+    struct Disposable(String);
+    impl Drop for Disposable {
+        fn drop(&mut self) {
+            let _ = SystemVault.remove(&self.0);
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::at(tmp.path());
+    let home = &fixture.home;
+    fs::create_dir(home).unwrap();
+    let (root, _) = fixture.shared.install_dir_for(home).unwrap();
+    let custom = EndpointPolicy {
+        allow_custom_endpoints: true,
+        allowed_hosts: Default::default(),
+    };
+    let community = ConnectionEngine {
+        vault: &SystemVault,
+        flavor: "community",
+        ..fixture.with_policy(&custom)
+    };
+    let locked = ConnectionEngine {
+        vault: &SystemVault,
+        flavor: "locked-test",
+        ..fixture.engine()
+    };
+    for (client, label) in [
+        (Client::Codex, "codex"),
+        (Client::ClaudeDesktop, "claude-desktop"),
+        (Client::ClaudeCode, "claude-code"),
+        (Client::Antigravity, "antigravity"),
+    ] {
+        let slot = format!("{root}-connection-{label}-provider-library");
+        assert!(SystemVault.get(&slot).unwrap().is_none());
+        let cleanup = Disposable(slot.clone());
+        let list =
+            |engine: &ConnectionEngine<'_>| engine.list_provider_profiles(home, client).unwrap();
+        assert!(list(&locked).is_empty() && list(&community).is_empty());
+        let mut external = profile();
+        external.base_url = "https://custom.fixture.test/v1".into();
+        let private_id = community
+            .save_provider_profile(home, client, None, Some("自定义"), &external, KEY)
+            .unwrap();
+        assert!(list(&locked).is_empty());
+        let mut p = profile();
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let name = format!("网关 {i}");
+            let key = format!("{KEY}-{i}");
+            ids.push(
+                locked
+                    .save_provider_profile(home, client, None, Some(&name), &p, &key)
+                    .unwrap(),
+            );
+        }
+        assert!(SystemVault.get(&slot).unwrap().unwrap().as_slice().len() > 2560);
+        assert_eq!(list(&community).len(), 11);
+        assert_eq!(list(&locked).len(), 10);
+        assert!(!serde_json::to_string(&list(&community))
+            .unwrap()
+            .contains(KEY));
+        for (i, id) in ids.iter().enumerate() {
+            let saved = community
+                .provider_profile_key(home, client, id, &p.base_url)
+                .unwrap();
+            assert!(saved.as_str() == format!("{KEY}-{i}"));
+            assert!(community
+                .provider_profile_key(home, client, id, &external.base_url)
+                .is_err());
+        }
+        p.model = "changed".into();
+        let id = &ids[3];
+        community
+            .save_provider_profile(
+                home,
+                client,
+                Some(id),
+                Some("改名"),
+                &p,
+                "replacement-fixture",
+            )
+            .unwrap();
+        let selected = list(&locked)
+            .into_iter()
+            .find(|item| &item.id == id)
+            .unwrap();
+        assert_eq!(selected.name, "改名");
+        assert_eq!(selected.profile.model, "changed");
+        assert!(
+            locked
+                .provider_profile_key(home, client, id, &p.base_url)
+                .unwrap()
+                .as_str()
+                == "replacement-fixture"
+        );
+        for id in ids {
+            locked.delete_provider_profile(home, client, &id).unwrap();
+        }
+        assert!(list(&locked).is_empty());
+        assert_eq!(list(&community)[0].id, private_id);
+        community
+            .delete_provider_profile(home, client, &private_id)
+            .unwrap();
+        assert!(list(&community).is_empty());
+        drop(cleanup);
+        assert!(SystemVault.get(&slot).unwrap().is_none());
+        eprintln!("NATIVE_PROFILE_OK {label} profiles=11 cleanup=true");
+    }
+}
+
 #[test]
 fn codex_official_provider_and_saved_provider_preserve_raw_oauth_and_all_chat_records() {
     let tmp = tempfile::tempdir().unwrap();
