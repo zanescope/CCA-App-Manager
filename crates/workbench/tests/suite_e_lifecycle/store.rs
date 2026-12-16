@@ -2544,7 +2544,19 @@ fn exercise_localized_msix_sidebar(coord: &OperationCoordinator, asar: &Path, na
     let localized = scripts(asar);
     assert!(!has_account_sidebar(asar).unwrap());
     use CodexAccountSidebarAction::{Install, Remove};
-    for action in [Install, Remove, Install] {
+    // A plugin update must replace the earlier payload without an uninstall,
+    // and a subsequent removal must preserve the localized client.
+    let mut prior_preload = assets.preload.to_vec();
+    prior_preload.extend_from_slice(b"\n/* fixture-previous-release */");
+    for (step, action) in [Install, Install, Remove, Install].into_iter().enumerate() {
+        let assets = if step == 0 {
+            AccountSidebarAssets {
+                preload: &prior_preload,
+                ..assets
+            }
+        } else {
+            assets
+        };
         let installing = action == Install;
         let preview = coord
             .preview_codex_account_sidebar(asar, action, installing.then_some(&policy))
@@ -2570,6 +2582,17 @@ fn exercise_localized_msix_sidebar(coord: &OperationCoordinator, asar: &Path, na
                 .unwrap();
             assert!(js.contains("https://gateway.example.com/v1/usage"));
             assert!(js.contains("cnyUsage"));
+            let preload = asar_core::open_header(asar)
+                .unwrap()
+                .read_entry_utf8(CODEX_SIDEBAR_PRELOAD_ENTRY)
+                .unwrap();
+            assert_eq!(preload.contains("fixture-previous-release"), step == 0);
+            assert_eq!(
+                preload
+                    .matches("function createCcaUnifiedPortalWidget(")
+                    .count(),
+                1
+            );
         } else {
             assert!(
                 scripts(asar) == localized,
