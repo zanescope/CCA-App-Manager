@@ -281,6 +281,8 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
     let connection_commands = [
         "get_build_flavor",
         "get_connection_status",
+        "list_connection_profiles",
+        "delete_connection_profile",
         "stage_connection_provider",
         "save_connection_provider",
         "preview_connection_switch",

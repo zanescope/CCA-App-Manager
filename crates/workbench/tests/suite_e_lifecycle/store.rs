@@ -124,6 +124,26 @@ fn m2_2h_portable_clone_writes_owned_files_and_launch_spawner_enforces_isolation
 fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chatgpt_guard() {
     use workbench::process_guard::ActiveProcessInfo;
 
+    // A developer's CLI override intentionally permits launch without a bundled
+    // CLI. Exercise this suite's missing-binary case in a clean child instead
+    // of mutating the environment shared by concurrent tests.
+    if std::env::var_os("CODEX_CLI_PATH").is_some() {
+        let current = std::thread::current();
+        let name = current.name().expect("named Rust test thread");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_remove("CODEX_CLI_PATH")
+            .args(["--exact", name, "--test-threads=1"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     struct PathAwareProbe(Vec<ActiveProcessInfo>);
     impl ProcessProbe for PathAwareProbe {
         fn list_active_process_names(&self) -> Result<Vec<String>, String> {

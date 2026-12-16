@@ -246,7 +246,24 @@ fn interrupted_store_sync_can_read_own_journal() {
         .join("registered-installations.json");
     assert!(reg.is_file());
     let saved = fs::read(&reg).unwrap();
-    fs::write(&reg, b"incomplete").unwrap();
+    // Admission reads the registry before staging. Fail only after that guard
+    // so the upgrade reaches publication and leaves a recoverable journal.
+    struct InterruptRegistration(PathBuf);
+    impl SignatureVerifier for InterruptRegistration {
+        fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
+            CodeSignatureStatus::UnsignedOrUnverified
+        }
+        fn verify_store_package_provenance(&self, _: &Path, _: &str) -> CodeSignatureStatus {
+            fs::write(&self.0, b"incomplete").unwrap();
+            CodeSignatureStatus::UnsignedOrUnverified
+        }
+    }
+    let c = c.with_signature_verifiers(
+        workbench::SignatureVerifierRegistry::conservative().with_verifier_override(
+            "codex",
+            std::sync::Arc::new(InterruptRegistration(reg.clone())),
+        ),
+    );
     let err = c
         .sync_codex_portable_from_store_root(&src, &dest, &StaticProbe(vec![]))
         .unwrap_err();
