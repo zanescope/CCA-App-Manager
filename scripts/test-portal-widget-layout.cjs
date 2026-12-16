@@ -540,3 +540,66 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
     await win.happyDOM.close();
   }
 });
+
+test("Claude Chat relays visible turns in both directions without submitting the draft", async (t) => {
+  const { Window } = await import("happy-dom");
+  for (const from of ["1p", "3p"]) {
+    let handoff;
+    const calls = [];
+    const target = from === "1p" ? "3p" : "1p";
+    for (const mode of [from, target]) {
+      const win = new Window({ url: "https://claude.ai/new", width: 1024, height: 720 });
+      t.after(() => win.happyDOM.close());
+      const doc = win.document;
+      doc.body.innerHTML = [
+        '<aside><article>private sidebar</article></aside>',
+        '<main><div data-testid="user-message">question 42</div>',
+        '<div class="font-claude-response"><p>answer 43</p></div></main>',
+        '<form><textarea aria-label="Composer"></textarea></form>',
+      ].join("");
+      const editor = doc.querySelector("textarea");
+      editor.getBoundingClientRect = () => ({ width: 500, height: 80 });
+      let submitted = false;
+      doc.querySelector("form").onsubmit = () => { submitted = true; };
+      let clipboard = "";
+      const sandbox = {
+        window: win, document: doc, Event: win.Event,
+        NodeFilter: win.NodeFilter, HTMLTextAreaElement: win.HTMLTextAreaElement,
+        MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
+        setTimeout, clearTimeout,
+        navigator: { clipboard: { writeText: async (text) => { clipboard = text; } } },
+        __ccaClaudePortalTestIpc: { invoke: async (channel, arg) => {
+          const action = channel.split(":").pop();
+          if (action === "get-state") return {
+            brandName: "Fixture", mode, hasSaved3pProfile: true, allowModeRelaunch: true,
+            actions: [], hasPendingHandoff: Boolean(handoff), pendingHandoffFrom: handoff?.fromMode,
+          };
+          calls.push(action);
+          if (action === "save-handoff") handoff = arg;
+          if (action === "take-handoff") return { handoff };
+          if (action === "switch-mode") calls.push(arg.targetMode);
+          if (action === "clear-handoff") handoff = null;
+          return { ok: true };
+        } },
+      };
+      vm.runInNewContext(widgetSrc + "\n" + claudePreloadSrc, sandbox);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const shadow = doc.getElementById("cca-claude-portal-host").shadowRoot;
+      const action = [...shadow.querySelectorAll("button")].find((btn) =>
+        /打包对话|打包进展|填入跨线路/.test(btn.textContent));
+      assert.ok(action);
+      trustedClick(win, action);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (from === mode) {
+        assert.equal(handoff.fromMode, from);
+        assert.equal(handoff.content, "【用户】\nquestion 42\n\n---\n\n【Claude】\nanswer 43");
+      } else {
+        assert.match(editor.value, /跨线路接力[\s\S]*question 42[\s\S]*answer 43/);
+        assert.equal(clipboard, editor.value);
+        assert.equal(handoff, null);
+      }
+      assert.equal(submitted, false);
+    }
+    assert.deepEqual(calls, ["save-handoff", "switch-mode", target, "take-handoff", "clear-handoff"]);
+  }
+});
