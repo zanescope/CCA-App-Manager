@@ -57,8 +57,61 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
   };
   const error = code => {
     if (code === "conflict") return { status: "stale" };
-    if (code === "pending" || code === "endpoint") return { status: code };
+    if (code === "pending" || code === "endpoint" || code === "busy") return { status: code };
     return unavailable;
+  };
+  const slotForProvider = provider => {
+    if (provider === "openai") return "Official";
+    if (provider === "cca_managed") return "Provider";
+    return null;
+  };
+  const waitChildExit = child => new Promise(resolve => {
+    if (!child || child.exitCode != null) {
+      setTimeout(resolve, 180);
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      setTimeout(resolve, 150);
+    };
+    const timer = setTimeout(finish, 4000);
+    if (typeof child.once === "function") {
+      child.once("exit", finish);
+      child.once("close", finish);
+    }
+  });
+  const syncHistoryAndRestart = async (local, event) => {
+    if (!connected(local) || typeof local.stopProcess !== "function" || typeof local.restart !== "function") {
+      return unavailable;
+    }
+    const child = local.connection?.proc ?? null;
+    let synced;
+    try {
+      local.stopProcess();
+      await waitChildExit(child);
+      synced = call({ kind: "syncHistory" });
+    } finally {
+      try {
+        await deadline(local.restart({ intent: "restart" }));
+      } catch { /* App Server reconnect loop continues asynchronously if slow. */ }
+    }
+    if (!synced?.value) return error(synced?.error);
+    if (event.sender && !event.sender.isDestroyed?.() && typeof event.sender.reload === "function") {
+      setTimeout(() => {
+        try {
+          if (!event.sender.isDestroyed?.()) event.sender.reload();
+        } catch {}
+      }, 180);
+    }
+    return {
+      status: "synced",
+      to: synced.value.slot,
+      migratedDatabases: synced.value.migratedDatabases ?? 0,
+      migratedRollouts: synced.value.migratedRollouts ?? 0,
+    };
   };
   const result = async (local, event, transaction, acknowledged) => {
     const outcome = call({ kind: "recover", transaction });
@@ -85,9 +138,56 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
           ? { status: "ready", from: state.slot }
           : { status: "unconfigured" };
       }
+      if (action === "fork" && id === undefined) {
+        const local = getLocalConnection();
+        if (!connected(local) || typeof event.sender?.send !== "function") return unavailable;
+        event.sender.send("codex_desktop:message-for-view", { type: "run-command", id: "forkThread" });
+        return { status: "forked" };
+      }
+      if (action === "thread-info") {
+        if (id !== undefined && (typeof id !== "string" || !/^[0-9a-zA-Z_-]{8,128}$/.test(id))) {
+          return unavailable;
+        }
+        const local = getLocalConnection();
+        let summaryValue = null;
+        try {
+          summaryValue = call({ kind: "historySummary" }).value ?? null;
+        } catch {}
+        let threadProvider = null;
+        let threadActive = false;
+        if (id && connected(local)) {
+          try {
+            const reply = await deadline(local.sendAppServerRequest("thread/read", {
+              threadId: id, includeTurns: false,
+            }));
+            if (typeof reply?.thread?.modelProvider === "string" && reply.thread.modelProvider) {
+              threadProvider = reply.thread.modelProvider;
+            }
+            threadActive = reply?.thread?.status?.type === "active";
+          } catch { /* New/unsaved or unreachable thread ID simply leaves threadProvider null. */ }
+        }
+        return {
+          status: "ok",
+          activeSlot: summaryValue?.activeSlot ?? null,
+          mismatchedThreads: summaryValue?.mismatchedThreads ?? 0,
+          totalThreads: summaryValue?.totalThreads ?? 0,
+          threadProvider,
+          threadSlot: slotForProvider(threadProvider),
+          threadActive,
+          canSyncLive: Boolean(
+            connected(local) &&
+            typeof local.stopProcess === "function" &&
+            typeof local.restart === "function"
+          ),
+        };
+      }
       busy = true;
       try {
         const local = getLocalConnection();
+        if (action === "sync-history" && id === undefined) {
+          preview = undefined;
+          return await syncHistoryAndRestart(local, event);
+        }
         if (action === "recover" && id === undefined) {
           preview = undefined;
           return await result(local, event, null, false);
@@ -108,7 +208,7 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
           return { status: "preview", id: preview.id, from: review.value.from, to,
             providerHost: hidden ? null : review.value.providerHost };
         }
-        if (!["cancel", "confirm"].includes(action) || typeof id !== "string" ||
+        if (!["cancel", "confirm", "confirm-sync"].includes(action) || typeof id !== "string" ||
             !preview || id !== preview.id || preview.sender !== event.sender ||
             preview.frame !== event.senderFrame) return unavailable;
         const review = preview;
@@ -131,7 +231,20 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
           acknowledged = true;
         } catch { /* A missing reply cannot distinguish a failed write from a committed one. */ }
         const outcome = await result(local, event, transaction, acknowledged);
-        return outcome.to && outcome.to !== review.to ? { status: "stale" } : outcome;
+        if (outcome.to && outcome.to !== review.to) return { status: "stale" };
+        if (action === "confirm-sync" && (outcome.status === "committed" || outcome.status === "recovered")) {
+          const synced = await syncHistoryAndRestart(local, event);
+          if (synced.status === "synced") {
+            return {
+              status: "committed-synced",
+              to: outcome.to,
+              migratedDatabases: synced.migratedDatabases,
+              migratedRollouts: synced.migratedRollouts,
+            };
+          }
+          return { ...outcome, syncStatus: synced.status };
+        }
+        return outcome;
       } finally {
         busy = false;
       }

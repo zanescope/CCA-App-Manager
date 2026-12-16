@@ -44,7 +44,7 @@ test('Antigravity portal main runtime injects/clears AGY_LLM_GATEWAY_* cleanly w
   });
 
   runtime.install();
-  assert.ok(trayInserted && trayInserted.item.id === 'cca-ag-portal-menu');
+  assert.equal(trayInserted, null);
   assert.ok(handlers.has('cca:ag-portal:snapshot'));
   assert.ok(handlers.has('cca:ag-portal:switch-route'));
 
@@ -242,4 +242,156 @@ test('Antigravity portal validates public HTTPS URLs, blocks env-test backdoors,
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Antigravity portal trusts loopback Hub origin, rejects spoofs/subframes, and dispatches allowlisted actions', async () => {
+  const hubMainFrame = { url: 'http://127.0.0.1:52345/hub/index.html', parent: null };
+  assert.equal(
+    portalMain.isTrustedPortalEvent({ sender: { mainFrame: hubMainFrame }, senderFrame: hubMainFrame }),
+    true
+  );
+  assert.equal(
+    portalMain.isTrustedPortalEvent({
+      sender: { mainFrame: hubMainFrame },
+      senderFrame: { url: 'http://127.0.0.1:52345/sub', parent: hubMainFrame },
+    }),
+    false
+  );
+  assert.equal(
+    portalMain.isTrustedPortalEvent({
+      sender: { mainFrame: { url: 'http://127.0.0.1.evil.example:52345/' } },
+      senderFrame: { url: 'http://127.0.0.1.evil.example:52345/' },
+    }),
+    false
+  );
+  assert.equal(
+    portalMain.isTrustedPortalEvent({
+      sender: { mainFrame: { url: 'http://127.0.0.1/' } },
+      senderFrame: { url: 'http://127.0.0.1/' },
+    }),
+    false
+  );
+
+  const opened = [];
+  const handlers = new Map();
+  const runtime = portalMain.createRuntime({
+    electron: {
+      ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) },
+      shell: { openExternal: async (url) => { opened.push(url); } },
+    },
+    config: {
+      brandName: 'DemoBrand',
+      badgeIconDataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+      themeAccent: '#F59E0B',
+      actions: [
+        { id: 'balance', label: '查余额 · 充值', url: 'https://portal.example.com/console/topup' },
+        { id: 'bad', label: 'Bad', url: 'javascript:alert(1)' },
+      ],
+    },
+  });
+  runtime.install();
+
+  const trustedEvt = { sender: { mainFrame: hubMainFrame }, senderFrame: hubMainFrame };
+  const snap = await handlers.get('cca:ag-portal:snapshot')(trustedEvt, { includeAmount: false });
+  assert.equal(snap.brandName, 'DemoBrand');
+  assert.equal(snap.themeAccent, '#F59E0B');
+  assert.equal(snap.hasBalanceEndpoint, false);
+  assert.deepEqual(snap.actions, [{ id: 'balance', label: '查余额 · 充值' }]);
+
+  const okAction = await handlers.get('cca:ag-portal:open-action')(trustedEvt, 'balance');
+  assert.equal(okAction.ok, true);
+  assert.deepEqual(opened, ['https://portal.example.com/console/topup']);
+
+  const badAction = await handlers.get('cca:ag-portal:open-action')(trustedEvt, 'bad');
+  assert.equal(badAction.ok, false);
+  assert.equal(badAction.error, 'unknown_action');
+});
+
+test('Antigravity portal preload integrates into Settings footer row (expanded/compact) and bottom-left (collapsed)', async () => {
+  const vm = require('node:vm');
+  const { Window } = await import('happy-dom');
+  const win = new Window({ url: 'http://127.0.0.1:52345/', width: 1200, height: 720 });
+  const doc = win.document;
+
+  const sidebar = doc.createElement('aside');
+  const settingsBtn = doc.createElement('button');
+  settingsBtn.textContent = '设置';
+  sidebar.appendChild(settingsBtn);
+  doc.body.appendChild(sidebar);
+
+  let sidebarWidth = 228;
+  let sidebarVisible = true;
+  sidebar.getBoundingClientRect = () =>
+    sidebarVisible ? { left: 0, top: 0, right: sidebarWidth, bottom: 720, width: sidebarWidth, height: 720 } : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  settingsBtn.getBoundingClientRect = () =>
+    sidebarVisible ? { left: 12, top: 676, right: sidebarWidth - 12, bottom: 708, width: sidebarWidth - 24, height: 32 } : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+
+  const widgetSrc = fs.readFileSync(
+    path.join(__dirname, '../crates/adapters/shared/portal-widget.js'),
+    'utf8'
+  );
+  const preloadSrc = fs.readFileSync(
+    path.join(__dirname, '../crates/adapters/antigravity/src/portal/preload.js'),
+    'utf8'
+  );
+  const ipcCalls = [];
+  const sandbox = {
+    window: win,
+    document: doc,
+    NodeFilter: win.NodeFilter,
+    MutationObserver: win.MutationObserver,
+    ResizeObserver: win.ResizeObserver,
+    setTimeout,
+    clearTimeout,
+    __ccaAgPortalTestIpc: {
+      invoke: async (ch, arg) => {
+        ipcCalls.push([ch, arg]);
+        if (ch === 'cca:ag-portal:snapshot') {
+          return {
+            brandName: 'DemoBrand',
+            activeSlot: 'official',
+            hasProviderConfig: true,
+            hasBalanceEndpoint: false,
+            amountMasked: true,
+            allowRouteSwitch: true,
+            actions: [{ id: 'balance', label: '查余额 · 充值' }],
+          };
+        }
+        return { ok: true };
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(`${widgetSrc}\n${preloadSrc}`, sandbox);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const host = doc.getElementById('cca-ag-portal-host');
+  assert.ok(host && host.shadowRoot);
+  const toggle = host.shadowRoot.querySelector('[data-cca-ag-toggle="1"]');
+  assert.equal(toggle.getAttribute('data-cca-ag-layout'), 'expanded');
+  assert.equal(toggle.textContent.includes('DemoBrand'), true);
+  assert.equal(toggle.style.top, '678px');
+
+  // Narrow sidebar -> compact icon-only inside Settings footer row
+  sidebarWidth = 152;
+  sandbox.__ccaAgPortalReposition();
+  assert.equal(toggle.getAttribute('data-cca-ag-layout'), 'expanded-compact');
+
+  // Collapsed sidebar -> docks cleanly at bottom-left corner
+  sidebarVisible = false;
+  sandbox.__ccaAgPortalReposition();
+  assert.equal(toggle.getAttribute('data-cca-ag-layout'), 'collapsed');
+  assert.equal(toggle.style.left, '12px');
+  assert.equal(toggle.style.bottom, '10px');
+
+  // Settings overlay open -> hides cleanly without overlapping Settings navigation
+  sidebarVisible = true;
+  const settingsModal = doc.createElement('div');
+  settingsModal.setAttribute('data-testid', 'settings-sidebar');
+  settingsModal.getBoundingClientRect = () => ({ left: 0, top: 0, right: 240, bottom: 720, width: 240, height: 720 });
+  doc.body.appendChild(settingsModal);
+  sandbox.__ccaAgPortalReposition();
+  assert.equal(toggle.getAttribute('data-cca-ag-layout'), 'hidden');
+
+  await win.happyDOM.close();
 });

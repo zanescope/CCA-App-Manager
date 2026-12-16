@@ -102,54 +102,55 @@ test('Codex account portal masks native results before and after probes and rech
   assert.equal(calls,count);
 });
 
-test('Codex account portal follows the open Codex sidebar, including when there is no drag overlay', async t => {
+test('Codex unified widget follows sidebar geometry and blocks synthetic clicks', async t => {
   const { Window } = await import('happy-dom');
-  const window = new Window();
+  const window = new Window({ url: 'app://-/index.html', width: 1200, height: 720 });
   const { document } = window;
-  const source = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
-  const calls = [];
   t.after(() => window.happyDOM.close());
+  const widget = await fs.readFile(path.join(__dirname, '../crates/adapters/shared/portal-widget.js'), 'utf8');
+  const preload = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
+  const calls = [];
   document.documentElement.dataset.codexWindowType = 'electron';
-  vm.runInNewContext(source, {
-    document, window, MutationObserver: window.MutationObserver, process: { isMainFrame: true },
-    location: { protocol: 'app:', hostname: '-' }, setTimeout, clearTimeout,
-    require: () => ({ ipcRenderer: { invoke: async (...args) => { calls.push(args); } } }),
-  });
-  window.dispatchEvent(new window.Event('DOMContentLoaded'));
-  const tick = () => wait(25);
-  const panels = () => [...document.querySelectorAll('[data-cca-account-portal]')];
-  document.body.innerHTML = '<div data-sidebar-drag-cover="true">Onboarding fixture</div>';
-  await tick();
-  assert.equal(panels().length, 0);
-  document.body.innerHTML = `<div data-app-shell-frame data-app-shell-application-menu-bar="true" data-app-shell-sidebar-open="true">
-    <div id="app-shell-sidebar"><button aria-label="Mode: Codex">Codex</button>
-      <div><div><div class="sidebar-item"><button aria-label="Open profile menu"></button></div></div></div>
-    </div></div>`;
-  await tick();
-  assert.equal(panels().length, 1);
-  const frame = document.querySelector('[data-app-shell-frame]');
+  document.body.innerHTML = '<div data-app-shell-frame data-app-shell-sidebar-open="true"><div id="app-shell-sidebar"><button aria-label="Open profile menu">User</button></div></div>';
   const sidebar = document.getElementById('app-shell-sidebar');
-  assert.equal(panels()[0].parentElement, sidebar);
-  assert.equal(sidebar.querySelector('[data-cca-account-footer]'), null);
-  panels()[0].querySelector('button').click();
-  assert.deepEqual(calls, []);
-  frame.setAttribute('data-app-shell-sidebar-open', 'false');
-  await tick();
-  assert.equal(panels().length, 0);
-  frame.setAttribute('data-app-shell-sidebar-open', 'true');
-  await tick();
-  assert.equal(panels().length, 1);
-  const button = sidebar.querySelector('button');
-  button.textContent = 'ChatGPT';
-  button.setAttribute('aria-label', 'Mode: ChatGPT');
-  await tick();
-  assert.equal(panels().length, 0);
-  button.textContent = 'Codex';
-  button.setAttribute('aria-label', 'Mode: Codex');
-  await tick();
-  assert.equal(panels().length, 1);
-  window.dispatchEvent(new window.Event('pagehide'));
-  assert.equal(panels().length, 0);
+  sidebar.getBoundingClientRect = () => ({ left: 0, top: 0, right: 240, bottom: 720, width: 240, height: 720 });
+  sidebar.querySelector('button').getBoundingClientRect = () => ({ left: 12, top: 676, right: 228, bottom: 708, width: 216, height: 32 });
+  const sandbox = {
+    document, window, NodeFilter: window.NodeFilter,
+    MutationObserver: window.MutationObserver, ResizeObserver: window.ResizeObserver,
+    process: { isMainFrame: true }, location: window.location, setTimeout, clearTimeout,
+    require: () => ({ ipcRenderer: { invoke: async (...args) => {
+      calls.push(args);
+      return args[1] === 'meta' ? { brandName: 'Fixture' } : { mode: 'official' };
+    } } }),
+  };
+  vm.runInNewContext(widget + '\n' + preload, sandbox);
+  await wait(30);
+  const host = document.getElementById('cca-codex-portal-host');
+  assert.ok(host?.shadowRoot);
+  const toggle = host.shadowRoot.querySelector('[data-cca-codex-toggle="1"]');
+  assert.equal(host.parentElement, document.body);
+  assert.equal(toggle.getAttribute('data-cca-layout'), 'expanded');
+  assert.ok(toggle.textContent.includes('Fixture'));
+  assert.equal(toggle.style.top, '678px');
+  const initialCalls = calls.length;
+  const synthetic = new window.MouseEvent('click', { bubbles: true });
+  Object.defineProperty(synthetic, 'isTrusted', { value: false });
+  toggle.dispatchEvent(synthetic);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(calls.length, initialCalls);
+  document.querySelector('[data-app-shell-frame]').setAttribute('data-app-shell-sidebar-open', 'false');
+  sandbox.__ccaCodexPortalReposition();
+  assert.equal(toggle.getAttribute('data-cca-layout'), 'collapsed');
+  assert.equal(toggle.style.left, '12px');
+  assert.equal(toggle.style.bottom, '10px');
+  document.documentElement.dataset.codexWindowType = 'settings';
+  sandbox.__ccaCodexPortalReposition();
+  assert.equal(toggle.getAttribute('data-cca-layout'), 'hidden');
+  document.documentElement.dataset.codexWindowType = 'electron';
+  sandbox.__ccaCodexPortalReposition();
+  assert.equal(toggle.getAttribute('data-cca-layout'), 'collapsed');
+  assert.equal(document.querySelectorAll('#cca-codex-portal-host').length, 1);
 });
 
 test('Windows View menu opens only the owning top-level Codex window', async () => {
@@ -199,104 +200,45 @@ test('Windows View menu opens only the owning top-level Codex window', async () 
   assert.equal(load('darwin')(template, 'view'), template);
 });
 
-test('Windows toolbar, profile footer and View menu share one panel and discard it on layout changes', async t => {
+test('Codex unified popover refreshes on trusted entry and clears balance on blur', async t => {
   const { Window } = await import('happy-dom');
-  const window = new Window();
+  const window = new Window({ url: 'app://-/index.html', width: 1200, height: 720 });
   const { document } = window;
-  const raw = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
-  const source = raw.replace('const windowsEntrypoints = false;', 'const windowsEntrypoints = true;');
-  const handlers = new Map();
-  const calls = [];
   t.after(() => window.happyDOM.close());
   document.documentElement.dataset.codexWindowType = 'electron';
-  document.body.innerHTML = `<div data-app-shell-frame data-app-shell-application-menu-bar="true" data-app-shell-sidebar-open="false">
-    <button data-app-shell-sidebar-trigger aria-controls="app-shell-sidebar" aria-expanded="false">Open sidebar</button>
-    <div id="app-shell-sidebar"></div>
-  </div>`;
-  vm.runInNewContext(source, {
-    document, window, MutationObserver: window.MutationObserver, process: { isMainFrame: true },
-    location: { protocol: 'app:', hostname: '-' }, setTimeout, clearTimeout,
-    require: () => ({ ipcRenderer: {
-      invoke: async (...args) => { calls.push(args); },
-      on: (channel, handler) => handlers.set(channel, handler),
-      removeListener: (channel, handler) => {
-        assert.equal(handlers.get(channel), handler);
-        handlers.delete(channel);
-      },
-    }}),
-  });
-  const openMenu = () => handlers.get('cca:codex-account:open')();
-  const topbar = () => document.querySelector('[data-cca-account-topbar]');
-  const footer = () => document.querySelector('[data-cca-account-footer]');
-  const panel = () => document.querySelector('[data-cca-account-portal]');
-  const frame = document.querySelector('[data-app-shell-frame]');
-  const sidebar = document.getElementById('app-shell-sidebar');
-  window.dispatchEvent(new window.Event('DOMContentLoaded'));
-  assert.equal(topbar().previousElementSibling.textContent, 'Open sidebar');
-  assert.equal(panel(), null);
-  topbar().click();
-  assert.equal(panel(), null, 'scripted clicks cannot open the panel');
-  openMenu();
-  const floating = panel();
-  assert.equal(topbar().getAttribute('aria-expanded'), 'true');
-  assert.equal(floating.parentElement, frame);
-  assert.equal(floating.querySelector('[data-cca-account-amount]').textContent, '');
-  assert.equal(document.activeElement.textContent, '刷新余额与密钥状态');
-  openMenu();
-  assert.equal(panel(), floating);
-  assert.equal(document.querySelectorAll('[data-cca-account-portal]').length, 1);
-  assert.deepEqual(calls, [], 'opening an entry starts neither a query nor a switch');
-  frame.setAttribute('data-app-shell-sidebar-open', 'true');
-  sidebar.innerHTML = '<button aria-label="Mode: Codex">Codex</button>';
-  await wait(25);
-  assert.equal(topbar(), null);
-  assert.ok(!floating.isConnected);
-  assert.equal(panel().parentElement, sidebar);
-  openMenu();
-  assert.equal(panel().parentElement, sidebar);
-
-  const nativeFooter = document.createElement('div');
-  nativeFooter.innerHTML = `<div data-native-profile-row><div class="sidebar-item">
-    <div><button aria-label="打开个人资料菜单"></button></div>
-  </div></div>`;
-  sidebar.append(nativeFooter);
-  await wait(25);
-  const profileRow = nativeFooter.querySelector('[data-native-profile-row]');
-  assert.equal(footer().nextElementSibling, profileRow);
-  assert.equal(panel(), null);
-  footer().click();
-  assert.equal(panel(), null, 'scripted clicks cannot open the footer panel');
-  footer().getBoundingClientRect = () => ({top: window.innerHeight - 80});
-  openMenu();
-  const aboveFooter = panel();
-  assert.equal(footer().getAttribute('aria-expanded'), 'true');
-  assert.equal(aboveFooter.parentElement, frame);
-  assert.equal(aboveFooter.style.bottom, '80px');
-  assert.equal(aboveFooter.querySelector('[data-cca-account-amount]').textContent, '');
-  assert.deepEqual(calls, []);
-
-  const replacement = profileRow.cloneNode(true);
-  replacement.querySelector('button').setAttribute('aria-label', 'Open profile menu');
-  profileRow.replaceWith(replacement);
-  await wait(25);
-  assert.ok(!aboveFooter.isConnected);
-  assert.equal(footer().nextElementSibling, replacement);
-  assert.equal(footer().getAttribute('aria-expanded'), 'false');
-  assert.equal(panel(), null);
-  const duplicate = replacement.cloneNode(true);
-  nativeFooter.append(duplicate);
-  await wait(25);
-  assert.equal(footer(), null);
-  assert.equal(panel().parentElement, sidebar);
-  duplicate.remove();
-  await wait(25);
-  assert.equal(footer().nextElementSibling, replacement);
-  assert.equal(panel(), null);
-  sidebar.querySelector('button').textContent = 'ChatGPT';
-  await wait(25);
-  openMenu();
-  assert.equal(panel(), null);
-  assert.equal(footer(), null);
-  window.dispatchEvent(new window.Event('pagehide'));
-  assert.equal(handlers.size, 0);
+  const widget = await fs.readFile(path.join(__dirname, '../crates/adapters/shared/portal-widget.js'), 'utf8');
+  const preload = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
+  const calls = [];
+  const sandbox = {
+    document, window, NodeFilter: window.NodeFilter,
+    MutationObserver: window.MutationObserver, ResizeObserver: window.ResizeObserver,
+    process: { isMainFrame: true }, location: window.location, setTimeout, clearTimeout,
+    require: () => ({ ipcRenderer: { invoke: async (...args) => {
+      calls.push(args);
+      if (args[1] === 'meta') return { brandName: 'Fixture' };
+      if (args[1] === 'account') return { mode: 'provider', keyStatus: 'valid', hidden: false, balanceCny: 56.79 };
+      return { active: true, hidden: false };
+    } } }),
+  };
+  vm.runInNewContext(widget + '\n' + preload, sandbox);
+  await wait(30);
+  const shadow = document.getElementById('cca-codex-portal-host').shadowRoot;
+  const toggle = shadow.querySelector('[data-cca-codex-toggle="1"]');
+  const panel = shadow.querySelector('.panel');
+  const balance = shadow.querySelector('.balance-row');
+  assert.ok(balance.textContent.includes('56.79'));
+  assert.equal(panel.classList.contains('open'), false);
+  const click = new window.MouseEvent('click', { bubbles: true });
+  Object.defineProperty(click, 'isTrusted', { value: true });
+  toggle.dispatchEvent(click);
+  await wait(30);
+  assert.equal(panel.classList.contains('open'), true);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(calls.filter(args => args[1] === 'account').length, 2);
+  assert.equal(shadow.querySelectorAll('.panel').length, 1);
+  window.dispatchEvent(new window.Event('blur'));
+  assert.equal(balance.textContent.includes('56.79'), false);
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }));
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(panel.classList.contains('open'), false);
 });

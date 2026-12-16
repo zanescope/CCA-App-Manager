@@ -29,6 +29,8 @@ enum Operation {
     Preview { to: Slot },
     Prepare { to: Slot, confirmation: String },
     Recover { transaction: Option<String> },
+    HistorySummary,
+    SyncHistory,
 }
 
 #[derive(Serialize)]
@@ -46,6 +48,7 @@ fn json<T: Serialize>(result: Result<T, ConnectionError>) -> Option<Zeroizing<St
                 ConnectionError::Pending => "pending",
                 ConnectionError::Conflict => "conflict",
                 ConnectionError::Endpoint => "endpoint",
+                ConnectionError::Busy => "busy",
                 _ => "unavailable",
             },
         },
@@ -81,6 +84,8 @@ fn exchange(input: &[u8]) -> Option<Zeroizing<String>> {
         Operation::Recover { transaction } => {
             json(engine.recover_codex_live(home, transaction.as_deref()))
         }
+        Operation::HistorySummary => json(engine.codex_history_summary(home)),
+        Operation::SyncHistory => json(engine.sync_codex_history(home)),
     }
 }
 

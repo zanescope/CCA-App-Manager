@@ -37,6 +37,8 @@ const TRAY_BUILD_TEMPLATE_MARKER: &str = ".Menu.buildFromTemplate(";
 const APP_MENU_SET_MARKER: &str = "setApplicationMenu";
 const SKIP_WINDOW_BOUNDS_MARKER: &str = "skipWindowBoundsReset";
 const PORTAL_MAIN_CJS: &str = include_str!("portal/main.cjs");
+const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
+const PORTAL_PRELOAD_JS: &str = include_str!("portal/preload.js");
 
 fn contains_sentinel_marker(raw: &str) -> bool {
     [
@@ -87,10 +89,24 @@ fn is_non_public_ip_literal(host: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ClaudePortalWebAction {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClaudePortalConfig {
     pub brand_name: String,
     pub website_url: Option<String>,
     pub allow_mode_relaunch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge_icon_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ClaudePortalWebAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,10 +204,69 @@ fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
         Some(raw) if !raw.trim().is_empty() => Some(validate_https_website_url(raw)?),
         _ => None,
     };
+    let badge_icon_data_url = match config.badge_icon_data_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            let valid_prefix = trimmed.starts_with("data:image/svg+xml;base64,")
+                || trimmed.starts_with("data:image/png;base64,");
+            if !valid_prefix
+                || trimmed.len() > 700_000
+                || trimmed.chars().any(char::is_control)
+                || contains_sentinel_marker(trimmed)
+            {
+                return Err(ClaudeError::InvalidPack(
+                    "门户图标必须是安全的内联 SVG/PNG Data URL。".into(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        _ => None,
+    };
+    let theme_accent = match config.theme_accent.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if trimmed.len() != 7
+                || !trimmed.starts_with('#')
+                || !trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(ClaudeError::InvalidPack(
+                    "门户主题色必须是 6 位十六进制颜色值。".into(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        _ => None,
+    };
+    if config.actions.len() > 6 {
+        return Err(ClaudeError::InvalidPack(
+            "门户快捷链接数量超出上限（最多 6 项）。".into(),
+        ));
+    }
+    let mut actions = Vec::with_capacity(config.actions.len());
+    for action in &config.actions {
+        let id = action.id.trim().to_string();
+        let label = action.label.trim().to_string();
+        if id.is_empty()
+            || label.is_empty()
+            || id.chars().any(char::is_control)
+            || label.chars().any(char::is_control)
+            || contains_sentinel_marker(&id)
+            || contains_sentinel_marker(&label)
+        {
+            return Err(ClaudeError::InvalidPack(
+                "门户快捷链接包含非法标识、标签或保留哨兵标记。".into(),
+            ));
+        }
+        let url = validate_https_website_url(&action.url)?;
+        actions.push(ClaudePortalWebAction { id, label, url });
+    }
     Ok(ClaudePortalConfig {
         brand_name,
         website_url,
         allow_mode_relaunch: config.allow_mode_relaunch,
+        badge_icon_data_url,
+        theme_accent,
+        actions,
     })
 }
 
@@ -295,125 +370,32 @@ pub fn inspect_claude_portal_surfaces(parsed: &ParsedAsar) -> Result<ClaudePorta
         }
     }
 
-    if matched_chunks.len() != 1 {
-        return Err(ClaudeError::InvalidPack(format!(
-            "未能唯一锁定 Claude 主进程托盘/切换块（命中 {} 个）",
-            matched_chunks.len()
-        )));
-    }
-    let (main_process_chunk, has_app_menu_anchor) = matched_chunks.remove(0);
+    let (
+        main_process_chunk,
+        has_tray_anchor,
+        has_app_menu_anchor,
+        has_window_bounds_relaunch_anchor,
+    ) = if matched_chunks.len() == 1 {
+        let (chunk, app_menu) = matched_chunks.remove(0);
+        (chunk, true, app_menu, true)
+    } else {
+        (String::new(), false, false, false)
+    };
 
     Ok(ClaudePortalSurfaceReport {
         launcher_entry: CLAUDE_LAUNCHER_ENTRY.into(),
         main_view_preload: CLAUDE_MAIN_VIEW_PRELOAD.into(),
         main_process_chunk,
-        has_tray_anchor: true,
+        has_tray_anchor,
         has_app_menu_anchor,
-        has_window_bounds_relaunch_anchor: true,
+        has_window_bounds_relaunch_anchor,
         already_installed: launcher.contains(CCA_CLAUDE_PORTAL_BEGIN)
             || preload.contains(CCA_CLAUDE_PORTAL_BEGIN),
     })
 }
 
-fn render_preload_footer_snippet(config: &ClaudePortalConfig) -> Result<String> {
-    let brand_json = serde_json::to_string(&config.brand_name)
-        .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?;
-    let allow_relaunch = if config.allow_mode_relaunch {
-        "true"
-    } else {
-        "false"
-    };
-    let has_website = if config.website_url.is_some() {
-        "true"
-    } else {
-        "false"
-    };
-    Ok(format!(
-        r#"(function initCcaClaudeFooter(){{
-if(globalThis.__ccaClaudeFooterMounted)return;
-if(typeof process!=="undefined"&&process.isMainFrame===false)return;
-globalThis.__ccaClaudeFooterMounted=true;
-if(typeof document==="undefined"||typeof window==="undefined")return;
-const proto=window.location&&window.location.protocol;
-const isLocal3p=proto==="app:"||proto==="file:";
-if(!isLocal3p)return;
-let ipc=null;
-try{{ipc=require("electron").ipcRenderer;}}catch{{}}
-const mount=()=>{{
-  if(!document.body||document.getElementById("cca-claude-footer-host"))return;
-  const host=document.createElement("div");
-  host.id="cca-claude-footer-host";
-  host.style.cssText="position:fixed;left:12px;bottom:10px;z-index:2147483000;font-family:system-ui,-apple-system,sans-serif;";
-  const root=host.attachShadow({{mode:"open"}});
-  const wrap=document.createElement("div");
-  wrap.style.cssText="position:relative;display:inline-flex;flex-direction:column;align-items:flex-start;gap:6px;";
-  const panel=document.createElement("div");
-  panel.style.cssText="display:none;min-width:210px;padding:10px;border-radius:10px;background:rgba(24,24,27,0.96);color:#f4f4f5;border:1px solid rgba(255,255,255,0.16);box-shadow:0 8px 24px rgba(0,0,0,0.35);font-size:12px;";
-  const statusLine=document.createElement("div");
-  statusLine.style.cssText="margin-bottom:8px;opacity:0.9;";
-  statusLine.textContent="3P 服务商线路 · ****";
-  panel.appendChild(statusLine);
-  const actions=document.createElement("div");
-  actions.style.cssText="display:flex;flex-direction:column;gap:6px;";
-  if({allow_relaunch}&&ipc&&typeof ipc.invoke==="function"){{
-    const sw1p=document.createElement("button");
-    sw1p.type="button";
-    sw1p.textContent="切回 1P 官方订阅（同窗口重启）";
-    sw1p.style.cssText="padding:5px 8px;border-radius:6px;background:rgba(255,255,255,0.12);color:#fff;border:1px solid rgba(255,255,255,0.16);font-size:12px;cursor:pointer;text-align:left;";
-    sw1p.addEventListener("click",()=>{{void ipc.invoke("cca-claude-portal:switch-mode",{{targetMode:"1p"}});}});
-    actions.appendChild(sw1p);
-  }}
-  if({has_website}&&ipc&&typeof ipc.invoke==="function"){{
-    const webBtn=document.createElement("button");
-    webBtn.type="button";
-    webBtn.textContent="打开门户网站";
-    webBtn.style.cssText="padding:5px 8px;border-radius:6px;background:transparent;color:#e4e4e7;border:1px solid rgba(255,255,255,0.16);font-size:12px;cursor:pointer;text-align:left;";
-    webBtn.addEventListener("click",()=>{{void ipc.invoke("cca-claude-portal:open-website");}});
-    actions.appendChild(webBtn);
-  }}
-  panel.appendChild(actions);
-  const btn=document.createElement("button");
-  btn.type="button";
-  btn.textContent={brand_json}+" · ****";
-  btn.style.cssText="padding:4px 10px;border-radius:999px;background:rgba(24,24,27,0.92);color:#f4f4f5;border:1px solid rgba(255,255,255,0.14);font-size:12px;cursor:pointer;";
-  btn.dataset.ccaAllowRelaunch="{allow_relaunch}";
-  btn.addEventListener("click",()=>{{
-    const open=panel.style.display!=="none";
-    panel.style.display=open?"none":"block";
-    if(!open&&ipc&&typeof ipc.invoke==="function"){{
-      void ipc.invoke("cca-claude-portal:get-state").then((st)=>{{
-        if(st&&typeof st.mode==="string"){{
-          statusLine.textContent=(st.mode==="3p"?"3P 服务商线路":"1P 官方订阅")+" · "+(st.maskedBalance||"****");
-          panel.dataset.ccaMode=st.mode;
-          panel.dataset.ccaAppMenuHooks=String(st.appMenuHookCount||0);
-          panel.dataset.ccaTrayMenuHooks=String(st.trayMenuHookCount||0);
-          panel.dataset.ccaSaved3p=st.hasSaved3pProfile?"1":"0";
-        }}
-      }}).catch(()=>{{}});
-    }}
-  }});
-  wrap.appendChild(panel);
-  wrap.appendChild(btn);
-  root.appendChild(wrap);
-  document.body.appendChild(host);
-  if(ipc&&typeof ipc.invoke==="function"){{
-    const r=host.getBoundingClientRect();
-    void ipc.invoke("cca-claude-portal:get-state",{{footerMounted:true,protocol:String(window.location&&window.location.protocol||""),rect:{{x:r.x,y:r.y,width:r.width,height:r.height}}}}).then((st)=>{{
-      if(st&&typeof st.mode==="string"){{
-        statusLine.textContent=(st.mode==="3p"?"3P 服务商线路":"1P 官方订阅")+" · "+(st.maskedBalance||"****");
-        panel.dataset.ccaMode=st.mode;
-        panel.dataset.ccaAppMenuHooks=String(st.appMenuHookCount||0);
-        panel.dataset.ccaTrayMenuHooks=String(st.trayMenuHookCount||0);
-        panel.dataset.ccaSaved3p=st.hasSaved3pProfile?"1":"0";
-      }}
-    }}).catch(()=>{{}});
-  }}
-}};
-if(document.readyState==="loading"){{document.addEventListener("DOMContentLoaded",mount,{{once:true}});window.addEventListener("load",mount,{{once:true}});}}
-else{{mount();window.addEventListener("load",mount,{{once:true}});}}
-setTimeout(mount,400);setTimeout(mount,1500);
-}})();"#
-    ))
+fn render_preload_footer_snippet(_config: &ClaudePortalConfig) -> Result<String> {
+    Ok(format!("{PORTAL_WIDGET_JS}\n{PORTAL_PRELOAD_JS}"))
 }
 
 /// Build an idempotent Windows-only pure-ASAR portal patch plan for Claude Desktop `18.35363+`
@@ -650,6 +632,9 @@ mod tests {
             brand_name: "CCA Claude".into(),
             website_url: Some("https://portal.example.com".into()),
             allow_mode_relaunch: true,
+            badge_icon_data_url: None,
+            theme_accent: None,
+            actions: Vec::new(),
         };
         #[cfg(target_os = "macos")]
         {
@@ -717,6 +702,9 @@ mod tests {
                 brand_name: "CCA Claude".into(),
                 website_url: Some(bad.into()),
                 allow_mode_relaunch: true,
+                badge_icon_data_url: None,
+                theme_accent: None,
+                actions: Vec::new(),
             };
             assert!(build_claude_portal_patch_plan(&original, &cfg).is_err());
         }
@@ -734,6 +722,9 @@ mod tests {
             brand_name: "CCA Claude".into(),
             website_url: Some("https://portal.example.com".into()),
             allow_mode_relaunch: true,
+            badge_icon_data_url: None,
+            theme_accent: None,
+            actions: Vec::new(),
         };
         let plan1 = build_claude_portal_patch_plan(&original_asar, &cfg)
             .expect("stock Claude 18.35363 app.asar must satisfy all surface anchors");

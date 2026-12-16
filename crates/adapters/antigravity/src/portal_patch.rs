@@ -24,17 +24,25 @@ pub const PORTAL_MAIN_MODULE_ENTRY: &str = "dist/cca-ag-portal.cjs";
 const PRELOAD_ENTRY: &str = "dist/preload.js";
 const LANGUAGE_SERVER_ENTRY: &str = "dist/languageServer.js";
 const MAIN_ENTRY: &str = "dist/main.js";
-const TRAY_ENTRY: &str = "dist/tray.js";
 
 const LS_ENV_ANCHOR: &str = "const env = { ...process.env, ...loginShellEnv };";
 const LS_START_MONITOR_ANCHOR: &str =
     "async function startAndMonitorLanguageServer(port, csrf, options = {}) {";
 const MAIN_BOOT_ANCHOR: &str =
     "(0, updater_1.initAutoUpdater)(HEADLESS, settingsService);\n    hasStartedMainApplication = true;";
-const TRAY_INSERT_ANCHOR: &str = "exports.insertTrayMenuItem = insertTrayMenuItem;";
 
 const PORTAL_MAIN_JS: &str = include_str!("portal/main.cjs");
+const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
 const PORTAL_PRELOAD_JS: &str = include_str!("portal/preload.js");
+
+/// Allowlisted web action opened via Electron `shell.openExternal` by action ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityPortalWebAction {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+}
 
 /// Non-secret configuration embedded into the Antigravity App portal bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +53,12 @@ pub struct AntigravityPortalConfig {
     pub balance_endpoint_url: Option<String>,
     pub website_url: Option<String>,
     pub allow_route_switch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge_icon_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<AntigravityPortalWebAction>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,7 +207,7 @@ fn patch_main(source: &str, config: &AntigravityPortalConfig) -> Result<String> 
         .map_err(|e| AntigravityError::InvalidGatewayConfig(e.to_string()))?
         .replace('/', r"\u002f");
     let hook = format!(
-        "require('./cca-ag-portal.cjs').install({{ tray: tray_1, languageServer: languageServer_1, config: {cfg_json} }});"
+        "require('./cca-ag-portal.cjs').install({{ languageServer: languageServer_1, config: {cfg_json} }});"
     );
     inject_after_unique_anchor(MAIN_ENTRY, &normalized, MAIN_BOOT_ANCHOR, &hook)
 }
@@ -201,7 +215,7 @@ fn patch_main(source: &str, config: &AntigravityPortalConfig) -> Result<String> 
 fn patch_preload(source: &str) -> Result<String> {
     let clean = strip_portal_sentinels(source)?;
     Ok(format!(
-        "{clean}\n{CCA_AG_PORTAL_BEGIN}\n{PORTAL_PRELOAD_JS}\n{CCA_AG_PORTAL_END}"
+        "{clean}\n{CCA_AG_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{PORTAL_PRELOAD_JS}\n{CCA_AG_PORTAL_END}"
     ))
 }
 
@@ -257,15 +271,50 @@ fn plan_antigravity_portal_with(
     if let Some(url) = &config.website_url {
         crate::gateway::validate_https_endpoint(url)?;
     }
-
-    let parsed = open()?;
-    let tray_src = read_text_entry(&parsed, TRAY_ENTRY)?;
-    if !tray_src.contains(TRAY_INSERT_ANCHOR) {
-        return Err(AntigravityError::PortalAnchorMissing(format!(
-            "{TRAY_ENTRY} 缺少 insertTrayMenuItem 导出"
-        )));
+    if let Some(icon) = &config.badge_icon_data_url {
+        let valid_prefix = icon.starts_with("data:image/svg+xml;base64,")
+            || icon.starts_with("data:image/png;base64,");
+        if !valid_prefix
+            || icon.len() > 700_000
+            || icon.chars().any(char::is_control)
+            || contains_portal_sentinel(icon)
+        {
+            return Err(AntigravityError::InvalidGatewayConfig(
+                "门户图标必须是安全的内联 SVG/PNG Data URL。".into(),
+            ));
+        }
+    }
+    if let Some(accent) = &config.theme_accent {
+        if accent.len() != 7
+            || !accent.starts_with('#')
+            || !accent[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(AntigravityError::InvalidGatewayConfig(
+                "门户主题色必须是 6 位十六进制颜色值。".into(),
+            ));
+        }
+    }
+    if config.actions.len() > 6 {
+        return Err(AntigravityError::InvalidGatewayConfig(
+            "门户快捷链接数量超出上限（最多 6 项）。".into(),
+        ));
+    }
+    for action in &config.actions {
+        if action.id.trim().is_empty()
+            || action.label.trim().is_empty()
+            || action.id.chars().any(char::is_control)
+            || action.label.chars().any(char::is_control)
+            || contains_portal_sentinel(&action.id)
+            || contains_portal_sentinel(&action.label)
+        {
+            return Err(AntigravityError::InvalidGatewayConfig(
+                "门户快捷链接包含非法标识、标签或保留哨兵标记。".into(),
+            ));
+        }
+        crate::gateway::validate_https_endpoint(&action.url)?;
     }
 
+    let parsed = open()?;
     let preload_orig = read_text_entry(&parsed, PRELOAD_ENTRY)?;
     let ls_orig = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY)?;
     let main_orig = read_text_entry(&parsed, MAIN_ENTRY)?;
@@ -406,6 +455,9 @@ mod tests {
             balance_endpoint_url: Some("https://api.example.com/v1/usage".into()),
             website_url: Some("https://portal.example.com".into()),
             allow_route_switch: true,
+            badge_icon_data_url: None,
+            theme_accent: None,
+            actions: Vec::new(),
         }
     }
 
@@ -417,15 +469,13 @@ mod tests {
             "async function startLanguageServer() {{\n    {LS_ENV_ANCHOR}\n}}\n{LS_START_MONITOR_ANCHOR}\n    return startLanguageServer();\n}}\nasync function killLanguageServer() {{}}"
         );
         let main = format!(
-            "const tray_1 = require('./tray');\nconst languageServer_1 = require('./languageServer');\n    {MAIN_BOOT_ANCHOR}\n"
+            "const languageServer_1 = require('./languageServer');\n    {MAIN_BOOT_ANCHOR}\n"
         );
-        let tray = format!("{TRAY_INSERT_ANCHOR}\nfunction insertTrayMenuItem() {{}}\n");
         let mut builder = AsarFixtureBuilder::new();
         builder
             .add_text(PRELOAD_ENTRY, &preload)
             .add_text(LANGUAGE_SERVER_ENTRY, &ls)
-            .add_text(MAIN_ENTRY, &main)
-            .add_text(TRAY_ENTRY, &tray);
+            .add_text(MAIN_ENTRY, &main);
         builder.build_bytes().unwrap().0
     }
 
@@ -473,13 +523,12 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_when_anchor_or_tray_export_is_missing() {
+    fn fails_closed_when_required_anchor_is_missing() {
         let mut builder = AsarFixtureBuilder::new();
         builder
             .add_text(PRELOAD_ENTRY, "console.log(1);")
             .add_text(LANGUAGE_SERVER_ENTRY, "function other() {}")
-            .add_text(MAIN_ENTRY, "hasStartedMainApplication = true;")
-            .add_text(TRAY_ENTRY, "exports.createTray = () => {};");
+            .add_text(MAIN_ENTRY, "hasStartedMainApplication = true;");
         let broken = builder.build_bytes().unwrap().0;
         let err = build_antigravity_portal_patch_plan(&broken, &sample_config()).unwrap_err();
         assert!(matches!(err, AntigravityError::PortalAnchorMissing(_)));

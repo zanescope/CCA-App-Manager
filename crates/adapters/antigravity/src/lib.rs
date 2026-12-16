@@ -30,7 +30,7 @@ pub use portal_patch::{
     build_antigravity_portal_patch_plan, inspect_antigravity_portal_state,
     plan_antigravity_portal_file, plan_antigravity_portal_strip_file,
     strip_antigravity_portal_from_sources, AntigravityPortalConfig, AntigravityPortalPatchPlan,
-    CCA_AG_PORTAL_BEGIN, CCA_AG_PORTAL_END, PORTAL_MAIN_MODULE_ENTRY,
+    AntigravityPortalWebAction, CCA_AG_PORTAL_BEGIN, CCA_AG_PORTAL_END, PORTAL_MAIN_MODULE_ENTRY,
 };
 pub use preload_resolver::find_primary_preload_entry;
 pub use runtime::{
@@ -94,6 +94,8 @@ pub struct AntigravityInstallation {
     pub has_backup: bool,
     #[serde(default)]
     pub localized: bool,
+    #[serde(default)]
+    pub portal_installed: bool,
     pub cache_dirs_found: usize,
     pub notes: Vec<String>,
 }
@@ -290,6 +292,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
                     app_version: None,
                     has_backup: false,
                     localized: false,
+                    portal_installed: false,
                     cache_dirs_found,
                     notes: vec!["检测到 Windows 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记，不修改主程序文件。".into()],
                 };
@@ -321,6 +324,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
                     app_version: None,
                     has_backup: false,
                     localized: false,
+                    portal_installed: false,
                     cache_dirs_found,
                     notes: vec!["检测到 Linux 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记。".into()],
                 };
@@ -342,6 +346,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
             app_version: None,
             has_backup: false,
             localized: false,
+            portal_installed: false,
             cache_dirs_found,
             notes: vec!["检测到 macOS 版 Antigravity App。写入前须通过代码签名校验。".into()],
         };
@@ -355,6 +360,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
         app_version: None,
         has_backup: false,
         localized: false,
+        portal_installed: false,
         cache_dirs_found,
         notes: vec![
             "未在本机默认目录检测到 Antigravity Desktop，可手动指定安装目录或 app.asar。".into(),

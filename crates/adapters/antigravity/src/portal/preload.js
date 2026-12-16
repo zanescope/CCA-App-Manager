@@ -6,170 +6,322 @@
   const electron = typeof require === 'function' ? (() => { try { return require('electron'); } catch { return null; } })() : null;
   const ipc = globalThis.__ccaAgPortalTestIpc || (electron && electron.ipcRenderer);
   if (!ipc || typeof ipc.invoke !== 'function' || typeof document === 'undefined') return;
+  if (typeof createCcaUnifiedPortalWidget !== 'function') return;
 
-  let popoverOpen = false;
   let revealRequested = false;
   let activeSeq = 0;
+  let busy = false;
+  let confirmPending = false;
+  let justSwitchedSlot = null;
+  let noteText = '';
+  let errorText = '';
+  let lastSnap = null;
+  let widgetApi = null;
 
-  function setOverlayOpen(open) {
-    popoverOpen = Boolean(open);
-    return Promise.resolve(ipc.invoke('wcv:set-portal-overlay-open', popoverOpen)).catch(() => undefined);
+  const MAX_HANDOFF_CHARS = 12000;
+
+  function collectVisibleConversationText() {
+    if (typeof document === 'undefined' || !document.body) return '';
+    const isIgnored = (el) => {
+      if (!el || el.id === 'cca-ag-portal-host') return true;
+      return Boolean(
+        el.closest &&
+          el.closest(
+            "#cca-ag-portal-host, nav, aside, header, footer, [role='navigation'], [role='dialog'], [role='menu'], [data-testid='settings-sidebar'], [contenteditable='true'], textarea, input"
+          )
+      );
+    };
+    const preferred = [
+      ...document.querySelectorAll(
+        '[data-message-role], [data-role="user"], [data-role="assistant"], [data-testid*="message"], [data-testid*="turn"], article'
+      ),
+    ].filter((el) => !isIgnored(el));
+    const blocks = [];
+    const seen = new Set();
+    const candidates = preferred.length > 0 ? preferred : [...document.querySelectorAll('main p, main pre, main li')];
+    for (const el of candidates) {
+      if (isIgnored(el)) continue;
+      if (preferred.length > 0 && preferred.some((other) => other !== el && other.contains(el))) continue;
+      const text = (el.innerText || el.textContent || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      if (text.length < 2 || seen.has(text)) continue;
+      seen.add(text);
+      const roleAttr = (el.getAttribute('data-message-role') || el.getAttribute('data-role') || '').toLowerCase();
+      const prefix = roleAttr === 'user' ? '【用户】' : roleAttr === 'assistant' ? '【助手】' : '';
+      blocks.push(prefix ? `${prefix}\n${text}` : text);
+    }
+    if (blocks.length === 0) return '';
+    let joined = blocks.join('\n\n---\n\n');
+    if (joined.length > MAX_HANDOFF_CHARS) {
+      joined = `…（已保留最近对话内容）…\n\n${joined.slice(joined.length - MAX_HANDOFF_CHARS)}`;
+    }
+    return joined;
   }
 
-  function mountBar() {
-    if (!document.body || document.getElementById('cca-ag-portal-host')) return;
-    const host = document.createElement('div');
-    host.id = 'cca-ag-portal-host';
-    host.style.cssText = 'position:fixed;right:16px;bottom:10px;z-index:2147483000;font-family:system-ui,-apple-system,sans-serif;';
-    const shadow = host.attachShadow({ mode: 'open' });
+  async function copyTextToClipboard(text) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '1');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+      ta.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
 
-    const style = document.createElement('style');
-    style.textContent = [
-      '.bar{display:flex;align-items:center;gap:8px;padding:4px 10px;border-radius:999px;background:rgba(24,26,31,0.92);color:#e8ecf2;border:1px solid rgba(255,255,255,0.14);font-size:12px;box-shadow:0 4px 14px rgba(0,0,0,0.28);}',
-      '.btn{background:transparent;color:inherit;border:none;cursor:pointer;padding:2px 6px;border-radius:6px;font-size:12px;}',
-      '.btn:hover{background:rgba(255,255,255,0.12);}',
-      '.panel{display:none;position:absolute;right:0;bottom:36px;width:248px;padding:10px 12px;border-radius:10px;background:rgba(24,26,31,0.97);color:#e8ecf2;border:1px solid rgba(255,255,255,0.16);box-shadow:0 10px 28px rgba(0,0,0,0.42);font-size:12px;}',
-      '.panel.open{display:block;}',
-      '.row{display:flex;justify-content:space-between;align-items:center;margin:6px 0;}',
-      '.actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;}',
-      '.pill{background:rgba(255,255,255,0.1);color:#e8ecf2;border:1px solid rgba(255,255,255,0.14);border-radius:6px;padding:4px 8px;cursor:pointer;font-size:11px;}',
-    ].join('');
+  const ERROR_LABELS = {
+    provider_not_configured: '尚未配置网关线路',
+    secret_unavailable: '未读取到系统凭据库中的 API 密钥，请在工作台重新保存配置',
+    route_switch_disabled: '当前发行版未开启线路切换',
+    switch_in_progress: '正在切换线路，请稍候',
+    route_switch_failed: '线路切换暂不可用，请重试',
+    untrusted_sender: '窗口来源校验未通过',
+    query_failed: '余额暂不可查询',
+    timeout: '查询超时，请稍后重试',
+  };
 
-    const panel = document.createElement('div');
-    panel.className = 'panel';
-    panel.setAttribute('data-cca-ag-panel', '1');
+  function formatError(code) {
+    if (!code) return '';
+    return ERROR_LABELS[code] || String(code);
+  }
 
-    const routeRow = document.createElement('div');
-    routeRow.className = 'row';
-    const routeText = document.createElement('span');
-    routeText.textContent = 'Route: Official';
-    routeRow.appendChild(routeText);
-
-    const balanceRow = document.createElement('div');
-    balanceRow.className = 'row';
-    const balanceText = document.createElement('span');
-    balanceText.textContent = 'Balance: ****';
-    const revealBtn = document.createElement('button');
-    revealBtn.className = 'pill';
-    revealBtn.textContent = 'Reveal';
-    balanceRow.appendChild(balanceText);
-    balanceRow.appendChild(revealBtn);
-
-    const actions = document.createElement('div');
-    actions.className = 'actions';
-    const switchOfficialBtn = document.createElement('button');
-    switchOfficialBtn.className = 'pill';
-    switchOfficialBtn.textContent = 'Official';
-    const switchProviderBtn = document.createElement('button');
-    switchProviderBtn.className = 'pill';
-    switchProviderBtn.textContent = 'Gateway';
-    const refreshBtn = document.createElement('button');
-    refreshBtn.className = 'pill';
-    refreshBtn.textContent = 'Refresh';
-    actions.appendChild(switchOfficialBtn);
-    actions.appendChild(switchProviderBtn);
-    actions.appendChild(refreshBtn);
-
-    const errorLine = document.createElement('div');
-    errorLine.className = 'row';
-    errorLine.style.color = '#f87171';
-    errorLine.style.display = 'none';
-
-    panel.appendChild(routeRow);
-    panel.appendChild(balanceRow);
-    panel.appendChild(errorLine);
-    panel.appendChild(actions);
-
-    const bar = document.createElement('div');
-    bar.className = 'bar';
-    const toggleBtn = document.createElement('button');
-    toggleBtn.className = 'btn';
-    toggleBtn.setAttribute('data-cca-ag-toggle', '1');
-    toggleBtn.setAttribute('data-cca-ag-slot', 'official');
-    toggleBtn.textContent = 'CCA · Official · ****';
-    bar.appendChild(toggleBtn);
-
-    shadow.appendChild(style);
-    shadow.appendChild(panel);
-    shadow.appendChild(bar);
-    document.body.appendChild(host);
-
-    async function refresh(includeAmount) {
-      const reqSeq = ++activeSeq;
-      const snap = await ipc.invoke('cca:ag-portal:snapshot', { includeAmount: Boolean(includeAmount) });
-      if (!snap || snap.stale || reqSeq !== activeSeq) return;
-      const slotLabel = snap.activeSlot === 'provider'
-        ? (snap.providerLabel || `Gateway (${snap.wireProtocol || 'openai'})`)
-        : 'Official';
-      const amtLabel = (!snap.amountMasked && snap.amountDisplay) ? snap.amountDisplay : '****';
-      routeText.textContent = `Route: ${slotLabel}`;
-      balanceText.textContent = `Balance: ${amtLabel}`;
-      toggleBtn.setAttribute('data-cca-ag-slot', snap.activeSlot === 'provider' ? 'provider' : 'official');
-      toggleBtn.textContent = `${snap.brandName || 'CCA'} · ${slotLabel} · ${amtLabel}`;
-      revealBtn.textContent = snap.amountMasked ? 'Reveal' : 'Hide';
-      const canSwitch = snap.allowRouteSwitch !== false;
-      switchOfficialBtn.style.display = canSwitch ? '' : 'none';
-      switchProviderBtn.style.display = canSwitch ? '' : 'none';
-      if (snap.lastError) {
-        errorLine.textContent = `Status: ${snap.lastError}`;
-        errorLine.style.display = '';
-      } else {
-        errorLine.style.display = 'none';
+  function findSettingsAnchor(helpers) {
+    const vh = window.innerHeight || 720;
+    const candidates = document.querySelectorAll('button, [role="button"], a');
+    let best = null;
+    for (const el of candidates) {
+      if (!el || el.id === 'cca-ag-portal-host') continue;
+      if (
+        el.closest &&
+        el.closest(
+          "#cca-ag-portal-host,[data-testid='settings-sidebar'],[data-testid='settings-main-scroller'],[role='dialog'],[role='alertdialog'],[role='menu']"
+        )
+      ) {
+        continue;
+      }
+      const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      const aria = (el.getAttribute('aria-label') || '').trim();
+      const title = (el.getAttribute('title') || '').trim();
+      const matchesLabel =
+        /^(?:Settings|设置)$/i.test(txt) ||
+        /^(?:Settings|设置)$/i.test(aria) ||
+        /^(?:Settings|设置)$/i.test(title);
+      if (!matchesLabel) continue;
+      if (!helpers.isElementVisible(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.left < -4 || rect.left > 110) continue;
+      if (rect.bottom < vh - 96 || rect.top > vh) continue;
+      if (rect.height < 20 || rect.height > 68) continue;
+      if (!best || rect.bottom > best.rect.bottom) {
+        best = { el, rect };
       }
     }
+    if (!best) return null;
+    const { sidebarEl, sidebarRect, isCollapsedRail } = helpers.resolveSidebarBounds(best.el, best.rect);
+    const labelEnd = helpers.measureLabelEnd(best.el, best.rect, sidebarRect);
+    return { button: best.el, rect: best.rect, sidebarEl, sidebarRect, isCollapsedRail, labelEnd };
+  }
 
-    toggleBtn.addEventListener('click', (e) => {
-      if (e && e.isTrusted === false) return;
-      const next = !popoverOpen;
-      panel.classList.toggle('open', next);
-      void setOverlayOpen(next);
-      if (next) {
-        revealRequested = false;
-        void refresh(false);
-      }
+  function renderSnapshot(snap) {
+    if (!widgetApi || !snap) return;
+    const brand = snap.brandName || 'CCA';
+    const isProvider = snap.activeSlot === 'provider';
+    const hasConfig = Boolean(snap.hasProviderConfig);
+    const keyInvalid = snap.keyStatus === 'invalid' || snap.keyStatus === 'missing';
+    const gatewayState = isProvider
+      ? (keyInvalid ? 'unconfigured' : 'active')
+      : (hasConfig ? 'standby' : 'unconfigured');
+    const slotBadge =
+      gatewayState === 'active' ? '使用中' : gatewayState === 'standby' ? '未启用' : '未配置';
+    const slotName = isProvider ? (snap.providerLabel || `${brand} 网关`) : '官方订阅';
+    const list = Array.isArray(snap.actions) && snap.actions.length > 0
+      ? snap.actions
+      : (snap.websiteUrl ? [{ id: '__website__', label: `打开 ${brand} 控制台` }] : []);
+    const amtLabel = (!snap.amountMasked && snap.amountDisplay) ? snap.amountDisplay : '****';
+    const hasConversation = Boolean(collectVisibleConversationText());
+    const secondaryActionLabel = hasConversation ? '复制当前对话接力上下文' : '';
+    const secondaryActionHint = hasConversation
+      ? 'Antigravity 切换后原对话可直接继续；若遇模型或 thinking 签名兼容报错，复制上下文后新开对话粘贴即可无缝续聊'
+      : '';
+    widgetApi.render({
+      brandName: brand,
+      badgeIconDataUrl: snap.badgeIconDataUrl || null,
+      themeAccent: snap.themeAccent || null,
+      activeSlot: isProvider ? 'provider' : 'official',
+      gatewayState,
+      slotBadge,
+      routeText: slotName,
+      keyStatus: snap.keyStatus || '',
+      showBalance: Boolean(snap.hasBalanceEndpoint),
+      balanceText: `账户余额：${amtLabel}`,
+      amountMasked: snap.amountMasked !== false,
+      canToggleMask: true,
+      actions: list,
+      allowSwitch: snap.allowRouteSwitch !== false,
+      switchLabel: isProvider ? '切回官方订阅' : `切换至 ${brand} 网关`,
+      secondaryActionLabel,
+      secondaryActionHint,
+      secondaryActionHighlight: Boolean(justSwitchedSlot && hasConversation),
+      confirmPending,
+      noteText,
+      busy,
+      errorText: errorText || (snap.lastError ? formatError(snap.lastError) : ''),
     });
+  }
 
-    revealBtn.addEventListener('click', (e) => {
-      if (e && e.isTrusted === false) return;
+  async function refresh(includeAmount) {
+    const reqSeq = ++activeSeq;
+    const snap = await ipc.invoke('cca:ag-portal:snapshot', { includeAmount: Boolean(includeAmount) });
+    if (!snap || snap.stale || snap.ok === false || reqSeq !== activeSeq) return;
+    lastSnap = snap;
+    renderSnapshot(snap);
+  }
+
+  createCcaUnifiedPortalWidget({
+    hostId: 'cca-ag-portal-host',
+    attrPrefix: 'cca-ag',
+    isHidden: (helpers) => {
+      const settingsSidebar = document.querySelector("[data-testid='settings-sidebar']");
+      return Boolean(settingsSidebar && helpers.isElementVisible(settingsSidebar));
+    },
+    findAnchor: findSettingsAnchor,
+    onOpenChange: (open) => {
+      if (!open) {
+        justSwitchedSlot = null;
+      }
+      if (!open && confirmPending && !busy) {
+        confirmPending = false;
+        noteText = '';
+        if (lastSnap) renderSnapshot(lastSnap);
+      }
+      return ipc.invoke('wcv:set-portal-overlay-open', Boolean(open));
+    },
+    onMounted: (api) => {
+      widgetApi = api;
+      globalThis.__ccaAgPortalReposition = api.positionLayout;
+      void refresh(false);
+    },
+    onOpen: () => {
+      revealRequested = false;
+      confirmPending = false;
+      justSwitchedSlot = null;
+      noteText = '';
+      errorText = '';
+      if (lastSnap) renderSnapshot(lastSnap);
+      void refresh(false);
+    },
+    onRefresh: () => {
+      confirmPending = false;
+      noteText = '';
+      errorText = '';
+      if (lastSnap) renderSnapshot(lastSnap);
+      return refresh(revealRequested);
+    },
+    onToggleMask: () => {
       revealRequested = !revealRequested;
       void refresh(revealRequested);
-    });
-
-    refreshBtn.addEventListener('click', (e) => {
-      if (e && e.isTrusted === false) return;
-      void refresh(revealRequested);
-    });
-
-    switchOfficialBtn.addEventListener('click', async (e) => {
-      if (e && e.isTrusted === false) return;
-      revealRequested = false;
-      const res = await ipc.invoke('cca:ag-portal:switch-route', 'official');
-      if (res && res.ok === false) {
-        errorLine.textContent = `Switch failed: ${res.error || 'error'}`;
-        errorLine.style.display = '';
+    },
+    onOpenAction: async (id) => {
+      if (id === '__website__') {
+        await ipc.invoke('cca:ag-portal:open-website');
+      } else {
+        await ipc.invoke('cca:ag-portal:open-action', id);
       }
-      await refresh(false);
-    });
-
-    switchProviderBtn.addEventListener('click', async (e) => {
-      if (e && e.isTrusted === false) return;
-      revealRequested = false;
-      const res = await ipc.invoke('cca:ag-portal:switch-route', 'provider');
-      if (res && res.ok === false) {
-        errorLine.textContent = `Switch failed: ${res.error || 'error'}`;
-        errorLine.style.display = '';
+    },
+    onSwitch: () => {
+      if (busy || !lastSnap) return;
+      const brand = lastSnap.brandName || 'CCA';
+      const target = lastSnap.activeSlot === 'provider' ? 'official' : 'provider';
+      errorText = '';
+      if (lastSnap.allowRouteSwitch === false) {
+        confirmPending = false;
+        noteText = '';
+        errorText = ERROR_LABELS.route_switch_disabled;
+        renderSnapshot(lastSnap);
+        return;
       }
-      await refresh(false);
-    });
-
-    void refresh(false);
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', mountBar, { once: true });
-    window.addEventListener('load', mountBar, { once: true });
-  } else {
-    mountBar();
-    window.addEventListener('load', mountBar, { once: true });
-  }
+      if (target === 'provider' && lastSnap.hasProviderConfig === false) {
+        confirmPending = false;
+        noteText = '';
+        errorText = ERROR_LABELS.provider_not_configured;
+        renderSnapshot(lastSnap);
+        return;
+      }
+      const fromLabel = lastSnap.activeSlot === 'provider' ? `${brand} 网关` : '官方订阅';
+      const toLabel = target === 'provider' ? `${brand} 网关` : '官方订阅';
+      confirmPending = true;
+      noteText = `${fromLabel} → ${toLabel}，将热重载语言服务并立即生效`;
+      renderSnapshot(lastSnap);
+    },
+    onConfirmSwitch: async () => {
+      if (busy || !lastSnap) return;
+      const brand = lastSnap.brandName || 'CCA';
+      const target = lastSnap.activeSlot === 'provider' ? 'official' : 'provider';
+      busy = true;
+      confirmPending = false;
+      revealRequested = false;
+      errorText = '';
+      noteText = '正在切换线路…';
+      renderSnapshot(lastSnap);
+      try {
+        const res = await ipc.invoke('cca:ag-portal:switch-route', target);
+        if (res && res.ok === false) {
+          noteText = '';
+          errorText = formatError(res.error);
+        } else {
+          justSwitchedSlot = target;
+          noteText = target === 'provider'
+            ? `已切换至 ${brand} 网关：原对话可直接发下一轮；若遇模型/签名兼容报错，可点下方复制上下文新开续聊`
+            : '已切回官方订阅：原对话可直接发下一轮；若遇模型/签名兼容报错，可点下方复制上下文新开续聊';
+        }
+        await refresh(false);
+      } catch (err) {
+        noteText = '';
+        errorText = err instanceof Error ? err.message : ERROR_LABELS.route_switch_failed;
+      } finally {
+        busy = false;
+        if (lastSnap) renderSnapshot(lastSnap);
+      }
+    },
+    onCancelSwitch: () => {
+      if (busy) return;
+      confirmPending = false;
+      noteText = '';
+      errorText = '';
+      if (lastSnap) renderSnapshot(lastSnap);
+    },
+    onSecondaryAction: async () => {
+      if (busy) return;
+      const body = collectVisibleConversationText();
+      if (!body) {
+        errorText = '';
+        noteText = '当前未检测到对话内容，可直接发送消息';
+        if (lastSnap) renderSnapshot(lastSnap);
+        return;
+      }
+      const routeLabel = lastSnap && lastSnap.activeSlot === 'provider'
+        ? `${lastSnap.brandName || 'CCA'} 网关`
+        : '官方订阅';
+      const prompt = `[跨线路续聊接力 · 当前线路：${routeLabel}]\n请基于以下此前对话上下文继续处理，无需重复已完成步骤：\n\n${body}`;
+      const ok = await copyTextToClipboard(prompt);
+      justSwitchedSlot = null;
+      if (ok) {
+        errorText = '';
+        noteText = '已复制当前对话接力上下文：如需新开会话续聊，粘贴发送即可';
+      } else {
+        errorText = '复制接力上下文失败，请手动复制当前对话';
+      }
+      if (lastSnap) renderSnapshot(lastSnap);
+    },
+  });
 })();

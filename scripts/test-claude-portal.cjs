@@ -85,7 +85,7 @@ function createMockElectron({ confirmResponse = 1 } = {}) {
   };
 }
 
-test("Claude portal augments tray & application menus idempotently without hardcoding locale", () => {
+test("Claude portal exposes footer IPC and preserves native tray and application menus", async () => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-portal-menu-"));
   try {
     fs.mkdirSync(path.join(rootDir, "configLibrary"), { recursive: true });
@@ -95,7 +95,14 @@ test("Claude portal augments tray & application menus idempotently without hardc
     );
     fs.writeFileSync(
       path.join(rootDir, "configLibrary", "prof-1.json"),
-      JSON.stringify({ id: "prof-1", name: "Provider" }),
+      JSON.stringify({
+        id: "prof-1",
+        name: "Provider",
+        deploymentMode: "3p",
+        inferenceProvider: "gateway",
+        inferenceGatewayBaseUrl: "https://gateway.example.com",
+        inferenceGatewayApiKey: "sk-test-fixture",
+      }),
     );
     fs.writeFileSync(
       path.join(rootDir, "claude_desktop_config.json"),
@@ -106,6 +113,8 @@ test("Claude portal augments tray & application menus idempotently without hardc
     const res = portal.installClaudePortalMain(electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       config: {
         brandName: "CCA Fixture",
         websiteUrl: "https://portal.example.com/account",
@@ -114,7 +123,7 @@ test("Claude portal augments tray & application menus idempotently without hardc
     });
     assert.equal(res.installed, true);
 
-    // 1. System tray augmentation inserts right before Exit/退出 regardless of locale
+    // Native menus keep their original objects while the renderer owns the footer entry.
     const tray = new electron.Tray();
     const stockTrayMenu = electron.Menu.buildFromTemplate([
       { label: "显示窗口" },
@@ -126,36 +135,36 @@ test("Claude portal augments tray & application menus idempotently without hardc
     assert.ok(augmentedTray);
     const trayLabels = augmentedTray.template.map((i) => i.id || i.label || i.type);
     assert.equal(trayLabels.at(-1), "退出");
-    assert.ok(trayLabels.includes(portal.CCA_CLAUDE_TRAY_ID));
-    const ccaTrayItem = augmentedTray.template.find((i) => i.id === portal.CCA_CLAUDE_TRAY_ID);
-    assert.match(ccaTrayItem.label, /\*\*\*\*/);
-    assert.equal(ccaTrayItem.submenu[0].label, "当前模式：3P 服务商线路（****）");
+    assert.equal(augmentedTray, stockTrayMenu);
+    assert.equal(trayLabels.includes(portal.CCA_CLAUDE_TRAY_ID), false);
 
-    // Re-applying augmented tray menu does NOT duplicate the item
     tray.setContextMenu(augmentedTray);
     assert.equal(
       inspect().lastTrayMenu.template.filter((i) => i.id === portal.CCA_CLAUDE_TRAY_ID).length,
-      1,
+      0,
     );
 
-    // 2. Application menu & BrowserWindow.setMenu augmentation
     const stockAppMenu = electron.Menu.buildFromTemplate([
       { label: "文件", submenu: [{ label: "关闭" }] },
       { label: "视图", submenu: [{ label: "重新加载" }] },
     ]);
     electron.Menu.setApplicationMenu(stockAppMenu);
     const appMenu = inspect().lastAppMenu;
-    assert.equal(appMenu.template.at(-1).id, portal.CCA_CLAUDE_MENU_ID);
-    assert.equal(appMenu.template.at(-1).label, "CCA Fixture");
+    assert.equal(appMenu, stockAppMenu);
 
     const win = new electron.BrowserWindow();
     win.setMenu(stockAppMenu);
-    assert.equal(inspect().lastWindowMenu.template.at(-1).id, portal.CCA_CLAUDE_MENU_ID);
+    assert.equal(inspect().lastWindowMenu, stockAppMenu);
 
-    // 3. Website button opens validated HTTPS URL
-    const webItem = appMenu.template.at(-1).submenu.find((i) => i.label && i.label.includes("门户"));
-    assert.ok(webItem);
-    webItem.click();
+    const frame = { url: "app://-/index.html" };
+    const event = { sender: { mainFrame: frame }, senderFrame: frame };
+    const state = await inspect().handlers.get("cca-claude-portal:get-state")(event, { footerMounted: true });
+    assert.equal(state.mode, "3p");
+    assert.equal(state.maskedBalance, "****");
+    assert.equal(state.hasAppMenuEntry, false);
+    assert.equal(state.hasTrayEntry, false);
+    assert.equal(JSON.stringify(state).includes("sk-test-fixture"), false);
+    await inspect().handlers.get("cca-claude-portal:open-website")(event);
     assert.deepEqual(inspect().openedUrls, ["https://portal.example.com/account"]);
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
@@ -175,7 +184,13 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
     );
     fs.writeFileSync(
       path.join(rootDir, "configLibrary", "prof-3p.json"),
-      JSON.stringify({ id: "prof-3p" }),
+      JSON.stringify({
+        id: "prof-3p",
+        deploymentMode: "3p",
+        inferenceProvider: "gateway",
+        inferenceGatewayBaseUrl: "https://gateway.example.com",
+        inferenceGatewayApiKey: "sk-test-fixture",
+      }),
     );
     fs.writeFileSync(
       path.join(rootDir, "claude_desktop_config.json"),
@@ -191,6 +206,8 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
     portal.installClaudePortalMain(cancelMock.electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       argv: ["Claude.exe", "--startup", "--some-flag"],
       config: { brandName: "CCA", websiteUrl: null, allowModeRelaunch: true },
     });
@@ -210,6 +227,8 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
     portal.installClaudePortalMain(okMock.electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       argv: ["Claude.exe", "--startup", "--keep-me"],
       config: { brandName: "CCA", websiteUrl: null, allowModeRelaunch: true },
     });
@@ -244,6 +263,9 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
     ]);
     assert.equal(portal.readCurrentClaudeMode(rootDir), "3p");
 
+    const savedMeta = JSON.parse(fs.readFileSync(path.join(rootDir, "configLibrary", "_meta.json"), "utf8"));
+    assert.equal(savedMeta.appliedId, "prof-3p");
+
     // Corrupt claude_desktop_config.json MUST fail closed without wiping user config
     fs.writeFileSync(path.join(rootDir, "claude_desktop_config.json"), "{ invalid-json");
     const corruptSwitch = await switchHandler(trustedEvent, { targetMode: "1p" });
@@ -262,6 +284,8 @@ test("Claude portal refuses switching to 3P when no saved 3P profile exists and 
     portal.installClaudePortalMain(electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       config: { brandName: "CCA", websiteUrl: "http://insecure.example.com", allowModeRelaunch: true },
     });
     const trustedMainFrame = { url: "app://-/index.html" };
@@ -280,7 +304,7 @@ test("Claude portal refuses switching to 3P when no saved 3P profile exists and 
   }
 });
 
-test("Claude portal preserves Windows Menu identity for hamburger popup and augments Tray.popUpContextMenu", () => {
+test("Claude portal preserves Windows hamburger and tray popup identity across repeated opens", () => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-portal-win-"));
   try {
     fs.mkdirSync(path.join(rootDir, "configLibrary"), { recursive: true });
@@ -290,7 +314,14 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     );
     fs.writeFileSync(
       path.join(rootDir, "configLibrary", "prof-1.json"),
-      JSON.stringify({ id: "prof-1", name: "Provider" }),
+      JSON.stringify({
+        id: "prof-1",
+        name: "Provider",
+        deploymentMode: "3p",
+        inferenceProvider: "gateway",
+        inferenceGatewayBaseUrl: "https://gateway.example.com",
+        inferenceGatewayApiKey: "sk-test-fixture",
+      }),
     );
     fs.writeFileSync(
       path.join(rootDir, "claude_desktop_config.json"),
@@ -353,10 +384,12 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     portal.installClaudePortalMain(electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       config: { brandName: "CCA Win", websiteUrl: "https://portal.example.com", allowModeRelaunch: true },
     });
 
-    // Application menu appended in-place preserves strict object identity (`M9.menu === Menu.getApplicationMenu()`)
+    // The Windows hamburger retains the exact native Menu object.
     const stockAppMenu = electron.Menu.buildFromTemplate([
       { label: "文件", submenu: [{ label: "关闭" }] },
       { label: "帮助", submenu: [{ label: "关于" }] },
@@ -365,7 +398,7 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     assert.equal(electron.Menu.getApplicationMenu(), stockAppMenu);
     assert.equal(
       stockAppMenu.items.filter((i) => i.id === portal.CCA_CLAUDE_MENU_ID).length,
-      1,
+      0,
     );
 
     // Windows top-left hamburger menu invokes `Menu.getApplicationMenu().popup(...)`
@@ -374,7 +407,7 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     assert.equal(appPopupCalls, 2);
     assert.equal(
       stockAppMenu.items.filter((i) => i.id === portal.CCA_CLAUDE_MENU_ID).length,
-      1,
+      0,
     );
 
     // Windows right-click tray invokes `Tray.prototype.popUpContextMenu(menu)`
@@ -388,13 +421,13 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     assert.ok(lastPoppedTrayMenu);
     const poppedLabels = lastPoppedTrayMenu.template.map((i) => i.id || i.label || i.type);
     assert.equal(poppedLabels.at(-1), "退出");
-    assert.ok(poppedLabels.includes(portal.CCA_CLAUDE_TRAY_ID));
+    assert.equal(lastPoppedTrayMenu, trayMenu);
+    assert.equal(poppedLabels.includes(portal.CCA_CLAUDE_TRAY_ID), false);
 
-    // Re-invoking with already-augmented menu remains idempotent
     tray.popUpContextMenu(lastPoppedTrayMenu);
     assert.equal(
       lastPoppedTrayMenu.template.filter((i) => i.id === portal.CCA_CLAUDE_TRAY_ID).length,
-      1,
+      0,
     );
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });

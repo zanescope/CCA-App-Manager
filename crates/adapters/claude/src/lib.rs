@@ -23,9 +23,9 @@ pub use portal_patch::{
     build_claude_portal_patch_plan, inspect_claude_portal_installed,
     inspect_claude_portal_surfaces, plan_claude_portal_file, plan_claude_portal_strip_file,
     strip_claude_portal_from_launcher, strip_claude_portal_from_preload, ClaudePortalConfig,
-    ClaudePortalPatchPlan, ClaudePortalSurfaceReport, CCA_CLAUDE_PORTAL_BEGIN,
-    CCA_CLAUDE_PORTAL_END, CLAUDE_LAUNCHER_ENTRY, CLAUDE_MAIN_VIEW_PRELOAD,
-    CLAUDE_PORTAL_CONFIG_ENTRY, CLAUDE_PORTAL_MAIN_MODULE_ENTRY,
+    ClaudePortalPatchPlan, ClaudePortalSurfaceReport, ClaudePortalWebAction,
+    CCA_CLAUDE_PORTAL_BEGIN, CCA_CLAUDE_PORTAL_END, CLAUDE_LAUNCHER_ENTRY,
+    CLAUDE_MAIN_VIEW_PRELOAD, CLAUDE_PORTAL_CONFIG_ENTRY, CLAUDE_PORTAL_MAIN_MODULE_ENTRY,
 };
 pub use statusline::{
     format_claude_statusline, plan_claude_code_statusline_patch,
@@ -63,6 +63,8 @@ pub struct ClaudeInstallation {
     pub has_backup: bool,
     #[serde(default)]
     pub localized: bool,
+    #[serde(default)]
+    pub portal_installed: bool,
     pub cli_detected: bool,
     pub settings_path: Option<String>,
     pub has_stale_api_key_helper: bool,
@@ -333,6 +335,7 @@ pub fn detect_claude_in_base_dir(
         app_version: None,
         has_backup: false,
         localized: false,
+        portal_installed: false,
         cli_detected,
         settings_path,
         has_stale_api_key_helper,
@@ -454,6 +457,7 @@ pub fn detect_claude_installation_with_registered_store_roots(
                 app_version: None,
                 has_backup: false,
                 localized: false,
+                portal_installed: false,
                 cli_detected,
                 settings_path,
                 has_stale_api_key_helper,
@@ -481,6 +485,7 @@ pub fn detect_claude_installation_with_registered_store_roots(
             app_version: None,
             has_backup: false,
             localized: false,
+            portal_installed: false,
             cli_detected,
             settings_path,
             has_stale_api_key_helper,
@@ -499,6 +504,7 @@ pub fn detect_claude_installation_with_registered_store_roots(
         app_version: None,
         has_backup: false,
         localized: false,
+        portal_installed: false,
         cli_detected,
         settings_path,
         has_stale_api_key_helper,

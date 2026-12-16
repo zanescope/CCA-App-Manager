@@ -61,6 +61,11 @@ function allowedUrl(raw, fixture) {
   return url;
 }
 
+function isTunFakeIpV4(ip) {
+  const [a, b] = ip.split(".").map(Number);
+  return a === 198 && (b === 18 || b === 19);
+}
+
 function publicV4(ip) {
   const [a,b,c,d] = ip.split(".").map(Number);
   return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
@@ -84,9 +89,15 @@ function publicAddress({ address, family }) {
     !(a === 0x3fff && b < 0x1000);
 }
 
+function allowedDnsAnswer(entry) {
+  // Permit desktop TUN Fake-IP DNS answers (198.18.0.0/15, matching http-transport) only for
+  // validated public HTTPS domain names whose TLS certificate is still verified end-to-end.
+  return publicAddress(entry) || (entry.family === 4 && isIP(entry.address) === 4 && isTunFakeIpV4(entry.address));
+}
+
 function pinLookup(host, options, done) {
   lookup(host, { all: true }, (error, answers) => {
-    if (error || !answers?.length || !answers.every(publicAddress)) {
+    if (error || !answers?.length || !answers.every(allowedDnsAnswer)) {
       done(new Error("portal address unavailable"));
       return;
     }
@@ -302,6 +313,20 @@ function install(getLocalConnection, rawPolicy) {
       ipcMain.handle("cca:codex-route:switch", () => ({ status: "unavailable" }));
     }
   }
+  const brandName = typeof rawPolicy.brandName === "string" && rawPolicy.brandName.trim()
+    ? rawPolicy.brandName.trim()
+    : "CCA";
+  const badgeIconDataUrl = typeof rawPolicy.badgeIconDataUrl === "string" &&
+    rawPolicy.badgeIconDataUrl.length <= 700000 &&
+    !/[\r\n\0]/.test(rawPolicy.badgeIconDataUrl) &&
+    (rawPolicy.badgeIconDataUrl.startsWith("data:image/svg+xml;base64,") ||
+      rawPolicy.badgeIconDataUrl.startsWith("data:image/png;base64,"))
+    ? rawPolicy.badgeIconDataUrl
+    : null;
+  const themeAccent = typeof rawPolicy.themeAccent === "string" &&
+    /^#[0-9a-fA-F]{6}$/.test(rawPolicy.themeAccent.trim())
+    ? rawPolicy.themeAccent.trim()
+    : null;
   const fixture = rawPolicy.fixture === true;
   const balance = rawPolicy.balance === undefined ? null : allowedUrl(rawPolicy.balance, fixture);
   const validation = allowedUrl(rawPolicy.validation, fixture);
@@ -428,6 +453,7 @@ function install(getLocalConnection, rawPolicy) {
       if (!trustedWindow(event)) return unavailable();
       if (action === "open-link" && extra.length === 1) return await openLink(event, extra[0]);
       if (extra.length > 0) return unavailable();
+      if (action === "meta") return { brandName, badgeIconDataUrl, themeAccent };
       if (action === "privacy") return { hidden: await privacyHidden() };
       if (action === "display") return await displayState(event);
       if (action !== "account" || running) return unavailable();
@@ -452,7 +478,8 @@ function install(getLocalConnection, rawPolicy) {
           const method = await local.getAuthMethod?.();
           if (trustedWindow(event) && local === getLocalConnection() &&
               local.getConnectionState() === "connected" &&
-              (method === "chatgpt" || method?.type === "chatgpt")) {
+              (["chatgpt", "chatgptAuthTokens"].includes(method) ||
+               ["chatgpt", "chatgptAuthTokens"].includes(method?.type))) {
             return { mode: "official", keyStatus: "not-applicable" };
           }
           return unavailable();
