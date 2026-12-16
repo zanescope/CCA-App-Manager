@@ -10,7 +10,11 @@ fn configured() -> (tempfile::TempDir, Fixture) {
     (tmp, fixture)
 }
 
-fn prepare(engine: &ConnectionEngine<'_>, home: &Path, to: Slot) -> connections::CodexLiveCommit {
+pub(super) fn prepare(
+    engine: &ConnectionEngine<'_>,
+    home: &Path,
+    to: Slot,
+) -> connections::CodexLiveCommit {
     let review = engine.preview_codex_live(home, to).unwrap();
     assert!(!review.synchronize_history);
     assert!(review
