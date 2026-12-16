@@ -2467,7 +2467,11 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
         .join("app/resources/app.asar.unpacked/node_modules/@worklouder/device-kit-oai/node_modules/@serialport/bindings-cpp/build/Release/bindings.node")
         .is_file());
 
-    if res.relocalize_status == workbench::coordinator::RelocalizeHandoffStatus::Applied {
+    assert_eq!(res.relocalize_status, RelocalizeHandoffStatus::Applied);
+    let original = load_active_backup(&shared_root.backups_dir_for(&state_dir))
+        .unwrap()
+        .expect("auto-localization must create a backup");
+    {
         let target = coord
             .resolve_install_target_from_asar("codex", Path::new(&res.asar_path))
             .unwrap();
@@ -2479,6 +2483,16 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
                 &stopped,
             )
             .expect("restore on live official Codex MSIX must succeed");
+    }
+    assert!(original.files.len() >= 2);
+    for file in original.files {
+        assert_eq!(
+            tx_engine::file_sha256_hex(&dest_root.join(&file.relative_path)).unwrap(),
+            file.original_sha256,
+            "restored file differs from original: {}",
+            file.relative_path
+        );
+        eprintln!("RESTORED {} {}", file.relative_path, file.original_sha256);
     }
 
     let _ = fs::remove_dir_all(&base);

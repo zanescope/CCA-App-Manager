@@ -162,6 +162,26 @@ fn windows_authenticode_accepts_official_openai_opco_exe_and_blocks_wrong_produc
         evaluate_authenticode_report_with_root(&openai_exe, &pin, Some(&chatgpt_dir)),
         CodeSignatureStatus::VerificationFailed { .. }
     ));
+    let mut eoc = openai_exe;
+    eoc.issuer = "CN=Microsoft ID Verified CS EOC CA 03, O=Microsoft Corporation, C=US".into();
+    assert!(matches!(
+        evaluate_authenticode_report_with_root(&eoc, &pin, Some(&codex_dir)),
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+    assert!(matches!(
+        evaluate_authenticode_report_with_root(&eoc, &pin, Some(&chatgpt_dir)),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+    for issuer in [
+        "CN=Microsoft ID Verified CS EOC CA 030, O=Microsoft Corporation, C=US",
+        "CN=Microsoft ID Verified CS EOC CA 03, O=Other, C=US",
+    ] {
+        eoc.issuer = issuer.into();
+        assert!(matches!(
+            evaluate_authenticode_report_with_root(&eoc, &pin, Some(&codex_dir)),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
