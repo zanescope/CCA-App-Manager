@@ -117,10 +117,10 @@ test("custom save clears the password before the reply, verifies the key, and sa
   ipc.stageConnectionProvider.mockReturnValue(stageDeferred.promise);
   ipc.verifyConnectionPreview.mockReturnValue(verifyDeferred.promise);
   await render();
-  // On official slot with no saved provider, 切换网关线路 is shown disabled and 切换官方订阅 is omitted.
+  // On official slot with no saved provider, 切换配置 is shown disabled and 切换官方订阅 is omitted.
   expect(byId("connection-mode")).toBeNull();
   expect(button("切换官方订阅")).toBeUndefined();
-  expect(button("切换网关线路")?.disabled).toBe(true);
+  expect(button("切换配置")?.disabled).toBe(true);
   await customForm();
   expect(byId("connection-api-key").type).toBe("password");
   expect(container.innerHTML).not.toContain(fakeKey);
@@ -145,7 +145,7 @@ test("custom save clears the password before the reply, verifies the key, and sa
   expect(container.textContent).toContain("密钥验证通过（88 ms）");
   expect(container.textContent).toContain("已保存网关配置到系统凭据库");
   expect(container.textContent).toContain("无需关闭客户端");
-  expect(button("切换网关线路")?.disabled).toBe(false);
+  expect(button("切换配置")?.disabled).toBe(false);
   expect(container.innerHTML).not.toContain(fakeKey);
 });
 
@@ -218,7 +218,7 @@ test("locked release locks host, hides saved-config list and single-line selecto
   await click("返回修改");
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(staged.confirmation);
   // On Provider slot, 切换官方订阅 lives on the status bar rather than as a fake dropdown mode.
-  expect(button("切换网关线路")).toBeUndefined();
+  expect(button("切换配置")).toBeUndefined();
   await click("切换官方订阅");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-code",{kind:"official"});
 });
@@ -373,7 +373,7 @@ test("restarts discover a pending switch, retain a safe actionable recovery erro
   expect(container.textContent).toContain("恢复完成");
   expect(container.textContent).toContain("官方账号");
   expect(button("切换官方订阅")).toBeUndefined();
-  expect(button("切换网关线路")?.disabled).toBe(false);
+  expect(button("切换配置")?.disabled).toBe(false);
   expect(container.querySelector('[role="alert"]')).toBeNull();
 });
 
@@ -381,10 +381,10 @@ test("switching clients or editing a route disposes stale native previews even w
   const old = Promise.withResolvers();
   ipc.stageConnectionProvider.mockReturnValueOnce(old.promise);
   await render();
-  // On official slot with no saved provider, 切换网关线路 is shown disabled and 切换官方订阅 is omitted.
+  // On official slot with no saved provider, 切换配置 is shown disabled and 切换官方订阅 is omitted.
   expect(byId("connection-mode")).toBeNull();
   expect(button("切换官方订阅")).toBeUndefined();
-  expect(button("切换网关线路")?.disabled).toBe(true);
+  expect(button("切换配置")?.disabled).toBe(true);
   await customForm();
   await click("保存配置");
   await select("connection-client","claude-desktop");
@@ -423,10 +423,10 @@ test("failed stage and expired save confirmation never expose raw transport deta
   ipc.stageConnectionProvider.mockRejectedValueOnce(new Error(fakeKey)).mockResolvedValue(staged);
   ipc.saveConnectionProvider.mockRejectedValue(JSON.stringify({code:"precondition_failed",message:fakeKey}));
   await render();
-  // On official slot with no saved provider, 切换网关线路 is shown disabled and 切换官方订阅 is omitted.
+  // On official slot with no saved provider, 切换配置 is shown disabled and 切换官方订阅 is omitted.
   expect(byId("connection-mode")).toBeNull();
   expect(button("切换官方订阅")).toBeUndefined();
-  expect(button("切换网关线路")?.disabled).toBe(true);
+  expect(button("切换配置")?.disabled).toBe(true);
   await customForm();
   await click("保存配置");
   expect(container.querySelector('[role="alert"]')).toBeTruthy();
@@ -450,10 +450,10 @@ test("a write finishing after navigation refreshes the remounted view and publis
   await act(async () => root.render(null));
   await render();
   expect(container.textContent).toContain("官方账号");
-  expect(button("切换网关线路")?.disabled).toBe(true);
+  expect(button("切换配置")?.disabled).toBe(true);
   ipc.getConnectionStatus.mockResolvedValue(officialSaved);
   await act(async () => committed.resolve(officialSaved));
-  expect(button("切换网关线路")?.disabled).toBe(false);
+  expect(button("切换配置")?.disabled).toBe(false);
   expect(applied).toHaveBeenCalledTimes(1);
 });
 
@@ -659,21 +659,21 @@ test("Claude Desktop companion sync verifies, cancels via dialog on failure, sav
   expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("claude-desktop", expect.any(Object));
 });
 
-test("status bar route toggle adapts between 切换网关线路, 应用新配置, and 切换官方订阅 based on active slot", async () => {
+test("status bar route toggle adapts between 切换配置, 应用新配置, and 切换官方订阅 based on active slot", async () => {
   ipc.getConnectionStatus.mockResolvedValue(officialSaved);
   await render();
   expect(button("切换官方订阅")).toBeUndefined();
-  expect(button("切换网关线路")?.disabled).toBe(false);
+  expect(button("切换配置")?.disabled).toBe(false);
 
-  // Clicking 切换网关线路 with a saved route and empty form previews the saved provider route.
-  await click("切换网关线路");
+  // Clicking 切换配置 with a saved route and empty form previews the saved provider route.
+  await click("切换配置");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", { kind: "savedProvider" });
   await click("取消预览");
 
-  // Filling a fresh provider config makes 切换网关线路 validate & commit that direct provider config.
+  // Filling a fresh provider config makes 切换配置 validate & commit that direct provider config.
   await customForm();
   ipc.getConnectionStatus.mockResolvedValue(provider);
-  await click("切换网关线路");
+  await click("切换配置");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith(
     "codex",
     expect.objectContaining({ kind: "provider", baseUrl: preset.baseUrl, model: "test-model", apiKey: fakeKey }),
@@ -681,7 +681,7 @@ test("status bar route toggle adapts between 切换网关线路, 应用新配置
   expect(ipc.confirmConnectionSwitch).toHaveBeenLastCalledWith("codex", preview.confirmation);
 
   // Once switched to Provider slot, the toggle flips to 切换官方订阅.
-  expect(button("切换网关线路")).toBeUndefined();
+  expect(button("切换配置")).toBeUndefined();
   expect(button("应用新配置")).toBeUndefined();
   expect(button("切换官方订阅")?.disabled).toBe(false);
 
@@ -779,7 +779,7 @@ test("applying a selected profile while on a gateway never substitutes a differe
   await input("connection-profile-name", "sk-abcdefghij0123456789");
   expect(byId("connection-profile-name").value).toBe("");
   await select("connection-mode", "profile-two");
-  await click("应用所选配置");
+  await click("切换配置");
   expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("codex", expect.objectContaining({
     profileId: "profile-two", apiKey: "", model: "other-model",
   }));
@@ -814,7 +814,7 @@ test.each([true, false])("saved profile round trip, custom endpoints %s", async 
   expect(byId("connection-mode")).toBeNull();
 });
 
-test("community saved-config list sits before 切换网关线路, key field shows masked sk- hint, and onNotify routes verification toasts", async () => {
+test("community saved-config list sits before 切换配置, key field shows masked sk- hint, and onNotify routes verification toasts", async () => {
   const onNotify = vi.fn();
   const savedWithHint = { ...officialSaved, savedKeyHint: "sk-abcd...wxyz" };
   ipc.listConnectionProfiles.mockResolvedValue([{ id: "profile-one", name: "Private name", keyHint: savedWithHint.savedKeyHint,
@@ -831,10 +831,10 @@ test("community saved-config list sits before 切换网关线路, key field show
     ),
   );
 
-  // Community edition renders #connection-mode in the top-right status actions before 切换网关线路.
+  // Community edition renders #connection-mode in the top-right status actions before 切换配置.
   const actionsBar = container.querySelector(".connection-status-actions");
   const modeSelect = byId("connection-mode");
-  const switchBtn = button("切换网关线路");
+  const switchBtn = button("切换配置");
   expect(actionsBar?.contains(modeSelect)).toBe(true);
   expect(modeSelect.compareDocumentPosition(switchBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
@@ -893,4 +893,55 @@ test("community saved-config list sits before 切换网关线路, key field show
     }),
   );
   expect(container.querySelector(".banner")).toBeNull();
+});
+
+test.each(["antigravity", "claude-desktop", "codex"])("switching %s prompts before closing, preserves selection on cancel and resumes after exit", async client => {
+  ipc.listConnectionProfiles.mockResolvedValue([{ id: "one", name: "Selected", profile: { base_url: preset.baseUrl, model: preset.model } }]);
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+  const target = client === "claude-desktop" ? "claude" : client;
+  const running = { runningProcesses: [target + ".exe"], blocking: true };
+  ipc.checkAppProcesses.mockResolvedValue(running);
+  ipc.closeAppProcesses.mockImplementation(async () => {
+    ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: target === "claude" ? ["cowork-svc.exe"] : [], blocking: false });
+  });
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient={client} privacyMode={false} />
+  </BusyProvider></FlavorProvider>));
+  await select("connection-mode", "one");
+  await click("切换配置");
+  expect(container.querySelector('[role="alertdialog"]').textContent).toContain(target + ".exe");
+  expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+  expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
+  await click("取消");
+  expect(byId("connection-mode").textContent).toContain("Selected");
+  await click("切换配置");
+  await click("关闭并继续");
+  expect(ipc.closeAppProcesses).toHaveBeenCalledWith(target, null);
+  expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith(client, expect.objectContaining({profileId: "one", apiKey: ""}));
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(1);
+  expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+});
+
+test("a process started during verification needs a new ticket and an explicit confirmation", async () => {
+  ipc.listConnectionProfiles.mockResolvedValue([{ id: "one", name: "Saved", profile: { base_url: preset.baseUrl, model: preset.model } }]);
+  ipc.confirmConnectionSwitch.mockRejectedValueOnce({code:"process_running"});
+  await render();
+  await select("connection-mode", "one");
+  await click("切换配置");
+  expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+  ipc.previewConnectionSwitch.mockResolvedValue({...preview,confirmation:"new-ticket"});
+  await click("关闭并继续");
+  expect(ipc.confirmConnectionSwitch).toHaveBeenLastCalledWith("codex","new-ticket");
+  expect(ipc.previewConnectionSwitch).toHaveBeenCalledTimes(2);
+});
+
+test("a changed local configuration retains the selected profile and reports a conflict", async () => {
+  ipc.listConnectionProfiles.mockResolvedValue([{ id: "one", name: "Saved", profile: { base_url: preset.baseUrl, model: preset.model } }]);
+  ipc.previewConnectionSwitch.mockRejectedValue({code:"precondition_failed",message:"配置在预览后发生变化，请重新预览或核对未决切换。"});
+  await render();
+  await select("connection-mode", "one");
+  await click("切换配置");
+  expect(byId("connection-mode").textContent).toContain("Saved");
+  expect(container.textContent).toContain("本地配置与上次记录不一致");
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });

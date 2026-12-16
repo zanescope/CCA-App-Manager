@@ -6,6 +6,7 @@ import { errorCodeOf, operationError } from "./operationError";
 import { BusyButton } from "../../shared/BusyButton";
 import {
   checkAppProcesses,
+  closeAppProcesses,
   confirmConnectionSwitch,
   discardConnectionPreview,
   getConnectionStatus,
@@ -33,6 +34,7 @@ import {
 } from "./ProviderFields";
 import { useFlavor } from "../../app/FlavorContext";
 import { Select } from "../../ui/Select";
+import { RunningProcessDialog, type RunningProcessPrompt } from "../localization/RunningProcessDialog";
 import "./connections.css";
 
 type Status = Awaited<ReturnType<typeof getConnectionStatus>>;
@@ -111,21 +113,18 @@ function processTargetForClient(client: Client): "claude" | "codex" | "antigravi
   return null;
 }
 
-async function isClientAppRunning(client: Client): Promise<boolean> {
+async function runningClient(client: Client): Promise<RunningProcessPrompt | null> {
   const target = processTargetForClient(client);
-  if (!target) return false;
-  try {
-    const report = await checkAppProcesses(target);
-    if (!report) return false;
-    if (target === "claude") {
-      const running = Array.isArray(report.runningProcesses) ? report.runningProcesses : [];
-      const userProcs = running.filter((name) => name.toLowerCase() !== "cowork-svc.exe");
-      return userProcs.length > 0 || (Boolean(report.blocking) && running.length === 0);
-    }
-    return Boolean(report.blocking || report.runningProcesses?.length);
-  } catch {
-    return false;
-  }
+  if (!target) return null;
+  const report = await checkAppProcesses(target);
+  if (!report) return null;
+  const running = report.runningProcesses ?? [];
+  const processes = running.filter(name => target !== "claude" || name.toLowerCase() !== "cowork-svc.exe");
+  if (!processes.length && (!report.blocking || running.length)) return null;
+  return {
+    client: target, clientName: clientNames[client], installRoot: null, processes,
+    closing: false, actionLabel: "切换配置",
+  };
 }
 
 export function ConnectionsPage(props: PageProps) {
@@ -384,6 +383,7 @@ function ConnectionPanel({
   const generation = useRef(0);
   const readId = useRef(0);
   const writeInFlight = useRef(false);
+  const retrySavedSwitch = useRef(false);
   const verifyCommitMode = useRef<"save" | "switch">("save");
   const importStage = useRef<"new" | "previewRequested" | "confirming">("new");
   const lastStatus = useRef<Status | null>(null);
@@ -409,7 +409,48 @@ function ConnectionPanel({
     },
     [client],
   );
-  const mutating = deleting || phase === "confirm" || phase === "recover";
+  type ExitPrompt = RunningProcessPrompt & { retry?: () => Promise<void>; generation: number };
+  const [exitPrompt, setExitPrompt] = useState<ExitPrompt | null>(null);
+  const closing = useRef(false);
+
+  async function guardSwitch(retry: () => Promise<void>) {
+    const id = generation.current;
+    const prompt = await runningClient(client).catch(() => null);
+    if (id !== generation.current || writeInFlight.current) return;
+    if (prompt) {
+      setExitPrompt({ ...prompt, generation: id, retry });
+      return;
+    }
+    await retry();
+  }
+
+  async function closeAndContinue() {
+    const current = exitPrompt;
+    if (!current || closing.current) return;
+    if (current.generation !== generation.current) {
+      setExitPrompt(null);
+      return;
+    }
+    closing.current = true;
+    setExitPrompt({ ...current, closing: true });
+    try {
+      await closeAppProcesses(current.client, current.installRoot);
+      if (current.generation !== generation.current) return;
+      const remaining = await runningClient(client);
+      if (remaining) {
+        emitNotice({ text: operationError({ code: "process_running" }), error: true });
+        return;
+      }
+      if (current.generation === generation.current) await current.retry?.();
+    } catch (cause) {
+      emitNotice({ text: "关闭客户端失败。" + operationError(cause), error: true });
+    } finally {
+      closing.current = false;
+      setExitPrompt(previous => previous?.closing ? null : previous);
+    }
+  }
+
+  const mutating = Boolean(exitPrompt) || deleting || phase === "confirm" || phase === "recover";
   const presets = presetsForClient(flavor, client);
   const canUseNew = Boolean(flavor && (flavor.allowCustomEndpoints || presets.length > 0));
   const validChosen =
@@ -766,11 +807,16 @@ function ConnectionPanel({
     return showPreview(() => sendPreview(resolvedTarget));
   }
 
+  function switchProvider(direct: boolean) {
+    return guardSwitch(() => direct ? saveDirectProvider("switch") : requestPreview("savedProvider"));
+  }
+
   async function saveDirectProvider(commitMode: "save" | "switch" = "save") {
     invalidate();
     emitNotice(null);
     const id = generation.current;
     verifyCommitMode.current = commitMode;
+    retrySavedSwitch.current = commitMode === "switch" && reuseKey && !hasKey;
     setPhase("preview");
     let primaryConfirmation: string;
     let providerHost: string | null = null;
@@ -912,7 +958,7 @@ function ConnectionPanel({
         plugin.supported &&
         !plugin.installed
       ) {
-        const appRunning = await isClientAppRunning(client);
+        const appRunning = await runningClient(client).catch(() => null);
         if (appRunning) {
           pluginSkippedRunning = true;
         } else {
@@ -931,9 +977,9 @@ function ConnectionPanel({
             ? "（客户端运行中，已跳过插件安装）"
             : "";
         const switchHint = nextStatus.hasStagedProvider
-          ? selected ? "；点击「应用所选配置」即可生效。" : "；点击右上角「应用新配置」即可写入生效。"
+          ? selected ? "；点击「切换配置」即可生效。" : "；点击右上角「应用新配置」即可写入生效。"
           : nextStatus.slot === "Official"
-            ? "（无需关闭客户端）；点击右上角「切换网关线路」即可切换生效。"
+            ? "（无需关闭客户端）；点击右上角「切换配置」即可切换生效。"
             : "。";
         const result: Notice = companionSaved
           ? {
@@ -1094,7 +1140,18 @@ function ConnectionPanel({
       if (companion) release(companion.confirmation);
       writeInFlight.current = false;
       if (id === generation.current) {
-        if (pendingImport)
+        // A process may start between preview and commit. The backend consumes
+        // the receipt even on failure. Never replay that receipt or a manual key.
+        const target = processTargetForClient(client);
+        if (kind === "confirm" && !pendingImport && target && errorCodeOf(cause) === "process_running") {
+          const canRetry = opts && selected && retrySavedSwitch.current;
+          setExitPrompt({
+            client: target, clientName: clientNames[client], installRoot: null, processes: [],
+            actionLabel: "切换配置", generation: id, closing: false,
+            mode: canRetry ? "continue" : "close-only",
+            retry: canRetry ? () => saveDirectProvider("switch") : undefined,
+          });
+        } else if (pendingImport)
           finishImport({ text: `${operationError(cause)} 如需继续导入，请重新打开链接。`, error: true });
         else {
           emitNotice({ text: operationError(cause), error: true });
@@ -1232,7 +1289,7 @@ function ConnectionPanel({
                 {phase === "recover" ? "正在恢复…" : "恢复未完成的切换"}
               </BusyButton>
               {status?.canReturnOfficial && (
-                <BusyButton busyKey={busyKey} className="btn" disabled={mutating} onAction={() => requestPreview("official")}>
+                <BusyButton busyKey={busyKey} className="btn" disabled={mutating} onAction={() => guardSwitch(() => requestPreview("official"))}>
                   预览切回官方
                 </BusyButton>
               )}
@@ -1318,7 +1375,7 @@ function ConnectionPanel({
             </p>
           )}
           <div className="card-actions">
-            <BusyButton busyKey={busyKey} className="btn btn-primary step-cta-btn" onAction={() => apply("confirm")}>
+            <BusyButton busyKey={busyKey} className="btn btn-primary step-cta-btn" onAction={() => guardSwitch(() => apply("confirm"))}>
               确认切换
             </BusyButton>
             <button type="button" className="btn step-inline-btn" onClick={() => (pendingImport ? finishImport() : edit(true))}>
@@ -1488,9 +1545,9 @@ function ConnectionPanel({
                 className="btn btn-primary step-inline-btn"
                 disabled={mutating || phase !== null || Boolean(selected && !canSwitchToGatewayDirect)}
                 title={selected ? "验证并应用当前选中的配置" : "将已保存的新配置写入客户端并生效"}
-                onAction={() => selected ? saveDirectProvider("switch") : requestPreview("savedProvider")}
+                onAction={() => switchProvider(Boolean(selected))}
               >
-                {selected ? "应用所选配置" : "应用新配置"}
+                {selected ? "切换配置" : "应用新配置"}
               </BusyButton>
             )}
             {canSwitchToOfficial && (
@@ -1499,7 +1556,7 @@ function ConnectionPanel({
                 className="btn step-inline-btn"
                 disabled={mutating || phase !== null}
                 title="切换回官方订阅账号登录"
-                onAction={() => requestPreview("official")}
+                onAction={() => guardSwitch(() => requestPreview("official"))}
               >
                 切换官方订阅
               </BusyButton>
@@ -1516,13 +1573,9 @@ function ConnectionPanel({
                       ? "验证密钥并切换至当前网关线路"
                       : "切换至已保存的网关线路"
                 }
-                onAction={() =>
-                  canSwitchToGatewayDirect
-                    ? saveDirectProvider("switch")
-                    : requestPreview("savedProvider")
-                }
+                onAction={() => switchProvider(canSwitchToGatewayDirect)}
               >
-                切换网关线路
+                切换配置
               </BusyButton>
             )}
             {headerActions}
@@ -1540,6 +1593,11 @@ function ConnectionPanel({
         )}
       </div>
       {indentBody ? <div className="connection-embedded-body">{bodyContent}</div> : bodyContent}
+      <RunningProcessDialog
+        prompt={exitPrompt}
+        onCancel={() => { if (!closing.current) setExitPrompt(null); }}
+        onConfirm={closeAndContinue}
+      />
       <ConnectionVerifyDialog
         warning={verifyWarning}
         privacyMode={privacyMode}
