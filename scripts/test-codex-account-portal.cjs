@@ -200,7 +200,7 @@ test('Windows View menu opens only the owning top-level Codex window', async () 
   assert.equal(load('darwin')(template, 'view'), template);
 });
 
-test('Codex unified popover refreshes on trusted entry and clears balance on blur', async t => {
+test('Codex popover keeps a fresh balance on open without a duplicate request and clears on blur', async t => {
   const { Window } = await import('happy-dom');
   const window = new Window({ url: 'app://-/index.html', width: 1200, height: 720 });
   const { document } = window;
@@ -227,8 +227,8 @@ test('Codex unified popover refreshes on trusted entry and clears balance on blu
   const panel = shadow.querySelector('.panel');
   const balance = shadow.querySelector('.balance-row');
   const label = toggle.querySelector('.brand-label');
-  assert.match(label.textContent, /56\.79/);
-  assert.ok(toggle.title.includes('剩余额度'));
+  assert.equal(label.textContent, 'Fixture');
+  assert.doesNotMatch(toggle.title, /56\.79/);
   assert.ok(balance.textContent.includes('56.79'));
   assert.equal(panel.classList.contains('open'), false);
   const click = new window.MouseEvent('click', { bubbles: true });
@@ -237,7 +237,8 @@ test('Codex unified popover refreshes on trusted entry and clears balance on blu
   await wait(30);
   assert.equal(panel.classList.contains('open'), true);
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(calls.filter(args => args[1] === 'account').length, 2);
+  assert.equal(calls.filter(args => args[1] === 'account').length, 1);
+  assert.ok(balance.textContent.includes('56.79'));
   assert.equal(shadow.querySelectorAll('.panel').length, 1);
   window.dispatchEvent(new window.Event('blur'));
   assert.equal(balance.textContent.includes('56.79'), false);

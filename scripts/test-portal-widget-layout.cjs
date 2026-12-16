@@ -433,7 +433,7 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
               amountMasked: !arg.includeAmount,
               amountDisplay: arg.includeAmount ? "¥0.00" : null,
               allowRouteSwitch: true,
-              actions: [],
+              actions: [{ id: "balance", label: "查余额 · 充值" }],
             };
           }
           if (ch === "cca:ag-portal:switch-route") {
@@ -479,12 +479,15 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(switchCalls, ["provider"]);
     const label = shadow.querySelector(".brand-label");
-    const reveal = shadow.querySelector(".balance-row button");
+    const reveal = shadow.querySelector(".balance-action .pill");
     assert.equal(label.textContent, "Fixture");
     trustedClick(win, reveal);
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(label.textContent, "¥0.00");
+    assert.equal(label.textContent, "Fixture");
+    assert.equal(shadow.querySelector(".link-amount").textContent, "¥0.00");
+    assert.equal(shadow.querySelector(".balance-row").style.display, "none");
     trustedClick(win, reveal);
+    assert.equal(shadow.querySelector(".link-amount"), null);
     assert.equal(label.textContent, "Fixture");
     assert.match(noteLine.textContent, /^已切换至 Fixture 网关：原对话可直接发下一轮/);
     assert.equal(badge.textContent, "使用中");
@@ -619,14 +622,15 @@ test("Claude Chat relays visible turns in both directions without submitting the
   }
 });
 
-test("Claude shows remaining CNY in the existing entry and card, keeping web links and clearing on blur", async (t) => {
+test("Claude displays CNY only in the recharge link, preserves the launcher and clears on blur", async (t) => {
   const { Window } = await import("happy-dom");
   const win = new Window({ url: "app://-/index.html", width: 1200, height: 720 });
   t.after(() => win.happyDOM.close());
   const sandbox = {
     window: win, document: win.document, setTimeout, clearTimeout,
     NodeFilter: win.NodeFilter, MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
-    __ccaClaudePortalTestIpc: { invoke: async (ch) => {
+    __ccaClaudePortalTestIpc: { invoke: async (ch, id) => {
+      if (ch.endsWith(":open-action")) sandbox.opened = id;
       if (ch.endsWith(":get-state")) return {mode:"3p", brandName:"Fixture", balanceEnabled:true,
         actions:[{id:"balance",label:"查余额 · 充值"}]};
       if (ch.endsWith(":balance")) return 12.34;
@@ -636,10 +640,14 @@ test("Claude shows remaining CNY in the existing entry and card, keeping web lin
   vm.runInNewContext(widgetSrc + "\n" + claudePreloadSrc, sandbox);
   await new Promise(resolve => setTimeout(resolve, 40));
   const shadow = win.document.getElementById("cca-claude-portal-host").shadowRoot;
-  assert.equal(shadow.querySelector(".brand-label").textContent, "¥12.34");
-  assert.match(shadow.querySelector(".balance-row").textContent, /剩余额度 ¥12.34/);
-  assert.match(shadow.querySelector(".link-btn").textContent, /查余额 · 充值/);
+  assert.equal(shadow.querySelector(".brand-label").textContent, "Fixture");
+  assert.equal(shadow.querySelector(".balance-row").style.display, "none");
+  const link = shadow.querySelector(".link-btn");
+  assert.deepEqual(Array.from(link.children, node => node.textContent), ["¥12.34", "充值", "↗"]);
+  trustedClick(win, link);
+  assert.equal(sandbox.opened, "balance");
   win.dispatchEvent(new win.Event("blur"));
   assert.equal(shadow.querySelector(".brand-label").textContent, "Fixture");
   assert.doesNotMatch(shadow.innerHTML, /12\.34/);
+  assert.match(shadow.querySelector(".link-btn").textContent, /查余额 · 充值/);
 });

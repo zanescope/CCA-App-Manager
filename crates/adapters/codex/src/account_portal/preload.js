@@ -35,6 +35,7 @@
   let meta = { brandName: "CCA", badgeIconDataUrl: null, themeAccent: null };
   let accountInfo = null;
   let balanceDisplay = "";
+  let balanceReadAt = 0;
   let balanceHidden = false;
   let homepageVisible = false;
   let routeState = "unconfigured";
@@ -236,7 +237,8 @@
       keyStatus,
       showBalance,
       balanceText: balText,
-      remainingText: !scope || scope === "accountAvailable" ? balanceDisplay : "",
+      separateBalance: Boolean(scope && scope !== "accountAvailable"),
+      remainingText: balanceDisplay,
       amountMasked: !balanceDisplay,
       canToggleMask: false,
       actions: visibleWebActions(),
@@ -336,6 +338,7 @@
           if (view?.active === true) {
             if (view.hidden === false) {
               balanceDisplay = balance;
+              balanceReadAt = Date.now();
               balanceHidden = false;
             } else if (balanceEnabled) {
               balanceHidden = true;
@@ -616,6 +619,7 @@
 
   const resetOnBlur = () => {
     seq++;
+    accountPending = false;
     clearSensitiveDisplay();
     if (pendingTicket) {
       const id = pendingTicket;
@@ -673,7 +677,12 @@
       noteText = "";
       errorText = "";
       render();
-      void refreshAll();
+      // A second account query during cooldown returns status only.
+      if (balanceDisplay && Date.now() - balanceReadAt < 60000) {
+        void Promise.all([refreshRouteStatus(), refreshThreadInfo()]).then(render);
+      } else {
+        void refreshAll();
+      }
     },
     onRefresh: () => {
       noteText = "";

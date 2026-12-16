@@ -289,6 +289,10 @@ function createCcaUnifiedPortalWidget(adapter) {
       ".link-btn:hover:not(:disabled){background:var(--cca-hover);}",
       ".link-btn:active:not(:disabled){background:var(--cca-active);transform:scale(0.99);}",
       ".link-btn:disabled{opacity:0.55;cursor:default;}",
+      ".balance-action{display:flex;align-items:center;gap:4px;}",
+      ".balance-action .link-btn{min-width:0;flex:1;}",
+      ".link-amount{font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}",
+      ".link-recharge{margin-left:auto;padding:0 6px;white-space:nowrap;}",
       ".link-arrow{color:var(--cca-fg-muted);font-size:11px;flex-shrink:0;}",
       ".actions{display:flex;flex-wrap:wrap;gap:6px;padding-top:6px;border-top:1px solid var(--cca-border);}",
       ".sub-actions{display:none;flex-direction:column;gap:4px;}",
@@ -1010,10 +1014,10 @@ function createCcaUnifiedPortalWidget(adapter) {
         panelGlyph.textContent = brand.slice(0, 1).toUpperCase();
       }
 
-      // Reuse the existing trigger. Never promote a placeholder or masked value.
+      // The launcher always identifies the brand. Amounts belong to the balance link.
       const remaining = slot === "provider" && gatewayState === "active" &&
         state.showBalance && state.amountMasked === false && state.remainingText;
-      triggerLabel.textContent = remaining || brand;
+      triggerLabel.textContent = brand;
       panelBrandText.textContent = brand;
       slotBadge.textContent = badgeText;
       slotBadge.setAttribute("data-slot", slot);
@@ -1026,11 +1030,12 @@ function createCcaUnifiedPortalWidget(adapter) {
       toggleBtn.setAttribute(`data-${attrPrefix}-slot`, slot);
       toggleBtn.setAttribute(`data-${attrPrefix}-state`, gatewayState);
       toggleBtn.title = `${brand} · ${badgeText}（${routeDisplay}）`;
-      const amountHint = remaining ? " · 剩余额度 " + remaining : "";
-      toggleBtn.title += amountHint;
-      toggleBtn.setAttribute("aria-label", brand + "（" + badgeText + "）" + amountHint);
+      toggleBtn.setAttribute("aria-label", brand + "（" + badgeText + "）");
 
-      if (state.showBalance) {
+      const list = Array.isArray(state.actions) ? state.actions : [];
+      const inlineBalance = list.some(item => item.id === "balance") && !state.separateBalance;
+      if (state.showBalance && !inlineBalance) {
+        if (revealBtn.parentNode !== balanceRow) balanceRow.appendChild(revealBtn);
         balanceText.textContent = state.balanceText || "账户余额：****";
         if (state.canToggleMask) {
           revealBtn.textContent = state.amountMasked ? "显示" : "隐藏";
@@ -1045,7 +1050,6 @@ function createCcaUnifiedPortalWidget(adapter) {
       }
 
       linksBox.textContent = "";
-      const list = Array.isArray(state.actions) ? state.actions : [];
       if (list.length > 0) {
         for (const item of list) {
           const btn = document.createElement("button");
@@ -1053,11 +1057,23 @@ function createCcaUnifiedPortalWidget(adapter) {
           btn.className = "link-btn";
           btn.setAttribute(`data-${attrPrefix}-action`, item.id);
           const lbl = document.createElement("span");
-          lbl.textContent = item.label;
+          const isBalance = inlineBalance && item.id === "balance";
+          if (isBalance && remaining) {
+            lbl.className = "link-amount";
+            lbl.textContent = remaining;
+            const recharge = document.createElement("span");
+            recharge.className = "link-recharge";
+            recharge.textContent = "充值";
+            btn.setAttribute("aria-label", "剩余额度 " + remaining + "，充值");
+            btn.append(lbl, recharge);
+          } else {
+            lbl.textContent = item.label;
+            btn.appendChild(lbl);
+          }
           const arrow = document.createElement("span");
           arrow.className = "link-arrow";
           arrow.textContent = "↗";
-          btn.append(lbl, arrow);
+          btn.appendChild(arrow);
           btn.addEventListener("click", async (e) => {
             if (e && e.isTrusted === false) return;
             if (typeof adapter.onOpenAction === "function") {
@@ -1069,7 +1085,16 @@ function createCcaUnifiedPortalWidget(adapter) {
               }
             }
           });
-          linksBox.appendChild(btn);
+          if (isBalance && slot === "provider" && state.showBalance && state.canToggleMask) {
+            const group = document.createElement("div");
+            group.className = "balance-action";
+            revealBtn.textContent = state.amountMasked ? "显示" : "隐藏";
+            revealBtn.style.display = "";
+            group.append(btn, revealBtn);
+            linksBox.appendChild(group);
+          } else {
+            linksBox.appendChild(btn);
+          }
         }
         linksBox.style.display = "";
       } else {
