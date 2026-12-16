@@ -266,6 +266,16 @@
 }
 
 @container workspace (max-width: 720px) {
+  .layout-sidebar .connection-status-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .layout-sidebar .connection-mode-select {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+
   .connection-route-grid--with-protocol {
     grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
   }

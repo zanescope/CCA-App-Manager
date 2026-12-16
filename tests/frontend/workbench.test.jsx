@@ -1113,9 +1113,11 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     const auditHeading = [...container.querySelectorAll("h2, h3")].find((el) => el.textContent.includes("操作审计日志"));
     expect(auditHeading).toBeTruthy();
 
-    // 接口配置 matches top-bar client segmented layout (zero native selects) and keeps sidebar meta minimal
+    // Both layouts use the same setup page, including the client shortcuts and step menus.
     const connectNav = [...container.querySelectorAll(".sidebar-tab")].find((b) => b.textContent.includes("接口配置"));
     await act(async () => connectNav.click());
+    expect(container.querySelector(".client-action-group").textContent).toContain("打开应用");
+    expect(container.querySelector(".step-stack").textContent).toContain("配置接口");
     expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("接口配置与切换");
     expect(container.querySelector('[role="tablist"][aria-label="选择客户端"]')).toBeTruthy();
     expect(container.querySelector("#connection-client")).toBeNull();
@@ -1306,6 +1308,7 @@ test("Sidebar layout boots from persisted preference, supports portal Ctrl+5 sho
     expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("接口配置与切换");
     expect(container.querySelector("#connection-install-plugin")).toBeTruthy();
 
+    expect(container.querySelector(".connection-status-actions .step-more-btn")?.title).toBe("配置插件管理");
     // User can immediately switch back to 应用管理 & select Claude without being locked
     const localizeNav = [...container.querySelectorAll(".sidebar-tab")].find((b) =>
       b.textContent.includes("应用管理"),

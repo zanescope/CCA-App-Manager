@@ -3,7 +3,6 @@ import { FlavorProvider, useFlavor } from "./FlavorContext";
 import { WorkbenchFooter } from "./WorkbenchFooter";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { availablePortalClients, ClientPortalPage } from "../features/connections/ClientPortalPage";
-import { SidebarConnectionsView } from "../features/connections/SidebarConnectionsView";
 import { OperationProgressBar } from "./OperationProgressBar";
 import { AdvancedToolsPage, type AdvancedSectionKey } from "../features/advanced/AdvancedToolsPage";
 import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
@@ -148,7 +147,7 @@ function accentStyle(accent?: string | null): CSSProperties | undefined {
 
 const SIDEBAR_PAGE_HEADINGS: Record<SidebarTabKey, [string, string]> = {
   localize: ["应用管理", "统一管理 Claude、Codex 与 Antigravity 的安装更新、汉化增强、版本备份与残留清理"],
-  connect: ["接口配置与切换", "在官方订阅与第三方 API 之间安全切换，密钥仅保存在系统凭据库中"],
+  connect: ["接口配置与切换", "安装客户端、汉化并管理网关配置，随时还原原有连接设置"],
   verify: [
     "模型与协议核验",
     "快速检查接口连通性与可用模型，按需验证协议真实性、Token 计量与长上下文（绝不保存 API Key）",
@@ -453,6 +452,27 @@ function Workbench() {
   const badgeText = branding?.badgeText ?? "";
   const appSubtitle = branding?.subtitle ?? "";
   const monogram = appName.slice(0, 2).toUpperCase();
+  const setupPage = (
+    <LocalizationPage
+      scan={lifecycle.scan}
+      privacyMode={privacyMode}
+      actions={localization}
+      lifecycle={lifecycle}
+      selectedClient={selectedClient}
+      onSelectClient={handleSelectClient}
+      focusCodex={focusCodexSetup}
+      onFocusCodexHandled={handleFocusCodexHandled}
+      pendingImport={connectionImport.pending}
+      onBeginImportConfirm={connectionImport.beginConfirm}
+      onDismissImport={connectionImport.dismiss}
+      onAuditUpdated={() => {
+        void audit.refreshAuditLogs?.();
+      }}
+      onConnectionNotice={connectionNotify}
+      renderDialogs={false}
+    />
+  );
+
   const [sidebarPageTitle, sidebarPageSubtitle] =
     sidebarTab === "portal" && portal?.displayName
       ? [portal.displayName, SIDEBAR_PAGE_HEADINGS.portal[1]]
@@ -596,22 +616,7 @@ function Workbench() {
                   />
                 )}
 
-                {sidebarTab === "connect" && (
-                  <SidebarConnectionsView
-                    scan={lifecycle.scan}
-                    privacyMode={privacyMode}
-                    actions={localization}
-                    selectedClient={selectedClient}
-                    onSelectClient={handleSelectClient}
-                    pendingImport={connectionImport.pending}
-                    onBeginImportConfirm={connectionImport.beginConfirm}
-                    onDismissImport={connectionImport.dismiss}
-                    onApplied={() => {
-                      void audit.refreshAuditLogs?.();
-                    }}
-                    onNotify={connectionNotify}
-                  />
-                )}
+                {sidebarTab === "connect" && setupPage}
 
                 {sidebarTab === "portal" && portal && portalClients.length > 0 && (
                   <ClientPortalPage
@@ -694,26 +699,7 @@ function Workbench() {
             <div className="workspace-inner">
               {statusBanners}
 
-              {tab === "start" && (
-                <LocalizationPage
-                  scan={lifecycle.scan}
-                  privacyMode={privacyMode}
-                  actions={localization}
-                  lifecycle={lifecycle}
-                  selectedClient={selectedClient}
-                  onSelectClient={handleSelectClient}
-                  focusCodex={focusCodexSetup}
-                  onFocusCodexHandled={handleFocusCodexHandled}
-                  pendingImport={connectionImport.pending}
-                  onBeginImportConfirm={connectionImport.beginConfirm}
-                  onDismissImport={connectionImport.dismiss}
-                  onAuditUpdated={() => {
-                    void audit.refreshAuditLogs?.();
-                  }}
-                  onConnectionNotice={connectionNotify}
-                  renderDialogs={false}
-                />
-              )}
+              {tab === "start" && setupPage}
 
               {tab === "clean" && (
                 <DeepCleanSection privacyMode={privacyMode} lifecycle={lifecycle} />
