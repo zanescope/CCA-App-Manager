@@ -1,12 +1,27 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { Select } from "../../ui/Select";
-import { AuthEvidence } from "../../shared/ipc";
+import { listConnectionProfiles, type AuthEvidence, type SavedConnectionProfile, type VerificationProfileRef } from "../../shared/ipc";
 import { formatVerifyReportForDisplay } from "../../shared/privacy";
 import { DEFAULT_VERIFICATION_URLS, VerificationController, VerificationProtocol } from "./useVerification";
 import { DeepVerificationPanel } from "./DeepVerificationPanel";
 
+const clients = [
+  ["claude-desktop", "Claude"],
+  ["codex", "Codex"],
+  ["antigravity", "Antigravity"],
+] as const;
+
+type Shortcut = {
+  value: string;
+  label: string;
+  ref: VerificationProfileRef;
+  protocol: VerificationProtocol;
+  profile: SavedConnectionProfile["profile"];
+};
+
 interface VerificationPanelProps {
+  active?: boolean;
   privacyMode: boolean;
   verification: VerificationController;
   onAuditUpdated?: () => void;
@@ -30,8 +45,47 @@ const EVIDENCE_LEVEL: Record<AuthEvidence, "info" | "warning" | "error"> = {
   "http-error": "error",
 };
 
-export function VerificationPanel({ privacyMode, verification, onAuditUpdated }: VerificationPanelProps) {
+export function VerificationPanel({ active = true, privacyMode, verification, onAuditUpdated }: VerificationPanelProps) {
   const uid = useId();
+  const [shortcuts, setShortcuts] = useState<Shortcut[]>([]);
+  const [shortcut, setShortcut] = useState<Shortcut>();
+  useEffect(() => {
+    if (!active) return;
+    let disposed = false;
+    void Promise.all(clients.map(async ([client, title]) => {
+      try {
+        const entries = await listConnectionProfiles(client);
+        return entries.map<Shortcut>(({ id, name, profile }) => ({
+          value: client + ":" + id,
+          label: title + " · " + name,
+          ref: { profileClient: client, profileId: id },
+          protocol: client === "claude-desktop" ? "anthropic"
+            : client === "antigravity" && profile.wire_protocol === "genai" ? "gemini" : "openai",
+          profile,
+        }));
+      } catch {
+        // An unavailable client must not block other clients or manual entry.
+        return [];
+      }
+    })).then(groups => {
+      if (disposed) return;
+      const next = groups.flat();
+      setShortcuts(next);
+      setShortcut(current => current && next.find(item =>
+        item.value === current.value && item.protocol === current.protocol &&
+        item.profile.base_url === current.profile.base_url && item.profile.model === current.profile.model
+      ));
+    });
+    return () => { disposed = true; };
+  }, [active]);
+
+  function chooseShortcut(value: string) {
+    const item = shortcuts.find(option => option.value === value);
+    setShortcut(item);
+    verification.fillEndpoint(item?.protocol ?? "openai", item?.profile.base_url ?? DEFAULT_VERIFICATION_URLS.openai);
+    setSuggestedModel(prev => ({ value: item?.profile.model ?? "", seq: (prev?.seq ?? 0) + 1 }));
+  }
+
   const [deepBusy, setDeepBusy] = useState(false);
   const [suggestedModel, setSuggestedModel] = useState<{ value: string; seq: number } | null>(null);
   const { protocol, setProtocol, baseUrl, setBaseUrl, apiKey, setApiKey, checking, verifyReport, handleVerifyModels } =
@@ -46,6 +100,21 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
       <div className="verify-section">
         <div className="verify-section-head">
           <h2 className="card-title">接口连通性与模型列表核验</h2>
+          {shortcuts.length > 0 && (
+            <Select
+              id={uid + "-shortcut"}
+              className="verify-shortcut"
+              ariaLabel="快捷填入已保存的配置"
+              size="sm"
+              disabled={checking || deepBusy || privacyMode}
+              value={privacyMode ? "" : shortcut?.value ?? ""}
+              options={[
+                { value: "", label: shortcut && !privacyMode ? "手动填写" : "快捷填入" },
+                ...(privacyMode ? [] : shortcuts.map(({ value, label }) => ({ value, label }))),
+              ]}
+              onChange={chooseShortcut}
+            />
+          )}
           <div className="verify-head-controls">
             <label className="checkbox-row verify-inline-check" title="允许跟随同源 HTTPS 重定向">
               <input
@@ -59,8 +128,8 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
             <BusyButton
               busyKey="VerifyModels"
               className="btn btn-primary btn-sm"
-              disabled={checking || deepBusy || !apiKey.trim()}
-              onAction={() => handleVerifyModels()}
+              disabled={checking || deepBusy || (!shortcut && !apiKey.trim())}
+              onAction={() => handleVerifyModels(shortcut?.ref)}
             >
               {checking ? "正在检查…" : "开始核验"}
             </BusyButton>
@@ -85,7 +154,7 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
                 { value: "anthropic", label: "Anthropic / Claude（/v1/models）" },
                 { value: "gemini", label: "Gemini（/v1beta/models）" },
               ]}
-              onChange={(next) => setProtocol(next as VerificationProtocol)}
+              onChange={(next) => { if (next !== protocol) setShortcut(undefined); setProtocol(next as VerificationProtocol); }}
             />
           </div>
           <div className="field">
@@ -94,7 +163,7 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
               id={`${uid}-base-url`}
               className="verify-input-sm"
               value={privacyMode ? "https://***" : baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
+              onChange={(e) => { setShortcut(undefined); setBaseUrl(e.target.value); }}
               disabled={privacyMode || deepBusy}
               placeholder={DEFAULT_VERIFICATION_URLS[protocol]}
             />
@@ -107,8 +176,9 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
               type="password"
               disabled={deepBusy}
               value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="sk-..."
+              onChange={(e) => { setShortcut(undefined); setApiKey(e.target.value); }}
+              autoComplete="off"
+              placeholder={shortcut ? "使用已保存的密钥" : "sk-..."}
             />
           </div>
         </div>
@@ -174,6 +244,7 @@ export function VerificationPanel({ privacyMode, verification, onAuditUpdated }:
         protocol={protocol === "openai" ? "open-ai" : protocol}
         baseUrl={baseUrl}
         apiKey={apiKey}
+        profile={shortcut?.ref}
         clearApiKey={() => setApiKey("")}
         privacyMode={privacyMode}
         blocked={checking}

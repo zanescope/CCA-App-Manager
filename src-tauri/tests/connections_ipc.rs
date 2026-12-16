@@ -383,6 +383,33 @@ fn desktop_preview_receipts_are_private_client_bound_single_use_and_enforce_lock
     assert_eq!(confirm(&view, &provider).unwrap(), "Provider");
     assert!(confirm(&view, &provider).is_err());
     assert_eq!(profiles().as_array().unwrap().len(), 1);
+    // A saved credential cannot be redirected to another host, even by a
+    // caller bypassing the shortcut UI. Neither verification path may connect.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let other = format!("http://{}/v1", listener.local_addr().unwrap());
+    let id = profiles()[0]["id"].clone();
+    let rejected = invoke(
+        &view,
+        "verify_endpoint_models",
+        json!({
+            "baseUrl": other, "protocol": "openai", "apiKey": "",
+            "profileClient": "codex", "profileId": id
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(rejected["code"], "precondition_failed");
+    let rejected_deep = invoke(&view, "run_model_verification", json!({
+        "selection": { "baseUrl": other, "protocol": "open-ai", "model": "synthetic-model",
+            "checks": ["longContext"], "contextLength": "standard", "samplesPerGroup": 12, "baseline": null },
+        "planId": "invalid", "apiKey": "", "profileClient": "codex", "profileId": id
+    })).unwrap_err();
+    assert_eq!(rejected_deep, rejected);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
     assert_eq!(status(&view)["hasSavedProvider"], true);
     assert!(fs::read_to_string(f.home.join("config.toml"))
         .unwrap()

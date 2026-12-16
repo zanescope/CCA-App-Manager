@@ -440,7 +440,7 @@ export interface IpcCommands {
   restore_claude_localization: { args: { asarPath: string }; result: TxJournal };
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
   reveal_downloaded_artifact: { args: { fileName: string; expectedSha256: string }; result: null };
-  run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string }; result: VerificationEvidence };
+  run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string; profileClient?: ConnectionClient | null; profileId?: string | null }; result: VerificationEvidence };
   save_connection_provider: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionStatus };
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };
@@ -450,5 +450,5 @@ export interface IpcCommands {
   sync_remote_i18n_packs: { args: { manifestUrl: string; expectedManifestSha256?: string | null; mirrorPrefix?: string | null }; result: RemotePackSyncReport };
   upgrade_codex_msix_store: { args: { archivePath?: string | null; expectedSha256?: string | null; catalogVersion?: string | null; storeProductId?: string | null; syncPortableIfPresent?: boolean | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; openStoreOnFallback?: boolean | null }; result: CodexStoreUpgradeResult };
   verify_connection_preview: { args: { client: ConnectionClient; confirmation: string }; result: ModelsCheckReport };
-  verify_endpoint_models: { args: { baseUrl: string; apiKey: string; protocol: string; allowSameOriginRedirects?: boolean | null }; result: ModelsCheckReport };
+  verify_endpoint_models: { args: { baseUrl: string; apiKey: string; protocol: string; allowSameOriginRedirects?: boolean | null; profileClient?: ConnectionClient | null; profileId?: string | null }; result: ModelsCheckReport };
 }

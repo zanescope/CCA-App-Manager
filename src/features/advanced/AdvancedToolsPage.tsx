@@ -119,6 +119,7 @@ export function AdvancedToolsPage({
       {verifyMounted && (
         <div hidden={section !== "verify"} style={{ display: section === "verify" ? "block" : "none" }}>
           <VerificationPanel
+            active={active && section === "verify"}
             privacyMode={privacyMode}
             verification={verification}
             onAuditUpdated={() => {

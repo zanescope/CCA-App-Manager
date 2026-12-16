@@ -60,7 +60,7 @@ const LEGACY: &[(&str, &str)] = &[
     ),
     (
         "verify_endpoint_models",
-        "baseUrl apiKey protocol allowSameOriginRedirects?",
+        "baseUrl apiKey protocol allowSameOriginRedirects? profileClient? profileId?",
     ),
     ("get_audit_logs", "privacyMode?"),
     ("export_audit_logs", "privacyMode"),

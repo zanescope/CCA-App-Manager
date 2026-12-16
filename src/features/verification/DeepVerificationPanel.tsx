@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { formatFailureBanner, parseStatusBanner } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
 import {
-  invokeCommand, type ApiProtocol, type BaselineConclusion, type ContextLength,
+  invokeCommand, type VerificationProfileRef, type ApiProtocol, type BaselineConclusion, type ContextLength,
   type ProbeCheck, type ProbeDetails, type ProbeVerdict,
   type VerificationEstimate, type VerificationEvidence, type VerificationSelection,
 } from "../../shared/ipc";
@@ -94,6 +94,7 @@ type Props = {
   protocol: ApiProtocol;
   baseUrl: string;
   apiKey: string;
+  profile?: VerificationProfileRef;
   clearApiKey: () => void;
   privacyMode: boolean;
   blocked: boolean;
@@ -103,7 +104,7 @@ type Props = {
   embedded?: boolean;
 };
 
-export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, privacyMode, blocked, onBusy, onApplied, suggestedModel, embedded = false }: Props) {
+export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clearApiKey, privacyMode, blocked, onBusy, onApplied, suggestedModel, embedded = false }: Props) {
   const uid = useId();
   const [model, setModel] = useState("");
   const [checks, setChecks] = useState<ProbeCheck[]>([]);
@@ -134,13 +135,14 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
     }
   }, [suggestedModel, privacyMode]);
 
+  const hasKey = Boolean(profile || apiKey.trim());
   const usesBaseline = checks.includes("baseline");
   const selection: VerificationSelection = {
     protocol, baseUrl, model: model.trim(), contextLength, samplesPerGroup,
     checks: checks.filter(check => protocol === "anthropic" || check !== "thinkingSignature"),
     baseline: usesBaseline ? { baseUrl: baselineUrl.trim(), model: baselineModel.trim() } : null,
   };
-  const input = JSON.stringify(selection);
+  const input = JSON.stringify([selection, profile]);
   const estimate = quote?.input === input ? quote.estimate : null;
   const busy = phase !== "idle";
   const activeSecrets = [apiKey.trim(), baselineApiKey.trim()].filter(Boolean);
@@ -172,7 +174,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
   }
 
   async function run() {
-    if (!estimate || inFlight.current || !apiKey.trim() || (usesBaseline && !baselineApiKey.trim())) return;
+    if (!estimate || inFlight.current || !hasKey || (usesBaseline && !baselineApiKey.trim())) return;
     inFlight.current = true;
     setPhase("running");
     onBusy(true);
@@ -181,11 +183,11 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
     setReport(null);
     const key = apiKey;
     const controlKey = usesBaseline ? baselineApiKey : null;
-    clearApiKey();
+    if (!profile) clearApiKey();
     setBaselineApiKey("");
     try {
       const evidence = await invokeCommand("run_model_verification", {
-        selection, apiKey: key, baselineApiKey: controlKey, planId: estimate.planId,
+        selection, apiKey: profile ? "" : key, ...profile, baselineApiKey: controlKey, planId: estimate.planId,
       });
       if (mounted.current) {
         setReport(evidence);
@@ -382,15 +384,15 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, clearApiKey, 
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={blocked || busy || !apiKey.trim() || (usesBaseline && !baselineApiKey.trim())}
+              disabled={blocked || busy || !hasKey || (usesBaseline && !baselineApiKey.trim())}
               onClick={() => void run()}
             >
               确认预算并核验
             </button>
             <button type="button" className="btn btn-sm" onClick={() => setQuote(null)}>取消预算</button>
-            {(!apiKey.trim() || (usesBaseline && !baselineApiKey.trim())) && (
+            {(!hasKey || (usesBaseline && !baselineApiKey.trim())) && (
               <span className="brand-sub">
-                {!apiKey.trim() ? "请先在上方填写 API Key" : "请先填写基线 API Key"}
+                {!hasKey ? "请先在上方填写 API Key" : "请先填写基线 API Key"}
               </span>
             )}
           </div>

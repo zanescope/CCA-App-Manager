@@ -774,3 +774,60 @@ test("notices retain independent errors, prioritize them over warnings, and dism
   await act(async () => h.current.dismissNotice(error.source, error.message));
   expect(h.current.notifications.map((n) => n.source)).toEqual(["quit-guard"]);
 });
+
+test("verification shortcuts bind each client to its own profile, never expose the key, and detach on URL edits", async () => {
+  ipc.listConnectionProfiles.mockImplementation(async client => [{
+    id: "same-id", name: "Gateway", keyHint: "masked-hint",
+    profile: { base_url: "https://" + client + ".example.test", model: client + "-model", wire_protocol: "genai" },
+  }]);
+  ipc.verifyEndpointModels.mockResolvedValue(basicReport);
+  const h = await mount(useWorkbench, false, (w, p) => (
+    <VerificationPanel verification={w.verification} privacyMode={p} />
+  ));
+  const trigger = () => h.element.querySelector('[id$="-shortcut"]');
+  const verify = () => [...h.element.querySelectorAll("button")].find(b => b.textContent.includes("开始核验"));
+  const click = item => act(async () => { item.click(); });
+  for (const [label, client, protocol] of [
+    ["Claude", "claude-desktop", "anthropic"], ["Codex", "codex", "openai"], ["Antigravity", "antigravity", "gemini"],
+  ]) {
+    await click(trigger());
+    await click([...h.element.querySelectorAll('[role="option"]')].find(o => o.textContent.includes(label + " · Gateway")));
+    expect(h.current.verification.protocol).toBe(protocol);
+    expect(h.current.verification.baseUrl).toBe("https://" + client + ".example.test");
+    expect(h.element.querySelector('input[type=password]').value).toBe("");
+    expect(h.element.innerHTML).not.toContain("masked-hint");
+    expect([...h.element.querySelectorAll("input")].some(i => i.value === client + "-model")).toBe(true);
+    expect(verify().disabled).toBe(false);
+  }
+  expect(ipc.verifyEndpointModels).not.toHaveBeenCalled();
+  await click(verify());
+  expect(ipc.verifyEndpointModels).toHaveBeenCalledWith("https://antigravity.example.test", "", "gemini", false,
+    { profileClient: "antigravity", profileId: "same-id" });
+  await h.update(true);
+  expect(h.element.textContent).not.toContain("Gateway");
+  await h.update(false);
+  await act(async () => {
+    const input = h.element.querySelector('input[id$="-base-url"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "https://other.example.test");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(verify().disabled).toBe(true);
+});
+
+test("returning to verification refreshes the list and detaches a removed profile", async () => {
+  ipc.listConnectionProfiles.mockImplementation(async client => client === "codex" ? [{
+    id: "one", name: "Saved", profile: { base_url: "https://saved.example.test", model: "saved-model" },
+  }] : []);
+  const h = await mount(useWorkbench, true, (w, active) => (
+    <VerificationPanel active={active} verification={w.verification} privacyMode={false} />
+  ));
+  const trigger = () => h.element.querySelector('[id$="-shortcut"]');
+  await act(async () => { trigger().click(); });
+  await act(async () => { [...h.element.querySelectorAll('[role="option"]')].find(o => o.textContent.includes("Saved")).click(); });
+  await h.update(false);
+  ipc.listConnectionProfiles.mockResolvedValue([]);
+  await h.update(true);
+  expect(trigger()).toBeNull();
+  expect([...h.element.querySelectorAll("button")].find(b => b.textContent.includes("开始核验")).disabled).toBe(true);
+  expect(ipc.verifyEndpointModels).not.toHaveBeenCalled();
+});

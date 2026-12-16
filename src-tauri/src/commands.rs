@@ -330,14 +330,52 @@ pub fn resolve_blocked_transaction(
         .map_err(Into::into)
 }
 
+// Resolve saved credentials only for the exact client, profile and original URL.
+// A manual key and a saved credential are mutually exclusive.
+fn verification_key(
+    api_key: String,
+    client: Option<ConnectionClient>,
+    profile_id: Option<String>,
+    base_url: &str,
+    state: &AppState,
+    connections: &ConnectionIpcState,
+) -> IpcResult<String> {
+    match (client, profile_id) {
+        (None, None) => Ok(api_key),
+        (Some(client), Some(id)) if api_key.is_empty() => state
+            .coordinator
+            .connection_profile_key(
+                client,
+                &id,
+                base_url,
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+            )
+            .map(|key| key.as_str().to_owned())
+            .map_err(public_error),
+        _ => Err(WorkbenchError::precondition("请重新选择配置或手动填写密钥。").into()),
+    }
+}
+
 #[tauri::command]
 pub async fn verify_endpoint_models(
     base_url: String,
     api_key: String,
     protocol: String,
     allow_same_origin_redirects: Option<bool>,
+    profile_client: Option<ConnectionClient>,
+    profile_id: Option<String>,
+    connections: State<'_, ConnectionIpcState>,
     state: State<'_, AppState>,
 ) -> IpcResult<ModelsCheckReport> {
+    let api_key = verification_key(
+        api_key,
+        profile_client,
+        profile_id,
+        &base_url,
+        &state,
+        &connections,
+    )?;
     workbench::verification::verify_endpoint_models_with_redirects(
         base_url,
         api_key,
@@ -372,8 +410,19 @@ pub async fn run_model_verification(
     api_key: String,
     baseline_api_key: Option<String>,
     plan_id: String,
+    profile_client: Option<ConnectionClient>,
+    profile_id: Option<String>,
+    connections: State<'_, ConnectionIpcState>,
     state: State<'_, AppState>,
 ) -> IpcResult<workbench::VerificationEvidence> {
+    let api_key = verification_key(
+        api_key,
+        profile_client,
+        profile_id,
+        &selection.0.base_url,
+        &state,
+        &connections,
+    )?;
     workbench::verification::run_model_verification(
         selection.0,
         api_key,

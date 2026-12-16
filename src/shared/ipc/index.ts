@@ -385,17 +385,21 @@ export async function resolveCodexLocaleConflict(
   });
 }
 
+export type VerificationProfileRef = { profileClient: ConnectionClient; profileId: string };
+
 export async function verifyEndpointModels(
   baseUrl: string,
   apiKey: string,
   protocol: "openai" | "anthropic" | "gemini",
   allowSameOriginRedirects = false,
+  profile?: VerificationProfileRef,
 ): Promise<ModelsCheckReport> {
   return invokeCommand("verify_endpoint_models", {
     baseUrl,
     apiKey,
     protocol,
     allowSameOriginRedirects,
+    ...profile,
   });
 }
 

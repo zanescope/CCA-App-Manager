@@ -134,3 +134,15 @@ test("a baseline report states the statistical conclusion and masks both request
   expect(host.textContent).not.toContain(baselineUrl);
   expect(host.textContent).not.toContain(props.baseUrl);
 });
+
+test("saved profiles are only referenced after approving the deep verification budget", async () => {
+  props.apiKey = "";
+  props.profile = { profileClient: "codex", profileId: "saved-one" };
+  await render();
+  await change(host.querySelector("input"), "mock-model");
+  await toggle("三层长上下文");
+  await click("查看请求预算");
+  expect(invoke.mock.calls[0][1]).not.toHaveProperty("profileId");
+  await click("确认预算并核验");
+  expect(invoke.mock.calls[1][1]).toMatchObject({ ...props.profile, apiKey: "", planId: "budget-test" });
+});

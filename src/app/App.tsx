@@ -650,6 +650,7 @@ function Workbench() {
                     style={{ display: sidebarTab === "verify" ? "block" : "none" }}
                   >
                     <VerificationPanel
+                      active={sidebarTab === "verify"}
                       privacyMode={privacyMode}
                       verification={verification}
                       onAuditUpdated={() => {

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { formatFailureBanner } from "../../shared/errorCopy";
-import { ModelsCheckReport, verifyEndpointModels } from "../../shared/ipc";
+import { ModelsCheckReport, verifyEndpointModels, type VerificationProfileRef } from "../../shared/ipc";
 import { scrubReportEchoedSecret } from "../../shared/privacy";
 
 interface VerificationDependencies {
@@ -115,7 +115,19 @@ export function useVerification({
     setApiKeyRaw(next);
   }
 
-  async function handleVerifyModels() {
+  function fillEndpoint(next: VerificationProtocol, url: string) {
+    tracker.requestSeq += 1;
+    tracker.activeKeyDigest = null;
+    clearOwnedVerifyError();
+    setVerifyReport(null);
+    setChecking(false);
+    setAllowSameOriginRedirects(false);
+    setProtocolRaw(next);
+    setBaseUrlRaw(url);
+    setApiKeyRaw("");
+  }
+
+  async function handleVerifyModels(profile?: VerificationProfileRef) {
     const reqSeq = ++tracker.requestSeq;
     const requestKey = apiKey;
     const requestUrl = baseUrl;
@@ -125,7 +137,9 @@ export function useVerification({
     setChecking(true);
     setVerifyReport(null);
     try {
-      const rep = await verifyEndpointModels(requestUrl, requestKey, requestProtocol, allowSameOriginRedirects);
+      const rep = profile
+        ? await verifyEndpointModels(requestUrl, "", requestProtocol, allowSameOriginRedirects, profile)
+        : await verifyEndpointModels(requestUrl, requestKey, requestProtocol, allowSameOriginRedirects);
       if (reqSeq === tracker.requestSeq) {
         clearOwnedVerifyError();
         setVerifyReport(scrubReportEchoedSecret(rep, requestKey));
@@ -162,6 +176,7 @@ export function useVerification({
     checking,
     verifyReport,
     handleVerifyModels,
+    fillEndpoint,
     allowSameOriginRedirects,
     setAllowSameOriginRedirects,
   };

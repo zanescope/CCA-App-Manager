@@ -1538,6 +1538,11 @@ html.dark .modal-backdrop,
   gap: 8px 12px;
 }
 
+.verify-section-head .verify-shortcut {
+  width: min(230px, 100%);
+  min-width: 0;
+}
+
 .verify-head-controls {
   display: inline-flex;
   align-items: center;
