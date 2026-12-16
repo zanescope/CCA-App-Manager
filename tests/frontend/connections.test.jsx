@@ -117,9 +117,9 @@ test("custom save clears the password before the reply, verifies the key, and sa
   ipc.stageConnectionProvider.mockReturnValue(stageDeferred.promise);
   ipc.verifyConnectionPreview.mockReturnValue(verifyDeferred.promise);
   await render();
-  // On official slot with no saved provider, 切换配置 is shown disabled and 切换官方订阅 is omitted.
+  // On official slot with no saved provider, 切换配置 is shown disabled and 无损还原 is omitted.
   expect(byId("connection-mode")).toBeNull();
-  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("无损还原")).toBeUndefined();
   expect(button("切换配置")?.disabled).toBe(true);
   await customForm();
   expect(byId("connection-api-key").type).toBe("password");
@@ -217,9 +217,9 @@ test("locked release locks host, hides saved-config list and single-line selecto
   }));
   await click("返回修改");
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(staged.confirmation);
-  // On Provider slot, 切换官方订阅 lives on the status bar rather than as a fake dropdown mode.
+  // On Provider slot, 无损还原 lives on the status bar rather than as a fake dropdown mode.
   expect(button("切换配置")).toBeUndefined();
-  await click("切换官方订阅");
+  await click("无损还原");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-code",{kind:"official"});
 });
 
@@ -348,12 +348,12 @@ test("empty locked release and a failed policy read both permit official with an
   await render();
   expect(container.textContent).toContain("外部配置未识别");
   expect(byId("connection-mode")).toBeNull();
-  expect(button("切换官方订阅").disabled).toBe(false);
+  expect(button("无损还原").disabled).toBe(false);
   expect(container.innerHTML).not.toContain(fakeKey);
   await click("重新读取线路");
-  expect(button("切换官方订阅").disabled).toBe(false);
+  expect(button("无损还原").disabled).toBe(false);
   await select("connection-client","claude-desktop");
-  await click("切换官方订阅");
+  await click("无损还原");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-desktop",{kind:"official"});
 });
 
@@ -371,8 +371,8 @@ test("restarts discover a pending switch, retain a safe actionable recovery erro
   expect(ipc.recoverConnectionSwitch.mock.calls).toEqual([["codex"],["codex"]]);
   expect(applied).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("恢复完成");
-  expect(container.textContent).toContain("官方账号");
-  expect(button("切换官方订阅")).toBeUndefined();
+  expect(container.textContent).toContain("原有配置");
+  expect(button("无损还原")).toBeUndefined();
   expect(button("切换配置")?.disabled).toBe(false);
   expect(container.querySelector('[role="alert"]')).toBeNull();
 });
@@ -381,9 +381,9 @@ test("switching clients or editing a route disposes stale native previews even w
   const old = Promise.withResolvers();
   ipc.stageConnectionProvider.mockReturnValueOnce(old.promise);
   await render();
-  // On official slot with no saved provider, 切换配置 is shown disabled and 切换官方订阅 is omitted.
+  // On official slot with no saved provider, 切换配置 is shown disabled and 无损还原 is omitted.
   expect(byId("connection-mode")).toBeNull();
-  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("无损还原")).toBeUndefined();
   expect(button("切换配置")?.disabled).toBe(true);
   await customForm();
   await click("保存配置");
@@ -414,7 +414,7 @@ test("an abandoned tab discards its outstanding preview and ignores a stale asyn
   await act(async () => stale.resolve(pending));
   expect(container.textContent).toContain("网关配置");
   expect(button("恢复未完成的切换")).toBeUndefined();
-  await click("切换官方订阅");
+  await click("无损还原");
   await act(async () => root.render(null));
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
 });
@@ -423,9 +423,9 @@ test("failed stage and expired save confirmation never expose raw transport deta
   ipc.stageConnectionProvider.mockRejectedValueOnce(new Error(fakeKey)).mockResolvedValue(staged);
   ipc.saveConnectionProvider.mockRejectedValue(JSON.stringify({code:"precondition_failed",message:fakeKey}));
   await render();
-  // On official slot with no saved provider, 切换配置 is shown disabled and 切换官方订阅 is omitted.
+  // On official slot with no saved provider, 切换配置 is shown disabled and 无损还原 is omitted.
   expect(byId("connection-mode")).toBeNull();
-  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("无损还原")).toBeUndefined();
   expect(button("切换配置")?.disabled).toBe(true);
   await customForm();
   await click("保存配置");
@@ -449,7 +449,7 @@ test("a write finishing after navigation refreshes the remounted view and publis
   await click("保存配置");
   await act(async () => root.render(null));
   await render();
-  expect(container.textContent).toContain("官方账号");
+  expect(container.textContent).toContain("原有配置");
   expect(button("切换配置")?.disabled).toBe(true);
   ipc.getConnectionStatus.mockResolvedValue(officialSaved);
   await act(async () => committed.resolve(officialSaved));
@@ -517,21 +517,21 @@ test("an authorized return from a pending locked switch previews official regard
   await render();
   ipc.getConnectionStatus.mockResolvedValue({...pending,canReturnOfficial:true});
   await act(async () => window.dispatchEvent(new Event("focus")));
-  expect(button("预览切回官方")).toBeTruthy();
+  expect(button("预览还原配置")).toBeTruthy();
   ipc.previewConnectionSwitch.mockResolvedValue({...preview, from:"Provider",to:"Official",providerHost:null});
-  await click("预览切回官方");
+  await click("预览还原配置");
   expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("codex",{kind:"official"});
   expect(ipc.recoverConnectionSwitch).not.toHaveBeenCalled();
-  expect(container.textContent).toContain("第三方 API → 官方订阅");
+  expect(container.textContent).toContain("网关配置 → 原有配置");
   await click("取消预览");
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
-  await click("预览切回官方");
+  await click("预览还原配置");
   ipc.confirmConnectionSwitch.mockResolvedValue("Official");
   ipc.getConnectionStatus.mockResolvedValue({...official,hasSavedProvider:true});
-  await click("确认切换");
+  await click("确认还原");
   expect(ipc.confirmConnectionSwitch).toHaveBeenCalledWith("codex",preview.confirmation);
-  expect(button("预览切回官方")).toBeUndefined();
-  expect(container.textContent).toContain("已切换至官方订阅");
+  expect(button("预览还原配置")).toBeUndefined();
+  expect(container.textContent).toContain("已还原连接配置");
 });
 
 test("Antigravity client supports OpenAI and GenAI wire protocols without Claude role fields", async () => {
@@ -659,10 +659,10 @@ test("Claude Desktop companion sync verifies, cancels via dialog on failure, sav
   expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("claude-desktop", expect.any(Object));
 });
 
-test("status bar route toggle adapts between 切换配置, 应用新配置, and 切换官方订阅 based on active slot", async () => {
+test("status bar route toggle adapts between 切换配置, 应用新配置, and 无损还原 based on active slot", async () => {
   ipc.getConnectionStatus.mockResolvedValue(officialSaved);
   await render();
-  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("无损还原")).toBeUndefined();
   expect(button("切换配置")?.disabled).toBe(false);
 
   // Clicking 切换配置 with a saved route and empty form previews the saved provider route.
@@ -680,10 +680,10 @@ test("status bar route toggle adapts between 切换配置, 应用新配置, and 
   );
   expect(ipc.confirmConnectionSwitch).toHaveBeenLastCalledWith("codex", preview.confirmation);
 
-  // Once switched to Provider slot, the toggle flips to 切换官方订阅.
+  // Once switched to Provider slot, the toggle flips to 无损还原.
   expect(button("切换配置")).toBeUndefined();
   expect(button("应用新配置")).toBeUndefined();
-  expect(button("切换官方订阅")?.disabled).toBe(false);
+  expect(button("无损还原")?.disabled).toBe(false);
 
   // Saving a new provider config while already on Provider stages it and surfaces 应用新配置.
   ipc.saveConnectionProvider.mockResolvedValueOnce(providerStaged);
@@ -695,7 +695,7 @@ test("status bar route toggle adapts between 切换配置, 应用新配置, and 
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", { kind: "savedProvider" });
   await click("取消预览");
 
-  await click("切换官方订阅");
+  await click("无损还原");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", { kind: "official" });
 });
 
@@ -968,9 +968,9 @@ test("gateway indicator follows the live desktop route, independent of the edite
   await panel(false);
   ipc.getConnectionStatus.mockResolvedValue(officialSaved);
   await act(async () => { window.dispatchEvent(new Event("focus")); });
-  expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("官方账号");
+  expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("原有配置");
   expect(container.querySelector(".connection-applied")).toBeNull();
-  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("无损还原")).toBeUndefined();
   expect(button("切换配置")).toBeTruthy();
   expect(byId("connection-profile-name").value).toBe("Other profile");
 });
@@ -991,21 +991,21 @@ test.each(["closed","running","restarted","history"])("Claude official return ha
   await act(async () => root.render(<FlavorProvider><BusyProvider>
     <ConnectionsPage lockedClient="claude-desktop" privacyMode={false} />
   </BusyProvider></FlavorProvider>));
-  await click("切换官方订阅");
+  await click("无损还原");
   if (scenario === "running") {
     await click("取消");
     expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
-    await click("切换官方订阅");
+    await click("无损还原");
   }
   if (scenario === "running" || scenario === "restarted") await click("关闭并继续");
   if (scenario === "history") {
     expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
-    await click("确认切换");
+    await click("确认还原");
   }
   expect(ipc.confirmConnectionSwitch).toHaveBeenLastCalledWith("claude-desktop",scenario === "restarted" ? "new-ticket" : plan.confirmation);
   expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(scenario === "restarted" ? 2 : 1);
-  expect(button("确认切换")).toBeUndefined();
-  expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("官方账号");
+  expect(button("确认还原")).toBeUndefined();
+  expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("原有配置");
 });
 
 test("balance is an explicit query for the active saved profile and clears on blur or privacy", async () => {

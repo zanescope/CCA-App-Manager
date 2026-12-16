@@ -531,21 +531,21 @@ test("revoking official return during recovery also clears a preview opened in t
   ipc.previewConnectionSwitch.mockResolvedValue(officialReturnDiff);
   await render();
   await click("Codex");
-  await click("预览切回官方");
+  await click("预览还原配置");
   expect(diff()).toBeTruthy();
 
   ipc.getConnectionStatus.mockResolvedValue(blockedReturn);
   await click("刷新状态");
   expect(diff()).toBeNull();
-  expect(button("确认切换")).toBeUndefined();
-  expect(button("预览切回官方")).toBeUndefined();
+  expect(button("确认还原")).toBeUndefined();
+  expect(button("预览还原配置")).toBeUndefined();
   expect(button("恢复未完成的切换")).toBeTruthy();
   expect(ipc.discardConnectionPreview.mock.calls).toEqual([[officialReturnDiff.confirmation]]);
   ipc.getConnectionStatus.mockResolvedValue(returnable);
   await click("刷新状态");
   expect(diff()).toBeNull();
   ipc.previewConnectionSwitch.mockResolvedValue({ ...officialReturnDiff, confirmation: "manual-retry" });
-  await click("预览切回官方");
+  await click("预览还原配置");
   expect(diff()).toBeTruthy();
   expect(ipc.previewConnectionSwitch.mock.calls).toEqual([["codex", { kind: "official" }], ["codex", { kind: "official" }]]);
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();

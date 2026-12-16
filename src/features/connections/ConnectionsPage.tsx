@@ -1192,9 +1192,11 @@ function ConnectionPanel({
                 }
               : {
                   text:
-                    kind === "recover"
-                      ? `恢复完成，当前槽位为${slotNames[slot]}。`
-                      : `${verifiedPrefix}已切换至${slotNames[slot]}${pluginSuffix}。`,
+                    slot === "Official" && !pendingImport
+                      ? (kind === "recover" ? "恢复完成，当前使用原有配置。" : "已还原连接配置。")
+                      : kind === "recover"
+                        ? `恢复完成，当前槽位为${slotNames[slot]}。`
+                        : `${verifiedPrefix}已切换至${slotNames[slot]}${pluginSuffix}。`,
                 };
         if (pendingImport) finishImport(result);
         else emitNotice(result);
@@ -1302,7 +1304,7 @@ function ConnectionPanel({
     : statusError
       ? "状态读取失败"
       : status?.slot === "Official"
-        ? "官方账号"
+        ? "原有配置"
         : status?.slot === "Provider"
           ? "网关配置"
           : status
@@ -1319,7 +1321,7 @@ function ConnectionPanel({
     : null;
   const statusTitle =
     status?.slot === "Official" && !pending && !statusError
-      ? "当前使用官方账号登录；如需接入第三方 API，请在下方配置并预览变更"
+      ? "当前使用客户端原有配置，登录状态以客户端为准"
       : undefined;
 
   const bodyContent = (
@@ -1368,7 +1370,7 @@ function ConnectionPanel({
               </BusyButton>
               {status?.canReturnOfficial && (
                 <BusyButton busyKey={busyKey} className="btn" disabled={mutating} onAction={() => guardSwitch(() => requestPreview("official"))}>
-                  预览切回官方
+                  预览还原配置
                 </BusyButton>
               )}
             </div>
@@ -1446,6 +1448,7 @@ function ConnectionPanel({
           <ConnectionPreviewDetails
             clientName={clientNames[client]}
             preview={preview.primary}
+            useOriginalConfigLabel={!pendingImport}
             privacyMode={privacyMode}
             hideExitTip={Boolean(preview.synced)}
           />
@@ -1466,7 +1469,7 @@ function ConnectionPanel({
           )}
           <div className="card-actions">
             <BusyButton busyKey={busyKey} className="btn btn-primary step-cta-btn" onAction={() => guardSwitch(() => apply("confirm"))}>
-              确认切换
+              {!pendingImport && preview.primary.to === "Official" ? "确认还原" : "确认切换"}
             </BusyButton>
             <button type="button" className="btn step-inline-btn" onClick={() => (pendingImport ? finishImport() : edit(true))}>
               取消预览
@@ -1647,10 +1650,10 @@ function ConnectionPanel({
                 busyKey={busyKey}
                 className="btn step-inline-btn"
                 disabled={mutating || phase !== null}
-                title="切换回官方订阅账号登录"
+                title="撤销工作台对连接配置的修改，保留已保存的网关配置"
                 onAction={() => guardSwitch(returnToOfficial)}
               >
-                切换官方订阅
+                无损还原
               </BusyButton>
             )}
             {showSwitchToGateway && (

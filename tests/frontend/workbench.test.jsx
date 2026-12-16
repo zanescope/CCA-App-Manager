@@ -668,7 +668,7 @@ test("App renders floating monochrome dock without sidebar in default light mode
     expect(container.querySelector("#connection-mode")).toBeNull();
     expect(container.querySelector("#connection-url")).toBeTruthy();
     expect(container.querySelector("#connection-api-key")).toBeTruthy();
-    expect([...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "切换官方订阅")).toBeUndefined();
+    expect([...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "无损还原")).toBeUndefined();
     expect([...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "切换配置")?.disabled).toBe(true);
 
     // Switching to Antigravity shows native ~/.gemini/config/config.json gateway form with protocol selector
