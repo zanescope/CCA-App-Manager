@@ -433,3 +433,42 @@ test("Claude portal preserves Windows hamburger and tray popup identity across r
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test("Code sync skips incomplete and mismatched destination indexes", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cca-sync-"));
+  t.after(() => fs.rmSync(tmp, {recursive:true, force:true}));
+  const sourceRoot = path.join(tmp,"source");
+  const targetRoot = path.join(tmp,"target");
+  function index(root) {
+    const dir = path.join(root, "claude-code-sessions", "28d92e8d-e9e5-4b3c-8308-60d4b2c7543e", "00000000-0000-4000-8000-000000000001");
+    fs.mkdirSync(dir,{recursive:true});
+    return path.join(dir,"local_11223344.json");
+  }
+  const source = index(sourceRoot);
+  const target = index(targetRoot);
+  fs.writeFileSync(source, JSON.stringify({sessionId:"local_11223344",lastActivityAt:4102444800000}));
+  for (const raw of ['{"sessionId":', '{"sessionId":"other","lastActivityAt":1}']) {
+    fs.writeFileSync(target,raw);
+    assert.equal(portal.syncClaudeCodeSessions({sourceRoot,targetRoot,claudeHome:tmp}).synced,0);
+    assert.equal(fs.readFileSync(target,"utf8"),raw);
+  }
+  fs.writeFileSync(target,JSON.stringify({sessionId:"local_11223344",lastActivityAt:1}));
+  assert.equal(portal.syncClaudeCodeSessions({sourceRoot,targetRoot,claudeHome:tmp}).synced,1);
+});
+
+test("Code signature cleanup preserves a turn appended during staging", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cca-append-"));
+  t.after(() => fs.rmSync(home, {recursive:true, force:true}));
+  fs.mkdirSync(path.join(home,"projects"));
+  const file = path.join(home,"projects","session.jsonl");
+  const original = JSON.stringify({message:{content:[{type:"thinking",signature:"demo"}]}})+"\n";
+  const extra = JSON.stringify({message:{content:[{type:"text",text:"latest"}]}})+"\n";
+  fs.writeFileSync(file,original);
+  const write = fs.writeFileSync;
+  t.mock.method(fs,"writeFileSync",(name, ...args) => {
+    write(name,...args);
+    if (String(name).startsWith(file+".cca-tmp-")) write(file,extra,{flag:"a"});
+  });
+  assert.equal(portal.sanitizeClaudeCodeThinkingSignatures(home),0);
+  assert.equal(fs.readFileSync(file,"utf8"),original+extra);
+});

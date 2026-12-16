@@ -260,7 +260,9 @@ function sanitizeClaudeCodeJsonlFile(filePath) {
     if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > 64 * 1024 * 1024) {
       return false;
     }
-    const raw = fs.readFileSync(filePath, "utf8");
+    const bytes = fs.readFileSync(filePath);
+    const raw = bytes.toString("utf8");
+    if (!Buffer.from(raw, "utf8").equals(bytes)) return false;
     if (!raw.includes('"thinking"') && !raw.includes('"redacted_thinking"')) {
       return false;
     }
@@ -322,6 +324,10 @@ function sanitizeClaudeCodeJsonlFile(filePath) {
     const nextText = outLines.join("\n") + (hadTrailingNewline ? "\n" : "");
     try {
       fs.writeFileSync(tmpPath, nextText, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      if (!fs.readFileSync(filePath).equals(bytes)) {
+        fs.unlinkSync(tmpPath);
+        return false;
+      }
       fs.renameSync(tmpPath, filePath);
       return true;
     } catch {
@@ -393,7 +399,7 @@ function syncClaudeCodeSessions({ sourceRoot, targetRoot, claudeHome }) {
           continue;
         }
         const srcObj = readJsonObjectSafe(srcPath);
-        if (!srcObj || typeof srcObj.sessionId !== "string") continue;
+        if (typeof srcObj.sessionId !== "string" || !srcObj.sessionId.trim()) continue;
         if (typeof srcObj.cliSessionId === "string" && srcObj.cliSessionId.trim()) {
           touchedCliIds.add(srcObj.cliSessionId.trim());
         }
@@ -401,8 +407,11 @@ function syncClaudeCodeSessions({ sourceRoot, targetRoot, claudeHome }) {
         if (fs.existsSync(dstPath)) {
           try {
             const dstStat = fs.lstatSync(dstPath);
-            if (dstStat.isSymbolicLink() || !dstStat.isFile()) continue;
-            const dstObj = readJsonObjectSafe(dstPath);
+            if (dstStat.isSymbolicLink() || !dstStat.isFile() || dstStat.size > MAX_CODE_SESSION_BYTES) continue;
+            // A partially written index is not an empty session. Only merge
+            // revisions of the same session, even when filenames coincide.
+            const dstObj = readJsonObjectStrictForMutation(dstPath);
+            if (dstObj.sessionId !== srcObj.sessionId) continue;
             const srcAt = Number(srcObj.lastActivityAt) || srcStat.mtimeMs;
             const dstAt = Number(dstObj.lastActivityAt) || dstStat.mtimeMs;
             if (dstAt >= srcAt) shouldCopy = false;

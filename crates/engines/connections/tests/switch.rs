@@ -2265,3 +2265,121 @@ fn desktop_plugin_switches_override_the_recorded_slot_and_preserve_the_applied_i
     select_on(&e, &f.home, client, official());
     assert_eq!(json_file(&cfg)["deploymentMode"], "1p");
 }
+
+// Exercise both production writers on the same disposable desktop files.
+// Only the Electron restart and the desktop's opaque token are simulated.
+#[test]
+#[ignore = "requires Node.js to run the Claude desktop portal"]
+fn desktop_plugin_and_workbench_share_routes_and_code_history() {
+    use connections::claude_history::sync_claude_desktop_code_sessions;
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let e = f.engine();
+    let client = Client::ClaudeDesktop;
+    let official_home = tmp.path().join("Claude");
+    let cli = tmp.path().join(".claude");
+    let default_id = "f1c72f57-931e-4f2c-9633-9684ff69ce40";
+    let cfg = fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"deploymentMode":"1p","preferences":{"theme":"dark"}}"#,
+    );
+    let meta = fixture_file(
+        &f.home,
+        "configLibrary/_meta.json",
+        json!({"appliedId":default_id,"entries":[{"id":default_id,"name":"Default"}]})
+            .to_string()
+            .as_bytes(),
+    );
+    fixture_file(&f.home, &format!("configLibrary/{default_id}.json"), b"{}");
+    let session = "local_11111111-1111-4111-8111-111111111111";
+    let session_file = |home: &Path, account: &str| {
+        let bucket = home
+            .join("claude-code-sessions")
+            .join(account)
+            .join("00000000-0000-4000-8000-000000000001");
+        fs::create_dir_all(&bucket).unwrap();
+        fs::write(bucket.join("scheduled-tasks.json"), b"{}").unwrap();
+        bucket.join(format!("{session}.json"))
+    };
+    let one = session_file(&official_home, "28d92e8d-e9e5-4b3c-8308-60d4b2c7543e");
+    let three = session_file(&f.home, "67cbadd3-b302-439c-b48a-82a8e099993e");
+    let update = |path: &Path, time: u64| {
+        fs::write(path,json!({"sessionId":session,"cliSessionId":"20715f21-3072-4a2f-a568-d0b68beccfda","lastActivityAt":time}).to_string()).unwrap();
+    };
+    let portal = |mode: &str| {
+        let js =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/claude/src/portal/main.cjs");
+        let status=std::process::Command::new("node").arg("-e").arg(r#"
+            const [file,rootDir,firstPartyRootDir,claudeHome,targetMode]=process.argv.slice(1);
+            const portal=require(file);
+            const result=portal.switchClaudeModeAndRelaunch({targetMode,rootDir,firstPartyRootDir,claudeHome,skipRelaunch:true});
+            require('node:assert/strict').equal(portal.readCurrentClaudeMode(rootDir),targetMode);
+            require('node:assert/strict').equal(result.codeSync.synced,1);
+        "#).arg(js).arg(&f.home).arg(&official_home).arg(&cli).arg(mode).status().unwrap();
+        assert!(status.success());
+    };
+    e.save_provider(&f.home, client, &profile(), KEY).unwrap();
+    // A newer source must not replace an unreadable index or a different
+    // session with the same filename, in either direction.
+    let mut protected = Vec::new();
+    for (i, original) in [
+        r#"{"sessionId":"partial""#,
+        r#"{"sessionId":"other","lastActivityAt":1}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (j, (src, dst)) in [(&one, &three), (&three, &one)].iter().enumerate() {
+            let name = format!("local_99999999-1111-4111-8111-1111111111{i}{j}.json");
+            let path = dst.with_file_name(&name);
+            fs::write(&path, original).unwrap();
+            fs::write(src.with_file_name(&name),json!({"sessionId":name.trim_end_matches(".json"),"lastActivityAt":4102444800000u64}).to_string()).unwrap();
+            protected.push((path, *original));
+        }
+    }
+    update(&one, 1000);
+    portal("3p");
+    assert_eq!(json_file(&three)["lastActivityAt"], 1000);
+    let gateway = f.home.join(DESKTOP_GATEWAY);
+    let mut data = json_file(&gateway);
+    data["inferenceGatewayApiKey"] = "opaque-desktop-fixture".into();
+    let bytes = serde_json::to_vec(&data).unwrap();
+    fs::write(&gateway, &bytes).unwrap();
+    assert_eq!(
+        e.status(&f.home, client).unwrap().slot,
+        Some(Slot::Provider)
+    );
+    update(&three, 2000);
+    select_on(&e, &f.home, client, official());
+    sync_claude_desktop_code_sessions(&official_home, &f.home, &cli, false, "tx-fixture-return")
+        .unwrap();
+    assert_eq!(json_file(&one)["lastActivityAt"], 2000);
+    assert_eq!(json_file(&cfg)["deploymentMode"], "1p");
+    assert_eq!(json_file(&meta)["appliedId"], default_id);
+    assert_file(&gateway, &bytes);
+    update(&one, 3000);
+    select_on(&e, &f.home, client, Selection::SavedProvider);
+    sync_claude_desktop_code_sessions(&official_home, &f.home, &cli, true, "tx-fixture-provider")
+        .unwrap();
+    assert_eq!(json_file(&three)["lastActivityAt"], 3000);
+    update(&three, 4000);
+    portal("1p");
+    assert_eq!(json_file(&one)["lastActivityAt"], 4000);
+    for (path, original) in protected {
+        assert_file(&path, original.as_bytes());
+    }
+    assert_eq!(json_file(&meta)["appliedId"], default_id);
+    assert_eq!(json_file(&cfg)["preferences"]["theme"], "dark");
+    assert_eq!(
+        e.status(&f.home, client).unwrap().slot,
+        Some(Slot::Official)
+    );
+    assert_eq!(
+        e.preview(&f.home, client, Selection::SavedProvider)
+            .unwrap()
+            .from,
+        Slot::Official
+    );
+}

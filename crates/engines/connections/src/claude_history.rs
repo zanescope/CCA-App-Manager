@@ -152,6 +152,11 @@ pub fn sanitize_claude_code_jsonl_file(path: &Path, tx: &str) -> io::Result<bool
     let tmp = tx_engine::tx_scoped_sibling_path(path, tx, "thinking.tmp");
     let _ = fs::remove_file(&tmp);
     tx_engine::write_synced_bytes(&tmp, next_text.as_bytes()).map_err(io::Error::other)?;
+    // A session can receive an append while the transformed file is staged.
+    if is_link(path) || !fs::read(path).is_ok_and(|bytes| bytes == raw.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Ok(false);
+    }
     #[cfg(unix)]
     {
         fs::rename(&tmp, path)?;
@@ -285,6 +290,9 @@ fn read_session_activity(path: &Path) -> Option<(String, Option<String>, u64)> {
     }
     let val: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     let session_id = val.get("sessionId")?.as_str()?.to_owned();
+    if session_id.trim().is_empty() {
+        return None;
+    }
     let cli_id = val
         .get("cliSessionId")
         .and_then(Value::as_str)
@@ -342,7 +350,7 @@ pub fn sync_claude_desktop_code_sessions(
                     if dst_dir.join(format!("deleted_{uuid}")).exists() {
                         continue;
                     }
-                    let Some((_, cli_id, src_at)) = read_session_activity(&src_path) else {
+                    let Some((src_id, cli_id, src_at)) = read_session_activity(&src_path) else {
                         continue;
                     };
                     if let Some(id) = cli_id {
@@ -354,7 +362,7 @@ pub fn sync_claude_desktop_code_sessions(
                     }
                     let should_copy = if dst_path.exists() {
                         match read_session_activity(&dst_path) {
-                            Some((_, _, dst_at)) => src_at > dst_at,
+                            Some((dst_id, _, dst_at)) => dst_id == src_id && src_at > dst_at,
                             None => false,
                         }
                     } else {
