@@ -79,7 +79,7 @@
         currency: balance.currency,
         maximumFractionDigits: balance.currency === "USD" ? 4 : 2,
       }).format(balance.amount);
-      return scopeLabels[balance.scope] + " · " + value;
+      return value;
     }
     if (Number.isFinite(info.balanceCny)) {
       return new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" }).format(info.balanceCny);
@@ -140,8 +140,9 @@
     }
 
     const showBalance = balanceEnabled && isProvider;
+    const scope = accountInfo?.balance?.scope;
     const balText = balanceDisplay
-      ? balanceDisplay
+      ? (scope && Object.hasOwn(scopeLabels, scope) ? scopeLabels[scope] + " · " : "") + balanceDisplay
       : (balanceHidden ? "账户余额：****" : "账户余额：暂未读取");
 
     const confirmPending = Boolean(pendingTicket);
@@ -235,6 +236,7 @@
       keyStatus,
       showBalance,
       balanceText: balText,
+      remainingText: !scope || scope === "accountAvailable" ? balanceDisplay : "",
       amountMasked: !balanceDisplay,
       canToggleMask: false,
       actions: visibleWebActions(),

@@ -226,6 +226,9 @@ test('Codex unified popover refreshes on trusted entry and clears balance on blu
   const toggle = shadow.querySelector('[data-cca-codex-toggle="1"]');
   const panel = shadow.querySelector('.panel');
   const balance = shadow.querySelector('.balance-row');
+  const label = toggle.querySelector('.brand-label');
+  assert.match(label.textContent, /56\.79/);
+  assert.ok(toggle.title.includes('剩余额度'));
   assert.ok(balance.textContent.includes('56.79'));
   assert.equal(panel.classList.contains('open'), false);
   const click = new window.MouseEvent('click', { bubbles: true });
@@ -238,6 +241,8 @@ test('Codex unified popover refreshes on trusted entry and clears balance on blu
   assert.equal(shadow.querySelectorAll('.panel').length, 1);
   window.dispatchEvent(new window.Event('blur'));
   assert.equal(balance.textContent.includes('56.79'), false);
+  assert.equal(label.textContent, 'Fixture');
+  assert.doesNotMatch(toggle.title + toggle.getAttribute('aria-label'), /56\.79/);
   window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }));
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
   assert.equal(panel.classList.contains('open'), false);

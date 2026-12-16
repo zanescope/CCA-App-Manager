@@ -1010,7 +1010,10 @@ function createCcaUnifiedPortalWidget(adapter) {
         panelGlyph.textContent = brand.slice(0, 1).toUpperCase();
       }
 
-      triggerLabel.textContent = brand;
+      // Reuse the existing trigger. Never promote a placeholder or masked value.
+      const remaining = slot === "provider" && gatewayState === "active" &&
+        state.showBalance && state.amountMasked === false && state.remainingText;
+      triggerLabel.textContent = remaining || brand;
       panelBrandText.textContent = brand;
       slotBadge.textContent = badgeText;
       slotBadge.setAttribute("data-slot", slot);
@@ -1023,7 +1026,9 @@ function createCcaUnifiedPortalWidget(adapter) {
       toggleBtn.setAttribute(`data-${attrPrefix}-slot`, slot);
       toggleBtn.setAttribute(`data-${attrPrefix}-state`, gatewayState);
       toggleBtn.title = `${brand} · ${badgeText}（${routeDisplay}）`;
-      toggleBtn.setAttribute("aria-label", `${brand}（${badgeText}）`);
+      const amountHint = remaining ? " · 剩余额度 " + remaining : "";
+      toggleBtn.title += amountHint;
+      toggleBtn.setAttribute("aria-label", brand + "（" + badgeText + "）" + amountHint);
 
       if (state.showBalance) {
         balanceText.textContent = state.balanceText || "账户余额：****";
@@ -1035,6 +1040,7 @@ function createCcaUnifiedPortalWidget(adapter) {
         }
         balanceRow.style.display = "";
       } else {
+        balanceText.textContent = "";
         balanceRow.style.display = "none";
       }
 

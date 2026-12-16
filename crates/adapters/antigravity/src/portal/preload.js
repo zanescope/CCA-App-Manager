@@ -164,6 +164,7 @@
       keyStatus: snap.keyStatus || '',
       showBalance: Boolean(snap.hasBalanceEndpoint),
       balanceText: `账户余额：${amtLabel}`,
+      remainingText: snap.amountDisplay,
       amountMasked: snap.amountMasked !== false,
       canToggleMask: true,
       actions: list,

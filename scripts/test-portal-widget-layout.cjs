@@ -429,8 +429,9 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
               brandName: "Fixture",
               activeSlot: slot,
               hasProviderConfig: configured,
-              hasBalanceEndpoint: false,
-              amountMasked: true,
+              hasBalanceEndpoint: true,
+              amountMasked: !arg.includeAmount,
+              amountDisplay: arg.includeAmount ? "¥0.00" : null,
               allowRouteSwitch: true,
               actions: [],
             };
@@ -477,6 +478,14 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
     trustedClick(win, confirmBtn);
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(switchCalls, ["provider"]);
+    const label = shadow.querySelector(".brand-label");
+    const reveal = shadow.querySelector(".balance-row button");
+    assert.equal(label.textContent, "Fixture");
+    trustedClick(win, reveal);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(label.textContent, "¥0.00");
+    trustedClick(win, reveal);
+    assert.equal(label.textContent, "Fixture");
     assert.match(noteLine.textContent, /^已切换至 Fixture 网关：原对话可直接发下一轮/);
     assert.equal(badge.textContent, "使用中");
     assert.equal(badge.getAttribute("data-state"), "active");
