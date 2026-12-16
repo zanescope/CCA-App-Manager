@@ -610,6 +610,30 @@ fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
             assert_eq!(&active["id"], selected);
             assert_eq!(active["name"], name);
         }
+        save(request("Live", "", &a));
+        assert_eq!(status(&view)["hasStagedProvider"], false);
+        assert_eq!(list()[0]["isActive"], true);
+        assert_eq!(list()[0]["hasPendingChanges"], false);
+        let rotated = "fixture-rotated-provider-key";
+        save(request("Live", rotated, &a));
+        assert_eq!(list()[0]["hasPendingChanges"], true);
+        save(request("Live", KEY, &a));
+        assert_eq!(status(&view)["hasStagedProvider"], false);
+        assert_eq!(list()[0]["isActive"], true);
+        save(request("Live", rotated, &a));
+        save(request("Secondary", "", &b));
+        assert_eq!(list()[0]["hasPendingChanges"], true);
+        assert_eq!(list()[0]["isActive"], false);
+        assert_eq!(list()[1]["hasPendingChanges"], false);
+        assert!(fs::read_to_string(f.home.join("config.toml"))
+            .unwrap()
+            .contains(KEY));
+        confirm(&view, &preview(&view, request("Live", "", &a))).unwrap();
+        assert_eq!(list()[0]["hasPendingChanges"], false);
+        assert_eq!(list()[0]["isActive"], true);
+        assert!(fs::read_to_string(f.home.join("config.toml"))
+            .unwrap()
+            .contains(rotated));
         for selected in [&a, &b] {
             invoke(
                 &view,
@@ -621,7 +645,7 @@ fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
         assert_eq!(list(), json!([]));
         assert!(fs::read_to_string(f.home.join("config.toml"))
             .unwrap()
-            .contains(KEY));
+            .contains(rotated));
         assert_eq!(
             confirm(&view, &preview(&view, json!({"kind":"official"}))).unwrap(),
             "Official"

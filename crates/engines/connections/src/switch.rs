@@ -255,9 +255,24 @@ impl ConnectionEngine<'_> {
             return Err(Error::Pending);
         }
         let active = scope.active()?;
+        // A label-only save must not stage a redundant switch.
+        let unchanged = active.slot == Slot::Provider
+            && active
+                .provider
+                .as_deref()
+                .and_then(|id| scope.secret::<Saved>(self.vault, id, "slot").ok())
+                .is_some_and(|saved| saved.profile == *profile && saved.key == api_key);
+        if unchanged && !self.staged_is_pending_edit(&scope, &active)? {
+            return self.status(home, client);
+        }
         let previous_provider = active.provider.clone();
         let previous_staged = active.staged_provider.clone();
-        let next_active = if active.slot == Slot::Official {
+        let next_active = if unchanged {
+            Active {
+                staged_provider: None,
+                ..active
+            }
+        } else if active.slot == Slot::Official {
             let old_saved_opt: Option<Saved> = active
                 .provider
                 .as_deref()

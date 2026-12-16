@@ -295,7 +295,7 @@ export type RelocalizeHandoffStatus = "not-requested" | "applied" | "awaiting-ba
 
 export type RemotePackSyncReport = { manifestSource: string, publishedAt: string, manifestSha256: string, updatedPacks: Array<PackSummary>, };
 
-export type SavedConnectionProfile = { id: string, name: string, profile: ProviderProfile, keyHint: string | null, isActive: boolean, };
+export type SavedConnectionProfile = { id: string, name: string, profile: ProviderProfile, keyHint: string | null, isActive: boolean, hasPendingChanges: boolean, };
 
 export type StagedProviderPreview = { confirmation: string, providerHost: string | null, };
 

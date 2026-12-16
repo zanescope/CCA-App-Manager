@@ -9,6 +9,7 @@ pub struct SavedConnectionProfile {
     pub profile: ProviderProfile,
     pub key_hint: Option<String>,
     pub is_active: bool,
+    pub has_pending_changes: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +34,27 @@ struct ProviderLibrary {
     // by itself: always compare the applied profile and its credential as well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_applied_id: Option<String>,
+    // Bind a saved edit to the live slot revision, independently of the last staged profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_edit: Option<(String, String)>,
+}
+
+impl ProviderLibrary {
+    fn active_id(&self, saved: &Saved) -> Option<&str> {
+        let mut matches = self
+            .entries
+            .iter()
+            .filter(|entry| entry.profile == saved.profile && entry.key == saved.key);
+        let first = matches.next()?;
+        if matches.clone().next().is_none() {
+            return Some(first.id.as_str());
+        }
+        let last = self.last_applied_id.as_deref()?;
+        std::iter::once(first)
+            .chain(matches)
+            .find(|entry| entry.id == last)
+            .map(|entry| entry.id.as_str())
+    }
 }
 
 impl<'a> ConnectionEngine<'a> {
@@ -58,6 +80,24 @@ impl<'a> ConnectionEngine<'a> {
             });
         }
         Ok(library)
+    }
+
+    // When a saved edit is reverted, discard only its own staged copy.
+    pub(super) fn staged_is_pending_edit(&self, scope: &Scope, active: &Active) -> Result<bool> {
+        let Some(staged_id) = active.staged_provider.as_deref() else {
+            return Ok(false);
+        };
+        let library = self.provider_library(scope)?;
+        let Some((id, revision)) = library.pending_edit else {
+            return Ok(false);
+        };
+        if active.provider.as_ref() != Some(&revision) {
+            return Ok(false);
+        }
+        let staged: StagedProvider = scope.secret(self.vault, staged_id, "staged")?;
+        Ok(library.entries.iter().any(|entry| {
+            entry.id == id && entry.profile == staged.profile && entry.key == staged.key
+        }))
     }
 
     pub fn list_provider_profiles(
@@ -89,20 +129,9 @@ impl<'a> ConnectionEngine<'a> {
         } else {
             applied
         };
-        let active_id = applied.as_ref().and_then(|saved| {
-            let mut matches = library
-                .entries
-                .iter()
-                .filter(|entry| entry.profile == saved.profile && entry.key == saved.key);
-            let first = matches.next()?;
-            if matches.clone().next().is_none() {
-                return Some(first.id.as_str());
-            }
-            let last = library.last_applied_id.as_deref()?;
-            std::iter::once(first)
-                .chain(matches)
-                .find(|entry| entry.id == last)
-                .map(|entry| entry.id.as_str())
+        let active_id = applied.as_ref().and_then(|saved| library.active_id(saved));
+        let pending_id = library.pending_edit.as_ref().and_then(|(id, revision)| {
+            (applied.is_some() && active.provider.as_ref() == Some(revision)).then_some(id.as_str())
         });
         Ok(library
             .entries
@@ -118,6 +147,8 @@ impl<'a> ConnectionEngine<'a> {
                 profile: entry.profile.clone(),
                 key_hint: mask_saved_key_hint(&entry.key),
                 is_active: active_id == Some(entry.id.as_str()),
+                has_pending_changes: pending_id == Some(entry.id.as_str())
+                    && pending_id != active_id,
             })
             .collect())
     }
@@ -213,8 +244,27 @@ impl<'a> ConnectionEngine<'a> {
             profile: profile.clone(),
             key: key.to_owned(),
         };
-        if let Some(existing) = library.entries.iter_mut().find(|entry| entry.id == id) {
-            *existing = entry;
+        if let Some(index) = library.entries.iter().position(|entry| entry.id == id) {
+            let active = scope.active()?;
+            if let Some(revision) = active
+                .provider
+                .filter(|_| active.slot == Slot::Provider || client == Client::ClaudeDesktop)
+            {
+                if let Ok(saved) = scope.secret::<Saved>(self.vault, &revision, "slot") {
+                    if saved.profile == *profile && saved.key == key {
+                        if library
+                            .pending_edit
+                            .as_ref()
+                            .is_some_and(|(edited, _)| edited == &id)
+                        {
+                            library.pending_edit = None;
+                        }
+                    } else if library.active_id(&saved) == Some(id.as_str()) {
+                        library.pending_edit = Some((id.clone(), revision));
+                    }
+                }
+            }
+            library.entries[index] = entry;
         } else {
             library.entries.push(entry);
         }
@@ -222,6 +272,7 @@ impl<'a> ConnectionEngine<'a> {
         let (shared, flavor, vault) = (self.shared, self.flavor, self.vault);
         Ok(move |applied| {
             if applied {
+                library.pending_edit = None;
                 library.last_applied_id = Some(id.clone());
             }
             let bytes = Zeroizing::new(encode(&library)?);
@@ -251,6 +302,13 @@ impl<'a> ConnectionEngine<'a> {
                     .validated_endpoint(&entry.profile.base_url)
                     .is_err()
         });
+        if library
+            .pending_edit
+            .as_ref()
+            .is_some_and(|(edited, _)| edited == id)
+        {
+            library.pending_edit = None;
+        }
         if library.last_applied_id.as_deref() == Some(id)
             && !library.entries.iter().any(|entry| entry.id == id)
         {

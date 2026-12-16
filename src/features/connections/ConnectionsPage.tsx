@@ -405,10 +405,13 @@ function ConnectionPanel({
     const version = ++libraryRead.current;
     try {
       const entries = await listConnectionProfiles(client);
-      if (version === libraryRead.current) setProfiles(entries ?? []);
+      if (version === libraryRead.current) {
+        setProfiles(entries ?? []);
+        return entries;
+      }
     } catch {
       if (version === libraryRead.current) {
-        setProfiles(previous => previous.map(item => ({ ...item, isActive: false })));
+        setProfiles(previous => previous.map(item => ({ ...item, isActive: false, hasPendingChanges: false })));
         emitNotice({ text: "无法读取已保存的配置，请检查系统凭据库。", error: true });
       }
     }
@@ -1039,7 +1042,8 @@ function ConnectionPanel({
       if (id === generation.current) {
         lastStatus.current = nextStatus;
         setStatus(nextStatus);
-        void refreshProfiles();
+        const entries = await refreshProfiles();
+        const updated = entries?.find(entry => entry.id === profileId);
         const verifiedPrefix =
           opts?.verifiedLatencyMs != null ? `密钥验证通过（${opts.verifiedLatencyMs} ms），` : "";
         const pluginSuffix = pluginInstalledNow
@@ -1047,8 +1051,10 @@ function ConnectionPanel({
           : pluginSkippedRunning
             ? "（客户端运行中，已跳过插件安装）"
             : "";
-        const switchHint = nextStatus.hasStagedProvider
-          ? selected ? "；点击「切换配置」即可生效。" : "；点击右上角「应用新配置」即可写入生效。"
+        const switchHint = updated?.isActive ? "。"
+          : updated?.hasPendingChanges ? "。客户端仍在使用修改前的配置，点击「应用修改」后生效。"
+          : nextStatus.hasStagedProvider
+          ? selected ? "；如需应用变更，请点击「切换配置」。" : "；点击右上角「应用新配置」即可写入生效。"
           : nextStatus.slot === "Official"
             ? "（无需关闭客户端）；点击右上角「切换配置」即可切换生效。"
             : "。";
@@ -1069,7 +1075,7 @@ function ConnectionPanel({
               : {
                   text: `${verifiedPrefix}已保存网关配置到系统凭据库${pluginSuffix}${switchHint}`,
                 };
-        emitNotice(result);
+        if (id === generation.current && entries) emitNotice(result);
       }
       writeInFlight.current = false;
       window.dispatchEvent(new CustomEvent(switchCompleted, { detail: client }));
@@ -1243,14 +1249,25 @@ function ConnectionPanel({
   const showSwitchToGateway = Boolean(
     status && !statusError && !pending && !pendingImport && status.slot === "Official",
   );
-  const showApplyStagedConfig = Boolean(
+  const gatewayReady = Boolean(
     status &&
       !statusError &&
       !pending &&
       !pendingImport &&
-      status.slot === "Provider" &&
-      (status.hasStagedProvider || selected),
+      status.slot === "Provider",
   );
+  const showApplyStagedConfig = gatewayReady &&
+    (selected ? !selected.isActive && !selected.hasPendingChanges : status?.hasStagedProvider);
+  const showApplyChanges = gatewayReady && selected?.hasPendingChanges && !selected.isActive;
+  const saved = selected?.profile;
+  const unsavedChanges = !saved || hasKey || !reuseKey ||
+    (profileName.trim() !== "" && profileName.trim() !== selected.name) ||
+    activeRoute.model.trim() !== saved.model ||
+    (client === "antigravity" && (preset?.wireProtocol ?? activeRoute.wireProtocol) !== (saved.wire_protocol ?? "openai")) ||
+    activeRoute.sonnetModel.trim() !== (saved.sonnet_model ?? "") ||
+    activeRoute.opusModel.trim() !== (saved.opus_model ?? "") ||
+    activeRoute.haikuModel.trim() !== (saved.haiku_model ?? "") ||
+    activeRoute.subagentModel.trim() !== (saved.subagent_model ?? "");
   const showPlugin = !preview && plugin?.available && !pendingImport && !pending;
   const showModeSelector = Boolean(
     profiles.length > 0 &&
@@ -1317,9 +1334,11 @@ function ConnectionPanel({
   const gatewayActive = status?.slot === "Provider" && !pending && !statusError;
   const activeProfile = gatewayActive ? profiles.find(item => item.isActive) : undefined;
   const balanceClient = client === "claude-desktop" ? "claude" : client === "claude-code" ? null : client;
+  const pendingEdit = profiles.find(item => item.hasPendingChanges);
   const appliedText = !gatewayActive ? null
     : privacyMode ? "生效中 · 已隐藏"
     : activeProfile ? "生效中 · " + activeProfile.name
+    : pendingEdit ? "生效中 · " + pendingEdit.name + "（修改前）"
     : status.activeModel ? "当前模型 · " + status.activeModel + "（未匹配保存项）"
     : null;
   const statusTitle =
@@ -1505,6 +1524,17 @@ function ConnectionPanel({
             </BusyButton>
             {selected && activeFormMode === "provider" && flavor && canUseNew && !pendingImport && !pending && (
               <>
+                {showApplyChanges && (
+                  <BusyButton
+                    busyKey={busyKey}
+                    className="btn step-inline-btn"
+                    disabled={mutating || phase !== null || privacyMode || !canSwitchToGatewayDirect || unsavedChanges}
+                    title={unsavedChanges ? "请先保存最新修改" : "将已保存的修改应用到当前客户端"}
+                    onAction={() => switchProvider(true)}
+                  >
+                    应用修改
+                  </BusyButton>
+                )}
                 <button
                   type="button"
                   className="btn step-inline-btn"
@@ -1612,7 +1642,7 @@ function ConnectionPanel({
                   ...profiles.map((entry, index) => ({
                     value: entry.id,
                     label: privacyMode ? "配置 " + (index + 1) : entry.name,
-                    badge: entry === activeProfile ? "生效中" : undefined,
+                    badge: entry === activeProfile ? "生效中" : gatewayActive && entry.hasPendingChanges ? "待应用" : undefined,
                   })),
                 ]}
                 onChange={chooseProfile}

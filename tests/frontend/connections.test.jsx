@@ -966,6 +966,42 @@ test("a changed local configuration retains the selected profile and reports a c
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
+test("saved changes to the live profile apply beside Save, independently of switching", async () => {
+  const live = { id: "live", name: "Live", isActive: true,
+    profile: { base_url: preset.baseUrl, model: "old-model" } };
+  ipc.getConnectionStatus.mockResolvedValue(provider);
+  ipc.listConnectionProfiles.mockResolvedValue([live]);
+  await render();
+  await select("connection-mode", "live");
+  expect(button("切换配置")).toBeUndefined();
+  expect(button("无损还原")).toBeTruthy();
+  expect(button("应用修改")).toBeUndefined();
+  await input("connection-model", "updated-model");
+  expect(button("应用修改")).toBeUndefined();
+  expect(button("切换配置")).toBeUndefined();
+  ipc.saveConnectionProvider.mockResolvedValue(providerStaged);
+  ipc.getConnectionStatus.mockResolvedValue(providerStaged);
+  ipc.listConnectionProfiles.mockResolvedValue([{ ...live, isActive: false, hasPendingChanges: true,
+    profile: { ...live.profile, model: "updated-model" } }]);
+  await click("保存配置");
+  expect(button("切换配置")).toBeUndefined();
+  expect(button("应用修改")?.disabled).toBe(false);
+  expect(button("保存配置").nextElementSibling).toBe(button("应用修改"));
+  expect(button("应用修改").nextElementSibling).toBe(button("删除配置"));
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  await input("connection-model", "unsaved");
+  expect(button("应用修改").disabled).toBe(true);
+  await input("connection-model", "updated-model");
+  ipc.listConnectionProfiles.mockResolvedValue([{ ...live, profile: { ...live.profile, model: "updated-model" } }]);
+  ipc.getConnectionStatus.mockResolvedValue(provider);
+  await click("应用修改");
+  expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("codex", expect.objectContaining({
+    profileId: "live", model: "updated-model", apiKey: "",
+  }));
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(1);
+  expect(button("应用修改")).toBeUndefined();
+});
+
 test("gateway indicator follows the live desktop route, independent of the edited profile", async () => {
   const entries = ["Live profile", "Other profile"].map((name,index) => ({
     id: "test-" + index, name, isActive: index === 0, profile: { base_url: preset.baseUrl, model: "model-" + index },
@@ -978,7 +1014,13 @@ test("gateway indicator follows the live desktop route, independent of the edite
   await panel(false);
   expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("网关配置");
   expect(byId("connection-mode").textContent).toContain("新建");
+  expect(button("应用新配置")).toBeTruthy();
+  await select("connection-mode","test-0");
+  expect(button("切换配置")).toBeUndefined();
+  expect(button("应用新配置")).toBeUndefined();
+  expect(button("无损还原")).toBeTruthy();
   await select("connection-mode","test-1");
+  expect(button("切换配置")).toBeTruthy();
   expect(container.querySelector(".connection-applied").textContent).toContain("生效中 · Live profile");
   expect(byId("connection-profile-name").value).toBe("Other profile");
   const rows = await readOptions("connection-mode");
