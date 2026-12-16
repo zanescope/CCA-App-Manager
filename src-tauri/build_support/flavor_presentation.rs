@@ -76,8 +76,8 @@ pub(super) fn branding(
         support_links: Vec::new(),
     };
     if !text(&output.app_name, 192)
-        || !text(&output.subtitle, 1024)
-        || !text(&output.badge_text, 192)
+        || !(output.subtitle.is_empty() || text(&output.subtitle, 1024))
+        || !(output.badge_text.is_empty() || text(&output.badge_text, 192))
         || !(output.footer_text.is_empty() || text(&output.footer_text, 1024))
         || output.theme_accent.as_ref().is_some_and(|v| {
             v.len() != 7 || !v.starts_with('#') || !v[1..].bytes().all(|b| b.is_ascii_hexdigit())

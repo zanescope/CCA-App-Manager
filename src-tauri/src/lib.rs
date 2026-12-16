@@ -24,6 +24,12 @@ pub use workbench::{
 use coordinator::OperationCoordinator;
 use tauri::{Emitter, Manager};
 
+#[cfg(cca_codex_portable_launcher)]
+const EMBEDDED_CODEX_LAUNCHER: Option<&[u8]> =
+    Some(include_bytes!(concat!(env!("OUT_DIR"), "/LaunchCodex.exe")));
+#[cfg(not(cca_codex_portable_launcher))]
+const EMBEDDED_CODEX_LAUNCHER: Option<&[u8]> = None;
+
 pub struct AppState {
     pub coordinator: OperationCoordinator,
     pub process_probe: Box<dyn process_guard::ProcessProbe + Send + Sync>,
@@ -39,7 +45,10 @@ impl AppState {
                     audit_store::AuditStore::open(audit_store::AuditStore::default_log_path()?),
                     flavor::BuildFlavor::embedded().flavor_id.clone(),
                 )
-                .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
+                .with_signature_verifiers(workbench::SignatureVerifierRegistry::production())
+                .with_host_integration(std::sync::Arc::new(
+                    workbench::SystemHostIntegration::new(EMBEDDED_CODEX_LAUNCHER),
+                ));
                 if let Some(path) = workbench::default_codex_config_path() {
                     coordinator = coordinator.with_codex_config_path(path);
                 }
@@ -82,6 +91,37 @@ pub fn configure_with_connections<R: tauri::Runtime>(
         .manage(connections)
         .manage(codex_sidebar::CodexSidebarReviews::default())
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let embedded = flavor::BuildFlavor::embedded();
+                if !embedded.flavor_id.eq_ignore_ascii_case("community")
+                    && !embedded.branding.app_name.trim().is_empty()
+                {
+                    let _ = window.set_title(&embedded.branding.app_name);
+                }
+                #[cfg(cca_flavor_window_icon)]
+                {
+                    const ICON_BIN: &[u8] =
+                        include_bytes!(concat!(env!("OUT_DIR"), "/flavor-window-icon.bin"));
+                    if ICON_BIN.len() > 8 {
+                        let width = u32::from_le_bytes([
+                            ICON_BIN[0],
+                            ICON_BIN[1],
+                            ICON_BIN[2],
+                            ICON_BIN[3],
+                        ]);
+                        let height = u32::from_le_bytes([
+                            ICON_BIN[4],
+                            ICON_BIN[5],
+                            ICON_BIN[6],
+                            ICON_BIN[7],
+                        ]);
+                        let rgba = &ICON_BIN[8..];
+                        if rgba.len() == (width as usize) * (height as usize) * 4 {
+                            let _ = window.set_icon(tauri::image::Image::new(rgba, width, height));
+                        }
+                    }
+                }
+            }
             if app.try_state::<portal::PortalDesktop>().is_none() {
                 app.manage(portal::PortalDesktop::system(app));
             }
@@ -159,6 +199,8 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::remove_claude_in_process_portal,
             commands::apply_claude_code_statusline,
             commands::remove_claude_code_statusline,
+            commands::configure_claude_protocol_handler,
+            commands::sync_client_protocol_handler,
             commands::install_codex_native_mcp_plugin,
             commands::get_build_flavor,
             commands::open_brand_support_link,
@@ -171,6 +213,10 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::export_client_portal_package,
             commands::install_antigravity_app_plugin,
             commands::get_connection_status,
+            commands::stage_connection_provider,
+            commands::list_connection_profiles,
+            commands::delete_connection_profile,
+            commands::save_connection_provider,
             commands::preview_connection_switch,
             commands::verify_connection_preview,
             commands::confirm_connection_switch,

@@ -88,7 +88,7 @@ impl ImportDraft {
                 from_official: self.from_portal,
             },
             (Provider, Some(profile), Some(key)) => {
-                OwnedSelection::Provider(profile.clone(), key.0)
+                OwnedSelection::Provider(profile.clone(), key.0, Default::default())
             }
             _ => {
                 return Err(

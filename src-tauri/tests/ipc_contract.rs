@@ -127,6 +127,14 @@ const LEGACY: &[(&str, &str)] = &[
         "asarPath allowModeRelaunch?",
     ),
     ("remove_claude_in_process_portal", "asarPath"),
+    (
+        "configure_claude_protocol_handler",
+        "targetTrack? openSystemSettings?",
+    ),
+    (
+        "sync_client_protocol_handler",
+        "app targetTrack? openSystemSettings?",
+    ),
     ("install_codex_native_mcp_plugin", ""),
     ("get_config_health", ""),
     ("collect_diagnostics", ""),
@@ -273,6 +281,8 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
     let connection_commands = [
         "get_build_flavor",
         "get_connection_status",
+        "stage_connection_provider",
+        "save_connection_provider",
         "preview_connection_switch",
         "verify_connection_preview",
         "confirm_connection_switch",

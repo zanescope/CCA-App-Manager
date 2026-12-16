@@ -34,6 +34,12 @@ pub enum ConnectionRequestWire {
         #[serde(rename = "apiKey")]
         #[ts(type = "string")]
         api_key: Zeroizing<String>,
+        #[serde(rename = "profileId")]
+        #[ts(optional = nullable)]
+        profile_id: Option<String>,
+        #[serde(rename = "profileName")]
+        #[ts(optional = nullable)]
+        profile_name: Option<String>,
         #[serde(rename = "sonnetModel")]
         #[ts(optional = nullable)]
         sonnet_model: Option<String>,
@@ -68,6 +74,8 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
                 base_url,
                 model,
                 api_key,
+                profile_id,
+                profile_name,
                 sonnet_model,
                 opus_model,
                 haiku_model,
@@ -84,23 +92,67 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
                     wire_protocol,
                 },
                 api_key,
+                ProfileIdentity {
+                    id: profile_id,
+                    name: profile_name,
+                },
             ),
         }))
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ProfileIdentity {
+    pub id: Option<String>,
+    pub name: Option<String>,
+}
+
 enum OwnedSelection {
     Official,
     SavedProvider { from_official: bool },
-    Provider(ProviderProfile, Zeroizing<String>),
+    Provider(ProviderProfile, Zeroizing<String>, ProfileIdentity),
 }
 impl ConnectionRequest {
     pub(crate) fn selection(&self) -> ConnectionSelection<'_> {
         match &self.0 {
             OwnedSelection::Official => ConnectionSelection::Official(OfficialProfile),
             OwnedSelection::SavedProvider { .. } => ConnectionSelection::SavedProvider,
-            OwnedSelection::Provider(profile, key) => ConnectionSelection::Provider(profile, key),
+            OwnedSelection::Provider(profile, key, _) => {
+                ConnectionSelection::Provider(profile, key)
+            }
         }
+    }
+
+    pub(crate) fn profile_identity(&self) -> Option<&ProfileIdentity> {
+        match &self.0 {
+            OwnedSelection::Provider(_, _, identity) => Some(identity),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve_saved_key(
+        &mut self,
+        client: ConnectionClient,
+        coordinator: &workbench::coordinator::OperationCoordinator,
+        policy: &workbench::EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<(), WorkbenchError> {
+        if let OwnedSelection::Provider(profile, key, identity) = &mut self.0 {
+            if key.trim().is_empty() {
+                let id = identity
+                    .id
+                    .as_deref()
+                    .ok_or_else(|| WorkbenchError::precondition("请输入 API 密钥。"))?;
+                *key = coordinator.connection_profile_key(
+                    client,
+                    id,
+                    &profile.base_url,
+                    policy,
+                    vault,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn is_portal_restore(&self) -> bool {
@@ -311,7 +363,7 @@ impl ConnectionIpcState {
             .ok_or_else(expired)?;
         let (request, _) = ticket.ready.as_ref().ok_or_else(expired)?;
         match &request.0 {
-            OwnedSelection::Provider(profile, key) => {
+            OwnedSelection::Provider(profile, key, _) => {
                 let protocol = match client {
                     ConnectionClient::ClaudeCode | ConnectionClient::ClaudeDesktop => "anthropic",
                     ConnectionClient::Codex => "openai",

@@ -42,7 +42,9 @@ use crate::process_guard::{
     check_app_processes as run_process_check, CloseAppProcessesReport, ProcessCheckReport,
 };
 use crate::AppState;
-use workbench::{ConnectionClient, ConnectionSlot, ConnectionStatus, SwitchPreview};
+use workbench::{
+    ConnectionClient, ConnectionSlot, ConnectionStatus, SavedConnectionProfile, SwitchPreview,
+};
 
 pub use workbench::scan::AllAppsScanReport;
 
@@ -964,9 +966,7 @@ pub(crate) async fn read_portal_account<R: tauri::Runtime>(
             let app = app.clone();
             async move {
                 tauri::async_runtime::spawn_blocking(move || {
-                    let Some(target) = client.connection() else {
-                        return workbench::PortalProbeContext::Unavailable;
-                    };
+                    let target = client.status_connection();
                     let services = app.state::<ConnectionIpcState>();
                     let policy = &services.account.policy;
                     let urls: Vec<_> = policy
@@ -1113,6 +1113,117 @@ pub fn get_connection_status(
         .map_err(public_error)
 }
 
+#[derive(serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedProviderPreview {
+    pub confirmation: String,
+    pub provider_host: Option<String>,
+}
+
+#[tauri::command(async)]
+pub fn list_connection_profiles(
+    client: ConnectionClient,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<Vec<SavedConnectionProfile>> {
+    state
+        .coordinator
+        .list_connection_profiles(
+            client,
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+        )
+        .map_err(public_error)
+}
+
+#[tauri::command(async)]
+pub fn delete_connection_profile(
+    client: ConnectionClient,
+    profile_id: String,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<()> {
+    state
+        .coordinator
+        .delete_connection_profile(
+            client,
+            &profile_id,
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+        )
+        .map_err(public_error)
+}
+
+fn with_profile_entry<T>(
+    client: ConnectionClient,
+    selection: &ConnectionRequest,
+    state: &AppState,
+    connections: &ConnectionIpcState,
+    apply: impl FnOnce() -> Result<T, WorkbenchError>,
+) -> IpcResult<T> {
+    let Some(identity) = selection.profile_identity() else {
+        return apply().map_err(public_error);
+    };
+    state
+        .coordinator
+        .with_connection_profile(
+            client,
+            identity.id.as_deref(),
+            identity.name.as_deref(),
+            selection.selection(),
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+            apply,
+        )
+        .map_err(public_error)
+}
+
+#[tauri::command(async)]
+pub fn stage_connection_provider(
+    client: ConnectionClient,
+    mut selection: ConnectionRequest,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<StagedProviderPreview> {
+    selection
+        .resolve_saved_key(
+            client,
+            &state.coordinator,
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+        )
+        .map_err(public_error)?;
+    let receipt = connections.reserve(client);
+    let provider_host = state
+        .coordinator
+        .stage_connection_provider(selection.selection(), &connections.flavor.endpoint_policy())
+        .map_err(public_error)
+        .inspect_err(|_| connections.preview_failed(&receipt))?;
+    connections.finish(client, &receipt, selection, receipt.clone())?;
+    Ok(StagedProviderPreview {
+        confirmation: receipt,
+        provider_host,
+    })
+}
+
+#[tauri::command(async)]
+pub fn save_connection_provider(
+    client: ConnectionClient,
+    confirmation: String,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<ConnectionStatus> {
+    let (selection, _) = connections.take(client, &confirmation)?;
+    with_profile_entry(client, &selection, &state, &connections, || {
+        state.coordinator.save_connection_provider_with_services(
+            client,
+            selection.selection(),
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+        )
+    })
+}
+
 #[tauri::command(async)]
 pub fn preview_connection_switch(
     client: ConnectionClient,
@@ -1164,12 +1275,21 @@ pub fn discard_connection_import(
 
 fn finish_connection_preview(
     client: ConnectionClient,
-    selection: ConnectionRequest,
+    mut selection: ConnectionRequest,
     receipt: String,
     require_visible_host: bool,
     state: &AppState,
     connections: &ConnectionIpcState,
 ) -> IpcResult<SwitchPreview> {
+    selection
+        .resolve_saved_key(
+            client,
+            &state.coordinator,
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+        )
+        .map_err(public_error)
+        .inspect_err(|_| connections.preview_failed(&receipt))?;
     let result = state
         .coordinator
         .preview_connection_with_services(
@@ -1250,9 +1370,8 @@ pub fn confirm_connection_switch(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
     let (selection, digest) = connections.take(client, &confirmation)?;
-    state
-        .coordinator
-        .confirm_connection_with_services(
+    with_profile_entry(client, &selection, &state, &connections, || {
+        state.coordinator.confirm_connection_with_services(
             client,
             selection.selection(),
             &connections.flavor.endpoint_policy(),
@@ -1260,7 +1379,7 @@ pub fn confirm_connection_switch(
             connections.vault.as_ref(),
             state.process_probe.as_ref(),
         )
-        .map_err(public_error)
+    })
 }
 
 #[tauri::command]
@@ -1394,18 +1513,48 @@ pub fn apply_antigravity_in_process_portal(
             .as_ref()
             .map(|b| b.endpoint.url.clone());
         let website_url = always_visible_portal_website(flavor, PortalClient::Antigravity);
+        let actions: Vec<workbench::AntigravityPortalWebAction> = portal
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                crate::flavor::PortalAction::OpenUrl { id, label, url } if id != "homepage" => {
+                    Some(workbench::AntigravityPortalWebAction {
+                        id: id.clone(),
+                        label: label.clone(),
+                        url: url.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        let extras = workbench::AntigravityPortalExtras {
+            badge_icon_data_url: portal
+                .badge_icon_data_url
+                .clone()
+                .or_else(|| flavor.branding.logo_data_url.clone()),
+            theme_accent: flavor.branding.theme_accent.clone(),
+            actions,
+        };
         // Official subscription escape hatch is mandatory and cannot be disabled by renderer input.
-        state
+        let result = state
             .coordinator
-            .apply_antigravity_in_process_portal(
+            .apply_antigravity_in_process_portal_with_extras(
                 &PathBuf::from(&asar_path),
                 &portal.display_name,
                 balance_endpoint_url,
                 website_url,
                 true,
+                extras,
                 state.process_probe.as_ref(),
-            )
-            .map_err(Into::into)
+            )?;
+        let _ = state
+            .coordinator
+            .sync_antigravity_portal_from_saved_with_services(
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+                connections.vault.is_system_vault(),
+            );
+        Ok(result)
     }
 }
 
@@ -1468,17 +1617,46 @@ pub fn apply_claude_in_process_portal(
             );
         };
         let website_url = always_visible_portal_website(flavor, PortalClient::Claude);
+        let actions: Vec<workbench::ClaudePortalWebAction> = portal
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                crate::flavor::PortalAction::OpenUrl { id, label, url } if id != "homepage" => {
+                    Some(workbench::ClaudePortalWebAction {
+                        id: id.clone(),
+                        label: label.clone(),
+                        url: url.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        let extras = workbench::ClaudePortalExtras {
+            badge_icon_data_url: portal
+                .badge_icon_data_url
+                .clone()
+                .or_else(|| flavor.branding.logo_data_url.clone()),
+            theme_accent: flavor.branding.theme_accent.clone(),
+            actions,
+        };
         // Official 1P subscription relaunch escape hatch is mandatory and cannot be disabled by IPC.
-        state
+        let result = state
             .coordinator
-            .apply_claude_in_process_portal(
+            .apply_claude_in_process_portal_with_extras(
                 &PathBuf::from(&asar_path),
                 &portal.display_name,
                 website_url,
                 true,
+                extras,
                 state.process_probe.as_ref(),
-            )
-            .map_err(Into::into)
+            )?;
+        let _ = state
+            .coordinator
+            .sync_claude_desktop_dormant_provider_with_services(
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+            );
+        Ok(result)
     }
 }
 
@@ -1499,4 +1677,36 @@ pub fn install_codex_native_mcp_plugin(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<CodexNativeMcpInstallReport> {
     portal::install_codex_native_mcp_plugin(&connections.flavor, &state.coordinator)
+}
+
+#[tauri::command(async)]
+pub fn configure_claude_protocol_handler(
+    target_track: Option<String>,
+    open_system_settings: Option<bool>,
+    state: State<'_, AppState>,
+) -> IpcResult<workbench::ClaudeProtocolApplyResult> {
+    state
+        .coordinator
+        .configure_claude_protocol_handler(
+            target_track.as_deref(),
+            open_system_settings.unwrap_or(false),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn sync_client_protocol_handler(
+    app: String,
+    target_track: Option<String>,
+    open_system_settings: Option<bool>,
+    state: State<'_, AppState>,
+) -> IpcResult<workbench::ClaudeProtocolApplyResult> {
+    state
+        .coordinator
+        .sync_client_protocol_handler(
+            &app,
+            target_track.as_deref(),
+            open_system_settings.unwrap_or(false),
+        )
+        .map_err(Into::into)
 }

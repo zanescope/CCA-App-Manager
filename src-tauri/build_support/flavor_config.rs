@@ -178,6 +178,21 @@ pub fn compile(
                 return Err("invalid preset label or model");
             }
         }
+        let mut preset_clients = BTreeSet::new();
+        for client in &preset.clients {
+            if !matches!(
+                client.as_str(),
+                "codex" | "claude-desktop" | "claude-code" | "antigravity"
+            ) || !preset_clients.insert(client.as_str())
+            {
+                return Err("invalid or duplicate preset client");
+            }
+        }
+        if let Some(protocol) = preset.wire_protocol.as_deref() {
+            if !matches!(protocol, "openai" | "genai") {
+                return Err("invalid preset wireProtocol");
+            }
+        }
         hosts.insert(preset_host(&preset.base_url)?);
     }
     if flavor

@@ -6,13 +6,13 @@ export type AcceptUnverifiedVersionReport = { app: string, appVersion: string, b
 
 export type ActiveOperationSnapshot = { busy: boolean, phase: OperationPhase, operationKind?: string, txId?: string, activeCount: number, progress?: OperationProgress, operations?: Array<OperationProgress>, };
 
-export type AllAppsScanReport = { scannedAt: string, os: string, arch: string, codex: CodexInstallation, codexMsixPackageVersion?: string, claude: ClaudeInstallation, antigravity: AntigravityInstallation, };
+export type AllAppsScanReport = { scannedAt: string, os: string, arch: string, codex: CodexInstallation, codexMsixPackageVersion?: string, codexMsixInstallRoot?: string, codexProtocolStatus?: ClientProtocolStatus, claude: ClaudeInstallation, claudeMsixPackageVersion?: string, claudeMsixInstallRoot?: string, claudeInstallOptions?: Array<ClaudeInstallOption>, claudeProtocolStatus?: ClaudeProtocolStatus, antigravity: AntigravityInstallation, antigravityProtocolStatus?: ClientProtocolStatus, };
 
 export type AntigravityAppOAuth = { clientId: string, };
 
 export type AntigravityAppPluginInstallResult = "installed" | "already-exists";
 
-export type AntigravityInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, cacheDirsFound: number, notes: Array<string>, };
+export type AntigravityInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, portalInstalled: boolean, cacheDirsFound: number, notes: Array<string>, };
 
 export type AntigravityLocalizeResult = { patch: VersionedPatchResult, preloadEntryPath: string, brandTitleMode: BrandTitleMode, entryCount: number, skipSelectorCount: number, clearedCacheDirs: Array<string>, skippedCacheDirs: Array<string>, packVersion: string, packSourceKind: string, };
 
@@ -60,7 +60,21 @@ export type CatalogSourceInfo = { kind: string, regionHint: string | null, prior
 
 export type ClaudeAppOAuth = { clientId: string, scope?: string, authorizationServer?: Array<string>, };
 
-export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
+export type ClaudeInstallOption = {
+/**
+ * Stable distribution channel key: `"official"` or `"store"`.
+ */
+track: string,
+/**
+ * Active install kind on this channel: `"official-installer"`, `"msix-store"`, or `"portable"`.
+ */
+installKind: string,
+/**
+ * User-facing channel label: `"官网安装版"` or `"微软商店版"`.
+ */
+label: string, installRoot: string, exePath: string | null, appVersion: string | null, active: boolean, };
+
+export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, portalInstalled: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
 
 export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
 
@@ -70,6 +84,30 @@ export type ClaudePortalApplyResult = { txId: string, alreadyUpToDate: boolean, 
 
 export type ClaudePortalRemoveResult = { txId: string, preservedLocalization: boolean, alreadyClean: boolean, };
 
+export type ClaudeProtocolApplyResult = { activeTrack: string, displayName: string, targetExe: string | null, win32Registered: boolean, requiresSystemDefaultSelection: boolean, openedSystemSettings: boolean, status: ClaudeProtocolStatus, guidance: string, };
+
+export type ClaudeProtocolStatus = {
+/**
+ * Executable currently configured in `HKCU\Software\Classes\claude\shell\open\command`.
+ */
+registeredCommandExe: string | null,
+/**
+ * True when a Windows Store MSIX package also registers `windows.protocol\claude`.
+ */
+msixProtocolPresent: boolean,
+/**
+ * True when `HKCU\Software\Classes\claude` already points to the active Claude executable.
+ */
+matchesActiveExe: boolean,
+/**
+ * True when our `CCA.ClaudeDesktop` ProgId points to the active Claude executable.
+ */
+win32ProgidRegistered: boolean,
+/**
+ * Explicit Windows `UserChoice` / `UserChoiceLatest` ProgId for `claude://`, if set.
+ */
+userChoiceProgid: string | null, };
+
 export type ClaudeStatusLineApplyResult = { settingsPath: string, command: string, alreadyUpToDate: boolean, };
 
 export type ClaudeStatusLineRemoveResult = { settingsPath: string, removed: boolean, };
@@ -77,6 +115,8 @@ export type ClaudeStatusLineRemoveResult = { settingsPath: string, removed: bool
 export type ClearOverridePacksReport = { removedFiles: number, activePacks: Array<PackSummary>, };
 
 export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, claudeAppMcpUrl: string | null, claudeAppOAuth?: ClaudeAppOAuth, antigravityAppMcpUrl: string | null, antigravityAppOAuth?: AntigravityAppOAuth, actions: Array<PortalAction>, };
+
+export type ClientProtocolStatus = { scheme: string, ccaProgid: string, registeredCommandExe: string | null, msixProtocolPresent: boolean, matchesActiveExe: boolean, win32ProgidRegistered: boolean, userChoiceProgid: string | null, };
 
 export type CloseAppProcessesReport = { app: string, closedProcesses: Array<string>, remainingProcesses: Array<string>, alreadyStopped: boolean, usedForce: boolean, guidance: string, };
 
@@ -86,7 +126,7 @@ export type CodexAccountSidebarPreview = { action: CodexAccountSidebarAction, ve
 
 export type CodexArchiveInstallResult = { publish: DirPublishOutcome, installRoot: string, asarPath: string, exePath: string, detectedVersion: string, baselineStateAfterPublish: InstallBaselineState, relocalizeStatus: RelocalizeHandoffStatus, relocalizeDetail: string, localizeResult: CodexLocalizeResult | null, };
 
-export type CodexInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, cliDetected: boolean, portableRecommended: boolean, notes: Array<string>, };
+export type CodexInstallation = { detected: boolean, installKind: string, installRoot: string | null, asarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, portalInstalled: boolean, cliDetected: boolean, portableRecommended: boolean, notes: Array<string>, };
 
 export type CodexLocaleRevertStatus = "reverted" | "already-absent" | "conflict-preserved" | "no-patch-recorded";
 
@@ -122,13 +162,13 @@ export type ConnectionClient = "codex" | "claude-code" | "claude-desktop" | "ant
 
 export type ConnectionImportKind = "official" | "savedProvider" | "provider" | "portalStatus" | "rejected";
 
-export type ConnectionPreset = { id: string, name: string, group: string | null, baseUrl: string, model: string, sonnetModel: string | null, opusModel: string | null, haikuModel: string | null, subagentModel: string | null, };
+export type ConnectionPreset = { id: string, name: string, group: string | null, clients?: Array<string>, baseUrl: string, model: string, sonnetModel: string | null, opusModel: string | null, haikuModel: string | null, subagentModel: string | null, wireProtocol?: string, };
 
-export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvider" } | { "kind": "provider", baseUrl: string, model: string, apiKey: string, sonnetModel?: string | null, opusModel?: string | null, haikuModel?: string | null, subagentModel?: string | null, wireProtocol?: string | null, };
+export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvider" } | { "kind": "provider", baseUrl: string, model: string, apiKey: string, profileId?: string | null, profileName?: string | null, sonnetModel?: string | null, opusModel?: string | null, haikuModel?: string | null, subagentModel?: string | null, wireProtocol?: string | null, };
 
 export type ConnectionSlot = "Official" | "Provider";
 
-export type ConnectionStatus = { slot: ConnectionSlot | null, hasSavedProvider: boolean, recoveryPending: boolean, canReturnOfficial: boolean, };
+export type ConnectionStatus = { slot: ConnectionSlot | null, hasSavedProvider: boolean, hasStagedProvider: boolean, savedKeyHint?: string | null, recoveryPending: boolean, canReturnOfficial: boolean, };
 
 export type ContextLength = "standard" | "long" | "extended";
 
@@ -144,7 +184,7 @@ export type DeepCleanMode = "uninstall-and-clean" | "clean-traces-only";
 
 export type DeepCleanPlan = { app: TargetApp, mode: DeepCleanMode, effectiveSelection: DeepCleanSelection, installedDetected: boolean, runningProcesses: Array<string>, items: Array<DeepCleanPlanItem>, protectedItems: Array<DeepCleanProtectedSummary>, advisories: Array<string>, totalDiscoveredBytes: number, totalRemoveBytes: number, removeItemCount: number, l4ConfirmationRequired: boolean, planDigest: string, };
 
-export type DeepCleanPlanItem = { id: string, category: DeepCleanCategory, kind: DeepCleanItemKind, target: string, label: string, detail: string, bytes: number, willRemove: boolean, };
+export type DeepCleanPlanItem = { id: string, category: DeepCleanCategory, kind: DeepCleanItemKind, target: string, label: string, detail: string, bytes: number, willRemove: boolean, bodyGroup?: string, };
 
 export type DeepCleanProtectedSummary = { label: string, detail: string, present: boolean, };
 
@@ -152,7 +192,13 @@ export type DeepCleanSelection = { mode: DeepCleanMode, includeL1AppBody: boolea
 /**
  * Mandatory explicit second-confirmation flag whenever `include_l4_user_data == true`.
  */
-confirmL4DataLoss: boolean, };
+confirmL4DataLoss: boolean,
+/**
+ * Optional explicit allowlist of L1 app-body group IDs (e.g. `"official"`, `"store-msix"`,
+ * `"portable:<norm-path>"`, `"cli"`). When omitted (`None`), all discovered L1 bodies are
+ * selected when `mode == UninstallAndClean && include_l1_app_body`.
+ */
+selectedL1Targets?: Array<string>, };
 
 export type DirPublishOutcome = { txId: string, installId: string, destRoot: string, version: string, artifactSha256: string, newFingerprint: string, recoveredFromInterruptedPublish: boolean, rolledBackToPrevious: boolean, preservedUserFilesDir?: string, };
 
@@ -239,6 +285,8 @@ export type ProbeVerdict = "observed" | "mismatch" | "inconclusive";
 
 export type ProcessCheckReport = { app: string, runningProcesses: Array<string>, blocking: boolean, guidance: string, };
 
+export type ProviderProfile = { base_url: string, model: string, sonnet_model: string | null, opus_model: string | null, haiku_model: string | null, subagent_model: string | null, wire_protocol?: string | null, };
+
 export type QuitPolicy = { "decision": "allow" } | { "decision": "confirm" } | { "decision": "block", phase: OperationPhase, reasonCode: string, reason: string, operationKind?: string, };
 
 export type RecoveryOutcome = { txId: string, finalState: TxState, rolledBackFiles: number, detail: string, };
@@ -246,6 +294,10 @@ export type RecoveryOutcome = { txId: string, finalState: TxState, rolledBackFil
 export type RelocalizeHandoffStatus = "not-requested" | "applied" | "awaiting-baseline-confirmation" | "skipped-incompatible-client";
 
 export type RemotePackSyncReport = { manifestSource: string, publishedAt: string, manifestSha256: string, updatedPacks: Array<PackSummary>, };
+
+export type SavedConnectionProfile = { id: string, name: string, profile: ProviderProfile, keyHint: string | null, };
+
+export type StagedProviderPreview = { confirmation: string, providerHost: string | null, };
 
 export type SupportLink = { id: string, label: string, url: string, };
 
@@ -327,8 +379,10 @@ export interface IpcCommands {
   clear_override_i18n_packs: { args: Record<string, never>; result: ClearOverridePacksReport };
   close_app_processes: { args: { app: string; installRoot?: string | null }; result: CloseAppProcessesReport };
   collect_diagnostics: { args: Record<string, never>; result: string };
+  configure_claude_protocol_handler: { args: { targetTrack?: string | null; openSystemSettings?: boolean | null }; result: ClaudeProtocolApplyResult };
   confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionSlot };
   create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
+  delete_connection_profile: { args: { client: ConnectionClient; profileId: string }; result: null };
   discard_connection_import: { args: { importId: string }; result: boolean };
   discard_connection_preview: { args: { confirmation: string }; result: boolean };
   discover_pending_transactions: { args: { installRoot: string }; result: Array<TxJournal> };
@@ -359,6 +413,7 @@ export interface IpcCommands {
   launch_desktop_app: { args: { app: string; installRoot: string }; result: LaunchDesktopAppReport };
   launch_verified_installer: { args: { appId: string; fileName: string; expectedSha256: string }; result: VerifiedInstallerLaunchResult };
   list_cached_catalog_artifacts: { args: { codexStoreCandidateSha256?: string | null }; result: Array<CachedCatalogArtifact> };
+  list_connection_profiles: { args: { client: ConnectionClient }; result: Array<SavedConnectionProfile> };
   list_managed_installations: { args: Record<string, never>; result: Array<ManagedInstallRecord> };
   localize_antigravity: { args: { asarPath: string; locale?: string | null; brandTitleMode?: BrandTitleMode | null; clearCaches?: boolean | null; overridePackDir?: string | null }; result: AntigravityLocalizeResult };
   localize_claude: { args: { asarPath: string; locale?: string | null; overridePackDir?: string | null }; result: ClaudeLocalizeResult };
@@ -386,9 +441,12 @@ export interface IpcCommands {
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
   reveal_downloaded_artifact: { args: { fileName: string; expectedSha256: string }; result: null };
   run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string }; result: VerificationEvidence };
+  save_connection_provider: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionStatus };
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };
   set_privacy_mode: { args: { privacyMode: boolean }; result: null };
+  stage_connection_provider: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: StagedProviderPreview };
+  sync_client_protocol_handler: { args: { app: string; targetTrack?: string | null; openSystemSettings?: boolean | null }; result: ClaudeProtocolApplyResult };
   sync_remote_i18n_packs: { args: { manifestUrl: string; expectedManifestSha256?: string | null; mirrorPrefix?: string | null }; result: RemotePackSyncReport };
   upgrade_codex_msix_store: { args: { archivePath?: string | null; expectedSha256?: string | null; catalogVersion?: string | null; storeProductId?: string | null; syncPortableIfPresent?: boolean | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; openStoreOnFallback?: boolean | null }; result: CodexStoreUpgradeResult };
   verify_connection_preview: { args: { client: ConnectionClient; confirmation: string }; result: ModelsCheckReport };

@@ -94,6 +94,7 @@ pub struct PortalAccount {
     probe: Box<Probe>,
     codex: Mutex<Session>,
     claude: Mutex<Session>,
+    antigravity: Mutex<Session>,
     local_cooldown: Option<(std::path::PathBuf, String)>,
 }
 
@@ -110,6 +111,7 @@ impl PortalAccount {
             probe: Box::new(probe),
             codex: Mutex::default(),
             claude: Mutex::default(),
+            antigravity: Mutex::default(),
             local_cooldown: None,
         }
     }
@@ -171,7 +173,7 @@ impl PortalAccount {
         let session = match client {
             PortalClient::Codex => &self.codex,
             PortalClient::Claude => &self.claude,
-            PortalClient::Antigravity => return self.status(PortalAccountMode::Direct),
+            PortalClient::Antigravity => &self.antigravity,
         };
         if self.policy.balance.is_none() && self.policy.validation.is_none() {
             return self.status(PortalAccountMode::Direct);

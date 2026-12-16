@@ -15,7 +15,7 @@ use crate::{
     connections::ConnectionIpcState,
     flavor::{
         CodexBalanceCurrency, CodexBalanceResponseFormat, CodexNewApiBalanceScope, PortalAction,
-        PortalHostPlacement, PortalPresentation,
+        PortalPresentation,
     },
     portal::{account_website, PortalClient},
 };
@@ -144,14 +144,15 @@ pub(crate) fn installation_policy(
             .map_err(|_| WorkbenchError::precondition("此发行版未授权 Codex 网页入口。"))?;
     }
     let sidebar = sidebar.with_web_actions(web_actions)?;
-    let sidebar = if portal
-        .requested_host_placements
-        .contains(&PortalHostPlacement::CodexNativeMenu)
-    {
-        sidebar.with_windows_menu()
-    } else {
-        sidebar
-    };
+    let badge_icon = portal
+        .badge_icon_data_url
+        .as_deref()
+        .or(flavor.branding.logo_data_url.as_deref());
+    let sidebar = sidebar.with_branding(
+        &portal.display_name,
+        badge_icon,
+        flavor.branding.theme_accent.as_deref(),
+    )?;
     Ok(Some(if assets.route_switch.is_some() {
         sidebar.with_route_switch(
             &flavor.flavor_id,

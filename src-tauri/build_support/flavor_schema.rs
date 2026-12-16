@@ -32,12 +32,17 @@ pub struct ConnectionPreset {
     pub id: String,
     pub name: String,
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<String>,
     pub base_url: String,
     pub model: String,
     pub sonnet_model: Option<String>,
     pub opus_model: Option<String>,
     pub haiku_model: Option<String>,
     pub subagent_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub wire_protocol: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]

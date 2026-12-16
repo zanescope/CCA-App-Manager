@@ -18,6 +18,7 @@ import type {
   ClaudePortalApplyResult,
   ClaudePortalRemoveResult,
   ClaudePortableCloneReport,
+  ClaudeProtocolApplyResult,
   ClaudeStatusLineApplyResult,
   ClaudeStatusLineRemoveResult,
   ClearOverridePacksReport,
@@ -42,6 +43,7 @@ import type {
   PackSummary,
   PortalClient,
   PortalPresentation,
+  ProcessCheckReport,
   QuitPolicy,
   RecoveryOutcome,
   RemotePackSyncReport,
@@ -141,12 +143,28 @@ export async function listenConnectionImport(onWake: () => void): Promise<() => 
   return listen<null>("cca://connection-import", () => onWake(), { target: "main" });
 }
 
+export function listConnectionProfiles(client: ConnectionClient) {
+  return invokeCommand("list_connection_profiles", { client });
+}
+
+export function deleteConnectionProfile(client: ConnectionClient, profileId: string) {
+  return invokeCommand("delete_connection_profile", { client, profileId });
+}
+
 export function getConnectionStatus(client: ConnectionClient) {
   return invokeCommand("get_connection_status", { client });
 }
 
 export function previewConnectionSwitch(client: ConnectionClient, selection: ConnectionSelection) {
   return invokeCommand("preview_connection_switch", { client, selection });
+}
+
+export function stageConnectionProvider(client: ConnectionClient, selection: ConnectionSelection) {
+  return invokeCommand("stage_connection_provider", { client, selection });
+}
+
+export function saveConnectionProvider(client: ConnectionClient, confirmation: string) {
+  return invokeCommand("save_connection_provider", { client, confirmation });
 }
 
 export function verifyConnectionPreview(client: ConnectionClient, confirmation: string) {
@@ -187,6 +205,7 @@ export async function scanAllApps(
         appVersion: null,
         hasBackup: false,
         localized: false,
+        portalInstalled: false,
         cliDetected: false,
         portableRecommended: false,
         notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
@@ -201,11 +220,13 @@ export async function scanAllApps(
         appVersion: null,
         hasBackup: false,
         localized: false,
+        portalInstalled: false,
         cliDetected: false,
         settingsPath: null,
         hasStaleApiKeyHelper: false,
         notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
       },
+      claudeInstallOptions: [],
       antigravity: {
         detected: false,
         installKind: "not-found",
@@ -214,6 +235,7 @@ export async function scanAllApps(
         appVersion: null,
         hasBackup: false,
         localized: false,
+        portalInstalled: false,
         cacheDirsFound: 0,
         notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
       },
@@ -487,6 +509,10 @@ export async function localizeAntigravity(
   });
 }
 
+export async function checkAppProcesses(app: string): Promise<ProcessCheckReport> {
+  return invokeCommand("check_app_processes", { app });
+}
+
 export async function closeAppProcesses(
   app: string,
   installRoot?: string | null,
@@ -687,6 +713,30 @@ export async function upgradeCodexMsixStore(params: {
     autoRelocalize: params.autoRelocalize ?? true,
     acceptUnverifiedUpgrade: params.acceptUnverifiedUpgrade ?? false,
     openStoreOnFallback: params.openStoreOnFallback ?? true,
+  });
+}
+
+export type ClaudeInstallTrack = "official" | "store";
+
+export async function configureClaudeProtocolHandler(
+  targetTrack?: ClaudeInstallTrack | null,
+  openSystemSettings = false,
+): Promise<ClaudeProtocolApplyResult> {
+  return invokeCommand("configure_claude_protocol_handler", {
+    targetTrack: targetTrack ?? null,
+    openSystemSettings,
+  });
+}
+
+export async function syncClientProtocolHandler(
+  app: "claude" | "codex" | "antigravity",
+  targetTrack?: ClaudeInstallTrack | null,
+  openSystemSettings = false,
+): Promise<ClaudeProtocolApplyResult> {
+  return invokeCommand("sync_client_protocol_handler", {
+    app,
+    targetTrack: targetTrack ?? null,
+    openSystemSettings,
   });
 }
 

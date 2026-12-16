@@ -313,7 +313,7 @@ fn desktop_preview_receipts_are_private_client_bound_single_use_and_enforce_lock
     assert_eq!(flavor["allowCustomEndpoints"], false);
     assert_eq!(
         status(&view),
-        json!({"slot":"Official","hasSavedProvider":false,"recoveryPending":false,"canReturnOfficial":false})
+        json!({"slot":"Official","hasSavedProvider":false,"hasStagedProvider":false,"recoveryPending":false,"canReturnOfficial":false})
     );
     let untrusted = json!({"client":"codex","selection":selection("gateway.fixture.test.other"),"policy":{"allowCustomEndpoints":true},"flavor":{"allowedEndpointHosts":["gateway.fixture.test.other"]}});
     assert_eq!(
@@ -372,10 +372,17 @@ fn desktop_preview_receipts_are_private_client_bound_single_use_and_enforce_lock
         confirm(&view, &stale).unwrap_err()["code"],
         "precondition_failed"
     );
+    let profiles = || invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+    assert_eq!(
+        profiles(),
+        json!([]),
+        "stale confirmation must not publish a profile"
+    );
     fs::write(f.home.join("config.toml"), CONFIG).unwrap();
     let provider = preview(&view, selection("gateway.fixture.test"));
     assert_eq!(confirm(&view, &provider).unwrap(), "Provider");
     assert!(confirm(&view, &provider).is_err());
+    assert_eq!(profiles().as_array().unwrap().len(), 1);
     assert_eq!(status(&view)["hasSavedProvider"], true);
     assert!(fs::read_to_string(f.home.join("config.toml"))
         .unwrap()
@@ -449,7 +456,7 @@ fn interrupted_switch_reopens_with_no_receipt_rechecks_flavor_and_replays_offici
     }
     assert_eq!(
         status(&view),
-        json!({"slot":"Official","hasSavedProvider":true,"recoveryPending":false,"canReturnOfficial":false})
+        json!({"slot":"Official","hasSavedProvider":true,"hasStagedProvider":false,"savedKeyHint":"fixt...-key","recoveryPending":false,"canReturnOfficial":false})
     );
     assert_eq!(
         fs::read(f.home.join("config.toml")).unwrap(),

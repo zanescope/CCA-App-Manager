@@ -36,6 +36,14 @@ impl PortalClient {
             Self::Antigravity => None,
         }
     }
+
+    pub(crate) fn status_connection(self) -> ConnectionClient {
+        match self {
+            Self::Codex => ConnectionClient::Codex,
+            Self::Claude => ConnectionClient::ClaudeDesktop,
+            Self::Antigravity => ConnectionClient::Antigravity,
+        }
+    }
 }
 
 pub(crate) fn unavailable() -> IpcError {
