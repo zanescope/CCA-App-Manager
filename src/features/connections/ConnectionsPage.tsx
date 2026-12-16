@@ -783,7 +783,7 @@ function ConnectionPanel({
   }
 
   const showPreview = useCallback(
-    async (prepare: () => Promise<PreviewBundle> | undefined) => {
+    async (prepare: () => Promise<PreviewBundle> | undefined, commitOfficial?: () => Promise<void>) => {
       invalidate();
       emitNotice(null);
       const id = generation.current;
@@ -800,7 +800,12 @@ function ConnectionPanel({
         syncTicket.current = result.synced
           ? { client: result.synced.client, confirmation: result.synced.preview.confirmation }
           : null;
-        setPreview(result);
+        if (commitOfficial && result.primary.from === "Provider" && result.primary.to === "Official" &&
+            !result.primary.synchronizeHistory && !result.synced && !result.syncWarning) {
+          await commitOfficial();
+        } else {
+          setPreview(result);
+        }
       } catch (cause) {
         if (id !== generation.current) return;
         emitNotice({ text: operationError(cause), error: true });
@@ -823,6 +828,11 @@ function ConnectionPanel({
     const resolvedTarget = target ?? activeFormMode ?? "official";
     if (pendingImport) importStage.current = "previewRequested";
     return showPreview(() => sendPreview(resolvedTarget));
+  }
+
+  function returnToOfficial(): Promise<void> {
+    if (pendingImport || pending || status?.slot !== "Provider") return requestPreview("official");
+    return showPreview(() => sendPreview("official"), () => apply("confirm", { directOfficial: true }));
   }
 
   function switchProvider(direct: boolean) {
@@ -1064,7 +1074,7 @@ function ConnectionPanel({
 
   async function apply(
     kind: "confirm" | "recover",
-    opts?: { verifiedLatencyMs?: number | null; companionPreviewWarning?: string | null },
+    opts?: { verifiedLatencyMs?: number | null; companionPreviewWarning?: string | null; directOfficial?: boolean },
   ) {
     const confirmation = ticket.current;
     const companion = kind === "confirm" ? syncTicket.current : null;
@@ -1162,12 +1172,13 @@ function ConnectionPanel({
         // the receipt even on failure. Never replay that receipt or a manual key.
         const target = processTargetForClient(client);
         if (kind === "confirm" && !pendingImport && target && errorCodeOf(cause) === "process_running") {
-          const canRetry = opts && selected && retrySavedSwitch.current;
+          const retry = opts?.directOfficial ? returnToOfficial
+            : opts && selected && retrySavedSwitch.current ? () => saveDirectProvider("switch") : undefined;
           setExitPrompt({
             client: target, clientName: clientNames[client], installRoot: null, processes: [],
             actionLabel: "切换配置", generation: id, closing: false,
-            mode: canRetry ? "continue" : "close-only",
-            retry: canRetry ? () => saveDirectProvider("switch") : undefined,
+            mode: retry ? "continue" : "close-only",
+            retry,
           });
         } else if (pendingImport)
           finishImport({ text: `${operationError(cause)} 如需继续导入，请重新打开链接。`, error: true });
@@ -1590,7 +1601,7 @@ function ConnectionPanel({
                 className="btn step-inline-btn"
                 disabled={mutating || phase !== null}
                 title="切换回官方订阅账号登录"
-                onAction={() => guardSwitch(() => requestPreview("official"))}
+                onAction={() => guardSwitch(returnToOfficial)}
               >
                 切换官方订阅
               </BusyButton>

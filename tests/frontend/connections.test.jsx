@@ -974,3 +974,36 @@ test("gateway indicator follows the live desktop route, independent of the edite
   expect(button("切换配置")).toBeTruthy();
   expect(byId("connection-profile-name").value).toBe("Other profile");
 });
+
+test.each(["closed","running","restarted","history"])("Claude official return handles %s without redundant confirmation", async scenario => {
+  ipc.getConnectionStatus.mockResolvedValue(provider);
+  const plan = { ...preview, from:"Provider", to:"Official", providerHost:null, synchronizeHistory:scenario === "history" };
+  ipc.previewConnectionSwitch.mockResolvedValueOnce(plan).mockResolvedValue({...plan,confirmation:"new-ticket"});
+  if (scenario === "running") ipc.checkAppProcesses.mockResolvedValue({runningProcesses:["Claude.exe"],blocking:true});
+  if (scenario === "restarted") ipc.confirmConnectionSwitch.mockRejectedValueOnce({code:"process_running"});
+  ipc.closeAppProcesses.mockImplementation(async () => {
+    ipc.checkAppProcesses.mockResolvedValue({runningProcesses:[],blocking:false});
+  });
+  ipc.confirmConnectionSwitch.mockImplementation(async () => {
+    ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+    return "Official";
+  });
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="claude-desktop" privacyMode={false} />
+  </BusyProvider></FlavorProvider>));
+  await click("切换官方订阅");
+  if (scenario === "running") {
+    await click("取消");
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    await click("切换官方订阅");
+  }
+  if (scenario === "running" || scenario === "restarted") await click("关闭并继续");
+  if (scenario === "history") {
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    await click("确认切换");
+  }
+  expect(ipc.confirmConnectionSwitch).toHaveBeenLastCalledWith("claude-desktop",scenario === "restarted" ? "new-ticket" : plan.confirmation);
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(scenario === "restarted" ? 2 : 1);
+  expect(button("确认切换")).toBeUndefined();
+  expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("官方账号");
+});
