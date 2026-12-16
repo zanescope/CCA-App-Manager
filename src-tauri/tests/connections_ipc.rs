@@ -202,9 +202,10 @@ impl Fixture {
         (app, view)
     }
 }
+const OTHER_KEY: &str = "fixture-Tab3-alternate-api-key";
 fn confidential(v: &Value) {
     let text = v.to_string();
-    for s in [KEY, OAUTH] {
+    for s in [KEY, OTHER_KEY, OAUTH] {
         assert!(!text.contains(s), "sensitive fixture reached a response");
         let encoded = s
             .as_bytes()
@@ -539,4 +540,98 @@ fn locked_build_returns_directly_to_official_from_a_disallowed_pending_provider(
     );
     clean_logs(&view);
     scan_journals(&fixture.root.join("state"));
+}
+
+#[test]
+fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
+    for custom in [false, true] {
+        let f = Fixture::new();
+        let (_app, view) = f.open_with_policy(&["gateway.fixture.test"], custom);
+        let list = || invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+        let request = |name: &str, key: &str, id: &Value| {
+            let mut body = selection("gateway.fixture.test");
+            body["apiKey"] = json!(key);
+            body["profileName"] = json!(name);
+            body["profileId"] = id.clone();
+            body
+        };
+        let save = |body: Value| {
+            let ticket = invoke(
+                &view,
+                "stage_connection_provider",
+                json!({"client":"codex","selection":body}),
+            )
+            .unwrap();
+            invoke(
+                &view,
+                "save_connection_provider",
+                json!({"client":"codex","confirmation":ticket["confirmation"]}),
+            )
+            .unwrap();
+        };
+        assert_eq!(list(), json!([]));
+        save(request("Primary", KEY, &Value::Null));
+        save(request("Secondary", OTHER_KEY, &Value::Null));
+        assert_eq!(
+            fs::read(f.home.join("config.toml")).unwrap(),
+            CONFIG.as_bytes()
+        );
+        let rows = list();
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        let id = |name: &str| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == name)
+                .unwrap()["id"]
+                .clone()
+        };
+        let a = id("Primary");
+        let b = id("Secondary");
+        assert_ne!(a, b);
+        save(request("Renamed", "", &a));
+        for (name, selected, expected, other) in [
+            ("Renamed", &a, KEY, OTHER_KEY),
+            ("Secondary", &b, OTHER_KEY, KEY),
+            ("Renamed", &a, KEY, OTHER_KEY),
+        ] {
+            let plan = preview(&view, request(name, "", selected));
+            assert_eq!(confirm(&view, &plan).unwrap(), "Provider");
+            let config = fs::read_to_string(f.home.join("config.toml")).unwrap();
+            assert!(config.contains(expected) && !config.contains(other));
+            let current = list();
+            let entries = current.as_array().unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(
+                entries.iter().filter(|row| row["isActive"] == true).count(),
+                1
+            );
+            let active = entries.iter().find(|row| row["isActive"] == true).unwrap();
+            assert_eq!(&active["id"], selected);
+            assert_eq!(active["name"], name);
+        }
+        for selected in [&a, &b] {
+            invoke(
+                &view,
+                "delete_connection_profile",
+                json!({"client":"codex","profileId":selected}),
+            )
+            .unwrap();
+        }
+        assert_eq!(list(), json!([]));
+        assert!(fs::read_to_string(f.home.join("config.toml"))
+            .unwrap()
+            .contains(KEY));
+        assert_eq!(
+            confirm(&view, &preview(&view, json!({"kind":"official"}))).unwrap(),
+            "Official"
+        );
+        assert_eq!(
+            fs::read(f.home.join("config.toml")).unwrap(),
+            CONFIG.as_bytes()
+        );
+        assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+        clean_logs(&view);
+        scan_journals(&f.root.join("state"));
+    }
 }
