@@ -9,6 +9,10 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(windows)]
+mod persistent;
+
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     len: u64,
@@ -92,6 +96,7 @@ impl Stamp {
     }
 }
 
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 struct FileFacts {
     stamp: Stamp,
     digest: String,
@@ -100,6 +105,7 @@ struct FileFacts {
 
 // Only cache successful, self-contained sidecar checks. A file list alone
 // cannot detect same-length edits, and directory mtimes miss nested writes.
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 #[derive(PartialEq, Eq)]
 struct TreeStamp {
     header: String,
@@ -147,8 +153,17 @@ impl TreeStamp {
 pub struct ScanDigestCache {
     files: Mutex<HashMap<PathBuf, FileFacts>>,
     trees: Mutex<HashMap<PathBuf, (TreeStamp, String)>>,
+    #[cfg(windows)]
+    disk: persistent::Storage,
 }
 impl ScanDigestCache {
+    fn mark_dirty(&self) {
+        #[cfg(windows)]
+        self.disk
+            .dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn verified_tree(
         &self,
         path: &Path,
@@ -175,6 +190,7 @@ impl ScanDigestCache {
                     trees.clear();
                 }
                 trees.insert(path.to_owned(), (before, value.clone()));
+                self.mark_dirty();
             }
         }
         Ok(digest)
@@ -208,6 +224,7 @@ impl ScanDigestCache {
                     verified_header: None,
                 },
             );
+            self.mark_dirty();
         }
         Ok(digest)
     }
@@ -249,6 +266,7 @@ impl ScanDigestCache {
                 {
                     if facts.stamp == stamp {
                         facts.verified_header = Some(header);
+                        self.mark_dirty();
                     }
                 }
             }

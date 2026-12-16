@@ -1067,6 +1067,10 @@ fn scan_results_inner(
     if !inspect_backups {
         return Ok(report);
     }
+    #[cfg(windows)]
+    coordinator
+        .scan_digests
+        .load_once(coordinator.shared_state.base_dir());
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
         for (i, target) in targets.iter().enumerate() {
@@ -1137,6 +1141,8 @@ fn scan_results_inner(
         }
     });
 
+    #[cfg(windows)]
+    coordinator.scan_digests.flush();
     if manual {
         coordinator.audit_store.try_push(AuditRecord {
             timestamp: Utc::now().to_rfc3339(),
