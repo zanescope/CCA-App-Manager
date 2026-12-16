@@ -126,6 +126,13 @@ impl PortalAccount {
         })
     }
 
+    pub(crate) async fn profile_balance(&self, url: &str, key: &str) -> Option<f64> {
+        match (self.probe)(url, key, PortalProbeKind::Balance).await {
+            PortalProbeResult::Balance { amount_cny } if amount_cny.is_finite() => Some(amount_cny),
+            _ => None,
+        }
+    }
+
     fn status(&self, mode: PortalAccountMode) -> PortalAccountStatus {
         PortalAccountStatus {
             mode,

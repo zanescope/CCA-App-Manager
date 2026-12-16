@@ -11,6 +11,7 @@ import {
   discardConnectionPreview,
   getConnectionStatus,
   listConnectionProfiles,
+  queryProfileBalance,
   deleteConnectionProfile,
   isTauriRuntime,
   previewConnectionImport,
@@ -330,6 +331,46 @@ type PanelProps = Pick<PageProps, "privacyMode" | "onApplied" | "onNotify" | "on
   finishImport: (result?: Notice | null) => void;
   prominent: boolean;
 };
+
+function ProfileBalance({ client, id }: { client: Parameters<typeof queryProfileBalance>[0]; id: string }) {
+  const [result, setResult] = useState<number | "reading" | "unavailable" | null>(null);
+  const version = useRef(0);
+  const hide = useCallback(() => {
+    version.current++;
+    setResult(null);
+  }, []);
+  useEffect(() => {
+    window.addEventListener("blur", hide);
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      version.current++;
+      window.removeEventListener("blur", hide);
+      document.removeEventListener("visibilitychange", hide);
+    };
+  }, [hide]);
+  useEffect(() => {
+    if (result === null || result === "reading") return;
+    const timer = window.setTimeout(hide, 30000);
+    return () => window.clearTimeout(timer);
+  }, [result, hide]);
+
+  async function query() {
+    if (typeof result === "number") return hide();
+    const request = ++version.current;
+    setResult("reading");
+    const amount = await queryProfileBalance(client, id).catch(() => null);
+    if (request === version.current) {
+      setResult(typeof amount === "number" && Number.isFinite(amount) ? amount : "unavailable");
+    }
+  }
+
+  return <button type="button" className="connection-balance" disabled={result === "reading"}
+    title={typeof result === "number" ? "点击隐藏余额" : "使用生效配置的已保存密钥，向同一服务商查询余额"}
+    onClick={() => void query()}>
+    {typeof result === "number" ? "余额 ¥" + result.toFixed(2) + " · 隐藏"
+      : result === "reading" ? "查询中…" : result === "unavailable" ? "暂不可用 · 重试" : "查余额"}
+  </button>;
+}
 
 function ConnectionPanel({
   client,
@@ -1270,6 +1311,7 @@ function ConnectionPanel({
 
   const gatewayActive = status?.slot === "Provider" && !pending && !statusError;
   const activeProfile = gatewayActive ? profiles.find(item => item.isActive) : undefined;
+  const balanceClient = client === "claude-desktop" ? "claude" : client === "claude-code" ? null : client;
   const appliedText = !gatewayActive ? null
     : privacyMode ? "生效中 · 已隐藏"
     : activeProfile ? "生效中 · " + activeProfile.name
@@ -1343,6 +1385,11 @@ function ConnectionPanel({
                   <span className="connection-applied" title={appliedText} aria-live="polite">
                     {appliedText}
                   </span>
+                )}
+                {activeProfile && !privacyMode && !phase && !mutating && balanceClient &&
+                  flavor.clientPortal?.balanceEnabled && flavor.clientPortal.clients[balanceClient] && (
+                  <ProfileBalance key={JSON.stringify([client,activeProfile.id,activeProfile.keyHint,activeProfile.profile])}
+                    client={balanceClient} id={activeProfile.id} />
                 )}
               </div>
               <input id="connection-profile-name" autoComplete="off" maxLength={120}

@@ -398,3 +398,26 @@ fn switching_official_while_balance_is_in_flight_drops_stale_evidence_before_rev
         assert_calls(&calls, &[Kind::Balance, Kind::Balance]);
     }
 }
+
+#[test]
+fn manual_balance_only_uses_active_saved_credentials_and_honors_privacy() {
+    let f = Fixture::new();
+    let upstream = Upstream::new(policy(), [Outcome::Balance { amount_cny: 12.34 }]);
+    let (_app, view) = f.with_portal_account(flavor(), Some(upstream.account));
+    select_provider(&view, KEY);
+    let profiles = invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+    let id = profiles[0]["id"].as_str().unwrap();
+    let query = |profile: &str| {
+        invoke(&view,"query_profile_balance",json!({"client":"codex","profileId":profile,"url":"https://other.invalid","apiKey":"untrusted"})).unwrap()
+    };
+    let privacy =
+        |hidden: bool| invoke(&view, "set_privacy_mode", json!({"privacyMode":hidden})).unwrap();
+    privacy(true);
+    assert!(query(id).is_null());
+    privacy(false);
+    assert!(query("unknown").is_null());
+    assert_eq!(query(id), json!(12.34));
+    return_official(&view);
+    assert!(query(id).is_null());
+    assert_calls(&upstream.calls, &[Kind::Balance]);
+}

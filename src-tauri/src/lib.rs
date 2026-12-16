@@ -215,6 +215,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::get_connection_status,
             commands::stage_connection_provider,
             commands::list_connection_profiles,
+            commands::query_profile_balance,
             commands::delete_connection_profile,
             commands::save_connection_provider,
             commands::preview_connection_switch,

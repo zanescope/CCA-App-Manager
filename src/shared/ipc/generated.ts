@@ -114,7 +114,7 @@ export type ClaudeStatusLineRemoveResult = { settingsPath: string, removed: bool
 
 export type ClearOverridePacksReport = { removedFiles: number, activePacks: Array<PackSummary>, };
 
-export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, codexInProcessSidebar: boolean, claudeAppMcpUrl: string | null, claudeAppOAuth?: ClaudeAppOAuth, antigravityAppMcpUrl: string | null, antigravityAppOAuth?: AntigravityAppOAuth, actions: Array<PortalAction>, };
+export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, balanceEnabled: boolean, codexInProcessSidebar: boolean, claudeAppMcpUrl: string | null, claudeAppOAuth?: ClaudeAppOAuth, antigravityAppMcpUrl: string | null, antigravityAppOAuth?: AntigravityAppOAuth, actions: Array<PortalAction>, };
 
 export type ClientProtocolStatus = { scheme: string, ccaProgid: string, registeredCommandExe: string | null, msixProtocolPresent: boolean, matchesActiveExe: boolean, win32ProgidRegistered: boolean, userChoiceProgid: string | null, };
 
@@ -428,6 +428,7 @@ export interface IpcCommands {
   preview_connection_switch: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: SwitchPreview };
   preview_deep_clean: { args: { app: TargetApp; cleanSelection: DeepCleanSelection }; result: DeepCleanPlan };
   preview_uninstall_plan: { args: { installId: string; selection: UninstallSelection }; result: UninstallPlan };
+  query_profile_balance: { args: { client: PortalClient; profileId: string }; result: number | null };
   recover_connection_switch: { args: { client: ConnectionClient }; result: ConnectionSlot };
   recover_pending_transaction: { args: { app: string; installRoot: string; txId: string }; result: RecoveryOutcome };
   remove_antigravity_in_process_portal: { args: { asarPath: string }; result: AntigravityPortalRemoveResult };

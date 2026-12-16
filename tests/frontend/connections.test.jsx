@@ -1007,3 +1007,28 @@ test.each(["closed","running","restarted","history"])("Claude official return ha
   expect(button("确认切换")).toBeUndefined();
   expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("官方账号");
 });
+
+test("balance is an explicit query for the active saved profile and clears on blur or privacy", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({...community,flavorId:"custom",clientPortal:{balanceEnabled:true,clients:{claude:true}}});
+  ipc.getConnectionStatus.mockResolvedValue(provider);
+  ipc.listConnectionProfiles.mockResolvedValue([{id:"live",name:"Active",isActive:true,profile:{base_url:preset.baseUrl,model:"fixture"}}]);
+  const panel = privacy => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="claude-desktop" privacyMode={privacy} />
+  </BusyProvider></FlavorProvider>));
+  await panel(false);
+  expect(ipc.queryProfileBalance).not.toHaveBeenCalled();
+  ipc.queryProfileBalance.mockResolvedValue(0);
+  await click("查余额");
+  expect(ipc.queryProfileBalance).toHaveBeenCalledWith("claude","live");
+  expect(container.textContent).toContain("余额 ¥0.00");
+  await act(async () => {window.dispatchEvent(new Event("blur"));});
+  expect(container.textContent).not.toContain("¥0.00");
+  let finish;
+  ipc.queryProfileBalance.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}));
+  await click("查余额");
+  await panel(true);
+  await act(async () => {finish(123.45);});
+  await panel(false);
+  expect(container.textContent).not.toContain("123.45");
+  expect(button("查余额")).toBeTruthy();
+});

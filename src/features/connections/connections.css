@@ -111,6 +111,18 @@
   flex: none;
 }
 
+.connection-balance {
+  flex: none;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
 .connection-applied {
   min-width: 0;
   overflow: hidden;

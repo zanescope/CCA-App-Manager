@@ -282,6 +282,7 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         "get_build_flavor",
         "get_connection_status",
         "list_connection_profiles",
+        "query_profile_balance",
         "delete_connection_profile",
         "stage_connection_provider",
         "save_connection_provider",

@@ -143,6 +143,10 @@ export async function listenConnectionImport(onWake: () => void): Promise<() => 
   return listen<null>("cca://connection-import", () => onWake(), { target: "main" });
 }
 
+export function queryProfileBalance(client: PortalClient, profileId: string) {
+  return invokeCommand("query_profile_balance", { client, profileId });
+}
+
 export function listConnectionProfiles(client: ConnectionClient) {
   return invokeCommand("list_connection_profiles", { client });
 }

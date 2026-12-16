@@ -1198,6 +1198,54 @@ pub fn list_connection_profiles(
         .map_err(public_error)
 }
 
+/// Manual query for the named, active saved profile. In particular, Claude's
+/// live gateway may contain an opaque token. Never send that token or accept
+/// a URL or credential from the renderer.
+#[tauri::command]
+pub async fn query_profile_balance(
+    client: PortalClient,
+    profile_id: String,
+    privacy: State<'_, workbench::PrivacyMode>,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<Option<f64>> {
+    portal::enabled_portal(&connections.flavor, client).ok_or_else(portal::unavailable)?;
+    let account = &connections.account;
+    let Some(balance) = &account.policy.balance else {
+        return Ok(None);
+    };
+    let policy = connections.flavor.endpoint_policy();
+    let endpoint = policy
+        .validated_endpoint(&balance.endpoint.url)
+        .map_err(|_| portal::unavailable())?;
+    let target = client.status_connection();
+    let vault = connections.vault.as_ref();
+    let active_key = || {
+        if privacy.read().ok()? {
+            return None;
+        }
+        let saved = state
+            .coordinator
+            .list_connection_profiles(target, &policy, vault)
+            .ok()?
+            .into_iter()
+            .find(|entry| entry.id == profile_id && entry.is_active)?;
+        let base = &saved.profile.base_url;
+        if policy.validated_endpoint(base).ok()?.origin() != endpoint.origin() {
+            return None;
+        }
+        state
+            .coordinator
+            .connection_profile_key(target, &profile_id, base, &policy, vault)
+            .ok()
+    };
+    let Some(key) = active_key() else {
+        return Ok(None);
+    };
+    let amount = account.profile_balance(&balance.endpoint.url, &key).await;
+    Ok(amount.filter(|_| active_key().as_ref() == Some(&key)))
+}
+
 #[tauri::command(async)]
 pub fn delete_connection_profile(
     client: ConnectionClient,
