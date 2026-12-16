@@ -36,6 +36,9 @@
   let accountInfo = null;
   let balanceDisplay = "";
   let balanceReadAt = 0;
+  let usageDisplay = "";
+  let groupName = "";
+  const hasDetails = () => Boolean(balanceDisplay || usageDisplay || groupName);
   let balanceHidden = false;
   let homepageVisible = false;
   let routeState = "unconfigured";
@@ -97,7 +100,7 @@
 
   function clearSensitiveDisplay() {
     clearDisplayTimers();
-    balanceDisplay = "";
+    balanceDisplay = usageDisplay = groupName = "";
     homepageVisible = false;
   }
 
@@ -239,7 +242,9 @@
       balanceText: balText,
       separateBalance: Boolean(scope && scope !== "accountAvailable"),
       remainingText: balanceDisplay,
-      amountMasked: !balanceDisplay,
+      usageDisplay,
+      groupName,
+      amountMasked: !hasDetails(),
       canToggleMask: false,
       actions: visibleWebActions(),
       noteText,
@@ -263,7 +268,7 @@
 
   function monitorDisplay(id) {
     clearDisplayTimers();
-    if (balanceDisplay || homepageVisible) {
+    if (hasDetails() || homepageVisible) {
       expiryTimer = setTimeout(() => {
         if (id !== seq) return;
         clearSensitiveDisplay();
@@ -282,8 +287,8 @@
         clearSensitiveDisplay();
         render();
       } else {
-        if (view.hidden !== false && balanceDisplay) {
-          balanceDisplay = "";
+        if (view.hidden !== false && hasDetails()) {
+          balanceDisplay = usageDisplay = groupName = "";
           balanceHidden = true;
           render();
         }
@@ -332,12 +337,16 @@
       if (info?.mode === "provider") {
         const balance = balanceEnabled && !info.hidden ? formattedBalance(info) : "";
         const showHomepage = info.homepageAvailable === true && webActions.some((a) => a[0] === "homepage");
-        if (balance || showHomepage) {
+        const usage = !info.hidden && typeof info.usageDisplay === "string" ? info.usageDisplay : "";
+        const group = !info.hidden && typeof info.groupName === "string" ? info.groupName : "";
+        if (balance || usage || group || showHomepage) {
           const view = await invoke("display");
           if (id !== seq || document.hidden) return;
           if (view?.active === true) {
             if (view.hidden === false) {
               balanceDisplay = balance;
+              usageDisplay = usage;
+              groupName = group;
               balanceReadAt = Date.now();
               balanceHidden = false;
             } else if (balanceEnabled) {
@@ -678,7 +687,7 @@
       errorText = "";
       render();
       // A second account query during cooldown returns status only.
-      if (balanceDisplay && Date.now() - balanceReadAt < 60000) {
+      if (hasDetails() && Date.now() - balanceReadAt < 60000) {
         void Promise.all([refreshRouteStatus(), refreshThreadInfo()]).then(render);
       } else {
         void refreshAll();

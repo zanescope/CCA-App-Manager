@@ -165,6 +165,8 @@
       showBalance: Boolean(snap.hasBalanceEndpoint),
       balanceText: `账户余额：${amtLabel}`,
       remainingText: snap.amountDisplay,
+      usageDisplay: snap.usageDisplay,
+      groupName: snap.groupName,
       amountMasked: snap.amountMasked !== false,
       canToggleMask: true,
       actions: list,
@@ -184,7 +186,7 @@
     revealRequested = false;
     ++activeSeq;
     if (lastSnap) {
-      lastSnap = { ...lastSnap, amountMasked: true, amountDisplay: null };
+      lastSnap = { ...lastSnap, amountMasked: true, amountDisplay: null, usageDisplay: null, groupName: null };
       renderSnapshot(lastSnap);
     }
   }

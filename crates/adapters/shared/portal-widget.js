@@ -291,8 +291,8 @@ function createCcaUnifiedPortalWidget(adapter) {
       ".link-btn:disabled{opacity:0.55;cursor:default;}",
       ".balance-action{display:flex;align-items:center;gap:4px;}",
       ".balance-action .link-btn{min-width:0;flex:1;}",
-      ".link-amount{font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}",
-      ".link-recharge{margin-left:auto;padding:0 6px;white-space:nowrap;}",
+      ".link-amount{font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}",
+      ".link-caption{margin-left:auto;padding:0 6px;white-space:nowrap;flex-shrink:0;}",
       ".link-arrow{color:var(--cca-fg-muted);font-size:11px;flex-shrink:0;}",
       ".actions{display:flex;flex-wrap:wrap;gap:6px;padding-top:6px;border-top:1px solid var(--cca-border);}",
       ".sub-actions{display:none;flex-direction:column;gap:4px;}",
@@ -1014,9 +1014,14 @@ function createCcaUnifiedPortalWidget(adapter) {
         panelGlyph.textContent = brand.slice(0, 1).toUpperCase();
       }
 
-      // The launcher always identifies the brand. Amounts belong to the balance link.
-      const remaining = slot === "provider" && gatewayState === "active" &&
-        state.showBalance && state.amountMasked === false && state.remainingText;
+      // Only display explicitly supplied, unmasked account fields. Never infer usage
+      // from remaining credit or the current key's group from a profile nickname.
+      const canDisplay = slot === "provider" && gatewayState === "active" && state.amountMasked === false;
+      const details = new Map([
+        ["balance", [state.showBalance && !state.separateBalance && state.remainingText, "充值", "剩余额度"]],
+        ["usage", [state.usageDisplay, "记录", "用量"]],
+        ["keys", [state.groupName, "密钥", "当前分组"]],
+      ]);
       triggerLabel.textContent = brand;
       panelBrandText.textContent = brand;
       slotBadge.textContent = badgeText;
@@ -1058,14 +1063,17 @@ function createCcaUnifiedPortalWidget(adapter) {
           btn.setAttribute(`data-${attrPrefix}-action`, item.id);
           const lbl = document.createElement("span");
           const isBalance = inlineBalance && item.id === "balance";
-          if (isBalance && remaining) {
+          const [value, caption, description] = details.get(item.id) || [];
+          const text = canDisplay && typeof value === "string" ? value.trim() : "";
+          if (text && text.length <= 100 && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|sk-|bearer\s|:\/\//i.test(text)) {
             lbl.className = "link-amount";
-            lbl.textContent = remaining;
-            const recharge = document.createElement("span");
-            recharge.className = "link-recharge";
-            recharge.textContent = "充值";
-            btn.setAttribute("aria-label", "剩余额度 " + remaining + "，充值");
-            btn.append(lbl, recharge);
+            lbl.textContent = text;
+            lbl.title = text;
+            const suffix = document.createElement("span");
+            suffix.className = "link-caption";
+            suffix.textContent = caption;
+            btn.setAttribute("aria-label", description + " " + text + "，" + caption);
+            btn.append(lbl, suffix);
           } else {
             lbl.textContent = item.label;
             btn.appendChild(lbl);

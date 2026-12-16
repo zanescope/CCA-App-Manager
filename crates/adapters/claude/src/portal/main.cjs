@@ -1009,8 +1009,15 @@ function installClaudePortalMain(electron, options = {}) {
         };
       }
       if (balanceRequest?.route !== route) return null;
-      const value = await balanceRequest.value;
-      if (!Number.isFinite(value) || value < 0 || route !== await balanceRoute(event, getRootDir(), env)) return null;
+      const result = await balanceRequest.value;
+      if (route !== await balanceRoute(event, getRootDir(), env)) return null;
+      // Older helpers return only a number. Never forward arbitrary helper properties.
+      const amount = typeof result === "number" ? result : result?.amountCny;
+      const amountCny = Number.isFinite(amount) && amount >= 0 ? amount : null;
+      const usageDisplay = typeof result?.usageDisplay === "string" ? result.usageDisplay.trim() : "";
+      const groupName = typeof result?.groupName === "string" ? result.groupName.trim() : "";
+      const value = usageDisplay || groupName ? { amountCny, usageDisplay, groupName } : amountCny;
+      if (value === null) return null;
       displayRoutes.set(event.sender, route);
       return value;
     });

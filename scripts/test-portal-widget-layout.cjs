@@ -622,32 +622,44 @@ test("Claude Chat relays visible turns in both directions without submitting the
   }
 });
 
-test("Claude displays CNY only in the recharge link, preserves the launcher and clears on blur", async (t) => {
-  const { Window } = await import("happy-dom");
-  const win = new Window({ url: "app://-/index.html", width: 1200, height: 720 });
-  t.after(() => win.happyDOM.close());
-  const sandbox = {
-    window: win, document: win.document, setTimeout, clearTimeout,
-    NodeFilter: win.NodeFilter, MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
-    __ccaClaudePortalTestIpc: { invoke: async (ch, id) => {
-      if (ch.endsWith(":open-action")) sandbox.opened = id;
-      if (ch.endsWith(":get-state")) return {mode:"3p", brandName:"Fixture", balanceEnabled:true,
-        actions:[{id:"balance",label:"查余额 · 充值"}]};
-      if (ch.endsWith(":balance")) return 12.34;
-      return true;
-    }},
-  };
-  vm.runInNewContext(widgetSrc + "\n" + claudePreloadSrc, sandbox);
-  await new Promise(resolve => setTimeout(resolve, 40));
-  const shadow = win.document.getElementById("cca-claude-portal-host").shadowRoot;
-  assert.equal(shadow.querySelector(".brand-label").textContent, "Fixture");
-  assert.equal(shadow.querySelector(".balance-row").style.display, "none");
-  const link = shadow.querySelector(".link-btn");
-  assert.deepEqual(Array.from(link.children, node => node.textContent), ["¥12.34", "充值", "↗"]);
-  trustedClick(win, link);
-  assert.equal(sandbox.opened, "balance");
-  win.dispatchEvent(new win.Event("blur"));
-  assert.equal(shadow.querySelector(".brand-label").textContent, "Fixture");
-  assert.doesNotMatch(shadow.innerHTML, /12\.34/);
-  assert.match(shadow.querySelector(".link-btn").textContent, /查余额 · 充值/);
-});
+for (const [scenario, account, expected] of [
+  ["balance only", 12.34, [["¥12.34", "充值", "↗"], ["使用记录对账", "↗"], ["API 密钥与分组", "↗"]]],
+  ["all", {amountCny:0, usageDisplay:"今日 ¥0.00", groupName:"团队 A"},
+    [["¥0.00", "充值", "↗"], ["今日 ¥0.00", "记录", "↗"], ["团队 A", "密钥", "↗"]]],
+  ["group only", {groupName:"团队 A", usageDisplay:"  "},
+    [["查余额 · 充值", "↗"], ["使用记录对账", "↗"], ["团队 A", "密钥", "↗"]]],
+  ["usage only", {usageDisplay:"今日 120 tokens", groupName:"sk-private"},
+    [["查余额 · 充值", "↗"], ["今日 120 tokens", "记录", "↗"], ["API 密钥与分组", "↗"]]],
+]) {
+  test("Claude portal updates only available fields and keeps all links: " + scenario, async (t) => {
+    const { Window } = await import("happy-dom");
+    const win = new Window({ url: "app://-/index.html", width: 1200, height: 720 });
+    t.after(() => win.happyDOM.close());
+    const sandbox = {
+      window: win, document: win.document, setTimeout, clearTimeout,
+      NodeFilter: win.NodeFilter, MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
+      __ccaClaudePortalTestIpc: { invoke: async (ch, id) => {
+        if (ch.endsWith(":open-action")) sandbox.opened = id;
+        if (ch.endsWith(":get-state")) return {mode:"3p", brandName:"Fixture", balanceEnabled:true,
+          actions:[{id:"balance",label:"查余额 · 充值"},{id:"usage",label:"使用记录对账"},{id:"keys",label:"API 密钥与分组"}]};
+        if (ch.endsWith(":balance")) return account;
+        return true;
+      }},
+    };
+    vm.runInNewContext(widgetSrc + "\n" + claudePreloadSrc, sandbox);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const shadow = win.document.getElementById("cca-claude-portal-host").shadowRoot;
+    assert.equal(shadow.querySelector(".brand-label").textContent, "Fixture");
+    assert.equal(shadow.querySelector(".balance-row").style.display, "none");
+    const links = Array.from(shadow.querySelectorAll(".link-btn"));
+    assert.deepEqual(links.map(link => Array.from(link.children, node => node.textContent)), expected);
+    for (const [index, link] of links.entries()) {
+      trustedClick(win, link);
+      assert.equal(sandbox.opened, ["balance", "usage", "keys"][index]);
+    }
+    win.dispatchEvent(new win.Event("blur"));
+    assert.equal(shadow.querySelector(".brand-label").textContent, "Fixture");
+    assert.doesNotMatch(shadow.innerHTML, /12\.34|团队 A|今日|sk-private|¥0\.00/);
+    assert.match(shadow.querySelector(".link-btn").textContent, /查余额 · 充值/);
+  });
+}

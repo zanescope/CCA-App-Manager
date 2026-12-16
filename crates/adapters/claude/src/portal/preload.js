@@ -24,6 +24,9 @@
   let lastState = null;
   let widgetApi = null;
   let remaining = "";
+  let usageDisplay = "";
+  let groupName = "";
+  const hasDetails = () => Boolean(remaining || usageDisplay || groupName);
   let refreshedAt = 0;
   let generation = 0;
   let monitor = 0;
@@ -38,7 +41,7 @@
     clearTimeout(retry);
     clearTimeout(monitor);
     clearTimeout(expiry);
-    remaining = "";
+    remaining = usageDisplay = groupName = "";
     querying = false;
     if (lastState) renderState(lastState);
   }
@@ -316,7 +319,9 @@
       showBalance: isProvider && Boolean(remaining),
       balanceText: remaining ? "剩余额度 " + remaining : "",
       remainingText: remaining,
-      amountMasked: !remaining,
+      usageDisplay,
+      groupName,
+      amountMasked: !hasDetails(),
       actions: list,
       allowSwitch: st.allowModeRelaunch !== false,
       switchLabel: isProvider ? "切回官方订阅" : `切换至 ${brand} 网关`,
@@ -341,7 +346,7 @@
     lastState = st;
     if (st.mode !== "3p" || !st.balanceEnabled || !isLocal3p || !focused || document.hidden) return conceal();
     renderState(st);
-    if (querying || (remaining && Date.now() - refreshedAt < (force ? 3000 : 60000))) return;
+    if (querying || (hasDetails() && Date.now() - refreshedAt < (force ? 3000 : 60000))) return;
     // Refocusing within the main process cooldown must not leave a blank label.
     clearTimeout(retry);
     const delay = 3200 - (Date.now() - attempted);
@@ -354,15 +359,19 @@
     const id = ++generation;
     clearTimeout(monitor);
     clearTimeout(expiry);
-    if (remaining) {
-      remaining = "";
+    if (hasDetails()) {
+      remaining = usageDisplay = groupName = "";
       renderState(st);
     }
-    const amount = await ipc.invoke("cca-claude-portal:balance").catch(() => null);
+    const account = await ipc.invoke("cca-claude-portal:balance").catch(() => null);
     if (id !== generation) return;
     querying = false;
-    if (!Number.isFinite(amount) || amount < 0 || !focused || document.hidden) return;
-    remaining = "¥" + amount.toFixed(2);
+    if (!focused || document.hidden) return;
+    const amount = typeof account === "number" ? account : account?.amountCny;
+    if (Number.isFinite(amount) && amount >= 0) remaining = "¥" + amount.toFixed(2);
+    if (typeof account?.usageDisplay === "string") usageDisplay = account.usageDisplay;
+    if (typeof account?.groupName === "string") groupName = account.groupName;
+    if (!hasDetails()) return;
     refreshedAt = Date.now();
     renderState(lastState);
     watchDisplay(id);
