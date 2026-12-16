@@ -181,6 +181,47 @@ fn assert_jsonl(path: &Path, id: &str, provider: &str) {
 }
 
 #[test]
+fn provider_library_import_edit_isolation_and_deletion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let client = Client::Codex;
+    let mut p = profile();
+    let list = || engine.list_provider_profiles(&f.home, client).unwrap();
+    assert!(list().is_empty());
+    engine.save_provider(&f.home, client, &p, KEY).unwrap();
+    let imported = list()[0].id.clone();
+    let id = engine
+        .save_provider_profile(&f.home, client, None, Some("Secondary"), &p, KEY)
+        .unwrap();
+    assert_eq!(list().len(), 2);
+    assert!(!serde_json::to_string(&list()).unwrap().contains(KEY));
+    assert!(engine
+        .provider_profile_key(&f.home, client, &id, "https://another.fixture.test")
+        .is_err());
+    let key = engine
+        .provider_profile_key(&f.home, client, &id, &p.base_url)
+        .unwrap();
+    assert_eq!(key.as_str(), KEY);
+    p.model = "updated".into();
+    engine
+        .save_provider_profile(&f.home, client, Some(&id), Some("Edited"), &p, &key)
+        .unwrap();
+    assert_eq!(list()[1].profile.model, "updated");
+    assert_eq!(list()[1].name, "Edited");
+    for entry in [&imported, &id] {
+        engine
+            .delete_provider_profile(&f.home, client, entry)
+            .unwrap();
+    }
+    assert!(list().is_empty());
+    assert!(engine
+        .save_provider_profile(&f.home, client, Some(&id), None, &p, KEY)
+        .is_err());
+}
+
+#[test]
 fn codex_official_provider_and_saved_provider_preserve_raw_oauth_and_all_chat_records() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());
@@ -1761,4 +1802,237 @@ fn claude_desktop_stock_empty_default_entry_counts_as_official_while_real_3p_ent
     // 3. Dangling appliedId (missing file) must also fail closed
     fs::remove_file(f2.home.join(format!("configLibrary/{default_id}.json"))).unwrap();
     assert_eq!(f2.engine().status(&f2.home, client).unwrap().slot, None);
+
+    // 4. Stale `"deploymentMode": "3p"` on `claude_desktop_config.json` with stock empty `{}` Default
+    // entry (zero third-party routing keys) must be adoptable, and switching back to Official restores "1p".
+    let tmp3 = tempfile::tempdir().unwrap();
+    let f3 = Fixture::at(tmp3.path());
+    let cfg3 = fixture_file(
+        &f3.home,
+        "claude_desktop_config.json",
+        br#"{"preferences":{},"deploymentMode":"3p"}"#,
+    );
+    let meta3 = fixture_file(
+        &f3.home,
+        "configLibrary/_meta.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "appliedId": default_id,
+            "entries": [{"id": default_id, "name": "Default"}]
+        }))
+        .unwrap(),
+    );
+    let entry3 = fixture_file(&f3.home, &format!("configLibrary/{default_id}.json"), b"{}");
+    assert_eq!(
+        f3.engine().status(&f3.home, client).unwrap().slot,
+        Some(Slot::Official)
+    );
+    assert_eq!(
+        select_on(&f3.engine(), &f3.home, client, Selection::Provider(&p, KEY)),
+        Slot::Provider
+    );
+    assert_eq!(json_file(&cfg3)["deploymentMode"], "3p");
+    assert_eq!(
+        select_on(&f3.engine(), &f3.home, client, official()),
+        Slot::Official
+    );
+    assert_eq!(json_file(&cfg3)["deploymentMode"], "1p");
+    assert_eq!(json_file(&meta3)["appliedId"], default_id);
+    assert_file(&entry3, b"{}");
+}
+
+#[test]
+fn save_provider_stores_credentials_without_touching_client_files_and_supports_deferred_switch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let config_path = f.home.join("config.toml");
+    let before_bytes = fs::read(&config_path).unwrap();
+
+    // 1. On Official slot: save_provider stores into vault without touching config.toml or needing client closed.
+    let p1 = profile();
+    let status = f
+        .engine()
+        .save_provider(&f.home, Client::Codex, &p1, KEY)
+        .unwrap();
+    assert_eq!(status.slot, Some(Slot::Official));
+    assert!(status.has_saved_provider);
+    assert!(!status.has_staged_provider);
+    assert_file(&config_path, &before_bytes);
+
+    // Later switching to SavedProvider applies the saved credentials cleanly.
+    assert_eq!(
+        select_on(
+            &f.engine(),
+            &f.home,
+            Client::Codex,
+            Selection::SavedProvider
+        ),
+        Slot::Provider
+    );
+    assert!(fs::read_to_string(&config_path).unwrap().contains(KEY));
+
+    // 2. While already on Provider slot: save_provider stages a new key without touching live config.toml,
+    // preserving the rollback baseline until the user explicitly applies the new config.
+    let live_bytes = fs::read(&config_path).unwrap();
+    let mut p2 = profile();
+    p2.model = "next-model".into();
+    let staged_status = f
+        .engine()
+        .save_provider(&f.home, Client::Codex, &p2, ROTATED_KEY)
+        .unwrap();
+    assert_eq!(staged_status.slot, Some(Slot::Provider));
+    assert!(staged_status.has_saved_provider);
+    assert!(staged_status.has_staged_provider);
+    assert_file(&config_path, &live_bytes);
+
+    // Applying SavedProvider consumes the staged credentials and clears has_staged_provider.
+    assert_eq!(
+        select_on(
+            &f.engine(),
+            &f.home,
+            Client::Codex,
+            Selection::SavedProvider
+        ),
+        Slot::Provider
+    );
+    let updated_text = fs::read_to_string(&config_path).unwrap();
+    assert!(updated_text.contains(ROTATED_KEY));
+    assert!(updated_text.contains("next-model"));
+    let settled = f.engine().status(&f.home, Client::Codex).unwrap();
+    assert_eq!(settled.slot, Some(Slot::Provider));
+    assert!(!settled.has_staged_provider);
+
+    // Returning to Official still restores the original config cleanly.
+    assert_eq!(
+        select_on(&f.engine(), &f.home, Client::Codex, official()),
+        Slot::Official
+    );
+    assert_file(&config_path, &before_bytes);
+}
+
+#[test]
+fn claude_desktop_save_provider_syncs_dormant_3p_profile_and_exposes_masked_key_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let client = Client::ClaudeDesktop;
+    let cfg = fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"mcpServers":{"demo":{"command":"node"}},"deploymentMode":"1p"}"#,
+    );
+    let meta = fixture_file(&f.home, "configLibrary/_meta.json", br#"{"entries":[]}"#);
+    let gateway = f.home.join(DESKTOP_GATEWAY);
+
+    let key1 = "sk-abcd1234567890wxyz";
+    let key2 = "sk-efgh9876543210mnop";
+    let p = profile();
+
+    // First save writes dormant 3P profile while keeping deploymentMode = "1p".
+    let status1 = f.engine().save_provider(&f.home, client, &p, key1).unwrap();
+    assert_eq!(status1.slot, Some(Slot::Official));
+    assert!(status1.has_saved_provider);
+    assert!(!status1.has_staged_provider);
+    assert_eq!(status1.saved_key_hint.as_deref(), Some("sk-abcd...wxyz"));
+    assert_eq!(json_file(&cfg)["deploymentMode"], "1p");
+    assert_eq!(json_file(&cfg)["mcpServers"]["demo"]["command"], "node");
+    // Dormant save must NOT set appliedId so opening Claude Desktop stays on 1P Official.
+    assert!(json_file(&meta).get("appliedId").is_none());
+    assert!(json_file(&meta)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b"));
+    assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], key1);
+
+    // Second save updates the dormant profile and masked hint cleanly.
+    let status2 = f.engine().save_provider(&f.home, client, &p, key2).unwrap();
+    assert_eq!(status2.saved_key_hint.as_deref(), Some("sk-efgh...mnop"));
+    assert_eq!(json_file(&cfg)["deploymentMode"], "1p");
+    assert!(json_file(&meta).get("appliedId").is_none());
+    assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], key2);
+
+    // Switching to SavedProvider activates 3p + appliedId without conflict, and returning to Official succeeds.
+    assert_eq!(
+        select_on(&f.engine(), &f.home, client, Selection::SavedProvider),
+        Slot::Provider
+    );
+    assert_eq!(json_file(&cfg)["deploymentMode"], "3p");
+    assert_eq!(
+        json_file(&meta)["appliedId"],
+        "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b"
+    );
+    assert_eq!(
+        select_on(&f.engine(), &f.home, client, official()),
+        Slot::Official
+    );
+    assert_eq!(json_file(&cfg)["deploymentMode"], "1p");
+}
+
+#[test]
+fn claude_desktop_sync_dormant_provider_migrates_legacy_v1_saved_slot_on_empty_default_3p() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let client = Client::ClaudeDesktop;
+    let default_id = "f1c72f57-931e-4f2c-9633-9684ff69ce40";
+    let cfg = fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"coworkUserFilesPath":"C:\\Users\\demo\\Claude","preferences":{},"deploymentMode":"3p"}"#,
+    );
+    let meta = fixture_file(
+        &f.home,
+        "configLibrary/_meta.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "appliedId": default_id,
+            "entries": [{"id": default_id, "name": "Default"}]
+        }))
+        .unwrap(),
+    );
+    fixture_file(&f.home, &format!("configLibrary/{default_id}.json"), b"{}");
+    let gateway = f.home.join(DESKTOP_GATEWAY);
+
+    // Save once via engine, then simulate a legacy V1 state where current.json had format "V1"
+    // and configLibrary had not been written yet.
+    let key = "sk-fixture-legacy-config-0000";
+    let p = profile();
+    let _ = f.engine().save_provider(&f.home, client, &p, key).unwrap();
+    fs::remove_file(&gateway).unwrap();
+    fs::write(
+        &meta,
+        serde_json::to_vec(&serde_json::json!({
+            "appliedId": default_id,
+            "entries": [{"id": default_id, "name": "Default"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &cfg,
+        br#"{"coworkUserFilesPath":"C:\\Users\\demo\\Claude","preferences":{},"deploymentMode":"3p"}"#,
+    )
+    .unwrap();
+    let (_, outer) = f.shared.install_dir_for(&f.home).unwrap();
+    let current_path = outer.join("connection-claude-desktop").join("current.json");
+    let mut current_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&current_path).unwrap()).unwrap();
+    current_json["format"] = "V1".into();
+    fs::write(&current_path, serde_json::to_vec(&current_json).unwrap()).unwrap();
+
+    // Calling sync_desktop_dormant_provider migrates once, populates configLibrary, and sets 1p.
+    assert!(f
+        .engine()
+        .sync_desktop_dormant_provider(&f.home, client)
+        .unwrap());
+    assert!(!f
+        .engine()
+        .sync_desktop_dormant_provider(&f.home, client)
+        .unwrap());
+    assert_eq!(json_file(&cfg)["deploymentMode"], "1p");
+    assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], key);
+    assert_eq!(json_file(&meta)["appliedId"], default_id);
+    assert!(json_file(&meta)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b"));
 }

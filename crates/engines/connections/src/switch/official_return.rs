@@ -11,6 +11,9 @@ impl Pending {
         if let Some(id) = &pending.previous {
             valid_revision(id)?;
         }
+        if let Some(id) = &pending.previous_staged {
+            valid_revision(id)?;
+        }
         match (&pending.format, &pending.supersedes, &pending.live) {
             (Format::V1, None, None) | (Format::CodexLiveV4, None, Some(_)) => (),
             (Format::OfficialReturnV2, Some(old), None)
@@ -32,6 +35,7 @@ impl PriorSwitch {
             format: Format::V1,
             tx: self.tx.clone(),
             previous: self.previous.clone(),
+            previous_staged: None,
             supersedes: None,
             live: None,
         }

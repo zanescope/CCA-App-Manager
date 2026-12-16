@@ -67,7 +67,7 @@ pub(super) fn normalize_wire_protocol(raw: Option<&str>) -> Result<&'static str,
     }
 }
 
-fn normalize_gateway_url(raw: &str, wire_protocol: &str) -> String {
+pub(super) fn normalize_gateway_url(raw: &str, wire_protocol: &str) -> String {
     let clean = raw.trim_end_matches('/');
     if wire_protocol == "genai" {
         if let Some(stripped) = clean.strip_suffix("/v1beta") {
@@ -115,6 +115,32 @@ pub(super) fn validate_official(current: &ProfileFiles) -> Result<(), ProfileErr
         return Err(ProfileError::Conflict(CONFIG));
     }
     Ok(())
+}
+
+pub(crate) fn antigravity_probe_route(
+    current: &ProfileFiles,
+) -> Result<Option<super::ProbeRoute>, ProfileError> {
+    let config = object(file(current, CONFIG)?, CONFIG)?;
+    let Some(Value::Object(gw)) = config.get("gateway") else {
+        return Ok(None);
+    };
+    if gw.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let Some(url) = gw
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let token = gw
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Ok(Some(super::ProbeRoute::new(url, token)))
 }
 
 pub(super) fn provider(

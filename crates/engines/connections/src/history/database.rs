@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
     time::Duration,
@@ -98,6 +99,37 @@ fn save_backup(source: &Connection, dst: &Path) -> Result<String> {
 }
 
 type RowChanges = Vec<Change<Option<String>>>;
+
+pub(super) fn summarize(
+    path: &Path,
+    active: &str,
+    other: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let connection = readonly(path)?;
+    let _ = connection.busy_timeout(Duration::from_millis(500));
+    let mut query = connection.prepare(
+        "SELECT id, model_provider FROM threads
+         WHERE model_provider IS NULL OR model_provider COLLATE BINARY IN (?1, ?2)",
+    )?;
+    let rows = query.query_map([active, other], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut matching = BTreeSet::new();
+    let mut mismatched = BTreeSet::new();
+    for row in rows {
+        let (id, provider) = row?;
+        if id.is_empty() {
+            continue;
+        }
+        let effective = provider.as_deref().unwrap_or("openai");
+        if effective == active {
+            matching.insert(id);
+        } else if effective == other {
+            mismatched.insert(id);
+        }
+    }
+    Ok((matching, mismatched))
+}
 
 pub(super) fn plan(
     path: &Path,

@@ -48,7 +48,11 @@ impl Materialize<'_> {
         // An unsealed backup belongs to an interrupted preparation and has no live effects.
         tx_engine::remove_tree_no_links(&dir)?;
         let saved: Saved = scope.secret(self.vault, id, "slot")?;
-        let origin = scope.read_origin(self.vault, id, &saved.origin_hash)?;
+        let origin = if saved.origin_hash.is_empty() {
+            HistoryOrigin::default()
+        } else {
+            scope.read_origin(self.vault, id, &saved.origin_hash)?
+        };
         let to_provider = target.slot == Slot::Provider;
         let Some((plan, extended)) =
             history::prepare_tail(&scope.home, &dir, to_provider, &origin)?

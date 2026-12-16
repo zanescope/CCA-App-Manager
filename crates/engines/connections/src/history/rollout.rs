@@ -190,13 +190,12 @@ pub(super) fn read_header(path: &Path) -> Result<Option<Header>> {
     Header::parse(&line)
 }
 
-pub(super) fn locations(home: &Path) -> Result<std::collections::BTreeMap<String, PathBuf>> {
-    let mut map = std::collections::BTreeMap::new();
+pub(super) fn locations(home: &Path) -> Result<std::collections::BTreeMap<String, Vec<PathBuf>>> {
+    let mut map: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
     for rel in files(home)? {
         if let Some(header) = read_header(&super::scoped_path(home, &rel)?)? {
-            if map.insert(header.id, rel).is_some() {
-                return Err(HistoryError::Conflict);
-            }
+            map.entry(header.id).or_default().push(rel);
         }
     }
     Ok(map)

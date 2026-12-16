@@ -1,0 +1,217 @@
+use super::*;
+use zeroize::Zeroizing;
+
+#[derive(Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedConnectionProfile {
+    pub id: String,
+    pub name: String,
+    pub profile: ProviderProfile,
+    pub key_hint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredProvider {
+    id: String,
+    name: String,
+    profile: ProviderProfile,
+    key: String,
+}
+
+impl Drop for StoredProvider {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ProviderLibrary {
+    entries: Vec<StoredProvider>,
+}
+
+impl<'a> ConnectionEngine<'a> {
+    fn provider_library(&self, scope: &Scope) -> Result<ProviderLibrary> {
+        let key = format!("{}-provider-library", scope.id);
+        if let Some(bytes) = self.vault.get(&key)? {
+            return decode(bytes.as_slice());
+        }
+        let mut library = ProviderLibrary::default();
+        if let Some((_, profile, secret)) =
+            self.saved_provider_credentials(&scope.home, scope.client)?
+        {
+            let name = url::Url::parse(&profile.base_url)
+                .map_err(|_| Error::Invalid)?
+                .host_str()
+                .ok_or(Error::Invalid)?
+                .to_string();
+            library.entries.push(StoredProvider {
+                id: "profile-imported".into(),
+                name,
+                profile,
+                key: secret.as_str().to_owned(),
+            });
+        }
+        Ok(library)
+    }
+
+    pub fn list_provider_profiles(
+        &self,
+        home: &Path,
+        client: Client,
+    ) -> Result<Vec<SavedConnectionProfile>> {
+        let scope = Scope::new(self.shared, home, client)?;
+        let tx = tx_engine::next_tx_id("connection-library");
+        let _lock =
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
+        let library = self.provider_library(&scope)?;
+        Ok(library
+            .entries
+            .iter()
+            .filter(|entry| {
+                self.endpoints
+                    .validated_endpoint(&entry.profile.base_url)
+                    .is_ok()
+            })
+            .map(|entry| SavedConnectionProfile {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                profile: entry.profile.clone(),
+                key_hint: mask_saved_key_hint(&entry.key),
+            })
+            .collect())
+    }
+
+    pub fn provider_profile_key(
+        &self,
+        home: &Path,
+        client: Client,
+        id: &str,
+        base_url: &str,
+    ) -> Result<Zeroizing<String>> {
+        tx_engine::validate_id(id)?;
+        let scope = Scope::new(self.shared, home, client)?;
+        self.provider_library(&scope)?
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == id && entry.profile.base_url == base_url)
+            .map(|entry| Zeroizing::new(entry.key.clone()))
+            .ok_or(Error::Conflict)
+    }
+
+    pub fn save_provider_profile(
+        &self,
+        home: &Path,
+        client: Client,
+        id: Option<&str>,
+        name: Option<&str>,
+        profile: &ProviderProfile,
+        key: &str,
+    ) -> Result<String> {
+        self.prepare_provider_profile(home, client, id, name, profile, key)?()
+    }
+
+    // Validate before touching the client. Publish only after the caller's operation succeeds.
+    pub fn prepare_provider_profile(
+        &self,
+        home: &Path,
+        client: Client,
+        id: Option<&str>,
+        name: Option<&str>,
+        profile: &ProviderProfile,
+        key: &str,
+    ) -> Result<impl FnOnce() -> Result<String> + 'a> {
+        self.stage_provider(profile, key)?;
+        let scope = Scope::new(self.shared, home, client)?;
+        let tx = tx_engine::next_tx_id("connection-library");
+        let _lock =
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
+        let slot = format!("{}-provider-library", scope.id);
+        let previous = self.vault.get(&slot)?;
+        let mut library = self.provider_library(&scope)?;
+        if let Some(id) = id {
+            if !library.entries.iter().any(|entry| {
+                entry.id == id
+                    && self
+                        .endpoints
+                        .validated_endpoint(&entry.profile.base_url)
+                        .is_ok()
+            }) {
+                return Err(Error::Conflict);
+            }
+        }
+        let id = id
+            .map(str::to_owned)
+            .unwrap_or_else(|| tx_engine::next_tx_id("profile"));
+        tx_engine::validate_id(&id)?;
+        let name = name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "{} · {}",
+                    url::Url::parse(&profile.base_url)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    profile.model
+                )
+            });
+        if name.chars().count() > 120
+            || name.chars().any(char::is_control)
+            || name.contains(key)
+            || name.contains("sk-")
+            || name.contains("Bearer ")
+        {
+            return Err(Error::Invalid);
+        }
+        let entry = StoredProvider {
+            id: id.clone(),
+            name,
+            profile: profile.clone(),
+            key: key.to_owned(),
+        };
+        if let Some(existing) = library.entries.iter_mut().find(|entry| entry.id == id) {
+            *existing = entry;
+        } else {
+            library.entries.push(entry);
+        }
+        let bytes = Zeroizing::new(encode(&library)?);
+        let (shared, flavor, vault) = (self.shared, self.flavor, self.vault);
+        Ok(move || {
+            let tx = tx_engine::next_tx_id("connection-library");
+            let _lock = shared.try_acquire_lock(&scope.home, flavor, &tx, "connection-library")?;
+            let current = vault.get(&slot)?;
+            if current.as_ref().map(|v| v.as_slice()) != previous.as_ref().map(|v| v.as_slice()) {
+                return Err(Error::Conflict);
+            }
+            vault.put(&slot, &bytes)?;
+            Ok(id)
+        })
+    }
+
+    pub fn delete_provider_profile(&self, home: &Path, client: Client, id: &str) -> Result<()> {
+        tx_engine::validate_id(id)?;
+        let scope = Scope::new(self.shared, home, client)?;
+        let tx = tx_engine::next_tx_id("connection-library");
+        let _lock =
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
+        let mut library = self.provider_library(&scope)?;
+        library.entries.retain(|entry| {
+            entry.id != id
+                || self
+                    .endpoints
+                    .validated_endpoint(&entry.profile.base_url)
+                    .is_err()
+        });
+        self.vault.put(
+            &format!("{}-provider-library", scope.id),
+            &Zeroizing::new(encode(&library)?),
+        )?;
+        Ok(())
+    }
+}

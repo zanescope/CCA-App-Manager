@@ -59,7 +59,7 @@ impl ConnectionEngine<'_> {
         endpoint_urls: &[&str],
     ) -> Result<PortalProbeContext> {
         use PortalProbeContext::{MissingKey, Official, Ready, Unavailable};
-        if endpoint_urls.is_empty() || matches!(client, Client::ClaudeCode | Client::Antigravity) {
+        if endpoint_urls.is_empty() || client == Client::ClaudeCode {
             return Ok(Unavailable);
         }
         let scope = Scope::new(self.shared, home, client)?;
@@ -112,7 +112,13 @@ impl ConnectionEngine<'_> {
                 profile_text::clear(&mut current);
                 route?
             }
-            Client::ClaudeCode | Client::Antigravity => return Ok(Unavailable),
+            Client::Antigravity => {
+                let mut current = scope.read_profiles()?;
+                let route = profiles::antigravity_probe_route(&current);
+                profile_text::clear(&mut current);
+                route?
+            }
+            Client::ClaudeCode => return Ok(Unavailable),
         };
         let Some(route) = route else {
             return Ok(Unavailable);

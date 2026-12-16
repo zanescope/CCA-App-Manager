@@ -161,12 +161,27 @@ fn codex_preserves_live_toml_edits_and_rotated_oauth_but_rejects_ambiguous_updat
     assert!(!err.to_string().contains("test-secret"));
     let mut live = after.clone();
     let cfg = config
-        .replace("model = \"primary\"", "model = \"other\"")
-        .replace("model=\"primary\"", "model=\"other\"");
+        .replace("model = \"primary\"", "model = \"gpt-6.3-astra\"")
+        .replace("model=\"primary\"", "model=\"gpt-6.3-astra\"");
     assert_ne!(cfg, config);
     put(&mut live, "config.toml", cfg.as_bytes());
+    let restored_after_model_pick = official(Client::Codex, &live, &before, &after).unwrap();
+    let restored_text =
+        std::str::from_utf8(restored_after_model_pick["config.toml"].as_ref().unwrap()).unwrap();
+    assert!(restored_text.contains("model='official'"));
+    assert!(!restored_text.contains(CODEX_PROVIDER_ID));
+    let mut foreign_provider = after.clone();
+    let foreign_cfg = config
+        .replace(
+            "model_provider = \"cca_managed\"",
+            "model_provider = \"other\"",
+        )
+        .replace("model_provider=\"cca_managed\"", "model_provider=\"other\"")
+        .replace("model_provider='cca_managed'", "model_provider='other'");
+    assert_ne!(foreign_cfg, config);
+    put(&mut foreign_provider, "config.toml", foreign_cfg.as_bytes());
     assert!(matches!(
-        official(Client::Codex, &live, &before, &after),
+        official(Client::Codex, &foreign_provider, &before, &after),
         Err(ProfileError::Conflict(_))
     ));
 }
