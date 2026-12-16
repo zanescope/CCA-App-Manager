@@ -13,6 +13,7 @@ members = [
     "crates/engines/connections",
     "crates/engines/verifier",
     "crates/adapters/codex",
+    "crates/adapters/codex-launcher",
     "crates/adapters/codex-sidebar-native",
     "crates/adapters/claude",
     "crates/adapters/antigravity",
@@ -20,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["CCA-App-Manager Contributors"]
