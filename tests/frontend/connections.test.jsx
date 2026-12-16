@@ -727,6 +727,7 @@ test("integrated 安装配置插件 option defaults checked, runs on save, and s
   };
 
   await renderWithPlugin();
+  expect(byId("connection-install-plugin").closest(".connection-toolbar-left")).not.toBeNull();
   expect(byId("connection-install-plugin")?.checked).toBe(true);
   expect(button("单独安装")?.disabled).toBe(false);
 
@@ -805,6 +806,7 @@ test.each([true, false])("saved profile round trip, custom endpoints %s", async 
     await input("connection-url", "https://other.fixture.test");
     expect(button("保存配置").disabled).toBe(true);
   }
+  expect(button("保存配置").nextElementSibling).toBe(button("删除配置"));
   await click("删除配置");
   expect(ipc.deleteConnectionProfile).not.toHaveBeenCalled();
   await click("确认从列表删除");

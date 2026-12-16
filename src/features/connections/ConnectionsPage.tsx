@@ -1258,13 +1258,6 @@ function ConnectionPanel({
                     setProfileName(name);
                   }
                 }} />
-              {selected && <div>
-                <button type="button" className="btn step-inline-btn" disabled={mutating || phase !== null || privacyMode}
-                  onClick={() => confirmDelete ? void removeProfile() : setConfirmDelete(true)}>
-                  {confirmDelete ? "确认从列表删除" : "删除配置"}
-                </button>
-                {confirmDelete && <button type="button" className="btn step-inline-btn" onClick={() => setConfirmDelete(false)}>取消删除</button>}
-              </div>}
             </div>
             <ProviderFields
               client={client}
@@ -1334,76 +1327,45 @@ function ConnectionPanel({
           </div>
         </div>
       ) : (
-        (allowPreview || Boolean(plugin?.available && !pendingImport && !pending)) && (
+        allowPreview && (
           <div className="connection-action-row">
-            {allowPreview && (
-              <BusyButton
-                busyKey={busyKey}
-                className={primaryBtnClass}
-                disabled={!canPreview || phase !== null}
-                title={(!canPreview && phase === null && previewDisabledHint) || undefined}
-                onAction={() => handlePrimaryAction()}
-              >
-                {pendingImport || activeFormMode !== "provider"
-                  ? phase === "preview"
-                    ? "正在预览…"
+            <BusyButton
+              busyKey={busyKey}
+              className={primaryBtnClass}
+              disabled={!canPreview || phase !== null}
+              title={(!canPreview && phase === null && previewDisabledHint) || undefined}
+              onAction={() => handlePrimaryAction()}
+            >
+              {pendingImport || activeFormMode !== "provider"
+                ? phase === "preview"
+                  ? "正在预览…"
+                  : phase === "confirm"
+                    ? "正在切换…"
+                    : "预览变更"
+                : phase === "preview"
+                  ? "准备配置…"
+                  : phase === "verify"
+                    ? "正在验证密钥…"
                     : phase === "confirm"
-                      ? "正在切换…"
-                      : "预览变更"
-                  : phase === "preview"
-                    ? "准备配置…"
-                    : phase === "verify"
-                      ? "正在验证密钥…"
-                      : phase === "confirm"
-                        ? "正在保存…"
-                        : "保存配置"}
-              </BusyButton>
-            )}
-            {plugin?.available && !pendingImport && !pending && (
-              <span className="connection-plugin-inline" role="group" aria-label="安装配置插件">
-                <label
-                  className={`checkbox-row connection-sync-toggle connection-plugin-toggle${!plugin.supported ? " is-disabled" : ""}`}
-                  title={
-                    !plugin.supported
-                      ? (plugin.unsupportedReason ?? "当前安装方式暂不支持配置插件")
-                      : plugin.installed
-                        ? "配置插件已安装，保存配置时自动跳过重复安装"
-                        : "保存配置时自动安装客户端配置插件"
-                  }
+                      ? "正在保存…"
+                      : "保存配置"}
+            </BusyButton>
+            {selected && activeFormMode === "provider" && flavor && canUseNew && !pendingImport && !pending && (
+              <>
+                <button
+                  type="button"
+                  className="btn step-inline-btn"
+                  disabled={mutating || phase !== null || privacyMode}
+                  onClick={() => confirmDelete ? void removeProfile() : setConfirmDelete(true)}
                 >
-                  <input
-                    id="connection-install-plugin"
-                    ref={plugin.focusRef}
-                    type="checkbox"
-                    checked={plugin.supported ? installPlugin : false}
-                    disabled={!plugin.supported || mutating || phase !== null}
-                    onChange={(e) => setInstallPlugin(e.target.checked)}
-                  />
-                  <span>安装配置插件</span>
-                  {plugin.installed && <span className="connection-plugin-badge">已安装</span>}
-                  {!plugin.supported && <span className="connection-plugin-badge">需先建副本</span>}
-                </label>
-                {plugin.supported && !plugin.installed && (
-                  <BusyButton
-                    busyKey={plugin.busyKey}
-                    className="connection-plugin-link"
-                    disabled={mutating || phase !== null}
-                    onAction={() => plugin.onInstall()}
-                  >
-                    单独安装
-                  </BusyButton>
+                  {confirmDelete ? "确认从列表删除" : "删除配置"}
+                </button>
+                {confirmDelete && (
+                  <button type="button" className="btn step-inline-btn" onClick={() => setConfirmDelete(false)}>
+                    取消删除
+                  </button>
                 )}
-                {plugin.supported && plugin.installed && (
-                  <BusyButton
-                    busyKey={plugin.busyKey}
-                    className="connection-plugin-link connection-plugin-link--muted"
-                    disabled={mutating || phase !== null}
-                    onAction={() => plugin.onRemove()}
-                  >
-                    移除
-                  </BusyButton>
-                )}
-              </span>
+              </>
             )}
             {syncTarget && !pendingImport && !pending && activeFormMode === "provider" && canUseNew && (
               <label className="checkbox-row connection-sync-toggle">
@@ -1446,6 +1408,52 @@ function ConnectionPanel({
           <span role="status" className={`status-badge ${statusPillClass}`} title={statusTitle}>
             {statusLabel}
           </span>
+          {!preview && plugin?.available && !pendingImport && !pending && (
+            <span className="connection-plugin-inline" role="group" aria-label="安装配置插件">
+              <label
+                className={`checkbox-row connection-sync-toggle connection-plugin-toggle${!plugin.supported ? " is-disabled" : ""}`}
+                title={
+                  !plugin.supported
+                    ? (plugin.unsupportedReason ?? "当前安装方式暂不支持配置插件")
+                    : plugin.installed
+                      ? "配置插件已安装，保存配置时自动跳过重复安装"
+                      : "保存配置时自动安装客户端配置插件"
+                }
+              >
+                <input
+                  id="connection-install-plugin"
+                  ref={plugin.focusRef}
+                  type="checkbox"
+                  checked={plugin.supported ? installPlugin : false}
+                  disabled={!plugin.supported || mutating || phase !== null}
+                  onChange={(e) => setInstallPlugin(e.target.checked)}
+                />
+                <span>安装配置插件</span>
+                {plugin.installed && <span className="connection-plugin-badge">已安装</span>}
+                {!plugin.supported && <span className="connection-plugin-badge">需先建副本</span>}
+              </label>
+              {plugin.supported && !plugin.installed && (
+                <BusyButton
+                  busyKey={plugin.busyKey}
+                  className="connection-plugin-link"
+                  disabled={mutating || phase !== null}
+                  onAction={() => plugin.onInstall()}
+                >
+                  单独安装
+                </BusyButton>
+              )}
+              {plugin.supported && plugin.installed && (
+                <BusyButton
+                  busyKey={plugin.busyKey}
+                  className="connection-plugin-link connection-plugin-link--muted"
+                  disabled={mutating || phase !== null}
+                  onAction={() => plugin.onRemove()}
+                >
+                  移除
+                </BusyButton>
+              )}
+            </span>
+          )}
         </div>
         {(showModeSelector ||
           canSwitchToOfficial ||
