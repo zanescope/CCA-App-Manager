@@ -374,6 +374,7 @@ impl OperationCoordinator {
         client: Client,
         id: Option<&str>,
         name: Option<&str>,
+        applying: bool,
         selection: Selection<'_>,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
@@ -387,7 +388,7 @@ impl OperationCoordinator {
             .connection_engine(policy, vault)
             .prepare_provider_profile(&home, client, id, name, profile, key)?;
         let result = apply()?;
-        publish()?;
+        publish(applying)?;
         Ok(result)
     }
 

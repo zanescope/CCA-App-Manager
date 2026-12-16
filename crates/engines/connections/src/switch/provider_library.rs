@@ -8,6 +8,7 @@ pub struct SavedConnectionProfile {
     pub name: String,
     pub profile: ProviderProfile,
     pub key_hint: Option<String>,
+    pub is_active: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +29,10 @@ impl Drop for StoredProvider {
 #[derive(Default, Serialize, Deserialize)]
 struct ProviderLibrary {
     entries: Vec<StoredProvider>,
+    // Disambiguate identical profiles after an explicit switch. Never sufficient
+    // by itself: always compare the applied profile and its credential as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_applied_id: Option<String>,
 }
 
 impl<'a> ConnectionEngine<'a> {
@@ -66,6 +71,39 @@ impl<'a> ConnectionEngine<'a> {
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
         let library = self.provider_library(&scope)?;
+        let active = scope.active()?;
+        let applied = if (client == Client::ClaudeDesktop || active.slot == Slot::Provider)
+            && !scope.has_pending()?
+        {
+            active
+                .provider
+                .as_deref()
+                .and_then(|id| scope.secret::<Saved>(self.vault, id, "slot").ok())
+        } else {
+            None
+        };
+        let applied = if client == Client::ClaudeDesktop
+            && self.observed_desktop_slot(&scope, applied.as_ref())? != Some(Slot::Provider)
+        {
+            None
+        } else {
+            applied
+        };
+        let active_id = applied.as_ref().and_then(|saved| {
+            let mut matches = library
+                .entries
+                .iter()
+                .filter(|entry| entry.profile == saved.profile && entry.key == saved.key);
+            let first = matches.next()?;
+            if matches.clone().next().is_none() {
+                return Some(first.id.as_str());
+            }
+            let last = library.last_applied_id.as_deref()?;
+            std::iter::once(first)
+                .chain(matches)
+                .find(|entry| entry.id == last)
+                .map(|entry| entry.id.as_str())
+        });
         Ok(library
             .entries
             .iter()
@@ -79,6 +117,7 @@ impl<'a> ConnectionEngine<'a> {
                 name: entry.name.clone(),
                 profile: entry.profile.clone(),
                 key_hint: mask_saved_key_hint(&entry.key),
+                is_active: active_id == Some(entry.id.as_str()),
             })
             .collect())
     }
@@ -109,7 +148,7 @@ impl<'a> ConnectionEngine<'a> {
         profile: &ProviderProfile,
         key: &str,
     ) -> Result<String> {
-        self.prepare_provider_profile(home, client, id, name, profile, key)?()
+        self.prepare_provider_profile(home, client, id, name, profile, key)?(false)
     }
 
     // Validate before touching the client. Publish only after the caller's operation succeeds.
@@ -121,7 +160,7 @@ impl<'a> ConnectionEngine<'a> {
         name: Option<&str>,
         profile: &ProviderProfile,
         key: &str,
-    ) -> Result<impl FnOnce() -> Result<String> + 'a> {
+    ) -> Result<impl FnOnce(bool) -> Result<String> + 'a> {
         self.stage_provider(profile, key)?;
         let scope = Scope::new(self.shared, home, client)?;
         let tx = tx_engine::next_tx_id("connection-library");
@@ -179,9 +218,13 @@ impl<'a> ConnectionEngine<'a> {
         } else {
             library.entries.push(entry);
         }
-        let bytes = Zeroizing::new(encode(&library)?);
+
         let (shared, flavor, vault) = (self.shared, self.flavor, self.vault);
-        Ok(move || {
+        Ok(move |applied| {
+            if applied {
+                library.last_applied_id = Some(id.clone());
+            }
+            let bytes = Zeroizing::new(encode(&library)?);
             let tx = tx_engine::next_tx_id("connection-library");
             let _lock = shared.try_acquire_lock(&scope.home, flavor, &tx, "connection-library")?;
             let current = vault.get(&slot)?;
@@ -208,6 +251,11 @@ impl<'a> ConnectionEngine<'a> {
                     .validated_endpoint(&entry.profile.base_url)
                     .is_err()
         });
+        if library.last_applied_id.as_deref() == Some(id)
+            && !library.entries.iter().any(|entry| entry.id == id)
+        {
+            library.last_applied_id = None;
+        }
         self.vault.put(
             &format!("{}-provider-library", scope.id),
             &Zeroizing::new(encode(&library)?),

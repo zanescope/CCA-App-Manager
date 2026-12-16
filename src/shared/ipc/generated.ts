@@ -168,7 +168,7 @@ export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvide
 
 export type ConnectionSlot = "Official" | "Provider";
 
-export type ConnectionStatus = { slot: ConnectionSlot | null, hasSavedProvider: boolean, hasStagedProvider: boolean, savedKeyHint?: string | null, recoveryPending: boolean, canReturnOfficial: boolean, };
+export type ConnectionStatus = { slot: ConnectionSlot | null, hasSavedProvider: boolean, hasStagedProvider: boolean, savedKeyHint?: string | null, activeModel?: string | null, recoveryPending: boolean, canReturnOfficial: boolean, };
 
 export type ContextLength = "standard" | "long" | "extended";
 
@@ -295,7 +295,7 @@ export type RelocalizeHandoffStatus = "not-requested" | "applied" | "awaiting-ba
 
 export type RemotePackSyncReport = { manifestSource: string, publishedAt: string, manifestSha256: string, updatedPacks: Array<PackSummary>, };
 
-export type SavedConnectionProfile = { id: string, name: string, profile: ProviderProfile, keyHint: string | null, };
+export type SavedConnectionProfile = { id: string, name: string, profile: ProviderProfile, keyHint: string | null, isActive: boolean, };
 
 export type StagedProviderPreview = { confirmation: string, providerHost: string | null, };
 

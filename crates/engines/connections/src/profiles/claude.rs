@@ -330,6 +330,50 @@ fn same_gateway(now: &Object, expected: &Object) -> bool {
             .all(|(k, v)| k == key || expected.get(k) == Some(v))
 }
 
+/// The in-app switch updates these selectors without writing CCA's transaction
+/// pointer. A retained gateway file alone does not mean it is in use.
+pub(crate) fn desktop_is_official(
+    live: &ProfileFiles,
+    applied_entry: Option<&[u8]>,
+) -> Result<bool, ProfileError> {
+    let settings = object(file(live, DESKTOP)?, DESKTOP)?;
+    let meta = object(file(live, META)?, META)?;
+    if let Some(id) = meta
+        .get("appliedId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if id == ID {
+            return Ok(false);
+        }
+        if !is_official_desktop_entry(applied_entry)? {
+            // The plugin can select a stock Default entry before its empty
+            // backing file exists. Don't infer Official for an unknown ID.
+            if applied_entry.is_some()
+                || !entries(&meta)?.iter().any(|v| {
+                    v.get("id").and_then(Value::as_str) == Some(id)
+                        && v.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.eq_ignore_ascii_case("Default"))
+                })
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(check_desktop_mode(&settings, &meta, applied_entry).is_ok())
+}
+
+pub(crate) fn desktop_gateway_matches(
+    live: &ProfileFiles,
+    applied: &ProfileFiles,
+) -> Result<bool, ProfileError> {
+    Ok(same_gateway(
+        &object(file(live, GATEWAY)?, GATEWAY)?,
+        &object(file(applied, GATEWAY)?, GATEWAY)?,
+    ))
+}
+
 /// Desktop can reselect the CCA entry itself and re-encode the gateway token
 /// while the workbench still records Official. Treat only that *active* entry
 /// like a running provider. Never accept a changed inactive file or reuse its
@@ -355,10 +399,7 @@ pub(crate) fn reselected_desktop_baseline(
         || ours.next().is_some()
         || expected.next().is_some()
         || has_desktop_third_party_keys(&settings)
-        || !same_gateway(
-            &object(file(live, GATEWAY)?, GATEWAY)?,
-            &object(file(applied, GATEWAY)?, GATEWAY)?,
-        )
+        || !desktop_gateway_matches(live, applied)?
     {
         return Err(ProfileError::Conflict(GATEWAY));
     }

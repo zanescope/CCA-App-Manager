@@ -1218,6 +1218,7 @@ pub fn delete_connection_profile(
 
 fn with_profile_entry<T>(
     client: ConnectionClient,
+    applying: bool,
     selection: &ConnectionRequest,
     state: &AppState,
     connections: &ConnectionIpcState,
@@ -1232,6 +1233,7 @@ fn with_profile_entry<T>(
             client,
             identity.id.as_deref(),
             identity.name.as_deref(),
+            applying,
             selection.selection(),
             &connections.flavor.endpoint_policy(),
             connections.vault.as_ref(),
@@ -1276,7 +1278,7 @@ pub fn save_connection_provider(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionStatus> {
     let (selection, _) = connections.take(client, &confirmation)?;
-    with_profile_entry(client, &selection, &state, &connections, || {
+    with_profile_entry(client, false, &selection, &state, &connections, || {
         state.coordinator.save_connection_provider_with_services(
             client,
             selection.selection(),
@@ -1432,7 +1434,7 @@ pub fn confirm_connection_switch(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
     let (selection, digest) = connections.take(client, &confirmation)?;
-    with_profile_entry(client, &selection, &state, &connections, || {
+    with_profile_entry(client, true, &selection, &state, &connections, || {
         state.coordinator.confirm_connection_with_services(
             client,
             selection.selection(),

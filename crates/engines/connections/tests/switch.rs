@@ -2201,3 +2201,67 @@ fn native_reselection_of_the_managed_desktop_gateway_round_trips_without_trustin
     assert!(json_file(&meta).get("appliedId").is_none());
     assert_file(&gateway, &raw);
 }
+
+#[test]
+fn desktop_plugin_switches_override_the_recorded_slot_and_preserve_the_applied_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let e = f.engine();
+    let client = Client::ClaudeDesktop;
+    let cfg = fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"deploymentMode":"1p"}"#,
+    );
+    let meta = fixture_file(&f.home, "configLibrary/_meta.json", br#"{"entries":[]}"#);
+    let p = profile();
+    let publish = e
+        .prepare_provider_profile(&f.home, client, None, Some("A"), &p, KEY)
+        .unwrap();
+    select_on(&e, &f.home, client, Selection::Provider(&p, KEY));
+    let id = publish(true).unwrap();
+    e.save_provider_profile(&f.home, client, None, Some("B"), &p, KEY)
+        .unwrap();
+    let active_ids = || {
+        e.list_provider_profiles(&f.home, client)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.is_active)
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(active_ids(), vec![id.clone()]);
+    let mut list = json_file(&meta);
+    list.as_object_mut().unwrap().remove("appliedId");
+    fs::write(&meta, serde_json::to_vec(&list).unwrap()).unwrap();
+    fs::write(&cfg, br#"{"deploymentMode":"1p"}"#).unwrap();
+    let status = e.status(&f.home, client).unwrap();
+    assert_eq!(status.slot, Some(Slot::Official));
+    assert!(status.active_model.is_none());
+    assert!(active_ids().is_empty());
+    assert_eq!(
+        e.preview(&f.home, client, Selection::SavedProvider)
+            .unwrap()
+            .from,
+        Slot::Official
+    );
+    select_on(&e, &f.home, client, Selection::SavedProvider);
+    select_on(&e, &f.home, client, official());
+    // Saving on Official provisions the dormant gateway the plugin selects.
+    e.save_provider(&f.home, client, &p, KEY).unwrap();
+    fs::write(&cfg, br#"{"deploymentMode":"3p"}"#).unwrap();
+    let mut list = json_file(&meta);
+    list["appliedId"] = list["entries"][0]["id"].clone();
+    fs::write(&meta, serde_json::to_vec(&list).unwrap()).unwrap();
+    assert_eq!(
+        e.status(&f.home, client).unwrap().slot,
+        Some(Slot::Provider)
+    );
+    assert_eq!(active_ids(), vec![id]);
+    assert_eq!(
+        e.preview(&f.home, client, official()).unwrap().from,
+        Slot::Provider
+    );
+    select_on(&e, &f.home, client, official());
+    assert_eq!(json_file(&cfg)["deploymentMode"], "1p");
+}

@@ -99,6 +99,34 @@
   white-space: nowrap;
 }
 
+.connection-profile-heading {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.connection-profile-heading label {
+  flex: none;
+}
+
+.connection-applied {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--success);
+  font-weight: 500;
+}
+
+.connection-mode-select .custom-select-badge {
+  flex: none;
+  font-size: 11px;
+  color: var(--success);
+  white-space: nowrap;
+}
+
 .connection-mode-select {
   width: 172px;
 }

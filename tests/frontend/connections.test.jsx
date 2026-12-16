@@ -412,7 +412,7 @@ test("an abandoned tab discards its outstanding preview and ignores a stale asyn
   await render();
   await select("connection-client","claude-code");
   await act(async () => stale.resolve(pending));
-  expect(container.textContent).toContain("第三方 API");
+  expect(container.textContent).toContain("网关配置");
   expect(button("恢复未完成的切换")).toBeUndefined();
   await click("切换官方订阅");
   await act(async () => root.render(null));
@@ -944,4 +944,33 @@ test("a changed local configuration retains the selected profile and reports a c
   expect(byId("connection-mode").textContent).toContain("Saved");
   expect(container.textContent).toContain("本地配置与上次记录不一致");
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("gateway indicator follows the live desktop route, independent of the edited profile", async () => {
+  const entries = ["Live profile", "Other profile"].map((name,index) => ({
+    id: "test-" + index, name, isActive: index === 0, profile: { base_url: preset.baseUrl, model: "model-" + index },
+  }));
+  ipc.getConnectionStatus.mockResolvedValue({...provider,hasStagedProvider:true,activeModel:"model-0"});
+  ipc.listConnectionProfiles.mockResolvedValue(entries);
+  const panel = privacy => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="claude-desktop" privacyMode={privacy} />
+  </BusyProvider></FlavorProvider>));
+  await panel(false);
+  expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("网关配置");
+  expect(byId("connection-mode").textContent).toContain("新建");
+  await select("connection-mode","test-1");
+  expect(container.querySelector(".connection-applied").textContent).toContain("生效中 · Live profile");
+  expect(byId("connection-profile-name").value).toBe("Other profile");
+  const rows = await readOptions("connection-mode");
+  expect(rows.filter(row => row.textContent.includes("生效中")).map(row => row.dataset.value)).toEqual(["test-0"]);
+  await panel(true);
+  expect(container.innerHTML).not.toContain("Live profile");
+  await panel(false);
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("官方账号");
+  expect(container.querySelector(".connection-applied")).toBeNull();
+  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("切换配置")).toBeTruthy();
+  expect(byId("connection-profile-name").value).toBe("Other profile");
 });

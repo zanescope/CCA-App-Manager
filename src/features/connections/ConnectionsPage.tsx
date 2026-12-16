@@ -357,6 +357,7 @@ function ConnectionPanel({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const selected = profiles.find((entry) => entry.id === profileId);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const libraryRead = useRef(0);
   const refreshProfiles = useCallback(async () => {
     const version = ++libraryRead.current;
@@ -364,7 +365,10 @@ function ConnectionPanel({
       const entries = await listConnectionProfiles(client);
       if (version === libraryRead.current) setProfiles(entries ?? []);
     } catch {
-      if (version === libraryRead.current) emitNotice({ text: "无法读取已保存的配置，请检查系统凭据库。", error: true });
+      if (version === libraryRead.current) {
+        setProfiles(previous => previous.map(item => ({ ...item, isActive: false })));
+        emitNotice({ text: "无法读取已保存的配置，请检查系统凭据库。", error: true });
+      }
     }
   }, [client]);
   const [chosenPreset, setChosenPreset] = useState<string | null>(null);
@@ -487,7 +491,7 @@ function ConnectionPanel({
     setPhase((p) => (p === "preview" || p === "verify" ? null : p));
   }, []);
 
-  const readStatus = useCallback(async () => {
+  const readStatus = useCallback(async (source?: Event | "poll") => {
     if (writeInFlight.current) return;
     const id = ++readId.current;
     try {
@@ -511,7 +515,10 @@ function ConnectionPanel({
       lastStatus.current = result;
       setStatus(result);
       setStatusError(false);
-      if (!pendingImport && !result.recoveryPending) void refreshProfiles();
+      const refreshLibrary = source !== "poll" || !prior || recoveryChanged ||
+        prior.slot !== result.slot || prior.activeModel !== result.activeModel ||
+        prior.hasSavedProvider !== result.hasSavedProvider;
+      if (refreshLibrary && !pendingImport && !result.recoveryPending) void refreshProfiles();
     } catch {
       if (id !== readId.current) return;
       setStatusError(true);
@@ -550,6 +557,17 @@ function ConnectionPanel({
     emitNotice(null);
     if (clearCredential) clearKey();
   }
+
+  // A desktop plugin can change the route while the workbench stays in
+  // view. Focus/explicit refresh still work even when the timer is suspended.
+  useEffect(() => {
+    if (client !== "claude-desktop" || pendingImport || phase || preview || verifyWarning || mutating) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden || !toolbarRef.current || toolbarRef.current.closest("[hidden]")) return;
+      void readStatus("poll");
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [client, pendingImport, phase, preview, verifyWarning, mutating, readStatus]);
 
   function chooseProfile(id: string) {
     const entry = profiles.find((item) => item.id === id);
@@ -1234,11 +1252,18 @@ function ConnectionPanel({
       : status?.slot === "Official"
         ? "官方账号"
         : status?.slot === "Provider"
-          ? "第三方 API"
+          ? "网关配置"
           : status
             ? "外部配置未识别"
             : "检测中…";
 
+  const gatewayActive = status?.slot === "Provider" && !pending && !statusError;
+  const activeProfile = gatewayActive ? profiles.find(item => item.isActive) : undefined;
+  const appliedText = !gatewayActive ? null
+    : privacyMode ? "生效中 · 已隐藏"
+    : activeProfile ? "生效中 · " + activeProfile.name
+    : status.activeModel ? "当前模型 · " + status.activeModel + "（未匹配保存项）"
+    : null;
   const statusTitle =
     status?.slot === "Official" && !pending && !statusError
       ? "当前使用官方账号登录；如需接入第三方 API，请在下方配置并预览变更"
@@ -1301,7 +1326,14 @@ function ConnectionPanel({
           {activeFormMode === "provider" && flavor && canUseNew && (
             <>
             <div className="field">
-              <label htmlFor="connection-profile-name">配置名称（可选）</label>
+              <div className="connection-profile-heading">
+                <label htmlFor="connection-profile-name">配置名称（可选）</label>
+                {appliedText && (
+                  <span className="connection-applied" title={appliedText} aria-live="polite">
+                    {appliedText}
+                  </span>
+                )}
+              </div>
               <input id="connection-profile-name" autoComplete="off" maxLength={120}
                 placeholder={privacyMode ? "已隐藏" : "留空时使用接口域名和模型"}
                 disabled={mutating || privacyMode} value={privacyMode ? "" : profileName}
@@ -1458,7 +1490,7 @@ function ConnectionPanel({
 
   return (
     <>
-      <div className="connection-toolbar">
+      <div className="connection-toolbar" ref={toolbarRef}>
         <div className="connection-toolbar-left">
           {headerPrefix}
           {clientSelector}
@@ -1533,7 +1565,9 @@ function ConnectionPanel({
                 options={[
                   { value: "provider", label: "新建" },
                   ...profiles.map((entry, index) => ({
-                    value: entry.id, label: privacyMode ? "配置 " + (index + 1) : entry.name,
+                    value: entry.id,
+                    label: privacyMode ? "配置 " + (index + 1) : entry.name,
+                    badge: entry === activeProfile ? "生效中" : undefined,
                   })),
                 ]}
                 onChange={chooseProfile}
