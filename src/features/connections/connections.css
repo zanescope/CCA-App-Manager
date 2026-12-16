@@ -346,46 +346,6 @@
   border: 1px solid var(--border-subtle);
 }
 
-.connection-plugin-link {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  background: transparent;
-  border: none;
-  padding: 2px 4px;
-  margin: 0;
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  cursor: pointer;
-  border-radius: 4px;
-  text-decoration: underline;
-  text-decoration-color: var(--border-strong);
-  text-underline-offset: 3px;
-  transition: color 120ms ease, background-color 120ms ease;
-}
-
-.connection-plugin-link:hover:not(:disabled) {
-  color: var(--text-primary);
-  background: var(--bg-subtle);
-}
-
-.connection-plugin-link--muted {
-  color: var(--text-tertiary);
-}
-
-.connection-plugin-link--muted:hover:not(:disabled) {
-  color: var(--danger);
-  background: var(--danger-bg, var(--bg-subtle));
-}
-
-.connection-plugin-link:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
 .connection-sync-preview-section {
   display: flex;
   flex-direction: column;

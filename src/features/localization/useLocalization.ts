@@ -651,8 +651,10 @@ export function useLocalization({
   async function handleInstallCodexAccountSidebar(
     asarPath: string | null,
     installRoot?: string | null,
+    update = false,
   ): Promise<boolean> {
     if (!asarPath) return false;
+    const action = update ? "更新" : "安装";
     const execute = async () => {
       const preview = await invokeCommand("preview_codex_account_sidebar", {
         asarPath,
@@ -663,7 +665,7 @@ export function useLocalization({
         action: "install",
         confirmation: preview.confirmation,
       });
-      setStatusMessage("已安装 Codex 配置插件。");
+      setStatusMessage(`已${action} Codex 配置插件。`);
       await refreshAll(true);
     };
     try {
@@ -675,14 +677,14 @@ export function useLocalization({
           client: "codex",
           installRoot: installRoot ?? null,
           busyKey: "codex:AccountSidebar",
-          failurePrefix: "安装 Codex 配置插件失败",
-          actionLabel: "安装配置插件",
+          failurePrefix: `${action} Codex 配置插件失败`,
+          actionLabel: `${action}配置插件`,
           retry: execute,
         })
       ) {
         return false;
       }
-      setStatusMessage(formatFailureBanner("安装 Codex 配置插件失败", err));
+      setStatusMessage(formatFailureBanner(`${action} Codex 配置插件失败`, err));
       return false;
     }
   }
@@ -782,14 +784,16 @@ export function useLocalization({
   async function handleApplyClaudeInProcessPortal(
     asarPath: string | null,
     installRoot?: string | null,
+    update = false,
   ): Promise<boolean> {
     if (!asarPath) return false;
+    const action = update ? "更新" : "安装";
     const execute = async () => {
       const res = await applyClaudeInProcessPortal(asarPath, true);
       setStatusMessage(
         res.alreadyUpToDate
           ? "Claude Desktop 配置插件已是最新。"
-          : `已安装 Claude Desktop 配置插件（更新 ${res.touchedEntries.length} 项）。`,
+          : `已${action} Claude Desktop 配置插件（更新 ${res.touchedEntries.length} 项）。`,
       );
       await refreshAll(true);
     };
@@ -803,14 +807,14 @@ export function useLocalization({
           asarPath,
           installRoot: installRoot ?? null,
           busyKey: "claude:InProcessPortal",
-          failurePrefix: "安装 Claude Desktop 配置插件失败",
-          actionLabel: "安装配置插件",
+          failurePrefix: `${action} Claude Desktop 配置插件失败`,
+          actionLabel: `${action}配置插件`,
           retry: execute,
         })
       ) {
         return false;
       }
-      setStatusMessage(formatFailureBanner("安装 Claude Desktop 配置插件失败", err));
+      setStatusMessage(formatFailureBanner(`${action} Claude Desktop 配置插件失败`, err));
       return false;
     }
   }
@@ -855,14 +859,16 @@ export function useLocalization({
   async function handleApplyAntigravityInProcessPortal(
     asarPath: string | null,
     installRoot?: string | null,
+    update = false,
   ): Promise<boolean> {
     if (!asarPath) return false;
+    const action = update ? "更新" : "安装";
     const execute = async () => {
       const res = await applyAntigravityInProcessPortal(asarPath, true);
       setStatusMessage(
         res.alreadyUpToDate
           ? "Antigravity 配置插件已是最新。"
-          : `已安装 Antigravity 配置插件（更新 ${res.touchedEntries.length} 项）。`,
+          : `已${action} Antigravity 配置插件（更新 ${res.touchedEntries.length} 项）。`,
       );
       await refreshAll(true);
     };
@@ -876,14 +882,14 @@ export function useLocalization({
           asarPath,
           installRoot: installRoot ?? null,
           busyKey: "antigravity:InProcessPortal",
-          failurePrefix: "安装 Antigravity 配置插件失败",
-          actionLabel: "安装配置插件",
+          failurePrefix: `${action} Antigravity 配置插件失败`,
+          actionLabel: `${action}配置插件`,
           retry: execute,
         })
       ) {
         return false;
       }
-      setStatusMessage(formatFailureBanner("安装 Antigravity 配置插件失败", err));
+      setStatusMessage(formatFailureBanner(`${action} Antigravity 配置插件失败`, err));
       return false;
     }
   }

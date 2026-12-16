@@ -134,7 +134,8 @@ test("Codex config plugin installs and removes via preview + apply confirmation 
     expect(button).toBeDefined();
     await act(async () => button.click());
   };
-  await click("单独安装");
+  await act(async () => container.querySelector('[aria-label="配置插件管理"][aria-haspopup="menu"]').click());
+  await click("插件安装");
   expect(ipc.invokeCommand).toHaveBeenNthCalledWith(1, "preview_codex_account_sidebar", { asarPath, action: "install" });
   expect(ipc.invokeCommand).toHaveBeenNthCalledWith(2, "apply_codex_account_sidebar", {
     asarPath, action: "install", confirmation: "fixture-install",
@@ -146,7 +147,12 @@ test("Codex config plugin installs and removes via preview + apply confirmation 
     <SidebarSetupFixture portalInstalled onStatus={onStatus} refreshAll={refreshAll} />
   </BusyProvider></FlavorProvider>));
   expect(container.textContent).toContain("已安装");
-  await click("移除");
+  await act(async () => container.querySelector('[aria-label="配置插件管理"][aria-haspopup="menu"]').click());
+  await click("插件更新");
+  expect(onStatus).toHaveBeenLastCalledWith("已更新 Codex 配置插件。");
+  expect(ipc.invokeCommand).toHaveBeenLastCalledWith("apply_codex_account_sidebar", { asarPath, action: "install", confirmation: "fixture-install" });
+  await act(async () => container.querySelector('[aria-label="配置插件管理"][aria-haspopup="menu"]').click());
+  await click("插件卸载");
   expect(ipc.invokeCommand).toHaveBeenLastCalledWith("apply_codex_account_sidebar", {
     asarPath, action: "remove", confirmation: "fixture-remove",
   });
@@ -443,13 +449,14 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   await act(async () => root.render(
     <FlavorProvider key="win-custom"><BusyProvider><Harness os="windows" claudeKind="portable" /></BusyProvider></FlavorProvider>,
   ));
-  // Auto-focuses the first detected client (Claude) and shows default-checked 安装配置插件 + 单独安装
+  // Auto-focuses the first detected client (Claude) and shows default-checked 安装配置插件 + 插件安装
   expect(container.querySelector("#connection-install-plugin")?.checked).toBe(true);
 
   ipc.applyClaudeInProcessPortal.mockResolvedValue({
     txId: "tx-cl-1", alreadyUpToDate: false, mainProcessChunk: ".vite/build/index.chunk-X.js", touchedEntries: ["a", "b"],
   });
-  const clInstall = [...container.querySelectorAll("button")].find((b) => b.textContent === "单独安装");
+  await act(async () => container.querySelector('[aria-label="配置插件管理"][aria-haspopup="menu"]').click());
+  const clInstall = [...container.querySelectorAll("button")].find((b) => b.textContent === "插件安装");
   expect(clInstall).toBeTruthy();
   await act(async () => clInstall.click());
   expect(ipc.applyClaudeInProcessPortal).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable/resources/app.asar", true);
@@ -463,7 +470,8 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   ipc.applyAntigravityInProcessPortal.mockResolvedValue({
     txId: "tx-ag-1", alreadyUpToDate: false, touchedEntries: ["a", "b", "c", "d"], routeStatePath: "state/ag.json",
   });
-  const agInstall = [...container.querySelectorAll("button")].find((b) => b.textContent === "单独安装");
+  await act(async () => container.querySelector('[aria-label="配置插件管理"][aria-haspopup="menu"]').click());
+  const agInstall = [...container.querySelectorAll("button")].find((b) => b.textContent === "插件安装");
   expect(agInstall).toBeTruthy();
   await act(async () => agInstall.click());
   expect(ipc.applyAntigravityInProcessPortal).toHaveBeenCalledWith("C:/Users/secret-user/Antigravity/resources/app.asar", true);

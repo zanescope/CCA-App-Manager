@@ -74,7 +74,7 @@ type Props = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick"> & {
   onAction: () => Promise<unknown>;
 };
 
-export function BusyButton({ busyKey, onAction, disabled, children, ...props }: Props) {
+export function useBusyAction(busyKey: string) {
   const contextStore = useContext(BusyContext);
   const fallbackStoreRef = useRef<BusyStore | null>(null);
   if (!contextStore && !fallbackStoreRef.current) {
@@ -88,13 +88,18 @@ export function BusyButton({ busyKey, onAction, disabled, children, ...props }: 
     () => false,
   );
 
+  return { pending, run: (action: Props["onAction"]) => store.run(busyKey, action) };
+}
+
+export function BusyButton({ busyKey, onAction, disabled, children, ...props }: Props) {
+  const { pending, run } = useBusyAction(busyKey);
   return (
     <button
       type="button"
       {...props}
       disabled={disabled || pending}
       aria-busy={pending}
-      onClick={() => void store.run(busyKey, onAction)}
+      onClick={() => void run(onAction)}
     >
       {pending && <span className="btn-spinner" aria-hidden="true" />}
       {children}

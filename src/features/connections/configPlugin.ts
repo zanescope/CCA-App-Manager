@@ -58,7 +58,7 @@ export function resolveConfigPluginOption(
       busyKey: "claude:InProcessPortal",
       onInstall: () =>
         actions.handleApplyClaudeInProcessPortal
-          ? actions.handleApplyClaudeInProcessPortal(asarPath, scan.claude.installRoot)
+          ? actions.handleApplyClaudeInProcessPortal(asarPath, scan.claude.installRoot, Boolean(scan.claude.portalInstalled))
           : Promise.resolve(false),
       onRemove: () =>
         actions.handleRemoveClaudeInProcessPortal
@@ -79,7 +79,7 @@ export function resolveConfigPluginOption(
       busyKey: "codex:AccountSidebar",
       onInstall: () =>
         actions.handleInstallCodexAccountSidebar
-          ? actions.handleInstallCodexAccountSidebar(asarPath, scan.codex.installRoot)
+          ? actions.handleInstallCodexAccountSidebar(asarPath, scan.codex.installRoot, Boolean(scan.codex.portalInstalled))
           : Promise.resolve(false),
       onRemove: () =>
         actions.handleRemoveCodexAccountSidebar
@@ -101,7 +101,7 @@ export function resolveConfigPluginOption(
       busyKey: "antigravity:InProcessPortal",
       onInstall: () =>
         actions.handleApplyAntigravityInProcessPortal
-          ? actions.handleApplyAntigravityInProcessPortal(asarPath, scan.antigravity.installRoot)
+          ? actions.handleApplyAntigravityInProcessPortal(asarPath, scan.antigravity.installRoot, Boolean(scan.antigravity.portalInstalled))
           : Promise.resolve(false),
       onRemove: () =>
         actions.handleRemoveAntigravityInProcessPortal

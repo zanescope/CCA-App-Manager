@@ -3,7 +3,8 @@ import { ConnectionPreviewDetails, slotNames } from "./ConnectionPreviewDetails"
 import { ConnectionVerifyDialog, type ConnectionVerifyWarning } from "./ConnectionVerifyDialog";
 import type { ConfigPluginOption } from "./configPlugin";
 import { errorCodeOf, operationError } from "./operationError";
-import { BusyButton } from "../../shared/BusyButton";
+import { StepMoreMenu } from "../../ui/StepMoreMenu";
+import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import {
   checkAppProcesses,
   closeAppProcesses,
@@ -420,6 +421,7 @@ function ConnectionPanel({
     setSyncEnabled(Boolean(syncTarget));
   }, [syncTarget]);
   const [installPlugin, setInstallPlugin] = useState(true);
+  const pluginAction = useBusyAction(plugin?.busyKey ?? "plugin-unavailable");
   const password = useRef<HTMLInputElement>(null);
   const [hasKey, setHasKey] = useState(false);
   const [preview, setPreview] = useState<PreviewBundle | null>(null);
@@ -495,7 +497,7 @@ function ConnectionPanel({
     }
   }
 
-  const mutating = Boolean(exitPrompt) || deleting || phase === "confirm" || phase === "recover";
+  const mutating = pluginAction.pending || Boolean(exitPrompt) || deleting || phase === "confirm" || phase === "recover";
   const presets = presetsForClient(flavor, client);
   const canUseNew = Boolean(flavor && (flavor.allowCustomEndpoints || presets.length > 0));
   const validChosen =
@@ -1249,6 +1251,7 @@ function ConnectionPanel({
       status.slot === "Provider" &&
       (status.hasStagedProvider || selected),
   );
+  const showPlugin = !preview && plugin?.available && !pendingImport && !pending;
   const showModeSelector = Boolean(
     profiles.length > 0 &&
       canUseNew &&
@@ -1558,7 +1561,7 @@ function ConnectionPanel({
           <span role="status" className={`status-badge ${statusPillClass}`} title={statusTitle}>
             {statusLabel}
           </span>
-          {!preview && plugin?.available && !pendingImport && !pending && (
+          {showPlugin && (
             <span className="connection-plugin-inline" role="group" aria-label="安装配置插件">
               <label
                 className={`checkbox-row connection-sync-toggle connection-plugin-toggle${!plugin.supported ? " is-disabled" : ""}`}
@@ -1582,30 +1585,11 @@ function ConnectionPanel({
                 {plugin.installed && <span className="connection-plugin-badge">已安装</span>}
                 {!plugin.supported && <span className="connection-plugin-badge">需先建副本</span>}
               </label>
-              {plugin.supported && !plugin.installed && (
-                <BusyButton
-                  busyKey={plugin.busyKey}
-                  className="connection-plugin-link"
-                  disabled={mutating || phase !== null}
-                  onAction={() => plugin.onInstall()}
-                >
-                  单独安装
-                </BusyButton>
-              )}
-              {plugin.supported && plugin.installed && (
-                <BusyButton
-                  busyKey={plugin.busyKey}
-                  className="connection-plugin-link connection-plugin-link--muted"
-                  disabled={mutating || phase !== null}
-                  onAction={() => plugin.onRemove()}
-                >
-                  移除
-                </BusyButton>
-              )}
             </span>
           )}
         </div>
         {(showModeSelector ||
+          showPlugin ||
           canSwitchToOfficial ||
           showSwitchToGateway ||
           showApplyStagedConfig ||
@@ -1683,6 +1667,17 @@ function ConnectionPanel({
               >
                 刷新状态
               </BusyButton>
+            )}
+            {showPlugin && (
+              <StepMoreMenu
+                ariaLabel="配置插件管理"
+                disabled={!plugin.supported || mutating || phase !== null}
+                items={[
+                  { id: "install", label: "插件安装", disabled: plugin.installed, onSelect: () => pluginAction.run(plugin.onInstall) },
+                  { id: "update", label: "插件更新", disabled: !plugin.installed, onSelect: () => pluginAction.run(plugin.onInstall) },
+                  { id: "remove", label: "插件卸载", disabled: !plugin.installed, onSelect: () => pluginAction.run(plugin.onRemove) },
+                ]}
+              />
             )}
           </div>
         )}

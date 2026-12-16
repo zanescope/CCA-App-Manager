@@ -727,14 +727,15 @@ test("the Windows Codex portal goes to the integrated config plugin without star
   expect(element.querySelector(".client-portal")).toBeNull();
   expect(element.querySelector("#connection-install-plugin")).toBeTruthy();
   expect(element.querySelector("#connection-install-plugin").checked).toBe(true);
-  expect(button("单独安装")).toBeTruthy();
+  await act(async () => element.querySelector('[aria-label="配置插件管理"][aria-haspopup="menu"]').click());
+  expect(button("插件安装")).toBeTruthy();
   expect(clone).not.toHaveBeenCalled();
   expect(installPlugin).not.toHaveBeenCalled();
   expect(removePlugin).not.toHaveBeenCalled();
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
 
-  await click("单独安装");
-  expect(installPlugin).toHaveBeenCalledExactlyOnceWith(codexSidebarAsar, undefined);
+  await click("插件安装");
+  expect(installPlugin).toHaveBeenCalledExactlyOnceWith(codexSidebarAsar, undefined, false);
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 

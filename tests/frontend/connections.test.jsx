@@ -729,10 +729,17 @@ test("integrated 安装配置插件 option defaults checked, runs on save, and s
   await renderWithPlugin();
   expect(byId("connection-install-plugin").closest(".connection-toolbar-left")).not.toBeNull();
   expect(byId("connection-install-plugin")?.checked).toBe(true);
-  expect(button("单独安装")?.disabled).toBe(false);
+  const menu = container.querySelector('.connection-status-actions > :last-child > [aria-label="配置插件管理"]');
+  expect(menu.getAttribute("aria-expanded")).toBe("false");
+  expect(button("插件安装")).toBeUndefined();
+  await act(async () => menu.click());
+  expect(button("插件安装").disabled).toBe(false);
+  expect(button("插件更新").disabled).toBe(true);
+  expect(button("插件卸载").disabled).toBe(true);
 
   // Independent install works without entering an API key.
-  await click("单独安装");
+  await click("插件安装");
+  expect(menu.getAttribute("aria-expanded")).toBe("false");
   expect(onInstall).toHaveBeenCalledTimes(1);
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 
@@ -763,11 +770,24 @@ test("integrated 安装配置插件 option defaults checked, runs on save, and s
   await click("保存配置");
   expect(onInstall).not.toHaveBeenCalled();
 
-  // Already installed state displays 已安装 + 移除 and invokes onRemove.
+  // Updating an installed plugin must not remove it or switch the route.
   await renderWithPlugin({ installed: true });
   expect(container.textContent).toContain("已安装");
-  expect(button("单独安装")).toBeUndefined();
-  await click("移除");
+  expect(button("移除")).toBeUndefined();
+  await act(async () => menu.click());
+  expect(button("插件安装").disabled).toBe(true);
+  expect(button("插件更新").disabled).toBe(false);
+  expect(button("插件卸载").disabled).toBe(false);
+  const updating = Promise.withResolvers();
+  onInstall.mockReturnValueOnce(updating.promise);
+  await click("插件更新");
+  expect(menu.disabled).toBe(true);
+  expect(onInstall).toHaveBeenCalledTimes(1);
+  expect(onRemove).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  await act(async () => updating.resolve(true));
+  await act(async () => menu.click());
+  await click("插件卸载");
   expect(onRemove).toHaveBeenCalledTimes(1);
 });
 
