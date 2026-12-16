@@ -20,6 +20,8 @@ mod codex_live;
 #[cfg(target_os = "linux")]
 #[path = "switch/linux_vault.rs"]
 mod linux_vault;
+#[path = "switch/native_claude.rs"]
+mod native_claude;
 #[path = "switch/native_codex.rs"]
 mod native_codex;
 #[path = "switch/portal_probe.rs"]
