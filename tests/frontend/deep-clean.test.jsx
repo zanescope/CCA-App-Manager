@@ -10,6 +10,9 @@ import {
   clearDeepCleanPreview,
   createInitialDeepCleanState,
   defaultDeepCleanSelection,
+  defaultSelectedL1Targets,
+  discoverClientBodies,
+  portableBodyGroupId,
   switchDeepCleanApp,
   switchDeepCleanMode,
   updateDeepCleanSelection,
@@ -213,7 +216,8 @@ test("DeepCleanSection renders dual modes, protected summary, json scrub badge, 
   assert.equal(html.includes("恢复备份目录"), true);
   assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>确认清理<\/button>/);
 
-  // Per-client integrated portable uninstall: visible ONLY on matching client (Codex), hidden on Claude!
+  // Unified per-body picker replaces the duplicate bottom portable uninstall block:
+  // normal clean mode hides bottom block, while uninstall mode lists detected bodies per client with selective checkboxes!
   const managedCodex = [
     {
       installId: "codex-portable-1",
@@ -236,21 +240,34 @@ test("DeepCleanSection renders dual modes, protected summary, json scrub badge, 
       lifecycle: makeLifecycle(initial, { managedInstalls: managedCodex }),
     }),
   );
-  assert.equal(claudeWithCodexPortable.includes("便携版卸载"), false);
+  assert.equal(claudeWithCodexPortable.includes("便携副本卸载"), false);
   assert.equal(claudeWithCodexPortable.includes("26.1209.41427"), false);
 
-  const codexState = createInitialDeepCleanState("codex", "clean-traces-only");
+  const codexUninstall = createInitialDeepCleanState("codex", "uninstall-and-clean");
   const codexWithPortable = renderToStaticMarkup(
     React.createElement(DeepCleanSection, {
       privacyMode: false,
-      lifecycle: makeLifecycle(codexState, { managedInstalls: managedCodex }),
+      lifecycle: makeLifecycle(codexUninstall, {
+        managedInstalls: managedCodex,
+        scan: {
+          os: "windows",
+          arch: "x86_64",
+          codex: { detected: true, installKind: "portable", installRoot: "C:\\Users\\demo\\AppData\\Local\\CCA-App-Manager\\Apps\\codex", appVersion: "26.1209.41427" },
+          codexMsixInstallRoot: "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0",
+          codexMsixPackageVersion: "26.1209.5187.0",
+          claude: { detected: false, installKind: "not-found" },
+          antigravity: { detected: false, installKind: "not-found" },
+        },
+      }),
     }),
   );
-  assert.equal(codexWithPortable.includes("Codex 便携版卸载"), true);
+  assert.equal(codexWithPortable.includes("选择要卸载的本体"), true);
+  assert.equal(codexWithPortable.includes("微软商店版"), true);
+  assert.equal(codexWithPortable.includes("便携副本"), true);
   assert.equal(codexWithPortable.includes("26.1209.41427"), true);
-  // Verbatim \\?\ prefix stripped for clean display path
+  // Verbatim \\?\ prefix stripped from chip title attribute
   assert.equal(codexWithPortable.includes("\\\\?\\"), false);
-  assert.equal(codexWithPortable.includes("C:\\Users\\demo\\AppData\\Local\\CCA-App-Manager\\Apps\\codex"), true);
+  assert.equal(codexWithPortable.includes("便携副本卸载"), false);
 
   // Privacy mode must mask concrete user paths & backupDir!
   const maskedHtml = renderToStaticMarkup(
@@ -273,4 +290,61 @@ test("DeepCleanSection renders dual modes, protected summary, json scrub badge, 
   );
   assert.equal(maskedHtml.includes("secretuser"), false);
   assert.equal(maskedHtml.includes("C:\\Users\\demo"), false);
+});
+
+test("discoverClientBodies and defaultSelectedL1Targets pick active body for toggle and all desktop bodies excluding CLI for full uninstall", () => {
+  const scan = {
+    os: "windows",
+    arch: "x86_64",
+    claude: {
+      detected: true,
+      installKind: "official-installer",
+      installRoot: "C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-19.9903.1",
+      appVersion: "19.9903.1",
+      cliDetected: true,
+    },
+    claudeInstallOptions: [
+      {
+        track: "official",
+        installKind: "official-installer",
+        label: "官网安装版",
+        installRoot: "C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-19.9903.1",
+        appVersion: "19.9903.1",
+        active: true,
+      },
+      {
+        track: "store",
+        installKind: "portable",
+        label: "微软商店版",
+        installRoot: "C:\\Users\\demo\\.claude\\portable-app",
+        appVersion: "19.9903.1",
+        active: false,
+      },
+    ],
+    claudeMsixInstallRoot: "C:\\Program Files\\WindowsApps\\Claude_19.9903.1.0_x64__pzs8sxrjxfjjc",
+    claudeMsixPackageVersion: "19.9903.1",
+    codex: { detected: false, installKind: "not-found" },
+    antigravity: { detected: false, installKind: "not-found" },
+  };
+  const managed = [
+    {
+      installId: "claude-portable-1",
+      appId: "claude",
+      version: "19.9903.1",
+      installRoot: "\\\\?\\C:\\Users\\demo\\.claude\\portable-app",
+    },
+  ];
+  const bodies = discoverClientBodies("claude", scan, managed);
+  assert.deepEqual(
+    bodies.map((b) => b.groupId),
+    ["official", "store-msix", portableBodyGroupId("C:\\Users\\demo\\.claude\\portable-app"), "cli"],
+  );
+  // Toggle 卸载应用本体 defaults ONLY to currently active version (official)
+  assert.deepEqual(defaultSelectedL1Targets(bodies, "active-only"), ["official"]);
+  // 彻底卸载 preset selects all desktop bodies while keeping Claude Code CLI unchecked by default
+  assert.deepEqual(defaultSelectedL1Targets(bodies, "all-desktop"), [
+    "official",
+    portableBodyGroupId("C:\\Users\\demo\\.claude\\portable-app"),
+    "store-msix",
+  ]);
 });

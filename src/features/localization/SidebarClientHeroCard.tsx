@@ -9,7 +9,8 @@ import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import {
-  formatInstallKind,
+  formatClientInstallKind,
+  formatClientInstallKindTooltip,
   installedClientVersion,
   isClientLocalized,
   needsPortableCopy,
@@ -83,12 +84,6 @@ export function SidebarClientHeroCard({
       ? Boolean(scan?.claude.detected)
       : Boolean(scan?.antigravity.detected);
 
-  const installKind = isCodex
-    ? scan?.codex.installKind
-    : isClaude
-      ? scan?.claude.installKind
-      : scan?.antigravity.installKind;
-
   const installRoot = isCodex
     ? (scan?.codex.installRoot ?? null)
     : isClaude
@@ -114,7 +109,7 @@ export function SidebarClientHeroCard({
   const title = isCodex
     ? "Codex Desktop / CLI"
     : isClaude
-      ? "Claude 桌面端 / Code"
+      ? "Claude Desktop / Code"
       : "Antigravity Desktop";
 
   const maskedRoot = maskUrlOrPathField(cleanDisplayPath(installRoot), privacyMode);
@@ -132,8 +127,8 @@ export function SidebarClientHeroCard({
   const autoPortable = needsPortableCopy(client, scan);
   const portableHintText =
     isClaude && !isCommunityFlavor && flavor?.clientPortal?.clients?.claude
-      ? "微软商店（MSIX）目录受系统只读保护，直接点击「一键汉化」将自动创建可写便携副本并完成汉化，随后即可安装进程内入口。"
-      : "微软商店（MSIX）目录受系统只读保护，直接点击「一键汉化」将自动创建可写便携副本并完成汉化（原商店版不受影响）。";
+      ? "微软商店（MSIX）目录受系统只读保护，直接点击「一键汉化」将自动创建便携副本并完成汉化，随后即可安装配置插件。"
+      : "微软商店（MSIX）目录受系统只读保护，直接点击「一键汉化」将自动创建便携副本并完成汉化（原商店版不受影响）。";
 
   const activeSource = lifecycle?.activeDownloadSource;
   const activeSourceLabel = activeSource
@@ -187,10 +182,26 @@ export function SidebarClientHeroCard({
       scan.codex.detected &&
       scan.codex.installRoot,
   );
+  const canLaunchStoreOriginal = Boolean(
+    (isClaude || isCodex) &&
+      scan?.os === "windows" &&
+      (isClaude
+        ? scan.claude.installKind === "msix-store" && scan.claude.detected && scan.claude.installRoot
+        : scan.codex.installKind === "msix-store" && scan.codex.detected && scan.codex.installRoot) &&
+      Boolean(handleLaunchApp),
+  );
+  const storeOriginalRootForMenu: string | null =
+    isClaude && scan?.claude.installKind === "portable"
+      ? (scan.claudeMsixInstallRoot ?? null)
+      : isCodex && scan?.codex.installKind === "portable"
+        ? (scan.codexMsixInstallRoot ?? null)
+        : null;
   const canLaunchClient = Boolean(
     detected &&
       installRoot &&
-      (canLaunchCodexPortable || (!autoPortable && Boolean(handleLaunchApp))),
+      (canLaunchCodexPortable ||
+        canLaunchStoreOriginal ||
+        (!autoPortable && Boolean(handleLaunchApp))),
   );
   const clientBusy = lifecycle?.busyByClient?.[client] ?? lifecycle?.busyAction ?? false;
 
@@ -231,6 +242,13 @@ export function SidebarClientHeroCard({
       onSelect: () => handleClaudePortableClone(installRoot),
     });
   }
+  if (storeOriginalRootForMenu && handleLaunchApp) {
+    moreItems.push({
+      id: "open-store-original",
+      label: "打开商店原版",
+      onSelect: () => handleLaunchApp(client, storeOriginalRootForMenu),
+    });
+  }
   if (lifecycle?.handleOneClickInstallClient && activeSource) {
     moreItems.push({
       id: "reinstall",
@@ -247,37 +265,40 @@ export function SidebarClientHeroCard({
           <div className={`sidebar-client-emblem ${detected ? "" : "dimmed"}`} aria-hidden="true">
             <ClientBrandLogo client={client} size={17} />
           </div>
-          <div className="min-w-0">
-            <div className="row-wrap">
+          <div className="flex-1-min">
+            <div className="client-hero-title-row">
               <h2
                 className="card-title"
                 tabIndex={isCodex ? -1 : undefined}
                 ref={isCodex ? codexHeadingRef : undefined}
+                title={title}
               >
                 {title}
               </h2>
               <span
                 className={`status-badge ${detected ? "status-ok" : "status-missing"}`}
-                title={detected && installKind ? `安装类型：${installKind}` : undefined}
+                title={formatClientInstallKindTooltip(client, scan)}
               >
-                {detected ? formatInstallKind(installKind) : "未检测到"}
+                {formatClientInstallKind(client, scan)}
               </span>
               {detected && localVersion && (
                 <span
                   className="status-badge status-missing mono"
                   title={
-                    updateInfo?.inAppVersion
+                    updateInfo?.inAppVersion && updateInfo.inAppVersion !== localVersion
                       ? `微软商店原版包 v${localVersion}（应用内版本 ${updateInfo.inAppVersion}）`
-                      : `当前已安装版本：v${localVersion}`
+                      : updateInfo?.versionNote ?? `当前已安装版本：v${localVersion}`
                   }
                 >
                   v{localVersion}
-                  {updateInfo?.inAppVersion ? ` · 应用内 ${updateInfo.inAppVersion}` : ""}
                 </span>
               )}
               {updateInfo?.status === "update-available" && (
-                <span className="status-badge status-warn">
-                  {updateInfo.latestVersion ? `发现新版本 v${updateInfo.latestVersion}` : "MSIX 版本待校验"}
+                <span
+                  className="status-badge status-warn"
+                  title={updateInfo.latestVersion ? `发现新版本 v${updateInfo.latestVersion}` : "MSIX 版本待校验"}
+                >
+                  {updateInfo.latestVersion ? `可更新 v${updateInfo.latestVersion}` : "待校验"}
                 </span>
               )}
               {hasNoClientUpdate(updateInfo?.status) && (

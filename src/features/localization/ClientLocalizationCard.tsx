@@ -196,7 +196,7 @@ export function ClientLocalizationCard({
           ) : hasBackup ? (
             <span className="step-summary">当前为原版，已保留备份</span>
           ) : autoPortable ? (
-            <span className="step-summary">将生成便携副本，不影响原版</span>
+            <span className="step-summary">将创建便携副本，不影响原版</span>
           ) : (
             <span className="step-summary">当前为原版，支持一键还原</span>
           )}

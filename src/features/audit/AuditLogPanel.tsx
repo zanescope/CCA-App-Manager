@@ -35,7 +35,7 @@ const ACTION_LABELS: Record<string, string> = {
   verify_models: "接口核验",
   verify_evidence: "深度核验",
   deep_clean: "残留清理",
-  managed_uninstall: "便携版卸载",
+  managed_uninstall: "便携副本卸载",
   codex_portable_clone: "准备 Codex 运行目录",
   claude_portable_clone: "准备 Claude 运行目录",
   codex_archive_install: "导入 Codex 离线包",

@@ -159,7 +159,7 @@ export function PackUpdaterDialog({
               {routeLabel && (
                 <span className="pack-route-note">
                   当前线路：{routeLabel}
-                  {mirrorPrefix ? "（随顶部「切换线路」自动切换）" : ""}
+                  {mirrorPrefix ? "（随顶部线路选择自动切换）" : ""}
                 </span>
               )}
             </label>
@@ -180,7 +180,7 @@ export function PackUpdaterDialog({
 
           <p className="inline-tip m-0">
             {isLocalized
-              ? "下载校验完成后，点击第 2 步「··· → 重新汉化」即可应用新词库。"
+              ? "下载校验完成后，点击「··· → 重新汉化」即可应用新词库。"
               : "默认同步本仓库远端最新词库并逐一校验 SHA-256，更新后直接点击「一键汉化」生效。"}
           </p>
         </div>

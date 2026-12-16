@@ -309,7 +309,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     mirrorPrefix: null,
   });
   expect(container.textContent).toContain("Codex Desktop");
-  expect(container.textContent).toContain("Claude 桌面端");
+  expect(container.textContent).toContain("Claude Desktop");
   expect(container.textContent).toContain("Antigravity Desktop");
 
   // Download Codex (2nd card: Claude -> Codex -> Antigravity) from CN mirror (priority 1) via "仅下载" and hand off to one-click import
@@ -865,7 +865,7 @@ test("compareVersions and client update check drive one-click update across Loca
   // Claude is up-to-date
   expect(container.querySelector(".step-summary").textContent).toContain("暂无更新");
   const claudeCard = [...container.querySelectorAll(".catalog-item-card")].find(
-    (card) => card.textContent.includes("Claude 桌面端"),
+    (card) => card.textContent.includes("Claude Desktop"),
   );
   expect([...claudeCard.querySelectorAll(".status-badge")].map((badge) => badge.textContent.trim())).toContain("暂无更新");
 
@@ -2012,4 +2012,140 @@ test("concurrent process_running failures queue running-process dialogs instead 
     latestLifecycle.dismissRunningProcessPrompt();
   });
   expect(latestLifecycle.runningProcessPrompt).toBeNull();
+});
+
+test("confirmCloseAndContinue in useLifecycle dismisses dialog immediately and scopes busy state to target client", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.listCachedCatalogArtifacts.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({
+    status: "healthy",
+    issueCount: 0,
+    pendingTransactionCount: 0,
+    issues: [],
+    pendingTransactions: [],
+  });
+  ipc.scanAllApps.mockResolvedValue({
+    os: "windows",
+    arch: "x86_64",
+    codex: { detected: true, installKind: "msix-store", installRoot: "C:/Codex", appVersion: "1.0.0", notes: [] },
+    claude: { detected: true, installKind: "official-installer", installRoot: "C:/Claude", appVersion: "1.0.0", notes: [] },
+    antigravity: { detected: true, installKind: "official-installer", installRoot: "C:/AG", appVersion: "1.0.0", notes: [] },
+  });
+
+  const agSha = "c".repeat(64);
+  const manifest = {
+    manifestSource: DEFAULT_GITHUB_CATALOG_URL,
+    publishedAt: "2026-12-13T00:00:00Z",
+    manifestSha256: "d".repeat(64),
+    pinned: false,
+    rawCatalog: JSON.stringify({ schemaVersion: 1, publishedAt: "2026-12-13T00:00:00Z", apps: [] }),
+    apps: [
+      {
+        id: "antigravity-desktop",
+        kind: "desktop",
+        platform: "windows-x64",
+        version: "2.0.0",
+        installerKind: "native-installer",
+        sizeBytes: 100,
+        sha256: agSha,
+        sources: [{ kind: "mirror", priority: 1, host: "github.com", url: "https://github.com/o/r/releases/download/v2/AG.exe" }],
+      },
+    ],
+  };
+  ipc.fetchCatalogManifest.mockResolvedValue(manifest);
+  ipc.downloadAndStageCatalogArtifact.mockResolvedValue({
+    appId: "antigravity-desktop",
+    version: "2.0.0",
+    platform: "windows-x64",
+    installerKind: "native-installer",
+    verifiedPath: "C:/state/ag.verified",
+    exportedPath: "C:/Downloads/AG.exe",
+    fileName: "AG.exe",
+    sourceUrl: "https://github.com/o/r/releases/download/v2/AG.exe",
+    sizeBytes: 100,
+    sha256: agSha,
+    resumedFromBytes: 0,
+  });
+  ipc.launchVerifiedInstaller
+    .mockRejectedValueOnce({
+      code: "process_running",
+      message: "检测到目标进程正在运行（Antigravity.exe）",
+    })
+    .mockResolvedValueOnce({
+      appId: "antigravity-desktop",
+      fileName: "AG.exe",
+      waited: false,
+      exitCode: null,
+      portableSyncNote: null,
+    });
+
+  let resolveClose;
+  const closePromise = new Promise((resolve) => {
+    resolveClose = resolve;
+  });
+  ipc.closeAppProcesses.mockReturnValueOnce(closePromise);
+
+  let latestLifecycle;
+  function NonBlockingLifecycleHarness() {
+    const lifecycle = useLifecycle({
+      onStatus: vi.fn(),
+      getStatusGeneration: () => 0,
+      clearOwnedStatus: () => {},
+      refreshAuditLogs: async () => {},
+    });
+    latestLifecycle = lifecycle;
+    return (
+      <RunningProcessDialog
+        prompt={lifecycle.runningProcessPrompt}
+        onConfirm={lifecycle.confirmCloseAndContinue}
+        onCancel={lifecycle.dismissRunningProcessPrompt}
+      />
+    );
+  }
+
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <NonBlockingLifecycleHarness />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+
+  await act(async () => {
+    await latestLifecycle.handleOneClickInstallClient("antigravity");
+  });
+  expect(latestLifecycle.runningProcessPrompt?.client).toBe("antigravity");
+
+  let confirmPromise;
+  await act(async () => {
+    confirmPromise = latestLifecycle.confirmCloseAndContinue();
+    await Promise.resolve();
+  });
+
+  // Dialog MUST dismiss immediately while closeAppProcesses is still pending,
+  // and ONLY Antigravity should be busy (Claude & Codex stay free).
+  expect(latestLifecycle.runningProcessPrompt).toBeNull();
+  expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(latestLifecycle.busyByClient.antigravity).toBe(true);
+  expect(latestLifecycle.busyByClient.claude).toBe(false);
+  expect(latestLifecycle.busyByClient.codex).toBe(false);
+
+  await act(async () => {
+    resolveClose({
+      app: "antigravity",
+      closedProcesses: ["Antigravity.exe"],
+      remainingProcesses: [],
+      alreadyStopped: false,
+      usedForce: false,
+      guidance: "已关闭",
+    });
+    await confirmPromise;
+  });
+
+  expect(ipc.launchVerifiedInstaller).toHaveBeenCalledTimes(2);
+  expect(latestLifecycle.busyByClient.antigravity).toBe(false);
 });

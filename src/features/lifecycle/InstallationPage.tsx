@@ -23,6 +23,7 @@ export function CodexArchiveImportSection({
   const [dragOver, setDragOver] = useState(false);
   const {
     busyAction = false,
+    busyByClient,
     archivePath = "",
     setArchivePath,
     destRoot = "",
@@ -36,9 +37,10 @@ export function CodexArchiveImportSection({
     lastInstallResult = null,
     handleImportCodexArchive,
   } = lifecycle;
+  const codexBusy = busyByClient?.codex ?? busyAction;
 
   useEffect(() => {
-    if (!isTauriRuntime() || privacyMode || busyAction || !setArchivePath) {
+    if (!isTauriRuntime() || privacyMode || codexBusy || !setArchivePath) {
       setDragOver(false);
       return;
     }
@@ -72,7 +74,7 @@ export function CodexArchiveImportSection({
       setDragOver(false);
       unlisten?.();
     };
-  }, [privacyMode, busyAction, setArchivePath]);
+  }, [privacyMode, codexBusy, setArchivePath]);
 
   const inner = (
     <div className="stack-sm">
@@ -103,7 +105,7 @@ export function CodexArchiveImportSection({
             className="verify-input-sm"
             value={privacyMode ? "***" : archivePath}
             onChange={(e) => setArchivePath(e.target.value)}
-            disabled={privacyMode || busyAction}
+            disabled={privacyMode || codexBusy}
             placeholder="D:\Downloads\codex-portable.zip"
           />
         </div>
@@ -114,7 +116,7 @@ export function CodexArchiveImportSection({
             className="verify-input-sm"
             value={privacyMode ? "***" : destRoot}
             onChange={(e) => setDestRoot(e.target.value)}
-            disabled={privacyMode || busyAction}
+            disabled={privacyMode || codexBusy}
             placeholder="默认可写目录"
           />
         </div>
@@ -125,7 +127,7 @@ export function CodexArchiveImportSection({
             className="mono verify-input-sm"
             value={expectedSha256}
             onChange={(e) => setExpectedSha256(e.target.value)}
-            disabled={busyAction}
+            disabled={codexBusy}
             placeholder="64 位十六进制（可留空）"
           />
         </div>
@@ -137,7 +139,7 @@ export function CodexArchiveImportSection({
             <input
               type="checkbox"
               checked={autoRelocalize}
-              disabled={busyAction}
+              disabled={codexBusy}
               onChange={(e) => setAutoRelocalize(e.target.checked)}
             />
             <span>安装后自动重新汉化</span>
@@ -146,7 +148,7 @@ export function CodexArchiveImportSection({
             <input
               type="checkbox"
               checked={acceptUnverifiedUpgrade}
-              disabled={busyAction || !archivePath.trim() || !/^[a-f0-9]{64}$/i.test(expectedSha256.trim())}
+              disabled={codexBusy || !archivePath.trim() || !/^[a-f0-9]{64}$/i.test(expectedSha256.trim())}
               onChange={(e) => setAcceptUnverifiedUpgrade(e.target.checked)}
             />
             <span>允许未签名版本作为新基准（需填 SHA-256）</span>
@@ -156,10 +158,10 @@ export function CodexArchiveImportSection({
         <BusyButton
           busyKey="ImportCodexArchive"
           className="btn btn-primary btn-sm"
-          disabled={busyAction || !archivePath.trim() || privacyMode || !handleImportCodexArchive}
+          disabled={codexBusy || !archivePath.trim() || privacyMode || !handleImportCodexArchive}
           onAction={() => handleImportCodexArchive?.()}
         >
-          {busyAction ? "正在导入…" : "导入并安装 Codex"}
+          {codexBusy ? "正在导入…" : "导入并安装 Codex"}
         </BusyButton>
       </div>
 

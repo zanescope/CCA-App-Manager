@@ -17,6 +17,9 @@ import {
   applyClaudeInProcessPortal,
   clearOverrideI18nPacks,
   closeAppProcesses,
+  type ClaudeInstallTrack,
+  configureClaudeProtocolHandler,
+  syncClientProtocolHandler,
   createAsarBackup,
   getActivePackSummaries,
   inspectAsarSummary,
@@ -76,21 +79,47 @@ export function useLocalization({
   const busyStore = useOptionalBusyStore();
   const [asarPreview, setAsarPreview] = useState<AsarSummary | null>(null);
   const [activePacks, setActivePacks] = useState<PackSummary[] | null>(null);
-  const [runningProcessPrompt, setRunningProcessPrompt] =
-    useState<InternalRunningProcessPrompt | null>(null);
-  const promptRef = useRef<InternalRunningProcessPrompt | null>(null);
-  const [unverifiedVersionPrompt, setUnverifiedVersionPrompt] =
-    useState<InternalUnverifiedVersionPrompt | null>(null);
-  const unverifiedPromptRef = useRef<InternalUnverifiedVersionPrompt | null>(null);
+  const [processPromptQueue, setProcessPromptQueue] =
+    useState<InternalRunningProcessPrompt[]>([]);
+  const processPromptQueueRef = useRef<InternalRunningProcessPrompt[]>([]);
+  const runningProcessPrompt = processPromptQueue[0] ?? null;
+  const [unverifiedPromptQueue, setUnverifiedPromptQueue] =
+    useState<InternalUnverifiedVersionPrompt[]>([]);
+  const unverifiedPromptQueueRef = useRef<InternalUnverifiedVersionPrompt[]>([]);
+  const unverifiedVersionPrompt = unverifiedPromptQueue[0] ?? null;
 
-  function setPrompt(next: InternalRunningProcessPrompt | null) {
-    promptRef.current = next;
-    setRunningProcessPrompt(next);
+  function commitProcessPromptQueue(next: InternalRunningProcessPrompt[]) {
+    processPromptQueueRef.current = next;
+    setProcessPromptQueue(next);
   }
 
-  function setUnverifiedPrompt(next: InternalUnverifiedVersionPrompt | null) {
-    unverifiedPromptRef.current = next;
-    setUnverifiedVersionPrompt(next);
+  function enqueueProcessPrompt(nextPrompt: InternalRunningProcessPrompt) {
+    const existing = processPromptQueueRef.current;
+    const existingIdx = existing.findIndex(
+      (item) => item.client === nextPrompt.client && !item.closing,
+    );
+    const nextQueue =
+      existingIdx >= 0
+        ? existing.map((item, idx) => (idx === existingIdx ? nextPrompt : item))
+        : [...existing, nextPrompt];
+    commitProcessPromptQueue(nextQueue);
+  }
+
+  function commitUnverifiedPromptQueue(next: InternalUnverifiedVersionPrompt[]) {
+    unverifiedPromptQueueRef.current = next;
+    setUnverifiedPromptQueue(next);
+  }
+
+  function enqueueUnverifiedPrompt(nextPrompt: InternalUnverifiedVersionPrompt) {
+    const existing = unverifiedPromptQueueRef.current;
+    const existingIdx = existing.findIndex(
+      (item) => item.client === nextPrompt.client && !item.accepting,
+    );
+    const nextQueue =
+      existingIdx >= 0
+        ? existing.map((item, idx) => (idx === existingIdx ? nextPrompt : item))
+        : [...existing, nextPrompt];
+    commitUnverifiedPromptQueue(nextQueue);
   }
 
   function maybePromptProcessClose(
@@ -109,7 +138,7 @@ export function useLocalization({
     if (resolveFailure(err).code !== "process_running") {
       return false;
     }
-    setPrompt({
+    enqueueProcessPrompt({
       client: params.client,
       clientName: CLIENT_DISPLAY_NAMES[params.client],
       asarPath: params.asarPath ?? null,
@@ -143,7 +172,7 @@ export function useLocalization({
     if (!params.asarPath || !isUnverifiedVersionChangeError(err)) {
       return false;
     }
-    setUnverifiedPrompt({
+    enqueueUnverifiedPrompt({
       client: params.client,
       clientName: CLIENT_DISPLAY_NAMES[params.client],
       asarPath: params.asarPath,
@@ -182,36 +211,38 @@ export function useLocalization({
   }
 
   const dismissRunningProcessPrompt = useCallback(() => {
-    const current = promptRef.current;
+    const [current, ...rest] = processPromptQueueRef.current;
     if (!current || current.closing) return;
-    setPrompt(null);
+    commitProcessPromptQueue(rest);
     void current.onCancel?.();
   }, []);
 
   const dismissUnverifiedVersionPrompt = useCallback(() => {
-    const current = unverifiedPromptRef.current;
+    const [current, ...rest] = unverifiedPromptQueueRef.current;
     if (!current || current.accepting) return;
-    setUnverifiedPrompt(null);
+    commitUnverifiedPromptQueue(rest);
     void current.onCancel?.();
   }, []);
 
   const confirmCloseAndContinue = useCallback(async () => {
-    const current = promptRef.current;
+    const current = processPromptQueueRef.current[0];
     if (!current || current.closing) return;
-    setPrompt({ ...current, closing: true });
-    try {
-      await closeAppProcesses(current.client, current.installRoot);
-      if (refreshAuditLogs) {
-        void refreshAuditLogs();
+    // Dismiss the confirmation dialog immediately so the user can keep working
+    // on other clients/tabs while process shutdown and retry run in the background.
+    commitProcessPromptQueue(
+      processPromptQueueRef.current.filter((item) => item !== current),
+    );
+    const runCloseAndRetry = async () => {
+      try {
+        await closeAppProcesses(current.client, current.installRoot);
+        if (refreshAuditLogs) {
+          void refreshAuditLogs();
+        }
+      } catch (closeErr) {
+        setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr));
+        return;
       }
-    } catch (closeErr) {
-      setPrompt(null);
-      setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr));
-      return;
-    }
 
-    setPrompt(null);
-    const runRetry = async () => {
       try {
         await current.retry();
       } catch (retryErr) {
@@ -219,7 +250,7 @@ export function useLocalization({
           current.asarPath &&
           isUnverifiedVersionChangeError(retryErr)
         ) {
-          setUnverifiedPrompt({
+          enqueueUnverifiedPrompt({
             client: current.client,
             clientName: current.clientName,
             asarPath: current.asarPath,
@@ -238,55 +269,56 @@ export function useLocalization({
       }
     };
     if (busyStore) {
-      await busyStore.run(current.busyKey, runRetry);
+      await busyStore.run(current.busyKey, runCloseAndRetry);
     } else {
-      await runRetry();
+      await runCloseAndRetry();
     }
   }, [busyStore, refreshAuditLogs, setStatusMessage]);
 
   const confirmAcceptUnverifiedVersion = useCallback(async () => {
-    const current = unverifiedPromptRef.current;
+    const current = unverifiedPromptQueueRef.current[0];
     if (!current || current.accepting) return;
-    setUnverifiedPrompt({ ...current, accepting: true });
-    try {
-      await acceptUnverifiedVersion(current.client, current.asarPath);
-      if (refreshAuditLogs) {
-        void refreshAuditLogs();
-      }
-    } catch (acceptErr) {
-      setUnverifiedPrompt(null);
-      if (resolveFailure(acceptErr).code === "process_running") {
-        setPrompt({
-          client: current.client,
-          clientName: current.clientName,
-          asarPath: current.asarPath,
-          installRoot: current.installRoot,
-          processes: extractRunningProcessNames(acceptErr),
-          backgroundOnly: isBackgroundOnlyProcessError(acceptErr),
-          mode: "continue",
-          actionLabel: current.actionLabel,
-          closing: false,
-          busyKey: current.busyKey,
-          failurePrefix: current.failurePrefix,
-          retry: async () => {
-            await acceptUnverifiedVersion(current.client, current.asarPath);
-            await current.retry();
-          },
-          onCancel: current.onCancel,
-        });
+    // Dismiss immediately so baseline recording + retry run without blocking other workflows.
+    commitUnverifiedPromptQueue(
+      unverifiedPromptQueueRef.current.filter((item) => item !== current),
+    );
+    const runAcceptAndRetry = async () => {
+      try {
+        await acceptUnverifiedVersion(current.client, current.asarPath);
+        if (refreshAuditLogs) {
+          void refreshAuditLogs();
+        }
+      } catch (acceptErr) {
+        if (resolveFailure(acceptErr).code === "process_running") {
+          enqueueProcessPrompt({
+            client: current.client,
+            clientName: current.clientName,
+            asarPath: current.asarPath,
+            installRoot: current.installRoot,
+            processes: extractRunningProcessNames(acceptErr),
+            backgroundOnly: isBackgroundOnlyProcessError(acceptErr),
+            mode: "continue",
+            actionLabel: current.actionLabel,
+            closing: false,
+            busyKey: current.busyKey,
+            failurePrefix: current.failurePrefix,
+            retry: async () => {
+              await acceptUnverifiedVersion(current.client, current.asarPath);
+              await current.retry();
+            },
+            onCancel: current.onCancel,
+          });
+          return;
+        }
+        setStatusMessage(formatFailureBanner(`接纳 ${current.clientName} 新版本失败`, acceptErr));
         return;
       }
-      setStatusMessage(formatFailureBanner(`接纳 ${current.clientName} 新版本失败`, acceptErr));
-      return;
-    }
 
-    setUnverifiedPrompt(null);
-    const runRetry = async () => {
       try {
         await current.retry();
       } catch (retryErr) {
         if (resolveFailure(retryErr).code === "process_running") {
-          setPrompt({
+          enqueueProcessPrompt({
             client: current.client,
             clientName: current.clientName,
             asarPath: current.asarPath,
@@ -307,9 +339,9 @@ export function useLocalization({
       }
     };
     if (busyStore) {
-      await busyStore.run(current.busyKey, runRetry);
+      await busyStore.run(current.busyKey, runAcceptAndRetry);
     } else {
-      await runRetry();
+      await runAcceptAndRetry();
     }
   }, [busyStore, refreshAuditLogs, setStatusMessage]);
 
@@ -616,6 +648,84 @@ export function useLocalization({
     await refreshAll(true);
   }
 
+  async function handleInstallCodexAccountSidebar(
+    asarPath: string | null,
+    installRoot?: string | null,
+  ): Promise<boolean> {
+    if (!asarPath) return false;
+    const execute = async () => {
+      const preview = await invokeCommand("preview_codex_account_sidebar", {
+        asarPath,
+        action: "install",
+      });
+      await invokeCommand("apply_codex_account_sidebar", {
+        asarPath,
+        action: "install",
+        confirmation: preview.confirmation,
+      });
+      setStatusMessage("已安装 Codex 配置插件。");
+      await refreshAll(true);
+    };
+    try {
+      await execute();
+      return true;
+    } catch (err) {
+      if (
+        maybePromptProcessClose(err, {
+          client: "codex",
+          installRoot: installRoot ?? null,
+          busyKey: "codex:AccountSidebar",
+          failurePrefix: "安装 Codex 配置插件失败",
+          actionLabel: "安装配置插件",
+          retry: execute,
+        })
+      ) {
+        return false;
+      }
+      setStatusMessage(formatFailureBanner("安装 Codex 配置插件失败", err));
+      return false;
+    }
+  }
+
+  async function handleRemoveCodexAccountSidebar(
+    asarPath: string | null,
+    installRoot?: string | null,
+  ): Promise<boolean> {
+    if (!asarPath) return false;
+    const execute = async () => {
+      const preview = await invokeCommand("preview_codex_account_sidebar", {
+        asarPath,
+        action: "remove",
+      });
+      await invokeCommand("apply_codex_account_sidebar", {
+        asarPath,
+        action: "remove",
+        confirmation: preview.confirmation,
+      });
+      setStatusMessage("已移除 Codex 配置插件。");
+      await refreshAll(true);
+    };
+    try {
+      await execute();
+      return true;
+    } catch (err) {
+      if (
+        maybePromptProcessClose(err, {
+          client: "codex",
+          installRoot: installRoot ?? null,
+          busyKey: "codex:AccountSidebar",
+          failurePrefix: "移除 Codex 配置插件失败",
+          actionLabel: "移除配置插件",
+          retry: execute,
+        })
+      ) {
+        return false;
+      }
+      setStatusMessage(formatFailureBanner("移除 Codex 配置插件失败", err));
+      return false;
+    }
+  }
+
   async function handleApplyClaudeCodeStatusline() {
     try {
       const res = await applyClaudeCodeStatusline();
@@ -638,19 +748,54 @@ export function useLocalization({
     }
   }
 
-  async function handleApplyClaudeInProcessPortal(asarPath: string | null, installRoot?: string | null) {
-    if (!asarPath) return;
+  async function handleConfigureClaudeProtocol(
+    targetTrack?: ClaudeInstallTrack | null,
+    openSystemSettings = false,
+  ) {
+    try {
+      const res = await configureClaudeProtocolHandler(targetTrack ?? null, openSystemSettings);
+      setStatusMessage(res.guidance);
+      await refreshAll(false);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("调整 Claude 版本或登录回调失败", err));
+    }
+  }
+
+  async function handleSyncClientProtocol(
+    app: "claude" | "codex" | "antigravity",
+    targetTrack?: ClaudeInstallTrack | null,
+    openSystemSettings = false,
+  ) {
+    if (app === "claude") {
+      await handleConfigureClaudeProtocol(targetTrack, openSystemSettings);
+      return;
+    }
+    try {
+      const res = await syncClientProtocolHandler(app, targetTrack ?? null, openSystemSettings);
+      setStatusMessage(res.guidance);
+      await refreshAll(false);
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("同步协议回调失败", err));
+    }
+  }
+
+  async function handleApplyClaudeInProcessPortal(
+    asarPath: string | null,
+    installRoot?: string | null,
+  ): Promise<boolean> {
+    if (!asarPath) return false;
     const execute = async () => {
       const res = await applyClaudeInProcessPortal(asarPath, true);
       setStatusMessage(
         res.alreadyUpToDate
-          ? "Claude 桌面端进程内入口已是最新。"
-          : `已安装 Claude 桌面端进程内入口（更新 ${res.touchedEntries.length} 项）。`,
+          ? "Claude Desktop 配置插件已是最新。"
+          : `已安装 Claude Desktop 配置插件（更新 ${res.touchedEntries.length} 项）。`,
       );
       await refreshAll(true);
     };
     try {
       await execute();
+      return true;
     } catch (err) {
       if (
         maybePromptActionRecovery(err, {
@@ -658,62 +803,72 @@ export function useLocalization({
           asarPath,
           installRoot: installRoot ?? null,
           busyKey: "claude:InProcessPortal",
-          failurePrefix: "安装 Claude 进程内入口失败",
-          actionLabel: "安装应用内入口",
+          failurePrefix: "安装 Claude Desktop 配置插件失败",
+          actionLabel: "安装配置插件",
           retry: execute,
         })
       ) {
-        return;
+        return false;
       }
-      setStatusMessage(formatFailureBanner("安装 Claude 进程内入口失败", err));
+      setStatusMessage(formatFailureBanner("安装 Claude Desktop 配置插件失败", err));
+      return false;
     }
   }
 
-  async function handleRemoveClaudeInProcessPortal(asarPath: string | null, installRoot?: string | null) {
-    if (!asarPath) return;
+  async function handleRemoveClaudeInProcessPortal(
+    asarPath: string | null,
+    installRoot?: string | null,
+  ): Promise<boolean> {
+    if (!asarPath) return false;
     const execute = async () => {
       const res = await removeClaudeInProcessPortal(asarPath);
       setStatusMessage(
         res.alreadyClean
-          ? "当前未安装进程内入口。"
+          ? "当前未安装配置插件。"
           : res.preservedLocalization
-            ? "已移除 Claude 进程内入口并保留汉化。"
-            : "已移除 Claude 进程内入口并还原原版文件。",
+            ? "已移除 Claude Desktop 配置插件并保留汉化。"
+            : "已移除 Claude Desktop 配置插件并还原原版文件。",
       );
       await refreshAll(true);
     };
     try {
       await execute();
+      return true;
     } catch (err) {
       if (
         maybePromptProcessClose(err, {
           client: "claude",
           installRoot: installRoot ?? null,
           busyKey: "claude:InProcessPortal",
-          failurePrefix: "移除 Claude 进程内入口失败",
-          actionLabel: "移除应用内入口",
+          failurePrefix: "移除 Claude Desktop 配置插件失败",
+          actionLabel: "移除配置插件",
           retry: execute,
         })
       ) {
-        return;
+        return false;
       }
-      setStatusMessage(formatFailureBanner("移除 Claude 进程内入口失败", err));
+      setStatusMessage(formatFailureBanner("移除 Claude Desktop 配置插件失败", err));
+      return false;
     }
   }
 
-  async function handleApplyAntigravityInProcessPortal(asarPath: string | null, installRoot?: string | null) {
-    if (!asarPath) return;
+  async function handleApplyAntigravityInProcessPortal(
+    asarPath: string | null,
+    installRoot?: string | null,
+  ): Promise<boolean> {
+    if (!asarPath) return false;
     const execute = async () => {
       const res = await applyAntigravityInProcessPortal(asarPath, true);
       setStatusMessage(
         res.alreadyUpToDate
-          ? "Antigravity 应用内底栏已是最新。"
-          : `已安装 Antigravity 应用内底栏（更新 ${res.touchedEntries.length} 项）。`,
+          ? "Antigravity 配置插件已是最新。"
+          : `已安装 Antigravity 配置插件（更新 ${res.touchedEntries.length} 项）。`,
       );
       await refreshAll(true);
     };
     try {
       await execute();
+      return true;
     } catch (err) {
       if (
         maybePromptActionRecovery(err, {
@@ -721,46 +876,52 @@ export function useLocalization({
           asarPath,
           installRoot: installRoot ?? null,
           busyKey: "antigravity:InProcessPortal",
-          failurePrefix: "安装 Antigravity 应用内底栏失败",
-          actionLabel: "安装应用内底栏",
+          failurePrefix: "安装 Antigravity 配置插件失败",
+          actionLabel: "安装配置插件",
           retry: execute,
         })
       ) {
-        return;
+        return false;
       }
-      setStatusMessage(formatFailureBanner("安装 Antigravity 应用内底栏失败", err));
+      setStatusMessage(formatFailureBanner("安装 Antigravity 配置插件失败", err));
+      return false;
     }
   }
 
-  async function handleRemoveAntigravityInProcessPortal(asarPath: string | null, installRoot?: string | null) {
-    if (!asarPath) return;
+  async function handleRemoveAntigravityInProcessPortal(
+    asarPath: string | null,
+    installRoot?: string | null,
+  ): Promise<boolean> {
+    if (!asarPath) return false;
     const execute = async () => {
       const res = await removeAntigravityInProcessPortal(asarPath);
       setStatusMessage(
         res.alreadyClean
-          ? "当前未安装应用内底栏。"
+          ? "当前未安装配置插件。"
           : res.preservedLocalization
-            ? "已移除 Antigravity 应用内底栏并保留汉化。"
-            : "已移除 Antigravity 应用内底栏并还原原版文件。",
+            ? "已移除 Antigravity 配置插件并保留汉化。"
+            : "已移除 Antigravity 配置插件并还原原版文件。",
       );
       await refreshAll(true);
     };
     try {
       await execute();
+      return true;
     } catch (err) {
       if (
         maybePromptProcessClose(err, {
           client: "antigravity",
           installRoot: installRoot ?? null,
           busyKey: "antigravity:InProcessPortal",
-          failurePrefix: "移除 Antigravity 应用内底栏失败",
-          actionLabel: "移除应用内底栏",
+          failurePrefix: "移除 Antigravity 配置插件失败",
+          actionLabel: "移除配置插件",
           retry: execute,
         })
       ) {
-        return;
+        return false;
       }
-      setStatusMessage(formatFailureBanner("移除 Antigravity 应用内底栏失败", err));
+      setStatusMessage(formatFailureBanner("移除 Antigravity 配置插件失败", err));
+      return false;
     }
   }
 
@@ -875,8 +1036,12 @@ export function useLocalization({
     handleLaunchApp,
     handlePreviewCodexAccountSidebar,
     handleApplyCodexAccountSidebar,
+    handleInstallCodexAccountSidebar,
+    handleRemoveCodexAccountSidebar,
     handleApplyClaudeCodeStatusline,
     handleRemoveClaudeCodeStatusline,
+    handleConfigureClaudeProtocol,
+    handleSyncClientProtocol,
     handleApplyClaudeInProcessPortal,
     handleRemoveClaudeInProcessPortal,
     handleApplyAntigravityInProcessPortal,

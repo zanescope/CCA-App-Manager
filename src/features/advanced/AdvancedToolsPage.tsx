@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { PrivacyControl } from "../../app/WorkbenchHeader";
 import { AuditLogPanel } from "../audit/AuditLogPanel";
 import type { AuditController } from "../audit/useAuditLogs";
@@ -11,9 +11,9 @@ import type { LocalizationController } from "../localization/useLocalization";
 import type { VerificationController } from "../verification/useVerification";
 import { VerificationPanel } from "../verification/VerificationPanel";
 
-export type AdvancedSectionKey = "verify" | "sources" | "packs" | "logs";
+export type AdvancedSectionKey = "verify" | "sources" | "packs" | "logs" | "portal";
 
-const SECTIONS: Array<{ id: AdvancedSectionKey; label: string }> = [
+const BASE_SECTIONS: Array<{ id: AdvancedSectionKey; label: string }> = [
   { id: "verify", label: "模型核验" },
   { id: "sources", label: "下载与导入" },
   { id: "packs", label: "词库与路径" },
@@ -21,6 +21,7 @@ const SECTIONS: Array<{ id: AdvancedSectionKey; label: string }> = [
 ];
 
 interface AdvancedToolsPageProps {
+  active?: boolean;
   privacy: PrivacyControl;
   privacyMode: boolean;
   lifecycle: LifecycleController;
@@ -28,9 +29,13 @@ interface AdvancedToolsPageProps {
   verification: VerificationController;
   audit: AuditController;
   initialSection?: AdvancedSectionKey;
+  requestedSection?: AdvancedSectionKey | null;
+  onRequestedSectionHandled?: () => void;
+  portalTab?: { label: string; content: ReactNode } | null;
 }
 
 export function AdvancedToolsPage({
+  active = true,
   privacy,
   privacyMode,
   lifecycle,
@@ -38,9 +43,37 @@ export function AdvancedToolsPage({
   verification,
   audit,
   initialSection = "verify",
+  requestedSection = null,
+  onRequestedSectionHandled,
+  portalTab = null,
 }: AdvancedToolsPageProps) {
-  const [section, setSection] = useState<AdvancedSectionKey>(initialSection);
-  const [verifyMounted, setVerifyMounted] = useState(initialSection === "verify");
+  const sections = portalTab
+    ? [...BASE_SECTIONS, { id: "portal" as const, label: portalTab.label }]
+    : BASE_SECTIONS;
+  const startingSection =
+    requestedSection && (requestedSection !== "portal" || Boolean(portalTab))
+      ? requestedSection
+      : initialSection;
+  const [section, setSection] = useState<AdvancedSectionKey>(startingSection);
+  const [verifyMounted, setVerifyMounted] = useState(startingSection === "verify");
+
+  useEffect(() => {
+    if (!requestedSection) return;
+    if (requestedSection === "portal" && !portalTab) {
+      onRequestedSectionHandled?.();
+      return;
+    }
+    if (requestedSection === "verify") setVerifyMounted(true);
+    setSection(requestedSection);
+    onRequestedSectionHandled?.();
+  }, [requestedSection, portalTab, onRequestedSectionHandled]);
+
+  useEffect(() => {
+    if (section === "portal" && !portalTab) {
+      setSection("verify");
+      setVerifyMounted(true);
+    }
+  }, [section, portalTab]);
 
   function selectSection(next: AdvancedSectionKey) {
     if (next === "verify") setVerifyMounted(true);
@@ -48,16 +81,16 @@ export function AdvancedToolsPage({
   }
 
   function handleTabKeyDown(event: KeyboardEvent<HTMLElement>) {
-    const idx = SECTIONS.findIndex((item) => item.id === section);
+    const idx = sections.findIndex((item) => item.id === section);
     if (idx < 0) return;
     let nextIdx: number | null = null;
-    if (event.key === "ArrowRight") nextIdx = (idx + 1) % SECTIONS.length;
-    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + SECTIONS.length) % SECTIONS.length;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % sections.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + sections.length) % sections.length;
     else if (event.key === "Home") nextIdx = 0;
-    else if (event.key === "End") nextIdx = SECTIONS.length - 1;
+    else if (event.key === "End") nextIdx = sections.length - 1;
     if (nextIdx === null) return;
     event.preventDefault();
-    selectSection(SECTIONS[nextIdx].id);
+    selectSection(sections[nextIdx].id);
   }
 
   return (
@@ -68,7 +101,7 @@ export function AdvancedToolsPage({
         aria-label="高级工具分类"
         onKeyDown={handleTabKeyDown}
       >
-        {SECTIONS.map((item) => (
+        {sections.map((item) => (
           <button
             key={item.id}
             type="button"
@@ -151,6 +184,8 @@ export function AdvancedToolsPage({
           />
         </div>
       )}
+
+      {active && section === "portal" && portalTab && portalTab.content}
     </div>
   );
 }

@@ -16,6 +16,7 @@ export interface PackUpdaterCardProps {
     "activePacks" | "handleRefreshActivePacks" | "handleSyncRemotePacks" | "handleClearOverridePacks"
   >;
   defaultExpanded?: boolean;
+  embedded?: boolean;
 }
 
 export const PackUpdaterCard = memo(function PackUpdaterCard({
@@ -23,6 +24,7 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
   activeSource,
   actions,
   defaultExpanded = false,
+  embedded = false,
 }: PackUpdaterCardProps) {
   const [showPackUpdater, setShowPackUpdater] = useState(defaultExpanded);
   const [manifestUrlInput, setManifestUrlInput] = useState(DEFAULT_REPO_I18N_PACKS_MANIFEST_URL);
@@ -42,10 +44,13 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
         : "GitHub 直连";
 
   return (
-    <section className="card card-compact" aria-label="词库版本与远程更新">
+    <section
+      className={embedded ? "pack-updater-embedded" : "card card-compact"}
+      aria-label="词库版本与远程更新"
+    >
       <div className={`card-header ${showPackUpdater ? "" : "card-header-tight"}`}>
         <div className="row-wrap">
-          <h3 className="card-title">中文词库更新</h3>
+          <h3 className={embedded ? "extension-title m-0" : "card-title"}>中文词库更新</h3>
           <span className={`status-badge ${overrideCount > 0 ? "status-accent" : "status-missing"}`}>
             {activePacks && activePacks.length > 0
               ? overrideCount > 0

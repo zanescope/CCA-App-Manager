@@ -9,15 +9,18 @@ import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
 import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
+import { ClaudeTrackNotice } from "./ClaudeTrackNotice";
 import {
   CLIENT_DISPLAY_NAMES,
   CLIENT_ORDER,
   firstDetectedClient,
-  formatInstallKind,
+  formatClientInstallKind,
+  formatClientInstallKindTooltip,
   installedClientVersion,
   isClientLocalized,
   type ClientKey,
 } from "./clientMetadata";
+import { PackUpdaterCard } from "./PackUpdaterCard";
 import { PackUpdaterDialog } from "./PackUpdaterDialog";
 import { RunningProcessDialog } from "./RunningProcessDialog";
 import { SidebarClientHeroCard } from "./SidebarClientHeroCard";
@@ -38,9 +41,9 @@ export interface SidebarAppManagementPageProps {
   onRequestedSubTabHandled?: () => void;
   focusCodex?: boolean;
   onFocusCodexHandled?: () => void;
-  onOpenAudit?: () => void;
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
+  renderDialogs?: boolean;
 }
 
 function handleTabListKeyDown<T extends string>(
@@ -72,9 +75,9 @@ export function SidebarAppManagementPage({
   onRequestedSubTabHandled,
   focusCodex,
   onFocusCodexHandled,
-  onOpenAudit,
   handleCodexPortableClone,
   handleClaudePortableClone,
+  renderDialogs = true,
 }: SidebarAppManagementPageProps) {
   const uid = useId();
   const codexHeading = useRef<HTMLHeadingElement>(null);
@@ -127,6 +130,7 @@ export function SidebarAppManagementPage({
     detected: boolean;
     version: string | null;
     kindLabel: string;
+    kindTooltip?: string;
     subRight: string;
     subLeft: string;
   }> = [
@@ -135,7 +139,8 @@ export function SidebarAppManagementPage({
       shortName: "Claude",
       detected: Boolean(scan?.claude.detected),
       version: scan?.claude.appVersion ?? null,
-      kindLabel: scan?.claude.detected ? formatInstallKind(scan.claude.installKind) : "未检测到",
+      kindLabel: formatClientInstallKind("claude", scan),
+      kindTooltip: formatClientInstallKindTooltip("claude", scan),
       subLeft: scan?.claude.appVersion
         ? `v${scan.claude.appVersion}`
         : scan?.claude.cliDetected
@@ -155,7 +160,8 @@ export function SidebarAppManagementPage({
       shortName: "Codex",
       detected: Boolean(scan?.codex.detected),
       version: codexVersion,
-      kindLabel: scan?.codex.detected ? formatInstallKind(scan.codex.installKind) : "未检测到",
+      kindLabel: formatClientInstallKind("codex", scan),
+      kindTooltip: formatClientInstallKindTooltip("codex", scan),
       subLeft: codexVersion
         ? `v${codexVersion}`
         : scan?.codex.cliDetected
@@ -175,7 +181,8 @@ export function SidebarAppManagementPage({
       shortName: "Antigravity",
       detected: Boolean(scan?.antigravity.detected),
       version: scan?.antigravity.appVersion ?? null,
-      kindLabel: scan?.antigravity.detected ? formatInstallKind(scan.antigravity.installKind) : "未检测到",
+      kindLabel: formatClientInstallKind("antigravity", scan),
+      kindTooltip: formatClientInstallKindTooltip("antigravity", scan),
       subLeft: scan?.antigravity.appVersion
         ? `v${scan.antigravity.appVersion}`
         : `缓存 ${scan?.antigravity.cacheDirsFound ?? 0} 处`,
@@ -234,9 +241,9 @@ export function SidebarAppManagementPage({
   return (
     <div className="stack-sm">
       {lifecycle && lifecycle.handleCheckClientUpdates && quickSources.length > 0 && (
-        <section className="card card-compact update-check-bar" aria-label="客户端更新检查">
+        <section className="card card-compact update-check-bar" aria-label="版本与词库更新">
           <div className="row-wrap update-check-title-wrap">
-            <strong className="extension-title">版本更新检查</strong>
+            <strong className="extension-title">版本与词库更新</strong>
             {lifecycle.fetchedCatalog ? (
               availableUpdates > 0 ? (
                 <span className="status-badge status-warn">发现 {availableUpdates} 个客户端可更新</span>
@@ -272,6 +279,13 @@ export function SidebarAppManagementPage({
             >
               检查客户端更新
             </BusyButton>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setPackDialogOpen(true)}
+            >
+              更新词库
+            </button>
           </div>
         </section>
       )}
@@ -310,7 +324,10 @@ export function SidebarAppManagementPage({
                     {upd.latestVersion ? `可更新 v${upd.latestVersion}` : "MSIX 版本待校验"}
                   </span>
                 ) : (
-                  <span className={`status-badge ${c.detected ? "status-ok" : "status-missing"}`}>
+                  <span
+                    className={`status-badge ${c.detected ? "status-ok" : "status-missing"}`}
+                    title={c.kindTooltip}
+                  >
                     {c.kindLabel}
                   </span>
                 )}
@@ -337,7 +354,6 @@ export function SidebarAppManagementPage({
           privacyMode={privacyMode}
           actions={actions}
           lifecycle={lifecycle}
-          onOpenPackUpdater={() => setPackDialogOpen(true)}
           handleCodexPortableClone={handleCodexPortableClone}
           handleClaudePortableClone={handleClaudePortableClone}
           codexHeadingRef={codexHeading}
@@ -409,7 +425,7 @@ export function SidebarAppManagementPage({
                   className="stack-sm"
                 >
                   <div className="overview-grid" aria-label="当前客户端状态概览">
-                    <div className="overview-tile">
+                    <div className="overview-tile" title={focusedMeta.kindTooltip}>
                       <span className="overview-tile-label">安装类型</span>
                       <span className="overview-tile-value">{focusedMeta.kindLabel}</span>
                     </div>
@@ -439,24 +455,23 @@ export function SidebarAppManagementPage({
                     </div>
                   </div>
 
+                  <ClaudeTrackNotice client={focusedClient} scan={scan} actions={actions} />
+
                   <ClientExtensionsBlock
                     client={focusedClient}
                     scan={scan}
                     privacyMode={privacyMode}
                     actions={actions}
                     codexSidebarTitleRef={codexSidebarTitle}
+                    includeDesktopPortals={false}
                   />
 
-                  {onOpenAudit && (
-                    <div className="subtab-quick-strip">
-                      <span className="inline-tip">
-                        默认使用内置离线中文词库，可通过上方「··· → 更新词库」一键同步本仓最新词库。
-                      </span>
-                      <button type="button" className="btn btn-sm" onClick={onOpenAudit}>
-                        管理离线与远程词库
-                      </button>
-                    </div>
-                  )}
+                  <PackUpdaterCard
+                    privacyMode={privacyMode}
+                    actions={actions}
+                    activeSource={lifecycle.activeDownloadSource}
+                    embedded
+                  />
                 </div>
               )}
 
@@ -528,11 +543,13 @@ export function SidebarAppManagementPage({
         )}
       </div>
 
-      <RunningProcessDialog
-        prompt={actions.runningProcessPrompt}
-        onConfirm={actions.confirmCloseAndContinue}
-        onCancel={actions.dismissRunningProcessPrompt}
-      />
+      {renderDialogs && (
+        <RunningProcessDialog
+          prompt={actions.runningProcessPrompt}
+          onConfirm={actions.confirmCloseAndContinue}
+          onCancel={actions.dismissRunningProcessPrompt}
+        />
+      )}
 
       <PackUpdaterDialog
         open={packDialogOpen}
@@ -544,20 +561,22 @@ export function SidebarAppManagementPage({
         onClose={() => setPackDialogOpen(false)}
       />
 
-      <UnverifiedVersionDialog
-        prompt={actions.unverifiedVersionPrompt}
-        detectedVersion={
-          actions.unverifiedVersionPrompt?.client === "claude"
-            ? (scan?.claude.appVersion ?? null)
-            : actions.unverifiedVersionPrompt?.client === "codex"
-              ? (scan?.codex.appVersion ?? null)
-              : actions.unverifiedVersionPrompt?.client === "antigravity"
-                ? (scan?.antigravity.appVersion ?? null)
-                : null
-        }
-        onConfirm={actions.confirmAcceptUnverifiedVersion}
-        onCancel={actions.dismissUnverifiedVersionPrompt}
-      />
+      {renderDialogs && (
+        <UnverifiedVersionDialog
+          prompt={actions.unverifiedVersionPrompt}
+          detectedVersion={
+            actions.unverifiedVersionPrompt?.client === "claude"
+              ? (scan?.claude.appVersion ?? null)
+              : actions.unverifiedVersionPrompt?.client === "codex"
+                ? (scan?.codex.appVersion ?? null)
+                : actions.unverifiedVersionPrompt?.client === "antigravity"
+                  ? (scan?.antigravity.appVersion ?? null)
+                  : null
+          }
+          onConfirm={actions.confirmAcceptUnverifiedVersion}
+          onCancel={actions.dismissUnverifiedVersionPrompt}
+        />
+      )}
     </div>
   );
 }

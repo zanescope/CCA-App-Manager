@@ -7,7 +7,8 @@ import { CheckIcon, CopyIcon } from "../../ui/Icons";
 import {
   CLIENT_DISPLAY_NAMES,
   CLIENT_ORDER,
-  formatInstallKind,
+  formatClientInstallKind,
+  formatClientInstallKindTooltip,
   installedClientVersion,
   needsPortableCopy,
   type ClientKey,
@@ -48,12 +49,6 @@ export function ClientPathInspector({
       ? Boolean(scan?.claude.detected)
       : Boolean(scan?.antigravity.detected);
 
-  const installKind = isCodex
-    ? scan?.codex.installKind
-    : isClaude
-      ? scan?.claude.installKind
-      : scan?.antigravity.installKind;
-
   const installRoot = isCodex
     ? (scan?.codex.installRoot ?? null)
     : isClaude
@@ -85,8 +80,11 @@ export function ClientPathInspector({
       <div className="card-header">
         <div className="row-wrap">
           <h3 className="card-title">安装路径与 ASAR 详情</h3>
-          <span className={`status-badge ${detected ? "status-ok" : "status-missing"}`}>
-            {detected ? formatInstallKind(installKind) : "未安装"}
+          <span
+            className={`status-badge ${detected ? "status-ok" : "status-missing"}`}
+            title={formatClientInstallKindTooltip(client, scan)}
+          >
+            {detected ? formatClientInstallKind(client, scan) : "未安装"}
           </span>
           {version && <span className="status-badge status-missing">v{version}</span>}
           <span className="status-badge status-missing">{hasBackup ? "已有原版备份" : "暂无备份"}</span>

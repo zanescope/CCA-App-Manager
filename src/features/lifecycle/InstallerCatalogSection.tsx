@@ -45,8 +45,8 @@ const APP_DISPLAY_NAMES: Record<string, string> = {
   "codex-desktop": "Codex Desktop",
   codex: "Codex Desktop",
   "codex-cli": "Codex CLI",
-  "claude-desktop": "Claude 桌面端",
-  claude: "Claude 桌面端",
+  "claude-desktop": "Claude Desktop",
+  claude: "Claude Desktop",
   "claude-code": "Claude Code",
   "antigravity-desktop": "Antigravity Desktop",
   antigravity: "Antigravity Desktop",
@@ -540,7 +540,7 @@ export function InstallerCatalogSection({
                               ? "一键更新并汉化"
                               : "下载并更新"
                             : isCodexEntry
-                              ? "下载并安装便携版"
+                              ? "下载并安装便携副本"
                               : "下载并安装"}
                         </BusyButton>
                       )}

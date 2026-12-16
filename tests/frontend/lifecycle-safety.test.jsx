@@ -197,7 +197,7 @@ test("primary MSIX portable install action must not deploy to Store", async () =
     await lifecycle.handleCheckClientUpdates();
   });
   const btn = [...container.querySelectorAll("button")].find(
-    (b) => b.textContent === "下载并安装便携版",
+    (b) => b.textContent === "下载并安装便携副本",
   );
   expect(btn).toBeTruthy();
   await act(async () => {

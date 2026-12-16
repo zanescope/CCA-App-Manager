@@ -15,9 +15,12 @@ const community = {
   schemaVersion: 2, flavorId: "community", allowCustomEndpoints: true,
   alwaysAllowOfficialSubscription: true, allowedEndpointHosts: [], defaultPresetId: null, presets: [],
 };
-const official = { slot: "Official", hasSavedProvider: false, recoveryPending: false };
-const provider = { slot: "Provider", hasSavedProvider: true, recoveryPending: false };
-const pending = { slot: null, hasSavedProvider: true, recoveryPending: true };
+const official = { slot: "Official", hasSavedProvider: false, hasStagedProvider: false, recoveryPending: false, canReturnOfficial: false };
+const officialSaved = { slot: "Official", hasSavedProvider: true, hasStagedProvider: false, recoveryPending: false, canReturnOfficial: false };
+const provider = { slot: "Provider", hasSavedProvider: true, hasStagedProvider: false, recoveryPending: false, canReturnOfficial: true };
+const providerStaged = { slot: "Provider", hasSavedProvider: true, hasStagedProvider: true, recoveryPending: false, canReturnOfficial: true };
+const pending = { slot: null, hasSavedProvider: true, hasStagedProvider: false, recoveryPending: true, canReturnOfficial: false };
+const staged = { confirmation: "opaque-preview-ticket", providerHost: host };
 const preview = {
   from: "Official", to: "Provider", confirmation: "opaque-preview-ticket", providerHost: host,
   synchronizeHistory: true, files: [["config.toml", "Update"]], fields: [{file:"config.toml", field:"model_provider"}],
@@ -88,7 +91,11 @@ beforeEach(() => {
   vi.resetAllMocks();
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getBuildFlavor.mockResolvedValue(community);
+  ipc.listConnectionProfiles.mockResolvedValue([]);
   ipc.getConnectionStatus.mockResolvedValue(official);
+  ipc.checkAppProcesses.mockResolvedValue({ app: "codex", runningProcesses: [], blocking: false, guidance: "" });
+  ipc.stageConnectionProvider.mockResolvedValue(staged);
+  ipc.saveConnectionProvider.mockResolvedValue(officialSaved);
   ipc.previewConnectionSwitch.mockResolvedValue(preview);
   ipc.verifyConnectionPreview.mockResolvedValue(verifyOk);
   ipc.confirmConnectionSwitch.mockResolvedValue("Provider");
@@ -104,50 +111,57 @@ afterEach(async () => {
   container.remove();
 });
 
-test("custom save clears the password before the reply, verifies the key, and auto-confirms once when valid", async () => {
-  const previewDeferred = Promise.withResolvers();
+test("custom save clears the password before the reply, verifies the key, and saves to credential vault without switching", async () => {
+  const stageDeferred = Promise.withResolvers();
   const verifyDeferred = Promise.withResolvers();
-  ipc.previewConnectionSwitch.mockReturnValue(previewDeferred.promise);
+  ipc.stageConnectionProvider.mockReturnValue(stageDeferred.promise);
   ipc.verifyConnectionPreview.mockReturnValue(verifyDeferred.promise);
   await render();
-  // On official slot with no saved provider, official option & 切回官方默认 button are omitted and provider form renders directly.
+  // On official slot with no saved provider, 切换网关线路 is shown disabled and 切换官方订阅 is omitted.
   expect(byId("connection-mode")).toBeNull();
-  expect(button("切回官方默认")).toBeUndefined();
+  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("切换网关线路")?.disabled).toBe(true);
   await customForm();
   expect(byId("connection-api-key").type).toBe("password");
   expect(container.innerHTML).not.toContain(fakeKey);
   expect(button("保存配置").disabled).toBe(false);
   await click("保存配置");
   expect(byId("connection-api-key").value).toBe("");
-  expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("codex", expect.objectContaining({
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("codex", expect.objectContaining({
     kind:"provider", baseUrl:preset.baseUrl, model:"test-model", apiKey:fakeKey,
   }));
+  expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
-  await act(async () => previewDeferred.resolve(preview));
-  expect(ipc.verifyConnectionPreview).toHaveBeenCalledWith("codex", preview.confirmation);
-  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
-  expect(container.innerHTML).not.toContain(preview.confirmation);
-  ipc.getConnectionStatus.mockResolvedValue(provider);
+  await act(async () => stageDeferred.resolve(staged));
+  expect(ipc.verifyConnectionPreview).toHaveBeenCalledWith("codex", staged.confirmation);
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
+  expect(container.innerHTML).not.toContain(staged.confirmation);
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
   await act(async () => verifyDeferred.resolve(verifyOk));
-  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([["codex", preview.confirmation]]);
+  expect(ipc.saveConnectionProvider.mock.calls).toEqual([["codex", staged.confirmation]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   expect(applied).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("密钥验证通过（88 ms）");
-  expect(container.textContent).toContain("已切换至第三方 API");
+  expect(container.textContent).toContain("已保存网关配置到系统凭据库");
+  expect(container.textContent).toContain("无需关闭客户端");
+  expect(button("切换网关线路")?.disabled).toBe(false);
   expect(container.innerHTML).not.toContain(fakeKey);
 });
 
-test("failed key verification blocks writing and opens a confirmation dialog with cancel and force-save actions", async () => {
+test("failed key verification blocks saving and opens a confirmation dialog with cancel and force-save actions", async () => {
   ipc.verifyConnectionPreview.mockResolvedValue(verifyAuthFailed);
   await render();
   await customForm();
   await click("保存配置");
-  expect(ipc.verifyConnectionPreview).toHaveBeenCalledWith("codex", preview.confirmation);
+  expect(ipc.verifyConnectionPreview).toHaveBeenCalledWith("codex", staged.confirmation);
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   expect(container.querySelector('[role="alertdialog"]')).toBeTruthy();
   expect(container.textContent).toContain("接口验证未通过，是否仍要保存？");
   expect(container.textContent).toContain("HTTP 401");
   expect(container.textContent).toContain(host);
-  expect(container.innerHTML).not.toContain(preview.confirmation);
+  expect(container.innerHTML).not.toContain(staged.confirmation);
   expect(container.innerHTML).not.toContain(fakeKey);
 
   // Privacy mode hides target host in the warning dialog.
@@ -158,7 +172,8 @@ test("failed key verification blocks writing and opens a confirmation dialog wit
 
   // Clicking 返回修改 discards the staged ticket and never writes.
   await click("返回修改");
-  expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
+  expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(staged.confirmation);
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   expect(container.querySelector('[role="alertdialog"]')).toBeNull();
 
@@ -169,38 +184,162 @@ test("failed key verification blocks writing and opens a confirmation dialog wit
   expect(container.querySelector('[role="alertdialog"]')).toBeTruthy();
   expect(container.textContent).toContain("接口连接超时");
   expect(container.innerHTML).not.toContain(fakeKey);
-  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
   const forceBtn = button("仍然保存");
   await act(async () => { forceBtn.click(); forceBtn.click(); });
-  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([["codex", preview.confirmation]]);
+  expect(ipc.saveConnectionProvider.mock.calls).toEqual([["codex", staged.confirmation]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   expect(container.querySelector('[role="alertdialog"]')).toBeNull();
   expect(applied).toHaveBeenCalledTimes(1);
 });
 
-test("locked release offers only configured lines, including their Claude model mapping; official and saved slots need no key", async () => {
+test("locked release locks host, hides saved-config list and single-line selector, allows editing model fields, and keeps official slot keyless", async () => {
   ipc.getBuildFlavor.mockResolvedValue({...community, allowCustomEndpoints:false, defaultPresetId:preset.id, presets:[preset]});
   ipc.getConnectionStatus.mockResolvedValue(provider);
   await render();
   await select("connection-client", "claude-code");
-  expect(byId("connection-mode").dataset.value).toBe("provider");
-  expect((await readOptions("connection-mode")).map((o) => o.dataset.value)).toEqual(["provider", "savedProvider"]);
-  expect(byId("connection-url")).toBeNull();
-  expect(await readOptions("connection-preset")).toHaveLength(1);
-  expect(byId("connection-preset").textContent.trim()).toBe("测试线路");
+  // Custom/locked edition allows a single config and omits the saved-config selector.
+  expect(byId("connection-mode")).toBeNull();
+  expect(byId("connection-url")).toBeTruthy();
+  expect(byId("connection-url").value).toBe(preset.baseUrl);
+  expect(byId("connection-url").disabled).toBe(true);
+  expect(byId("connection-url").readOnly).toBe(true);
+  expect(byId("connection-preset")).toBeNull();
+  expect(byId("connection-model").value).toBe(preset.model);
+  expect(byId("connection-sonnetModel").value).toBe(preset.sonnetModel);
+  await input("connection-model", "custom-claude-model");
+  await input("connection-opusModel", "custom-opus-model");
   ipc.verifyConnectionPreview.mockResolvedValueOnce(verifyAuthFailed);
   await input("connection-api-key", fakeKey);
   await click("保存配置");
-  expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("claude-code", expect.objectContaining({
-    kind:"provider", baseUrl:preset.baseUrl, model:preset.model, sonnetModel:preset.sonnetModel, apiKey:fakeKey,
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("claude-code", expect.objectContaining({
+    kind:"provider", baseUrl:preset.baseUrl, model:"custom-claude-model", sonnetModel:preset.sonnetModel, opusModel:"custom-opus-model", apiKey:fakeKey,
   }));
   await click("返回修改");
-  expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
-  await select("connection-mode","savedProvider");
-  await click("预览变更");
-  expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-code",{kind:"savedProvider"});
-  // On Provider slot, 切回官方默认 lives on the status bar rather than as a fake dropdown mode.
-  await click("切回官方默认");
+  expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(staged.confirmation);
+  // On Provider slot, 切换官方订阅 lives on the status bar rather than as a fake dropdown mode.
+  expect(button("切换网关线路")).toBeUndefined();
+  await click("切换官方订阅");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-code",{kind:"official"});
+});
+
+test("presets filter by client list, show selector only when multiple routes exist, and map Antigravity protocol pair cleanly", async () => {
+  const claudePresetA = {
+    id: "claude-line-a",
+    name: "Claude 国内专线",
+    group: "Claude",
+    clients: ["claude-desktop", "claude-code"],
+    baseUrl: "https://cn.route.example",
+    model: "claude-sonnet-5-5",
+    sonnetModel: "claude-sonnet-5-5",
+    opusModel: "claude-opus-5-5",
+    haikuModel: "claude-haiku-5-5",
+    subagentModel: "claude-haiku-5-5",
+  };
+  const claudePresetB = {
+    id: "claude-line-b",
+    name: "Claude 海外专线",
+    group: "Claude",
+    clients: ["claude-desktop", "claude-code"],
+    baseUrl: "https://global.route.example",
+    model: "claude-opus-5-5",
+    sonnetModel: "claude-sonnet-5-5",
+    opusModel: "claude-opus-5-5",
+    haikuModel: "claude-haiku-5-5",
+    subagentModel: "claude-haiku-5-5",
+  };
+  const codexPreset = {
+    id: "codex-line",
+    name: "Codex 推荐",
+    group: "Codex",
+    clients: ["codex"],
+    baseUrl: "https://route.example/v1",
+    model: "gpt-6.2-sol",
+    sonnetModel: null,
+    opusModel: null,
+    haikuModel: null,
+    subagentModel: null,
+  };
+  const agOpenAiPreset = {
+    id: "ag-openai",
+    name: "OpenAI 兼容",
+    group: "Antigravity",
+    clients: ["antigravity"],
+    baseUrl: "https://route.example/v1",
+    model: "gpt-6.2-sol",
+    wireProtocol: "openai",
+    sonnetModel: null,
+    opusModel: null,
+    haikuModel: null,
+    subagentModel: null,
+  };
+  const agGenaiPreset = {
+    id: "ag-gemini",
+    name: "Gemini 原生",
+    group: "Antigravity",
+    clients: ["antigravity"],
+    baseUrl: "https://route.example",
+    model: "gemini-4-carbon",
+    wireProtocol: "genai",
+    sonnetModel: null,
+    opusModel: null,
+    haikuModel: null,
+    subagentModel: null,
+  };
+  ipc.getBuildFlavor.mockResolvedValue({
+    ...community,
+    allowCustomEndpoints: false,
+    defaultPresetId: "claude-line-a",
+    presets: [claudePresetA, claudePresetB, codexPreset, agOpenAiPreset, agGenaiPreset],
+  });
+  ipc.getConnectionStatus.mockResolvedValue(official);
+  await render();
+
+  // Default client is codex -> single Codex preset hides 服务商线路, locks HTTPS 接口地址 read-only, and pre-fills editable 默认模型
+  expect(byId("connection-preset")).toBeNull();
+  expect(byId("connection-url").value).toBe("https://route.example/v1");
+  expect(byId("connection-url").disabled).toBe(true);
+  expect(byId("connection-url").readOnly).toBe(true);
+  expect(byId("connection-model").value).toBe("gpt-6.2-sol");
+
+  // Switch to claude-desktop -> 2 Claude presets keep 服务商线路 visible and update editable model + locked URL on switch
+  await select("connection-client", "claude-desktop");
+  expect((await readOptions("connection-preset")).map((o) => o.dataset.value)).toEqual(["claude-line-a", "claude-line-b"]);
+  expect(byId("connection-preset").textContent.trim()).toBe("Claude 国内专线");
+  expect(byId("connection-url").value).toBe("https://cn.route.example");
+  expect(byId("connection-url").disabled).toBe(true);
+  expect(byId("connection-model").value).toBe("claude-sonnet-5-5");
+  await select("connection-preset", "claude-line-b");
+  expect(byId("connection-url").value).toBe("https://global.route.example");
+  expect(byId("connection-model").value).toBe("claude-opus-5-5");
+
+  // Switch to antigravity -> OpenAI/GenAI pair hides 服务商线路 and exposes 接入协议 switcher directly with locked URL
+  await select("connection-client", "antigravity");
+  expect(byId("connection-preset")).toBeNull();
+  expect(byId("connection-url").value).toBe("https://route.example/v1");
+  expect(byId("connection-url").disabled).toBe(true);
+  expect(byId("connection-protocol").dataset.value).toBe("openai");
+  expect(byId("connection-model").value).toBe("gpt-6.2-sol");
+  await select("connection-protocol", "genai");
+  expect(byId("connection-protocol").dataset.value).toBe("genai");
+  expect(byId("connection-url").value).toBe("https://route.example");
+  expect(byId("connection-url").disabled).toBe(true);
+  expect(byId("connection-model").value).toBe("gemini-4-carbon");
+  await input("connection-model", "gemini-4-pro");
+  ipc.verifyConnectionPreview.mockResolvedValueOnce(verifyAuthFailed);
+  await input("connection-api-key", fakeKey);
+  await click("保存配置");
+  expect(ipc.stageConnectionProvider).toHaveBeenLastCalledWith(
+    "antigravity",
+    expect.objectContaining({
+      kind: "provider",
+      baseUrl: "https://route.example",
+      model: "gemini-4-pro",
+      wireProtocol: "genai",
+      apiKey: fakeKey,
+    }),
+  );
+  await click("返回修改");
 });
 
 test("empty locked release and a failed policy read both permit official with an unrecognized local slot", async () => {
@@ -209,12 +348,12 @@ test("empty locked release and a failed policy read both permit official with an
   await render();
   expect(container.textContent).toContain("外部配置未识别");
   expect(byId("connection-mode")).toBeNull();
-  expect(button("切回官方默认").disabled).toBe(false);
+  expect(button("切换官方订阅").disabled).toBe(false);
   expect(container.innerHTML).not.toContain(fakeKey);
   await click("重新读取线路");
-  expect(button("切回官方默认").disabled).toBe(false);
+  expect(button("切换官方订阅").disabled).toBe(false);
   await select("connection-client","claude-desktop");
-  await click("切回官方默认");
+  await click("切换官方订阅");
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-desktop",{kind:"official"});
 });
 
@@ -233,22 +372,25 @@ test("restarts discover a pending switch, retain a safe actionable recovery erro
   expect(applied).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("恢复完成");
   expect(container.textContent).toContain("官方账号");
-  expect(button("切回官方默认")).toBeUndefined();
+  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("切换网关线路")?.disabled).toBe(false);
   expect(container.querySelector('[role="alert"]')).toBeNull();
 });
 
 test("switching clients or editing a route disposes stale native previews even when the reply arrives later", async () => {
   const old = Promise.withResolvers();
-  ipc.previewConnectionSwitch.mockReturnValueOnce(old.promise);
+  ipc.stageConnectionProvider.mockReturnValueOnce(old.promise);
   await render();
-  // On official slot with no saved provider, official option & 切回官方默认 button are omitted and provider form renders directly.
+  // On official slot with no saved provider, 切换网关线路 is shown disabled and 切换官方订阅 is omitted.
   expect(byId("connection-mode")).toBeNull();
-  expect(button("切回官方默认")).toBeUndefined();
+  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("切换网关线路")?.disabled).toBe(true);
   await customForm();
   await click("保存配置");
   await select("connection-client","claude-desktop");
-  await act(async () => old.resolve({...preview,confirmation:"stale-ticket"}));
+  await act(async () => old.resolve({...staged,confirmation:"stale-ticket"}));
   expect(ipc.verifyConnectionPreview).not.toHaveBeenCalled();
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith("stale-ticket");
   ipc.verifyConnectionPreview.mockResolvedValueOnce(verifyAuthFailed);
@@ -257,7 +399,7 @@ test("switching clients or editing a route disposes stale native previews even w
   expect(container.querySelector('[role="alertdialog"]')).toBeTruthy();
   await input("connection-model","different");
   expect(container.querySelector('[role="alertdialog"]')).toBeNull();
-  expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
+  expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(staged.confirmation);
   await input("connection-api-key",fakeKey);
   await input("connection-url","https://another.fixture.test");
   expect(byId("connection-api-key").value).toBe("");
@@ -272,18 +414,19 @@ test("an abandoned tab discards its outstanding preview and ignores a stale asyn
   await act(async () => stale.resolve(pending));
   expect(container.textContent).toContain("第三方 API");
   expect(button("恢复未完成的切换")).toBeUndefined();
-  await click("切回官方默认");
+  await click("切换官方订阅");
   await act(async () => root.render(null));
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
 });
 
-test("failed preview and expired confirmation never expose raw transport details or retain a reusable ticket", async () => {
-  ipc.previewConnectionSwitch.mockRejectedValueOnce(new Error(fakeKey)).mockResolvedValue(preview);
-  ipc.confirmConnectionSwitch.mockRejectedValue(JSON.stringify({code:"precondition_failed",message:fakeKey}));
+test("failed stage and expired save confirmation never expose raw transport details or retain a reusable ticket", async () => {
+  ipc.stageConnectionProvider.mockRejectedValueOnce(new Error(fakeKey)).mockResolvedValue(staged);
+  ipc.saveConnectionProvider.mockRejectedValue(JSON.stringify({code:"precondition_failed",message:fakeKey}));
   await render();
-  // On official slot with no saved provider, official option & 切回官方默认 button are omitted and provider form renders directly.
+  // On official slot with no saved provider, 切换网关线路 is shown disabled and 切换官方订阅 is omitted.
   expect(byId("connection-mode")).toBeNull();
-  expect(button("切回官方默认")).toBeUndefined();
+  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("切换网关线路")?.disabled).toBe(true);
   await customForm();
   await click("保存配置");
   expect(container.querySelector('[role="alert"]')).toBeTruthy();
@@ -294,22 +437,23 @@ test("failed preview and expired confirmation never expose raw transport details
   expect(container.querySelector('[role="alertdialog"]')).toBeNull();
   expect(container.innerHTML).not.toContain(fakeKey);
   expect(container.querySelector('[role="alert"]').textContent).toContain("请核对服务商授权");
-  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(1);
+  expect(ipc.saveConnectionProvider).toHaveBeenCalledTimes(1);
   expect(applied).not.toHaveBeenCalled();
 });
 
 test("a write finishing after navigation refreshes the remounted view and publishes its audit refresh once", async () => {
   const committed = Promise.withResolvers();
-  ipc.confirmConnectionSwitch.mockReturnValue(committed.promise);
+  ipc.saveConnectionProvider.mockReturnValue(committed.promise);
   await render();
   await customForm();
   await click("保存配置");
   await act(async () => root.render(null));
   await render();
   expect(container.textContent).toContain("官方账号");
-  ipc.getConnectionStatus.mockResolvedValue(provider);
-  await act(async () => committed.resolve("Provider"));
-  expect(container.textContent).toContain("第三方 API");
+  expect(button("切换网关线路")?.disabled).toBe(true);
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+  await act(async () => committed.resolve(officialSaved));
+  expect(button("切换网关线路")?.disabled).toBe(false);
   expect(applied).toHaveBeenCalledTimes(1);
 });
 
@@ -358,6 +502,7 @@ test("pasted URL credentials and recognized keys are cleared; matching an opaque
   await input("connection-model",fakeKey);
   await input("connection-api-key",fakeKey);
   await click("保存配置");
+  expect(ipc.stageConnectionProvider).not.toHaveBeenCalled();
   expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
   expect(ipc.verifyConnectionPreview).not.toHaveBeenCalled();
   expect(byId("connection-api-key").value).toBe("");
@@ -390,22 +535,11 @@ test("an authorized return from a pending locked switch previews official regard
 });
 
 test("Antigravity client supports OpenAI and GenAI wire protocols without Claude role fields", async () => {
-  const agPreview = {
-    from: "Official",
-    to: "Provider",
+  const agStaged = {
     confirmation: "ag-preview-ticket",
     providerHost: host,
-    synchronizeHistory: false,
-    files: [["config.json", "Create"]],
-    fields: [
-      { file: "config.json", field: "gateway.enabled" },
-      { file: "config.json", field: "gateway.url" },
-      { file: "config.json", field: "gateway.wireProtocol" },
-      { file: "config.json", field: "gateway.apiKey" },
-      { file: "config.json", field: "models.defaultModelId" },
-    ],
   };
-  ipc.previewConnectionSwitch.mockResolvedValue(agPreview);
+  ipc.stageConnectionProvider.mockResolvedValue(agStaged);
   await render();
   await select("connection-client", "antigravity");
   expect(byId("connection-protocol")).toBeTruthy();
@@ -416,7 +550,7 @@ test("Antigravity client supports OpenAI and GenAI wire protocols without Claude
   await input("connection-model", "gemini-4-carbon");
   await input("connection-api-key", fakeKey);
   await click("保存配置");
-  expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith(
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledWith(
     "antigravity",
     expect.objectContaining({
       kind: "provider",
@@ -426,31 +560,22 @@ test("Antigravity client supports OpenAI and GenAI wire protocols without Claude
       wireProtocol: "genai",
     }),
   );
-  expect(ipc.verifyConnectionPreview).toHaveBeenCalledWith("antigravity", agPreview.confirmation);
-  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledWith("antigravity", agPreview.confirmation);
+  expect(ipc.verifyConnectionPreview).toHaveBeenCalledWith("antigravity", agStaged.confirmation);
+  expect(ipc.saveConnectionProvider).toHaveBeenCalledWith("antigravity", agStaged.confirmation);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
-test("Claude Desktop companion sync verifies, cancels via dialog on failure, confirms both targets, and degrades gracefully on companion preview failure", async () => {
-  const desktopPreview = {
-    from: "Official",
-    to: "Provider",
+test("Claude Desktop companion sync verifies, cancels via dialog on failure, saves both targets, and degrades gracefully on companion stage failure", async () => {
+  const desktopStaged = {
     confirmation: "desktop-ticket",
     providerHost: host,
-    synchronizeHistory: false,
-    files: [["claude_desktop_config.json", "Update"]],
-    fields: [{ file: "claude_desktop_config.json", field: "deploymentMode" }],
   };
-  const codePreview = {
-    from: "Official",
-    to: "Provider",
+  const codeStaged = {
     confirmation: "code-ticket",
     providerHost: host,
-    synchronizeHistory: false,
-    files: [["settings.json", "Create"]],
-    fields: [{ file: "settings.json", field: "env.ANTHROPIC_BASE_URL" }],
   };
-  ipc.previewConnectionSwitch.mockImplementation(async (target) =>
-    target === "claude-desktop" ? desktopPreview : codePreview,
+  ipc.stageConnectionProvider.mockImplementation(async (target) =>
+    target === "claude-desktop" ? desktopStaged : codeStaged,
   );
   await act(async () =>
     root.render(
@@ -479,17 +604,18 @@ test("Claude Desktop companion sync verifies, cancels via dialog on failure, con
   await click("保存配置");
 
   expect(byId("connection-api-key").value).toBe("");
-  expect(ipc.previewConnectionSwitch).toHaveBeenCalledTimes(2);
-  expect(ipc.previewConnectionSwitch).toHaveBeenNthCalledWith(
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledTimes(2);
+  expect(ipc.stageConnectionProvider).toHaveBeenNthCalledWith(
     1,
     "claude-desktop",
     expect.objectContaining({ kind: "provider", baseUrl: preset.baseUrl, model: "claude-sonnet-5-5", apiKey: fakeKey }),
   );
-  expect(ipc.previewConnectionSwitch).toHaveBeenNthCalledWith(
+  expect(ipc.stageConnectionProvider).toHaveBeenNthCalledWith(
     2,
     "claude-code",
     expect.objectContaining({ kind: "provider", baseUrl: preset.baseUrl, model: "claude-sonnet-5-5", apiKey: fakeKey }),
   );
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   expect(container.querySelector('[role="alertdialog"]')).toBeTruthy();
   expect(container.innerHTML).not.toContain(fakeKey);
@@ -500,34 +626,269 @@ test("Claude Desktop companion sync verifies, cancels via dialog on failure, con
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith("desktop-ticket");
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith("code-ticket");
 
-  // When verification succeeds, one-click save commits BOTH targets immediately.
+  // When verification succeeds, one-click save persists BOTH targets immediately without closing client.
   ipc.verifyConnectionPreview.mockResolvedValue(verifyOk);
   await input("connection-api-key", fakeKey);
   await click("保存配置");
-  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([
+  expect(ipc.saveConnectionProvider.mock.calls).toEqual([
     ["claude-desktop", "desktop-ticket"],
     ["claude-code", "code-ticket"],
   ]);
-  expect(container.textContent).toContain("已同步切换 Claude 桌面端与 Claude Code");
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(container.textContent).toContain("已保存 Claude Desktop与 Claude Code 的网关配置到系统凭据库");
 
-  // If Claude Code preview fails, Claude Desktop still verifies and commits with a clear warning.
-  ipc.previewConnectionSwitch.mockImplementation(async (target) => {
+  // If Claude Code staging fails, Claude Desktop still verifies and saves with a clear warning.
+  ipc.stageConnectionProvider.mockImplementation(async (target) => {
     if (target === "claude-code") throw { code: "precondition_failed", message: "conflict" };
-    return desktopPreview;
+    return desktopStaged;
   });
-  ipc.confirmConnectionSwitch.mockClear();
+  ipc.saveConnectionProvider.mockClear();
   await input("connection-api-key", fakeKey);
   await click("保存配置");
-  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([["claude-desktop", "desktop-ticket"]]);
+  expect(ipc.saveConnectionProvider.mock.calls).toEqual([["claude-desktop", "desktop-ticket"]]);
   expect(container.textContent).toContain("Claude Code 预检未通过");
 
   // Unchecking companion sync targets only Claude Desktop.
-  ipc.previewConnectionSwitch.mockClear();
-  ipc.previewConnectionSwitch.mockResolvedValue(desktopPreview);
+  ipc.stageConnectionProvider.mockClear();
+  ipc.stageConnectionProvider.mockResolvedValue(desktopStaged);
   await act(async () => byId("connection-sync-companion").click());
   expect(byId("connection-sync-companion").checked).toBe(false);
   await input("connection-api-key", fakeKey);
   await click("保存配置");
-  expect(ipc.previewConnectionSwitch).toHaveBeenCalledTimes(1);
-  expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("claude-desktop", expect.any(Object));
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledTimes(1);
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("claude-desktop", expect.any(Object));
+});
+
+test("status bar route toggle adapts between 切换网关线路, 应用新配置, and 切换官方订阅 based on active slot", async () => {
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+  await render();
+  expect(button("切换官方订阅")).toBeUndefined();
+  expect(button("切换网关线路")?.disabled).toBe(false);
+
+  // Clicking 切换网关线路 with a saved route and empty form previews the saved provider route.
+  await click("切换网关线路");
+  expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", { kind: "savedProvider" });
+  await click("取消预览");
+
+  // Filling a fresh provider config makes 切换网关线路 validate & commit that direct provider config.
+  await customForm();
+  ipc.getConnectionStatus.mockResolvedValue(provider);
+  await click("切换网关线路");
+  expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith(
+    "codex",
+    expect.objectContaining({ kind: "provider", baseUrl: preset.baseUrl, model: "test-model", apiKey: fakeKey }),
+  );
+  expect(ipc.confirmConnectionSwitch).toHaveBeenLastCalledWith("codex", preview.confirmation);
+
+  // Once switched to Provider slot, the toggle flips to 切换官方订阅.
+  expect(button("切换网关线路")).toBeUndefined();
+  expect(button("应用新配置")).toBeUndefined();
+  expect(button("切换官方订阅")?.disabled).toBe(false);
+
+  // Saving a new provider config while already on Provider stages it and surfaces 应用新配置.
+  ipc.saveConnectionProvider.mockResolvedValueOnce(providerStaged);
+  ipc.getConnectionStatus.mockResolvedValue(providerStaged);
+  await customForm();
+  await click("保存配置");
+  expect(button("应用新配置")?.disabled).toBe(false);
+  await click("应用新配置");
+  expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", { kind: "savedProvider" });
+  await click("取消预览");
+
+  await click("切换官方订阅");
+  expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", { kind: "official" });
+});
+
+test("integrated 安装配置插件 option defaults checked, runs on save, and supports independent install/remove", async () => {
+  const onInstall = vi.fn().mockResolvedValue(true);
+  const onRemove = vi.fn().mockResolvedValue(true);
+  const renderWithPlugin = async (pluginOverrides = {}) => {
+    await act(async () =>
+      root.render(
+        <FlavorProvider>
+          <BusyProvider>
+            <ConnectionsPage
+              privacyMode={false}
+              onApplied={applied}
+              resolvePlugin={() => ({
+                available: true,
+                supported: true,
+                installed: false,
+                busyKey: "codex:AccountSidebar",
+                onInstall,
+                onRemove,
+                ...pluginOverrides,
+              })}
+            />
+          </BusyProvider>
+        </FlavorProvider>,
+      ),
+    );
+  };
+
+  await renderWithPlugin();
+  expect(byId("connection-install-plugin")?.checked).toBe(true);
+  expect(button("单独安装")?.disabled).toBe(false);
+
+  // Independent install works without entering an API key.
+  await click("单独安装");
+  expect(onInstall).toHaveBeenCalledTimes(1);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+
+  // Saving config while checked automatically triggers plugin installation once when app is closed.
+  onInstall.mockClear();
+  ipc.checkAppProcesses.mockResolvedValueOnce({ app: "codex", runningProcesses: [], blocking: false, guidance: "" });
+  await customForm();
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+  await click("保存配置");
+  expect(ipc.saveConnectionProvider).toHaveBeenCalledTimes(1);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(onInstall).toHaveBeenCalledTimes(1);
+  expect(container.textContent).toContain("并已安装配置插件");
+
+  // Saving config while the target client is running skips plugin install without prompting to close.
+  onInstall.mockClear();
+  ipc.checkAppProcesses.mockResolvedValueOnce({ app: "codex", runningProcesses: ["Codex.exe"], blocking: true, guidance: "" });
+  await input("connection-api-key", fakeKey);
+  await click("保存配置");
+  expect(onInstall).not.toHaveBeenCalled();
+  expect(container.textContent).toContain("客户端运行中，已跳过插件安装");
+
+  // Unchecking 安装配置插件 skips plugin install on save.
+  onInstall.mockClear();
+  await act(async () => byId("connection-install-plugin").click());
+  expect(byId("connection-install-plugin").checked).toBe(false);
+  await input("connection-api-key", fakeKey);
+  await click("保存配置");
+  expect(onInstall).not.toHaveBeenCalled();
+
+  // Already installed state displays 已安装 + 移除 and invokes onRemove.
+  await renderWithPlugin({ installed: true });
+  expect(container.textContent).toContain("已安装");
+  expect(button("单独安装")).toBeUndefined();
+  await click("移除");
+  expect(onRemove).toHaveBeenCalledTimes(1);
+});
+
+test("applying a selected profile while on a gateway never substitutes a different staged route", async () => {
+  ipc.getConnectionStatus.mockResolvedValue(providerStaged);
+  ipc.listConnectionProfiles.mockResolvedValue([{ id: "profile-two", name: "Secondary",
+    profile: { base_url: preset.baseUrl, model: "other-model" } }]);
+  await render();
+  await input("connection-profile-name", "sk-abcdefghij0123456789");
+  expect(byId("connection-profile-name").value).toBe("");
+  await select("connection-mode", "profile-two");
+  await click("应用所选配置");
+  expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("codex", expect.objectContaining({
+    profileId: "profile-two", apiKey: "", model: "other-model",
+  }));
+});
+
+test.each([true, false])("saved profile round trip, custom endpoints %s", async (custom) => {
+  ipc.getBuildFlavor.mockResolvedValue(custom ? community : {
+    ...community, allowCustomEndpoints: false, defaultPresetId: preset.id, presets: [preset],
+  });
+  ipc.listConnectionProfiles.mockResolvedValue([{ id: "profile-one", name: "Primary", keyHint: "sk-aaaa...bbbb",
+    profile: { base_url: preset.baseUrl, model: "saved-model" } }]);
+  await render();
+  expect(byId("connection-mode").textContent).toContain("新建");
+  await select("connection-mode", "profile-one");
+  expect(byId("connection-model").value).toBe("saved-model");
+  expect(byId("connection-api-key").value).toBe("");
+  await input("connection-model", "changed");
+  await input("connection-profile-name", "Renamed");
+  await click("保存配置");
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("codex", expect.objectContaining({
+    profileId: "profile-one", profileName: "Renamed", apiKey: "", model: "changed",
+  }));
+  if (custom) {
+    await input("connection-url", "https://other.fixture.test");
+    expect(button("保存配置").disabled).toBe(true);
+  }
+  await click("删除配置");
+  expect(ipc.deleteConnectionProfile).not.toHaveBeenCalled();
+  await click("确认从列表删除");
+  expect(ipc.deleteConnectionProfile).toHaveBeenCalledWith("codex", "profile-one");
+  expect(byId("connection-mode")).toBeNull();
+});
+
+test("community saved-config list sits before 切换网关线路, key field shows masked sk- hint, and onNotify routes verification toasts", async () => {
+  const onNotify = vi.fn();
+  const savedWithHint = { ...officialSaved, savedKeyHint: "sk-abcd...wxyz" };
+  ipc.listConnectionProfiles.mockResolvedValue([{ id: "profile-one", name: "Private name", keyHint: savedWithHint.savedKeyHint,
+    profile: { base_url: preset.baseUrl, model: preset.model } }]);
+  ipc.getConnectionStatus.mockResolvedValue(savedWithHint);
+  ipc.saveConnectionProvider.mockResolvedValue(savedWithHint);
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <ConnectionsPage privacyMode={false} onApplied={applied} onNotify={onNotify} />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+
+  // Community edition renders #connection-mode in the top-right status actions before 切换网关线路.
+  const actionsBar = container.querySelector(".connection-status-actions");
+  const modeSelect = byId("connection-mode");
+  const switchBtn = button("切换网关线路");
+  expect(actionsBar?.contains(modeSelect)).toBe(true);
+  expect(modeSelect.compareDocumentPosition(switchBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  expect(modeSelect.textContent).toContain("新建");
+  expect(container.querySelector('[data-testid="saved-key-hint"]')).toBeNull();
+  await select("connection-mode", "profile-one");
+  expect(byId("connection-profile-name").value).toBe("Private name");
+  // Saved key hint renders inside the input box (not as dim placeholder) with eye toggle and hides in privacy mode.
+  expect(byId("connection-api-key").placeholder).toBe("");
+  expect(container.querySelector('[data-testid="saved-key-hint"]')?.textContent).toBe("sk-abcd...wxyz");
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <ConnectionsPage privacyMode={true} onApplied={applied} onNotify={onNotify} />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+  expect(container.querySelector('[data-testid="saved-key-hint"]')?.textContent).toBe("••••••••••••");
+  expect(container.innerHTML).not.toContain("sk-abcd...wxyz");
+  expect(container.innerHTML).not.toContain("Private name");
+
+  // Re-render non-private and verify saving routes verification feedback through onNotify without an inline banner.
+  // Also verify parent re-renders with a new onNotify callback do NOT wipe a pending verify ticket or hang 仍然保存.
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <ConnectionsPage privacyMode={false} onApplied={applied} onNotify={(n) => onNotify(n)} />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+  ipc.verifyConnectionPreview.mockResolvedValueOnce(verifyAuthFailed);
+  await customForm();
+  await click("保存配置");
+  expect(container.querySelector('[role="alertdialog"]')).toBeTruthy();
+  // Simulate parent re-rendering with fresh callback while dialog is open
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <ConnectionsPage privacyMode={false} onApplied={applied} onNotify={(n) => onNotify(n)} />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+  await click("仍然保存");
+  expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(ipc.saveConnectionProvider).toHaveBeenCalledTimes(1);
+  expect(onNotify).toHaveBeenCalledWith(
+    expect.objectContaining({
+      client: "codex",
+      text: expect.stringContaining("已保存网关配置到系统凭据库"),
+    }),
+  );
+  expect(container.querySelector(".banner")).toBeNull();
 });

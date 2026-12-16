@@ -489,43 +489,39 @@ export function useLifecycle({
   const confirmCloseAndContinue = useCallback(async () => {
     const current = processPromptQueueRef.current[0];
     if (!current || current.closing) return;
-    commitProcessPromptQueue([
-      { ...current, closing: true },
-      ...processPromptQueueRef.current.slice(1),
-    ]);
-    try {
-      await closeAppProcesses(current.client, current.installRoot);
-      void refreshAuditLogs(() => true);
-    } catch (closeErr) {
-      commitProcessPromptQueue(
-        processPromptQueueRef.current.filter((item) => item.client !== current.client),
-      );
-      setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr), {
-        scope: current.client,
-      });
-      return;
-    }
-
+    // Dismiss the confirmation modal immediately so the user can keep operating
+    // other clients and tabs while process shutdown and retry run in the background.
     commitProcessPromptQueue(
-      processPromptQueueRef.current.filter((item) => item.client !== current.client),
+      processPromptQueueRef.current.filter((item) => item !== current),
     );
     const retryScope = current.busyScope ?? current.client;
-    const runRetry = async () => {
+    const runCloseAndRetry = async () => {
       beginBusy(retryScope);
       try {
-        await current.retry();
-      } catch (retryErr) {
-        setStatusMessage(formatFailureBanner(current.failurePrefix, retryErr), {
-          scope: current.client,
-        });
+        try {
+          await closeAppProcesses(current.client, current.installRoot);
+          void refreshAuditLogs(() => true);
+        } catch (closeErr) {
+          setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr), {
+            scope: current.client,
+          });
+          return;
+        }
+        try {
+          await current.retry();
+        } catch (retryErr) {
+          setStatusMessage(formatFailureBanner(current.failurePrefix, retryErr), {
+            scope: current.client,
+          });
+        }
       } finally {
         endBusy(retryScope);
       }
     };
     if (busyStore && current.busyKey) {
-      await busyStore.run(current.busyKey, runRetry);
+      await busyStore.run(current.busyKey, runCloseAndRetry);
     } else {
-      await runRetry();
+      await runCloseAndRetry();
     }
   }, [beginBusy, busyStore, endBusy, refreshAuditLogs, setStatusMessage]);
 
@@ -653,6 +649,7 @@ export function useLifecycle({
           installRoot: destination ?? null,
           actionLabel: scan?.codex.detected ? "更新" : "安装",
           failurePrefix: "导入并安装 Codex 失败",
+          busyKey: "ImportCodexArchive",
           retry: execute,
         })
       ) {
@@ -1245,6 +1242,7 @@ export function useLifecycle({
           installRoot: null,
           actionLabel: "安装",
           failurePrefix: "运行安装程序失败",
+          busyKey: `step1:Install:${client}`,
           retry: execute,
         })
       ) {
@@ -1284,11 +1282,14 @@ export function useLifecycle({
 
   async function handleExecuteUninstall() {
     const current = uninstallStateRef.current;
-    if (!canExecuteUninstall(current, busyAction) || !current.plan) return;
+    if (!current.plan) return;
     const planSnapshot = current.plan;
     const selectionSnapshot = current.selection;
     const targetRecord = managedInstalls.find((rec) => rec.installId === planSnapshot.installId);
     const uninstallClient = targetRecord ? clientKeyForAppId(targetRecord.appId) : null;
+    const uninstallScope: BusyScope = uninstallClient ?? "global";
+    const noticeOpts = uninstallClient ? { scope: uninstallClient } : undefined;
+    if (!canExecuteUninstall(current, isClientBusy(uninstallClient))) return;
     const execute = async () => {
       const report = await executeUninstallPlan(
         planSnapshot.installId,
@@ -1299,10 +1300,11 @@ export function useLifecycle({
       commitUninstallState(createInitialUninstallState());
       setStatusMessage(
         `卸载完成：已清理 ${report.removedPaths.length} 项，保留 ${report.preservedUserData.length} 项个人数据。`,
+        noticeOpts,
       );
       await refreshAll();
     };
-    beginBusy("global");
+    beginBusy(uninstallScope);
     try {
       await execute();
     } catch (err) {
@@ -1313,15 +1315,16 @@ export function useLifecycle({
           installRoot: null,
           actionLabel: "卸载",
           failurePrefix: "执行卸载失败",
-          busyScope: "global",
+          busyKey: "ExecuteUninstall",
+          busyScope: uninstallScope,
           retry: execute,
         })
       ) {
         return;
       }
-      setStatusMessage(formatFailureBanner("执行卸载失败", err));
+      setStatusMessage(formatFailureBanner("执行卸载失败", err), noticeOpts);
     } finally {
-      endBusy("global");
+      endBusy(uninstallScope);
     }
   }
 
@@ -1363,10 +1366,12 @@ export function useLifecycle({
 
   async function handleExecuteDeepClean() {
     const current = deepCleanStateRef.current;
-    if (!canExecuteDeepClean(current, busyAction) || !current.plan) return;
+    if (!current.plan) return;
     const planSnapshot = current.plan;
+    const cleanScope: BusyScope = planSnapshot.app;
+    if (!canExecuteDeepClean(current, isClientBusy(cleanScope))) return;
     const selectionSnapshot = current.selection;
-    beginBusy("global");
+    beginBusy(cleanScope);
     try {
       const report = await executeDeepClean(
         planSnapshot.app,
@@ -1380,14 +1385,22 @@ export function useLifecycle({
         report.failedItems.length > 0 ? `，另有 ${report.failedItems.length} 项未完成` : "";
       setStatusMessage(
         `${modeName}完成：清理 ${report.removedItems.length} 项，保留 ${report.preservedL4Count} 项个人数据${failNote}。`,
+        { scope: planSnapshot.app },
       );
       await refreshAll(true);
     } catch (err) {
-      setStatusMessage(formatFailureBanner("执行清理失败", err));
+      setStatusMessage(formatFailureBanner("执行清理失败", err), { scope: planSnapshot.app });
     } finally {
-      endBusy("global");
+      endBusy(cleanScope);
     }
   }
+
+  const selectedUninstallRecord = uninstallState.selectedInstallId
+    ? managedInstalls.find((rec) => rec.installId === uninstallState.selectedInstallId)
+    : undefined;
+  const selectedUninstallClient = selectedUninstallRecord
+    ? clientKeyForAppId(selectedUninstallRecord.appId)
+    : null;
 
   return {
     scan,
@@ -1414,14 +1427,17 @@ export function useLifecycle({
     uninstallPlan: uninstallState.plan,
     uninstallPreviewError: uninstallState.previewError,
     uninstallPreviewLoading: uninstallState.loading,
-    canConfirmUninstall: canExecuteUninstall(uninstallState, busyAction),
+    canConfirmUninstall: canExecuteUninstall(uninstallState, isClientBusy(selectedUninstallClient)),
     lastUninstallReport,
     deepCleanApp: deepCleanState.selectedApp,
     deepCleanSelection: deepCleanState.selection,
     deepCleanPlan: deepCleanState.plan,
     deepCleanPreviewError: deepCleanState.previewError,
     deepCleanPreviewLoading: deepCleanState.loading,
-    canConfirmDeepClean: canExecuteDeepClean(deepCleanState, busyAction),
+    canConfirmDeepClean: canExecuteDeepClean(
+      deepCleanState,
+      isClientBusy(deepCleanState.selectedApp),
+    ),
     lastDeepCleanReport,
     fetchedCatalog,
     cachedArtifacts,

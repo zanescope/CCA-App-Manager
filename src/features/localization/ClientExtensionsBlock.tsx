@@ -12,6 +12,8 @@ export interface ClientExtensionsBlockProps {
   privacyMode: boolean;
   actions: LocalizationController;
   codexSidebarTitleRef?: RefObject<HTMLDivElement | null>;
+  /** Desktop in-app plugins now live inside ConnectionsPage; pass false to show only CLI extras. */
+  includeDesktopPortals?: boolean;
 }
 
 export function ClientExtensionsBlock({
@@ -20,6 +22,7 @@ export function ClientExtensionsBlock({
   privacyMode,
   actions,
   codexSidebarTitleRef,
+  includeDesktopPortals = true,
 }: ClientExtensionsBlockProps) {
   const { flavor } = useFlavor();
   const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
@@ -48,7 +51,8 @@ export function ClientExtensionsBlock({
   const isAg = client === "antigravity";
 
   const hasCodexSidebar = Boolean(
-    isCodex &&
+    includeDesktopPortals &&
+      isCodex &&
       !isCommunityFlavor &&
       flavor?.clientPortal?.codexInProcessSidebar &&
       scan?.os === "windows" &&
@@ -59,7 +63,8 @@ export function ClientExtensionsBlock({
   const hasClaudeStatusline = Boolean(isClaude && scan?.claude.cliDetected);
 
   const hasClaudePortal = Boolean(
-    isClaude &&
+    includeDesktopPortals &&
+      isClaude &&
       !isCommunityFlavor &&
       flavor?.clientPortal?.clients?.claude &&
       scan?.os === "windows" &&
@@ -68,7 +73,8 @@ export function ClientExtensionsBlock({
   );
 
   const hasAgPortal = Boolean(
-    isAg &&
+    includeDesktopPortals &&
+      isAg &&
       !isCommunityFlavor &&
       flavor?.clientPortal?.clients?.antigravity &&
       scan?.os === "windows" &&
@@ -109,17 +115,17 @@ export function ClientExtensionsBlock({
       )}
 
       {hasClaudePortal && scan?.claude.appAsarPath && (
-        <div className="extension-row extension-accent" role="group" aria-label="Claude 桌面端进程内入口">
+        <div className="extension-row extension-accent" role="group" aria-label="Claude Desktop 进程内入口">
           {confirmClaudePortal ? (
             <div className="stack-xs full-width">
               <p className="m-0">
                 {confirmClaudePortal === "install"
-                  ? "确认安装 Claude 桌面端应用内托盘与切线入口？"
-                  : "确认移除 Claude 桌面端应用内入口？"}
+                  ? "确认安装 Claude Desktop 应用内托盘与切线入口？"
+                  : "确认移除 Claude Desktop 应用内入口？"}
                 <br />
                 <span className="mono">{privacyMode ? "安装路径已隐藏" : scan.claude.installRoot}</span>
               </p>
-              <p className="inline-tip m-0">操作前请先退出 Claude 桌面端。</p>
+              <p className="inline-tip m-0">操作前请先退出 Claude Desktop。</p>
               <div className="card-actions mt-xxs">
                 <BusyButton
                   busyKey="claude:InProcessPortal"
@@ -147,7 +153,7 @@ export function ClientExtensionsBlock({
           ) : (
             <>
               <div>
-                <div className="extension-title">Claude 桌面端进程内托盘与底栏</div>
+                <div className="extension-title">Claude Desktop 进程内托盘与底栏</div>
                 <div className="inline-tip">在应用内查看余额与切换线路</div>
               </div>
               <div className="card-actions mt-0">

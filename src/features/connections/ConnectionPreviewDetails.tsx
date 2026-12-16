@@ -49,7 +49,13 @@ export function ConnectionPreviewDetails({
       ) : (
         <p className="inline-tip m-0">配置文件无需改动。</p>
       )}
-      {preview.synchronizeHistory && <div>将同步本机 Codex 会话与归档历史。</div>}
+      {preview.synchronizeHistory && (
+        <div>
+          {preview.to === "Official"
+            ? "将同步本机 Codex 会话与归档历史：含网关期间新建会话一并全量迁回官方订阅。"
+            : "将同步本机 Codex 会话与归档历史至网关线路（后续切回官方订阅支持全量迁回）。"}
+        </div>
+      )}
       {!hideExitTip && <p className="inline-tip m-0">请先退出目标客户端后再确认。</p>}
     </>
   );

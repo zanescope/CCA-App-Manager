@@ -221,7 +221,7 @@ export function selectPreferredSourceUrl(
 
 const CLIENT_LABELS: Record<ClientKeyId, string> = {
   codex: "Codex Desktop",
-  claude: "Claude 桌面端",
+  claude: "Claude Desktop",
   antigravity: "Antigravity Desktop",
 };
 

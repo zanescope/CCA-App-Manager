@@ -24,18 +24,42 @@ const kinds: Record<string, string> = {
   "codex-portable-clone": "准备 Codex 运行目录",
   "claude-portable-clone": "准备 Claude 运行目录",
   "claude-portable-sync": "同步 Claude 便携副本",
+  "close-app-processes": "关闭客户端进程",
+  "close-app-processes:claude": "关闭 Claude",
+  "close-app-processes:codex": "关闭 Codex",
+  "close-app-processes:antigravity": "关闭 Antigravity",
+  "localize": "应用汉化",
+  "claude-localize": "汉化 Claude",
+  "codex-localize": "汉化 Codex",
+  "antigravity-localize": "汉化 Antigravity",
+  "restore": "还原原版界面",
+  "claude-restore": "还原 Claude",
+  "codex-restore": "还原 Codex",
+  "antigravity-restore": "还原 Antigravity",
+  "backup": "创建原版备份",
+  "claude-backup": "备份 Claude",
+  "codex-backup": "备份 Codex",
+  "antigravity-backup": "备份 Antigravity",
+  "accept-local-baseline": "接纳新版本基线",
+  "deep-clean": "清理与卸载",
   "codex-sidebar-install": "安装账户侧栏",
   "codex-sidebar-remove": "移除账户侧栏",
   "codex-native-mcp-install": "安装 Codex 侧栏插件",
   "claude-portal-install": "安装 Claude 入口",
   "claude-portal-remove": "移除 Claude 入口",
+  "claude-claude-portal-install": "安装 Claude 配置插件",
+  "claude-claude-portal-remove": "移除 Claude 配置插件",
   "antigravity-portal-install": "安装 Antigravity 底栏",
   "antigravity-portal-remove": "移除 Antigravity 底栏",
+  "antigravity-antigravity-portal-install": "安装 Antigravity 配置插件",
+  "antigravity-antigravity-portal-remove": "移除 Antigravity 配置插件",
   "claude-statusline-install": "启用 Claude Code 状态栏",
   "claude-statusline-remove": "移除 Claude Code 状态栏",
   "i18n-pack-sync": "同步远程词库",
   "i18n-pack-clear": "恢复内置词库",
+  "connection-save": "保存接口配置",
   "connection-switch": "切换接口配置",
+  "connection-recovery": "恢复接口配置",
   "antigravity-route-save": "保存网关配置",
 };
 
@@ -72,6 +96,7 @@ function getRevealDelayMs(op: ActiveDisplayOperation): number {
     op.completedBytes != null &&
     op.completedBytes < op.totalBytes;
   if (hasActiveTransfer) return 0;
+  if (op.kind?.startsWith("close-app-processes")) return 0;
   return op.kind === "catalog-fetch" ? FAST_METADATA_DELAY_MS : INDETERMINATE_DELAY_MS;
 }
 

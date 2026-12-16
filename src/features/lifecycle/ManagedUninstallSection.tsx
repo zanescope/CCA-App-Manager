@@ -2,6 +2,7 @@ import { BusyButton } from "../../shared/BusyButton";
 import { resolveFailure } from "../../shared/errorCopy";
 import { UninstallTier } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
+import { clientKeyForAppId } from "./clientUpdates";
 import type { LifecycleController } from "./useLifecycle";
 
 export interface ManagedUninstallSectionProps {
@@ -49,6 +50,7 @@ export function ManagedUninstallSection({
   const {
     managedInstalls = [],
     busyAction = false,
+    busyByClient,
     selectedUninstallId = null,
     uninstallSelection,
     uninstallPlan = null,
@@ -61,6 +63,15 @@ export function ManagedUninstallSection({
     handleToggleL4Confirm,
     handleExecuteUninstall,
   } = lifecycle;
+
+  const isAppBusy = (appId: string | undefined) => {
+    const key = appId ? clientKeyForAppId(appId) : null;
+    return key ? (busyByClient?.[key] ?? busyAction) : busyAction;
+  };
+  const selectedInstallRecord = selectedUninstallId
+    ? managedInstalls.find((rec) => rec.installId === selectedUninstallId)
+    : undefined;
+  const activeUninstallBusy = isAppBusy(uninstallPlan?.appId ?? selectedInstallRecord?.appId);
 
   const visibleInstalls = filterAppId
     ? managedInstalls.filter((rec) => rec.appId.toLowerCase().includes(filterAppId.toLowerCase()))
@@ -79,7 +90,7 @@ export function ManagedUninstallSection({
     <>
       {!embedded && (
         <div className="card-header">
-          <h2 className="card-title">{sectionTitle ?? "受管便携版卸载"}</h2>
+          <h2 className="card-title">{sectionTitle ?? "受管便携副本卸载"}</h2>
         </div>
       )}
 
@@ -96,7 +107,7 @@ export function ManagedUninstallSection({
       )}
 
       {visibleInstalls.length === 0 ? (
-        <p className="inline-tip m-0">当前没有由本工具管理的便携版安装记录。</p>
+        <p className="inline-tip m-0">当前没有由本工具管理的便携副本安装记录。</p>
       ) : (
         <div className="stack-xs">
           {visibleInstalls.map((rec) => {
@@ -117,7 +128,7 @@ export function ManagedUninstallSection({
                 <BusyButton
                   busyKey={"PreviewUninstall:" + rec.installId}
                   className="btn btn-sm"
-                  disabled={busyAction}
+                  disabled={isAppBusy(rec.appId)}
                   onAction={() => handlePreviewUninstall(rec.installId)}
                 >
                   预览卸载清单
@@ -176,7 +187,7 @@ export function ManagedUninstallSection({
               <input
                 type="checkbox"
                 checked={uninstallSelection.includeL2ToolState}
-                disabled={busyAction || Boolean(uninstallPlan?.resumingInterruptedTx)}
+                disabled={activeUninstallBusy || Boolean(uninstallPlan?.resumingInterruptedTx)}
                 onChange={(e) =>
                   void handlePreviewUninstall(selectedUninstallId, {
                     ...uninstallSelection,
@@ -190,7 +201,7 @@ export function ManagedUninstallSection({
               <input
                 type="checkbox"
                 checked={uninstallSelection.includeL3Caches}
-                disabled={busyAction || Boolean(uninstallPlan?.resumingInterruptedTx)}
+                disabled={activeUninstallBusy || Boolean(uninstallPlan?.resumingInterruptedTx)}
                 onChange={(e) =>
                   void handlePreviewUninstall(selectedUninstallId, {
                     ...uninstallSelection,
@@ -204,7 +215,7 @@ export function ManagedUninstallSection({
               <input
                 type="checkbox"
                 checked={uninstallSelection.includeL4UserData}
-                disabled={busyAction || Boolean(uninstallPlan?.resumingInterruptedTx)}
+                disabled={activeUninstallBusy || Boolean(uninstallPlan?.resumingInterruptedTx)}
                 onChange={(e) =>
                   void handlePreviewUninstall(selectedUninstallId, {
                     ...uninstallSelection,
@@ -251,7 +262,7 @@ export function ManagedUninstallSection({
                   <input
                     type="checkbox"
                     checked={uninstallSelection.confirmL4DataLoss}
-                    disabled={busyAction}
+                    disabled={activeUninstallBusy}
                     onChange={(e) => handleToggleL4Confirm(e.target.checked)}
                   />
                   <strong>我已确认：删除上述 L4 个人配置与历史聊天记录后无法恢复</strong>
@@ -267,7 +278,7 @@ export function ManagedUninstallSection({
               disabled={!canConfirmUninstall}
               onAction={() => handleExecuteUninstall()}
             >
-              {busyAction
+              {activeUninstallBusy
                 ? "正在卸载…"
                 : uninstallPlan?.resumingInterruptedTx
                   ? "继续完成上次卸载"
@@ -277,7 +288,7 @@ export function ManagedUninstallSection({
               <button
                 type="button"
                 className="btn btn-text"
-                disabled={busyAction}
+                disabled={activeUninstallBusy}
                 onClick={() => handleCloseUninstallPreview()}
               >
                 收起预览

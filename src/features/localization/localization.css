@@ -544,8 +544,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 12px;
+  min-height: 44px;
 }
 
 .client-hero-identity {
@@ -553,24 +554,62 @@
   align-items: center;
   gap: 12px;
   min-width: 0;
-  flex: 1 1 260px;
+  flex: 1 1 0;
+}
+
+.client-hero-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  min-height: 22px;
+}
+
+.client-hero-title-row .card-title {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.client-hero-title-row .status-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .client-hero-sub {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   margin-top: 4px;
+  min-height: 18px;
+  min-width: 0;
+  overflow: hidden;
   font-size: 12px;
   color: var(--text-secondary);
 }
 
+.client-hero-sub > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.client-hero-sub > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+}
+
 .client-hero-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
+  flex: 0 0 auto;
 }
 
 .btn-hero-primary {
@@ -697,6 +736,18 @@
 }
 
 @container workspace (max-width: 740px) {
+  .client-hero-row {
+    flex-wrap: wrap;
+  }
+
+  .client-hero-identity {
+    flex: 1 1 100%;
+  }
+
+  .client-hero-actions {
+    flex-wrap: wrap;
+  }
+
   .asar-kpi-grid,
   .overview-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -726,4 +777,157 @@
   .client-switcher-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* Floating bottom-left client track & protocol capsule aligned with main column left edge (zero displacement to fixed 3-step layout) */
+.claude-track-floating-anchor {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 18px;
+  z-index: 45;
+  padding: 0 28px;
+  pointer-events: none;
+}
+
+.layout-dock:has(> .brand-footer) .claude-track-floating-anchor {
+  bottom: 50px;
+}
+
+.layout-sidebar .claude-track-floating-anchor {
+  left: 228px;
+  padding: 0 22px;
+  bottom: 16px;
+}
+
+.claude-track-floating-track {
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  justify-content: flex-start;
+  pointer-events: none;
+}
+
+.layout-sidebar .claude-track-floating-track {
+  max-width: 1040px;
+}
+
+.claude-track-floating {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  max-width: 100%;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+}
+
+@media (max-width: 820px) {
+  .layout-sidebar .claude-track-floating-anchor {
+    left: 0;
+    padding: 0 14px;
+  }
+}
+
+@media (max-width: 780px) {
+  .claude-track-floating-anchor {
+    padding: 0 14px;
+  }
+}
+
+.claude-track-pills {
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+.claude-track-pill {
+  min-height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.claude-track-pill.active:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.claude-track-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.claude-track-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.claude-track-proto-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  min-height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-fast), color var(--dur-fast);
+}
+
+.claude-track-proto-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.claude-track-proto-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.claude-track-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent-warn, #d97706);
+  flex-shrink: 0;
+}
+
+.claude-track-dismiss {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.claude-track-dismiss:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
 }

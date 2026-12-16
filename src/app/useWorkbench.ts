@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuditLogs } from "../features/audit/useAuditLogs";
 import { useLifecycle } from "../features/lifecycle/useLifecycle";
 import { useLocalization } from "../features/localization/useLocalization";
@@ -10,6 +10,18 @@ export interface StatusNoticeOptions {
   persist?: boolean;
   level?: "error" | "warning" | "info";
   scope?: string;
+}
+
+function inferLocalizationScope(message: string): string | undefined {
+  const lower = message.toLowerCase();
+  const hasClaude = lower.includes("claude");
+  const hasCodex = lower.includes("codex");
+  const hasAntigravity = lower.includes("antigravity");
+  const count = Number(hasClaude) + Number(hasCodex) + Number(hasAntigravity);
+  if (count !== 1) return undefined;
+  if (hasClaude) return "claude";
+  if (hasCodex) return "codex";
+  return "antigravity";
 }
 
 // Keep feature state mounted across tab changes, including unfinished verifier inputs.
@@ -26,7 +38,7 @@ export function useWorkbench(privacyMode = false) {
   const statusGeneration = useRef(0);
   const getStatusGeneration = () => statusGeneration.current;
 
-  function publishStatus(source: string, message: string, options?: StatusNoticeOptions) {
+  const publishStatus = useCallback((source: string, message: string, options?: StatusNoticeOptions) => {
     const effectiveSource = options?.scope ? `${source}:${options.scope}` : source;
     statusGeneration.current += 1;
     statusOwnerRef.current = message ? { source: effectiveSource, message } : null;
@@ -39,7 +51,7 @@ export function useWorkbench(privacyMode = false) {
       return message ? [...others, { source: effectiveSource, message, level, persist }] : others;
     });
     setStatusMessage(message);
-  }
+  }, []);
 
   function clearOwnedStatus(source: string, expectedMessage: string) {
     setNotices((previous) => previous.filter((notice) => notice.source !== source || notice.message !== expectedMessage));
@@ -68,7 +80,7 @@ export function useWorkbench(privacyMode = false) {
     refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
   });
   const localization = useLocalization({
-    onStatus: (msg) => publishStatus("localization", msg),
+    onStatus: (msg) => publishStatus("localization", msg, { scope: inferLocalizationScope(msg) }),
     refreshAll: lifecycle.refreshAll,
     refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
   });
