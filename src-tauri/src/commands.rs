@@ -59,12 +59,25 @@ pub fn scan_all_apps<R: tauri::Runtime>(
     manual: Option<bool>,
     on_discovery: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> IpcResult<AllAppsScanReport> {
-    workbench::scan::scan_all_apps_with_preview(
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ScanProgress<'a> {
+        #[serde(flatten)]
+        report: &'a AllAppsScanReport,
+        pending_backups: &'a [&'a str],
+    }
+    let channel = on_discovery.map(|id| id.channel_on::<R, serde_json::Value>(webview));
+    workbench::scan::scan_all_apps_with_progress(
         &state.coordinator,
         manual.unwrap_or(false),
-        |report| {
-            if let Some(id) = on_discovery {
-                let _ = id.channel_on(webview).send(report);
+        |report, pending_backups| {
+            if let Some(channel) = &channel {
+                if let Ok(value) = serde_json::to_value(ScanProgress {
+                    report,
+                    pending_backups,
+                }) {
+                    let _ = channel.send(value);
+                }
             }
         },
     )

@@ -8,6 +8,7 @@ import { OperationProgressBar } from "../../src/app/OperationProgressBar";
 import { LocalizationPage, PackUpdaterCard } from "../../src/features/localization/LocalizationPage";
 import { DEFAULT_REPO_I18N_PACKS_MANIFEST_URL } from "../../src/features/lifecycle/catalogSources";
 import {
+  isBackupPending,
   formatClientInstallKind,
   formatClientInstallKindTooltip,
 } from "../../src/features/localization/clientMetadata";
@@ -27,6 +28,15 @@ vi.mock("../../src/shared/ipc");
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let root;
 let container;
+
+test("completed clients stop showing pending while another backup is checked", () => {
+  const scan = { codex: { detected: true }, claude: { detected: true }, backupCheckPending: true };
+  expect(isBackupPending("codex", scan)).toBe(true);
+  const partial = { ...scan, pendingBackups: ["claude"] };
+  expect(isBackupPending("codex", partial)).toBe(false);
+  expect(isBackupPending("claude", partial)).toBe(true);
+  expect(isBackupPending("claude", { ...partial, backupCheckPending: false })).toBe(false);
+});
 beforeEach(() => {
   vi.resetAllMocks();
   container = document.createElement("div");

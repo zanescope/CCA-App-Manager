@@ -195,7 +195,9 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> DesktopInstaller<'
                 return Ok((native_ver, native_root));
             }
         }
-        let scan = crate::scan::scan_all_apps(self.coordinator, true)?;
+        // Installer polling only consumes version and root. Do not revalidate
+        // all clients' backups or log each poll as a manual refresh.
+        let scan = crate::scan::scan_all_apps_discovery_only(self.coordinator)?;
         let (version, root) = if self.client == "claude" {
             (scan.claude.app_version, scan.claude.install_root)
         } else {

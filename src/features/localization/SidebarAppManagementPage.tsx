@@ -17,6 +17,7 @@ import {
   formatClientInstallKind,
   formatClientInstallKindTooltip,
   installedClientVersion,
+  isBackupPending,
   isClientLocalized,
   type ClientKey,
 } from "./clientMetadata";
@@ -147,7 +148,7 @@ export function SidebarAppManagementPage({
           ? "Code 已就绪"
           : "Code 未检测",
       subRight:
-        scan?.backupCheckPending && scan.claude.detected
+        isBackupPending("claude", scan)
           ? "校验中"
           : isClientLocalized("claude", scan)
             ? "已汉化"
@@ -168,7 +169,7 @@ export function SidebarAppManagementPage({
           ? "CLI 已就绪"
           : "CLI 未检测",
       subRight:
-        scan?.backupCheckPending && scan.codex.detected
+        isBackupPending("codex", scan)
           ? "校验中"
           : isClientLocalized("codex", scan)
             ? "已汉化"
@@ -187,7 +188,7 @@ export function SidebarAppManagementPage({
         ? `v${scan.antigravity.appVersion}`
         : `缓存 ${scan?.antigravity.cacheDirsFound ?? 0} 处`,
       subRight:
-        scan?.backupCheckPending && scan.antigravity.detected
+        isBackupPending("antigravity", scan)
           ? "校验中"
           : isClientLocalized("antigravity", scan)
             ? "已汉化"

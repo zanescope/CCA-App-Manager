@@ -98,11 +98,88 @@ struct FileFacts {
     verified_header: Option<String>,
 }
 
+// Only cache successful, self-contained sidecar checks. A file list alone
+// cannot detect same-length edits, and directory mtimes miss nested writes.
+#[derive(PartialEq, Eq)]
+struct TreeStamp {
+    header: String,
+    blockmap: Option<(PathBuf, String)>,
+    files: HashMap<PathBuf, Stamp>,
+}
+
+impl TreeStamp {
+    fn read(path: &Path, header: &str, blockmap: Option<(&Path, &str)>) -> Option<Self> {
+        let mut pending = vec![asar_core::parser::unpacked_sidecar_dir(path)];
+        let mut files = HashMap::new();
+        let mut visited = 0;
+        while let Some(dir) = pending.pop() {
+            if asar_core::parser::is_link(&fs::symlink_metadata(&dir).ok()?) {
+                return None;
+            }
+            for item in fs::read_dir(dir).ok()? {
+                visited += 1;
+                if visited > 8192 {
+                    return None;
+                }
+                let item = item.ok()?;
+                let meta = item.metadata().ok()?;
+                if asar_core::parser::is_link(&meta) {
+                    return None;
+                }
+                let path = item.path();
+                if meta.is_dir() {
+                    pending.push(path);
+                } else {
+                    files.insert(path.clone(), Stamp::read(&path)?);
+                }
+            }
+        }
+        Some(Self {
+            header: header.to_owned(),
+            blockmap: blockmap
+                .map(|(root, xml)| (root.to_owned(), tx_engine::sha256_hex(xml.as_bytes()))),
+            files,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct ScanDigestCache {
     files: Mutex<HashMap<PathBuf, FileFacts>>,
+    trees: Mutex<HashMap<PathBuf, (TreeStamp, String)>>,
 }
 impl ScanDigestCache {
+    pub(crate) fn verified_tree(
+        &self,
+        path: &Path,
+        header: &str,
+        blockmap: Option<(&Path, &str)>,
+        check: impl FnOnce() -> asar_core::Result<(Option<String>, bool)>,
+    ) -> asar_core::Result<Option<String>> {
+        let Some(before) = TreeStamp::read(path, header, blockmap) else {
+            return check().map(|v| v.0);
+        };
+        {
+            let trees = self.trees.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((stamp, digest)) = trees.get(path) {
+                if stamp == &before {
+                    return Ok(Some(digest.clone()));
+                }
+            }
+        }
+        let (digest, reusable) = check()?;
+        if let Some(value) = &digest {
+            if reusable && TreeStamp::read(path, header, blockmap).as_ref() == Some(&before) {
+                let mut trees = self.trees.lock().unwrap_or_else(|e| e.into_inner());
+                if trees.len() >= 12 && !trees.contains_key(path) {
+                    trees.clear();
+                }
+                trees.insert(path.to_owned(), (before, value.clone()));
+            }
+        }
+        Ok(digest)
+    }
+
     pub(crate) fn digest(&self, path: &Path) -> asar_core::Result<String> {
         let Some(before) = Stamp::read(path) else {
             return asar_core::file_sha256_hex(path);
@@ -133,6 +210,17 @@ impl ScanDigestCache {
             );
         }
         Ok(digest)
+    }
+
+    pub(crate) fn has_verified_archive(&self, path: &Path) -> bool {
+        let Some(stamp) = Stamp::read(path) else {
+            return false;
+        };
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .is_some_and(|f| f.stamp == stamp && f.verified_header.is_some())
     }
 
     pub(crate) fn archive(&self, path: &Path) -> asar_core::Result<ParsedAsar> {
@@ -173,6 +261,50 @@ impl ScanDigestCache {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn tree_cache_requires_unchanged_files_header_and_store_proof() {
+        let root = std::env::temp_dir().join(tx_engine::next_tx_id("cca-tree-scan"));
+        let path = root.join("app.asar");
+        let dir = asar_core::parser::unpacked_sidecar_dir(&path).join("native");
+        fs::create_dir_all(&dir).unwrap();
+        let member = dir.join("module.node");
+        fs::write(&member, b"one").unwrap();
+        let cache = ScanDigestCache::default();
+        let calls = std::cell::Cell::new(0);
+        let verify = |header, xml, reusable| {
+            cache
+                .verified_tree(&path, header, Some((&root, xml)), || {
+                    calls.set(calls.get() + 1);
+                    Ok((asar_core::compute_unpacked_tree_digest(&path)?, reusable))
+                })
+                .unwrap()
+        };
+        let first = verify("h", "map", true);
+        assert_eq!(first, verify("h", "map", true));
+        let mtime = fs::metadata(&member).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        fs::write(&member, b"two").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&member)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        let next = verify("h", "map", true);
+        assert_ne!(first, next);
+        fs::write(dir.join("extra"), b"x").unwrap();
+        assert_ne!(next, verify("h", "map", true));
+        fs::remove_file(dir.join("extra")).unwrap();
+        assert_eq!(next, verify("h", "map", true));
+        let count = calls.get();
+        verify("other", "map", true);
+        verify("other", "changed", true);
+        verify("auth", "map", false);
+        verify("auth", "map", false);
+        assert_eq!(calls.get(), count + 4);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn unchanged_mtime_does_not_reuse_a_tampered_asars_verified_header() {

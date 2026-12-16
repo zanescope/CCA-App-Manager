@@ -12,6 +12,7 @@ import {
   formatClientInstallKind,
   formatClientInstallKindTooltip,
   installedClientVersion,
+  isBackupPending,
   isClientLocalized,
   needsPortableCopy,
   type ClientKey,
@@ -117,7 +118,7 @@ export function SidebarClientHeroCard({
   const previewMatchesClient = Boolean(asarPreview && asarPath && asarPreview.path === asarPath);
 
   const backupLabel =
-    scan?.backupCheckPending && detected
+    isBackupPending(client, scan)
       ? "校验中"
       : isLocalized
         ? "已汉化 · 备份就绪"

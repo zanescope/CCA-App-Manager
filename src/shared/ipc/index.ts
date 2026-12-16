@@ -59,7 +59,7 @@ import type {
 export type * from "./generated";
 
 // The pending flag is local display state on a streamed discovery; the Rust wire DTO is shared.
-export type AllAppsScanReport = WireScanReport & { backupCheckPending?: boolean };
+export type AllAppsScanReport = WireScanReport & { backupCheckPending?: boolean; pendingBackups?: string[] };
 
 export function invokeCommand<K extends keyof IpcCommands>(
   name: K,

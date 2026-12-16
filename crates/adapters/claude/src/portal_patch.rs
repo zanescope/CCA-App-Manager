@@ -508,15 +508,22 @@ fn plan_claude_portal_with(
 /// Inspect whether a Claude `app.asar` currently contains CCA portal sentinels or bundled helper.
 pub fn inspect_claude_portal_installed(asar_path: &Path) -> Result<bool> {
     let parsed = asar_core::open_header(asar_path)?;
+    inspect_claude_portal_in_archive(&parsed)
+}
+
+pub fn inspect_claude_portal_in_archive(parsed: &asar_core::ParsedAsar) -> Result<bool> {
     let has_launcher_sentinel = parsed
         .read_entry_utf8(CLAUDE_LAUNCHER_ENTRY)
         .map(|s| s.contains(CCA_CLAUDE_PORTAL_BEGIN))
         .unwrap_or(false);
+    if has_launcher_sentinel {
+        return Ok(true);
+    }
     let has_preload_sentinel = parsed
         .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
         .map(|s| s.contains(CCA_CLAUDE_PORTAL_BEGIN))
         .unwrap_or(false);
-    Ok(has_launcher_sentinel || has_preload_sentinel)
+    Ok(has_preload_sentinel)
 }
 
 /// Build a strip-only patch plan that removes all `CCA_CLAUDE_PORTAL` sentinels and neutralizes

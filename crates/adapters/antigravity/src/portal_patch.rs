@@ -365,12 +365,17 @@ fn plan_antigravity_portal_with(
 /// and/or CCA localization sentinels.
 pub fn inspect_antigravity_portal_state(asar_path: &std::path::Path) -> Result<(bool, bool)> {
     let parsed = asar_core::open_header(asar_path)?;
-    let preload = read_text_entry(&parsed, PRELOAD_ENTRY)?;
-    let ls = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY).unwrap_or_default();
-    let main = read_text_entry(&parsed, MAIN_ENTRY).unwrap_or_default();
+    inspect_antigravity_portal_in_archive(&parsed)
+}
+
+pub fn inspect_antigravity_portal_in_archive(
+    parsed: &asar_core::ParsedAsar,
+) -> Result<(bool, bool)> {
+    let preload = read_text_entry(parsed, PRELOAD_ENTRY)?;
     let has_portal = preload.contains(CCA_AG_PORTAL_BEGIN)
-        || ls.contains(CCA_AG_PORTAL_BEGIN)
-        || main.contains(CCA_AG_PORTAL_BEGIN);
+        || [LANGUAGE_SERVER_ENTRY, MAIN_ENTRY].iter().any(|entry| {
+            read_text_entry(parsed, entry).is_ok_and(|s| s.contains(CCA_AG_PORTAL_BEGIN))
+        });
     let has_i18n = preload.contains(crate::CCA_I18N_BEGIN);
     Ok((has_portal, has_i18n))
 }

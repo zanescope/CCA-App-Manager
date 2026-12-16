@@ -2,6 +2,10 @@ import type { AllAppsScanReport } from "../../shared/ipc";
 
 export type ClientKey = "claude" | "codex" | "antigravity";
 
+export function isBackupPending(client: ClientKey, scan: AllAppsScanReport | null | undefined): boolean {
+  return Boolean(scan?.backupCheckPending && scan[client]?.detected && (scan.pendingBackups?.includes(client) ?? true));
+}
+
 export const CLIENT_ORDER: readonly ClientKey[] = ["claude", "codex", "antigravity"];
 
 export const CLIENT_DISPLAY_NAMES: Record<ClientKey, string> = {

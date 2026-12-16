@@ -769,7 +769,36 @@ pub fn scan_backup_status(
         cache,
         legacy_blockmap,
     };
-    let result = classify_baseline(target, backups_dir, verifier, None, inspection)?;
+    let Some(snapshot) = load_active_backup(backups_dir)? else {
+        return Ok(ScanBackupStatus::default());
+    };
+    // Only the scan warms the digest cache. Independent large archives and
+    // the backup can be read while the primary archive is being verified.
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = verify_backup_files(
+                backups_dir,
+                &snapshot,
+                Inspection::Scan {
+                    cache,
+                    legacy_blockmap: &|| None,
+                },
+            );
+        });
+        if let Some(path) = &target.secondary_asar {
+            if let Some(exe) = &target.exe_path {
+                scope.spawn(move || {
+                    let _ = cache.digest(exe);
+                });
+            }
+            scope.spawn(move || {
+                if !cache.has_verified_archive(path) && cache.digest(path).is_ok() {
+                    let _ = cache.archive(path);
+                }
+            });
+        }
+        classify_baseline(target, backups_dir, verifier, None, inspection)
+    })?;
     if !matches!(
         result.state,
         InstallBaselineState::PatchedByCca
@@ -781,6 +810,10 @@ pub fn scan_backup_status(
     let Some(active) = result.active_backup else {
         return Ok(ScanBackupStatus::default());
     };
+    if active != snapshot {
+        return Ok(ScanBackupStatus::default());
+    }
+    // Recheck paths and stamps after the workers finish, including writes during prefetch.
     verify_backup_files(backups_dir, &active, inspection)?;
     Ok(ScanBackupStatus {
         has_backup: true,
@@ -903,38 +936,62 @@ fn classify_baseline(
         .or(fallback_verified_blockmap);
 
     let pe_auth_verifier = |pe_path: &Path| sig_verifier.verify_unpacked_pe_authenticode(pe_path);
-    let mut sidecar = parsed_primary.verify_unpacked_sidecar_with_verifiers(
-        &target.primary_asar,
-        trusted_bm_ref,
-        Some(&pe_auth_verifier),
-    );
-    if sidecar.is_err() && trusted_bm_ref.is_none() {
-        if let Inspection::Scan {
-            legacy_blockmap, ..
-        } = inspection
-        {
-            if let Some((root, xml)) = legacy_blockmap() {
-                sidecar = parsed_primary.verify_unpacked_sidecar_with_verifiers(
-                    &target.primary_asar,
-                    Some((&root, &xml)),
-                    Some(&pe_auth_verifier),
-                );
+    let check = || {
+        let external = std::cell::Cell::new(false);
+        let verify_pe = |path: &Path| {
+            external.set(true);
+            pe_auth_verifier(path)
+        };
+        let mut sidecar = parsed_primary.verify_unpacked_sidecar_with_verifiers(
+            &target.primary_asar,
+            trusted_bm_ref,
+            Some(&verify_pe),
+        );
+        if sidecar.is_err() && trusted_bm_ref.is_none() {
+            if let Inspection::Scan {
+                legacy_blockmap, ..
+            } = inspection
+            {
+                if let Some((root, xml)) = legacy_blockmap() {
+                    external.set(true);
+                    sidecar = parsed_primary.verify_unpacked_sidecar_with_verifiers(
+                        &target.primary_asar,
+                        Some((&root, &xml)),
+                        Some(&verify_pe),
+                    );
+                }
             }
         }
-    }
-    if let Err(e) = sidecar {
-        return Ok(BaselineClassification {
-            state: InstallBaselineState::UpgradeIncomplete,
-            app_version,
-            signature_status: sig_status,
-            unpacked_tree_digest: None,
-            current_file_hashes,
-            current_header_hashes,
-            active_backup,
-            detail: format!("外置 unpacked 目录或文件缺失/不完整: {e}"),
-        });
-    }
-    let mut unpacked_tree_digest = compute_unpacked_tree_digest(&target.primary_asar)?;
+        sidecar?;
+        Ok((
+            compute_unpacked_tree_digest(&target.primary_asar)?,
+            !external.get(),
+        ))
+    };
+    let sidecar = match inspection {
+        Inspection::Full => check().map(|v| v.0),
+        Inspection::Scan { cache, .. } => cache.verified_tree(
+            &target.primary_asar,
+            &primary_header_sha,
+            trusted_bm_ref,
+            check,
+        ),
+    };
+    let mut unpacked_tree_digest = match sidecar {
+        Ok(digest) => digest,
+        Err(e) => {
+            return Ok(BaselineClassification {
+                state: InstallBaselineState::UpgradeIncomplete,
+                app_version,
+                signature_status: sig_status,
+                unpacked_tree_digest: None,
+                current_file_hashes,
+                current_header_hashes,
+                active_backup,
+                detail: format!("外置 unpacked 目录或文件缺失/不完整: {e}"),
+            });
+        }
+    };
     // These markers distinguish two *ineligible* upgrade states. The availability
     // projection never uses this distinction, but explicit classification needs it.
     let inspect_markers = matches!(inspection, Inspection::Full);

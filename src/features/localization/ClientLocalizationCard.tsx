@@ -4,6 +4,7 @@ import type { AllAppsScanReport } from "../../shared/ipc";
 import { CheckIcon } from "../../ui/Icons";
 import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
 import {
+  isBackupPending,
   isClientLocalized,
   needsPortableCopy,
   type ClientKey,
@@ -67,7 +68,7 @@ export function ClientLocalizationCard({
       : Boolean(scan?.antigravity.hasBackup);
   const isLocalized = isClientLocalized(client, scan);
 
-  const backupPending = Boolean(scan?.backupCheckPending && detected);
+  const backupPending = Boolean(isBackupPending(client, scan));
   const autoPortable = needsPortableCopy(client, scan);
 
   async function runLocalize() {

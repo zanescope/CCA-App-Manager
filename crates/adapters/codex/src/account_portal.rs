@@ -488,7 +488,7 @@ fn read_install_marker(parsed: &ParsedAsar) -> Result<Option<InstallMarker>, Sid
     Ok(Some(decoded))
 }
 
-fn has_account_sidebar_in_parsed(parsed: &ParsedAsar) -> Result<bool, SidebarError> {
+pub fn has_account_sidebar_in_parsed(parsed: &ParsedAsar) -> Result<bool, SidebarError> {
     let Some(marker) = read_install_marker(parsed)? else {
         return Ok(false);
     };
