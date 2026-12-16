@@ -118,27 +118,25 @@ impl Server {
         eprintln!("{method} ok");
         reply["result"].clone()
     }
-    fn inject(&mut self, id: &str, marker: &str) {
-        self.request("thread/inject_items",json!({"threadId":id,"items":[
-     {"type":"message","role":"user","content":[{"type":"input_text","text":marker}]},
-     {"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic reply"}]}
-   ]}));
+    fn turn(&mut self, id: &str, marker: &str) {
+        self.request(
+            "turn/start",
+            json!({"threadId":id,"input":[{"type":"text","text":marker,"text_elements":[]}]}),
+        );
+        let done = self
+            .responses
+            .recv_timeout(Duration::from_secs(25))
+            .unwrap();
+        assert_eq!(done["method"], "turn/completed");
+        assert_eq!(
+            done["params"]["turn"]["status"], "completed",
+            "{}",
+            done["params"]["turn"]["error"]
+        );
     }
 }
 
-#[test]
-#[ignore = "requires CCA_TEST_CODEX_BIN with thread/inject_items support"]
-fn native_codex_fork_and_offline_return() {
-    let tmp = tempfile::tempdir().unwrap();
-    let f = Fixture::at(tmp.path());
-    let project = tmp.path().join("empty-project");
-    fs::create_dir_all(&project).unwrap();
-    let home = &f.home;
-    fs::create_dir_all(home).unwrap();
-    fs::write(home.join("config.toml"),"model = 'gpt-5'\ncli_auth_credentials_store = 'file'\ncheck_for_update_on_startup = false\n").unwrap();
-    let e = f.engine();
-    e.save_provider(home, Client::Codex, &profile(), KEY)
-        .unwrap();
+fn local_endpoint(round: u8) -> (String, std::thread::JoinHandle<bool>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -158,26 +156,62 @@ fn native_codex_fork_and_offline_return() {
             let mut first = String::new();
             reader.read_line(&mut first).unwrap();
             let mut size = 0;
+            let mut authenticated = false;
+
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
                     break;
                 }
+
+                authenticated |= line
+                    .trim()
+                    .eq_ignore_ascii_case(&format!("Authorization: Bearer {KEY}"));
                 if let Some(raw) = line.to_lowercase().strip_prefix("content-length:") {
                     size = raw.trim().parse::<usize>().unwrap();
                 }
             }
             assert!(size < 8 * 1024 * 1024);
-            reader.read_exact(&mut vec![0; size]).unwrap();
+            let mut data = vec![0; size];
+            reader.read_exact(&mut data).unwrap();
             if !first.starts_with("POST /v1/responses ") {
                 let _ = stream.write_all(
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
                 continue;
             }
+            let request: Value = serde_json::from_slice(&data).unwrap();
+            let input = request["input"].to_string();
+            assert!(input.contains("ORIGINAL-3294"));
+            assert_eq!(authenticated, round == 2, "gateway auth in round {round}");
+
+            if round == 2 {
+                assert!(input.contains("SYNTHETIC-REPLY"));
+                assert!(input.contains("BRANCH-5831"));
+                assert_eq!(request["model"], profile().model);
+            }
+            if round == 3 {
+                assert_eq!(request["model"], "gpt-5");
+                for marker in [
+                    "SYNTHETIC-REPLY",
+                    "BRANCH-5831",
+                    "BRANCH-REPLY",
+                    "RETURN-1724",
+                ] {
+                    assert!(input.contains(marker), "missing {marker}");
+                }
+            }
+            eprintln!("Round {round}: gateway credential routing and history verified");
+            let reply = if round == 3 {
+                "RETURN-REPLY"
+            } else if round == 2 {
+                "BRANCH-REPLY"
+            } else {
+                "SYNTHETIC-REPLY"
+            };
             let body=[
             json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}),
-            json!({"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"SYNTHETIC-REPLY"}]}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":reply}]}}),
             json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}),
             ].into_iter().map(|msg|format!("data: {msg}\n\n")).collect::<String>();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
@@ -185,25 +219,30 @@ fn native_codex_fork_and_offline_return() {
         }
         false
     });
+    (url, driver)
+}
+
+#[test]
+#[ignore = "requires CCA_TEST_CODEX_BIN with thread/fork support"]
+fn native_codex_fork_and_offline_return() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let project = tmp.path().join("empty-project");
+    fs::create_dir_all(&project).unwrap();
+    let home = &f.home;
+    fs::create_dir_all(home).unwrap();
+    fs::write(home.join("config.toml"),"model = 'gpt-5'\ncli_auth_credentials_store = 'file'\ncheck_for_update_on_startup = false\n").unwrap();
+
+    let e = f.engine();
+    e.save_provider(home, Client::Codex, &profile(), KEY)
+        .unwrap();
+    let (url, driver) = local_endpoint(1);
     let mut server = Server::start(home, &project);
     let original = server.request("thread/start",
         json!({"cwd":project,"sandbox":"read-only","approvalPolicy":"never","ephemeral":false,"config":{"openai_base_url":url}}));
     assert_eq!(original["thread"]["modelProvider"], "openai");
     let id = original["thread"]["id"].as_str().unwrap();
-    server.request(
-        "turn/start",
-        json!({"threadId":id,"input":[{"type":"text","text":"ORIGINAL-3294","text_elements":[]}]}),
-    );
-    let done = server
-        .responses
-        .recv_timeout(Duration::from_secs(25))
-        .unwrap();
-    assert_eq!(done["method"], "turn/completed");
-    assert_eq!(
-        done["params"]["turn"]["status"], "completed",
-        "{}",
-        done["params"]["turn"]["error"]
-    );
+    server.turn(id, "ORIGINAL-3294");
     assert!(driver.join().unwrap());
     drop(server);
     let mut server = Server::start(home, &project);
@@ -232,12 +271,14 @@ fn native_codex_fork_and_offline_return() {
             .unwrap(),
         Slot::Provider
     );
-    let fork = server.request("thread/fork", json!({"threadId":id,"cwd":project}));
+    let (url, driver) = local_endpoint(2);
+    let fork = server.request("thread/fork", json!({"threadId":id,"cwd":project,"config":{"model_providers":{(CODEX_PROVIDER_ID):{"base_url":url}}}}));
     let branch = fork["thread"]["id"].as_str().unwrap();
     assert_ne!(id, branch);
     assert_eq!(fork["thread"]["forkedFromId"], id);
     assert_eq!(fork["thread"]["modelProvider"], CODEX_PROVIDER_ID);
-    server.inject(branch, "BRANCH-5831");
+    server.turn(branch, "BRANCH-5831");
+    assert!(driver.join().unwrap());
     drop(server);
     let provider = |id: &str| {
         f.db()
@@ -271,9 +312,36 @@ fn native_codex_fork_and_offline_return() {
         );
         assert!(page.to_string().contains("ORIGINAL-3294"));
         assert!(page.to_string().contains("SYNTHETIC-REPLY"));
-        assert_eq!(turns.contains("BRANCH-5831"), target == branch);
+        for marker in ["BRANCH-5831", "BRANCH-REPLY"] {
+            assert_eq!(turns.contains(marker), target == branch);
+            assert_eq!(page.to_string().contains(marker), target == branch);
+        }
         if target == branch {
             assert_eq!(thread["forkedFromId"], id);
+        }
+    }
+
+    let (url, driver) = local_endpoint(3);
+    // The server may otherwise reuse the last turn's gateway model even
+    // after its provider changes. Use the model from the restored settings.
+    let restored = reopened.request("config/read", json!({}));
+    assert_eq!(restored["config"]["model"], "gpt-5");
+    let resume = reopened.request(
+        "thread/resume",
+        json!({"threadId":branch,"cwd":project,"model":restored["config"]["model"],"config":{"openai_base_url":url}}),
+    );
+    assert_eq!(resume["thread"]["modelProvider"], "openai");
+    reopened.turn(branch, "RETURN-1724");
+    assert!(driver.join().unwrap());
+    drop(reopened);
+    let mut final_server = Server::start(home, &project);
+    for target in [id, branch] {
+        let page = final_server.request(
+            "thread/turns/list",
+            json!({"threadId":target,"itemsView":"full"}),
+        );
+        for marker in ["RETURN-1724", "RETURN-REPLY"] {
+            assert_eq!(page.to_string().contains(marker), target == branch);
         }
     }
 }
