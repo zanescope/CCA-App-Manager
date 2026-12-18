@@ -1,69 +1,69 @@
 {
   "schemaVersion": 1,
-  "publishedAt": "2026-12-18T06:51:19Z",
+  "publishedAt": "2026-12-18T09:24:04Z",
   "files": [
     {
       "app": "antigravity",
       "locale": "zh-CN",
       "filename": "antigravity.zh-CN.json",
       "packVersion": "1.0.0",
-      "sha256": "415eab83eb7327ed573f8277beef50f662ada9e69c96a8a6024a743ccfe65a12"
+      "sha256": "a183dc1e8677cd85ca2ac76456c3501712604e9d2d3e74ab8c75c32ac532ac54"
     },
     {
       "app": "antigravity",
       "locale": "zh-HK",
       "filename": "antigravity.zh-HK.json",
       "packVersion": "1.0.0",
-      "sha256": "94ab2dd18a75d49855eee878a6b241fd79220c8c783c1be6fd3a8b37804e21f9"
+      "sha256": "4362bb62f180d6f3694dab3c215d5718d8bc72b5ec799bf1f4908fd889a44464"
     },
     {
       "app": "antigravity",
       "locale": "zh-TW",
       "filename": "antigravity.zh-TW.json",
       "packVersion": "1.0.0",
-      "sha256": "169b66958388a5b6b4191270febcdeee67baaf8788b2f1c5aade50f1f13a909d"
+      "sha256": "31ac8406a63a42f9611564a68e077b9b29e6584b6ccdad6bc55d47670ca09a3d"
     },
     {
       "app": "claude",
       "locale": "zh-CN",
       "filename": "claude.zh-CN.json",
       "packVersion": "1.0.0",
-      "sha256": "ce080a6dc15ff5c4c250b5fd7005da66a2c30c1c127d306d5f6e5e46dd4b5de0"
+      "sha256": "b8932be105126eb906588f0dd84364fca5c5176ba0bf13ce52de7d6eb4f9afb7"
     },
     {
       "app": "claude",
       "locale": "zh-HK",
       "filename": "claude.zh-HK.json",
       "packVersion": "1.0.0",
-      "sha256": "db2eb501a7db572c82b2b3f41d2354817203f23798932e252dea59975c18c7b7"
+      "sha256": "ed67ad8b76a1261470c967efbe4897fc8eb76f2f822db421322ec20e41e8765b"
     },
     {
       "app": "claude",
       "locale": "zh-TW",
       "filename": "claude.zh-TW.json",
       "packVersion": "1.0.0",
-      "sha256": "679e764f252d87143328b3315126f28ac7286fbcce86e68918db6f5d57619cea"
+      "sha256": "d545445eeec3e4184151faa9ec3ca16a422ff1e72881eea8208a631681d4a772"
     },
     {
       "app": "codex",
       "locale": "zh-CN",
       "filename": "codex.zh-CN.json",
       "packVersion": "1.0.0",
-      "sha256": "9969a529ae5b5ac8497ffc8578dee74d715e0e9c80d3be63bff026f905fb8134"
+      "sha256": "f81777801041199c37c8d73b0ab47c47d696d54c2b9a645eab0069e32d2a1407"
     },
     {
       "app": "codex",
       "locale": "zh-HK",
       "filename": "codex.zh-HK.json",
       "packVersion": "1.0.0",
-      "sha256": "87425be9228173735b09e1bbdc54da106ab0fa9a91459ca0f3306741911563f0"
+      "sha256": "6431e0bec5e3b5d166b4774ae31a2a2912b59251e7c529c30070850ed1b45f8c"
     },
     {
       "app": "codex",
       "locale": "zh-TW",
       "filename": "codex.zh-TW.json",
       "packVersion": "1.0.0",
-      "sha256": "3cf17c2b1e21f13075f8d4ba98b20c81b8f1853131966ee27b38e4591fa392e5"
+      "sha256": "74bded4d9f4e5d40701922108cc58b0ad34ddf53557524df7c97125c844d2234"
     }
   ]
 }

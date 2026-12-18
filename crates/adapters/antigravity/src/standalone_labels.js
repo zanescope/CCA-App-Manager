@@ -211,7 +211,9 @@ function tokenNumber(text) {
   const scale = TOKEN_UNITS[suffix];
   const n = Math.round(Number((scale ? text.slice(0, -1) : text).replace(/,/g, "")) * (scale || 1));
   if (!Number.isSafeInteger(n)) return text;
-  if (!scale && n < 1e4) return n.toLocaleString("en-US");
+  // The context panel rounds before rendering. Never invent an exact count
+  // from a compact value such as 6.6K. Budgets and tool counts supply integers.
+  if (n < 1e4) return scale ? text.slice(0, -1) + suffix : n.toLocaleString("en-US");
   // Promote rounded 1000K/1000M to the next unit as well.
   const unit = n >= 999950000 ? "B" : n >= 999950 ? "M" : "K";
   return Math.round(n / (TOKEN_UNITS[unit] / 10)) / 10 + unit;
@@ -234,7 +236,57 @@ function isTokenBudget(el) {
   return !!intro && Array.from(intro.childNodes).some(n => n.nodeType === 3 &&
     originalText(n).startsWith("The breakdown below shows token usage from customizations"));
 }
-function tokenLabel(el, text, attr) {
+// The 2.40 context popover rounds 6,648 to "6.6K" before applying the
+// locale. Its three breakdown rows still have the integer props. Only
+// return those numbers from the page, never the component or its contents.
+function contextBreakdown() {
+  const lists = document.querySelectorAll("[data-testid='context-usage-panel'] > dl");
+  if (lists.length !== 1) return;
+  const list = lists[0];
+  const key = Object.keys(list).find(k => k.startsWith("__reactProps$"));
+  const rows = key && list[key]?.children;
+  if (!Array.isArray(rows) || rows.length !== 3) return;
+  const parts = rows.map(r => r?.props?.tokens);
+  if (parts.every(n => Number.isSafeInteger(n) && n >= 0)) return parts;
+}
+const watchedMeters = new WeakSet();
+function exactContextCount(el, node, text) {
+  if (!/^(?:[1-9](?:\.\d)?|10)K$/.test(text) || typeof require !== "function") return;
+  const panel = el.closest("[data-testid='context-usage-panel']");
+  const dl = panel.querySelector(":scope > dl");
+  if (!dl || dl.querySelectorAll(":scope > dd").length !== 3) return;
+  let values;
+  try {
+    values = require("electron").contextBridge?.executeInMainWorld?.({func: contextBreakdown});
+  } catch { return; }
+  if (!Array.isArray(values) || values.length !== 3 ||
+      !values.every(n => Number.isSafeInteger(n) && n >= 0)) return;
+  // Two successive counts can have identical rounded labels. Their bar
+  // widths change even when React leaves all the text nodes untouched.
+  const bar = panel.querySelector(":scope > [role='img']");
+  if (bar && !watchedMeters.has(bar)) {
+    watchedMeters.add(bar);
+    new MutationObserver(() => scanSubtree(panel)).observe(bar, {
+      attributes:true, attributeFilter:["style"], subtree:true,
+    });
+  }
+  const [instructions, conversation, free] = values;
+  const used = instructions + conversation;
+  let n;
+  if (el.matches("dd")) {
+    n = values[Array.from(dl.querySelectorAll(":scope > dd")).indexOf(el)];
+  } else {
+    const pair = Array.from(el.childNodes).filter(t => t.nodeType === 3 && TOKEN_NUMBER.test(originalText(t).trim()));
+    if (pair.length !== 2) return;
+    if (node === pair[0]) n = used;
+    // At the limit the total could be smaller than the amount used.
+    if (node === pair[1] && free > 0) n = used + free;
+  }
+  if (n >= 1000 && n < 10000 && (n / 1000).toFixed(1).replace(/\.0$/, "") + "K" === text) {
+    return n.toLocaleString("en-US");
+  }
+}
+function tokenLabel(el, text, attr, node) {
   // Keep the display unit even when an older verified overlay spells it out.
   if (text === "/ 1M tokens") return "/ 1M Token";
   if (attr === "title" && text.endsWith(" tokens")) {
@@ -254,7 +306,8 @@ function tokenLabel(el, text, attr) {
     if (text === "Free" && el.matches("dt")) return CCA_DICT.Remaining;
     if (text.endsWith("% used")) return "已使用 " + text.slice(0, -5);
     if (el.matches("span.text-muted-foreground,dd.tabular-nums")) {
-      return text === "of" ? "/" : text === "tokens" ? "Token" : tokenNumber(text);
+      return text === "of" ? "/" : text === "tokens" ? "Token" :
+        (exactContextCount(el, node, text) ?? tokenNumber(text));
     }
   }
   if (el.matches(OUTPUT_TOKENS) && isOutputCount(el)) return text === "tokens" ? "Token" : tokenNumber(text);
@@ -297,8 +350,14 @@ function standaloneValue(node, source, attr, normal, scope) {
   const el = attr ? node : node.parentElement;
   if (!el?.matches || !el.closest) return normal;
   const text = source.trim();
-  const token = tokenLabel(el, text, attr);
+  const token = tokenLabel(el, text, attr, node);
   if (token != null && token !== text) return source.replace(text, () => token);
+  // An older verified overlay may translate the separate budget suffix with
+  // a classifier. Keep React's spacing and punctuation as separate nodes.
+  if (!attr && normal && (text === "tokens (" || text === "tokens)") &&
+      el.matches("span.tabular-nums,h2 > span.text-muted-foreground") && isTokenBudget(el)) {
+    return normal.replace(/[个個] (?=Token\b)/, "");
+  }
   if (scope === "builtinReadme") return readmeLabel(node);
   if (scope === "row" && !attr && /^\d+[smhdw]$/.test(text)) return durationLabel(text).replace(" ","");
   if (scope === "answerMarker") {

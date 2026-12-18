@@ -38,10 +38,24 @@ fn token_labels<'a>(
     for id in [
         "composer.contextWindowUsageTooltip",
         "tabThumbnail.goal.tokens",
+        "chatgpt.profile.usage.tooltip.activity",
+        "chatgpt.profile.usage.tooltip.cumulative",
+        "chatgpt.profile.usage.tooltip.daily",
+        "chatgpt.profile.usage.tooltip.summary_multiline",
+        "chatgpt.profile.usage.tooltip.weekly",
+        "mcp.stats.tools",
+        "pages.personMention.profileTokensWithEmphasis",
+        "security.scanDetail.inputTokens.cached",
+        "security.scanDetail.inputTokens.value",
+        "security.scanDetail.outputTokens.value",
+        "security.scanDetail.tokenUsage.partial",
+        "security.scanDetail.tokenUsage.total",
+        "settings.automations.saveTooltip.requirement.promptTooLong",
+        "settings.usage.billing.chart.tooltip.tokens",
     ] {
         let key = format!("ui.renderer.{id}");
         let rule = builtin.entries.iter().find(|e| e.key == key)?;
-        // Older remote packs may predate both IDs. Only fall back within this locale.
+        // Older packs can lack some IDs. Only fall back within this locale.
         let entry = pack.entries.iter().find(|e| e.key == key).unwrap_or(rule);
         if entry.static_js
             || entry.source != rule.source
@@ -190,4 +204,26 @@ pub(super) fn reviewed_menu(
             .fingerprint_sha256()
             .map_err(|e| CodexError::InvalidPack(e.to_string()))?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_labels;
+    use i18n_pack::{builtin_pack, PackLocale, TargetApp};
+
+    #[test]
+    fn token_labels_accept_older_packs_and_keep_the_reviewed_scope() {
+        for locale in [PackLocale::ZhCn, PackLocale::ZhTw, PackLocale::ZhHk] {
+            let builtin = builtin_pack(TargetApp::Codex, locale).unwrap();
+            let labels = token_labels(&builtin, &builtin).unwrap();
+            assert_eq!(labels.len(), 16);
+            assert!(labels.contains_key("mcp.stats.tools"));
+            assert!(!labels.contains_key("settings.usage.surface.exec"));
+            let mut older = builtin.clone();
+            older
+                .entries
+                .retain(|e| e.key != "ui.renderer.mcp.stats.tools");
+            assert_eq!(token_labels(&older, &builtin).unwrap(), labels);
+        }
+    }
 }

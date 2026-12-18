@@ -8,37 +8,62 @@ function localizeClaudeTokenCounts() {
   // The subscription page is served remotely. Limit the fallback to a
   // context meter/readout or explicitly labelled token counts. In particular,
   // do not intercept the page's Intl.NumberFormat or rewrite arbitrary numbers.
-  const compactCount = /(\d+(?:\.\d+)?)\s*([千萬万億亿]|[kKmMbB])/g;
+  const countPart = /(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*[千萬万億亿kKmMbB])?/;
+  const countPair = countPart.source + "(?:\\s*/\\s*" + countPart.source + ")?";
+  const trailingRate = /(?:\s*[（(]\d+(?:\.\d+)?%[)）])?/;
+  const meter = new RegExp("^(" + countPair + ")" + trailingRate.source + "$");
+  const prefix = /(?:已使?用\s*(?:\d+(?:\.\d+)?%\s*[（(]\s*)?)?/;
+  const tokenLabel = /\s*(?:[个個]\s*)?(?:tokens?|令牌|權杖|詞元|词元)/;
+  const labelled = new RegExp("^" + prefix.source + "((" + countPair + ")" + tokenLabel.source +
+    ")(?:[)）]|" + trailingRate.source + ")$", "i");
   const scale = {千:1e3, 万:1e4, 萬:1e4, 亿:1e8, 億:1e8, K:1e3, M:1e6, B:1e9};
-  const contextLabels = /(?:上下文|脈絡|內容視窗|Context window|自[动動][压壓][缩縮]|可用空[间間]|系[统統]工具|MCP\s*工具|Autocompact buffer|System tools|Free space)/i;
-  function subscriptionCount(text, el) {
-    const value = text.trim();
-    if (value.length > 96 || !/^\d/.test(value) || !/\d\s*[千萬万億亿kKmMbB]/.test(value)) return;
-    if (el.closest(protectedArea)) return;
-    const explicit = /^\d+(?:\.\d+)?\s*[千萬万億亿kKmMbB]\s*(?:[个個]\s*)?(?:tokens?|令牌|權杖|詞元|词元)$/i.test(value);
-    if (explicit) {
-      if (!el.closest(ui)) return;
-    } else {
-      if (!el.closest(".tabular-nums") ||
-          !/^\d[\d.,]*\s*[千萬万億亿kKmMbB]?(?:\s*\/\s*\d[\d.,]*\s*[千萬万億亿kKmMbB]?)?(?:\s*\(\d+%\))?$/.test(value)) return;
-      let group = el.parentElement, found = !!el.closest("[data-rail-context-summary]");
-      for (let depth = 0; !found && group && depth < 7 && group !== document.body; depth++, group = group.parentElement) {
-        if (group.matches('aside,main,nav,[role="dialog"]')) break;
-        if (group.matches('[data-testid^="context-"]') ||
-            (group.textContent.length < 1200 && (group.querySelector("[data-rail-context-summary]") ||
-              contextLabels.test(group.textContent)))) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) return;
-    }
-    return text.replace(compactCount, (part, digits, unit) => {
-      const count = Math.round(Number(digits) * scale[unit.toUpperCase()]);
+  function formatTokenPair(pair) {
+    return pair.replace(/([\d,.]+)(?:\s*([千萬万億亿kKmMbB]))?/g, (part, digits, unit) => {
+      const n = Number(digits.replaceAll(",", ""));
+      const count = unit ? Math.round(n * scale[unit.toUpperCase()]) : n;
       return Number.isSafeInteger(count) ? ccaClaudeTokenCount(count) : part;
     });
   }
-
+  const contextLabels = /(?:上下文|脈絡|內容視窗|Context window|自[动動][压壓][缩縮]|可用空[间間]|系[统統]工具|MCP\s*工具|Autocompact buffer|System tools|Free space)/i;
+  function subscriptionCount(text, el) {
+    const value = text.trim();
+    if (value.length > 96 || !/^(?:\d|已使?用|[个個])/.test(value)) return;
+    const explicit = labelled.exec(value);
+    const readout = !explicit && meter.exec(value);
+    const suffix = /^[个個]\s*tokens?$/i.test(value);
+    if (!explicit && !readout && !suffix) return;
+    if (el.closest(protectedArea)) return;
+    const panel = el.closest(ui + ',[data-rail-context-summary],[data-testid^="context-"]');
+    if (explicit) {
+      if (panel) return text.replace(explicit[1], formatTokenPair(explicit[2]) + " Token");
+      return;
+    }
+    // A rich message may put its number in a separate span. Only use
+    // bounded, fully labelled readouts as context, never a whole sidebar.
+    if (panel) {
+      for (const group of [el, el.parentElement]) {
+        if (!group || group.childNodes.length > 8 || !panel.contains(group)) continue;
+        const line = group.textContent.trim();
+        if (line.length <= 96 && labelled.test(line)) {
+          if (suffix) return text.replace(/^\s*[个個]\s*tokens?/i, " Token");
+          return text.replace(readout[1], formatTokenPair(readout[1]));
+        }
+      }
+    }
+    if (suffix || !el.closest(".tabular-nums")) return;
+    let group = el.parentElement, found = !!el.closest("[data-rail-context-summary]");
+    for (let depth = 0; !found && group && depth < 7 && group !== document.body; depth++, group = group.parentElement) {
+      if (group.matches('aside,main,nav,[role="dialog"]')) break;
+      if (group.matches('[data-testid^="context-"]') ||
+          (group.textContent.length < 1200 && (group.querySelector("[data-rail-context-summary]") ||
+            contextLabels.test(group.textContent)))) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return;
+    return text.replace(readout[1], formatTokenPair(readout[1]));
+  }
 
   function apply(node) {
     const el = node.parentElement;

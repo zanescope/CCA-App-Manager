@@ -61,6 +61,30 @@ async function mountClientTokenPanels(run) {
   assert.match(await run('labelById("ag-renderer").textContent'), /59K of 1M tokens/);
 }
 
+// Run the reviewed component with the Electron bridge callback in its
+// own page. The isolated-world suite also covers hosts without this API.
+async function checkExactContext({send, ev, runtime}) {
+  const {targetId} = await send("Target.createTarget", {url:"about:blank"});
+  try {
+    const {sessionId} = await send("Target.attachToTarget", {targetId,flatten:true});
+    const run = src => ev(src, undefined, sessionId);
+    await run("document.body.className='theme-standalone';document.body.innerHTML='<div id=\"root\"><main class=\"agy-shell\"></main></div>';window.labelById=id=>document.getElementById(id)");
+    await mountClientTokenPanels(run);
+    await run("window.require=name=>name==='electron'?{contextBridge:{executeInMainWorld:({func})=>func()}}:{}");
+    await run(runtime);
+    const panel = () => run('document.querySelector("[data-testid=context-usage-panel]").textContent');
+    await run("renderUsage(6648,20000)");
+    assert.match(await panel(), /6,648 \/ 20K Token/);
+    assert.match(await panel(), /5,648/);
+    await run("renderUsage(6649,20000)");
+    assert.match(await panel(), /6,649 \/ 20K Token/);
+    await run("renderUsage(9999,10000)");
+    assert.match(await panel(), /9,999 \/ 10K Token/);
+  } finally {
+    await send("Target.closeTarget", {targetId}).catch(()=>{});
+  }
+}
+
 function mountLabels() {
   document.body.className = "theme-standalone";
   document.body.innerHTML = `
@@ -286,7 +310,10 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
     const { frameTree } = await send("Page.getFrameTree", {}, sessionId);
     await run(`(${mountLabels})()`);
     await run(`(${mountReviewSamples})()`);
-    if (process.env.CCA_ANTIGRAVITY_RENDERER_JS) await mountClientTokenPanels(run);
+    if (process.env.CCA_ANTIGRAVITY_RENDERER_JS) {
+      await checkExactContext({send, ev, runtime});
+      await mountClientTokenPanels(run);
+    }
     const { executionContextId } = await send("Page.createIsolatedWorld", {
       frameId: frameTree.frame.id, worldName: "standalone-labels",
     }, sessionId);
@@ -295,19 +322,29 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
       const read = () => run('labelById("ag-renderer").textContent');
       const initial = await read();
       assert.match(initial, /59K \/ 1M Token/);
-      assert.match(initial, /59K \/ 1M [个個] Token \(5\.9%\)/);
+      assert.match(initial, /59K \/ 1M Token \(5\.9%\)/);
       assert.match(initial, /12\.3K Token/);
       const readBudgets = () => run(`Array.from(document.querySelectorAll(
         "#ag-renderer [data-testid='project-customizations-content'], #ag-renderer [data-testid='settings-main-scroller']"
       ), box => [box.querySelector(":scope > div").textContent, box.querySelector(":scope > span.tabular-nums").textContent])`);
       const [[project, sibling], [workspace, other]] = await readBudgets();
-      assert.match(project, /811 \/ 20K [个個] Token \(4\.1%\)/);
-      assert.match(project, /6,648 \/ 20K [个個] Token \(33\.2%\)/);
-      assert.match(workspace, /59K \/ 1M [个個] Token \(5\.9%\)/);
+      assert.match(project, /811 \/ 20K Token \(4\.1%\)/);
+      assert.match(project, /6,648 \/ 20K Token \(33\.2%\)/);
+      assert.match(project, /\(6,648 Token\) 33\.2%/);
+      assert.match(workspace, /59K \/ 1M Token \(5\.9%\)/);
       assert.deepEqual([sibling, other], ["20,000", "20,000"]);
+      // The client rounds the popover to 6.6K before it reaches the DOM.
+      // The budget table still has the exact 6,648 and must keep it.
+      await run("renderUsage(6648,20000)");
+      assert.match(await read(), /6\.6K \/ 20K Token/);
+      assert.match((await readBudgets())[1][0], /6,648 \/ 20K Token \(33\.2%\)/);
+      await run("renderUsage(9999,10000)");
+      assert.match((await readBudgets())[1][0], /9,999 \/ 10K Token/);
+      await run("renderUsage(20000,2000000)");
+      assert.match((await readBudgets())[1][0], /20K \/ 2M Token \(1\.0%\)/);
       await run("renderUsage(999999,1000000000)");
       assert.match(await read(), /1M \/ 1B Token/);
-      assert.match((await readBudgets())[1][0], /1M \/ 1B [个個] Token/);
+      assert.match((await readBudgets())[1][0], /1M \/ 1B Token/);
       console.log("PASS installed 2.40.0 context, budget and tool components", tw ? "zh-TW" : "zh-CN");
     }
     const samples = await run(`window.reviewSamples.map(({n,source,el,attr}) =>
@@ -328,8 +365,8 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
     }))`);
     const expected = {
       tokenPct:"已使用 6%", tokenSummary:"59K / 1M Token", tokenFree:"1B", freeContext:tw?"剩餘":"剩余",
-      tokenBudget:tw?"59K / 1M 個 Token (5.9%)":"59K / 1M 个 Token (5.9%)",
-      tokenSmall:"9,322", tokenName:"12345", tokenDetail:tw?"(1M 個 Token)":"(1M 个 Token)",
+      tokenBudget:"59K / 1M Token (5.9%)",
+      tokenSmall:"9,322", tokenName:"12345", tokenDetail:"(1M Token)",
       tokenTool:"10K", toolOutput:"12.3K Token", tokenRate:"/ 1M Token",
       "tokenRules@title":tw?"規則占用 1.2B Token":"规则占用 1.2B Token",
       "tokenSkills@title":"技能占用 12.5K Token", userRate:"/ 1M tokens", userCount:"1000M",
@@ -393,12 +430,14 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
     assert.deepEqual(await snapshot({"feedback@placeholder":true,"feedback@aria-label":true}), {
       "feedback@placeholder":"Describe the feature you would like to see...", "feedback@aria-label":null,
     });
+    await run('labelById("tokenSmall").firstChild.data = "20000"; labelById("tokenTool").firstChild.data = "2000000"');
+    assert.deepEqual(await snapshot({tokenSmall:1,tokenTool:1}), {tokenSmall:"20K",tokenTool:"2M"});
     await run(`labelById("tokenSummary").firstChild.data = "1000K";
       labelById("tokenBudget").firstChild.data = "9,999";
       labelById("tokenRules").title = "Rules: 1.5b tokens";
       labelById("tokenTool").firstChild.data = "999,950,000";`);
     assert.deepEqual(await snapshot({tokenSummary:1,tokenBudget:1,"tokenRules@title":1,tokenTool:1}), {
-      tokenSummary:"1M / 1M Token",tokenBudget:tw?"9,999 / 1M 個 Token (5.9%)":"9,999 / 1M 个 Token (5.9%)",
+      tokenSummary:"1M / 1M Token",tokenBudget:"9,999 / 1M Token (5.9%)",
       "tokenRules@title":tw?"規則占用 1.5B Token":"规则占用 1.5B Token",tokenTool:"1B",
     });
     console.log("PASS Antigravity 2.40 labels, React updates, and protected content",tw?"zh-TW":"zh-CN");

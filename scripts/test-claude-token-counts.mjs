@@ -29,6 +29,38 @@ test("Claude uses the raw token count and promotes K/M/B at rounding boundaries"
 });
 
 for (const locale of locales) {
+  test(locale + " removes only token classifiers and keeps precise counts in live readouts", async t => {
+    const {document, get} = await open(t, locale);
+    const classifier = locale === "zh-CN" ? "个" : "個";
+    const unit = locale === "zh-CN" ? "万" : "萬";
+    document.body.insertAdjacentHTML("beforeend",
+      '<aside><span id="single">811 ' + classifier + ' token</span>' +
+      '<span id="split"><b>20,000</b> ' + classifier + ' Token</span>' +
+      '<span id="ratio">6,648 / 20,000 ' + classifier + ' Token (33.2%)</span>' +
+      '<span id="context">已用 6%（5.9' + unit + ' / 100' + unit + ' ' + classifier + ' token）</span>' +
+      '<span id="other">6,648 ' + classifier + '工具</span></aside>' +
+      '<button id="refresh">9999' + classifier + 'Token</button>' +
+      '<button id="code"><code>6,648 ' + classifier + ' Token</code></button>' +
+      '<button id="phrase">每' + classifier + ' token 上限窗口</button>' +
+      '<div id="plain">20,000 ' + classifier + ' Token</div>');
+    await tick();
+    assert.equal(get("#single"), "811 Token");
+    assert.equal(get("#split"), "20K Token");
+    assert.equal(get("#ratio"), "6,648 / 20K Token (33.2%)");
+    assert.equal(get("#context"), "已用 6%（59K / 1M Token）");
+    assert.equal(get("#other"), "6,648 " + classifier + "工具");
+    assert.equal(get("#code"), "6,648 " + classifier + " Token");
+    assert.equal(get("#phrase"), "每" + classifier + " token 上限窗口");
+    assert.equal(get("#plain"), "20,000 " + classifier + " Token");
+    const node = document.querySelector("#refresh").firstChild;
+    assert.equal(node.data, "9,999 Token");
+    node.data = "已使用 10,000/10億 " + classifier + " tokens";
+    document.querySelector("#split b").firstChild.data = "6.648K";
+    await tick();
+    assert.equal(node.data, "已使用 10K/1B Token");
+    assert.equal(get("#split"), "6,648 Token");
+  });
+
   test(locale + " limits compact numbers to subscription token readouts and handles refresh", async t => {
     const {document, get} = await open(t, locale);
     const unit = locale === "zh-CN" ? "万" : "萬";

@@ -18,17 +18,33 @@ const modules = {
 };
 
 const contextID = "composer.contextWindowUsageTooltip";
+const tokenLabelIDs = [
+  contextID, "tabThumbnail.goal.tokens",
+  "chatgpt.profile.usage.tooltip.activity",
+  "chatgpt.profile.usage.tooltip.cumulative",
+  "chatgpt.profile.usage.tooltip.daily",
+  "chatgpt.profile.usage.tooltip.summary_multiline",
+  "chatgpt.profile.usage.tooltip.weekly",
+  "mcp.stats.tools",
+  "pages.personMention.profileTokensWithEmphasis",
+  "security.scanDetail.inputTokens.cached",
+  "security.scanDetail.inputTokens.value",
+  "security.scanDetail.outputTokens.value",
+  "security.scanDetail.tokenUsage.partial",
+  "security.scanDetail.tokenUsage.total",
+  "settings.automations.saveTooltip.requirement.promptTooLong",
+  "settings.usage.billing.chart.tooltip.tokens",
+];
+
 function labelsFor(locale) {
   const dir = process.env.CCA_PACK_DIR ?? new URL("../crates/foundation/i18n-pack/packs/", import.meta.url);
   const name = "codex." + locale + ".json";
   const pack = JSON.parse(fs.readFileSync(typeof dir === "string" ? path.join(dir, name) : new URL(name, dir)));
   const prefix = "ui.renderer.";
   const labels = {};
-  for (const id of [contextID, "tabThumbnail.goal.tokens"]) {
+  for (const id of tokenLabelIDs) {
     labels[id] = pack.entries.find(e => e.key === prefix + id).target;
-    assert.match(labels[id], /Token$/);
   }
-  assert.match(labels[contextID], /\{usedTokens\}K \/ \{contextWindow\}K/);
   return labels;
 }
 
@@ -73,6 +89,20 @@ function makeRuntime(locale) {
     },
   });
 }
+
+test("all localized token amounts omit classifiers without changing the tool count", () => {
+  for (const locale of Object.keys(modules)) {
+    const labels = labelsFor(locale);
+    for (const id of tokenLabelIDs) {
+      assert.match(labels[id], /\bToken\b/, locale + " " + id);
+      assert.doesNotMatch(labels[id], /[个個]\s*(?:tokens?|令牌|權杖|詞元|词元)|\{limit, number\}\s*[个個]/i, id);
+    }
+    assert.match(labels["mcp.stats.tools"], /# [个個]工具/);
+    assert.match(labels["pages.personMention.profileTokensWithEmphasis"], /<value>\{tokens\}<\/value> Token/);
+    assert.match(labels[contextID], /\{usedTokens\}K \/ \{contextWindow\}K Token$/);
+    assert.equal(labels["tabThumbnail.goal.tokens"], "{used} / {budget} Token");
+  }
+});
 
 test("token counts use K/M/B only inside vetted Codex components", async () => {
   for (const locale of Object.keys(modules)) {
@@ -189,6 +219,8 @@ test("exercise the three stock locale modules with their actual compressed keys 
     await runtime.e(76875);
     const { View } = runtime.load("z6Yf");
     for (const [usedTokens, contextWindow, text] of [[59000, 1000000, "59K / 1M Token"],
+      [811, 20000, "811 / 20K Token"], [6648, 20000, "6,648 / 20K Token"],
+      [9999, 10000, "9,999 / 10K Token"], [97000, 258000, "97K / 258K Token"],
       [9322, 1000000, "9,322 / 1M Token"], [58221, 1500000000, "58.2K / 1.5B Token"]]) {
       const html = renderToStaticMarkup(React.createElement(View, { usage: { usedTokens, contextWindow, percent: 6 } }));
       assert.ok(html.includes(text), html);
