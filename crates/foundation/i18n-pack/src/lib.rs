@@ -814,16 +814,29 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
             scope_source_map.insert(scope_key, entry.target.clone());
         }
 
-        let src_ph = extract_placeholders(&entry.source);
-        let dst_ph = extract_placeholders(&entry.target);
-        if src_ph != dst_ph {
+        // A select arm like low {Light} contains a translatable word. The
+        // simple placeholder regex treats it as an argument named Light.
+        let icu = [", select,", ", plural,", ", selectordinal,"]
+            .iter()
+            .any(|kind| entry.source.contains(kind));
+        let mismatch = if icu {
+            !message_compatible(&entry.source, &entry.target)
+        } else {
+            extract_placeholders(&entry.source) != extract_placeholders(&entry.target)
+        };
+        if mismatch {
             issues.push(LintIssue {
                 severity: "error".into(),
                 entry_key: entry.key.clone(),
-                message: format!(
-                    "placeholder mismatch: source has {:?} but target has {:?}",
-                    src_ph, dst_ph
-                ),
+                message: if icu {
+                    "placeholder mismatch in ICU arguments or branches".into()
+                } else {
+                    format!(
+                        "placeholder mismatch: source has {:?} but target has {:?}",
+                        extract_placeholders(&entry.source),
+                        extract_placeholders(&entry.target)
+                    )
+                },
             });
         }
 
