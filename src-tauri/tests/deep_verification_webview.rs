@@ -157,7 +157,8 @@ fn verify(window: &WebviewWindow, endpoint: &str, count: &AtomicUsize) {
     );
 }
 
-#[cfg(windows)]
+// Only the MSVC build links the application's resource into test executables.
+#[cfg(all(windows, target_env = "msvc"))]
 #[test]
 fn windows_test_host_loads_the_application_icon() {
     for size in [16, 32, 48, 64] {
@@ -168,7 +169,9 @@ fn windows_test_host_loads_the_application_icon() {
         )
         .expect("Windows must load the bundled icon from this test executable");
         assert_eq!((image.width(), image.height()), (size, size));
-        assert!(image.rgba().chunks_exact(4).any(|pixel| pixel[3] != 0));
+        let (pixels, remainder) = image.rgba().as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert!(pixels.iter().any(|pixel| pixel[3] != 0));
     }
 }
 
@@ -198,7 +201,7 @@ pub fn run_verification() {
     #[cfg(windows)]
     let profile = base.join("webview2");
     let mut context = tauri::generate_context!();
-    #[cfg(windows)]
+    #[cfg(all(windows, target_env = "msvc"))]
     assert!(
         context.default_window_icon().is_some(),
         "the WebView must have the same default icon as the manager"
