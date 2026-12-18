@@ -485,8 +485,13 @@ fn saved_balance_coalesces_overlapping_requests_before_returning_to_the_renderer
     std::thread::scope(|scope| {
         let first = scope.spawn(query);
         started.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Stall the mock vault longer than the connection engine's lock retry
+        // budget while the first reply and the second lookup both need it.
+        let stalled = f.memory.values.lock().unwrap();
         let second = scope.spawn(query);
         release.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        drop(stalled);
         assert_eq!(first.join().unwrap(), json!(8.0));
         assert_eq!(second.join().unwrap(), json!(8.0));
     });

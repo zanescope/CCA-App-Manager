@@ -121,6 +121,7 @@ pub struct PortalAccount {
     // Workbench only. Native identities include the actual credential and route
     // revision in their digest. Neither keys nor identities reach the renderer.
     saved_balances: Mutex<HashMap<String, Arc<Mutex<SavedBalance>>>>,
+    balance_credential_read: Mutex<()>,
     local_cooldown: Option<(std::path::PathBuf, String)>,
 }
 
@@ -139,6 +140,7 @@ impl PortalAccount {
             claude: Mutex::default(),
             antigravity: Mutex::default(),
             saved_balances: Mutex::default(),
+            balance_credential_read: Mutex::default(),
             local_cooldown: None,
         }
     }
@@ -167,7 +169,14 @@ impl PortalAccount {
         resolve: impl Fn() -> Option<PortalProbeCredential>,
     ) -> Option<(String, Option<f64>)> {
         let requested = Instant::now();
-        let credential = resolve()?;
+        // The first lookup and a returning probe's consent check can race for
+        // the same home lock before either knows the other's identity. Queue only
+        // the local reads. Never hold this guard across a probe or a cache wait.
+        let read = async || {
+            let _guard = self.balance_credential_read.lock().await;
+            resolve()
+        };
+        let credential = read().await?;
         let identity = credential.identity().to_owned();
         let entry = self
             .saved_balances
@@ -183,14 +192,19 @@ impl PortalAccount {
             Err(_) => {
                 drop(credential);
                 let cached = entry.lock().await;
-                let current = resolve().filter(|current| current.identity() == identity)?;
+                let current = read()
+                    .await
+                    .filter(|current| current.identity() == identity)?;
                 (cached, current)
             }
         };
         if cached.should_query(manual, requested) {
             let amount = self.profile_balance(url, credential.key()).await;
             drop(credential);
-            if !resolve().is_some_and(|current| current.identity() == identity) {
+            if !read()
+                .await
+                .is_some_and(|current| current.identity() == identity)
+            {
                 return None;
             }
             cached.record(amount, Instant::now());
