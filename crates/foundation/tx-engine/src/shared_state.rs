@@ -33,7 +33,7 @@ pub struct LockOwnerMetadata {
 /// OS-enforced exclusive target lock for a canonical physical installation directory.
 /// Automatically releases the kernel handle on drop or process crash.
 pub struct TargetLockGuard {
-    _file: File,
+    file: File,
     root_id: String,
     install_state_dir: PathBuf,
     owner_meta_path: PathBuf,
@@ -195,7 +195,7 @@ impl SharedStateRoot {
                 // Best-effort atomic owner metadata write for human-readable contention diagnostics.
                 let _ = write_atomic_json(&owner_meta_path, &owner, &format!("lock-{tx_id}"));
                 Ok(TargetLockGuard {
-                    _file: file,
+                    file,
                     root_id,
                     install_state_dir,
                     owner_meta_path,
@@ -273,7 +273,9 @@ impl TargetLockGuard {
 impl Drop for TargetLockGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.owner_meta_path);
-        // Kernel lock on `self._file` releases automatically when handle closes.
+        // Retire the owner before releasing the lock. Closing this handle alone may
+        // leave the next transaction blocked by a duplicated or inherited handle.
+        let _ = self.file.unlock();
     }
 }
 
@@ -283,8 +285,7 @@ mod tests {
 
     #[test]
     fn cross_flavor_target_lock_enforces_mutual_exclusion_and_releases_on_drop() {
-        let base = std::env::temp_dir().join("cca_m1_target_lock_test");
-        let _ = fs::remove_dir_all(&base);
+        let base = std::env::temp_dir().join(format!("cca_target_lock_{}", uuid::Uuid::new_v4()));
         let install_root = base.join("CodexPortable");
         fs::create_dir_all(&install_root).unwrap();
 
@@ -306,13 +307,15 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
 
-        // Release lock -> second flavor can now acquire cleanly.
+        // Simulate another descriptor outliving the transaction, e.g. during process spawn.
+        let duplicate = guard_community.file.try_clone().unwrap();
         drop(guard_community);
         let guard_custom = shared
             .try_acquire_lock(&install_root, "custom-edition", "tx-2", "restore")
             .expect("lock after release should succeed");
         assert_eq!(guard_custom.owner().flavor_id, "custom-edition");
 
+        drop(duplicate);
         drop(guard_custom);
         let _ = fs::remove_dir_all(&base);
     }

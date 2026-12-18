@@ -8,7 +8,7 @@ use std::{
 };
 
 pub struct PortalProbeCooldown {
-    _lock: File,
+    lock: File,
     record: PathBuf,
     failures: u8,
 }
@@ -35,7 +35,13 @@ impl PortalProbeCooldown {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
-        let (next, failures): (u64, u8) = match File::open(&record) {
+        // Own the lock before any early return, including a skipped automatic probe.
+        let mut pending = Self {
+            lock,
+            record,
+            failures: 0,
+        };
+        let (next, failures): (u64, u8) = match File::open(&pending.record) {
             Ok(file) => {
                 let mut bytes = Vec::new();
                 file.take(65).read_to_end(&mut bytes)?;
@@ -51,11 +57,7 @@ impl PortalProbeCooldown {
         if !manual && next > now()? {
             return Ok(None);
         }
-        let pending = Self {
-            _lock: lock,
-            record,
-            failures,
-        };
+        pending.failures = failures;
         // Covers a crash or cancellation while the provider is answering.
         pending.save(60, failures)?;
         Ok(Some(pending))
@@ -82,9 +84,44 @@ impl PortalProbeCooldown {
     }
 }
 
+impl Drop for PortalProbeCooldown {
+    fn drop(&mut self) {
+        // End the reservation even if another descriptor still references the lock file.
+        let _ = self.lock.unlock();
+    }
+}
+
 fn now() -> io::Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|t| t.as_secs())
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_lock_lifetime_is_independent_of_duplicated_handles() {
+        let root = tempfile::tempdir().unwrap();
+        let start = |manual| PortalProbeCooldown::start(root.path(), "scope", manual).unwrap();
+        let pending = start(false).unwrap();
+        let duplicate = pending.lock.try_clone().unwrap();
+        assert!(
+            start(true).is_none(),
+            "an active probe must remain exclusive"
+        );
+        drop(pending);
+        assert!(start(false).is_none(), "cancellation keeps the cooldown");
+        let resumed = start(true).expect("a manual probe can resume after cancellation");
+        drop(duplicate);
+        let duplicate = resumed.lock.try_clone().unwrap();
+        resumed.finish(0, false).unwrap();
+        assert!(
+            start(false).is_some(),
+            "a finished probe must release its lock"
+        );
+        drop(duplicate);
+    }
 }
