@@ -133,7 +133,14 @@ extra_note = "not-for-the-ui"
 #[test]
 fn cc_switch_compatibility_is_opt_in_per_edition_and_preserves_other_imports() {
     let f = Fixture::new();
-    let (app, view) = f.open_with_policy(&[], true);
+    // Never open Settings if the real edition is already the Windows default.
+    let mut flavor = BuildFlavor::embedded().clone();
+    flavor.flavor_id = workbench::next_tx_id("cc-switch-test");
+    flavor.allow_custom_endpoints = true;
+    flavor.allowed_endpoint_hosts.clear();
+    flavor.presets.clear();
+    flavor.default_preset_id = None;
+    let (app, view) = f.with_flavor(flavor.clone());
     let state = app.state::<ConnectionIpcState>();
     let enabled = |view| invoke(view, "get_cc_switch_import_enabled", json!({})).unwrap();
     let set = |value| {
@@ -155,7 +162,7 @@ fn cc_switch_compatibility_is_opt_in_per_edition_and_preserves_other_imports() {
     assert_eq!(pending(&view), existing);
     set(true);
     assert_eq!(enabled(&view), true);
-    let (_new_app, restarted) = f.open_with_policy(&[], true);
+    let (_new_app, restarted) = f.with_flavor(flavor);
     let (_locked_app, other) = f.open(&["gateway.fixture.test"]);
     assert_eq!(enabled(&restarted), true);
     assert_eq!(enabled(&other), false);

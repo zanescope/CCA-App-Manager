@@ -427,6 +427,7 @@ impl OperationCoordinator {
         &self,
         client: Client,
         selection: Selection<'_>,
+        name: Option<&str>,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
     ) -> Result<String, WorkbenchError> {
@@ -436,7 +437,7 @@ impl OperationCoordinator {
         let home = self.connection_home(client)?;
         Ok(self
             .connection_engine(policy, vault)
-            .import_provider_profile(&home, client, profile, key)?)
+            .import_provider_profile(&home, client, profile, key, name)?)
     }
 
     pub fn profile_balance_credential(

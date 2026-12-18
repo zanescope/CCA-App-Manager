@@ -520,6 +520,28 @@ fn verification_revision_rejects_credential_rotation_with_the_same_hint() {
 }
 
 #[test]
+fn named_import_is_library_only_and_never_renames_an_existing_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let client = Client::Codex;
+    let p = profile();
+    let label = "gateway.test · Test-Server";
+    let id = engine
+        .import_provider_profile(&f.home, client, &p, KEY, Some(label))
+        .unwrap();
+    let second = engine
+        .import_provider_profile(&f.home, client, &p, KEY, Some("other"))
+        .unwrap();
+    assert_eq!(id, second);
+    let rows = engine.list_provider_profiles(&f.home, client).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, label);
+    assert!(!rows[0].is_active);
+}
+
+#[test]
 fn provider_library_import_edit_isolation_and_deletion() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());

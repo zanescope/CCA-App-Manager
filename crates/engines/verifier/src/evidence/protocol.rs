@@ -11,7 +11,18 @@ use url::Url;
 const BODY_LIMIT: usize = 512 * 1024;
 const REQUEST_LIMIT: usize = 512 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(25);
+const LARGE_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const TOOL_NAME: &str = "record_marker";
+
+fn request_timeout(bytes: usize) -> Duration {
+    // Cache and context requests carry at least 32,000 ASCII characters.
+    // Allow the initial prefill to complete without retrying a billable request.
+    if bytes >= 32_000 {
+        LARGE_CALL_TIMEOUT
+    } else {
+        CALL_TIMEOUT
+    }
+}
 
 pub(super) struct Adapter<'a> {
     pub protocol: ApiProtocol,
@@ -128,9 +139,17 @@ impl Adapter<'_> {
         body
     }
 
+    // Keep the count request and the short Responses generation on the
+    // same explicit message format, including the content part type.
+    fn responses_input(prompt: &str) -> Value {
+        json!([{"role":"user","content":[{"type":"input_text","text":prompt}]}])
+    }
+
     pub(super) fn count_body(&self, prompt: &str) -> Value {
         match self.protocol {
-            ApiProtocol::OpenAi => json!({"model":self.model,"input":prompt}),
+            ApiProtocol::OpenAi => {
+                json!({"model":self.model,"input":Self::responses_input(prompt)})
+            }
             ApiProtocol::Anthropic => {
                 json!({"model":self.model,"messages":[{"role":"user","content":prompt}]})
             }
@@ -138,17 +157,32 @@ impl Adapter<'_> {
         }
     }
 
+    pub(super) fn metered_generation(&self, prompt: &str, out: u32) -> Value {
+        if self.protocol == ApiProtocol::OpenAi {
+            let mut body = self.count_body(prompt);
+            body["max_output_tokens"] = json!(out);
+            body["store"] = json!(false);
+            body
+        } else {
+            self.generate(prompt, out / 2)
+        }
+    }
+
     pub(super) fn tool_body(&self, marker: &str, out: u32) -> Value {
-        let mut body = self.generate(&format!("Call record_marker with marker {marker}."), out);
+        let prompt = format!("Call record_marker with marker {marker}.");
+        let mut body = self.generate(&prompt, out);
         let schema = json!({
             "type":"object","properties":{"marker":{"type":"string"}},"required":["marker"],
             "additionalProperties":false
         });
         match self.protocol {
             ApiProtocol::OpenAi => {
+                body["input"] = Self::responses_input(&prompt);
                 body["tools"] =
                     json!([{"type":"function","name":TOOL_NAME,"parameters":schema,"strict":true}]);
-                body["tool_choice"] = json!({"type":"function","name":TOOL_NAME});
+                // Only one tool is registered. Require it without relying on
+                // support for the named-tool variant of tool_choice.
+                body["tool_choice"] = json!("required");
                 body["parallel_tool_calls"] = json!(false);
             }
             ApiProtocol::Anthropic => {
@@ -178,6 +212,7 @@ impl Adapter<'_> {
         if bytes.len() > REQUEST_LIMIT {
             return Err(VerifierError::InvalidPlan("核验请求超过允许大小"));
         }
+        let timeout = request_timeout(bytes.len());
         let call = async {
             let started = Instant::now();
             let response = self
@@ -187,7 +222,7 @@ impl Adapter<'_> {
                     endpoint,
                     headers,
                     bytes,
-                    CALL_TIMEOUT,
+                    timeout,
                 )
                 .await?;
             let status = response.status().as_u16();
@@ -209,7 +244,7 @@ impl Adapter<'_> {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(VerifierError::Cancelled),
-            result = tokio::time::timeout(CALL_TIMEOUT, call) => result.map_err(|_| VerifierError::TimedOut)?,
+            result = tokio::time::timeout(timeout, call) => result.map_err(|_| VerifierError::TimedOut)?,
         }
     }
 
@@ -251,36 +286,60 @@ impl Adapter<'_> {
         (!text.trim().is_empty()).then_some(text)
     }
 
-    pub(super) fn tool_result(&self, response: &Value, marker: &str) -> bool {
+    // A compatible endpoint may omit completion fields. An explicit partial
+    // result is inconclusive, even if its arguments already parse correctly.
+    pub(super) fn tool_result(&self, response: &Value, marker: &str) -> Option<bool> {
+        let unfinished = |item: &Value| item.get("status").is_some_and(|s| s != "completed");
         let fields = match self.protocol {
-            ApiProtocol::OpenAi => response["output"]
-                .as_array()
-                .and_then(|items| {
+            ApiProtocol::OpenAi => {
+                let call = response["output"].as_array().and_then(|items| {
                     exactly_one(items.iter().filter(|item| item["type"] == "function_call"))
-                })
-                .filter(|call| call["name"] == TOOL_NAME)
-                .and_then(|call| serde_json::from_str::<Value>(call["arguments"].as_str()?).ok()),
-            ApiProtocol::Anthropic => response["content"]
-                .as_array()
-                .and_then(|items| {
-                    exactly_one(items.iter().filter(|item| item["type"] == "tool_use"))
-                })
-                .filter(|call| call["name"] == TOOL_NAME)
-                .map(|call| call["input"].clone()),
-            ApiProtocol::Gemini => response["candidates"][0]["content"]["parts"]
-                .as_array()
-                .and_then(|parts| {
-                    exactly_one(parts.iter().filter_map(|part| part.get("functionCall")))
-                })
-                .filter(|call| call["name"] == TOOL_NAME)
-                .map(|call| call["args"].clone()),
+                });
+                if unfinished(response)
+                    || !response["incomplete_details"].is_null()
+                    || call.is_some_and(unfinished)
+                {
+                    return None;
+                }
+                call.filter(|call| call["name"] == TOOL_NAME)
+                    .and_then(|call| {
+                        serde_json::from_str::<Value>(call["arguments"].as_str()?).ok()
+                    })
+            }
+            ApiProtocol::Anthropic => {
+                if response.get("stop_reason").is_some_and(|s| s != "tool_use") {
+                    return None;
+                }
+                response["content"]
+                    .as_array()
+                    .and_then(|items| {
+                        exactly_one(items.iter().filter(|item| item["type"] == "tool_use"))
+                    })
+                    .filter(|call| call["name"] == TOOL_NAME)
+                    .map(|call| call["input"].clone())
+            }
+            ApiProtocol::Gemini => {
+                let candidate = &response["candidates"][0];
+                if candidate.get("finishReason").is_some_and(|s| s != "STOP") {
+                    return None;
+                }
+                candidate["content"]["parts"]
+                    .as_array()
+                    .and_then(|parts| {
+                        exactly_one(parts.iter().filter_map(|part| part.get("functionCall")))
+                    })
+                    .filter(|call| call["name"] == TOOL_NAME)
+                    .map(|call| call["args"].clone())
+            }
         };
-        fields
-            .as_ref()
-            .and_then(Value::as_object)
-            .is_some_and(|fields| {
-                fields.len() == 1 && fields.get("marker").is_some_and(|value| value == marker)
-            })
+        Some(
+            fields
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|fields| {
+                    fields.len() == 1 && fields.get("marker").is_some_and(|value| value == marker)
+                }),
+        )
     }
 
     pub(super) fn usage(&self, response: &Value) -> Option<ProbeUsage> {
@@ -351,5 +410,18 @@ fn optional_count(value: Option<&Value>) -> Option<Option<u64>> {
     match value {
         None | Some(Value::Null) => Some(None),
         Some(value) => value.as_u64().map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_inputs_get_a_bounded_prefill_window() {
+        assert_eq!(request_timeout(512), Duration::from_secs(25));
+        for bytes in [32_000, 32_768, 128_000, 210_000, REQUEST_LIMIT] {
+            assert_eq!(request_timeout(bytes), Duration::from_secs(60));
+        }
     }
 }

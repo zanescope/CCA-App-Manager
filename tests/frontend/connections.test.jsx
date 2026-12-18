@@ -114,6 +114,7 @@ async function customForm() {
 beforeEach(() => {
   vi.resetAllMocks();
   ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(false);
   ipc.getBuildFlavor.mockResolvedValue(defaultBuild);
   ipc.listConnectionProfiles.mockResolvedValue([]);
   ipc.getConnectionStatus.mockResolvedValue(official);
@@ -837,8 +838,10 @@ test.each([
   const menu = actions.querySelector('[role="menu"]');
   expect(menu.getAttribute("aria-label")).toBe("更多配置操作");
   const items = [...menu.querySelectorAll('[role="menuitem"]')].map(item => item.textContent);
-  expect(items.slice(0, 3)).toEqual(["无损还原", "同步已有配置", "接管CC Switch导入"]);
+  expect(items.slice(0, 3)).toEqual(["无损还原", "同步已有配置", "CC Switch 配置导入"]);
   expect(items.slice(3)).toEqual(plugin ? ["插件安装", "插件更新", "插件卸载"] : []);
+  expect(ipc.getCcSwitchImportEnabled).not.toHaveBeenCalled();
+  expect(ipc.getCcSwitchDefaultStatus).not.toHaveBeenCalled();
   expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(plugin ? 2 : 1);
   expect(menu.contains(button("无损还原"))).toBe(true);
   expect(button("无损还原").getAttribute("aria-description")).toContain("保留已保存的网关配置");
@@ -1421,7 +1424,7 @@ test("gateway indicator follows the live desktop route, independent of the edite
   await act(async () => moreMenu().click());
   expect(button("无损还原")).toBeUndefined();
   expect(button("同步已有配置")?.disabled).toBe(false);
-  expect(button("接管CC Switch导入")?.disabled).toBe(false);
+  expect(button("CC Switch 配置导入")?.disabled).toBe(false);
   expectSwitchDisabled(false);
   expect(byId("connection-profile-name").value).toBe("Other profile");
 });
@@ -1462,10 +1465,11 @@ test.each(["closed","running","restarted","history"])("Claude official return ha
 const savedBalanceProfile = {
   id: "saved", name: "Saved route", profile: { base_url: preset.baseUrl + "/v1", model: "fixture" },
 };
-function prepareBalance(status = officialSaved, entries = [savedBalanceProfile]) {
+function prepareBalance(status = officialSaved, entries = [savedBalanceProfile], build = {}) {
   ipc.getBuildFlavor.mockResolvedValue({
     ...defaultBuild, flavorId: "custom", presets: [preset], defaultPresetId: preset.id,
     clientPortal: { balanceEnabled: true, clients: { claude: true, codex: true, antigravity: true } },
+    ...build,
   });
   ipc.getConnectionStatus.mockResolvedValue(status);
   ipc.listConnectionProfiles.mockResolvedValue(entries);
@@ -1479,6 +1483,14 @@ const balancePanel = (privacy = false, client = "codex") => act(async () => root
 const balanceButton = label => container.querySelector(`.connection-balance button[aria-label="${label}"]`);
 const clickBalance = label => act(async () => balanceButton(label).click());
 const windowEvent = name => act(async () => { window.dispatchEvent(new Event(name)); });
+const balanceSlot = () => container.querySelector(".connection-profile-heading .connection-balance-slot");
+function expectHiddenBalanceSlot() {
+  const slot = balanceSlot();
+  expect(slot?.textContent).toBe("余额已隐藏");
+  expect(slot.querySelector("button, [title], [aria-label]")).toBeNull();
+  expect(slot.hasAttribute("aria-label")).toBe(false);
+  expect(container.querySelector(".connection-balance-owner")).toBeNull();
+}
 
 test("official balance tracks the selected saved profile, never the unsaved form or a late response", async () => {
   const first = Promise.withResolvers();
@@ -1522,7 +1534,37 @@ test.each([officialSaved, provider, pending])("no balance fallback for an unmatc
     ...savedBalanceProfile, profile: { base_url: "https://api.fixture.test:8443", model: "different-origin" },
   }]);
   await balancePanel();
+  expect(balanceSlot()).toBeNull();
+  await windowEvent("blur");
+  expect(balanceSlot()).toBeNull();
+  await balancePanel(true);
+  expect(balanceSlot()).toBeNull();
   expect(ipc.queryProfileBalance).not.toHaveBeenCalled();
+});
+
+test("a balance without an editable form keeps its row only while a matching profile exists", async () => {
+  prepareBalance(provider, [{ ...savedBalanceProfile, isActive: true }], {
+    allowCustomEndpoints: false, presets: [], defaultPresetId: null,
+  });
+  await balancePanel();
+  expect(byId("connection-profile-name")).toBeNull();
+  const heading = container.querySelector(".connection-profile-heading");
+  expect(balanceSlot().textContent).toContain("余额 ¥0.00");
+  expect(heading.innerHTML).toContain("Saved route");
+  await windowEvent("blur");
+  expectHiddenBalanceSlot();
+  expect(heading.innerHTML).not.toContain("Saved route");
+  const refreshed = Promise.withResolvers();
+  ipc.listConnectionProfiles.mockReturnValueOnce(refreshed.promise);
+  await windowEvent("focus");
+  expect(heading.isConnected).toBe(true);
+  expectHiddenBalanceSlot();
+  expect(heading.innerHTML).not.toContain("Saved route");
+  await act(async () => refreshed.resolve([]));
+  expect(container.querySelector(".connection-profile-heading")).toBeNull();
+  await windowEvent("blur");
+  expect(container.querySelector(".connection-profile-heading")).toBeNull();
+  expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(1);
 });
 
 test("privacy, manual masking and blur conceal amounts and invalidate outstanding balance reads", async () => {
@@ -1530,7 +1572,7 @@ test("privacy, manual masking and blur conceal amounts and invalidate outstandin
   const late = Promise.withResolvers();
   ipc.queryProfileBalance.mockReturnValueOnce(late.promise);
   await balancePanel(true);
-  expect(container.textContent).toContain("余额已隐藏");
+  expectHiddenBalanceSlot();
   expect(container.innerHTML).not.toContain("Saved route");
   expect(ipc.queryProfileBalance).not.toHaveBeenCalled();
   await balancePanel();
@@ -1539,7 +1581,12 @@ test("privacy, manual masking and blur conceal amounts and invalidate outstandin
   expect(container.innerHTML).not.toContain("123.45");
   await windowEvent("focus");
   expect(container.textContent).toContain("余额 ¥0.00");
+  const slot = balanceSlot();
   await clickBalance("隐藏余额");
+  expect(balanceSlot()).toBe(slot);
+  expect(slot.querySelector('[role="status"]').hasAttribute("title")).toBe(false);
+  expect(slot.closest(".connection-profile-heading").innerHTML).not.toContain("Saved route");
+  expect(balanceButton("刷新余额").disabled).toBe(true);
   expect(container.innerHTML).not.toContain("¥0.00");
   await windowEvent("blur");
   await windowEvent("focus");
@@ -1548,7 +1595,7 @@ test("privacy, manual masking and blur conceal amounts and invalidate outstandin
   expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(3);
   await balancePanel(true);
   expect(container.innerHTML).not.toContain("¥0.00");
-  expect(container.textContent).toContain("余额已隐藏");
+  expectHiddenBalanceSlot();
 });
 
 test("balances never poll, request forced refresh only on click and retain the last result on failure", async () => {
@@ -1559,14 +1606,17 @@ test("balances never poll, request forced refresh only on click and retain the l
     const refreshing = Promise.withResolvers();
     ipc.queryProfileBalance.mockResolvedValueOnce(12.34).mockReturnValueOnce(refreshing.promise);
     await balancePanel();
+    const slot = balanceSlot();
     expect(balanceButton("刷新余额").title).toBe("刷新余额");
     await advance(180_000);
     await windowEvent("focus");
     expect(ipc.queryProfileBalance.mock.calls).toEqual([["codex", "saved"]]);
     await clickBalance("刷新余额");
+    expect(balanceSlot()).toBe(slot);
     expect(balanceButton("刷新余额").disabled).toBe(true);
     expect(container.textContent).toContain("余额 ¥12.34");
     await act(async () => refreshing.resolve(null));
+    expect(balanceSlot()).toBe(slot);
     expect(container.textContent).toContain("上次 ¥12.34");
     await advance(4_999);
     expect(balanceButton("重试查询余额").disabled).toBe(true);
@@ -1609,10 +1659,12 @@ test("a restored balance waits for the new profile list and never queries the ol
   expect(previous.title).toContain("19.87");
   await windowEvent("blur");
   expect(previous.isConnected).toBe(false);
+  expectHiddenBalanceSlot();
   expect(container.innerHTML).not.toContain("19.87");
   const refreshed = Promise.withResolvers();
   ipc.listConnectionProfiles.mockReturnValueOnce(refreshed.promise);
   await windowEvent("focus");
+  expectHiddenBalanceSlot();
   expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(1);
   await act(async () => refreshed.resolve([{ ...savedBalanceProfile, id: "new", name: "New route" }]));
   expect(ipc.queryProfileBalance.mock.calls).toEqual([["codex", "saved"], ["codex", "new"]]);

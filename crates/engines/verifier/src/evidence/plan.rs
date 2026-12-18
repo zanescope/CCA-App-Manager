@@ -9,8 +9,16 @@ use ts_rs::TS;
 use url::Url;
 
 pub(super) const CACHE_PREFIX_CHARS: u32 = 32_768;
-pub(super) const THINKING_OUTPUT: u32 = 1_536;
+// The only visible output is one no-argument call or the integer 398.
+pub(super) const THINKING_OUTPUT: u32 = 1_024 + 256;
 pub(super) const SHORT_OUTPUT: u32 = 128;
+pub(super) fn context_output(protocol: ApiProtocol) -> u32 {
+    // Some Messages responses include formatting or reasoning before the JSON.
+    match protocol {
+        ApiProtocol::Anthropic => 256,
+        _ => SHORT_OUTPUT,
+    }
+}
 pub(super) const OPEN_OUTPUT: u32 = 256;
 const CONTEXT_ROUNDS: u16 = 3;
 const BASE_URL_LIMIT: usize = 2048;
@@ -129,27 +137,55 @@ fn valid_model(value: &str) -> bool {
             .any(|part| part.is_empty() || matches!(part, "." | ".."))
 }
 
+fn filler_input_tokens(protocol: ApiProtocol, chars: u32) -> u32 {
+    // checks::filler emits 62 ASCII characters per archive note, including
+    // the four-digit ID and LF. Round a truncated final note up to a full one.
+    const NOTE_CHARS: u32 =
+        b"Archive note 0000: spring rain, oak leaves and stone bridges.\n".len() as u32;
+    let notes = chars.div_ceil(NOTE_CHARS);
+    match protocol {
+        ApiProtocol::OpenAi => notes * 16,
+        ApiProtocol::Anthropic => notes * 26 + 512,
+        // Retain the character estimate until Gemini has its own samples.
+        ApiProtocol::Gemini => chars / 4 + 128,
+    }
+}
+
 fn estimate(check: ProbeCheck, selection: &VerificationSelection) -> ProbeEstimate {
     use ProbeCheck::*;
     let (requests, input, output) = match check {
         ThinkingSignature => (3, 4_096, THINKING_OUTPUT),
-        PromptCache => (2, CACHE_PREFIX_CHARS / 4 + 128, SHORT_OUTPUT),
-        // The free count endpoint receives the same transcript as the generation
-        // endpoint. Account for the text on both calls in the quote.
-        TokenCount => (2, 256, SHORT_OUTPUT / 2),
-        NativeTools => (2, 384, SHORT_OUTPUT),
+        PromptCache => (
+            2,
+            filler_input_tokens(selection.protocol, CACHE_PREFIX_CHARS),
+            SHORT_OUTPUT,
+        ),
+        TokenCount => (2, 256, SHORT_OUTPUT),
+        // Responses with a tool schema reached 5,559 tokens including
+        // the gateway overhead reserved below.
+        NativeTools if selection.protocol == ApiProtocol::OpenAi => (3, 2_048, SHORT_OUTPUT),
+        NativeTools if selection.protocol == ApiProtocol::Anthropic => (3, 1_280, SHORT_OUTPUT),
+        NativeTools => (3, 512, SHORT_OUTPUT),
         LongContext => (
             CONTEXT_ROUNDS,
-            selection.context_length.chars() / 4 + 128,
-            SHORT_OUTPUT,
+            filler_input_tokens(selection.protocol, selection.context_length.chars()),
+            context_output(selection.protocol),
         ),
         Baseline => (4 * selection.samples_per_group, 256, OPEN_OUTPUT),
     };
+    // The short Responses metering call reported 4,165 total input tokens.
+    // Reserve a fixed allowance on every call, including both baseline routes.
+    let input = match selection.protocol {
+        ApiProtocol::OpenAi => input + 4_096,
+        _ => input,
+    };
+    // Counting and generating both send the prompt. Only the latter generates output.
+    let generations = if check == TokenCount { 1 } else { requests };
     ProbeEstimate {
         check,
         max_requests: requests,
         estimated_input_tokens: input * u32::from(requests),
-        max_output_tokens: output * u32::from(requests),
+        max_output_tokens: output * u32::from(generations),
     }
 }
 
@@ -198,14 +234,15 @@ pub(super) fn prepare(selection: &VerificationSelection) -> Result<Prepared> {
         selection.samples_per_group = 0;
         None
     };
-    let serialized =
-        serde_json::to_vec(&selection).map_err(|_| VerifierError::InvalidPlan("核验计划无效"))?;
-    let plan_id = format!("{:x}", Sha256::digest(serialized));
     let checks: Vec<_> = selection
         .checks
         .iter()
         .map(|&check| estimate(check, &selection))
         .collect();
+    // A changed request or token budget must invalidate earlier confirmations.
+    let serialized = serde_json::to_vec(&(&selection, &checks))
+        .map_err(|_| VerifierError::InvalidPlan("核验计划无效"))?;
+    let plan_id = format!("{:x}", Sha256::digest(serialized));
     let estimate = VerificationEstimate {
         max_requests: checks.iter().map(|check| check.max_requests).sum(),
         estimated_input_tokens: checks
@@ -226,4 +263,108 @@ pub(super) fn prepare(selection: &VerificationSelection) -> Result<Prepared> {
 
 pub fn estimate_verification(selection: &VerificationSelection) -> Result<VerificationEstimate> {
     Ok(prepare(selection)?.estimate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quote(
+        protocol: ApiProtocol,
+        context_length: ContextLength,
+        checks: Vec<ProbeCheck>,
+    ) -> VerificationEstimate {
+        estimate_verification(&VerificationSelection {
+            protocol,
+            base_url: "https://gateway.example.test".into(),
+            model: "fixture-model".into(),
+            checks,
+            context_length,
+            baseline: None,
+            samples_per_group: 0,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn cache_and_context_quotes_cover_measured_total_input() {
+        for (protocol, cache_peak, context_peak) in [
+            (ApiProtocol::OpenAi, 12_089, 11_968),
+            (ApiProtocol::Anthropic, 13_782, 13_620),
+        ] {
+            let plan = quote(
+                protocol,
+                ContextLength::Standard,
+                vec![ProbeCheck::PromptCache, ProbeCheck::LongContext],
+            );
+            assert!(plan.checks[0].estimated_input_tokens >= 2 * cache_peak);
+            assert!(plan.checks[1].estimated_input_tokens >= 3 * context_peak);
+            assert_eq!(plan.max_requests, 5);
+            assert_eq!(
+                plan.max_output_tokens,
+                2 * SHORT_OUTPUT + 3 * context_output(protocol)
+            );
+        }
+    }
+
+    #[test]
+    fn context_quotes_scale_the_filler_but_not_the_fixed_overhead() {
+        for (protocol, expected) in [
+            (ApiProtocol::OpenAi, [37_104, 111_408, 174_912]),
+            (ApiProtocol::Anthropic, [41_862, 162_606, 265_800]),
+            (ApiProtocol::Gemini, [24_384, 96_384, 157_884]),
+        ] {
+            let inputs = [
+                ContextLength::Standard,
+                ContextLength::Long,
+                ContextLength::Extended,
+            ]
+            .map(|length| {
+                quote(protocol, length, vec![ProbeCheck::LongContext]).estimated_input_tokens
+            });
+            assert_eq!(inputs, expected);
+        }
+    }
+
+    #[test]
+    fn counting_quotes_one_generation_and_tools_allow_for_schema_input() {
+        for (protocol, metering, tools) in [
+            (ApiProtocol::OpenAi, 8_704, 18_432),
+            (ApiProtocol::Anthropic, 512, 3_840),
+            (ApiProtocol::Gemini, 512, 1_536),
+        ] {
+            let plan = quote(
+                protocol,
+                ContextLength::Standard,
+                vec![ProbeCheck::TokenCount, ProbeCheck::NativeTools],
+            );
+            assert_eq!(plan.checks[0].estimated_input_tokens, metering);
+            assert_eq!(plan.checks[1].estimated_input_tokens, tools);
+            assert_eq!(plan.estimated_input_tokens, metering + tools);
+            assert_eq!(plan.checks[0].max_output_tokens, SHORT_OUTPUT);
+            assert_eq!(plan.max_requests, 5);
+            assert_eq!(plan.max_output_tokens, 4 * SHORT_OUTPUT);
+        }
+    }
+
+    #[test]
+    fn responses_baseline_quotes_include_overhead_on_both_routes() {
+        for (samples_per_group, input) in [(8, 139_264), (24, 417_792)] {
+            let plan = estimate_verification(&VerificationSelection {
+                protocol: ApiProtocol::OpenAi,
+                base_url: "https://gateway.example.test".into(),
+                model: "fixture-model".into(),
+                checks: vec![ProbeCheck::Baseline],
+                context_length: ContextLength::Standard,
+                baseline: Some(BaselineTarget {
+                    base_url: "https://reference.example.test".into(),
+                    model: "fixture-model".into(),
+                }),
+                samples_per_group,
+            })
+            .unwrap();
+            assert_eq!(plan.max_requests, samples_per_group * 4);
+            assert_eq!(plan.estimated_input_tokens, input);
+        }
+    }
 }

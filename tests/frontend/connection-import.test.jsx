@@ -105,8 +105,36 @@ afterEach(async () => {
   element.remove();
 });
 
+test("the single CC Switch menu entry opens the current settings without changing them", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  await render();
+  await click("Codex");
+  for (const enabled of [false, true]) {
+    // Ignore the independent startup check and simulate a changed preference between opens.
+    ipc.getCcSwitchImportEnabled.mockClear().mockResolvedValue(enabled);
+    ipc.getCcSwitchDefaultStatus.mockClear().mockResolvedValue(enabled);
+    await click("更多配置操作");
+    const entries = [...element.querySelectorAll('[role="menuitem"]')].map(item => item.textContent);
+    expect(entries.filter(label => label.includes("CC Switch"))).toEqual(["CC Switch 配置导入"]);
+    expect(ipc.getCcSwitchImportEnabled).not.toHaveBeenCalled();
+    expect(ipc.getCcSwitchDefaultStatus).not.toHaveBeenCalled();
+    await click("CC Switch 配置导入");
+    const dialog = element.querySelector('[role="dialog"]');
+    expect(ipc.getCcSwitchImportEnabled).toHaveBeenCalled();
+    expect(dialog.textContent).toContain(enabled ? "已接管" : "未接管");
+    expect(dialog.contains(button(enabled ? "撤销接管" : "开启接管"))).toBe(true);
+    expect(button(enabled ? "开启接管" : "撤销接管")).toBeUndefined();
+    expect(dialog.querySelector('[role="switch"], input[type="checkbox"]')).toBeNull();
+    expect(Boolean(dialog.querySelector('input[aria-label="CC Switch 供应商链接"]'))).toBe(enabled);
+    await act(async () => dialog.querySelector('button[aria-label="关闭对话框"]').click());
+    expect(element.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement === button("更多配置操作")).toBe(true);
+    expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+    expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
+  }
+});
+
 test("the connection step opts in to CC Switch imports and hands only public fields to the native preview", async () => {
-  const toggle = () => element.querySelector('[role="switch"][aria-label="接管CC Switch配置导入"]');
   const link = () => element.querySelector('input[aria-label="CC Switch 供应商链接"]');
   let enabled = false;
   ipc.getCcSwitchImportEnabled.mockImplementation(async () => enabled);
@@ -116,12 +144,11 @@ test("the connection step opts in to CC Switch imports and hands only public fie
   await render();
   await click("Codex");
   expect(button("更多配置操作").closest('[aria-label="第 3 步：配置接口"]')).toBeTruthy();
-  expect(toggle()).toBeNull();
-  await openImportTool("接管CC Switch导入");
-  expect(toggle().checked).toBe(false);
+  expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+  await openImportTool("CC Switch 配置导入");
   expect(link()).toBeNull();
-  await act(async () => toggle().click());
-  expect(ipc.setCcSwitchImportEnabled).toHaveBeenCalledWith(true);
+  await click("开启接管");
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[true]]);
   const pasted = link();
   expect(pasted.type).toBe("password");
   pasted.value = "ccswitch://v1/import?" + new URLSearchParams({
@@ -140,8 +167,8 @@ test("the connection step opts in to CC Switch imports and hands only public fie
   expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   await click("关闭导入");
-  await openImportTool("接管CC Switch导入");
-  expect(toggle().checked).toBe(true);
+  await openImportTool("CC Switch 配置导入");
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[true]]);
   const field = link();
   field.value = apiKey;
   await click("导入配置");
@@ -149,7 +176,7 @@ test("the connection step opts in to CC Switch imports and hands only public fie
   expect(element.textContent).toContain("链接无效");
   expect(ipc.queueCcSwitchImport).toHaveBeenCalledTimes(1);
   field.value = apiKey;
-  await act(async () => toggle().click());
+  await click("撤销接管");
   expect(ipc.setCcSwitchImportEnabled).toHaveBeenLastCalledWith(false);
   expect(field.value).toBe("");
   expect(link()).toBeNull();
@@ -242,11 +269,13 @@ test("disabling CC Switch import clears the startup warning without opening Wind
   await render();
   expect(element.textContent).toContain("接管已失效");
   await click("Codex");
-  await openImportTool("接管CC Switch导入");
-  const toggle = element.querySelector('[role="switch"][aria-label="接管CC Switch配置导入"]');
-  expect(toggle.checked).toBe(true);
-  await act(async () => toggle.click());
-  expect(ipc.setCcSwitchImportEnabled).toHaveBeenCalledWith(false);
+  await openImportTool("CC Switch 配置导入");
+  expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+  expect(element.textContent).toContain("接管已失效");
+  await click("撤销接管");
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[false]]);
+  expect(element.textContent).toContain("已停止接收导入链接");
+  expect(button("打开 Windows 设置")).toBeUndefined();
   expect(element.textContent).not.toContain("接管已失效");
   expect(button("重新设置")).toBeUndefined();
   expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
@@ -257,24 +286,38 @@ test("Windows default-app selection is separate from consent and reflects the OS
   ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
   await render();
   await click("Codex");
-  await openImportTool("接管CC Switch导入");
+  await openImportTool("CC Switch 配置导入");
   const dialog = element.querySelector('[role="dialog"]');
-  expect(dialog.textContent).toContain("ccswitch://v1/import");
-  expect(dialog.textContent).toContain("cca://v1/import");
-  expect(dialog.textContent).toContain("「搜索应用」中输入 CCA-App-Manager");
-  expect(button("设置默认应用")).toBeUndefined();
-  await act(async () => dialog.querySelector('[role="switch"]').click());
+  expect(dialog.textContent).toContain("未接管");
+  expect(button("打开 Windows 设置")).toBeUndefined();
+  await click("开启接管");
+  expect(element.querySelector('[role="dialog"]')).toBe(dialog);
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[true]]);
+  expect(dialog.textContent).toContain("选择「CCA-App-Manager」");
+  expect(dialog.textContent).toContain("待设置默认应用");
   expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
-  await click("设置默认应用");
+  await click("打开 Windows 设置");
   expect(ipc.openCcSwitchDefaultApps).toHaveBeenCalledTimes(1);
-  expect(dialog.textContent).toContain("尚未设为本管理器");
+  expect(dialog.textContent).toContain("待设置默认应用");
   ipc.getCcSwitchDefaultStatus.mockResolvedValue(true);
   await act(async () => window.dispatchEvent(new Event("focus")));
-  expect(dialog.textContent).toContain("已设为本管理器");
-  expect(button("更改默认应用")).toBeTruthy();
-  await act(async () => dialog.querySelector('[role="switch"]').click());
-  expect(button("更改默认应用")).toBeUndefined();
+  expect(dialog.textContent).toContain("已接管");
+  expect(button("打开 Windows 设置")).toBeUndefined();
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[true]]);
+  await click("撤销接管");
+  expect(element.querySelector('[role="dialog"]')).toBe(dialog);
+  expect(dialog.textContent).toContain("未接管");
+  expect(button("开启接管")).toBeTruthy();
+  expect(button("导入配置")).toBeUndefined();
+  expect(dialog.textContent).toContain("Windows 仍会用本应用打开链接");
+  expect(dialog.textContent).toContain("选择「CC Switch」");
   expect(ipc.openCcSwitchDefaultApps).toHaveBeenCalledTimes(1);
+  await click("打开 Windows 设置");
+  expect(ipc.openCcSwitchDefaultApps).toHaveBeenCalledTimes(2);
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(false);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(button("打开 Windows 设置")).toBeUndefined();
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[true], [false]]);
   expect(ipc.importProvidedProfile).not.toHaveBeenCalled();
 });
 
@@ -285,29 +328,78 @@ test("Windows guidance distinguishes the branded application name from the link 
   });
   await render();
   await click("Codex");
-  await openImportTool("接管CC Switch导入");
+  await openImportTool("CC Switch 配置导入");
+  await click("开启接管");
   const dialog = element.querySelector('[role="dialog"]');
-  expect(dialog.textContent).toContain("「搜索应用」中输入 Demo 工作台");
-  expect(dialog.textContent).toContain("「链接类型」中输入 CCSWITCH（连续输入，不加空格）");
-  expect(dialog.textContent).toContain("选择「Demo 工作台」并确认，无需更改 CCA");
-  expect(dialog.textContent).toContain("链接可能含 API 密钥");
+  expect(dialog.textContent).toContain("链接类型中搜索 CCSWITCH（无空格）");
+  expect(dialog.textContent).toContain("选择「Demo 工作台」并确认");
+  expect(dialog.textContent).toContain("无需更改 CCA");
+  expect(dialog.textContent).toContain("链接中的 API 密钥");
   expect(dialog.textContent).not.toContain("CCA-App-Manager");
   expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
-  expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[true]]);
 });
 
-test("a failed CC Switch preference write keeps the toggle off without reflecting private errors", async () => {
-  ipc.setCcSwitchImportEnabled.mockRejectedValue(new Error(apiKey));
+test("a failed CC Switch preference write keeps import disabled without reflecting private errors", async () => {
+  ipc.setCcSwitchImportEnabled.mockRejectedValueOnce(new Error(apiKey));
   ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
   await render();
   await click("Codex");
-  await openImportTool("接管CC Switch导入");
-  const toggle = element.querySelector('[role="switch"][aria-label="接管CC Switch配置导入"]');
-  await act(async () => toggle.click());
-  expect(toggle.checked).toBe(false);
+  await openImportTool("CC Switch 配置导入");
+  await click("开启接管");
+  const dialog = element.querySelector('[role="dialog"]');
+  expect(dialog.textContent).toContain("未接管");
   expect(element.textContent).toContain("未能保存 CC Switch 导入设置");
   expect(element.innerHTML).not.toContain(apiKey);
   expect(button("导入配置")).toBeUndefined();
+  await click("开启接管");
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[true], [true]]);
+  expect(dialog.textContent).not.toContain("未能保存 CC Switch 导入设置");
+  expect(dialog.textContent).toContain("已开启");
+  expect(button("导入配置")).toBeTruthy();
+});
+
+test("retrying a failed CC Switch read never grants consent", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  await render();
+  await click("Codex");
+  ipc.getCcSwitchImportEnabled.mockRejectedValue(new Error(apiKey));
+  await openImportTool("CC Switch 配置导入");
+  const dialog = element.querySelector('[role="dialog"]');
+  expect(dialog.textContent).toContain("无法读取 CC Switch 导入设置");
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(button("导入配置")).toBeUndefined();
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(false);
+  await click("重试读取");
+  expect(dialog.textContent).toContain("未接管");
+  expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+  await click("开启接管");
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[true]]);
+  expect(button("导入配置")).toBeTruthy();
+  expect(dialog.textContent).not.toContain("Windows");
+});
+
+test("a failed CC Switch revocation retains the active state until a successful retry", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(true);
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(true);
+  ipc.setCcSwitchImportEnabled.mockRejectedValueOnce(new Error(apiKey));
+  await render();
+  await click("Codex");
+  await openImportTool("CC Switch 配置导入");
+  await click("撤销接管");
+  const dialog = element.querySelector('[role="dialog"]');
+  expect(dialog.textContent).toContain("未能保存 CC Switch 导入设置");
+  expect(dialog.textContent).toContain("已接管");
+  expect(button("导入配置")).toBeTruthy();
+  expect(button("打开 Windows 设置")).toBeUndefined();
+  expect(element.innerHTML).not.toContain(apiKey);
+  await click("撤销接管");
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[false], [false]]);
+  expect(dialog.textContent).toContain("未接管");
+  expect(button("导入配置")).toBeUndefined();
+  expect(button("打开 Windows 设置")).toBeTruthy();
+  expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
 });
 
 test("sync reads the checked sources only, deduplicates routes and never reuses the current key", async () => {
@@ -414,7 +506,7 @@ test.each(["link", "file", "sync-paste"])("a user-supplied %s with a key saves o
   await render();
   await click("Codex");
   if (source === "link") {
-    await openImportTool("接管CC Switch导入");
+    await openImportTool("CC Switch 配置导入");
     const field = element.querySelector('input[aria-label="CC Switch 供应商链接"]');
     field.value = "ccswitch://v1/import?" + new URLSearchParams({ resource: "provider", ...supplied, apiKey });
     await click("导入配置");
@@ -470,6 +562,7 @@ test("a provider with a native key needs an explicit save and can be cancelled w
   expect(password()).toBeNull();
   await click("隐私模式：已关闭");
   expect(external().textContent).toContain("目标主机　已隐藏");
+  expect(external().querySelector('[aria-label="密钥名称"]')).toBeNull();
   expect(element.innerHTML).not.toContain(host);
   expect(element.innerHTML).not.toContain(keyedImport.id);
   await click("取消");
@@ -477,6 +570,20 @@ test("a provider with a native key needs an explicit save and can be cancelled w
   expect(ipc.discardConnectionImport).toHaveBeenCalledWith(keyedImport.id);
   expect(ipc.savePendingConnectionProfile).not.toHaveBeenCalled();
   expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("the optional key label only names the incoming profile and is reset with its request", async () => {
+  latest = keyedImport;
+  await render();
+  const input = () => external().querySelector('[aria-label="密钥名称"]');
+  expect(external().textContent).toContain(host + " ·");
+  input().value = "old";
+  await arrive({ ...keyedImport, id: "new-import" });
+  expect(input().value).toBe("");
+  input().value = "  Test-Server  ";
+  await click("导入配置和密钥");
+  expect(ipc.savePendingConnectionProfile.mock.calls).toEqual([["new-import", "Test-Server"]]);
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 

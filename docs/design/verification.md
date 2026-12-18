@@ -22,8 +22,11 @@ Gemini 的目标和基线均在预览阶段校验，接受单个模型名或 `mo
 
 Anthropic 返回 `stop_reason` 时，仅采用 `end_turn` 和 `stop_sequence` 的文本。截断、工具请求、拒答等未完成的文本不进入基线统计。未返回此字段的兼容网关仍按文本内容判断。
 
-- **L1** 根据各协议的实际请求与响应结构选择探针。Claude 总输入包含未缓存、写缓存和读缓存三部分。OpenAI Responses 的缓存读数取自输入明细，Gemini 使用原生用量字段。缺少可比数值时标为证据不足。[OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Claude 提示词缓存](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [Gemini 计数接口](https://aistudio.google.com/api-reference/tokens)
-- **L2** 待核验的三处标记每轮重新生成，报告仅记录各位置的命中次数和用量可比次数。支持 32K、128K 和 210K 字符档位。用户预算最多三次长请求。用量以字符数除以四为粗估，在估值的二分之一到两倍之间计为相符。
+- **L1 计量** 独立计数与短生成使用相同的非空提示。两边的输入总数都大于 0 时才比较。任一方缺失或为 0 时，报告保留已有读数，标为证据不足，不显示允许差值。独立计数失败时区分权限不足、模型不可用、接口不可用和原因不明的 404。Claude 先合计未缓存、写缓存和读缓存三部分，全部命中缓存时仍可比较。OpenAI Responses 使用明确的用户消息和 `input_text`，只有生成请求设置输出上限。OpenAI 的缓存读数取自输入明细，Gemini 使用原生用量字段。[OpenAI 计数接口](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count) · [Claude 提示词缓存](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [Gemini 计数接口](https://aistudio.google.com/api-reference/tokens)
+- **L1 工具调用与错误格式** 正常请求验证工具名、参数和随机标记。OpenAI 只声明一个严格工具并使用 `required`。响应提供完成状态时，OpenAI 响应及函数调用均须为 `completed`，Claude 的 `stop_reason` 须为 `tool_use`，Gemini 的 `finishReason` 须为 `STOP`。明确未完成的请求即使返回正确参数也标为证据不足。兼容接口省略状态时仍检查调用内容。每次工具核验共三次请求。正例之后仅将工具名改为数字，再用独立的错误输入类型检查通用错误。两个负例分别报告原生错误、网关错误、其他结构化错误、成功响应或证据不足。
+- **L1 Claude 思考块签名** 在同一工具轮次内发送固定的合成结果，不执行模型请求的任何操作。仅在捕获有效工具调用与签名、且原样回传取得完整助手回复和预期结果 398 后，才发出修改签名的对照请求。修改后回复正确结果才记为签名未被拒绝。只有明确拒绝该思考块签名或禁止修改思考块的 400 才作为拒绝证据。若错误给出消息和内容块位置，须与实际修改位置相符。鉴权错误和位置冲突均标为证据不足。最多三次，每次最多输出 1,280 Token。参考 [Claude 思考块保留规则](https://platform.claude.com/docs/en/build-with-claude/thinking)。
+- **L2** 待核验的三处标记每轮重新生成，报告仅记录各位置的命中次数和用量可比次数。支持 32K、128K 和 210K 字符档位。每档最多三次长请求。用量合理性仍按字符数除以四的二分之一到两倍判断。预算预留不参与此判定。
+- **预算与超时** [预算算法](../../crates/engines/verifier/src/evidence/plan.rs)按缓存和长文本的实际填充格式估算。OpenAI 每 62 字符预留 16 Token，每次请求另预留 4,096 Token。Claude 每 62 字符预留 26 Token，每个长文本或缓存请求另预留 512 Token。Gemini 暂沿用字符估算。系数根据本次线路样本校准，不能作为服务商费用上限。序列化请求体达到 32,000 字节时单次等待上限为 60 秒，其余为 25 秒。超时或取消后服务商仍可能扣费。
 - **L3** 对照线路使用用户指定的不同源接口。封闭题使用随机参数和单侧精确比例比较，方向为目标线路低于基线。开放文本使用同一提示词，经字符二元组表示后做 MMD 置换检验。每组至少八个有效样本，显著性水平为 0.05，两个检验使用 Bonferroni 校正。报告展示计划与有效样本数、使用的协议、配置的对照来源和统计量。结论只覆盖本次样本。
 - **套件 D** 同时验证 L0 既有行为、三协议请求结构、缓存总输入、长上下文三个位置、三态统计、预算失效、取消、重定向拦截，以及真实 Tauri 命令参数和审计记录。测试使用本机模拟服务和虚构凭据。
 
@@ -31,7 +34,7 @@ Anthropic 返回 `stop_reason` 时，仅采用 `end_turn` 和 `stop_sequence` �
 
 最近一次[模型核验修复与复验](../acceptance/model-verification-retest-2026-12-18.md)单独记录了密钥跨源、配置轮换、截断样本和请求计数等边界用例。
 
-Windows 本机套件 D 已签收。默认配置与锁定配置均通过 WebView2 整链和严格 Clippy。真实服务商与其他平台待实测。[Windows 套件 D 验收记录](../acceptance/m3b-windows-suite-d.json)
+Windows 本机套件 D 已签收。默认配置与锁定配置均通过 WebView2 整链和严格 Clippy。[Windows 套件 D 验收记录](../acceptance/m3b-windows-suite-d.json)与[LampAPI 常规线路实测](../acceptance/model-verification-lampapi-retest-2026-12-18.md)分别记录本地及真实接口证据。Claude 长文本输出调整后，[32K 字符三轮真实复验](../acceptance/model-verification-claude-32k-2026-12-19.md)共命中 9/9，用量可比 3/3。后续[协议差异排查](../acceptance/model-verification-lampapi-protocol-2026-12-19.md)使用 ChatGPT 常规和 Claude 企业。其他平台待实测。
 
 工作区回归覆盖 L0、L1–L3 和 Tauri 命令契约。Windows 桌面用例另用 WebView2 运行内嵌的生产前端，走预算、确认、切页回看、密钥清空及脱敏审计。
 
@@ -85,7 +88,7 @@ Layer 0 按协议分别构造请求、设置鉴权头、解析模型清单并校
 | 层级 | 名称与费用透明提示 | 适用协议 | 检测内容与结论边界 |
 |---|---|---|---|
 | **Layer 0** | **零费用连通性与响应结构检查**（0 Token · 1 次模型列表请求） | OpenAI / Anthropic / Gemini | 按上述分协议适配器输出三维证据；明确告知用户：模型列表和返回的 `model` 字段可被中转网关改写，不能用来证明底层模型真伪。 |
-| **Layer 1** | **协议特征与状态一致性检查**（运行前按勾选子项展示请求次数与预估 Token 成本） | Claude / OpenAI Responses / Gemini | 各子项支持独立开关：<br>① **L1-A 思考块签名回传一致性**（首轮捕获、原样回传、篡改 1 字节回传共 3 次短请求）：检查是否正确保留思考块并校验篡改。**结论边界**：同一网关自产自验仅说明回传逻辑一致，不能证明上游模型真实来源。<br>② **L1-B 提示词缓存实测**（2 次请求，前缀满足目标模型最低缓存门槛，运行前提示缓存写入成本）：核验 `cache_creation_input_tokens`、`cache_read_input_tokens` 与相关请求头透传。<br>③ **L1-C Token 计量一致性核验**（1 次免费 `count_tokens` + 复用同条件对话请求）：Claude 总输入必须按 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` 合计，固定一致的请求参数并设合理容差，避免正常命中缓存时误报。<br>④ **L1-D 原生协议与工具调用检查**（2 次短请求）：核对 `system_fingerprint`、`service_tier`、错误返回格式及严格 JSON Schema 工具调用支持。 |
+| **Layer 1** | **协议特征与状态一致性检查**（运行前按勾选子项展示请求次数与预估 Token 成本） | Claude / OpenAI Responses / Gemini | 各子项支持独立开关：<br>① **L1-A 思考块签名回传一致性**（首轮捕获、原样回传、篡改 1 字节回传共 3 次短请求）：检查是否正确保留思考块并校验篡改。**结论边界**：同一网关自产自验仅说明回传逻辑一致，不能证明上游模型真实来源。<br>② **L1-B 提示词缓存实测**（2 次请求，前缀满足目标模型最低缓存门槛，运行前提示缓存写入成本）：核验 `cache_creation_input_tokens`、`cache_read_input_tokens` 与相关请求头透传。<br>③ **L1-C Token 计量一致性核验**（1 次独立计数和 1 次同条件短生成）：Claude 总输入必须按 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` 合计，固定一致的请求参数并设合理容差，避免正常命中缓存时误报。<br>④ **L1-D 原生协议与工具调用检查**（3 次短请求）：核对 `system_fingerprint`、`service_tier`、工具调用结果、工具定义错误及通用输入错误的返回格式。 |
 | **Layer 2** | **三层长上下文海捞针测试**（2–3 次长请求 · 运行前须二次确认） | 全协议 | 支持自选 **32K / 128K / 200K+ 字符**档位，在开头、中部、尾部动态埋入随机暗号，同时交叉核对返回的总输入 Token（含缓存计入）与估算值是否匹配。 |
 | **Layer 3** | **独立基线行为与统计对照**（运行前按题量与重复次数展示总成本并二次确认） | 全协议 | 以用户自持的官方 API 或可信接口作为对照基线，结合动态参数化题库（单侧双比例检验）与多轮开放采样（MMD 置换检验，参考 *Model Equality Testing*, ICLR 2025）：<br>**仅输出三种客观统计结论**：**`检测到显著差异（DivergenceDetected）`**、**`未检出显著差异（NoSignificantDivergence）`** 或 **`证据不足（InsufficientEvidence）`**，并附带样本量、显著性水平 $\alpha$、请求参数与基线来源说明，**绝不把“未检出显著差异”说成“证明型号或全量流量一致”**。 |
 

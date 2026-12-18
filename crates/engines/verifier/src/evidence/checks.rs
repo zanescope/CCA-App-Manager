@@ -1,9 +1,9 @@
 //! Small, independent probes. Each probe sends a bounded synthetic prompt.
 use super::{
     plan::{CACHE_PREFIX_CHARS, OPEN_OUTPUT, SHORT_OUTPUT, THINKING_OUTPUT},
-    protocol::{Adapter, Operation},
+    protocol::{Adapter, Operation, Reply},
     statistics::{self, BaselineConclusion, ProbeRng},
-    ContextLength, ProbeDetails, ProbeVerdict, Series,
+    ContextLength, CountFailure, ProbeDetails, ProbeVerdict, Series, ToolNegativeResult,
 };
 use crate::{ApiProtocol, Result};
 use serde_json::{json, Value};
@@ -18,84 +18,213 @@ fn verdict(observed: bool, comparable: bool) -> ProbeVerdict {
     }
 }
 
+const THINKING_TOOL: &str = "read_fixture_offset";
+
 pub(super) async fn thinking(series: &mut Series<'_>, target: &Adapter<'_>) -> Evidence {
-    let prompt = "Solve 12 times 37 mentally. Then reply with just the number.";
-    let mut initial = target.generate(prompt, THINKING_OUTPUT);
-    initial["thinking"] = json!({"type":"enabled","budget_tokens":1024});
-    let received = series
-        .send(target, Operation::Generate, &initial, false)
+    let mut request = target.generate(
+        "Call read_fixture_offset once with no arguments. Multiply 17 by 23, add the returned offset and reply with only the integer.",
+        THINKING_OUTPUT,
+    );
+    request["thinking"] = json!({"type":"enabled","budget_tokens":1024});
+    request["tools"] = json!([{
+        "name":THINKING_TOOL, "description":"Return the synthetic offset for this calculation.",
+        "input_schema":{"type":"object","properties":{},"additionalProperties":false}
+    }]);
+    // Do not force tool use with manual thinking. An ordinary new user turn
+    // could cause the server to discard the previous thinking entirely.
+    request["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
+    let first = series
+        .send(target, Operation::Generate, &request, false)
         .await?;
-    let mut captured = false;
-    let mut original_accepted = false;
-    let mut modified_rejected = false;
-    let mut comparable = false;
-    if let Some(content) = received
+    let detail = |captured, original_accepted, modified_rejected| ProbeDetails::ThinkingSignature {
+        captured,
+        original_accepted,
+        modified_rejected,
+    };
+    let Some(index) = first
         .object()
-        .and_then(|body| body["content"].as_array())
-    {
-        let signatures: Vec<_> = content
-            .iter()
-            .enumerate()
-            .filter(|(_, block)| block["type"] == "thinking")
-            .filter_map(|(index, block)| block["signature"].as_str().map(|value| (index, value)))
-            .collect();
-        if let [(index, signature)] = signatures.as_slice() {
-            if let Some(altered) = alter_signature(signature) {
-                captured = true;
-                let mut retry = initial;
-                retry["messages"] = json!([
-                    {"role":"user","content":prompt},
-                    {"role":"assistant","content":content},
-                    {"role":"user","content":"Return that result once more."}
-                ]);
-                if serde_json::to_vec(&retry).is_ok_and(|serialized| serialized.len() <= 128 * 1024)
-                {
-                    let valid = series
-                        .send(target, Operation::Generate, &retry, false)
-                        .await?;
-                    original_accepted = valid
-                        .object()
-                        .and_then(|value| target.text(value))
-                        .is_some();
-                    retry["messages"][1]["content"][*index]["signature"] = json!(altered);
-                    let changed = series
-                        .send(target, Operation::Generate, &retry, false)
-                        .await?;
-                    modified_rejected = changed.status == 400
-                        && changed.body.as_ref().is_some_and(|value| {
-                            value["error"]["type"] == "invalid_request_error"
-                                && value["error"]["message"].as_str().is_some_and(|message| {
-                                    message.to_ascii_lowercase().contains("signature")
-                                        || message.contains("签名")
-                                })
-                        });
-                    comparable =
-                        original_accepted && (modified_rejected || changed.object().is_some());
-                }
-            }
-        }
+        .and_then(|body| prepare_tool_replay(&mut request, body, &series.secrets))
+    else {
+        return Ok((ProbeVerdict::Inconclusive, detail(false, false, false)));
+    };
+    let accepted = |body: &Value| {
+        body["role"] == "assistant"
+            && matches!(
+                body["stop_reason"].as_str(),
+                Some("end_turn" | "stop_sequence")
+            )
+            && body["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().all(|block| {
+                    matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking" | "text")
+                    )
+                })
+            })
+            && target.text(body).is_some_and(|text| text.trim() == "398")
+    };
+    let original = series
+        .send(target, Operation::Generate, &request, false)
+        .await?;
+    if !original.object().is_some_and(accepted) {
+        return Ok((ProbeVerdict::Inconclusive, detail(true, false, false)));
     }
+
+    // Only alter a previously accepted replay. The tool result, ID, transcript
+    // and thinking settings stay byte-for-byte identical between both calls.
+    let field = &mut request["messages"][1]["content"][index]["signature"];
+    let signature = field.as_str().expect("validated thinking signature");
+    let replacement = if signature.starts_with('A') { 'B' } else { 'A' };
+    *field = json!(format!("{replacement}{}", &signature[1..]));
+    let changed = series
+        .send(target, Operation::Generate, &request, false)
+        .await?;
+    let rejected = changed.status == 400
+        && changed
+            .body
+            .as_ref()
+            .is_some_and(|body| signature_error(body, index));
     Ok((
-        verdict(original_accepted && modified_rejected, comparable),
-        ProbeDetails::ThinkingSignature {
-            captured,
-            original_accepted,
-            modified_rejected,
-        },
+        verdict(rejected, rejected || changed.object().is_some_and(accepted)),
+        detail(true, true, rejected),
     ))
 }
 
-fn alter_signature(signature: &str) -> Option<String> {
-    if signature.len() < 8 || !signature.is_ascii() {
+// The only tool result is a local constant. No tool or provider-supplied code
+// runs here. Preserve the complete assistant content or decline the replay.
+fn prepare_tool_replay(request: &mut Value, body: &Value, secrets: &[&str]) -> Option<usize> {
+    if body["stop_reason"] != "tool_use" || body.get("role").is_some_and(|role| role != "assistant")
+    {
         return None;
     }
-    let mut bytes = signature.as_bytes().to_vec();
-    let first = bytes.first_mut()?;
-    if !first.is_ascii_alphanumeric() {
+    let blocks = body["content"].as_array()?;
+    let (tool, prefix) = blocks.split_last()?;
+    let id = tool["id"].as_str()?;
+    if tool["type"] != "tool_use"
+        || tool["name"] != THINKING_TOOL
+        || !tool
+            .as_object()?
+            .keys()
+            .all(|key| matches!(key.as_str(), "type" | "id" | "name" | "input" | "caller"))
+        || !tool["input"].as_object()?.is_empty()
+        || !(1..=128).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || tool
+            .get("caller")
+            .is_some_and(|caller| caller != &json!({"type":"direct"}))
+    {
         return None;
     }
-    *first = if *first == b'A' { b'B' } else { b'A' };
-    String::from_utf8(bytes).ok()
+    let mut signed = None;
+    for (index, block) in prefix.iter().enumerate() {
+        let fields = block.as_object()?.len();
+        match block["type"].as_str()? {
+            "thinking" if signed.is_none() && fields == 3 && block["thinking"].is_string() => {
+                let signature = block["signature"].as_str()?;
+                if signature.len() < 8 || !signature.bytes().all(|b| b.is_ascii_graphic()) {
+                    return None;
+                }
+                signed = Some(index);
+            }
+            "text"
+                if block["text"].is_string()
+                    && (fields == 2
+                        || (fields == 3 && block.get("citations").is_some_and(Value::is_null))) => {
+            }
+            "redacted_thinking" if fields == 2 && block["data"].is_string() => {}
+            _ => return None,
+        }
+    }
+    let index = signed?;
+    let content = serde_json::to_string(blocks).ok()?;
+    if content.len() > 128 * 1024
+        || privacy_redact::scrub_known_secrets_in_text(&content, secrets) != content
+    {
+        return None;
+    }
+    request["messages"].as_array_mut()?.extend([
+        json!({"role":"assistant","content":blocks}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"7"}]}),
+    ]);
+    (serde_json::to_vec(request).ok()?.len() <= 128 * 1024).then_some(index)
+}
+
+fn signature_error(body: &Value, index: usize) -> bool {
+    let error = &body["error"];
+    let Some(text) = error["message"].as_str() else {
+        return false;
+    };
+    // A gateway may wrap an authentication failure in an invalid_request_error.
+    let auth_error = |s: &str| {
+        let s = s.to_ascii_lowercase().replace([' ', '_', '-'], "");
+        [
+            "authentication",
+            "authorization",
+            "autherror",
+            "permission",
+            "apikey",
+            "accesstoken",
+            "credential",
+            "鉴权",
+            "认证",
+            "密钥",
+        ]
+        .iter()
+        .any(|word| s.contains(word))
+    };
+    if [Some(text), error["type"].as_str(), error["code"].as_str()]
+        .into_iter()
+        .flatten()
+        .any(auth_error)
+    {
+        return false;
+    }
+
+    // Normalize dotted and bracketed locations. Any conflicting path wins
+    // over a generic mention of thinking, including a different message.
+    let normalize = |s: &str| {
+        s.to_ascii_lowercase()
+            .replace(['`', '"', '\'', ']'], "")
+            .replace('[', ".")
+    };
+    let message = normalize(text);
+    let param = normalize(error["param"].as_str().unwrap_or(""));
+    let target = format!("messages.1.content.{index}");
+    let matches_target = |path: &str| path.strip_suffix(".signature").unwrap_or(path) == target;
+    let mut located = !param.is_empty();
+    if located && !matches_target(&param) {
+        return false;
+    }
+    for path in message
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_'))
+        .map(|word| word.trim_matches('.'))
+        .filter(|word| word.starts_with("messages."))
+    {
+        if !matches_target(path) {
+            return false;
+        }
+        located = true;
+    }
+
+    // Without a location, the rejection itself must identify thinking.
+    // An unrelated sentence about enabled thinking is not enough.
+    message.split(['.', '。', ';', '；', '\n']).any(|reason| {
+        let block = reason.contains("thinking block") || reason.contains("思考块");
+        let signature = reason.contains("invalid signature")
+            || reason.contains("signature is invalid")
+            || reason.contains("signature mismatch")
+            || reason.contains("签名无效")
+            || reason.contains("无效的签名")
+            || reason.contains("签名不匹配");
+        reason.contains("invalid thinking signature")
+            || (signature && (located || block || reason.contains("thinking signature")))
+            || (block
+                && (reason.contains("cannot be modified")
+                    || reason.contains("不可修改")
+                    || reason.contains("不能修改")))
+    })
 }
 
 pub(super) async fn cache(
@@ -138,6 +267,38 @@ pub(super) async fn cache(
     ))
 }
 
+fn count_failure(reply: &Reply) -> CountFailure {
+    let error = reply.body.as_ref().and_then(|body| body.get("error"));
+    let field = |key: &str| {
+        error
+            .and_then(|e| e.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let code = field("code");
+    match reply.status {
+        401 | 403 => CountFailure::Authorization,
+        400 | 404 | 422
+            if [code, field("type")].iter().any(|v| {
+                matches!(
+                    *v,
+                    "model_not_found" | "model_not_supported" | "unsupported_model"
+                )
+            }) =>
+        {
+            CountFailure::ModelUnavailable
+        }
+        405 | 501 => CountFailure::EndpointUnavailable,
+        404 if matches!(code, "route_not_found" | "endpoint_not_found")
+            || field("message").starts_with("Invalid URL (POST ") =>
+        {
+            CountFailure::EndpointUnavailable
+        }
+        404 => CountFailure::NotFound,
+        _ => CountFailure::Unknown,
+    }
+}
+
 pub(super) async fn token_count(series: &mut Series<'_>, target: &Adapter<'_>) -> Evidence {
     let prompt = "Read this synthetic test. Reply with only the word confirmed.";
     let count = series
@@ -153,26 +314,75 @@ pub(super) async fn token_count(series: &mut Series<'_>, target: &Adapter<'_>) -
         .send(
             target,
             Operation::Generate,
-            &target.generate(prompt, SHORT_OUTPUT / 2),
+            &target.metered_generation(prompt, SHORT_OUTPUT),
             false,
         )
         .await?
         .object()
         .and_then(|body| target.usage(body))
         .map(|usage| usage.input_tokens);
-    let tolerance = counted.map(|count| 8.max(count / 10));
-    let comparison = counted
-        .zip(observed)
-        .zip(tolerance)
-        .map(|((expected, actual), slack)| expected.abs_diff(actual) <= slack);
+    // The prompt is nonempty. Keep reported zeros for diagnosis but never
+    // compare them, even if both sides agree or fit the minimum tolerance.
+    let (result, tolerance) = match (counted, observed) {
+        (Some(expected), Some(actual)) if expected > 0 && actual > 0 => {
+            let slack = 8.max(expected / 10);
+            (
+                verdict(expected.abs_diff(actual) <= slack, true),
+                Some(slack),
+            )
+        }
+        _ => (ProbeVerdict::Inconclusive, None),
+    };
     Ok((
-        verdict(comparison == Some(true), comparison.is_some()),
+        result,
         ProbeDetails::TokenCount {
             counted,
             observed,
             tolerance,
+            count_failure: counted.is_none().then(|| count_failure(&count)),
         },
     ))
+}
+
+fn negative_result(protocol: ApiProtocol, reply: &Reply) -> ToolNegativeResult {
+    use ToolNegativeResult::*;
+    if reply.object().is_some() {
+        return Accepted;
+    }
+    let Some(body) = reply
+        .body
+        .as_ref()
+        .filter(|_| matches!(reply.status, 400 | 422))
+    else {
+        return Unknown;
+    };
+    let error = &body["error"];
+    if !error["message"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Unknown;
+    }
+    let native = match protocol {
+        ApiProtocol::OpenAi => error["type"] == "invalid_request_error",
+        ApiProtocol::Anthropic => {
+            body["type"] == "error" && error["type"] == "invalid_request_error"
+        }
+        ApiProtocol::Gemini => {
+            error["code"].as_u64() == Some(u64::from(reply.status))
+                && error["status"] == "INVALID_ARGUMENT"
+        }
+    };
+    if native {
+        Native
+    } else if matches!(
+        error["type"].as_str(),
+        Some("new_api_error" | "gateway_error")
+    ) {
+        Gateway
+    } else {
+        Other
+    }
 }
 
 pub(super) async fn tools(
@@ -181,13 +391,19 @@ pub(super) async fn tools(
     rng: &mut ProbeRng,
 ) -> Evidence {
     let marker = rng.marker();
+    let mut declaration = target.tool_body(&marker, SHORT_OUTPUT);
     let valid = series
-        .send(
-            target,
-            Operation::Generate,
-            &target.tool_body(&marker, SHORT_OUTPUT),
-            false,
-        )
+        .send(target, Operation::Generate, &declaration, false)
+        .await?;
+    // Keep the input and choice identical. Only the declared tool name has
+    // the wrong type. A separate malformed input exercises general validation.
+    let name = match target.protocol {
+        ApiProtocol::Gemini => &mut declaration["tools"][0]["functionDeclarations"][0]["name"],
+        _ => &mut declaration["tools"][0]["name"],
+    };
+    *name = json!(17);
+    let bad_tool = series
+        .send(target, Operation::Generate, &declaration, false)
         .await?;
     let mut invalid = target.generate(
         "This malformed protocol probe has a fixed request limit.",
@@ -203,35 +419,27 @@ pub(super) async fn tools(
         .send(target, Operation::Generate, &invalid, false)
         .await?;
     let valid_body = valid.object();
-    let schema_valid = valid_body.is_some_and(|body| target.tool_result(body, &marker));
-    let error_shape = matches!(malformed.status, 400 | 422)
-        && malformed.body.as_ref().is_some_and(|body| {
-            let error = &body["error"];
-            error["message"]
-                .as_str()
-                .is_some_and(|message| !message.trim().is_empty())
-                && match target.protocol {
-                    ApiProtocol::OpenAi | ApiProtocol::Anthropic => {
-                        error["type"] == "invalid_request_error"
-                    }
-                    ApiProtocol::Gemini => {
-                        error["code"].as_u64() == Some(u64::from(malformed.status))
-                            && error["status"] == "INVALID_ARGUMENT"
-                    }
-                }
-        });
+    let tool_result = valid_body.and_then(|body| target.tool_result(body, &marker));
+    let schema_valid = tool_result == Some(true);
+    let tool_error = negative_result(target.protocol, &bad_tool);
+    let request_error = negative_result(target.protocol, &malformed);
     let present = |field| {
         valid_body
             .and_then(|body| body.get(field))
             .and_then(Value::as_str)
             .is_some_and(|value| !value.is_empty())
     };
-    let comparable = valid_body.is_some() && (malformed.object().is_some() || error_shape);
+    let negatives = [tool_error, request_error];
+    let comparable = tool_result.is_some() && !negatives.contains(&ToolNegativeResult::Unknown);
     Ok((
-        verdict(schema_valid && error_shape, comparable),
+        verdict(
+            schema_valid && negatives == [ToolNegativeResult::Native; 2],
+            comparable,
+        ),
         ProbeDetails::NativeTools {
             schema_valid,
-            error_shape,
+            tool_error,
+            request_error,
             fingerprint_present: present("system_fingerprint"),
             service_tier_present: present("service_tier"),
         },
@@ -250,6 +458,30 @@ fn filler(length: usize, rng: &mut ProbeRng) -> String {
     }
     text.truncate(length);
     text
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct References {
+    first: String,
+    middle: String,
+    last: String,
+}
+
+// Allow exactly one JSON code block, never search prose for individual hits.
+// Struct decoding also rejects duplicate keys and non-string values.
+fn references(answer: &str) -> Option<References> {
+    let text = answer.trim();
+    let json = if let Some(fenced) = text.strip_prefix("```") {
+        let (language, rest) = fenced.split_once('\n')?;
+        if !language.trim().is_empty() && !language.trim().eq_ignore_ascii_case("json") {
+            return None;
+        }
+        rest.strip_suffix("```")?.trim()
+    } else {
+        text
+    };
+    serde_json::from_str(json).ok()
 }
 
 pub(super) async fn context(
@@ -272,12 +504,12 @@ pub(super) async fn context(
                 &format!("\nReference {}: {}\n", index + 1, expected[index]),
             );
         }
-        text.push_str("\nReturn only a JSON object with keys first, middle, last and the three Reference values.");
+        text.push_str("\nCopy the exact values from Reference 1, 2 and 3, respectively. Return only a single line of JSON: {\"first\":\"...\",\"middle\":\"...\",\"last\":\"...\"}. No explanation or Markdown.");
         let response = series
             .send(
                 target,
                 Operation::Generate,
-                &target.generate(&text, SHORT_OUTPUT),
+                &target.generate(&text, super::plan::context_output(target.protocol)),
                 false,
             )
             .await?;
@@ -291,16 +523,14 @@ pub(super) async fn context(
                 comparable_usage += 1;
             }
         }
-        if let Some(values) = target
-            .text(body)
-            .and_then(|answer| serde_json::from_str::<Value>(answer.trim()).ok())
-        {
-            if values.as_object().is_some_and(|object| object.len() == 3) {
-                readable += 1;
-                for (index, name) in ["first", "middle", "last"].iter().enumerate() {
-                    if values.get(*name).and_then(Value::as_str) == Some(expected[index].as_str()) {
-                        hits[index] += 1;
-                    }
+        if let Some(values) = target.text(body).as_deref().and_then(references) {
+            readable += 1;
+            for (index, value) in [values.first, values.middle, values.last]
+                .iter()
+                .enumerate()
+            {
+                if value == &expected[index] {
+                    hits[index] += 1;
                 }
             }
         }

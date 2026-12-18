@@ -26,6 +26,27 @@ pub enum ProbeVerdict {
     Inconclusive,
 }
 
+// Only closed categories cross IPC. Provider error messages may echo secrets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CountFailure {
+    Authorization,
+    ModelUnavailable,
+    EndpointUnavailable,
+    NotFound,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolNegativeResult {
+    Native,
+    Gateway,
+    Other,
+    Accepted,
+    Unknown,
+}
+
 #[derive(Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeUsage {
@@ -69,10 +90,12 @@ pub enum ProbeDetails {
         counted: Option<u32>,
         observed: Option<u32>,
         tolerance: Option<u32>,
+        count_failure: Option<CountFailure>,
     },
     NativeTools {
         schema_valid: bool,
-        error_shape: bool,
+        tool_error: ToolNegativeResult,
+        request_error: ToolNegativeResult,
         fingerprint_present: bool,
         service_tier_present: bool,
     },

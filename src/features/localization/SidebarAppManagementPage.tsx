@@ -347,7 +347,7 @@ export function SidebarAppManagementPage({
 
         {lifecycle && (
           <section className="card card-compact app-subtab-shell" aria-label="当前客户端管理面板">
-            <div className="app-subtab-bar">
+            <div className="app-subtab-bar row-between">
               <div
                 className="segmented-well app-subtabs"
                 role="tablist"
@@ -413,6 +413,9 @@ export function SidebarAppManagementPage({
                   <span>清理与卸载</span>
                 </button>
               </div>
+              {activeSubTab === "overview" && (
+                <ClaudeTrackNotice inline client={focusedClient} scan={scan} actions={actions} />
+              )}
             </div>
 
             <div className="app-subtab-body">
@@ -453,8 +456,6 @@ export function SidebarAppManagementPage({
                       </span>
                     </div>
                   </div>
-
-                  <ClaudeTrackNotice client={focusedClient} scan={scan} actions={actions} />
 
                   <ClientExtensionsBlock
                     client={focusedClient}

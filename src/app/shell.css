@@ -535,6 +535,32 @@
   gap: 12px;
 }
 
+/* Sidebar shows the panel directly. The dock keeps Advanced Tools mounted
+   between tabs, so only the active logs section should constrain the canvas. */
+.workspace-scroll:has(> .workspace-inner > .audit-panel, .advanced-logs) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  /* Keep the same stable scrollbar gutter as the other pages. Clip drops it. */
+  overflow: hidden;
+}
+
+.workspace-inner:has(> .audit-panel, .advanced-logs) {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+}
+
+.workspace-inner > :has(> .advanced-logs),
+.advanced-logs > .audit-section {
+  flex: 1;
+  min-height: 0;
+}
+
+.advanced-logs {
+  height: 100%;
+}
+
 .workspace-scroll::-webkit-scrollbar,
 .sidebar::-webkit-scrollbar {
   width: 6px;

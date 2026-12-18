@@ -1694,12 +1694,13 @@ pub fn import_provided_profile<R: tauri::Runtime>(
 #[tauri::command(async)]
 pub fn save_pending_connection_profile<R: tauri::Runtime>(
     import_id: String,
+    key_name: Option<String>,
     webview: tauri::Webview<R>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<String> {
     require_import_window(&webview)?;
-    let (client, request) = connections.take_library_import(&import_id)?;
+    let (client, request) = connections.take_library_import(&import_id, key_name.as_deref())?;
     save_imported_profile(client, request, &state, &connections)
 }
 
@@ -1714,6 +1715,7 @@ fn save_imported_profile(
         .import_provided_profile(
             client,
             request.selection(),
+            request.profile_identity().and_then(|id| id.name.as_deref()),
             &connections.flavor.endpoint_policy(),
             connections.vault.as_ref(),
         )

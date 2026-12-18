@@ -328,6 +328,7 @@ impl ConnectionIpcState {
     pub(crate) fn take_library_import(
         &self,
         id: &str,
+        key_name: Option<&str>,
     ) -> Result<(ConnectionClient, ConnectionRequest), IpcError> {
         let mut queue = self.tickets.lock();
         if !queue.pending.as_ref().is_some_and(|p| {
@@ -341,7 +342,7 @@ impl ConnectionIpcState {
         if !self.cc_switch_enabled() {
             return Err(expired());
         }
-        draft.into_library_request().ok_or_else(expired)
+        draft.into_library_request(key_name).ok_or_else(expired)
     }
 
     pub(crate) fn begin_import(
@@ -600,8 +601,13 @@ mod tests {
         let first = stage();
         assert!(state.begin_import(&first, None).is_err());
         let second = stage();
-        assert!(state.take_library_import(&first).is_err());
-        let (client, request) = state.take_library_import(&second).unwrap();
+        assert!(state.take_library_import(&first, None).is_err());
+        let (client, request) = state
+            .take_library_import(&second, Some(" Test-Server "))
+            .unwrap();
+        let identity = request.profile_identity().unwrap();
+        assert_eq!(identity.name.as_deref(), Some("gateway.test · Test-Server"));
+        assert!(identity.id.is_none());
         assert_eq!(client, ConnectionClient::Codex);
         let ConnectionSelection::Provider(profile, key) = request.selection() else {
             panic!("expected provider")
@@ -609,17 +615,17 @@ mod tests {
         assert_eq!(profile.base_url, "https://gateway.test/v1");
         assert!(key == "fixture+key");
         assert!(state.pending_import().is_none());
-        assert!(state.take_library_import(&second).is_err());
+        assert!(state.take_library_import(&second, None).is_err());
         assert!(state.tickets.lock().by_client.is_empty());
         let cancelled = stage();
         assert!(state.discard_import(&cancelled));
-        assert!(state.take_library_import(&cancelled).is_err());
+        assert!(state.take_library_import(&cancelled, None).is_err());
         let expired = stage();
         state.tickets.lock().pending.as_mut().unwrap().expires = Instant::now();
-        assert!(state.take_library_import(&expired).is_err());
+        assert!(state.take_library_import(&expired, None).is_err());
         let disabled = stage();
         state.set_cc_switch_enabled(false).unwrap();
-        assert!(state.take_library_import(&disabled).is_err());
+        assert!(state.take_library_import(&disabled, None).is_err());
         assert!(state.pending_import().is_none());
     }
 

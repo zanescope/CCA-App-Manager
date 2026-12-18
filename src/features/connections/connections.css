@@ -8,6 +8,12 @@
   gap: 12px;
 }
 
+.sidebar-connections .client-well {
+  display: grid;
+  width: 100%;
+  margin-bottom: 16px;
+}
+
 .connection-embedded-body {
   display: flex;
   flex-direction: column;
@@ -98,6 +104,53 @@
   border-top: 1px solid var(--border-hairline);
 }
 
+.cc-switch-summary,
+.cc-switch-guide,
+.cc-switch-manual {
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.cc-switch-guide {
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.cc-switch-guide ol {
+  margin: 0;
+  padding-inline-start: 1.4em;
+  line-height: 1.65;
+}
+
+.cc-switch-guide code {
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.cc-switch-manual {
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 14px;
+}
+
+.cc-switch-paste {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cc-switch-paste .input {
+  flex: 1 1 210px;
+  min-width: 0;
+}
+
+.cc-switch-paste .btn {
+  margin-left: auto;
+}
+
 .connection-mode-row {
   display: flex;
   align-items: center;
@@ -116,6 +169,7 @@
   display: flex;
   align-items: center;
   min-width: 0;
+  min-height: 24px;
   gap: 4px 10px;
   font-size: 12.5px;
 }
@@ -124,8 +178,10 @@
   flex: none;
 }
 
-.connection-balance {
-  display: inline-flex;
+.connection-balance-slot {
+  display: inline-grid;
+  grid-template-columns: minmax(0, 9em) repeat(2, 24px);
+  grid-template-rows: 24px;
   align-items: center;
   flex: 0 0 auto;
   max-width: 100%;
@@ -134,7 +190,6 @@
 }
 
 .connection-balance-value {
-  width: 9em;
   text-align: right;
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
@@ -143,7 +198,6 @@
 .connection-balance button {
   display: inline-grid;
   place-items: center;
-  flex: 0 0 24px;
   height: 24px;
   padding: 0;
   border: none;
@@ -177,13 +231,15 @@
   }
 }
 
-.connection-balance-muted {
-  margin-left: auto;
+.connection-balance-muted .connection-balance-value,
+.connection-balance-owner {
   color: var(--text-secondary);
 }
 
-.connection-balance-owner {
-  color: var(--text-secondary);
+.connection-balance-muted > [aria-hidden] {
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
 }
 
 .connection-balance-value,
@@ -196,8 +252,14 @@
 }
 
 @container workspace (max-width: 440px) {
-  .connection-profile-heading {
-    flex-wrap: wrap;
+  .connection-profile-heading:has(label) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .connection-profile-heading:has(label) .connection-balance-slot {
+    grid-column: 1 / -1;
+    justify-self: end;
   }
 }
 

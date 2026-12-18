@@ -1066,6 +1066,10 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     os: "windows",
     arch: "x86_64",
     codexMsixPackageVersion: "26.1201.4107.0",
+    claudeInstallOptions: [
+      { track: "official", label: "官网安装版", installKind: "official-installer", active: true },
+      { track: "store", label: "微软商店版", installKind: "portable", active: false },
+    ],
     codex: {
       detected: true,
       installKind: "msix-store",
@@ -1174,10 +1178,15 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     const switcherList = container.querySelector('[aria-label="选择客户端工作区"]');
     expect(switcherList).toBeTruthy();
     expect(container.querySelector('[data-client-switch="claude"]').getAttribute("aria-selected")).toBe("true");
+    const tracks = container.querySelector('.app-subtab-bar [aria-label="选择 Claude 版本"]');
+    expect([...tracks.querySelectorAll("button")].map(button => button.textContent)).toEqual(["官网安装版", "微软商店版"]);
+    expect(tracks.querySelector('[aria-pressed="true"]').textContent).toBe("官网安装版");
+    expect(container.querySelector(".claude-track-floating-anchor")).toBeNull();
     await act(async () => {
       switcherList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     });
     expect(container.querySelector('[data-client-switch="codex"]').getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector('[aria-label="选择 Claude 版本"]')).toBeNull();
     const heroTitleRow = container.querySelector(".client-hero-title-row");
     expect(heroTitleRow).toBeTruthy();
     expect(heroTitleRow.textContent).toContain("v26.1201.4107.0");
@@ -1243,17 +1252,28 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     const auditHeading = [...container.querySelectorAll("h2, h3")].find((el) => el.textContent.includes("操作审计日志"));
     expect(auditHeading).toBeTruthy();
 
-    // Both layouts use the same setup page, including the client shortcuts and step menus.
+    // The sidebar has its own connection panel. Install and localization belong to app management.
     const connectNav = [...container.querySelectorAll(".sidebar-tab")].find((b) => b.textContent.includes("接口配置"));
     await act(async () => connectNav.click());
-    expect(container.querySelector(".client-action-group").textContent).toContain("打开应用");
-    expect(container.querySelector(".step-stack").textContent).toContain("配置接口");
+    expect(container.querySelector(".sidebar-connections .connection-layout")).toBeTruthy();
+    expect(container.querySelector(".client-action-group, .step-stack, .step-index, .claude-track-floating-anchor")).toBeNull();
+    expect(container.querySelector(".sidebar-topbar").textContent).not.toContain("安装客户端");
     expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("接口配置与切换");
     expect(container.querySelector('[role="tablist"][aria-label="选择客户端"]')).toBeTruthy();
     expect(container.querySelector("#connection-client")).toBeNull();
     expect(container.querySelector("select")).toBeNull();
     expect(container.querySelector(".sidebar .brand-footer")).toBeNull();
     expect(container.querySelector(".sidebar-meta")?.textContent?.trim()).toBe("● 无数据上报");
+
+    const clientTab = id => container.querySelector(`.sidebar-connections [data-client-switch="${id}"]`);
+    await act(async () => clientTab("claude").click());
+    await act(async () => {
+      clientTab("claude").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(clientTab("codex").getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(clientTab("codex"));
+    expect(container.querySelector('[aria-label="选择 Claude 客户端"]')).toBeNull();
+    expect(container.querySelector(".step-stack, .claude-track-floating-anchor")).toBeNull();
 
     // 模型核验 keeps state alive across sidebar tab switches and shortcuts ignore focused inputs
     const verifyNav = [...container.querySelectorAll(".sidebar-tab")].find((b) => b.textContent.includes("模型核验"));

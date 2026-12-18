@@ -19,7 +19,10 @@ impl ConnectionIpcState {
 
     pub(crate) fn open_cc_switch_defaults(&self) -> Result<(), IpcError> {
         if !self.cc_switch_enabled() {
-            return Err(WorkbenchError::precondition("请先开启 CC Switch 配置导入。").into());
+            return open_defaults_after_opt_out(
+                self.cc_switch_is_default(),
+                workbench::claude_protocol::open_windows_default_apps_settings,
+            );
         }
         #[cfg(windows)]
         return windows::choose_default(&self.flavor)
@@ -76,6 +79,19 @@ impl ConnectionIpcState {
     }
 }
 
+// Turning off import leaves the Windows association intact. Let the user
+// change it without registering this edition again or enabling import.
+fn open_defaults_after_opt_out(
+    is_default: Option<bool>,
+    open_settings: impl FnOnce() -> Result<(), WorkbenchError>,
+) -> Result<(), IpcError> {
+    if is_default != Some(true) {
+        return Err(WorkbenchError::precondition("请先开启 CC Switch 配置导入。").into());
+    }
+    open_settings()
+        .map_err(|_| WorkbenchError::precondition("无法打开 Windows 默认应用设置。").into())
+}
+
 fn read_preference(path: &Path) -> io::Result<bool> {
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.is_file() || meta.len() != 4 || workbench::is_symlink_or_reparse(path)? {
@@ -99,4 +115,32 @@ fn save_preference(path: &Path, enabled: bool) -> io::Result<()> {
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opt_out_opens_settings_only_for_the_current_default() {
+        for status in [Some(false), None] {
+            assert!(open_defaults_after_opt_out(status, || panic!("unexpected launch")).is_err());
+        }
+        let mut opened = false;
+        open_defaults_after_opt_out(Some(true), || {
+            opened = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(opened);
+    }
+
+    #[test]
+    fn opt_out_hides_native_settings_errors() {
+        let error = open_defaults_after_opt_out(Some(true), || {
+            Err(WorkbenchError::unknown("native launch details"))
+        })
+        .unwrap_err();
+        assert_eq!(error.message, "无法打开 Windows 默认应用设置。");
+    }
 }

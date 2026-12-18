@@ -184,6 +184,8 @@ export type ConnectionStatus = { slot: ConnectionSlot | null, hasSavedProvider: 
 
 export type ContextLength = "standard" | "long" | "extended";
 
+export type CountFailure = "authorization" | "modelUnavailable" | "endpointUnavailable" | "notFound" | "unknown";
+
 export type DeepCleanCategory = "l1-app-body" | "l2-tool-state" | "l3-caches-and-vm" | "l3-session-and-traces" | "l4-user-data";
 
 export type DeepCleanExecutionReport = { app: TargetApp, mode: DeepCleanMode, txId: string, removedItems: Array<string>, launchedUninstallers: Array<string>, failedItems: Array<DeepCleanFailure>, preservedL4Count: number, freedBytes: number, backupDir: string | null, };
@@ -288,7 +290,7 @@ export type PortalPresentations = { codex: PortalPresentation | null, claude: Po
 
 export type ProbeCheck = "thinkingSignature" | "promptCache" | "tokenCount" | "nativeTools" | "longContext" | "baseline";
 
-export type ProbeDetails = { "kind": "thinkingSignature", captured: boolean, originalAccepted: boolean, modifiedRejected: boolean, } | { "kind": "promptCache", first: number | null, second: number | null, firstTotal: number | null, secondTotal: number | null, cacheWrite: number | null, } | { "kind": "tokenCount", counted: number | null, observed: number | null, tolerance: number | null, } | { "kind": "nativeTools", schemaValid: boolean, errorShape: boolean, fingerprintPresent: boolean, serviceTierPresent: boolean, } | { "kind": "longContext", charsPerRequest: number, recovered: [number, number, number], comparableUsage: number, } | { "kind": "baseline" } & BaselineStatistics;
+export type ProbeDetails = { "kind": "thinkingSignature", captured: boolean, originalAccepted: boolean, modifiedRejected: boolean, } | { "kind": "promptCache", first: number | null, second: number | null, firstTotal: number | null, secondTotal: number | null, cacheWrite: number | null, } | { "kind": "tokenCount", counted: number | null, observed: number | null, tolerance: number | null, countFailure: CountFailure | null, } | { "kind": "nativeTools", schemaValid: boolean, toolError: ToolNegativeResult, requestError: ToolNegativeResult, fingerprintPresent: boolean, serviceTierPresent: boolean, } | { "kind": "longContext", charsPerRequest: number, recovered: [number, number, number], comparableUsage: number, } | { "kind": "baseline" } & BaselineStatistics;
 
 export type ProbeEstimate = { check: ProbeCheck, maxRequests: number, estimatedInputTokens: number, maxOutputTokens: number, };
 
@@ -321,6 +323,8 @@ export type SupportLink = { id: string, label: string, url: string, };
 export type SwitchPreview = { from: ConnectionSlot, to: ConnectionSlot, files: Array<[string, FileChange]>, fields: Array<FieldChange>, providerHost: string | null, synchronizeHistory: boolean, confirmation: string, };
 
 export type TargetApp = "codex" | "claude" | "antigravity";
+
+export type ToolNegativeResult = "native" | "gateway" | "other" | "accepted" | "unknown";
 
 export type TxFileEntry = { role: string, targetPath: string, existedBefore: boolean, unixMode?: number, expectedBeforeSha256: string | null,
 /**
@@ -469,7 +473,7 @@ export interface IpcCommands {
   reveal_downloaded_artifact: { args: { fileName: string; expectedSha256: string }; result: null };
   run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string; profileClient?: ConnectionClient | null; profileId?: string | null; profileRevision?: string | null }; result: VerificationEvidence };
   save_connection_provider: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionStatus };
-  save_pending_connection_profile: { args: { importId: string }; result: string };
+  save_pending_connection_profile: { args: { importId: string; keyName?: string | null }; result: string };
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_cc_switch_import_enabled: { args: { enabled: boolean }; result: null };
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };

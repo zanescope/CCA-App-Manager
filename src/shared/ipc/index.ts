@@ -160,8 +160,8 @@ export function importProvidedProfile(client: ConnectionClient, provider: CcSwit
   return invokeCommand("import_provided_profile", { client, provider, apiKey });
 }
 
-export function savePendingConnectionProfile(importId: string) {
-  return invokeCommand("save_pending_connection_profile", { importId });
+export function savePendingConnectionProfile(importId: string, keyName?: string) {
+  return invokeCommand("save_pending_connection_profile", { importId, ...(keyName && { keyName }) });
 }
 
 export async function setCcSwitchImportEnabled(enabled: boolean): Promise<void> {

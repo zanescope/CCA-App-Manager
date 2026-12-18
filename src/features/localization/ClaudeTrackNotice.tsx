@@ -6,6 +6,7 @@ import type { LocalizationController } from "./useLocalization";
 
 interface ClaudeTrackNoticeProps {
   client?: ClientKey;
+  inline?: boolean;
   scan: AllAppsScanReport | null;
   actions: Pick<LocalizationController, "handleConfigureClaudeProtocol"> &
     Partial<Pick<LocalizationController, "handleSyncClientProtocol">>;
@@ -25,6 +26,7 @@ function toChannelTrack(raw: string | undefined, installKind: string): ClaudeIns
 
 export function ClaudeTrackNotice({
   client = "claude",
+  inline = false,
   scan,
   actions,
 }: ClaudeTrackNoticeProps) {
@@ -101,83 +103,86 @@ export function ClaudeTrackNotice({
     ? `当前系统 ${protoMeta.scheme}:// 仍指向便携副本/桌面版，点击打开「默认应用」切回微软商店版`
     : `首次需在系统「默认应用」确认一次 ${protoMeta.scheme}:// 回调，确认后切换版本或更新便携副本都会自动跟随，无需卸载微软商店版`;
 
+  const notice = (
+    <aside
+      className={inline ? "claude-track-inline" : "claude-track-floating"}
+      aria-label={
+        client === "claude" ? "Claude 版本选择与登录回调设置" : `${protoMeta.scheme} 协议回调设置`
+      }
+      role="region"
+    >
+      {hasMultipleChannels && (
+        <div
+          className="segmented-well claude-track-pills"
+          role="group"
+          aria-label="选择 Claude 版本"
+          title="检测到多个 Claude 版本，不会删除任一版本或历史记录，切换时自动同步桌面快捷方式与登录回调"
+        >
+          {options.map((opt) => {
+            const track = toChannelTrack(opt.track, opt.installKind);
+            const versionText = opt.appVersion ? ` v${opt.appVersion}` : "";
+            const backingHint = opt.installKind === "portable" ? "（便携副本承载）" : "";
+            const pillTitle = `${opt.label}${backingHint}${versionText} · ${opt.installRoot}`;
+            return (
+              <BusyButton
+                key={opt.track}
+                busyKey="claude:TrackProtocol"
+                className={`seg-tab claude-track-pill${opt.active ? " active" : ""}`}
+                aria-pressed={opt.active}
+                disabled={opt.active}
+                title={pillTitle}
+                onAction={() => {
+                  setDismissedByClient((prev) => ({ ...prev, claude: false }));
+                  return actions.handleConfigureClaudeProtocol(track, false);
+                }}
+              >
+                {opt.label}
+                {showVersionOnPills ? versionText : ""}
+              </BusyButton>
+            );
+          })}
+        </div>
+      )}
+
+      {!inline && hasMultipleChannels && showProtocolAction && (
+        <span className="claude-track-sep" aria-hidden="true" />
+      )}
+
+      {showProtocolAction && (
+        <div className="claude-track-actions">
+          <BusyButton
+            busyKey={`${client}:TrackProtocol`}
+            className="claude-track-proto-btn"
+            title={protocolTooltip}
+            onAction={runProtocolConfirm}
+          >
+            <span className="claude-track-dot" aria-hidden="true" />
+            <span>
+              {hasStoreRevertNotice
+                ? `切回 ${protoMeta.scheme}:// 原版回调`
+                : `确认 ${protoMeta.scheme}:// 回调`}
+            </span>
+          </BusyButton>
+          <button
+            type="button"
+            className="claude-track-dismiss"
+            aria-label="暂时收起回调提示"
+            title="暂时收起"
+            onClick={() =>
+              setDismissedByClient((prev) => ({ ...prev, [client]: true }))
+            }
+          >
+            ×
+          </button>
+        </div>
+      )}
+    </aside>
+  );
+
+  if (inline) return notice;
   return (
     <div className="claude-track-floating-anchor">
-      <div className="claude-track-floating-track">
-        <aside
-          className="claude-track-floating"
-          aria-label={
-            client === "claude" ? "Claude 版本选择与登录回调设置" : `${protoMeta.scheme} 协议回调设置`
-          }
-          role="region"
-        >
-          {hasMultipleChannels && (
-            <div
-              className="segmented-well claude-track-pills"
-              role="group"
-              aria-label="选择 Claude 版本"
-              title="检测到多个 Claude 版本，不会删除任一版本或历史记录，切换时自动同步桌面快捷方式与登录回调"
-            >
-              {options.map((opt) => {
-                const track = toChannelTrack(opt.track, opt.installKind);
-                const versionText = opt.appVersion ? ` v${opt.appVersion}` : "";
-                const backingHint = opt.installKind === "portable" ? "（便携副本承载）" : "";
-                const pillTitle = `${opt.label}${backingHint}${versionText} · ${opt.installRoot}`;
-                return (
-                  <BusyButton
-                    key={opt.track}
-                    busyKey="claude:TrackProtocol"
-                    className={`seg-tab claude-track-pill${opt.active ? " active" : ""}`}
-                    aria-pressed={opt.active}
-                    disabled={opt.active}
-                    title={pillTitle}
-                    onAction={() => {
-                      setDismissedByClient((prev) => ({ ...prev, claude: false }));
-                      return actions.handleConfigureClaudeProtocol(track, false);
-                    }}
-                  >
-                    {opt.label}
-                    {showVersionOnPills ? versionText : ""}
-                  </BusyButton>
-                );
-              })}
-            </div>
-          )}
-
-          {hasMultipleChannels && showProtocolAction && (
-            <span className="claude-track-sep" aria-hidden="true" />
-          )}
-
-          {showProtocolAction && (
-            <div className="claude-track-actions">
-              <BusyButton
-                busyKey={`${client}:TrackProtocol`}
-                className="claude-track-proto-btn"
-                title={protocolTooltip}
-                onAction={runProtocolConfirm}
-              >
-                <span className="claude-track-dot" aria-hidden="true" />
-                <span>
-                  {hasStoreRevertNotice
-                    ? `切回 ${protoMeta.scheme}:// 原版回调`
-                    : `确认 ${protoMeta.scheme}:// 回调`}
-                </span>
-              </BusyButton>
-              <button
-                type="button"
-                className="claude-track-dismiss"
-                aria-label="暂时收起回调提示"
-                title="暂时收起"
-                onClick={() =>
-                  setDismissedByClient((prev) => ({ ...prev, [client]: true }))
-                }
-              >
-                ×
-              </button>
-            </div>
-          )}
-        </aside>
-      </div>
+      <div className="claude-track-floating-track">{notice}</div>
     </div>
   );
 }

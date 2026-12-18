@@ -229,6 +229,12 @@ fn main() {
         }
         tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(win_attrs))
             .expect("failed to build Windows resources");
+        // Tauri links its MSVC resources only into bin targets. WebView tests
+        // load the icon from their own executable, so reuse the same resource
+        // for integration tests without linking it twice into the manager.
+        let resource =
+            std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("resource.lib");
+        println!("cargo:rustc-link-arg-tests={}", resource.display());
     } else {
         tauri_build::build();
     }

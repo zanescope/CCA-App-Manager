@@ -1,6 +1,8 @@
 //! Production verification UI in WebView2 or an opt-in WKWebView process.
 #![cfg(any(windows, all(target_os = "macos", feature = "macos-webview-test")))]
 
+#[path = "support/verification_desktop.rs"]
+mod desktop;
 #[path = "support/deep_verify_loopback.rs"]
 mod loopback;
 
@@ -118,7 +120,7 @@ fn verify(window: &WebviewWindow, endpoint: &str, count: &AtomicUsize) {
         window,
         r#"(() => {
         const row = document.querySelector('[aria-label="深度核验请求预算"] li')?.textContent;
-        return row?.includes('预估输入 512 Token') && row.includes('输出上限 128 Token');
+        return row?.includes('预估输入 8,704 Token') && row.includes('输出上限 128 Token');
     })()"#,
     );
     assert_eq!(count.load(Ordering::Acquire), 0);
@@ -157,6 +159,21 @@ fn verify(window: &WebviewWindow, endpoint: &str, count: &AtomicUsize) {
 
 #[cfg(windows)]
 #[test]
+fn windows_test_host_loads_the_application_icon() {
+    for size in [16, 32, 48, 64] {
+        let image = tauri::image::Image::from_icon_resource(
+            tauri::utils::platform::WINDOWS_APP_ICON_RESOURCE_ID,
+            size,
+            size,
+        )
+        .expect("Windows must load the bundled icon from this test executable");
+        assert_eq!((image.width(), image.height()), (size, size));
+        assert!(image.rgba().chunks_exact(4).any(|pixel| pixel[3] != 0));
+    }
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "requires built frontend and Windows WebView2; run with tauri/custom-protocol"]
 fn windows_verification_uses_native_budget_confirmation_and_report() {
     run_verification();
@@ -181,6 +198,11 @@ pub fn run_verification() {
     #[cfg(windows)]
     let profile = base.join("webview2");
     let mut context = tauri::generate_context!();
+    #[cfg(windows)]
+    assert!(
+        context.default_window_icon().is_some(),
+        "the WebView must have the same default icon as the manager"
+    );
     context.config_mut().identifier = format!("org.cca.test.verification.p{}", std::process::id());
     context.config_mut().app.windows.clear();
     let (result_tx, result_rx) = mpsc::channel();
@@ -206,9 +228,12 @@ pub fn run_verification() {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     verify(&window, &endpoint, &count);
                     server.join().unwrap();
+                    let runs = desktop::verify(&window);
                     let record = fs::read_to_string(audit).unwrap();
-                    assert!(record.contains("verify-evidence"));
+                    assert_eq!(record.matches("verify-evidence").count(), 1 + runs);
                     assert!(!record.contains(loopback::KEY));
+                    assert!(!record.contains(desktop::CONTROL_KEY));
+                    assert!(!record.contains("fixture-private"));
                 }));
                 let _ = result_tx.send(result);
                 #[cfg(windows)]

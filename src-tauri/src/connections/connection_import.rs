@@ -94,6 +94,9 @@ pub(super) struct ImportDraft {
     profile: Option<ProviderProfile>,
     // Never serialized, put in a preview ticket or used for network verification.
     library_key: Option<ImportApiKey>,
+    // A provider's "name" is not the user's key label. Keep the latter native
+    // and use it solely for display when a new library entry is confirmed.
+    key_name: Option<String>,
     from_portal: bool,
 }
 
@@ -122,6 +125,7 @@ impl ImportDraft {
             },
             profile,
             library_key: None,
+            key_name: None,
             from_portal,
             from_cc_switch: false,
         }
@@ -144,6 +148,7 @@ impl ImportDraft {
         let mut seen = std::collections::BTreeSet::new();
         let mut fields = serde_json::Map::new();
         let mut supplied_key = None;
+        let mut key_name = None;
         for part in query.split('&') {
             let (key, value) = part.split_once('=')?;
             if key.is_empty()
@@ -158,6 +163,10 @@ impl ImportDraft {
             // profile IDs and auto-enable flags are never instructions to this app.
             if external && selected_handler && key == "apiKey" {
                 supplied_key = Some(value);
+                continue;
+            }
+            if external && selected_handler && key == "keyName" {
+                key_name = decode_field(value);
                 continue;
             }
             if external
@@ -223,6 +232,7 @@ impl ImportDraft {
                 return None;
             }
             draft.library_key = Some(key);
+            draft.key_name = key_name;
             draft.public.has_api_key = Some(true);
         }
         Some(draft)
@@ -249,9 +259,21 @@ impl ImportDraft {
             && allow_discovered_profile(profile, client, flavor)
     }
 
-    pub(super) fn into_library_request(mut self) -> Option<(ConnectionClient, ConnectionRequest)> {
+    pub(super) fn into_library_request(
+        mut self,
+        entered_name: Option<&str>,
+    ) -> Option<(ConnectionClient, ConnectionRequest)> {
         let key = self.library_key.take()?;
-        Some((self.public.client?, self.selection(Some(key)).ok()?))
+        let label = entered_name
+            .filter(|s| !s.trim().is_empty())
+            .or(self.key_name.as_deref());
+        let name =
+            label.and_then(|s| import_profile_name(&self.profile.as_ref()?.base_url, s, &key.0));
+        let mut request = self.selection(Some(key)).ok()?;
+        if let OwnedSelection::Provider(_, _, identity) = &mut request.0 {
+            identity.name = name;
+        }
+        Some((self.public.client?, request))
     }
 
     pub(super) fn from_cc_switch(provider: CcSwitchProvider, flavor: &BuildFlavor) -> Option<Self> {
@@ -302,6 +324,7 @@ impl ImportDraft {
             }),
             from_portal: false,
             library_key: None,
+            key_name: None,
             from_cc_switch: true,
         })
     }
@@ -332,6 +355,23 @@ impl ImportDraft {
         };
         Ok(ConnectionRequest(selection))
     }
+}
+
+fn import_profile_name(endpoint: &str, label: &str, secret: &str) -> Option<String> {
+    let url = url::Url::parse(endpoint).ok()?;
+    let host = url.host_str()?;
+    let label = label.trim();
+    if label.is_empty()
+        || label.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+        || label.contains("://")
+        || label.contains("sk-")
+        || label.contains("Bearer ")
+        || resembles_credential(label)
+    {
+        return None;
+    }
+    let name = format!("{host} · {label}");
+    (name.chars().count() <= 120 && !name.contains(secret)).then_some(name)
 }
 
 type ParsedImport = (
@@ -641,7 +681,7 @@ mod tests {
         assert!(draft
             .selection(Some(ImportApiKey(Zeroizing::new("other".into()))))
             .is_err());
-        let (client, request) = draft.into_library_request().unwrap();
+        let (client, request) = draft.into_library_request(None).unwrap();
         assert_eq!(client, ConnectionClient::ClaudeCode);
         let workbench::ConnectionSelection::Provider(profile, key) = request.selection() else {
             panic!("expected a library provider")
@@ -651,6 +691,43 @@ mod tests {
         assert_eq!(profile.opus_model.as_deref(), Some("o"));
         assert_eq!(profile.haiku_model.as_deref(), Some("h"));
         assert!(key == "demo+%=&%2B");
+    }
+
+    #[test]
+    fn key_label_is_private_and_only_names_a_confirmed_new_entry() {
+        let mut flavor = flavor();
+        flavor.allow_custom_endpoints = true;
+        let link = LINK.replace("cca://", "ccswitch://");
+        let name = |suffix: &str, typed: Option<&str>| {
+            let raw = format!("{link}&name=Vendor&model=m&apiKey=fixture-secret{suffix}");
+            let draft = ImportDraft::from_cc_switch_link(&raw, &flavor, true).unwrap();
+            let public = serde_json::to_string(&draft.public).unwrap();
+            assert!(!public.contains("Vendor") && !public.contains("Server"));
+            let (_, request) = draft.into_library_request(typed).unwrap();
+            let identity = request.profile_identity().unwrap();
+            assert!(identity.id.is_none());
+            identity.name.clone()
+        };
+        assert_eq!(name("", None), None);
+        assert_eq!(
+            name("&keyName=Test-Server", None).as_deref(),
+            Some("gateway.test · Test-Server")
+        );
+        assert_eq!(
+            name("&keyName=Test-Server", Some("设备 A")).as_deref(),
+            Some("gateway.test · 设备 A")
+        );
+        for invalid in [
+            "%0A",
+            "bad%FF",
+            "sk-test-fixture",
+            "a%0Ab",
+            "a%E2%80%AEb",
+            "fixture-secret",
+        ] {
+            assert_eq!(name(&format!("&keyName={invalid}"), None), None);
+        }
+        assert_eq!(name("", Some(&"x".repeat(121))), None);
     }
 
     #[test]
@@ -713,7 +790,7 @@ mod tests {
         let public =
             ImportDraft::from_cc_switch_link(&format!("{link}&model=m"), &flavor, true).unwrap();
         assert!(public.public.has_api_key.is_none());
-        assert!(public.into_library_request().is_none());
+        assert!(public.into_library_request(None).is_none());
     }
 
     #[test]

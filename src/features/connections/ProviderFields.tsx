@@ -248,7 +248,7 @@ export function ProviderFields({
         {showRouteForm ? (
           <>
             {privacyMode && (
-              <p className="inline-tip m-0">
+              <p className="sr-only" role="status">
                 {baseUrlLocked
                   ? "隐私模式已隐藏模型配置与接口地址。"
                   : "关闭隐私遮罩后可编辑自定义地址与模型。"}

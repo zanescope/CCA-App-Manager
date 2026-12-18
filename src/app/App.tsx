@@ -4,6 +4,7 @@ import { clientPortalForBuild, isCustomBuild } from "../shared/buildFlavor";
 import { WorkbenchFooter } from "./WorkbenchFooter";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { CcSwitchImportWarning } from "../features/connections/CcSwitchImportWarning";
+import { SidebarConnectionsView } from "../features/connections/SidebarConnectionsView";
 import { availablePortalClients, ClientPortalPage } from "../features/connections/ClientPortalPage";
 import { OperationProgressBar } from "./OperationProgressBar";
 import { AdvancedToolsPage, type AdvancedSectionKey } from "../features/advanced/AdvancedToolsPage";
@@ -149,7 +150,7 @@ function accentStyle(accent?: string | null): CSSProperties | undefined {
 
 const SIDEBAR_PAGE_HEADINGS: Record<SidebarTabKey, [string, string]> = {
   localize: ["应用管理", "统一管理 Claude、Codex 与 Antigravity 的安装更新、汉化增强、版本备份与残留清理"],
-  connect: ["接口配置与切换", "安装客户端、汉化并管理网关配置，随时还原原有连接设置"],
+  connect: ["接口配置与切换", "管理各客户端的接口、模型和密钥，切换或还原连接配置"],
   verify: [
     "模型与协议核验",
     "快速检查接口连通性与可用模型，按需验证协议真实性、Token 计量与长上下文（绝不保存 API Key）",
@@ -453,26 +454,21 @@ function Workbench() {
   const badgeText = branding?.badgeText ?? "";
   const appSubtitle = branding?.subtitle ?? "";
   const monogram = appName.slice(0, 2).toUpperCase();
-  const setupPage = (
-    <LocalizationPage
-      scan={lifecycle.scan}
-      privacyMode={privacyMode}
-      actions={localization}
-      lifecycle={lifecycle}
-      selectedClient={selectedClient}
-      onSelectClient={handleSelectClient}
-      focusCodex={focusCodexSetup}
-      onFocusCodexHandled={handleFocusCodexHandled}
-      pendingImport={connectionImport.pending}
-      onBeginImportConfirm={connectionImport.beginConfirm}
-      onDismissImport={connectionImport.dismiss}
-      onAuditUpdated={() => {
-        void audit.refreshAuditLogs?.();
-      }}
-      onConnectionNotice={connectionNotify}
-      renderDialogs={false}
-    />
-  );
+  const clientPageProps = {
+    scan: lifecycle.scan,
+    privacyMode,
+    actions: localization,
+    lifecycle,
+    selectedClient,
+    onSelectClient: handleSelectClient,
+    focusCodex: focusCodexSetup,
+    onFocusCodexHandled: handleFocusCodexHandled,
+    pendingImport: connectionImport.pending,
+    onBeginImportConfirm: connectionImport.beginConfirm,
+    onDismissImport: connectionImport.dismiss,
+    onAuditUpdated: () => { void audit.refreshAuditLogs?.(); },
+    onConnectionNotice: connectionNotify,
+  };
 
   const [sidebarPageTitle, sidebarPageSubtitle] =
     sidebarTab === "portal" && portal?.displayName
@@ -618,7 +614,7 @@ function Workbench() {
                   />
                 )}
 
-                {sidebarTab === "connect" && setupPage}
+                {sidebarTab === "connect" && <SidebarConnectionsView {...clientPageProps} />}
 
                 {sidebarTab === "portal" && portal && portalClients.length > 0 && (
                   <ClientPortalPage
@@ -701,7 +697,7 @@ function Workbench() {
             <div className="workspace-inner">
               {statusBanners}
 
-              {tab === "start" && setupPage}
+              {tab === "start" && <LocalizationPage {...clientPageProps} renderDialogs={false} />}
 
               {tab === "clean" && (
                 <DeepCleanSection privacyMode={privacyMode} lifecycle={lifecycle} />

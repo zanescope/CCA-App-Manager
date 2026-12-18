@@ -10,7 +10,7 @@ import { ConnectionDialog } from "./ConnectionDialog";
 import { parseProvidedProfiles, providedClient, providedClientName } from "./providedProfiles";
 import type { Client } from "./ProviderFields";
 
-const title = "接管CC Switch配置导入";
+type ImportPreference = "loading" | "unavailable" | "off" | "on" | "revoked";
 
 export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
   client: Client;
@@ -20,11 +20,12 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
 }) {
   const hintId = useId();
   const appName = useCcSwitchAppName();
-  const [enabled, setEnabled] = useState<boolean | null>(null);
-  const [isDefault, setIsDefault] = useState<boolean | null>(null);
-  const [settingsError, setSettingsError] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const { pending, run } = useBusyAction("connections:ccSwitchImport");
+  const [preference, setPreference] = useState<ImportPreference>("loading");
+  const enabled = preference === "on";
+  const ready = preference !== "loading" && preference !== "unavailable";
+  const [isDefault, setIsDefault] = useState<boolean | null | "checking" | "unknown">("checking");
+  const [error, setError] = useState<string | null>(null);
   const link = useRef<HTMLInputElement | null>(null);
 
   // A pasted URL can contain a key. Keep it out of React state and clear it on detach.
@@ -33,20 +34,21 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
     link.current = field;
   }, []);
 
+  // A previous dialog may still be saving. Read once it finishes, never on menu open.
   useEffect(() => {
-    if (enabled !== null || pending || error) return;
-    let active = true;
-    async function readSetting() {
+    if (preference !== "loading" || pending) return;
+    let current = true;
+    queueMicrotask(async () => {
+      if (!current) return;
       try {
-        const saved = await getCcSwitchImportEnabled();
-        if (active) setEnabled(saved === true);
+        const value = await getCcSwitchImportEnabled();
+        if (current) setPreference(value ? "on" : "off");
       } catch {
-        if (active) setError("无法读取 CC Switch 导入设置。");
+        if (current) setPreference("unavailable");
       }
-    }
-    void readSetting();
-    return () => { active = false; };
-  }, [enabled, pending, error]);
+    });
+    return () => { current = false; };
+  }, [preference, pending]);
 
   // Opening Settings is not a grant. Recheck the OS choice when the user returns.
   useEffect(() => {
@@ -55,12 +57,9 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
       const current = ++request;
       try {
         const value = await getCcSwitchDefaultStatus();
-        if (current === request) {
-          setIsDefault(value ?? null);
-          setSettingsError(false);
-        }
+        if (current === request) setIsDefault(value ?? null);
       } catch {
-        if (current === request) setSettingsError(true);
+        if (current === request) setIsDefault("unknown");
       }
     }
     void refreshDefault();
@@ -81,14 +80,14 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
     }
   }
 
-  async function toggle() {
-    if (enabled === null) return;
+  async function changePreference() {
+    if (!ready) return;
     if (link.current) link.current.value = "";
     setError(null);
     try {
       await setCcSwitchImportEnabled(!enabled);
+      setPreference(enabled ? "revoked" : "on");
       if (enabled) window.dispatchEvent(new Event(ccSwitchImportDisabled));
-      setEnabled(!enabled);
     } catch {
       setError("未能保存 CC Switch 导入设置，请重试。");
     }
@@ -128,75 +127,77 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
     }
   }
 
+  const needsWindows = ready && typeof isDefault === "boolean" && enabled !== isDefault;
+  const complete = enabled && isDefault === true;
+  const badge = preference === "loading" ? "读取中…" : preference === "unavailable" ? "状态未知"
+    : !enabled ? "未接管" : complete ? "已接管" : needsWindows ? "待设置默认应用" : "已开启";
+
+  function describeImport() {
+    if (preference === "loading") return "正在读取导入设置…";
+    if (preference === "unavailable") return "无法读取 CC Switch 导入设置。";
+    if (preference === "revoked" || (!enabled && isDefault === true)) {
+      return "已停止接收导入链接。已保存的配置和当前连接不受影响。";
+    }
+    if (!enabled) return "开启后可从网页导入配置，也可以在这里粘贴供应商链接。";
+    if (complete) return <>Windows 已使用「{appName}」打开 <code>ccswitch://</code> 链接。</>;
+    if (needsWindows) return "现在可以手动导入。要从网页打开链接，请先设置默认应用。";
+    return "可在下方粘贴 CC Switch 供应商链接。";
+  }
   return (
     <ConnectionDialog
       title="CC Switch 配置导入"
       descriptionId={hintId}
       trigger={trigger}
       onClose={onClose}
-      actions={
-        <>
-          <button type="button" className="btn" onClick={onClose}>关闭</button>
-          {enabled && (
-            <button type="button" className="btn btn-primary" disabled={pending} onClick={() => void run(importLink)}>
-              导入配置
-            </button>
-          )}
-        </>
-      }
     >
-      <label className="checkbox-row">
-        <input
-          type="checkbox"
-          role="switch"
-          aria-label={title}
-          aria-describedby={hintId}
-          checked={enabled === true}
-          disabled={enabled === null || pending}
-          onChange={() => void run(toggle)}
-        />
-        <strong>{title}</strong>
-      </label>
-      <p className="inline-tip m-0" id={hintId}>
-        开启后可接收 <code>ccswitch://v1/import</code> 和 <code>cca://v1/import</code> 供应商链接。
-        链接可能含 API 密钥，请只打开可信来源的链接。点击「导入配置和密钥」后才会保存，当前连接保持不变。
-      </p>
-      {settingsError && <p role="alert" className="inline-tip text-warn m-0">无法读取系统默认应用，返回此窗口时将重试。</p>}
-      {isDefault !== null && (
-        <div className="stack-xs divider-top-tight">
-          <div className="row-between">
-            <strong>Windows 默认应用</strong>
-            <span className={`status-badge ${isDefault ? "status-ok" : "status-missing"}`} role="status">
-              {isDefault ? "已设为本管理器" : "尚未设为本管理器"}
+      <section className="cc-switch-summary">
+        <div className="row-between">
+          <div className="row-wrap">
+            <strong>链接导入</strong>
+            <span role="status" className={`status-badge ${!enabled ? "status-missing" : needsWindows ? "status-warn" : "status-ok"}`}>
+              {badge}
             </span>
           </div>
-          {isDefault ? (
-            <p className="inline-tip m-0">
-              当前由「{appName}」打开 <code>ccswitch://</code> 链接。关闭上方开关只会停止导入。
-              若要改回 CC Switch，请在 Windows「链接类型」中搜索 <code>CCSWITCH</code>（无空格）并更改默认应用。
-            </p>
-          ) : (
-            <div className="stack-xs inline-tip">
-              <p className="m-0">{!enabled && "请先开启上方开关。"}在 Windows「默认应用」中任选一种方式查找。</p>
-              <p className="m-0">在「搜索应用」中输入 <strong>{appName}</strong>，打开该应用的设置，找到 <code>CCSWITCH</code>。</p>
-              <p className="m-0">或在「链接类型」中输入 <code>CCSWITCH</code>（连续输入，不加空格）。</p>
-              <p className="m-0">请在系统设置中选择「{appName}」并确认，无需更改 <code>CCA</code>。</p>
-            </div>
+          {ready && (
+            <button type="button" className={enabled || needsWindows ? "btn btn-sm" : "btn btn-sm btn-primary"}
+              disabled={pending} onClick={() => void run(changePreference)}>
+              {enabled ? "撤销接管" : "开启接管"}
+            </button>
           )}
-          {enabled && (
-            <div className="row-wrap">
-              <button type="button" className="btn btn-sm" disabled={pending} onClick={() => void run(chooseDefault)}>
-                {isDefault ? "更改默认应用" : "设置默认应用"}
-              </button>
-              <span className="inline-tip">系统关联会影响所有 ccswitch:// 链接。</span>
-            </div>
+          {preference === "unavailable" && (
+            <button type="button" className="btn btn-sm" onClick={() => setPreference("loading")}>重试读取</button>
           )}
         </div>
+        <p className="inline-tip m-0" id={hintId} role={preference === "unavailable" ? "alert" : undefined}>
+          {describeImport()}
+        </p>
+      </section>
+      {ready && isDefault === "unknown" && (
+        <p role="alert" className="inline-tip text-warn m-0">
+          无法读取 Windows 默认应用。请在「设置 → 应用 → 默认应用」核对 CCSWITCH，返回时会重新检查。
+        </p>
+      )}
+      {needsWindows && (
+        <section className="cc-switch-guide">
+          <div className="row-between">
+            <strong>{enabled ? "Windows 默认应用" : "Windows 仍会用本应用打开链接"}</strong>
+            <button type="button" className="btn btn-primary btn-sm" disabled={pending} onClick={() => void run(chooseDefault)}>
+              打开 Windows 设置
+            </button>
+          </div>
+          <ol>
+            <li>在链接类型中搜索 <code>CCSWITCH</code>（无空格）。</li>
+            <li>{enabled
+              ? <>选择「<strong>{appName}</strong>」并确认。</>
+              : <>选择「<strong>CC Switch</strong>」或其他应用并确认。</>}</li>
+          </ol>
+          <p className="inline-tip m-0">此设置影响所有 <code>ccswitch://</code> 链接，无需更改 <code>CCA</code>。</p>
+        </section>
       )}
       {enabled && (
-        <div className="stack-xs divider-top-tight">
+        <section className="cc-switch-manual">
           <strong>手动导入</strong>
-          <div className="api-key-input-wrap">
+          <div className="cc-switch-paste">
             <input
               ref={bindLink}
               className="input"
@@ -207,22 +208,20 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
               disabled={pending}
               placeholder="粘贴 CC Switch 供应商链接"
               onInput={() => setError(null)}
+              onKeyDown={event => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) void run(importLink);
+              }}
             />
+            <button type="button" className={needsWindows ? "btn" : "btn btn-primary"} disabled={pending} onClick={() => void run(importLink)}>
+              导入配置
+            </button>
           </div>
           <p className="inline-tip m-0">
-            手动粘贴含密钥的 CC Switch 链接后，点击「导入配置」会把密钥保存到系统凭据库，当前连接不变。
-            其他链接只导入地址和模型。
+            请只粘贴可信链接。链接中的 API 密钥将存入系统凭据库。导入后，当前连接保持不变。
           </p>
-        </div>
+        </section>
       )}
-      {error && (
-        <div className="row-wrap" role="alert">
-          <span className="inline-tip text-warn">{error}</span>
-          {enabled === null && (
-            <button type="button" className="btn btn-sm" onClick={() => setError(null)}>重试读取</button>
-          )}
-        </div>
-      )}
+      {error && <p role="alert" className="inline-tip text-warn m-0">{error}</p>}
     </ConnectionDialog>
   );
 }

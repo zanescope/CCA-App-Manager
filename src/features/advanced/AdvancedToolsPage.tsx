@@ -96,7 +96,7 @@ export function AdvancedToolsPage({
   }
 
   return (
-    <div className="stack-sm">
+    <div className={active && section === "logs" ? "stack-sm advanced-logs" : "stack-sm"}>
       <div
         className="subtab-bar"
         role="tablist"
@@ -165,7 +165,7 @@ export function AdvancedToolsPage({
       )}
 
       {section === "logs" && (
-        <div className="stack-sm">
+        <div className="stack-sm audit-section">
           <section className="card card-compact privacy-inline-card" aria-label="隐私遮罩设置">
             <div className="row-between">
               <div className="row-wrap">

@@ -1,6 +1,11 @@
 use super::*;
 use zeroize::Zeroizing;
 
+enum LibraryWrite<'a> {
+    Save(ProfileEntry<'a>),
+    Import { name: Option<&'a str> },
+}
+
 #[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedConnectionProfile {
@@ -377,7 +382,13 @@ impl<'a> ConnectionEngine<'a> {
         profile: &ProviderProfile,
         key: &str,
     ) -> Result<String> {
-        self.store_provider_profile(home, client, Some(ProfileEntry { id, name }), profile, key)
+        self.store_provider_profile(
+            home,
+            client,
+            LibraryWrite::Save(ProfileEntry { id, name }),
+            profile,
+            key,
+        )
     }
 
     /// Add a user-supplied route to the manager's library without staging or
@@ -388,15 +399,16 @@ impl<'a> ConnectionEngine<'a> {
         client: Client,
         profile: &ProviderProfile,
         key: &str,
+        name: Option<&str>,
     ) -> Result<String> {
-        self.store_provider_profile(home, client, None, profile, key)
+        self.store_provider_profile(home, client, LibraryWrite::Import { name }, profile, key)
     }
 
     fn store_provider_profile(
         &self,
         home: &Path,
         client: Client,
-        requested: Option<ProfileEntry<'_>>,
+        requested: LibraryWrite<'_>,
         profile: &ProviderProfile,
         key: &str,
     ) -> Result<String> {
@@ -410,8 +422,8 @@ impl<'a> ConnectionEngine<'a> {
         // An explicit save can intentionally create identical named entries.
         // Only imports deduplicate, under the same lock as publication.
         let entry = match requested {
-            Some(entry) => entry,
-            None => {
+            LibraryWrite::Save(entry) => entry,
+            LibraryWrite::Import { name } => {
                 if let Some(existing) = self
                     .provider_library(&scope)?
                     .entries
@@ -420,10 +432,7 @@ impl<'a> ConnectionEngine<'a> {
                 {
                     return Ok(existing.id.clone());
                 }
-                ProfileEntry {
-                    id: None,
-                    name: None,
-                }
+                ProfileEntry { id: None, name }
             }
         };
         let edit = self.plan_library_edit(&scope, entry, profile, key, false)?;

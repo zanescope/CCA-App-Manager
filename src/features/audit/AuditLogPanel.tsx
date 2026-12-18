@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AuditRecord } from "../../shared/ipc";
 import { cleanDisplayPath } from "../../shared/format";
@@ -69,7 +69,13 @@ export const AuditLogPanel = memo(function AuditLogPanel({
   const [filter, setFilter] = useState<AppFilter>("all");
   const [query, setQuery] = useState("");
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+  const recordsRef = useRef<HTMLDivElement>(null);
   const { copiedKey: copiedHash, copy: handleCopySha } = useCopyFeedback();
+
+  function resetResults() {
+    setVisibleLimit(PAGE_SIZE);
+    if (recordsRef.current) recordsRef.current.scrollTop = 0;
+  }
 
   const preparedRows = useMemo(
     () =>
@@ -102,7 +108,7 @@ export const AuditLogPanel = memo(function AuditLogPanel({
   const pagedRows = visibleRows.slice(0, visibleLimit);
 
   return (
-    <section className="card card-compact">
+    <section className="card card-compact audit-panel">
       <div className="card-header">
         <div className="row-wrap">
           <h2 className="card-title">操作审计日志</h2>
@@ -138,7 +144,7 @@ export const AuditLogPanel = memo(function AuditLogPanel({
                 className={filter === key ? "active" : ""}
                 onClick={() => {
                   setFilter(key);
-                  setVisibleLimit(PAGE_SIZE);
+                  resetResults();
                 }}
               >
                 {APP_FILTER_LABELS[key]}
@@ -153,7 +159,7 @@ export const AuditLogPanel = memo(function AuditLogPanel({
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
-              setVisibleLimit(PAGE_SIZE);
+              resetResults();
             }}
           />
         </div>
@@ -169,7 +175,8 @@ export const AuditLogPanel = memo(function AuditLogPanel({
             style={{
               marginTop: 6,
               padding: 10,
-              maxHeight: 220,
+              maxHeight: "min(220px, 12vh)",
+              marginBottom: 0,
               overflow: "auto",
               background: "var(--bg-surface)",
               border: "1px solid var(--border)",
@@ -181,24 +188,25 @@ export const AuditLogPanel = memo(function AuditLogPanel({
         </details>
       )}
 
-      {visibleRows.length === 0 ? (
-        <p className="inline-tip mt-xs mb-0">
-          {auditLogs.length === 0 ? "暂无操作记录。" : "当前筛选条件下无匹配记录。"}
-        </p>
+      {auditLogs.length === 0 ? (
+        <p className="inline-tip mt-xs mb-0">暂无操作记录。</p>
       ) : (
         <>
-          <div className="table-wrap">
+          <div className="table-wrap audit-records" ref={recordsRef} role="region" aria-label="操作记录列表" tabIndex={0}>
             <table className="audit-table">
               <thead>
                 <tr>
-                  <th>时间</th>
-                  <th>应用</th>
-                  <th>操作</th>
-                  <th>目标路径或接口</th>
-                  <th>说明与校验</th>
+                  <th scope="col">时间</th>
+                  <th scope="col">应用</th>
+                  <th scope="col">操作</th>
+                  <th scope="col">目标路径或接口</th>
+                  <th scope="col">说明与校验</th>
                 </tr>
               </thead>
               <tbody>
+                {visibleRows.length === 0 && (
+                  <tr><td colSpan={5} className="inline-tip">当前筛选条件下无匹配记录。</td></tr>
+                )}
                 {pagedRows.map(({ rec, maskedTarget, maskedNote, actionLabel }, idx) => {
                   const rowKey = `${rec.timestamp}-${rec.app}-${rec.action}-${idx}`;
                   return (
@@ -212,7 +220,7 @@ export const AuditLogPanel = memo(function AuditLogPanel({
                       <td title={rec.action}>
                         <div style={{ fontWeight: 600 }}>{actionLabel}</div>
                       </td>
-                      <td className="mono" style={{ maxWidth: 260, overflowWrap: "anywhere" }}>
+                      <td className="mono">
                         {maskedTarget}
                       </td>
                       <td>

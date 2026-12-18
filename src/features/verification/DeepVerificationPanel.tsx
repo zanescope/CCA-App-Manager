@@ -3,7 +3,7 @@ import { formatFailureBanner, parseStatusBanner } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
 import {
   invokeCommand, type VerificationProfileRef, type ApiProtocol, type BaselineConclusion, type ContextLength,
-  type ProbeCheck, type ProbeDetails, type ProbeVerdict,
+  type CountFailure, type ProbeCheck, type ProbeReport, type ProbeVerdict, type ToolNegativeResult,
   type VerificationEstimate, type VerificationEvidence, type VerificationSelection,
 } from "../../shared/ipc";
 import { Select } from "../../ui/Select";
@@ -19,10 +19,10 @@ const labels: Record<ProbeCheck, string> = {
 };
 
 const probeDescriptions: Record<ProbeCheck, string> = {
-  thinkingSignature: "校验签名回传与篡改拒绝（仅 Anthropic）",
+  thinkingSignature: "在同一工具轮次对照原始签名与修改后的签名",
   promptCache: "检测连续请求前缀是否真实命中缓存",
-  tokenCount: "比对计数接口与实际生成 Token 误差",
-  nativeTools: "核验原生工具参数校验与错误结构",
+  tokenCount: "比对独立计数和生成请求报告的总输入",
+  nativeTools: "分别检查正常工具调用、错误工具定义和通用请求错误",
   longContext: "检查长文本开头、中部和尾部的标记能否被找回",
   baseline: "与指定可信参考接口对照采样比对",
 };
@@ -63,21 +63,78 @@ const modelPlaceholders: Record<ApiProtocol, string> = {
   gemini: "例如：gemini-4-carbon / gemini-4-neon",
 };
 
-const number = (value: number | null) => value === null ? "待核验" : value.toLocaleString("zh-CN");
+const number = (value: number | null) => value === null ? "未知" : value.toLocaleString("zh-CN");
 
-function details(detail: ProbeDetails) {
+// The engine records requests in execution order, including attempts without a response.
+function requestRole(check: ProbeCheck, index: number): string {
+  switch (check) {
+    case "thinkingSignature": return ["首轮工具调用", "原样回传", "改动签名后回传"][index];
+    case "promptCache": return index === 0 ? "首次请求" : "复用前缀";
+    case "tokenCount": return index === 0 ? "独立计数" : "短生成";
+    case "nativeTools": return ["正常工具调用", "错误工具定义", "错误输入类型"][index];
+    case "longContext": return "长文本检索第 " + (index + 1) + " 轮";
+    case "baseline": return (index % 2 === 0 ? "封闭题" : "开放采样") + "第 " + (Math.floor(index / 4) + 1) + " 轮";
+  }
+}
+
+const httpStatus = (status: number | null) => status ? "HTTP " + status : "无 HTTP 响应";
+
+const countFailures: Record<CountFailure, string> = {
+  authorization: "独立计数请求未获授权，请检查密钥和线路权限。",
+  modelUnavailable: "计数接口报告该模型不可用或不支持计数。",
+  endpointUnavailable: "当前线路的独立计数接口不可用，生成用量仅供参考。",
+  notFound: "计数请求返回 404，无法确定缺少的是接口还是模型。",
+  unknown: "无法从计数响应中确认原因。",
+};
+
+const negativeResults: Record<ToolNegativeResult, string> = {
+  native: "已拒绝，错误格式符合原生协议",
+  gateway: "已拒绝，返回网关错误格式",
+  other: "已拒绝，返回其他结构化错误",
+  accepted: "返回成功响应，未观察到拒绝",
+  unknown: "无法确认拒绝原因或错误格式",
+};
+
+function details({ detail, requests, verdict }: ProbeReport) {
   switch (detail.kind) {
-    case "thinkingSignature":
-      return "捕获签名 " + (detail.captured ? "是" : "否") + "，原样回传 " + (detail.originalAccepted ? "接受" : "未确认") +
-        "，改动一字节 " + (detail.modifiedRejected ? "已拒绝" : "未确认");
+    case "thinkingSignature": {
+      if (!detail.captured) return "未捕获可在同一工具轮次对照的思考块签名，无法核验回传行为。";
+      if (!detail.originalAccepted) return "已捕获签名，但未确认原样回传成功并返回预期结果 398，已停止对照。";
+      const outcome = detail.modifiedRejected
+        ? "改动一字节后，接口明确拒绝了签名。"
+        : verdict === "mismatch"
+          ? "改动一字节后，接口仍返回成功响应和正确结果 398，未观察到预期的签名拒绝。"
+          : "无法确认接口是否因签名改动而拒绝请求。";
+      return "同一工具轮次内原样回传得到预期结果 398。" + outcome;
+    }
     case "promptCache":
       return "首次读缓存 " + number(detail.first) + "，复用读缓存 " + number(detail.second) +
         "，首次写缓存 " + number(detail.cacheWrite) + "，两次总输入 " + number(detail.firstTotal) + " / " + number(detail.secondTotal);
-    case "tokenCount":
-      return "计数端点 " + number(detail.counted) + "，生成总输入 " + number(detail.observed) + "，允许差值 " + number(detail.tolerance);
-    case "nativeTools":
-      return "工具参数校验 " + (detail.schemaValid ? "通过" : "未确认") + "，结构化错误 " + (detail.errorShape ? "通过" : "未确认") +
-        "，指纹字段 " + (detail.fingerprintPresent ? "可见" : "未返回") + "，服务等级字段 " + (detail.serviceTierPresent ? "可见" : "未返回");
+    case "tokenCount": {
+      const count = detail.counted === null ? "未取得独立计数" : "独立计数 " + number(detail.counted) + " Token";
+      const actual = detail.observed === null ? "未取得生成总输入" : "生成总输入 " + number(detail.observed) + " Token";
+      const comparison = detail.counted === 0 || detail.observed === 0
+        ? "非空提示的输入计数为 0，无法判断计量是否一致。"
+        : detail.counted === null || detail.observed === null || detail.tolerance === null
+          ? "缺少可比数据，无法判断计量是否一致。"
+          : "允许差值 " + number(detail.tolerance) + " Token。";
+      const unavailable = detail.counted === null && detail.countFailure ? countFailures[detail.countFailure] : "";
+      return count + "，" + actual + "。" + comparison + unavailable;
+    }
+    case "nativeTools": {
+      const response = requests[0]?.statusCode;
+      const tool = detail.schemaValid
+        ? "工具调用成功，参数符合预期。"
+        : response === 400 || response === 422
+          ? "正常工具请求被拒绝，无法确认工具调用能力。"
+          : "无法确认工具调用已完成且参数符合预期。";
+      const error = "错误工具定义" + negativeResults[detail.toolError] +
+        "。错误输入类型" + negativeResults[detail.requestError] + "。";
+      const metadata = response === 200
+        ? "指纹字段" + (detail.fingerprintPresent ? "可见" : "未返回") + "，服务等级字段" + (detail.serviceTierPresent ? "可见" : "未返回") + "。"
+        : "";
+      return tool + error + metadata;
+    }
     case "longContext":
       return "每次约 " + number(detail.charsPerRequest) + " 字符，开头／中部／尾部命中 " +
         detail.recovered.join(" / ") + "，计量相符 " + detail.comparableUsage + " 次";
@@ -415,7 +472,7 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
             最多 {estimate.maxRequests} 次请求，预估输入 {number(estimate.estimatedInputTokens)} Token，输出上限 {number(estimate.maxOutputTokens)} Token。
           </p>
           <p className="brand-sub" style={{ margin: "0 0 8px" }}>
-            生成和缓存写入可能产生费用，按服务商实际用量计费。
+            输入预估不构成费用上限。网关附加内容和分词方式可能增加实际输入。生成和缓存写入可能产生费用，请以服务商账单为准。
           </p>
           <ul className="meta-list" style={{ marginBottom: 10 }}>
             {estimate.checks.map(check => (
@@ -467,6 +524,9 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
             {protocolNames[report.protocol]} · 计划最多 {report.plannedRequests} 次请求，尝试 {report.attemptedRequests} 次，
             收到 {report.completedRequests} 次 HTTP 响应。
           </p>
+          {report.completedRequests === 0 && report.attemptedRequests > 0 && (
+            <p className="brand-sub">本轮未收到 HTTP 响应，用量未知。请查看服务商账单确认是否计费。</p>
+          )}
           {!privacyMode && (
             <p className="brand-sub" style={{ margin: "0 0 8px" }}>
               模型 {report.model}
@@ -489,14 +549,21 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
                     <strong>{labels[probe.check]}</strong>
                     <span className={`status-badge ${badgeClass}`}>{badgeLabel}</span>
                   </div>
-                  <p style={{ margin: "6px 0 4px" }}>{details(probe.detail)}</p>
+                  <p style={{ margin: "6px 0 4px" }}>{details(probe)}</p>
+                  {probe.verdict !== "observed" && probe.check !== "baseline" && probe.requests.length > 0 && (
+                    <p className="brand-sub" style={{ margin: "0 0 4px" }}>
+                      {probe.requests.map((request, index) =>
+                        requestRole(probe.check, index) + " " + httpStatus(request.statusCode)
+                      ).join(" · ")}
+                    </p>
+                  )}
                   <details>
                     <summary style={{ cursor: "pointer" }}>请求与计量记录</summary>
                     <ol style={{ marginTop: 6, paddingLeft: 18 }}>
                       {probe.requests.map((request, index) => (
                         <li key={index} style={{ marginBottom: 4 }}>
-                          {request.baseline ? "基线" : "目标"} · {request.statusCode === null ? "无 HTTP 响应" : "HTTP " + request.statusCode} · {request.latencyMs} ms
-                          {request.usage ? " · 输入 " + number(request.usage.inputTokens) + "／输出 " + number(request.usage.outputTokens) : ""}
+                          {request.baseline ? "基线" : "目标"} · {requestRole(probe.check, index)} · {httpStatus(request.statusCode)} · {request.latencyMs} ms
+                          {request.usage ? " · 输入 " + number(request.usage.inputTokens) + "／输出 " + number(request.usage.outputTokens) : " · 用量未知"}
                           {!privacyMode && <><br /><code>{request.requestedUrl}</code></>}
                         </li>
                       ))}

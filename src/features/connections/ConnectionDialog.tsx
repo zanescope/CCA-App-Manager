@@ -7,7 +7,7 @@ interface ConnectionDialogProps {
   trigger: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   children: ReactNode;
-  actions: ReactNode;
+  actions?: ReactNode;
 }
 
 export function ConnectionDialog({ title, descriptionId, trigger, onClose, children, actions }: ConnectionDialogProps) {
@@ -61,7 +61,7 @@ export function ConnectionDialog({ title, descriptionId, trigger, onClose, child
           <button type="button" className="notice-dismiss" aria-label="关闭对话框" onClick={onClose}>×</button>
         </div>
         <div className="modal-body">{children}</div>
-        <div className="modal-actions">{actions}</div>
+        {actions && <div className="modal-actions">{actions}</div>}
       </div>
     </div>
   );

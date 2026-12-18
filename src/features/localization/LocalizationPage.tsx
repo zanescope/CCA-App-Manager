@@ -1,19 +1,10 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { useFlavor } from "../../app/FlavorContext";
-import { clientPortalForBuild } from "../../shared/buildFlavor";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { BusyButton } from "../../shared/BusyButton";
-import {
-  installAntigravityAppPlugin,
-  type AllAppsScanReport,
-  type AntigravityAppPluginInstallResult,
-  type PendingConnectionImport,
-} from "../../shared/ipc";
+import type { AllAppsScanReport, PendingConnectionImport } from "../../shared/ipc";
 import { CheckIcon, ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu } from "../../ui/StepMoreMenu";
-import { ConnectionsPage } from "../connections/ConnectionsPage";
-import { resolveConfigPluginOption } from "../connections/configPlugin";
-import type { Client } from "../connections/ProviderFields";
+import { ClientConnections } from "../connections/ClientConnections";
 import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { SourceRouteMenu } from "../lifecycle/SourceRouteMenu";
@@ -77,27 +68,19 @@ export function LocalizationPage({
   renderDialogs = true,
 }: LocalizationPageProps) {
   const uid = useId();
-  const { flavor } = useFlavor();
   const codexPluginControl = useRef<HTMLSpanElement>(null);
   const codexTabBtn = useRef<HTMLButtonElement>(null);
   const [localSelected, setLocalSelected] = useState<ClientKey | null>(() => (focusCodex ? "codex" : null));
   const [routeMenuOpen, setRouteMenuOpen] = useState(false);
   const [step1MenuOpen, setStep1MenuOpen] = useState(false);
   const [packDialogOpen, setPackDialogOpen] = useState(false);
-  const [agPluginResult, setAgPluginResult] = useState<AntigravityAppPluginInstallResult | null>(null);
 
   const focusedClient: ClientKey = selectedClient ?? localSelected ?? firstDetectedClient(scan);
   const compatibility = currentCompatibility(focusedClient, scan, lifecycle?.compatibility?.report);
 
-  function resolvePlugin(clientId: Client) {
-    const plugin = resolveConfigPluginOption(clientId, scan, flavor, actions, codexPluginControl);
-    return plugin && { ...plugin, status: compatibility?.plugin };
-  }
-
   function selectClient(next: ClientKey) {
     setRouteMenuOpen(false);
     setStep1MenuOpen(false);
-    setAgPluginResult(null);
     if (onSelectClient) {
       onSelectClient(next);
     } else {
@@ -152,12 +135,6 @@ export function LocalizationPage({
       : step1Done
         ? "active"
         : "waiting";
-  const portal = clientPortalForBuild(flavor);
-  const canInstallAgAppPlugin = Boolean(
-    portal?.clients?.antigravity &&
-      portal.antigravityAppMcpUrl &&
-      (scan?.os === "windows" || scan?.os === "linux"),
-  );
   const step3Active =
     Boolean(pendingImport && pendingImport.kind !== "portalStatus") || (step1Done && isLocalized);
 
@@ -437,135 +414,28 @@ export function LocalizationPage({
           className={`step-card ${step3Active ? "step-card--active" : ""}`}
           aria-label="第 3 步：配置接口"
         >
-          {(() => {
-            const step3Prefix = (
+          <ClientConnections
+            client={focusedClient}
+            scan={scan}
+            actions={actions}
+            lifecycle={lifecycle}
+            privacyMode={privacyMode}
+            codexPluginControl={codexPluginControl}
+            pendingImport={pendingImport}
+            onBeginImportConfirm={onBeginImportConfirm}
+            onDismissImport={onDismissImport}
+            onAuditUpdated={onAuditUpdated}
+            onConnectionNotice={onConnectionNotice}
+            prominent={step3Active}
+            heading={
               <>
                 <span className={`step-index ${step3Active ? "step-index--active" : ""}`} aria-hidden="true">
                   3
                 </span>
                 <h3 className="step-heading">配置接口</h3>
-                {focusedClient === "antigravity" && canInstallAgAppPlugin && agPluginResult && (
-                  <span role="status" className="step-summary">
-                    {agPluginResult === "installed"
-                      ? "插件已安装，请在「自定义 → 已安装」中查看"
-                      : "插件已存在，请在「自定义 → 已安装」中核对"}
-                  </span>
-                )}
               </>
-            );
-            const step3ExtraActions =
-              focusedClient === "antigravity" && canInstallAgAppPlugin ? (
-                <BusyButton
-                  busyKey="step3:InstallAgAppPlugin"
-                  className={step3Active ? "btn btn-primary step-cta-btn" : "btn step-cta-btn"}
-                  onAction={async () => {
-                    const res = await installAntigravityAppPlugin();
-                    setAgPluginResult(res);
-                    onAuditUpdated?.();
-                  }}
-                >
-                  安装 Antigravity 插件
-                </BusyButton>
-              ) : undefined;
-
-            if (focusedClient === "claude") {
-              const claudePendingImport =
-                pendingImport &&
-                (pendingImport.kind === "rejected" ||
-                  pendingImport.client === "claude-code" ||
-                  pendingImport.client === "claude-desktop" ||
-                  !pendingImport.client)
-                  ? pendingImport
-                  : null;
-              const desktopInstalled = Boolean(scan?.claude.detected);
-              const codeInstalled = Boolean(scan?.claude.cliDetected);
-              // Only show the sub-client switcher when both Desktop & Code are present (or scan hasn't resolved),
-              // so desktop-only beginners aren't confronted with an unnecessary choice.
-              const claudeOnlyDesktop = Boolean(scan && desktopInstalled && !codeInstalled);
-              const claudeOnlyCode = Boolean(scan && !desktopInstalled && codeInstalled);
-              return (
-                <ConnectionsPage
-                  os={scan?.os}
-                  embedded
-                  prominent={step3Active}
-                  privacyMode={privacyMode}
-                  headerPrefix={step3Prefix}
-                  headerActions={step3ExtraActions}
-                  resolvePlugin={resolvePlugin}
-                  lockedClient={
-                    claudeOnlyDesktop
-                      ? "claude-desktop"
-                      : claudeOnlyCode
-                        ? "claude-code"
-                        : undefined
-                  }
-                  allowedClients={
-                    claudeOnlyDesktop || claudeOnlyCode
-                      ? undefined
-                      : ["claude-desktop", "claude-code"]
-                  }
-                  syncTarget={desktopInstalled && codeInstalled ? "claude-code" : undefined}
-                  pendingImport={claudePendingImport}
-                  onBeginImportConfirm={onBeginImportConfirm}
-                  onDismissImport={onDismissImport}
-                  onApplied={onAuditUpdated}
-                  onNotify={onConnectionNotice}
-                />
-              );
             }
-
-            if (focusedClient === "codex") {
-              return (
-                <ConnectionsPage
-                  os={scan?.os}
-                  embedded
-                  prominent={step3Active}
-                  privacyMode={privacyMode}
-                  headerPrefix={step3Prefix}
-                  headerActions={step3ExtraActions}
-                  resolvePlugin={resolvePlugin}
-                  lockedClient="codex"
-                  pendingImport={
-                    pendingImport &&
-                    (pendingImport.kind === "rejected" ||
-                      pendingImport.client === "codex" ||
-                      !pendingImport.client)
-                      ? pendingImport
-                      : null
-                  }
-                  onBeginImportConfirm={onBeginImportConfirm}
-                  onDismissImport={onDismissImport}
-                  onApplied={onAuditUpdated}
-                  onNotify={onConnectionNotice}
-                />
-              );
-            }
-
-            return (
-              <ConnectionsPage
-                os={scan?.os}
-                embedded
-                prominent={step3Active}
-                privacyMode={privacyMode}
-                headerPrefix={step3Prefix}
-                headerActions={step3ExtraActions}
-                resolvePlugin={resolvePlugin}
-                lockedClient="antigravity"
-                pendingImport={
-                  pendingImport &&
-                  (pendingImport.kind === "rejected" ||
-                    pendingImport.client === "antigravity" ||
-                    !pendingImport.client)
-                    ? pendingImport
-                    : null
-                }
-                onBeginImportConfirm={onBeginImportConfirm}
-                onDismissImport={onDismissImport}
-                onApplied={onAuditUpdated}
-                onNotify={onConnectionNotice}
-              />
-            );
-          })()}
+          />
         </section>
 
         {/* CLI-only optional extras (Claude Code statusLine); desktop config plugins live inside Step 3 */}

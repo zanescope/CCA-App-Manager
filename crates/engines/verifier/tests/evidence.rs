@@ -14,7 +14,8 @@ use std::{
 use verifier::{
     evidence::{
         estimate_verification, verify_evidence_controlled, BaselineConclusion, BaselineTarget,
-        ContextLength, ProbeCheck, ProbeDetails, ProbeVerdict, VerificationSelection,
+        ContextLength, CountFailure, ProbeCheck, ProbeDetails, ProbeVerdict, ToolNegativeResult,
+        VerificationSelection,
     },
     ApiProtocol, CancellationToken, VerifierError,
 };
@@ -163,6 +164,18 @@ async fn execute(selection: &VerificationSelection) -> verifier::evidence::Verif
     .unwrap()
 }
 
+fn signed_turn() -> Value {
+    json!({"role":"assistant","stop_reason":"tool_use","content":[
+        {"type":"thinking","thinking":"","signature":"Abcdefgh9"},
+        {"type":"text","text":"synthetic-private-note"},
+        {"type":"tool_use","name":"read_fixture_offset","id":"toolu_fixture-1","input":{}}
+    ]})
+}
+
+fn complete_turn() -> Value {
+    json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"398"}]})
+}
+
 #[tokio::test]
 async fn anthropic_thinking_cache_count_and_native_tools_use_native_envelopes() {
     let cache_calls = AtomicUsize::new(0);
@@ -185,30 +198,39 @@ async fn anthropic_thinking_cache_count_and_native_tools_use_native_envelopes() 
         }
         assert_eq!(path, "/v1/messages");
         let messages = &body["messages"];
-        if let Some(signature) = messages
-            .pointer("/1/content/0/signature")
-            .and_then(Value::as_str)
-        {
+        if body.get("thinking").is_some() {
             let index = thinking_calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(body["tool_choice"]["type"], "auto");
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(body["tools"][0]["name"], "read_fixture_offset");
+            if index == 0 {
+                assert_eq!(messages.as_array().unwrap().len(), 1);
+                return Response::json(signed_turn());
+            }
+            let mut expected = signed_turn()["content"].clone();
+            assert_eq!(messages.as_array().unwrap().len(), 3);
+            assert_eq!(messages[1]["role"], "assistant");
+            assert_eq!(
+                messages[2],
+                json!({"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"toolu_fixture-1","content":"7"}
+                ]})
+            );
             if index == 2 {
-                assert_eq!(signature.len(), "Abcdefgh9".len());
-                assert_eq!(&signature[1..], "bcdefgh9");
-                assert_ne!(signature, "Abcdefgh9");
+                expected[0]["signature"] = json!("Bbcdefgh9");
+                assert_eq!(messages[1]["content"], expected);
                 return Response::bad(
                     json!({"type":"error","error":{"type":"invalid_request_error","message":format!("Invalid thinking signature {TEST_KEY}")}}),
                 );
             }
-            assert_eq!(signature, "Abcdefgh9");
-        } else if body.get("thinking").is_some() {
-            assert_eq!(thinking_calls.fetch_add(1, Ordering::SeqCst), 0);
-            return Response::json(
-                json!({"content":[{"type":"thinking","thinking":"synthetic","signature":"Abcdefgh9"},
-                {"type":"text","text":TEST_KEY}]}),
-            );
+            assert_eq!(index, 1);
+            assert_eq!(messages[1]["content"], expected);
+            return Response::json(complete_turn());
         }
-        if messages.is_number() {
+        if messages.is_number() || body["tools"][0]["name"].is_number() {
+            assert_ne!(messages.is_number(), body.get("tools").is_some());
             return Response::bad(
-                json!({"error":{"type":"invalid_request_error","message":TEST_KEY}}),
+                json!({"type":"error","error":{"type":"invalid_request_error","message":TEST_KEY}}),
             );
         }
         if body.get("tools").is_some() {
@@ -249,7 +271,7 @@ async fn anthropic_thinking_cache_count_and_native_tools_use_native_envelopes() 
         ],
     );
     let report = execute(&options).await;
-    assert_eq!(report.completed_requests, 9);
+    assert_eq!(report.completed_requests, 10);
     assert!(report
         .probe_reports
         .iter()
@@ -262,7 +284,247 @@ async fn anthropic_thinking_cache_count_and_native_tools_use_native_envelopes() 
         }
     )));
     let projected = serde_json::to_string(&report).unwrap();
-    assert!(!projected.contains(TEST_KEY) && !projected.contains("Abcdefgh9"));
+    for marker in [
+        TEST_KEY,
+        "Abcdefgh9",
+        "Bbcdefgh9",
+        "synthetic-private-note",
+        "toolu_fixture-1",
+    ] {
+        assert!(!projected.contains(marker));
+    }
+}
+
+async fn check_signature_probe(replies: Vec<Response>, expected: ProbeVerdict) {
+    let attempts = replies.len();
+    let replies = std::sync::Mutex::new(replies.into_iter());
+    let server = Mock::start(move |_| replies.lock().unwrap().next().expect("extra request"));
+    let report = execute(&select(
+        &server,
+        ApiProtocol::Anthropic,
+        &[ProbeCheck::ThinkingSignature],
+    ))
+    .await;
+    assert_eq!(report.planned_requests, 3);
+    assert_eq!(usize::from(report.attempted_requests), attempts);
+    assert_eq!(server.hits.load(Ordering::Acquire), attempts);
+    let probe = &report.probe_reports[0];
+    assert_eq!(probe.verdict, expected);
+    let ProbeDetails::ThinkingSignature {
+        captured,
+        original_accepted,
+        modified_rejected,
+    } = &probe.detail
+    else {
+        panic!("wrong probe");
+    };
+    assert_eq!(*captured, attempts >= 2);
+    assert_eq!(*original_accepted, attempts == 3);
+    assert_eq!(*modified_rejected, expected == ProbeVerdict::Observed);
+}
+
+#[tokio::test]
+async fn thinking_requires_one_signed_tool_call_and_never_executes_untrusted_content() {
+    let initial = signed_turn();
+    let signature = &initial["content"][0];
+    let call = &initial["content"][2];
+    let mut partial = initial.clone();
+    partial["stop_reason"] = json!("max_tokens");
+    let mut cases = vec![complete_turn(), partial];
+    for blocks in [
+        json!([signature]),
+        json!([call]),
+        json!([signature, call, call]),
+        json!([signature, signature, call]),
+        json!([signature, {"type":"server_tool_use"}, call]),
+    ] {
+        cases.push(json!({"stop_reason":"tool_use","content":blocks}));
+    }
+    for (block, field, value) in [
+        (0, "signature", json!("")),
+        (0, "signature", json!("malformed\nsignature")),
+        (0, "thinking", json!("a".repeat(128 * 1024))),
+        (1, "text", json!(TEST_KEY)),
+        (2, "id", json!("bad\r\nid")),
+        (2, "id", json!("x".repeat(129))),
+        (2, "id", json!("")),
+        (2, "name", json!("other_tool")),
+        (2, "input", json!({"unexpected":true})),
+        (2, "payload", json!({"unexpected":true})),
+        (2, "caller", json!({"type":"code_execution"})),
+    ] {
+        let mut invalid = initial.clone();
+        invalid["content"][block][field] = value;
+        cases.push(invalid);
+    }
+    for body in cases {
+        check_signature_probe(vec![Response::json(body)], ProbeVerdict::Inconclusive).await;
+    }
+}
+
+#[tokio::test]
+async fn thinking_only_mutates_an_accepted_replay_and_requires_a_specific_rejection() {
+    let invalid = |message: &str| {
+        Response::bad(json!({
+            "error":{"type":"invalid_request_error","message":message}
+        }))
+    };
+    let refusal = || {
+        let mut response = complete_turn();
+        response["stop_reason"] = json!("refusal");
+        Response::json(response)
+    };
+    for original in [
+        Response::json(json!({"content":[{"type":"text","text":"397"}]})),
+        Response::json(json!({"content":[{"type":"text","text":"not 398"}]})),
+        invalid("Invalid thinking signature"),
+        refusal(),
+        Response::json(signed_turn()),
+        Response::json(json!({})),
+    ] {
+        check_signature_probe(
+            vec![Response::json(signed_turn()), original],
+            ProbeVerdict::Inconclusive,
+        )
+        .await;
+    }
+    for (modified, expected) in [
+        (
+            invalid("Thinking blocks cannot be modified"),
+            ProbeVerdict::Observed,
+        ),
+        (
+            invalid("Invalid `signature` in `thinking` block"),
+            ProbeVerdict::Observed,
+        ),
+        (Response::json(complete_turn()), ProbeVerdict::Mismatch),
+        (
+            Response::bad(json!({"type":"error","error":{"type":"upstream_error",
+            "message":"messages.1.content.0: Invalid signature in thinking block"}})),
+            ProbeVerdict::Observed,
+        ),
+        (
+            invalid("messages.1.content.1: tool result cannot be modified"),
+            ProbeVerdict::Inconclusive,
+        ),
+        (
+            Response::json(json!({"content":[{"type":"text","text":"398"}]})),
+            ProbeVerdict::Inconclusive,
+        ),
+        (
+            Response::json(json!({"content":[{"type":"text","text":"399"}]})),
+            ProbeVerdict::Inconclusive,
+        ),
+        (
+            invalid("Invalid signature for API key"),
+            ProbeVerdict::Inconclusive,
+        ),
+        (invalid("Invalid tool result"), ProbeVerdict::Inconclusive),
+        (
+            invalid("Invalid authentication signature"),
+            ProbeVerdict::Inconclusive,
+        ),
+        (refusal(), ProbeVerdict::Inconclusive),
+        (Response::json(json!({})), ProbeVerdict::Inconclusive),
+    ] {
+        check_signature_probe(
+            vec![
+                Response::json(signed_turn()),
+                Response::json(complete_turn()),
+                modified,
+            ],
+            expected,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn signature_rejection_must_target_the_modified_block() {
+    use ProbeVerdict::{Inconclusive, Observed};
+    for (index, message, param, expected) in [
+        (
+            0,
+            "messages.1.content.2: Invalid signature for tool_use",
+            None,
+            Inconclusive,
+        ),
+        (
+            0,
+            "Invalid signature for API key. Thinking is enabled.",
+            None,
+            Inconclusive,
+        ),
+        (
+            0,
+            "Invalid signature for tool_use. Thinking blocks are enabled.",
+            None,
+            Inconclusive,
+        ),
+        (
+            0,
+            "messages.1.content.0: Invalid signature for API key",
+            None,
+            Inconclusive,
+        ),
+        (
+            0,
+            "messages[1].content[2]: Invalid thinking signature",
+            None,
+            Inconclusive,
+        ),
+        (
+            0,
+            "messages.3.content.0: Invalid signature in thinking block",
+            None,
+            Inconclusive,
+        ),
+        (
+            0,
+            "Invalid thinking signature",
+            Some("messages.1.content.1.signature"),
+            Inconclusive,
+        ),
+        (
+            1,
+            "messages.1.content.10: Invalid signature",
+            None,
+            Inconclusive,
+        ),
+        (
+            1,
+            "messages.1.content.0: Invalid thinking signature",
+            None,
+            Inconclusive,
+        ),
+        (1, "messages.1.content.1: Invalid signature", None, Observed),
+        (
+            1,
+            "messages[1].content[1].signature: Signature is invalid",
+            None,
+            Observed,
+        ),
+        (
+            1,
+            "Invalid signature",
+            Some("messages[1].content[1].signature"),
+            Observed,
+        ),
+        (0, "思考块签名无效", None, Observed),
+    ] {
+        let mut turn = signed_turn();
+        turn["content"].as_array_mut().unwrap().swap(0, index);
+        let error = json!({"type":"invalid_request_error","message":message,"param":param});
+        check_signature_probe(
+            vec![
+                Response::json(turn),
+                Response::json(complete_turn()),
+                Response::bad(json!({"type":"error","error":error})),
+            ],
+            expected,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -364,7 +626,13 @@ async fn responses_and_gemini_count_and_tool_probes_follow_distinct_protocols() 
                 assert_eq!(path, "/v1beta/models/mock-model:generateContent");
                 &body["contents"]
             };
-            if input.is_number() {
+            let name = if openai {
+                &body["tools"][0]["name"]
+            } else {
+                &body["tools"][0]["functionDeclarations"][0]["name"]
+            };
+            if input.is_number() || name.is_number() {
+                assert_ne!(input.is_number(), body.get("tools").is_some());
                 return Response::bad(if openai {
                     json!({"error":{"type":"invalid_request_error","message":TEST_KEY}})
                 } else {
@@ -373,7 +641,13 @@ async fn responses_and_gemini_count_and_tool_probes_follow_distinct_protocols() 
             }
             if body.get("tools").is_some() {
                 let ask = if openai {
-                    input.as_str().unwrap()
+                    assert_eq!(body["tool_choice"], "required");
+                    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+                    assert_eq!(body["tools"][0]["strict"], true);
+                    assert_eq!(body["parallel_tool_calls"], false);
+                    assert_eq!(input[0]["role"], "user");
+                    assert_eq!(input[0]["content"][0]["type"], "input_text");
+                    input[0]["content"][0]["text"].as_str().unwrap()
                 } else {
                     input[0]["parts"][0]["text"].as_str().unwrap()
                 };
@@ -397,11 +671,309 @@ async fn responses_and_gemini_count_and_tool_probes_follow_distinct_protocols() 
             &[ProbeCheck::TokenCount, ProbeCheck::NativeTools],
         );
         let report = execute(&options).await;
-        assert_eq!(report.completed_requests, 4);
+        assert_eq!(report.completed_requests, 5);
         assert!(report
             .probe_reports
             .iter()
             .all(|probe| probe.verdict == ProbeVerdict::Observed));
+    }
+}
+
+#[tokio::test]
+async fn responses_count_and_generation_share_input_even_when_counting_is_unavailable() {
+    for (count_status, generation_status) in [(404, 400), (404, 200), (200, 400), (200, 200)] {
+        let transcript = std::sync::Mutex::new(Value::Null);
+        let server = Mock::start(move |request| {
+            let body = &request.body;
+            let input = &body["input"];
+            assert_eq!(input[0]["role"], "user");
+            assert_eq!(input[0]["content"][0]["type"], "input_text");
+            assert!(input[0]["content"][0]["text"].as_str().is_some());
+            if request.path == "/v1/responses/input_tokens" {
+                *transcript.lock().unwrap() = input.clone();
+                assert!(body.get("max_output_tokens").is_none());
+                return Response {
+                    status: count_status,
+                    // A numeric field in an HTTP error must never supply an independent count.
+                    body: json!({"input_tokens":43}),
+                    location: None,
+                };
+            }
+            assert_eq!(request.path, "/v1/responses");
+            assert_eq!(*input, *transcript.lock().unwrap());
+            assert_eq!(body["store"], false);
+            assert_eq!(body["max_output_tokens"], 128);
+            Response {
+                status: generation_status,
+                body: json!({"usage":{"input_tokens":42}}),
+                location: None,
+            }
+        });
+        let plan = select(&server, ApiProtocol::OpenAi, &[ProbeCheck::TokenCount]);
+        let result = execute(&plan).await;
+        assert_eq!(result.attempted_requests, 2);
+        assert_eq!(result.completed_requests, 2);
+        let probe = &result.probe_reports[0];
+        let ProbeDetails::TokenCount {
+            counted, observed, ..
+        } = &probe.detail
+        else {
+            panic!("missing comparison")
+        };
+        assert_eq!(*counted, (count_status == 200).then_some(43));
+        assert_eq!(*observed, (generation_status == 200).then_some(42));
+        assert_eq!(
+            probe.verdict,
+            if count_status == 200 && generation_status == 200 {
+                ProbeVerdict::Observed
+            } else {
+                ProbeVerdict::Inconclusive
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn nonempty_metering_keeps_zero_readings_but_never_compares_them() {
+    use ApiProtocol::{Anthropic, OpenAi};
+    use ProbeVerdict::{Inconclusive, Mismatch, Observed};
+    for (protocol, count, total, expected) in [
+        (OpenAi, 0, 0, Inconclusive),
+        (OpenAi, 0, 4, Inconclusive),
+        (Anthropic, 42, 0, Inconclusive),
+        (Anthropic, 42, 42, Observed),
+        (Anthropic, 42, 51, Mismatch),
+    ] {
+        let server = Mock::start(move |request| {
+            if protocol == OpenAi {
+                let text = request.body["input"][0]["content"][0]["text"]
+                    .as_str()
+                    .unwrap();
+                assert!(!text.is_empty());
+                if request.path == "/v1/responses/input_tokens" {
+                    return Response::json(json!({"input_tokens":count}));
+                }
+                assert_eq!(request.path, "/v1/responses");
+                return Response::json(json!({"usage":{"input_tokens":total}}));
+            }
+            let text = request.body["messages"][0]["content"].as_str().unwrap();
+            assert!(!text.is_empty());
+            if request.path == "/v1/messages/count_tokens" {
+                return Response::json(json!({"input_tokens":count}));
+            }
+            assert_eq!(request.path, "/v1/messages");
+            // An entirely cached input still has a positive total.
+            Response::json(json!({"usage":{"input_tokens":0,"cache_read_input_tokens":total}}))
+        });
+        let report = execute(&select(&server, protocol, &[ProbeCheck::TokenCount])).await;
+        let probe = &report.probe_reports[0];
+        assert_eq!(report.attempted_requests, 2);
+        assert_eq!(probe.verdict, expected, "count={count}, total={total}");
+        assert_eq!(
+            probe.requests[1].usage.as_ref().unwrap().input_tokens,
+            total
+        );
+        assert!(matches!(
+            probe.detail,
+            ProbeDetails::TokenCount {
+                counted: Some(a), observed: Some(b), tolerance, count_failure: None
+            } if a == count && b == total && tolerance == (expected != Inconclusive).then_some(8)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn count_failures_keep_model_auth_and_route_errors_separate() {
+    for (status, code, expected) in [
+        (401, "", CountFailure::Authorization),
+        (403, "model_not_found", CountFailure::Authorization),
+        (404, "model_not_found", CountFailure::ModelUnavailable),
+        (404, "endpoint_not_found", CountFailure::EndpointUnavailable),
+        (404, "invalid_url", CountFailure::EndpointUnavailable),
+        (404, "", CountFailure::NotFound),
+        (405, "", CountFailure::EndpointUnavailable),
+        (503, "", CountFailure::Unknown),
+    ] {
+        let server = Mock::start(move |request| {
+            if request.path == "/v1/messages/count_tokens" {
+                return Response {
+                    status,
+                    body: json!({"error":{"code":code,"message":if code == "invalid_url" {
+                        "Invalid URL (POST /v1/messages/count_tokens)"
+                    } else { TEST_KEY }}}),
+                    location: None,
+                };
+            }
+            Response::json(json!({"usage":{"input_tokens":23}}))
+        });
+        let report = execute(&select(
+            &server,
+            ApiProtocol::Anthropic,
+            &[ProbeCheck::TokenCount],
+        ))
+        .await;
+        assert_eq!(report.probe_reports[0].verdict, ProbeVerdict::Inconclusive);
+        assert!(
+            matches!(report.probe_reports[0].detail, ProbeDetails::TokenCount {
+            counted: None, observed: Some(23), count_failure: Some(reason), ..
+        } if reason == expected)
+        );
+        assert!(!serde_json::to_string(&report).unwrap().contains(TEST_KEY));
+    }
+}
+
+#[tokio::test]
+async fn tool_rejection_never_substitutes_for_a_valid_call() {
+    for protocol in [ApiProtocol::OpenAi, ApiProtocol::Anthropic] {
+        let server = Mock::start(|_| {
+            Response::bad(json!({
+                "type":"error","error":{"type":"invalid_request_error","message":TEST_KEY}
+            }))
+        });
+        let report = execute(&select(&server, protocol, &[ProbeCheck::NativeTools])).await;
+        assert_eq!(report.attempted_requests, 3);
+        let probe = &report.probe_reports[0];
+        assert_eq!(probe.verdict, ProbeVerdict::Inconclusive);
+        assert!(matches!(
+            probe.detail,
+            ProbeDetails::NativeTools {
+                schema_valid: false,
+                tool_error: ToolNegativeResult::Native,
+                request_error: ToolNegativeResult::Native,
+                ..
+            }
+        ));
+        assert!(!serde_json::to_string(&report).unwrap().contains(TEST_KEY));
+    }
+}
+
+#[tokio::test]
+async fn tool_success_requires_a_finished_response_and_call_even_with_valid_arguments() {
+    use ApiProtocol::{Anthropic, Gemini, OpenAi};
+    use ProbeVerdict::{Inconclusive, Observed};
+    for (protocol, finish, call_status, expected) in [
+        (OpenAi, "incomplete", "completed", Inconclusive),
+        (OpenAi, "incomplete", "incomplete", Inconclusive),
+        (OpenAi, "completed", "incomplete", Inconclusive),
+        (OpenAi, "completed", "in_progress", Inconclusive),
+        (OpenAi, "completed", "completed", Observed),
+        (Anthropic, "max_tokens", "", Inconclusive),
+        (Anthropic, "refusal", "", Inconclusive),
+        (Anthropic, "tool_use", "", Observed),
+        (Gemini, "MAX_TOKENS", "", Inconclusive),
+        (Gemini, "STOP", "", Observed),
+    ] {
+        let server = Mock::start(move |request| {
+            let body = &request.body;
+            let (name, prompt) = match protocol {
+                OpenAi => (
+                    &body["tools"][0]["name"],
+                    &body["input"][0]["content"][0]["text"],
+                ),
+                Anthropic => (&body["tools"][0]["name"], &body["messages"][0]["content"]),
+                Gemini => (
+                    &body["tools"][0]["functionDeclarations"][0]["name"],
+                    &body["contents"][0]["parts"][0]["text"],
+                ),
+            };
+            if !name.is_string() {
+                return Response::bad(if protocol == Gemini {
+                    json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Wrong type"}})
+                } else {
+                    json!({"type":"error","error":{"type":"invalid_request_error","message":"Wrong type"}})
+                });
+            }
+            let marker = prompt
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .trim_end_matches('.');
+            let args = json!({"marker":marker});
+            Response::json(match protocol {
+                OpenAi => {
+                    json!({"status":finish,"output":[{"type":"function_call","name":"record_marker",
+                    "call_id":"call_fixture","status":call_status,"arguments":args.to_string()}]})
+                }
+                Anthropic => {
+                    json!({"stop_reason":finish,"content":[{"type":"tool_use","name":"record_marker",
+                    "id":"toolu_fixture","input":args}]})
+                }
+                Gemini => json!({"candidates":[{"finishReason":finish,"content":{"parts":[
+                    {"functionCall":{"name":"record_marker","args":args}}
+                ]}}]}),
+            })
+        });
+        let report = execute(&select(&server, protocol, &[ProbeCheck::NativeTools])).await;
+        let probe = &report.probe_reports[0];
+        assert_eq!(report.attempted_requests, 3);
+        assert_eq!(probe.verdict, expected, "{finish} / {call_status}");
+        assert!(matches!(
+            probe.detail,
+            ProbeDetails::NativeTools {
+                schema_valid, tool_error: ToolNegativeResult::Native,
+                request_error: ToolNegativeResult::Native, ..
+            } if schema_valid == (expected == Observed)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn valid_tool_and_nonstandard_rejection_show_a_format_difference() {
+    for status in [400, 503] {
+        let server = Mock::start(move |request| {
+            if request.body["tools"][0]["name"].is_number() {
+                assert!(request.body["input"].is_array());
+                return Response::bad(
+                    json!({"error":{"type":"invalid_request_error","message":TEST_KEY}}),
+                );
+            }
+            if request.body["input"].is_number() {
+                return Response {
+                    status,
+                    body: json!({"error":{"type":"gateway_error","message":TEST_KEY}}),
+                    location: None,
+                };
+            }
+            let prompt = request.body["input"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap();
+            let marker = prompt
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .trim_end_matches('.');
+            Response::json(json!({"status":"completed","output":[{
+                "type":"function_call","name":"record_marker",
+                "arguments":json!({"marker":marker}).to_string()
+            }]}))
+        });
+        let selection = select(&server, ApiProtocol::OpenAi, &[ProbeCheck::NativeTools]);
+        let report = execute(&selection).await;
+        let probe = &report.probe_reports[0];
+        assert!(matches!(
+            probe.detail,
+            ProbeDetails::NativeTools {
+                schema_valid: true,
+                tool_error: ToolNegativeResult::Native,
+                request_error,
+                ..
+            } if request_error == if status == 400 {
+                ToolNegativeResult::Gateway
+            } else {
+                ToolNegativeResult::Unknown
+            }
+        ));
+        assert_eq!(
+            probe.verdict,
+            if status == 400 {
+                ProbeVerdict::Mismatch
+            } else {
+                ProbeVerdict::Inconclusive
+            }
+        );
+        assert!(!serde_json::to_string(&report).unwrap().contains(TEST_KEY));
     }
 }
 
@@ -410,6 +982,56 @@ fn openai_text(prompt: &str, text: &str) -> Response {
         json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}],
         "usage":{"input_tokens":prompt.len()/4,"output_tokens":15}}),
     )
+}
+
+#[tokio::test]
+async fn messages_context_requires_complete_unambiguous_results() {
+    for (mode, verdict) in [
+        ("json", ProbeVerdict::Observed),
+        ("wrong", ProbeVerdict::Mismatch),
+        ("truncated", ProbeVerdict::Inconclusive),
+        ("duplicate", ProbeVerdict::Inconclusive),
+        ("prose", ProbeVerdict::Inconclusive),
+    ] {
+        let server = Mock::start(move |request| {
+            assert_eq!(request.body["max_tokens"], 256);
+            let input = request.body["messages"][0]["content"].as_str().unwrap();
+            let marker = |n| {
+                input
+                    .split_once(&format!("Reference {n}: "))
+                    .unwrap()
+                    .1
+                    .lines()
+                    .next()
+                    .unwrap()
+            };
+            let text = json!({
+                "first":marker(1),
+                "middle":if mode == "wrong" {"wrong"} else {marker(2)},
+                "last":marker(3)
+            })
+            .to_string();
+            let answer = match mode {
+                "prose" => format!("Possibly: {text}"),
+                "duplicate" => text.replacen('{', "{\"first\":\"another\",", 1),
+                _ => format!("```json\r\n{text}\r\n```"),
+            };
+            Response::json(json!({
+                "content":[{"type":"text","text":answer}],
+                "stop_reason": if mode == "truncated" {"max_tokens"} else {"end_turn"},
+                "usage":{"input_tokens":13620, "output_tokens":91}
+            }))
+        });
+        let options = select(&server, ApiProtocol::Anthropic, &[ProbeCheck::LongContext]);
+        assert_eq!(
+            estimate_verification(&options).unwrap().max_output_tokens,
+            768
+        );
+        let report = execute(&options).await;
+        assert_eq!(report.attempted_requests, 3);
+        assert_eq!(report.probe_reports[0].verdict, verdict, "mode={mode}");
+        assert!(!serde_json::to_string(&report).unwrap().contains("VX-"));
+    }
 }
 
 #[tokio::test]

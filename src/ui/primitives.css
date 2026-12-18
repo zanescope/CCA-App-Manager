@@ -692,9 +692,45 @@ label.field {
   background: var(--bg-surface);
 }
 
+.audit-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.audit-records {
+  flex: 1;
+  min-height: 0;
+  container-type: inline-size;
+  margin-top: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 40px;
+  scrollbar-gutter: stable;
+}
+
+.audit-records:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.audit-records thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-subtle);
+}
+
+.audit-records td {
+  overflow-wrap: anywhere;
+}
+
 .audit-table {
   width: 100%;
-  border-collapse: collapse;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 12.5px;
 }
 
@@ -718,6 +754,29 @@ label.field {
   color: var(--text-secondary);
   font-weight: 600;
   white-space: nowrap;
+}
+
+/* Expanded file hashes and newly loaded records must not move the columns. */
+.audit-table th:nth-child(1) { width: 118px; }
+.audit-table th:nth-child(2) { width: 110px; }
+.audit-table th:nth-child(3) { width: 108px; }
+.audit-table th:nth-child(4) { width: 24%; }
+
+.audit-records .status-badge {
+  max-width: 100%;
+  white-space: normal;
+}
+
+@container (max-width: 680px) {
+  .audit-table th,
+  .audit-table td {
+    padding-inline: 6px;
+  }
+
+  .audit-table th:nth-child(1) { width: 106px; }
+  .audit-table th:nth-child(2) { width: 98px; }
+  .audit-table th:nth-child(3) { width: 92px; }
+  .audit-table th:nth-child(4) { width: max(106px, 20%); }
 }
 
 /* Strictly for real file paths, commands, and SHA-256 hashes */
