@@ -220,6 +220,20 @@ function isOutputCount(el) {
   const parts = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(originalText);
   return parts.length === 2 && /^\d+$/.test(parts[0]) && parts[1] === " tokens";
 }
+// Project and workspace settings mount the same budget card without the
+// global settings ID. Limit the match to its breakdown, excluding sibling
+// skill lists and other tabular numbers (e.g. file sizes and prices).
+function isTokenBudget(el) {
+  if (el.closest("#customizations-token-usage")) return true;
+  const section = el.closest("section[aria-label]");
+  if (section && originalAttr(section, "aria-label") === "Context usage") return true;
+  const card = el.closest("div.mt-4 > div.flex.flex-col.gap-3");
+  if (!card) return false;
+  if (card.closest("[data-testid='project-customizations-content']")) return true;
+  const intro = card.parentElement.previousElementSibling?.querySelector(":scope > p.text-muted-foreground");
+  return !!intro && Array.from(intro.childNodes).some(n => n.nodeType === 3 &&
+    originalText(n).startsWith("The breakdown below shows token usage from customizations"));
+}
 function tokenLabel(el, text, attr) {
   // Keep the display unit even when an older verified overlay spells it out.
   if (text === "/ 1M tokens") return "/ 1M Token";
@@ -245,11 +259,7 @@ function tokenLabel(el, text, attr) {
   }
   if (el.matches(OUTPUT_TOKENS) && isOutputCount(el)) return text === "tokens" ? "Token" : tokenNumber(text);
   if (!TOKEN_NUMBER.test(text) || !el.matches("span.tabular-nums,h2 > span.text-muted-foreground")) return null;
-  const section = el.closest("section[aria-label]");
-  if (el.closest("#customizations-token-usage") || (section && originalAttr(section,"aria-label") === "Context usage")) {
-    return tokenNumber(text);
-  }
-  return null;
+  return isTokenBudget(el) ? tokenNumber(text) : null;
 }
 // React renders these counters as adjacent Text nodes. Keep every node in place
 // so a count or plural change remains under React's ownership.

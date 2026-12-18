@@ -30,11 +30,21 @@ async function mountClientTokenPanels(run) {
       ${component("function bNd(a)", ";function dNd(")}
       ${component("function iNd({summary:", ";function kNd(")}
       ${component("var MCc=", ";var SCc=")};
+      ${component("var SCc=", ",TCc=({workspaceUris:")};
       ${component("var gId=({tokenCount:", ";var hId=")};
       const host=document.createElement("div");
       host.id="ag-renderer";
       document.querySelector(".agy-shell").append(host);
       const root=createRoot(host), h=F.createElement;
+      // Both project settings and workspace settings omit the global
+      // customizations-token-usage ID. Exercise their real SCc > RCc rows.
+      const projectBudget = (project, rules, skills, limit) => h("div",
+        {"data-testid": project ? "project-customizations-content" : "settings-main-scroller"},
+        h(SCc,{tokenBase:{groups:[
+          {source:1,type:1,name:"Rules",numTokens:rules,children:[]},
+          {source:1,type:3,name:"Skills",numTokens:skills,children:[]},
+        ]},rulesBudget:limit,customizationBudget:limit}),
+        h("span",{className:"tabular-nums text-muted-foreground"},"20,000"));
       window.renderUsage = (usedTokens,maxTokens) => flushSync(()=>root.render(h(F.Fragment,null,
         h(iNd,{summary:{usedTokens,maxTokens,instructionTokens:1000,
           conversationTokens:usedTokens-1000,freeTokens:maxTokens-usedTokens},percent:6}),
@@ -42,7 +52,9 @@ async function mountClientTokenPanels(run) {
           tokenBase:{groups:[{source:1,type:1,name:"Rules",numTokens:59000,children:[]}]},
           rulesBudget:1000000, customizationBudget:1000000,
         })),
-        h("div",{"data-step-index":2},h(gId,{tokenCount:12345})))));
+        h("div",{"data-step-index":2},h(gId,{tokenCount:12345})),
+        projectBudget(true,811,6648,20000),
+        projectBudget(false,usedTokens,6648,maxTokens))));
       window.renderUsage(59000,1000000);`},
   });
   await run(app.outputFiles[0].text);
@@ -285,8 +297,17 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
       assert.match(initial, /59K \/ 1M Token/);
       assert.match(initial, /59K \/ 1M [个個] Token \(5\.9%\)/);
       assert.match(initial, /12\.3K Token/);
+      const readBudgets = () => run(`Array.from(document.querySelectorAll(
+        "#ag-renderer [data-testid='project-customizations-content'], #ag-renderer [data-testid='settings-main-scroller']"
+      ), box => [box.querySelector(":scope > div").textContent, box.querySelector(":scope > span.tabular-nums").textContent])`);
+      const [[project, sibling], [workspace, other]] = await readBudgets();
+      assert.match(project, /811 \/ 20K [个個] Token \(4\.1%\)/);
+      assert.match(project, /6,648 \/ 20K [个個] Token \(33\.2%\)/);
+      assert.match(workspace, /59K \/ 1M [个個] Token \(5\.9%\)/);
+      assert.deepEqual([sibling, other], ["20,000", "20,000"]);
       await run("renderUsage(999999,1000000000)");
       assert.match(await read(), /1M \/ 1B Token/);
+      assert.match((await readBudgets())[1][0], /1M \/ 1B [个個] Token/);
       console.log("PASS installed 2.40.0 context, budget and tool components", tw ? "zh-TW" : "zh-CN");
     }
     const samples = await run(`window.reviewSamples.map(({n,source,el,attr}) =>
