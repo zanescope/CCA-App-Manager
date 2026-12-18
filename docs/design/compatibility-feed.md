@@ -20,14 +20,19 @@
 
 关闭自动同步仍会读取本地有效缓存，手动刷新可主动联网。配置了签名源却没有有效快照时，会暂停自动恢复。关闭自动恢复后仍可检查版本或手动操作。
 
-## 通过 GitHub 自动发布兼容规则
+## GitHub 兼容规则预检与同步
 
 构建管理器时，默认从 [default.json](../../compatibility/default.json) 读取并嵌入公开地址和验签公钥。正式源为[签名兼容清单](https://raw.githubusercontent.com/zanescope/CCA-App-Manager/compatibility-feed/compatibility.json)。定制构建需单独配置验签公钥。显式设置编译变量可覆盖内置配置，将地址和公钥同时设置为空字符串可构建离线版。
 
+默认渠道使用 [policy.json](../../compatibility/policy.json) 的 `default` 标识。原有 `stateId` 和 `cacheId` 是已安装设备的目录摘要，分别用于恢复偏好、CC Switch 导入选择和系统关联，以及签名缓存和版本下限。改名时保留这些目录，无需复制或重置用户数据。定制渠道和使用独立密钥的缓存继续单独存储。
+
+切换期间先验证原始 Ed25519 签名，再比对 `previousPayloadSha256` 中 r1、r2 的原始载荷摘要。只有内置公钥和默认渠道可以使用这两份历史清单。缓存保留原始签名字节，过期规则不可生效，旧序号仍参与防回退。即使规则和词库没有变化，切换标识也需要递增序号。只识别旧标识的管理器需要升级一次才能接收切换后的快照。
+
 - 在主分支修改 [policy.json](../../compatibility/policy.json) 中的兼容选择，或者提交已重新编译的九份词库和清单。仅在完成对应构建验证后添加 `verified` 规则。文件内容按原始字节计算摘要，须保留 LF 换行。
-- [发布工作流](https://github.com/zanescope/CCA-App-Manager/actions/workflows/publish-compatibility.yml) 在兼容策略或词库合入主分支后执行，也会每六小时检查 [安装目录](https://github.com/zanescope/cca-app-mirror/blob/main/catalog/catalog.json)。仅接收指定镜像仓库的下载地址。目录时间回退、签名无效、词库缺失或摘要不一致都会中止发布。
+- [同步工作流](https://github.com/zanescope/CCA-App-Manager/actions/workflows/publish-compatibility.yml) 在兼容配置、签名脚本、工作流或词库合入主分支后执行，也会每六小时检查 [安装目录](https://github.com/zanescope/cca-app-mirror/blob/main/catalog/catalog.json)。仅接收指定镜像仓库的下载地址。目录时间回退、签名无效、词库缺失或摘要不一致都会中止发布。
+- 仓库变量 `CCA_COMPATIBILITY_PUBLISH` 缺失、值为 `paused` 或其他未识别值时，仅执行只读预检。预检验证密钥、已有快照和全部资源，计算下一个序号。手动运行和 `renew` 均无法越过此开关。只有该变量等于 `enabled` 且预检通过，写入数据分支的任务才会运行。迁移上线须先取得明确确认。
 - 签名有效期 120 天。输入不变且剩余有效期超过 30 天时只验收已发布内容。需要提前续期时，在 Actions 手动运行工作流并勾选 `renew`。发布会分配新序号，单次快进提交切换清单和全部资源。切勿重建数据分支、删除已签发的目录或回退分支指针。
-- GitHub Actions 的签名环境仅允许主分支使用密钥 `CCA_COMPATIBILITY_PKCS8`（Ed25519 PKCS#8 DER 的 Base64）。密钥只注入离线签名步骤。禁止把私钥写入仓库、构建日志或普通变量。更新签名脚本及工作流前应审核差异。
+- GitHub Actions 的 `signed-compatibility` 环境仅允许主分支使用密钥 `CCA_COMPATIBILITY_PKCS8`（Ed25519 PKCS#8 DER 的 Base64）。密钥只注入离线密钥校验及签名步骤。校验使用独立于清单格式的一次性随机挑战，不输出签名。禁止把私钥写入仓库、构建日志或普通变量。更新签名脚本及工作流前应审核差异。
 - 发布后工作流从公开地址逐项校验。GitHub Raw 的地区缓存节点可能在约 5 分钟内继续返回上一个签名版本。管理器会保留可用的已签名快照，已经接收新版的设备拒绝旧序号。若线上内容不正确，恢复正确的策略、词库或镜像配置，再以更高序号签发。维护者应关注定时工作流运行情况和过期提示。
 
 ## 为定制构建配置独立签名源

@@ -7,6 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { channel, policy } from "./compatibility-identity.mjs";
+import { apps } from "./pack-schema.mjs";
 
 const tool = fileURLToPath(new URL("./sign-compatibility.mjs", import.meta.url));
 
@@ -18,6 +20,9 @@ function publisher(t) {
     fs.rmSync(cwd, { recursive: true });
   });
   const env = { ...process.env, CCA_COMPATIBILITY_PRIVATE_KEY_FILE: path.join(cwd, "key.pem") };
+  delete env.CCA_COMPATIBILITY_PKCS8;
+  delete env.GITHUB_OUTPUT;
+  delete env.FORCE_RENEW;
   const run = (...args) => spawnSync(process.execPath, [tool, ...args], { cwd, env, encoding: "utf8" });
   const generate = run("keygen", "key.pem");
   assert.equal(generate.status, 0, generate.stderr);
@@ -26,6 +31,81 @@ function publisher(t) {
   env.CCA_COMPATIBILITY_PUBLIC_KEY = publicKey;
   return { cwd, env, run, publicKey };
 }
+
+test("only an authenticated pinned predecessor can move to the default channel", t => {
+  const { cwd, env, publicKey } = publisher(t);
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const write = (name, value) => fs.writeFileSync(path.join(cwd, name), JSON.stringify(value));
+  const read = name => JSON.parse(fs.readFileSync(path.join(cwd, name)));
+  const digest = data => crypto.createHash("sha256").update(data).digest("hex");
+  const run = (script, ...args) => spawnSync(process.execPath, ["scripts/" + script + ".mjs", ...args],
+    { cwd, env, encoding: "utf8" });
+  const ok = result => assert.equal(result.status, 0, result.stderr);
+  // Build a self-contained publisher with a disposable trust anchor. No real
+  // signing key, production envelope or network request is used by this test.
+  for (const name of ["scripts/compatibility-identity.mjs", "scripts/pack-schema.mjs",
+    "scripts/publish-compatibility.mjs", "scripts/sign-compatibility.mjs",
+    "mirror-kit/scripts/lib/catalog-entry.mjs", "compatibility/policy.json"]) {
+    fs.mkdirSync(path.dirname(path.join(cwd, name)), { recursive: true });
+    fs.copyFileSync(path.join(root, name), path.join(cwd, name));
+  }
+  const packs = "crates/foundation/i18n-pack/packs";
+  fs.cpSync(path.join(root, packs), path.join(cwd, packs), { recursive: true });
+  const catalog = {
+    schemaVersion: 1, publishedAt: new Date().toISOString(), allowedRedirectHosts: [],
+    apps: apps.map(app => ({
+      id: app + "-desktop", version: "1.0", kind: "desktop", platform: "windows-x64",
+      installerKind: "native-installer", sha256: "ab".repeat(32), sizeBytes: 11,
+      sources: [{ kind: "official", priority: 1,
+        url: "https://github.com/zanescope/cca-app-mirror/releases/download/test/" + app }],
+    })),
+  };
+  write("catalog.json", catalog);
+  write("previous-catalog.json", catalog);
+  const old = { ...policy, flavorId: "retired-fixture", revision: 2,
+    expiresAt: new Date(Date.now() + 90 * 86_400_000).toISOString(),
+    catalogUrl: "https://example.org/2/catalog.json", catalogSha256: digest(JSON.stringify(catalog)),
+    manifestUrl: "https://example.org/2/packs/manifest.json",
+    manifestSha256: digest(fs.readFileSync(path.join(cwd, packs, "manifest.json"))) };
+  const key = crypto.createPrivateKey(fs.readFileSync(env.CCA_COMPATIBILITY_PRIVATE_KEY_FILE));
+  const signed = data => {
+    const payload = JSON.stringify(data);
+    const signature = crypto.sign(null, Buffer.from("CCA compatibility feed v1\n" + payload), key);
+    return { payload, signature: signature.toString("hex") };
+  };
+  const previous = signed(old);
+  write("compatibility/default.json", { ...channel, publicKey, stateId: digest(old.flavorId),
+    previousPayloadSha256: [digest(previous.payload)] });
+  const publish = mode => run("publish-compatibility", mode, cwd);
+  write("previous.json", { ...previous, signature: "00".repeat(64) });
+  assert.notEqual(publish("plan").status, 0);
+  write("previous.json", signed({ ...old, revision: 1 }));
+  assert.notEqual(publish("plan").status, 0, "even a genuine unlisted payload is rejected");
+  write("previous.json", previous);
+  ok(publish("plan"));
+  const next = read("release.json");
+  assert.equal(next.flavorId, "default");
+  assert.equal(next.revision, 3, "the identity change alone requires a new revision");
+  assert.ok(!fs.existsSync(path.join(cwd, "publish")));
+  write("release.json", { ...next, revision: 2 });
+  assert.notEqual(publish("sign").status, 0);
+  write("release.json", { ...next, flavorId: "unrelated" });
+  assert.notEqual(publish("sign").status, 0);
+  write("release.json", { ...next, flavorId: old.flavorId });
+  assert.notEqual(publish("sign").status, 0);
+  write("release.json", next);
+  ok(publish("sign"));
+  ok(run("sign-compatibility", "verify", "publish/compatibility.json"));
+  const snapshot = JSON.parse(read("publish/compatibility.json").payload);
+  assert.equal(snapshot.flavorId, policy.flavorId);
+  assert.equal(snapshot.revision, 3);
+  assert.equal(snapshot.manifestSha256, old.manifestSha256);
+  assert.equal(snapshot.catalogSha256, old.catalogSha256);
+  env.CCA_COMPATIBILITY_PKCS8 = key.export({ format: "der", type: "pkcs8" }).toString("base64");
+  ok(run("sign-compatibility", "check-key"));
+  write("compatibility/default.json", channel);
+  assert.notEqual(run("sign-compatibility", "check-key").status, 0);
+});
 
 test("compatibility publisher pins both manifests, signs offline and rejects mutations", t => {
   const { cwd, env, run, publicKey } = publisher(t);

@@ -18,7 +18,7 @@ const REGISTERED_APPS: &str = r"Software\RegisteredApplications";
 const SCHEME: &str = "ccswitch";
 
 fn program_id(flavor: &BuildFlavor) -> String {
-    let digest = workbench::sha256_hex(flavor.flavor_id.as_bytes());
+    let digest = workbench::flavor_state_id(&flavor.flavor_id);
     format!("CCA.Import.{}", &digest[..16])
 }
 

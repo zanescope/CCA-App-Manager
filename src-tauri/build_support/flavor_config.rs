@@ -148,6 +148,15 @@ pub fn compile(
     if flavor.schema_version != 2 || !valid_id(&flavor.flavor_id) {
         return Err("invalid flavor identity or schemaVersion");
     }
+    // A retired built-in ID must never become a custom build with access to
+    // the default user's preferences or permission to enable a portal.
+    let id = flavor.flavor_id.to_ascii_lowercase();
+    if hex::encode(ring::digest::digest(&ring::digest::SHA256, id.as_bytes()))
+        == identity::default_channel().state_id
+        || id == identity::default_flavor_id()
+    {
+        flavor.flavor_id = identity::default_flavor_id().into();
+    }
     if !flavor.always_allow_official_subscription {
         return Err("alwaysAllowOfficialSubscription must be true");
     }

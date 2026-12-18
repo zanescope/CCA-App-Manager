@@ -51,6 +51,50 @@ fn release(n: u32) -> Value {
 }
 
 #[test]
+fn default_uses_stable_paths_and_does_not_share_with_another_channel_or_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut coord = coordinator(tmp.path());
+    let channel = crate::identity::default_channel();
+    let source = Source::new(channel.url, channel.public_key, AddressPolicy::PublicHttps).unwrap();
+    let other = Source::new(
+        channel.url,
+        &hex(key().public_key().as_ref()),
+        AddressPolicy::PublicHttps,
+    )
+    .unwrap();
+    coord.flavor_id = crate::default_flavor_id().into();
+    assert_eq!(coord.flavor_id, "default");
+    let path = source.directory(&coord).unwrap();
+    assert!(path.ends_with(format!("compatibility-{}", channel.cache_id)));
+    assert_eq!(crate::flavor_state_id(&coord.flavor_id), channel.state_id);
+    assert_ne!(path, other.directory(&coord).unwrap());
+    coord.flavor_id = "custom".into();
+    assert_ne!(path, source.directory(&coord).unwrap());
+    assert_eq!(crate::flavor_state_id("custom"), sha256_hex(b"custom"));
+}
+
+#[tokio::test]
+async fn neutral_channel_keeps_its_revision_floor_and_rejects_foreign_payloads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut coord = coordinator(tmp.path());
+    coord.flavor_id = crate::default_flavor_id().into();
+    let key = key();
+    let mut input = release(3);
+    input["flavorId"] = json!(coord.flavor_id);
+    let source = serve(&key, input.clone(), vec![]);
+    assert_eq!(source.sync(&coord, true).await.unwrap().revision, 3);
+    for (id, rev) in [("other", 4), ("test", 3), (crate::default_flavor_id(), 2)] {
+        input["flavorId"] = json!(id);
+        input["revision"] = json!(rev);
+        assert!(serve(&key, input.clone(), vec![])
+            .sync(&coord, true)
+            .await
+            .is_err());
+        assert_eq!(source.load(&coord).unwrap().revision, 3);
+    }
+}
+
+#[test]
 fn verifies_the_node_publishers_envelope() {
     // Public test vector produced by scripts/sign-compatibility.mjs with a disposable key.
     let source = Source::new(

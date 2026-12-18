@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "flavorId": "community",
+  "flavorId": "default",
   "managerUrl": "https://github.com/zanescope/CCA-App-Manager/releases",
   "rules": [
     {

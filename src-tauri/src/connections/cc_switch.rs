@@ -30,7 +30,7 @@ impl ConnectionIpcState {
 
     pub(crate) fn with_import_preferences(mut self, root: &Path) -> Self {
         // Editions can share a state directory, but opting in applies to just this edition.
-        let id = workbench::sha256_hex(self.flavor.flavor_id.as_bytes());
+        let id = workbench::flavor_state_id(&self.flavor.flavor_id);
         self.cc_switch_preference = Some(root.join(format!("cc-switch-import-{id}.json")));
         self
     }

@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { apps, locales, parseUniqueJson } from "./pack-schema.mjs";
+import { channel, policy, isPreviousPayload } from "./compatibility-identity.mjs";
 
 const [mode, workspace] = process.argv.slice(2);
 const dir = path.resolve(workspace);
@@ -15,8 +16,6 @@ const work = file => path.join(dir, file);
 const read = file => parseUniqueJson(fs.readFileSync(file, "utf8"), file);
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const sha = file => digest(fs.readFileSync(file));
-const channel = read("compatibility/default.json");
-const policy = read("compatibility/policy.json");
 const manifest = "crates/foundation/i18n-pack/packs/manifest.json";
 const previous = work("previous.json");
 const staged = work("publish");
@@ -36,8 +35,10 @@ function signer(...args) {
 
 function snapshot(file, old = false) {
   signer(old ? "verify-previous" : "verify", file);
-  const value = parseUniqueJson(read(file).payload, "payload");
-  assert.equal(value.flavorId, policy.flavorId);
+  const { payload } = read(file);
+  const value = parseUniqueJson(payload, "payload");
+  assert.ok(value.flavorId === policy.flavorId || isPreviousPayload(payload, channel.publicKey),
+    "Unexpected signed channel");
   return value;
 }
 
@@ -83,7 +84,7 @@ function plan() {
     assert.ok(Date.parse(read(catalog).publishedAt) >= Date.parse(read(prior).publishedAt),
       "Mirror catalog would roll back");
   }
-  const changed = !old || process.env.FORCE_RENEW === "true" ||
+  const changed = !old || old.flavorId !== policy.flavorId || process.env.FORCE_RENEW === "true" ||
     old.manifestSha256 !== sha(manifest) || old.catalogSha256 !== sha(catalog) ||
     old.managerUrl !== policy.managerUrl || JSON.stringify(old.rules) !== JSON.stringify(policy.rules) ||
     Date.parse(old.expiresAt) < Date.now() + 30 * days;
@@ -92,11 +93,13 @@ function plan() {
       ...policy, revision: (old?.revision ?? 0) + 1, expiresAt: new Date(Date.now() + 120 * days).toISOString(),
     };
     fs.writeFileSync(work("release.json"), JSON.stringify(release), { flag: "wx" });
-    console.log("Preparing compatibility revision", release.revision);
+    console.log(mode === "preflight" ? "Preview only, proposed revision" : "Preparing compatibility revision", release.revision);
   } else {
     console.log("No changes to published revision", old.revision);
   }
-  if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, "publish=" + changed + "\n");
+  if (mode === "plan" && process.env.GITHUB_OUTPUT) {
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, "publish=" + changed + "\n");
+  }
 }
 
 async function download(url, limit) {
@@ -130,7 +133,19 @@ async function verifyLive() {
   console.log("Public release verified:", release.revision, "catalog and", files.length, "language packs");
 }
 
-if (mode === "plan") {
+if (mode === "preflight") {
+  fs.mkdirSync(dir);
+  fs.writeFileSync(previous, await download(channel.url, 256 * 1024), { flag: "wx" });
+  const current = snapshot(previous, true);
+  fs.writeFileSync(work("previous-catalog.json"), await download(current.catalogUrl, 512 * 1024), { flag: "wx" });
+  fs.writeFileSync(catalog, await download(
+    "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json", 512 * 1024
+  ), { flag: "wx" });
+  plan();
+  await verifyLive();
+  assert.ok(!fs.existsSync(staged));
+  console.log("Read-only preflight completed");
+} else if (mode === "plan") {
   plan();
 } else if (mode === "sign") {
   signer("stage", work("release.json"), staged, "--manifest", manifest, "--catalog", catalog,

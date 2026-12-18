@@ -78,6 +78,10 @@ fn default_build_accepts_custom_endpoints_and_has_no_distributor_presets() {
     );
     assert_eq!(default_build.flavor_id, workbench::default_flavor_id());
     assert!(default_build.allowed_endpoint_hosts.is_empty() && default_build.presets.is_empty());
+    let mut source = locked_source();
+    source["flavorId"] = json!(default_build.flavor_id.to_ascii_uppercase());
+    let normalized = compile(Some(&serde_json::to_vec(&source).unwrap())).unwrap();
+    assert_eq!(normalized.flavor_id, default_build.flavor_id);
 }
 
 #[test]

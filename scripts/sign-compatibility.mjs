@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isIP } from "node:net";
 import { apps, locales, parseUniqueJson } from "./pack-schema.mjs";
+import { channel, policy, isPreviousPayload } from "./compatibility-identity.mjs";
 import { ALLOWED_PLATFORMS, catalogEntry, catalogSource, SHA256_RE } from "../mirror-kit/scripts/lib/catalog-entry.mjs";
 
 const domain = "CCA compatibility feed v1\n";
@@ -145,6 +146,25 @@ function publicHex(privateKey) {
   return Buffer.from(jwk.x, "base64url").toString("hex");
 }
 
+function signingKey(keyFile, secret) {
+  return crypto.createPrivateKey(secret
+    ? { key: Buffer.from(secret, "base64"), type: "pkcs8", format: "der" }
+    : fs.readFileSync(keyFile));
+}
+
+// A fresh challenge outside the feed domain proves the Actions secret matches
+// the embedded key. It produces no reusable feed signature or artifact.
+function checkKey() {
+  const secret = process.env.CCA_COMPATIBILITY_PKCS8?.trim();
+  check(secret, "Missing signing secret");
+  const key = signingKey(null, secret);
+  check(publicHex(key) === channel.publicKey, "Incorrect signing key");
+  const challenge = Buffer.concat([Buffer.from("CCA key check\n"), crypto.randomBytes(32)]);
+  const proof = crypto.sign(null, challenge, key);
+  check(crypto.verify(null, challenge, crypto.createPublicKey(key), proof), "Key check failed");
+  console.log("Compatibility signing key verified");
+}
+
 function sign() {
   const staging = command === "stage";
   const base = process.env.CCA_COMPATIBILITY_URL;
@@ -173,8 +193,11 @@ function sign() {
     check(["--manifest", "--catalog", "--previous"].includes(flag) && file && !seen.has(flag), "Invalid argument");
     seen.add(flag);
     if (flag === "--previous") {
-      const previous = verify(json(readBytes(file)), true);
-      check(previous.flavorId === release.flavorId && previous.revision < release.revision,
+      const envelope = json(readBytes(file));
+      const previous = verify(envelope, true);
+      const migrating = release.flavorId === policy.flavorId &&
+        isPreviousPayload(envelope.payload, process.env.CCA_COMPATIBILITY_PUBLIC_KEY.trim().toLowerCase());
+      check((previous.flavorId === release.flavorId || migrating) && previous.revision < release.revision,
         "Expected a newer revision for the same flavor");
       continue;
     }
@@ -196,10 +219,10 @@ function sign() {
     release[pin] = hash;
   }
   validate(release);
-  const privateKey = crypto.createPrivateKey(secret
-    ? { key: Buffer.from(secret, "base64"), type: "pkcs8", format: "der" }
-    : fs.readFileSync(keyFile));
+  check(digest(release.flavorId.toLowerCase()) !== channel.stateId, "Retired channel ID");
+  const privateKey = signingKey(keyFile, secret);
   const key = publicHex(privateKey);
+  check(key !== channel.publicKey || release.flavorId === policy.flavorId, "Incorrect channel for built-in key");
   const pinned = process.env.CCA_COMPATIBILITY_PUBLIC_KEY;
   check(!pinned || pinned.trim().toLowerCase() === key, "Signing key does not match CCA_COMPATIBILITY_PUBLIC_KEY");
   const payload = JSON.stringify(release);
@@ -245,7 +268,9 @@ function verify(envelope, allowExpired = false) {
 }
 
 try {
-  if (command === "keygen" && input && !output) {
+  if (command === "check-key" && !input) {
+    checkKey();
+  } else if (command === "keygen" && input && !output) {
     const { privateKey } = crypto.generateKeyPairSync("ed25519");
     fs.writeFileSync(input, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600, flag: "wx" });
     console.log(publicHex(privateKey));

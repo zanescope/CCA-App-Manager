@@ -74,6 +74,20 @@ async fn github_signed_compatibility_roundtrip() {
     let original = fs::read(&active).unwrap();
     let snapshot: Cache = serde_json::from_slice(&original).unwrap();
     let release = source.verify(&snapshot.envelope, &flavor).unwrap();
+    let wire: Release = serde_json::from_str(&snapshot.envelope.payload).unwrap();
+    assert_eq!(release.flavor_id, flavor);
+    if wire.flavor_id != flavor {
+        // Reconstruct pre-upgrade locations from the authenticated historical
+        // envelope. A renamed channel must reuse both, even on the first launch.
+        assert_eq!(
+            crate::flavor_state_id(&flavor),
+            sha256_hex(wire.flavor_id.as_bytes())
+        );
+        let old_cache = sha256_hex(&[source.key.as_slice(), wire.flavor_id.as_bytes()].concat());
+        assert!(directory.ends_with(format!("compatibility-{old_cache}")));
+        assert!(source.verify(&snapshot.envelope, "unrelated").is_err());
+        assert_eq!(fs::read(&active).unwrap(), original);
+    }
     assert_eq!(release.revision, feed.revision);
     assert!(release.expires_at > Utc::now());
     assert_eq!(release.manifest_sha256.as_deref(), Some(digest));

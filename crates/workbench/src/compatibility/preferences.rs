@@ -48,7 +48,7 @@ fn folder(coordinator: &OperationCoordinator) -> PathBuf {
         .shared_state
         .base_dir()
         .join("client-compatibility")
-        .join(tx_engine::sha256_hex(coordinator.flavor_id.as_bytes()))
+        .join(crate::flavor_state_id(&coordinator.flavor_id))
 }
 
 // Squirrel replaces its versioned Claude directory on upgrades. Only canonical

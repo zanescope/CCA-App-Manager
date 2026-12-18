@@ -10,6 +10,16 @@ mod analysis_cache;
 mod identity;
 pub use analysis_cache::configure_analysis_cache;
 pub use identity::default_flavor_id;
+
+/// Keep opt-ins and Windows protocol associations stable across channel renames.
+pub fn flavor_state_id(flavor: &str) -> String {
+    if flavor == default_flavor_id() {
+        identity::default_channel().state_id.to_owned()
+    } else {
+        tx_engine::sha256_hex(flavor.as_bytes())
+    }
+}
+
 pub mod audit_store;
 pub mod claude_protocol;
 mod client_adapter;

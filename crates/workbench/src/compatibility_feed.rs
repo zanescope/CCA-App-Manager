@@ -332,15 +332,7 @@ impl Source {
         ) {
             // The publisher and unconfigured builds share a checked-in trust anchor.
             (None, None) if flavor == crate::default_flavor_id() => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct Channel<'a> {
-                    url: &'a str,
-                    public_key: &'a str,
-                }
-                let channel: Channel<'_> =
-                    serde_json::from_str(include_str!("../../../compatibility/default.json"))
-                        .map_err(|_| invalid())?;
+                let channel = crate::identity::default_channel();
                 (channel.url, channel.public_key)
             }
             (url, key) => (
@@ -366,8 +358,17 @@ impl Source {
         })
     }
 
+    fn uses_default_key(&self, flavor: &str) -> bool {
+        flavor == crate::default_flavor_id()
+            && decode_hex(crate::identity::default_channel().public_key) == Some(self.key)
+    }
+
     fn directory(&self, coord: &OperationCoordinator) -> Result<PathBuf, WorkbenchError> {
-        let channel = sha256_hex(&[self.key.as_slice(), coord.flavor_id.as_bytes()].concat());
+        let channel = if self.uses_default_key(&coord.flavor_id) {
+            crate::identity::default_channel().cache_id.to_owned()
+        } else {
+            sha256_hex(&[self.key.as_slice(), coord.flavor_id.as_bytes()].concat())
+        };
         let base = checked_path(coord.shared_state.base_dir())?;
         Ok(checked_path(
             &base.join(format!("compatibility-{channel}")),
@@ -383,6 +384,17 @@ impl Source {
             .map_err(|_| signature_failed())?;
         let mut release: Release =
             serde_json::from_str(&envelope.payload).map_err(|_| invalid())?;
+        // Only normalize the parsed view of an authenticated historical payload.
+        // Keep its original bytes for signature verification and same-revision checks.
+        if release.flavor_id != flavor && self.uses_default_key(flavor) {
+            let digest = sha256_hex(envelope.payload.as_bytes());
+            if crate::identity::default_channel()
+                .previous_payload_sha256
+                .contains(&digest.as_str())
+            {
+                release.flavor_id = flavor.into();
+            }
+        }
         release.validate(flavor, self.policy)?;
         Ok(release)
     }

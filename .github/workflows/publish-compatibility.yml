@@ -1,10 +1,12 @@
-name: Publish signed client compatibility
+name: Verify and sync signed client compatibility
 
 on:
   push:
     branches: [main]
     paths:
-      - compatibility/policy.json
+      - compatibility/**
+      - scripts/*compatibility*.mjs
+      - .github/workflows/publish-compatibility.yml
       - crates/foundation/i18n-pack/packs/**
   schedule:
     - cron: '23 0,6,12,18 * * *'
@@ -16,26 +18,46 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: signed-compatibility
   cancel-in-progress: false
 
 jobs:
-  publish:
+  preflight:
     if: github.repository == 'zanescope/CCA-App-Manager' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: signed-compatibility
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test the offline signer with ephemeral keys
+        run: node --test scripts/test-compatibility.mjs
+      - name: Verify the environment key with a disposable challenge
+        env:
+          CCA_COMPATIBILITY_PKCS8: ${{ secrets.CCA_COMPATIBILITY_PKCS8 }}
+        run: node scripts/sign-compatibility.mjs check-key
+      - name: Check the live feed and plan the next revision without signing
+        if: vars.CCA_COMPATIBILITY_PUBLISH != 'enabled'
+        run: node scripts/publish-compatibility.mjs preflight "$RUNNER_TEMP/preflight"
+
+  publish:
+    needs: preflight
+    if: vars.CCA_COMPATIBILITY_PUBLISH == 'enabled'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
     timeout-minutes: 18
-    environment: community-compatibility
+    environment: signed-compatibility
     steps:
       - name: Select an isolated staging directory
         run: echo "FEED=$RUNNER_TEMP/cca-compatibility" >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Test the offline signer with ephemeral keys
-        run: node --test scripts/test-compatibility.mjs
       - name: Read the previous signed release and the mirror catalog
         id: plan
         env:

@@ -25,6 +25,8 @@ path = "src/main.rs"
 test = false
 
 [build-dependencies]
+ring.workspace = true
+hex = "0.4"
 base64 = "0.22"
 png = "0.18"
 roxmltree = "0.20"
