@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to build (e.g. v0.1.0-rc.1)"
+        description: "Existing release tag to build (e.g. v1.0.0)"
         required: true
         type: string
+      intel_macos:
+        description: "Use an Intel Mac runner for verification and both DMGs if ARM runners are unavailable"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -17,23 +21,50 @@ permissions:
   attestations: write
 
 concurrency:
-  group: release-${{ inputs.release_tag || github.ref }}
+  group: release-refs/tags/${{ inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  source:
+    name: Pin the release tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.release_tag || github.ref_name }}
+          persist-credentials: false
+      - id: source
+        env:
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]]
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Building $TAG from $commit" >> "$GITHUB_STEP_SUMMARY"
+
   verify:
+    needs: source
     name: Pre-Release Quality & Dual-Flavor Gate (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os:
+          - ubuntu-24.04
+          - windows-latest
+          - ${{ inputs.intel_macos && 'macos-15-intel' || 'macos-latest' }}
     runs-on: ${{ matrix.os }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
       - name: Free Linux runner disk space before Rust workspace verification
         if: runner.os == 'Linux'
         run: |
@@ -75,7 +106,7 @@ jobs:
 
   build:
     name: Build (${{ matrix.label }})
-    needs: verify
+    needs: [source, verify]
     strategy:
       fail-fast: false
       matrix:
@@ -85,11 +116,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundles: nsis,msi
           - label: macos-arm64
-            os: macos-latest
+            os: ${{ inputs.intel_macos && 'macos-15-intel' || 'macos-latest' }}
             target: aarch64-apple-darwin
             bundles: dmg
           - label: macos-x64
-            os: macos-latest
+            os: ${{ inputs.intel_macos && 'macos-15-intel' || 'macos-latest' }}
             target: x86_64-apple-darwin
             bundles: dmg
           - label: linux-x64
@@ -100,7 +131,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
       - name: Free Linux runner disk space before release bundle build
         if: runner.os == 'Linux'
         run: |
@@ -169,9 +201,20 @@ jobs:
 
   publish:
     name: Checksums, Provenance Attestation & GitHub Release
-    needs: build
+    needs: [source, build]
     runs-on: ubuntu-24.04
     steps:
+      - name: Confirm the tag still points to the tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.release_tag || github.ref_name }}
+          persist-credentials: false
+      - name: Check the source and isolate release files
+        env:
+          COMMIT: ${{ needs.source.outputs.commit }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          test ! -e release-assets
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
