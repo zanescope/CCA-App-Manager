@@ -14,7 +14,9 @@ fn uninstall_fixture(
     let guard = PathGuard::empty();
     guard.allow_root(base).unwrap();
     let coordinator = OperationCoordinator::new(
-        SharedStateRoot::with_base_dir(base.join("shared")),
+        // The L4 switch guard rejects linked state ancestors, including
+        // macOS's /var alias. Keep the profile spelling to test alias handling.
+        SharedStateRoot::with_base_dir(base.canonicalize().unwrap().join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
         "community",
@@ -143,7 +145,10 @@ fn interrupted_deletion_must_still_be_authorized_for_the_current_home() {
                 workbench::UninstallFault::BeforeDeleteAfterJournal,
             )
             .unwrap_err();
-        assert!(crash.message.contains("BeforeDeleteAfterJournal"));
+        assert!(
+            crash.message.contains("BeforeDeleteAfterJournal"),
+            "unexpected error before fault injection (l4={l4}): {crash:?}"
+        );
         let moved = coord.with_codex_config_path(base.path().join("different/config.toml"));
         let preview = moved
             .preview_managed_uninstall(&id, &UninstallSelection::default(), &[], &[])
