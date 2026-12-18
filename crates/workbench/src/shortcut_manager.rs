@@ -17,11 +17,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fs_guard::is_symlink_or_reparse;
+#[cfg(windows)]
 use serde::{Deserialize, Serialize};
-use tx_engine::{
-    create_synced_directories, file_sha256_hex, sha256_hex, write_atomic_json, SharedStateRoot,
-};
+#[cfg(windows)]
+use tx_engine::{create_synced_directories, write_atomic_json};
+use tx_engine::{file_sha256_hex, sha256_hex, SharedStateRoot};
 
+#[cfg(windows)]
 use crate::claude_protocol::{
     normalize_exe_compare_key, path_is_inside_root, strip_extended_prefix,
 };
@@ -79,6 +81,7 @@ pub struct ShortcutSyncSpec {
     pub is_portable_copy: bool,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ManagedShortcutSlot {
@@ -90,6 +93,7 @@ struct ManagedShortcutSlot {
     managed_target_path: String,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShortcutManagedState {
@@ -100,14 +104,17 @@ struct ShortcutManagedState {
     updated_at: String,
 }
 
+#[cfg(windows)]
 fn state_dir_for_app(shared: &SharedStateRoot, app: &str) -> PathBuf {
     shared.base_dir().join("shortcut-backups").join(app)
 }
 
+#[cfg(windows)]
 fn state_file_for_app(shared: &SharedStateRoot, app: &str) -> PathBuf {
     state_dir_for_app(shared, app).join("state.json")
 }
 
+#[cfg(windows)]
 fn load_state(shared: &SharedStateRoot, app: &str) -> Option<ShortcutManagedState> {
     let path = state_file_for_app(shared, app);
     let raw = fs::read(path).ok()?;
@@ -204,6 +211,7 @@ pub fn ensure_codex_portable_launcher(
     Ok((launcher_path, spec.exe_path))
 }
 
+#[cfg(windows)]
 fn desktop_shortcut_name(app: &str) -> Option<&'static str> {
     match app {
         "claude" => Some("Claude.lnk"),
@@ -212,6 +220,7 @@ fn desktop_shortcut_name(app: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(windows)]
 fn start_menu_portable_shortcut_name(app: &str) -> Option<&'static str> {
     match app {
         "claude" => Some("Claude（便携副本）.lnk"),
@@ -220,6 +229,7 @@ fn start_menu_portable_shortcut_name(app: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(windows)]
 fn existing_official_start_menu_candidates(app: &str, programs_dir: &Path) -> Vec<PathBuf> {
     match app {
         "claude" => vec![

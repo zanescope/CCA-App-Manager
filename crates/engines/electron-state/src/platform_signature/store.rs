@@ -676,10 +676,7 @@ pub(super) fn verify_windows_store_package_provenance(
 /// belongs strictly to `expected_package_name` (the trailing `_` excludes sibling package names
 /// such as `OpenAI.CodexPrimaryRuntime_...` when looking up `OpenAI.Codex`).
 #[cfg(any(windows, test))]
-fn package_full_name_matches_expected(
-    full_name: &str,
-    expected_package_name: &str,
-) -> bool {
+fn package_full_name_matches_expected(full_name: &str, expected_package_name: &str) -> bool {
     let expected = expected_package_name.trim();
     if expected.is_empty() || full_name.len() <= expected.len() {
         return false;
