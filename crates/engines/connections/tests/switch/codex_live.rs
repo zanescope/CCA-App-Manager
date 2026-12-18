@@ -6,7 +6,12 @@ const OTHER: &str = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab1";
 
 fn thread_fixture() -> (tempfile::TempDir, Fixture, PathBuf) {
     let (tmp, f) = configured();
-    let file = f.rollout("sessions/one.jsonl", THREAD, "openai");
+    // Windows runners may expose TEMP via an 8.3 alias. Seed the database
+    // from the physical file, as the reader never resolves untrusted DB paths.
+    let file = f
+        .rollout("sessions/one.jsonl", THREAD, "openai")
+        .canonicalize()
+        .unwrap();
     let db = f.db();
     db.execute_batch("ALTER TABLE threads ADD COLUMN rollout_path TEXT;")
         .unwrap();
@@ -26,7 +31,10 @@ fn sync_thread_only_changes_the_selected_conversation_in_both_directions() {
     let (_tmp, f, file) = thread_fixture();
     let engine = f.engine();
     let db = f.db();
-    let custom = f.rollout("sessions/custom.jsonl", OTHER, "third-party");
+    let custom = f
+        .rollout("sessions/custom.jsonl", OTHER, "third-party")
+        .canonicalize()
+        .unwrap();
     db.execute(
         "INSERT INTO threads VALUES (?1, 'third-party', 'custom', 1, ?2)",
         params![OTHER, custom.to_str().unwrap()],
@@ -155,6 +163,40 @@ fn sync_thread_does_not_write_when_the_database_is_busy() {
     let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
     let work = root.join("connection-codex/sync-work");
     assert!(fs::read_dir(work).unwrap().next().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_thread_checks_aliases_for_conflicting_bindings() {
+    let (_tmp, f, file) = thread_fixture();
+    let db = f.db();
+    let canonical = file.to_str().unwrap();
+    let ordinary = canonical
+        .strip_prefix(r"\\?\")
+        .unwrap_or(canonical)
+        .replace(r"sessions\", "sessions/")
+        .to_ascii_lowercase();
+    db.execute(
+        "INSERT INTO threads VALUES (?1, 'openai', 'other', 1, ?2)",
+        params![OTHER, ordinary],
+    )
+    .unwrap();
+    let sync = || {
+        f.engine()
+            .sync_codex_thread(&f.home, THREAD, Slot::Provider)
+    };
+    assert!(matches!(sync(), Err(ConnectionError::Conflict)));
+    f.check_thread(THREAD, "openai", "one");
+    assert_jsonl(&file, THREAD, "openai");
+    db.execute("DELETE FROM threads WHERE id=?1", [OTHER])
+        .unwrap();
+    db.execute(
+        "UPDATE threads SET rollout_path=?1 WHERE id=?2",
+        params![ordinary, THREAD],
+    )
+    .unwrap();
+    assert_eq!(sync().unwrap().slot, Slot::Provider);
+    assert_jsonl(&file, THREAD, CODEX_PROVIDER_ID);
 }
 
 #[cfg(windows)]
