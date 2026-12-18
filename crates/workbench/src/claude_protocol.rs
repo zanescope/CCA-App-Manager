@@ -162,6 +162,7 @@ struct TrackPreferenceRecord {
     updated_at: String,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProtocolBackupRecord {
@@ -324,6 +325,7 @@ pub fn claude_progid_display_name(install_kind: &str, _has_msix_store: bool) -> 
     client_progid_display_name("claude", install_kind)
 }
 
+#[cfg(windows)]
 fn protocol_backup_path(state: &SharedStateRoot, app: &str) -> PathBuf {
     state
         .base_dir()

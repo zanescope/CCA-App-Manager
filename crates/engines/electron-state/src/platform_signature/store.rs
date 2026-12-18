@@ -675,7 +675,8 @@ pub(super) fn verify_windows_store_package_provenance(
 /// Returns `true` when an MSIX `PackageFullName` (`<Name>_<Version>_<Arch>_<ResId>_<PubId>`)
 /// belongs strictly to `expected_package_name` (the trailing `_` excludes sibling package names
 /// such as `OpenAI.CodexPrimaryRuntime_...` when looking up `OpenAI.Codex`).
-pub(super) fn package_full_name_matches_expected(
+#[cfg(any(windows, test))]
+fn package_full_name_matches_expected(
     full_name: &str,
     expected_package_name: &str,
 ) -> bool {
@@ -690,7 +691,8 @@ pub(super) fn package_full_name_matches_expected(
 /// Fast read-only check for a candidate Windows Store / MSIX package root discovered via the
 /// AppModel Registry repository. Write/clone/upgrade flows still execute full cryptographic
 /// `verify_windows_store_package_provenance`.
-pub(super) fn validate_discovered_store_package_root(
+#[cfg(any(windows, test))]
+fn validate_discovered_store_package_root(
     root: &Path,
     expected_package_name: &str,
     allow_developer_msix: bool,
