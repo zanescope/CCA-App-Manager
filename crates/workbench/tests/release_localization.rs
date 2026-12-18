@@ -58,6 +58,13 @@ fn codex_release() {
         let catalog: BTreeMap<String, String> =
             serde_json::from_slice(&plan.spec.replacements[&name].read_bytes().unwrap()).unwrap();
         assert_eq!(catalog.len(), 328);
+        // Renderer translations live in the preload, outside the native menu catalog.
+        if let Some(preload) = plan.spec.replacements.get(".vite/build/preload.js") {
+            let bytes = preload.read_bytes().unwrap();
+            let script = std::str::from_utf8(&bytes).unwrap();
+            assert!(script.contains("composer.contextWindowUsageTooltip"));
+            assert!(script.contains("tabThumbnail.goal.tokens"));
+        }
         for (k, v) in &pack.json_catalog {
             assert_eq!(catalog.get(k), Some(v), "{k}");
         }

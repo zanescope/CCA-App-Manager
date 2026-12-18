@@ -635,9 +635,11 @@ impl OperationCoordinator {
                         .flatten()
                 })
             {
-                if matches!(locale.as_str(), "zh-TW" | "zh-Hant") {
-                    locale_options.locale = i18n_pack::PackLocale::ZhTw;
-                }
+                locale_options.locale = match locale.as_str() {
+                    "zh-TW" | "zh-Hant" => i18n_pack::PackLocale::ZhTw,
+                    "zh-HK" => i18n_pack::PackLocale::ZhHk,
+                    _ => locale_options.locale,
+                };
             }
         }
         let before_version = before.as_ref().and_then(|pkg| {

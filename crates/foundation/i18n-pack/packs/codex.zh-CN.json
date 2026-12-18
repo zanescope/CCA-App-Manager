@@ -6,6 +6,8 @@
   "description": "Codex 桌面版简体中文词库，补充 26.1209 和 26.1212 用量菜单、原生菜单、浏览器、工作树、诊断和插件显示信息。",
   "contentSkipSelectors": [],
   "entries": [
+    {"key":"ui.renderer.composer.contextWindowUsageTooltip","source":"{usedTokens}k / {contextWindow}k tokens used","target":"已用 {usedTokens}K / {contextWindow}K Token","scope":"ui","staticJs":false},
+    {"key":"ui.renderer.tabThumbnail.goal.tokens","source":"{used} / {budget} tokens","target":"{used} / {budget} Token","scope":"ui","staticJs":false},
     {"key":"ui.renderer.composer.submitToast.missingWorkingDirectory","source":"The worktree no longer exists","target":"工作树已不存在","scope":"ui","staticJs":false},
     {"key":"ui.renderer.composer.submitToast.workspaceStatusUnavailable","source":"Couldn't check worktree status","target":"无法检查工作树状态","scope":"ui","staticJs":false},
     {"key":"ui.renderer.composer.worktreeOnboardingBanner.description","source":"A Git worktree gives your chat its own workspace","target":"Git 工作树为你的聊天提供独立的工作空间","scope":"ui","staticJs":false},

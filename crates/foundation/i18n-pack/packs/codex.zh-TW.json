@@ -6,6 +6,8 @@
   "description": "Codex 桌面版繁體中文詞庫，補充 26.1209 與 26.1212 用量選單、原生選單、瀏覽器、工作樹、診斷與外掛程式顯示資訊。",
   "contentSkipSelectors": [],
   "entries": [
+    {"key":"ui.renderer.composer.contextWindowUsageTooltip","source":"{usedTokens}k / {contextWindow}k tokens used","target":"已使用 {usedTokens}K / {contextWindow}K Token","scope":"ui","staticJs":false},
+    {"key":"ui.renderer.tabThumbnail.goal.tokens","source":"{used} / {budget} tokens","target":"{used} / {budget} Token","scope":"ui","staticJs":false},
     {"key":"ui.renderer.composer.submitToast.missingWorkingDirectory","source":"The worktree no longer exists","target":"工作樹已不存在","scope":"ui","staticJs":false},
     {"key":"ui.renderer.composer.submitToast.workspaceStatusUnavailable","source":"Couldn't check worktree status","target":"無法檢查工作樹狀態","scope":"ui","staticJs":false},
     {"key":"ui.renderer.composer.worktreeOnboardingBanner.description","source":"A Git worktree gives your chat its own workspace","target":"Git 工作樹會為你的對話提供專屬工作區","scope":"ui","staticJs":false},

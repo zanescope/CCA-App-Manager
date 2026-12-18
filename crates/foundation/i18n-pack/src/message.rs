@@ -54,7 +54,18 @@ fn signature<'a>(text: &mut &'a str, depth: u8, plural: bool) -> Option<Vec<Part
                     if text.as_bytes()[end] != b'}' {
                         return None;
                     }
-                    parts.push(Part::Token(name, text[..end].trim()));
+                    // Claude's two token thresholds use a literal K with a 1/1000
+                    // scale in Chinese. Keep all other number skeletons strict.
+                    let style = text[..end].trim();
+                    let style = if matches!(name, "cacheMissTokens" | "longContextTokens")
+                        && style == "number, ::scale/0.001"
+                        && text[end + 1..].starts_with('K')
+                    {
+                        "number, ::compact-short"
+                    } else {
+                        style
+                    };
+                    parts.push(Part::Token(name, style));
                     *text = &text[end + 1..];
                     continue;
                 }
@@ -158,6 +169,24 @@ pub fn bundled_message_compatible(mut source: &str, mut translation: &str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn allows_only_equivalent_scaled_token_thresholds() {
+        for name in ["cacheMissTokens", "longContextTokens", "price"] {
+            let src = format!("{{{name}, number, ::compact-short}}");
+            let scaled = format!("{{{name}, number, ::scale/0.001}}");
+            assert_eq!(
+                message_compatible(&src, &format!("{scaled}K")),
+                name != "price"
+            );
+            assert!(!message_compatible(&src, &scaled));
+            assert!(!message_compatible(&src, &format!("{scaled}M")));
+            assert!(!message_compatible(
+                &src,
+                &format!("{{{name}, number, ::scale/0.01}}K")
+            ));
+        }
+    }
+
     #[test]
     fn preserves_nested_icu_branches_and_arguments() {
         let src = "{n, plural, one {# item for {who}} other {# items}}";

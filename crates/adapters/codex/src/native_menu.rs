@@ -1,4 +1,4 @@
-//! Codex 26.1209 ships a native locale loader instead of the Statsig language gate.
+//! Codex 26.1209 and 26.1212 ship a native locale loader.
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
     CodexAsarPatchPlan, CodexError, I18nGateResult, I18nGateStatus, JsLiteralPatchStats, Result,
@@ -20,6 +20,39 @@ const MODULES: &[&str] = &[
     ".vite/build/mcp-annotation-runtime.js",
     ".vite/build/worker-862-2552257e795ccd53.js",
 ];
+const MODULES_1212: &[&str] = &[
+    ".vite/build/browser-page-preload.js",
+    ".vite/build/early-bootstrap-200-d38b3a9b9da641da.js",
+    ".vite/build/early-bootstrap-573-9cc5348b176c0ec9.js",
+    ".vite/build/early-bootstrap-868-32ea3ed15a4c6576.js",
+    ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+    ".vite/build/mcp-annotation-runtime.js",
+    ".vite/build/worker-862-bc85494432b71bdf.js",
+];
+
+fn token_labels<'a>(
+    pack: &'a LocalizationPack,
+    builtin: &'a LocalizationPack,
+) -> Option<BTreeMap<&'static str, &'a str>> {
+    let mut labels = BTreeMap::new();
+    for id in [
+        "composer.contextWindowUsageTooltip",
+        "tabThumbnail.goal.tokens",
+    ] {
+        let key = format!("ui.renderer.{id}");
+        let rule = builtin.entries.iter().find(|e| e.key == key)?;
+        // Older remote packs may predate both IDs. Only fall back within this locale.
+        let entry = pack.entries.iter().find(|e| e.key == key).unwrap_or(rule);
+        if entry.static_js
+            || entry.source != rule.source
+            || !i18n_pack::message_compatible(&rule.source, &entry.target)
+        {
+            return None;
+        }
+        labels.insert(id, entry.target.as_str());
+    }
+    Some(labels)
+}
 
 pub(super) fn native_locale(
     archive: &ParsedAsar,
@@ -46,9 +79,22 @@ pub(super) fn reviewed_menu(
     dictionary: &BTreeMap<String, String>,
     sink: &ReplacementSink<'_>,
 ) -> Result<Option<CodexAsarPatchPlan>> {
-    if archive.extract_package_version().as_deref() != Some("26.1209.22210")
-        || archive.archive_sha256()? != REVIEWED_ASAR
-    {
+    let version = archive.extract_package_version();
+    let (accepted, modules): (&[&str], _) = match version.as_deref() {
+        Some("26.1209.22210") => (&[REVIEWED_ASAR], MODULES),
+        // The verified backup and the installation with the CCA portal share
+        // the same locale loader, menu modules and preload entry point.
+        Some("26.1212.32238") => (
+            &[
+                "7d3be15d2ce776023127a77c5856c26540151557aba7dee9ee805e17251725e1",
+                "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+            ],
+            MODULES_1212,
+        ),
+        _ => return Ok(None),
+    };
+    let digest = archive.archive_sha256()?;
+    if !accepted.contains(&digest.as_str()) {
         return Ok(None);
     }
     let Some((path, mut catalog)) = native_locale(archive, pack) else {
@@ -63,11 +109,11 @@ pub(super) fn reviewed_menu(
         .map(|e| e.source.as_str())
         .collect();
     let mut spec = AsarPatchSpec::for_archive(archive);
-    spec.source_archive_sha256 = Some(REVIEWED_ASAR.into());
+    spec.source_archive_sha256 = Some(digest);
     let mut stats = JsLiteralPatchStats::default();
     let mut patched = Vec::new();
     let mut supplement = BTreeMap::new();
-    for &file in MODULES {
+    for &file in modules {
         let mut source = archive.read_entry_utf8(file)?;
         let mut edits = BTreeMap::new();
         for field in display_literals(&source) {
@@ -107,6 +153,21 @@ pub(super) fn reviewed_menu(
         patched.push(file.to_owned());
     }
     stats.already_localized_count = catalog.len();
+    if version.as_deref() == Some("26.1212.32238") {
+        if let Some(labels) = token_labels(pack, &builtin) {
+            let file = ".vite/build/preload.js";
+            let mut preload = archive.read_entry_utf8(file)?;
+            preload.push_str(&format!(
+                "\n;({})(\"{}\",{});\n",
+                include_str!("renderer_locale.js"),
+                pack.locale.as_str(),
+                serde_json::to_string(&labels)?
+            ));
+            spec.replace_output(file, preload.into_bytes(), sink)?;
+            patched.push(file.into());
+            stats.replaced_count += 1;
+        }
+    }
     if !supplement.is_empty() {
         catalog.extend(supplement);
         spec.replace_output(path.clone(), serde_json::to_vec(&catalog)?, sink)?;

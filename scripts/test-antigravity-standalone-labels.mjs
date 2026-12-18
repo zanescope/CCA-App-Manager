@@ -2,6 +2,52 @@
 // Production preload in an isolated world, with the separate React text nodes
 // and UI/content boundaries used by Antigravity Desktop 2.40.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+// Optional installed-client regression. Extract main.js from the standalone
+// language server's embedded ZIP; never run its entry point or network code.
+async function mountClientTokenPanels(run) {
+  const source = readFileSync(process.env.CCA_ANTIGRAVITY_RENDERER_JS);
+  assert.equal(createHash("sha256").update(source).digest("hex"),
+    "a6b3efbc4b393dcf85219a31d66e27cedc233cfc83312e1e9765db76b4fb37e8",
+    "Only the reviewed Antigravity 2.40.0 renderer is supported");
+  const js = source.toString();
+  function component(start, end) {
+    const from = js.indexOf(start), to = js.indexOf(end, from);
+    assert.ok(from >= 0 && to > from);
+    return js.slice(from, to);
+  }
+  const { buildSync } = await import("esbuild");
+  const app = buildSync({
+    write:false, bundle:true, define:{"process.env.NODE_ENV":'"production"'},
+    stdin:{resolveDir:process.cwd(), contents:`
+      import * as F from "react";
+      import { createRoot } from "react-dom/client";
+      import { flushSync } from "react-dom";
+      const Px = () => null, lk = (...names) => names.join(" ");
+      const L = {TokenType:{RULES:1,MCP_TOOLS:2},TokenSource:{SYSTEM:0}};
+      ${component("function bNd(a)", ";function dNd(")}
+      ${component("function iNd({summary:", ";function kNd(")}
+      ${component("var MCc=", ";var SCc=")};
+      ${component("var gId=({tokenCount:", ";var hId=")};
+      const host=document.createElement("div");
+      host.id="ag-renderer";
+      document.querySelector(".agy-shell").append(host);
+      const root=createRoot(host), h=F.createElement;
+      window.renderUsage = (usedTokens,maxTokens) => flushSync(()=>root.render(h(F.Fragment,null,
+        h(iNd,{summary:{usedTokens,maxTokens,instructionTokens:1000,
+          conversationTokens:usedTokens-1000,freeTokens:maxTokens-usedTokens},percent:6}),
+        h("section",{"aria-label":"Context usage"},h(RCc,{
+          tokenBase:{groups:[{source:1,type:1,name:"Rules",numTokens:59000,children:[]}]},
+          rulesBudget:1000000, customizationBudget:1000000,
+        })),
+        h("div",{"data-step-index":2},h(gId,{tokenCount:12345})))));
+      window.renderUsage(59000,1000000);`},
+  });
+  await run(app.outputFiles[0].text);
+  assert.match(await run('labelById("ag-renderer").textContent'), /59K of 1M tokens/);
+}
 
 function mountLabels() {
   document.body.className = "theme-standalone";
@@ -71,6 +117,29 @@ function mountLabels() {
       <span id="upload">Upload all local (3)</span>
       <span id="folders">Work locally on a/$&amp;/, b/</span>
       <span id="model" data-testid="model-selector-orchestrator-model">Gemini 4 Neon High</span>
+      <div data-testid="context-usage-panel">
+        <span id="tokenPct">6% used</span><span id="tokenSummary" class="text-muted-foreground"></span>
+        <dl><dt id="freeContext">Free</dt><dd id="tokenFree" class="tabular-nums">1000M</dd></dl>
+      </div>
+      <div id="customizations-token-usage">
+        <span class="tabular-nums" id="tokenBudget"></span>
+        <span class="tabular-nums" id="tokenSmall">9322</span>
+        <span class="truncate" id="tokenName">12345</span>
+        <div title="Rules: 1,230,000,000 tokens" id="tokenRules"></div>
+        <div title="Skills: 12.5k tokens" id="tokenSkills"></div>
+      </div>
+      <section aria-label="Context usage">
+        <h2><span id="tokenDetail" class="text-muted-foreground"></span></h2>
+        <span class="tabular-nums" id="tokenTool">10,000</span>
+      </section>
+      <div data-testid="agent-response"><div data-step-index="1">
+        <span class="ml-1 flex items-center text-sm text-gray-500" id="toolOutput"><svg></svg></span>
+      </div></div>
+      <span id="tokenRate">/ 1M tokens</span>
+      <span id="otherFree">Free</span><span class="tabular-nums" id="priceValue">12345</span>
+      <div data-testid="user-message"><span id="userRate">/ 1M tokens</span>
+        <div data-testid="context-usage-panel"><dd class="tabular-nums" id="userCount">1000M</dd></div>
+      </div>
       <div data-testid="project-selector-item" data-project-name="Projects"><span id="personal">Projects</span>
         <button id="configure" data-testid="project-selector-item-settings" aria-label="Project Settings"></button>
       </div>
@@ -83,6 +152,11 @@ function mountLabels() {
       <div data-testid="automation-schedule-editor"><span data-testid="schedule-time" id="clock">9:00 AM</span></div>
     </main></div>`;
   window.labelById = id => document.getElementById(id);
+  // React uses separate numeric nodes in the renderer's context panel, budgets and output counts.
+  labelById("tokenSummary").append("59K", " of", " ", "1M", " tokens");
+  labelById("tokenBudget").append("59,000", " / ", "1,000,000", " tokens (", "5.9", "%)");
+  labelById("tokenDetail").append("(", "999,950", " tokens)");
+  labelById("toolOutput").append("12345", " tokens");
   labelById("questions").append("2", " question", "s");
   labelById("more").append("Show ", "8", " more...");
   labelById("drive").append("Find and organize your Google Drive.\n", "Search across your files, tidy up folders, ",
@@ -200,10 +274,21 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
     const { frameTree } = await send("Page.getFrameTree", {}, sessionId);
     await run(`(${mountLabels})()`);
     await run(`(${mountReviewSamples})()`);
+    if (process.env.CCA_ANTIGRAVITY_RENDERER_JS) await mountClientTokenPanels(run);
     const { executionContextId } = await send("Page.createIsolatedWorld", {
       frameId: frameTree.frame.id, worldName: "standalone-labels",
     }, sessionId);
     await run(runtime, executionContextId);
+    if (process.env.CCA_ANTIGRAVITY_RENDERER_JS) {
+      const read = () => run('labelById("ag-renderer").textContent');
+      const initial = await read();
+      assert.match(initial, /59K \/ 1M Token/);
+      assert.match(initial, /59K \/ 1M [个個] Token \(5\.9%\)/);
+      assert.match(initial, /12\.3K Token/);
+      await run("renderUsage(999999,1000000000)");
+      assert.match(await read(), /1M \/ 1B Token/);
+      console.log("PASS installed 2.40.0 context, budget and tool components", tw ? "zh-TW" : "zh-CN");
+    }
     const samples = await run(`window.reviewSamples.map(({n,source,el,attr}) =>
       [n,source,attr ? el.placeholder : el.textContent])`);
     assert.equal(samples.length, 61);
@@ -221,6 +306,13 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
       return [key,attr ? el.getAttribute(attr) : el.textContent];
     }))`);
     const expected = {
+      tokenPct:"已使用 6%", tokenSummary:"59K / 1M Token", tokenFree:"1B", freeContext:tw?"剩餘":"剩余",
+      tokenBudget:tw?"59K / 1M 個 Token (5.9%)":"59K / 1M 个 Token (5.9%)",
+      tokenSmall:"9,322", tokenName:"12345", tokenDetail:tw?"(1M 個 Token)":"(1M 个 Token)",
+      tokenTool:"10K", toolOutput:"12.3K Token", tokenRate:"/ 1M Token",
+      "tokenRules@title":tw?"規則占用 1.2B Token":"规则占用 1.2B Token",
+      "tokenSkills@title":"技能占用 12.5K Token", userRate:"/ 1M tokens", userCount:"1000M",
+      otherFree:tw?"免費":"免费", priceValue:"12345",
       projects:tw?"專案清單":"项目列表", userTitle:"Projects", row:"Review", time:tw?"8分鐘":"8分钟",
       "archive@aria-label":tw?"封存對話":"归档会话", personal:"Projects", "configure@aria-label":tw?"專案設定":"项目配置",
       "keys@aria-label":tw?"為審查新增快速鍵":"为审查添加快捷键",
@@ -279,6 +371,14 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
     await run('labelById("body").append(labelById("feedback"))');
     assert.deepEqual(await snapshot({"feedback@placeholder":true,"feedback@aria-label":true}), {
       "feedback@placeholder":"Describe the feature you would like to see...", "feedback@aria-label":null,
+    });
+    await run(`labelById("tokenSummary").firstChild.data = "1000K";
+      labelById("tokenBudget").firstChild.data = "9,999";
+      labelById("tokenRules").title = "Rules: 1.5b tokens";
+      labelById("tokenTool").firstChild.data = "999,950,000";`);
+    assert.deepEqual(await snapshot({tokenSummary:1,tokenBudget:1,"tokenRules@title":1,tokenTool:1}), {
+      tokenSummary:"1M / 1M Token",tokenBudget:tw?"9,999 / 1M 個 Token (5.9%)":"9,999 / 1M 个 Token (5.9%)",
+      "tokenRules@title":tw?"規則占用 1.5B Token":"规则占用 1.5B Token",tokenTool:"1B",
     });
     console.log("PASS Antigravity 2.40 labels, React updates, and protected content",tw?"zh-TW":"zh-CN");
   } finally {

@@ -39,6 +39,7 @@ import type {
   ManagedInstallRecord,
   ModelsCheckReport,
   OperationProgress,
+  PackLocale,
   PackSummary,
   PortalClient,
   PortalPresentation,
@@ -334,7 +335,7 @@ export async function clearOverrideI18nPacks(): Promise<ClearOverridePacksReport
 export async function localizeCodex(
   asarPath: string,
   options?: {
-    locale?: "zh-CN" | "zh-TW";
+    locale?: PackLocale;
     forceLocaleOverride?: boolean;
     patchConfigToml?: boolean;
     overridePackDir?: string;
@@ -390,7 +391,7 @@ export async function importLocalCodexArchive(params: {
   expectedSha256?: string;
   autoRelocalize?: boolean;
   acceptUnverifiedUpgrade?: boolean;
-  locale?: "zh-CN" | "zh-TW";
+  locale?: PackLocale;
 }): Promise<CodexArchiveInstallResult> {
   return invokeCommand("import_local_codex_archive", {
     archivePath: params.archivePath,
@@ -456,7 +457,7 @@ export async function exportAuditLogs(privacyMode: boolean): Promise<string> {
 
 export async function localizeClaude(
   asarPath: string,
-  options?: { locale?: "zh-CN" | "zh-TW"; overridePackDir?: string },
+  options?: { locale?: PackLocale; overridePackDir?: string },
 ): Promise<ClaudeLocalizeResult> {
   return invokeCommand("localize_claude", {
     asarPath,
@@ -472,7 +473,7 @@ export async function restoreClaudeLocalization(asarPath: string): Promise<TxJou
 export async function localizeAntigravity(
   asarPath: string,
   options?: {
-    locale?: "zh-CN" | "zh-TW";
+    locale?: PackLocale;
     brandTitleMode?: BrandTitleMode;
     clearCaches?: boolean;
     overridePackDir?: string;

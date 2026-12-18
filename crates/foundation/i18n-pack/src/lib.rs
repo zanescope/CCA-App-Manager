@@ -43,10 +43,13 @@ pub const PROTECTED_JS_LITERALS: &[&str] = &[
 
 const BUILTIN_CODEX_ZH_CN: &str = include_str!("../packs/codex.zh-CN.json");
 const BUILTIN_CODEX_ZH_TW: &str = include_str!("../packs/codex.zh-TW.json");
+const BUILTIN_CODEX_ZH_HK: &str = include_str!("../packs/codex.zh-HK.json");
 const BUILTIN_CLAUDE_ZH_CN: &str = include_str!("../packs/claude.zh-CN.json");
 const BUILTIN_CLAUDE_ZH_TW: &str = include_str!("../packs/claude.zh-TW.json");
+const BUILTIN_CLAUDE_ZH_HK: &str = include_str!("../packs/claude.zh-HK.json");
 const BUILTIN_ANTIGRAVITY_ZH_CN: &str = include_str!("../packs/antigravity.zh-CN.json");
 const BUILTIN_ANTIGRAVITY_ZH_TW: &str = include_str!("../packs/antigravity.zh-TW.json");
+const BUILTIN_ANTIGRAVITY_ZH_HK: &str = include_str!("../packs/antigravity.zh-HK.json");
 
 #[derive(Debug, thiserror::Error)]
 pub enum PackError {
@@ -101,6 +104,8 @@ pub enum PackLocale {
     ZhCn,
     #[serde(rename = "zh-TW")]
     ZhTw,
+    #[serde(rename = "zh-HK")]
+    ZhHk,
 }
 
 impl PackLocale {
@@ -108,6 +113,7 @@ impl PackLocale {
         match self {
             PackLocale::ZhCn => "zh-CN",
             PackLocale::ZhTw => "zh-TW",
+            PackLocale::ZhHk => "zh-HK",
         }
     }
 }
@@ -889,10 +895,13 @@ pub fn builtin_pack(app: TargetApp, locale: PackLocale) -> Result<LocalizationPa
     let raw = match (app, locale) {
         (TargetApp::Codex, PackLocale::ZhCn) => BUILTIN_CODEX_ZH_CN,
         (TargetApp::Codex, PackLocale::ZhTw) => BUILTIN_CODEX_ZH_TW,
+        (TargetApp::Codex, PackLocale::ZhHk) => BUILTIN_CODEX_ZH_HK,
         (TargetApp::Claude, PackLocale::ZhCn) => BUILTIN_CLAUDE_ZH_CN,
         (TargetApp::Claude, PackLocale::ZhTw) => BUILTIN_CLAUDE_ZH_TW,
+        (TargetApp::Claude, PackLocale::ZhHk) => BUILTIN_CLAUDE_ZH_HK,
         (TargetApp::Antigravity, PackLocale::ZhCn) => BUILTIN_ANTIGRAVITY_ZH_CN,
         (TargetApp::Antigravity, PackLocale::ZhTw) => BUILTIN_ANTIGRAVITY_ZH_TW,
+        (TargetApp::Antigravity, PackLocale::ZhHk) => BUILTIN_ANTIGRAVITY_ZH_HK,
     };
     let pack: LocalizationPack = serde_json::from_str(raw)?;
     Ok(pack)
@@ -1063,12 +1072,25 @@ mod tests {
 
     #[test]
     fn all_builtin_packs_pass_quality_linter() {
+        let manifest: PackManifest =
+            serde_json::from_str(include_str!("../packs/manifest.json")).unwrap();
+        assert_eq!(manifest.files.len(), 9);
         for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
             let mut by_locale = Vec::new();
-            for locale in [PackLocale::ZhCn, PackLocale::ZhTw] {
+            for locale in [PackLocale::ZhCn, PackLocale::ZhTw, PackLocale::ZhHk] {
                 let pack = builtin_pack(app, locale).expect("load builtin pack");
                 assert_eq!(pack.app, app);
                 assert_eq!(pack.locale, locale);
+                let slot = manifest
+                    .files
+                    .iter()
+                    .find(|file| file.app == app && file.locale == locale)
+                    .expect("manifest covers every bundled region");
+                assert_eq!(
+                    slot.filename,
+                    format!("{}.{}.json", app.as_str(), locale.as_str())
+                );
+                assert_eq!(slot.pack_version, pack.pack_version);
                 let report = lint_pack(&pack);
                 assert!(
                     report.ok,
@@ -1086,35 +1108,28 @@ mod tests {
                 }
                 by_locale.push(pack);
             }
-            let cn_keys: Vec<(&str, &str, &str, bool)> = by_locale[0]
-                .entries
-                .iter()
-                .map(|e| {
-                    (
-                        e.key.as_str(),
-                        e.source.as_str(),
-                        e.scope.as_str(),
-                        e.static_js,
-                    )
-                })
-                .collect();
-            let tw_keys: Vec<(&str, &str, &str, bool)> = by_locale[1]
-                .entries
-                .iter()
-                .map(|e| {
-                    (
-                        e.key.as_str(),
-                        e.source.as_str(),
-                        e.scope.as_str(),
-                        e.static_js,
-                    )
-                })
-                .collect();
-            assert_eq!(
-                cn_keys, tw_keys,
-                "zh-CN and zh-TW builtin packs for {:?} must cover identical keys/sources/scopes",
-                app
-            );
+            let cn = &by_locale[0];
+            for regional in &by_locale[1..] {
+                assert_eq!(cn.entries.len(), regional.entries.len());
+                for (left, right) in cn.entries.iter().zip(&regional.entries) {
+                    assert_eq!(
+                        (&left.key, &left.source, &left.scope, left.static_js),
+                        (&right.key, &right.source, &right.scope, right.static_js)
+                    );
+                }
+                assert!(cn.json_catalog.keys().eq(regional.json_catalog.keys()));
+                assert!(cn
+                    .plugin_metadata
+                    .keys()
+                    .eq(regional.plugin_metadata.keys()));
+                assert_eq!(cn.dynamic_patterns.len(), regional.dynamic_patterns.len());
+                for (left, right) in cn.dynamic_patterns.iter().zip(&regional.dynamic_patterns) {
+                    assert_eq!(
+                        (&left.key, &left.pattern, &left.scope),
+                        (&right.key, &right.pattern, &right.scope)
+                    );
+                }
+            }
             if app == TargetApp::Antigravity {
                 for pack in &by_locale {
                     let versions: Vec<&str> = pack
@@ -1128,33 +1143,15 @@ mod tests {
                     assert!(versions.contains(&"2.40.0"));
                     assert!(!pack.dynamic_patterns.is_empty());
                 }
-                let cn_patterns: Vec<(&str, &str, &str)> = by_locale[0]
-                    .dynamic_patterns
-                    .iter()
-                    .map(|p| (p.key.as_str(), p.pattern.as_str(), p.scope.as_str()))
-                    .collect();
-                let tw_patterns: Vec<(&str, &str, &str)> = by_locale[1]
-                    .dynamic_patterns
-                    .iter()
-                    .map(|p| (p.key.as_str(), p.pattern.as_str(), p.scope.as_str()))
-                    .collect();
-                assert_eq!(cn_patterns, tw_patterns);
             }
             if app == TargetApp::Claude {
-                assert!(by_locale[0]
-                    .json_catalog
-                    .keys()
-                    .eq(by_locale[1].json_catalog.keys()));
                 for pack in &by_locale {
                     assert!(pack.json_catalog.len() >= 52_000);
                     assert!(pack.json_catalog.contains_key("+9uYwvHcT/"));
                 }
             }
             if app == TargetApp::Codex {
-                let cn_plugins: Vec<&String> = by_locale[0].plugin_metadata.keys().collect();
-                let tw_plugins: Vec<&String> = by_locale[1].plugin_metadata.keys().collect();
-                assert!(!cn_plugins.is_empty());
-                assert_eq!(cn_plugins, tw_plugins);
+                assert!(!cn.plugin_metadata.is_empty());
             }
         }
     }

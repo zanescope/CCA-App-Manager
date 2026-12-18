@@ -4,6 +4,9 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "token_count.rs"]
+mod token_count;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use asar_core::{parse_asar_bytes, AsarPatchSpec};
@@ -95,7 +98,7 @@ const CLAUDE_BASE_LANGUAGE_LIST: &str =
 fn claude_runtime_locale(locale: PackLocale) -> &'static str {
     match locale {
         PackLocale::ZhCn => "zh-Hans",
-        PackLocale::ZhTw => "zh-Hant",
+        PackLocale::ZhTw | PackLocale::ZhHk => "zh-Hant",
     }
 }
 
@@ -745,7 +748,27 @@ fn plan_combined_asars(
                     patch_claude_language_whitelist(current_src, runtime_locale);
                 stats.replaced_count += wl_rep;
                 stats.already_localized_count += wl_already;
-                wl_updated.or(updated)
+                token_count::patch(
+                    path,
+                    wl_updated.as_deref().unwrap_or(current_src),
+                    &mut stats,
+                )
+                .or(wl_updated)
+                .or(updated)
+            } else if parsed_secondary.is_some() && path == crate::CLAUDE_MAIN_VIEW_PRELOAD {
+                let source = updated.as_deref().unwrap_or(&modules[idx].source);
+                if source.contains("contextBridge")
+                    && !source.contains("function localizeClaudeTokenCounts(")
+                {
+                    stats.replaced_count += 1;
+                    Some(format!(
+                        "{source}\n;(()=>{{\n{}\n;({}\n)();\n}})();\n",
+                        token_count::FORMATTER,
+                        include_str!("subscription_tokens.js")
+                    ))
+                } else {
+                    updated
+                }
             } else {
                 updated
             };
@@ -930,7 +953,7 @@ fn plan_claude(
     // Only reverse a built-in translation when all matching sources agree.
     let opposite = match pack.locale {
         PackLocale::ZhCn => PackLocale::ZhTw,
-        PackLocale::ZhTw => PackLocale::ZhCn,
+        PackLocale::ZhTw | PackLocale::ZhHk => PackLocale::ZhCn,
     };
     if let Ok(previous) = i18n_pack::builtin_pack(TargetApp::Claude, opposite) {
         let mut aliases = BTreeMap::<String, Option<String>>::new();
@@ -2766,6 +2789,7 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
 
     #[test]
     fn merges_official_app_i18n_catalogs_and_patches_ion_json_idempotently() {
+        assert_eq!(claude_runtime_locale(PackLocale::ZhHk), "zh-Hant");
         let mut primary = AsarFixtureBuilder::new();
         primary
             .with_package_version("@ant/desktop", "18.35363.2")

@@ -209,6 +209,7 @@ pub fn localize_codex(
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
+        "zh-HK" => PackLocale::ZhHk,
         other => {
             return Err(
                 WorkbenchError::precondition(format!("不支持的 Codex 语言标识: {other}")).into(),
@@ -487,6 +488,7 @@ pub fn import_local_codex_archive(
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
+        "zh-HK" => PackLocale::ZhHk,
         other => {
             return Err(
                 WorkbenchError::precondition(format!("不支持的 Codex 语言标识: {other}")).into(),
@@ -801,6 +803,7 @@ pub fn localize_claude(
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
+        "zh-HK" => PackLocale::ZhHk,
         other => {
             return Err(
                 WorkbenchError::precondition(format!("不支持的 Claude 语言标识: {other}")).into(),
@@ -863,6 +866,7 @@ pub fn localize_antigravity(
     let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
         "zh-CN" => PackLocale::ZhCn,
         "zh-TW" => PackLocale::ZhTw,
+        "zh-HK" => PackLocale::ZhHk,
         other => {
             return Err(WorkbenchError::precondition(format!(
                 "不支持的 Antigravity 语言标识: {other}"

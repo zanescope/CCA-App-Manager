@@ -216,7 +216,10 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     } else {
         ""
     };
-    let traditional = pack.locale == i18n_pack::PackLocale::ZhTw;
+    let traditional = matches!(
+        pack.locale,
+        i18n_pack::PackLocale::ZhTw | i18n_pack::PackLocale::ZhHk
+    );
     let script = format!(
         r#"{begin}
 ;(function(){{

@@ -109,7 +109,9 @@ function readmeLabel(node) {
   return node === parts.find(n => n.nodeType === 3 && originalText(n).trim()) ? CCA_DICT[source] : "";
 }
 const EXIT_LABEL = /(?:^|[·•]\s*)Exited with code -?\d+$/;
+const OUTPUT_TOKENS = "[data-step-index] span.ml-1.flex.items-center.text-sm.text-gray-500";
 function labelScope(el, text, attr) {
+  if (!attr && /^(?:tokens|\d+)$/.test(text) && el.matches(OUTPUT_TOKENS) && isOutputCount(el)) return "response";
   if (!el?.matches || !el.closest) return "";
   if (attr) {
     const field = fieldLabel(el,attr,text);
@@ -199,6 +201,56 @@ function originalText(node) {
   return rec && node.nodeValue === rec.applied ? rec.orig : node.nodeValue;
 }
 
+// The standalone renderer supplies compact K/M in the context popover, but
+// plain integers (sometimes grouped) in its budget tables and tool results.
+const TOKEN_NUMBER = /^(?:\d{1,3}(?:,\d{3})+|\d+)(?:(?:\.\d+)?[kKmMbB])?$/;
+const TOKEN_UNITS = { K: 1e3, M: 1e6, B: 1e9 };
+function tokenNumber(text) {
+  if (!TOKEN_NUMBER.test(text)) return text;
+  const suffix = text.slice(-1).toUpperCase();
+  const scale = TOKEN_UNITS[suffix];
+  const n = Math.round(Number((scale ? text.slice(0, -1) : text).replace(/,/g, "")) * (scale || 1));
+  if (!Number.isSafeInteger(n)) return text;
+  if (!scale && n < 1e4) return n.toLocaleString("en-US");
+  // Promote rounded 1000K/1000M to the next unit as well.
+  const unit = n >= 999950000 ? "B" : n >= 999950 ? "M" : "K";
+  return Math.round(n / (TOKEN_UNITS[unit] / 10)) / 10 + unit;
+}
+function isOutputCount(el) {
+  const parts = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(originalText);
+  return parts.length === 2 && /^\d+$/.test(parts[0]) && parts[1] === " tokens";
+}
+function tokenLabel(el, text, attr) {
+  // Keep the display unit even when an older verified overlay spells it out.
+  if (text === "/ 1M tokens") return "/ 1M Token";
+  if (attr === "title" && text.endsWith(" tokens")) {
+    const label = /^(Rules|Skills|MCP [Tt]ools): ([\d,.]+[kKmMbB]?) tokens$/.exec(text);
+    if (label && TOKEN_NUMBER.test(label[2])) {
+      const count = tokenNumber(label[2]);
+      const sample = translateValue(label[1] + ": 0 tokens");
+      return sample ? sample.replace("0", count) : (CCA_DICT[label[1]] || label[1]) + "：" + count + " Token";
+    }
+  }
+  if (attr) return null;
+  if (/^(?:Exceeded the (?:rules|customization) token budget|(?:All|\d+) tools? in this MCP server)/.test(text)) {
+    return text.replace(/\(([\d,]+) tokens\)/, (_,n) => "(" + tokenNumber(n) + " Token)");
+  }
+  if (!TOKEN_NUMBER.test(text) && !/^(?:of|tokens|Free|\d+% used)$/.test(text)) return null;
+  if (el.closest("[data-testid='context-usage-panel']")) {
+    if (text === "Free" && el.matches("dt")) return CCA_DICT.Remaining;
+    if (text.endsWith("% used")) return "已使用 " + text.slice(0, -5);
+    if (el.matches("span.text-muted-foreground,dd.tabular-nums")) {
+      return text === "of" ? "/" : text === "tokens" ? "Token" : tokenNumber(text);
+    }
+  }
+  if (el.matches(OUTPUT_TOKENS) && isOutputCount(el)) return text === "tokens" ? "Token" : tokenNumber(text);
+  if (!TOKEN_NUMBER.test(text) || !el.matches("span.tabular-nums,h2 > span.text-muted-foreground")) return null;
+  const section = el.closest("section[aria-label]");
+  if (el.closest("#customizations-token-usage") || (section && originalAttr(section,"aria-label") === "Context usage")) {
+    return tokenNumber(text);
+  }
+  return null;
+}
 // React renders these counters as adjacent Text nodes. Keep every node in place
 // so a count or plural change remains under React's ownership.
 function counterLabel(el, node, text) {
@@ -235,6 +287,8 @@ function standaloneValue(node, source, attr, normal, scope) {
   const el = attr ? node : node.parentElement;
   if (!el?.matches || !el.closest) return normal;
   const text = source.trim();
+  const token = tokenLabel(el, text, attr);
+  if (token != null && token !== text) return source.replace(text, () => token);
   if (scope === "builtinReadme") return readmeLabel(node);
   if (scope === "row" && !attr && /^\d+[smhdw]$/.test(text)) return durationLabel(text).replace(" ","");
   if (scope === "answerMarker") {

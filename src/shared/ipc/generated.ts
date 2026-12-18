@@ -197,7 +197,7 @@ export type OwnedPathEntry = { dir: string,
  */
 addedByCca: boolean, };
 
-export type PackLocale = "zh-CN" | "zh-TW";
+export type PackLocale = "zh-CN" | "zh-TW" | "zh-HK";
 
 export type PackSummary = { app: TargetApp, locale: PackLocale, packVersion: string, sourceKind: string, entryCount: number, sha256: string, };
 
