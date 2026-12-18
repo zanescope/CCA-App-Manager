@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn duplicate_handle_does_not_extend_the_cache_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("cache")).unwrap();
+    let guard = store.lock().unwrap();
+    let duplicate = guard.0.try_clone().unwrap();
+    assert!(
+        store.lock().is_err(),
+        "the active owner must stay exclusive"
+    );
+    drop(guard);
+    let next = store.lock().expect("the owner released the cache lock");
+    drop(duplicate);
+    assert!(store.lock().is_err(), "the next owner still holds the lock");
+    drop(next);
+    assert!(store.lock().is_ok());
+}
+
+#[test]
 fn rejects_wrong_keys_corruption_and_lock_contention_then_recovers() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");

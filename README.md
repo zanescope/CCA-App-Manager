@@ -69,4 +69,4 @@ CARGO_TARGET_DIR="$PWD/target/linux-release" npm run tauri:build -- --bundles de
 
 本项目为独立开源社区工具，与 OpenAI、Anthropic、Google 均无任何官方从属或合作关系。公开仓库不存储、也不分发任何第三方商业安装包或客户端专有文件。
 
-[开源许可证](LICENSE) · [商标与品牌声明](TRADEMARK.md) · [第三方开源致谢](THIRD_PARTY_NOTICES.md) · [安全说明与漏洞反馈](SECURITY.md) · [v1.0.0 发行说明](docs/release-notes-v1.0.0.md)
+[开源许可证](LICENSE) · [商标与品牌声明](TRADEMARK.md) · [第三方开源致谢](THIRD_PARTY_NOTICES.md) · [安全说明与漏洞反馈](SECURITY.md) · [v1.0.1 发行说明](docs/release-notes-v1.0.1.md)

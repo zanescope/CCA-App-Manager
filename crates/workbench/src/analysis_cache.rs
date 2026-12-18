@@ -31,6 +31,16 @@ struct Store {
     seal: OnceLock<Seal>,
 }
 
+struct CacheLock(File);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        // A duplicate (including one inherited across fork) can keep the
+        // underlying file open after this cache operation has finished.
+        let _ = self.0.unlock();
+    }
+}
+
 fn check_dir(path: &Path) -> io::Result<()> {
     check_parent(path)?;
     let meta = fs::symlink_metadata(path)?;
@@ -131,7 +141,7 @@ impl Store {
 
     // Serialize short filesystem operations only. A contended or unavailable
     // lock is a miss. Retry initialization on the next access.
-    fn lock(&self) -> io::Result<File> {
+    fn lock(&self) -> io::Result<CacheLock> {
         check_dir(&self.root)?;
         let path = self.root.join("cache.lock");
         match fs::symlink_metadata(&path) {
@@ -148,6 +158,7 @@ impl Store {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         lock.try_lock().map_err(io::Error::other)?;
+        let lock = CacheLock(lock);
         if self.seal.get().is_none() {
             let _ = self.seal.set(Seal::open(&self.root)?);
         }
