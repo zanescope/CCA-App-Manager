@@ -1,0 +1,89 @@
+name: Publish signed client compatibility
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - compatibility/**
+      - crates/foundation/i18n-pack/packs/**
+      - mirror-kit/scripts/lib/catalog-entry.mjs
+      - scripts/pack-schema.mjs
+      - scripts/*compatibility.mjs
+      - .github/workflows/publish-compatibility.yml
+  schedule:
+    - cron: '23 0,6,12,18 * * *'
+  workflow_dispatch:
+    inputs:
+      renew:
+        description: Issue a new revision even if the inputs have not changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: community-compatibility
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'zanescope/CCA-App-Manager' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    environment: community-compatibility
+    steps:
+      - name: Select an isolated staging directory
+        run: echo "FEED=$RUNNER_TEMP/cca-community" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test the offline signer with ephemeral keys
+        run: node --test scripts/test-compatibility.mjs
+      - name: Read the previous signed release and the mirror catalog
+        id: plan
+        env:
+          FORCE_RENEW: ${{ inputs.renew || false }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$FEED"
+          git init -q -b compatibility-feed "$FEED/repository"
+          git -C "$FEED/repository" remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          if git -C "$FEED/repository" ls-remote --exit-code --heads origin refs/heads/compatibility-feed; then
+            git -C "$FEED/repository" fetch --depth=1 --no-tags origin refs/heads/compatibility-feed
+            git -C "$FEED/repository" update-ref HEAD FETCH_HEAD
+            git -C "$FEED/repository" read-tree HEAD
+            git -C "$FEED/repository" show HEAD:compatibility.json > "$FEED/previous.json"
+            revision=$(jq -er '.payload | fromjson | .revision | numbers' "$FEED/previous.json")
+            [[ $revision =~ ^[1-9][0-9]*$ ]]
+            git -C "$FEED/repository" show "HEAD:$revision/catalog.json" > "$FEED/previous-catalog.json"
+          else
+            test "$?" = 2
+          fi
+          curl --fail --silent --show-error --proto '=https' --max-time 45 --retry 3 --max-filesize 524288 \
+            https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json -o "$FEED/catalog.json"
+          node scripts/publish-compatibility.mjs plan "$FEED"
+      - name: Sign and verify the complete snapshot offline
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          CCA_COMPATIBILITY_PKCS8: ${{ secrets.CCA_COMPATIBILITY_PKCS8 }}
+        run: node scripts/publish-compatibility.mjs sign "$FEED"
+      - name: Publish a single fast-forward commit
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          PUSH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          revision=$(jq -er '.revision | numbers' "$FEED/release.json")
+          [[ $revision =~ ^[1-9][0-9]*$ ]]
+          cd "$FEED/repository"
+          test -z "$(git ls-files -- "$revision")"
+          cp -R "$FEED/publish/$revision" .
+          cp "$FEED/publish/compatibility.json" .
+          git -c core.autocrlf=false add -f -- "$revision" compatibility.json
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Publish community compatibility r$revision from $GITHUB_SHA"
+          git -c 'credential.helper=!f() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$PUSH_TOKEN"; fi; }; f' \
+            push origin HEAD:refs/heads/compatibility-feed
+      - name: Verify the public signature, catalog and all nine downloads
+        run: node scripts/publish-compatibility.mjs check "$FEED"
