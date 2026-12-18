@@ -672,11 +672,225 @@ pub(super) fn verify_windows_store_package_provenance(
     }
 }
 
+/// Returns `true` when an MSIX `PackageFullName` (`<Name>_<Version>_<Arch>_<ResId>_<PubId>`)
+/// belongs strictly to `expected_package_name` (the trailing `_` excludes sibling package names
+/// such as `OpenAI.CodexPrimaryRuntime_...` when looking up `OpenAI.Codex`).
+pub(super) fn package_full_name_matches_expected(
+    full_name: &str,
+    expected_package_name: &str,
+) -> bool {
+    let expected = expected_package_name.trim();
+    if expected.is_empty() || full_name.len() <= expected.len() {
+        return false;
+    }
+    let bytes = full_name.as_bytes();
+    bytes[expected.len()] == b'_' && full_name[..expected.len()].eq_ignore_ascii_case(expected)
+}
+
+/// Fast read-only check for a candidate Windows Store / MSIX package root discovered via the
+/// AppModel Registry repository. Write/clone/upgrade flows still execute full cryptographic
+/// `verify_windows_store_package_provenance`.
+pub(super) fn validate_discovered_store_package_root(
+    root: &Path,
+    expected_package_name: &str,
+    allow_developer_msix: bool,
+) -> bool {
+    if !root.is_dir() || is_symlink_or_reparse(root).unwrap_or(true) {
+        return false;
+    }
+    let manifest_path = root.join("AppxManifest.xml");
+    if !manifest_path.is_file() || is_symlink_or_reparse(&manifest_path).unwrap_or(true) {
+        return false;
+    }
+    let cat_path = root.join("AppxMetadata").join("CodeIntegrity.cat");
+    let has_store_cat = cat_path.is_file() && !is_symlink_or_reparse(&cat_path).unwrap_or(true);
+    let has_dev_p7x = allow_developer_msix && {
+        let p7x_path = root.join("AppxSignature.p7x");
+        p7x_path.is_file() && !is_symlink_or_reparse(&p7x_path).unwrap_or(true)
+    };
+    if !has_store_cat && !has_dev_p7x {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(&manifest_path) else {
+        return false;
+    };
+    if meta.len() == 0 || meta.len() > 2 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(xml) = std::fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    extract_identity_attr(&xml, "Name")
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected_package_name.trim()))
+}
+
+#[cfg(windows)]
+fn discover_windows_store_package_roots_via_registry(
+    expected_package_name: &str,
+    allow_developer_msix: bool,
+) -> Option<Vec<PathBuf>> {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn read_package_root_folder(hkey: HKEY) -> Option<String> {
+        let val_name = to_wide("PackageRootFolder");
+        let mut reg_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS
+            || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+            || !(2..=32 * 1024).contains(&byte_len)
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut actual_len = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_len,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let wide_len = (actual_len as usize) / 2;
+        let slice = &buf[..wide_len.min(buf.len())];
+        let trimmed = slice.split(|&c| c == 0).next().unwrap_or(slice);
+        let text = OsString::from_wide(trimmed)
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    let repo_path = to_wide(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+    );
+    let mut repo_key: HKEY = std::ptr::null_mut();
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            repo_path.as_ptr(),
+            0,
+            KEY_READ,
+            &mut repo_key,
+        )
+    };
+    if open_status != ERROR_SUCCESS || repo_key.is_null() {
+        return None;
+    }
+
+    let mut results: Vec<PathBuf> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut saw_any_subkey = false;
+    let mut index: u32 = 0;
+    let mut name_buf = vec![0u16; 512];
+
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                repo_key,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == ERROR_MORE_DATA {
+            if name_buf.len() >= 4096 {
+                index = index.saturating_add(1);
+                continue;
+            }
+            name_buf.resize(name_buf.len() * 2, 0);
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            break;
+        }
+        index = index.saturating_add(1);
+        saw_any_subkey = true;
+        let subkey_name = OsString::from_wide(&name_buf[..name_len as usize])
+            .to_string_lossy()
+            .into_owned();
+        if !package_full_name_matches_expected(&subkey_name, expected_package_name) {
+            continue;
+        }
+        let subkey_wide = to_wide(&subkey_name);
+        let mut pkg_key: HKEY = std::ptr::null_mut();
+        let pkg_status =
+            unsafe { RegOpenKeyExW(repo_key, subkey_wide.as_ptr(), 0, KEY_READ, &mut pkg_key) };
+        if pkg_status != ERROR_SUCCESS || pkg_key.is_null() {
+            continue;
+        }
+        let root_folder = read_package_root_folder(pkg_key);
+        unsafe {
+            RegCloseKey(pkg_key);
+        }
+        if let Some(folder) = root_folder {
+            let root = PathBuf::from(&folder);
+            if validate_discovered_store_package_root(
+                &root,
+                expected_package_name,
+                allow_developer_msix,
+            ) && seen_keys.insert(normalize_windows_location_key(&folder))
+            {
+                results.push(root);
+            }
+        }
+    }
+
+    unsafe {
+        RegCloseKey(repo_key);
+    }
+    saw_any_subkey.then_some(results)
+}
+
 #[cfg(windows)]
 pub(super) fn discover_windows_store_package_roots(
     expected_package_name: &str,
     allow_developer_msix: bool,
 ) -> Vec<PathBuf> {
+    if let Some(roots) = discover_windows_store_package_roots_via_registry(
+        expected_package_name,
+        allow_developer_msix,
+    ) {
+        return roots;
+    }
+
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Duration;
@@ -767,6 +981,74 @@ mod p7x_and_discovery_tests {
         assert!(verify_dev.contains("AppxSignature.p7x"));
         assert!(verify_dev.contains("CodeIntegrity.cat"));
         assert!(!verify_dev.contains("Claude.exe"));
+    }
+
+    #[test]
+    fn registry_package_full_name_and_root_validation_match_strict_package_boundaries() {
+        assert!(package_full_name_matches_expected(
+            "OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0",
+            "OpenAI.Codex"
+        ));
+        assert!(package_full_name_matches_expected(
+            "openai.codex_26.1209.5187.0_x64__2p2nqsd0c76g0",
+            "OpenAI.Codex"
+        ));
+        assert!(!package_full_name_matches_expected(
+            "OpenAI.CodexPrimaryRuntime_1.0.0.0_x64__2p2nqsd0c76g0",
+            "OpenAI.Codex"
+        ));
+        assert!(package_full_name_matches_expected(
+            "Claude_19.9903.1.0_x64__pzs8sxrjxfjjc",
+            "Claude"
+        ));
+        assert!(!package_full_name_matches_expected("Claude", "Claude"));
+        assert!(!package_full_name_matches_expected(
+            "ClaudeExtra_1.0.0.0_x64__abc",
+            "Claude"
+        ));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cca-store-reg-disc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dev_root = tmp.join("Claude_19.9903.1.0_x64__pzs8sxrjxfjjc");
+        std::fs::create_dir_all(&dev_root).unwrap();
+        std::fs::write(
+            dev_root.join("AppxManifest.xml"),
+            r#"<Package><Identity Name="Claude" Version="19.9903.1.0" /></Package>"#,
+        )
+        .unwrap();
+        std::fs::write(dev_root.join("AppxSignature.p7x"), b"PKCX").unwrap();
+
+        // Developer-signed package passes only when allow_developer_msix is true.
+        assert!(!validate_discovered_store_package_root(
+            &dev_root, "Claude", false
+        ));
+        assert!(validate_discovered_store_package_root(
+            &dev_root, "Claude", true
+        ));
+        assert!(!validate_discovered_store_package_root(
+            &dev_root,
+            "OpenAI.Codex",
+            true
+        ));
+
+        // Adding Store CodeIntegrity.cat makes store-only discovery succeed too.
+        std::fs::create_dir_all(dev_root.join("AppxMetadata")).unwrap();
+        std::fs::write(
+            dev_root.join("AppxMetadata").join("CodeIntegrity.cat"),
+            b"cat",
+        )
+        .unwrap();
+        assert!(validate_discovered_store_package_root(
+            &dev_root, "Claude", false
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     fn base64_std(bytes: &[u8]) -> String {

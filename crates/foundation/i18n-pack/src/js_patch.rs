@@ -19,13 +19,16 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
+use compact_str::CompactString;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 use crate::js_module_resolver::{
     extract_pkg_name_from_specifier, is_node_builtin_specifier, join_archive_path,
@@ -69,10 +72,9 @@ fn is_pure_lowercase_identifier(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_structural_property_name(ident: &str, extra: &[&str]) -> bool {
-    let lower = ident.to_ascii_lowercase();
+fn is_structural_property_name(lower: &str, extra: &[&str]) -> bool {
     matches!(
-        lower.as_str(),
+        lower,
         "as" | "component"
             | "displayname"
             | "glyph"
@@ -89,19 +91,15 @@ fn is_structural_property_name(ident: &str, extra: &[&str]) -> bool {
             | "accelerator"
     ) || lower.ends_with("icon")
         || lower.ends_with("iconname")
-        || extra.iter().any(|&e| lower == e)
+        || extra.contains(&lower)
 }
 
 /// Positive allowlist of confirmed UI-text object/JSX property names.
 /// Any property NOT in this allowlist (and any unknown-role expression such as bare local
 /// variables `const key = "Quit Claude"; obj[key]`) defaults to `VisitMode::Preserve`.
-fn is_ui_text_property_name(ident: &str, extra_structural: &[&str]) -> bool {
-    if is_structural_property_name(ident, extra_structural) {
-        return false;
-    }
-    let lower = ident.to_ascii_lowercase();
+fn is_ui_text_property_name(lower: &str) -> bool {
     matches!(
-        lower.as_str(),
+        lower,
         "label"
             | "sublabel"
             | "tooltip"
@@ -179,6 +177,23 @@ fn parse_js<'a>(allocator: &'a Allocator, source: &'a str) -> Option<Program<'a>
         }
     }
     None
+}
+
+// Keep the common small-file arena warm without retaining a large bundle's
+// high-water allocation throughout the rest of the archive.
+fn recycle_arena(allocator: &mut Allocator) {
+    if allocator.capacity() > 4 * 1024 * 1024 {
+        *allocator = Allocator::default();
+    } else {
+        allocator.reset();
+    }
+}
+
+fn has_typescript_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".tsx", ".ts", ".mts", ".cts"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 fn parse_js_for_path<'a>(
@@ -662,7 +677,7 @@ pub fn display_literals(source: &str) -> Vec<DisplayLiteral> {
     let Some(program) = parse_js(&allocator, source) else {
         return Vec::new();
     };
-    let dictionary = BTreeMap::new();
+    let dictionary = LiteralIndex::default();
     let options = JsPatchOptions::default();
     let mut visitor = AstPatcher::new(source, &dictionary, &options);
     visitor.display_fields = Some(Vec::new());
@@ -670,33 +685,92 @@ pub fn display_literals(source: &str) -> Vec<DisplayLiteral> {
     visitor.display_fields.unwrap_or_default()
 }
 
+// One lookup per literal for the whole archive. Source entries take precedence
+// over already-localized values if the same string occurs in both roles.
+#[derive(Default)]
+struct LiteralIndex<'a> {
+    by_text: HashMap<&'a str, usize>,
+    // Stable numbering follows the ordered dictionary. Cached scans only
+    // retain indices. Literal text and translations live in this batch.
+    entries: Vec<(&'a str, Option<&'a str>)>,
+}
+
+fn index_literals(dictionary: &BTreeMap<String, String>) -> LiteralIndex<'_> {
+    let mut by_text = HashMap::with_capacity(dictionary.len() * 2);
+    let mut entries = Vec::with_capacity(dictionary.len() * 2);
+    for (source, target) in dictionary {
+        let slot = *by_text.entry(source.as_str()).or_insert_with(|| {
+            entries.push((source.as_str(), None));
+            entries.len() - 1
+        });
+        entries[slot].1 = Some(target.as_str());
+        by_text.entry(target.as_str()).or_insert_with(|| {
+            entries.push((target.as_str(), None));
+            entries.len() - 1
+        });
+    }
+    LiteralIndex { by_text, entries }
+}
+
+#[derive(Clone, Copy)]
+struct LiteralEvent {
+    start: u32,
+    end: u32,
+    mode: VisitMode,
+    // Unknown protected spans also participate in sticky trap resolution.
+    slot: u32,
+}
+
 struct AstPatcher<'a, 'opt> {
     source: &'a str,
-    dictionary: &'opt BTreeMap<String, String>,
-    target_values: HashSet<&'opt str>,
+    dictionary: &'opt LiteralIndex<'opt>,
     options: &'opt JsPatchOptions<'opt>,
     decisions: BTreeMap<(u32, u32), SpanDecision>,
+    events: Option<Vec<LiteralEvent>>,
     display_fields: Option<Vec<DisplayLiteral>>,
 }
 
 impl<'a, 'opt> AstPatcher<'a, 'opt> {
     fn new(
         source: &'a str,
-        dictionary: &'opt BTreeMap<String, String>,
+        dictionary: &'opt LiteralIndex<'opt>,
         options: &'opt JsPatchOptions<'opt>,
     ) -> Self {
-        let target_values = dictionary.values().map(String::as_str).collect();
         Self {
             source,
             dictionary,
-            target_values,
             options,
             decisions: BTreeMap::new(),
+            events: None,
             display_fields: None,
         }
     }
 
     fn record_candidate(&mut self, span_start: u32, span_end: u32, decoded: &str, mode: VisitMode) {
+        let slot = self.dictionary.by_text.get(decoded).copied();
+        if slot.is_none() && mode != VisitMode::Protected {
+            return;
+        }
+        if let Some(events) = &mut self.events {
+            // Collection is only enabled for dictionaries with < u32::MAX entries.
+            events.push(LiteralEvent {
+                start: span_start,
+                end: span_end,
+                mode,
+                slot: slot.map_or(u32::MAX, |i| i as u32),
+            });
+            return;
+        }
+        self.apply_candidate(span_start, span_end, slot, mode);
+    }
+
+    fn apply_candidate(
+        &mut self,
+        span_start: u32,
+        span_end: u32,
+        slot: Option<usize>,
+        mode: VisitMode,
+    ) {
         let start = span_start as usize;
         let end = span_end as usize;
         if start >= end || end > self.source.len() {
@@ -712,8 +786,9 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
             return;
         }
 
+        let entry = slot.map(|i| self.dictionary.entries[i]);
         if mode == VisitMode::Protected {
-            if self.dictionary.contains_key(decoded) {
+            if matches!(entry, Some((_, Some(_)))) {
                 self.decisions.insert(key, SpanDecision::ProtectedTrap);
             } else {
                 self.decisions.insert(key, SpanDecision::ProtectedNonDict);
@@ -721,7 +796,7 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
             return;
         }
 
-        if let Some(translation) = self.dictionary.get(decoded) {
+        if let Some((decoded, Some(translation))) = entry {
             if mode == VisitMode::Preserve {
                 self.decisions
                     .entry(key)
@@ -746,7 +821,7 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
                     }
                 }
             }
-        } else if mode == VisitMode::Translate && self.target_values.contains(decoded) {
+        } else if mode == VisitMode::Translate && entry.is_some() {
             self.decisions
                 .entry(key)
                 .or_insert(SpanDecision::AlreadyLocalized);
@@ -755,6 +830,7 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
 
     fn finalize(self) -> (JsLiteralPatchStats, Vec<(usize, usize, String)>) {
         let mut stats = JsLiteralPatchStats::default();
+        // BTreeMap order survives retain(), so both patch emitters can walk forward.
         let mut edits = Vec::new();
         for ((start, end), decision) in self.decisions {
             match decision {
@@ -1038,15 +1114,30 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
         if outer_mode == VisitMode::Protected {
             return VisitMode::Protected;
         }
-        match prop_name {
-            Some(n) if is_structural_property_name(n, self.options.extra_structural_props) => {
-                VisitMode::Protected
-            }
-            Some(n) if is_ui_text_property_name(n, self.options.extra_structural_props) => {
-                VisitMode::Translate
-            }
-            _ => VisitMode::Preserve,
+        let Some(name) = prop_name else {
+            return VisitMode::Preserve;
+        };
+        // Both rules use ASCII case folding. Borrow the common lowercase key
+        // and normalize mixed-case names once, keeping structural rules first.
+        let folded;
+        let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            folded = name.to_ascii_lowercase();
+            folded.as_str()
+        } else {
+            name
+        };
+        if is_structural_property_name(lower, self.options.extra_structural_props) {
+            VisitMode::Protected
+        } else if is_ui_text_property_name(lower) {
+            VisitMode::Translate
+        } else {
+            VisitMode::Preserve
         }
+    }
+
+    fn property_value_mode(&self, key: &PropertyKey<'a>, outer_mode: VisitMode) -> VisitMode {
+        let name = key.static_name();
+        self.child_prop_value_mode(name.as_ref().and_then(|n| n.as_str()), outer_mode)
     }
 
     fn visit_program(&mut self, program: &Program<'a>) {
@@ -1379,11 +1470,7 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
                 ClassElement::MethodDefinition(m) => {
                     self.visit_property_key(&m.key);
                     let ret_mode = if m.kind == MethodDefinitionKind::Get {
-                        let prop_name = m
-                            .key
-                            .static_name()
-                            .and_then(|n| n.as_str().map(str::to_owned));
-                        self.child_prop_value_mode(prop_name.as_deref(), member_outer)
+                        self.property_value_mode(&m.key, member_outer)
                     } else {
                         member_outer
                     };
@@ -1392,24 +1479,14 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
                 ClassElement::PropertyDefinition(p) => {
                     self.visit_property_key(&p.key);
                     if let Some(val) = &p.value {
-                        let prop_name = p
-                            .key
-                            .static_name()
-                            .and_then(|n| n.as_str().map(str::to_owned));
-                        let val_mode =
-                            self.child_prop_value_mode(prop_name.as_deref(), member_outer);
+                        let val_mode = self.property_value_mode(&p.key, member_outer);
                         self.visit_expr(val, val_mode);
                     }
                 }
                 ClassElement::AccessorProperty(a) => {
                     self.visit_property_key(&a.key);
                     if let Some(val) = &a.value {
-                        let prop_name = a
-                            .key
-                            .static_name()
-                            .and_then(|n| n.as_str().map(str::to_owned));
-                        let val_mode =
-                            self.child_prop_value_mode(prop_name.as_deref(), member_outer);
+                        let val_mode = self.property_value_mode(&a.key, member_outer);
                         self.visit_expr(val, val_mode);
                     }
                 }
@@ -1603,13 +1680,9 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
                         ObjectPropertyKind::ObjectProperty(prop) => {
                             // ALL property keys (static, quoted, computed, method/getter/setter names) are protected!
                             self.visit_property_key(&prop.key);
-                            let prop_name = prop
-                                .key
-                                .static_name()
-                                .and_then(|n| n.as_str().map(str::to_owned));
                             if prop.kind == PropertyKind::Get {
-                                let getter_return_mode = self
-                                    .child_prop_value_mode(prop_name.as_deref(), non_value_mode);
+                                let getter_return_mode =
+                                    self.property_value_mode(&prop.key, non_value_mode);
                                 if let Expression::FunctionExpression(f) = &prop.value {
                                     self.visit_function(f, getter_return_mode);
                                 } else {
@@ -1619,7 +1692,7 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
                                 let val_mode = if prop.method || prop.kind != PropertyKind::Init {
                                     non_value_mode
                                 } else {
-                                    self.child_prop_value_mode(prop_name.as_deref(), non_value_mode)
+                                    self.property_value_mode(&prop.key, non_value_mode)
                                 };
                                 self.visit_expr(&prop.value, val_mode);
                             }
@@ -1794,14 +1867,72 @@ impl<'a, 'opt> AstPatcher<'a, 'opt> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum TaintPropKey {
-    Named(String),
+    Named(Arc<str>),
     Any,
 }
 
-#[derive(Clone, Debug)]
+// A lookup through nested scopes often misses several small scopes before
+// reaching its binding. Reject absent leading bytes in one test. A possible
+// match still compares the entire identifier, including non-ASCII names.
+#[derive(Default)]
+struct ScopeBindings {
+    initials: u64,
+    bindings: Bindings,
+}
+
+enum Bindings {
+    Local(SmallVec<[(CompactString, usize); 3]>),
+    Large(HashMap<CompactString, usize>),
+}
+
+impl Default for Bindings {
+    fn default() -> Self {
+        Self::Local(SmallVec::new())
+    }
+}
+
+impl ScopeBindings {
+    #[inline]
+    fn initial(name: &str) -> u64 {
+        1u64 << (name.as_bytes().first().copied().unwrap_or(0) & 63)
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<&usize> {
+        if self.initials & Self::initial(name) == 0 {
+            return None;
+        }
+        match &self.bindings {
+            Bindings::Local(vars) => vars
+                .iter()
+                .find(|(key, _)| key.as_str() == name)
+                .map(|(_, n)| n),
+            Bindings::Large(vars) => vars.get(name),
+        }
+    }
+
+    fn insert(&mut self, name: &str, node: usize) {
+        debug_assert!(self.get(name).is_none());
+        self.initials |= Self::initial(name);
+        let name = CompactString::new(name);
+        match &mut self.bindings {
+            Bindings::Local(vars) if vars.len() < vars.inline_size() => vars.push((name, node)),
+            Bindings::Local(vars) => {
+                let mut map = HashMap::with_capacity(vars.len() + 1);
+                map.extend(vars.drain(..));
+                map.insert(name, node);
+                self.bindings = Bindings::Large(map);
+            }
+            Bindings::Large(vars) => {
+                vars.insert(name, node);
+            }
+        }
+    }
+}
+
 struct TaintScopeEnv {
     parent: Option<usize>,
-    vars: HashMap<String, usize>,
+    vars: ScopeBindings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1913,6 +2044,17 @@ fn static_global_members(global: StaticGlobalObj) -> &'static [(&'static str, St
     }
 }
 
+// Ordinary calls omit the static key list when all arguments are dynamic.
+// Restore its full positional shape when a .call or .bind shifts arguments.
+fn shift_call_args(
+    args: &[(usize, bool)],
+    keys: &[Option<String>],
+) -> (Vec<(usize, bool)>, Vec<Option<String>>) {
+    let (shifted, mut shifted_keys) = shift_args_past_this(args, keys);
+    shifted_keys.resize_with(shifted.len(), || None);
+    (shifted, shifted_keys)
+}
+
 fn shift_args_past_this(
     raw_args: &[(usize, bool)],
     static_keys: &[Option<String>],
@@ -1927,21 +2069,19 @@ fn shift_args_past_this(
     }
 }
 
+// After the first spread even an ordinary argument has no fixed position.
+fn first_spread(args: &[(usize, bool)]) -> usize {
+    args.iter()
+        .position(|&(_, spread)| spread)
+        .unwrap_or(args.len())
+}
+
 fn split_positional_and_spread(arg_nodes: &[(usize, bool)]) -> (Vec<usize>, Vec<usize>) {
-    let mut plain = Vec::new();
-    let mut spread = Vec::new();
-    let mut saw_spread = false;
-    for &(n, is_sp) in arg_nodes {
-        if is_sp {
-            saw_spread = true;
-        }
-        if saw_spread {
-            spread.push(n);
-        } else {
-            plain.push(n);
-        }
-    }
-    (plain, spread)
+    let (plain, spread) = arg_nodes.split_at(first_spread(arg_nodes));
+    (
+        plain.iter().map(|&(node, _)| node).collect(),
+        spread.iter().map(|&(node, _)| node).collect(),
+    )
 }
 
 const GETTER_ANY_SLOT: &str = "\0__getter__:*";
@@ -1950,10 +2090,9 @@ fn getter_named_slot(prop: &str) -> String {
     format!("\0__getter__:{prop}")
 }
 
-#[derive(Clone, Debug)]
-struct TaintFnSig {
+struct TaintFnSig<'a> {
     this_param: Option<usize>,
-    params: Vec<usize>,
+    params: &'a [usize],
     rest_param: Option<usize>,
     arguments_node: Option<usize>,
     ret: usize,
@@ -1979,6 +2118,9 @@ struct ModuleTaintInfo {
     read_only: bool,
     parse_failed: bool,
 }
+
+mod storage;
+use storage::{Containers, FunctionTable};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ConstPathKind {
@@ -2007,146 +2149,11 @@ struct TaintClassSig {
     ctor_arguments: Option<usize>,
 }
 
-#[derive(Clone, Debug)]
-struct TaintPendingCall {
-    callee: usize,
-    receiver: Option<usize>,
-    args: Vec<usize>,
-    spread_args: Vec<usize>,
-    raw_args: Vec<(usize, bool)>,
-    static_arg_keys: Vec<Option<String>>,
-    result: usize,
-    is_new: bool,
-    builtin_op_idx: Option<usize>,
-    /// True for speculative descriptor `.get` invocations (`Object.defineProperty`,
-    /// `Object.create`, `Object.defineProperties`) where an empty `pts[callee]` means the
-    /// descriptor is a plain data descriptor (`{ value }`), NOT an unresolved external call!
-    optional_synthetic: bool,
-}
+mod calls;
+use calls::{ArrayLiterals, CallRef, PendingCalls, RawArgs, TaintPendingCall};
 
-/// Built-in container / string / function method semantics evaluated inside `solve()` ONLY when
-/// the receiver's resolved allocation type matches (e.g. `ContainerKind::Map` for `Map.get`,
-/// `ContainerKind::Array` for `Array.push`, `fn_sigs` for `Function.prototype.call`), so plain
-/// objects defining custom `.get()` / `.slice()` / `.find()` / etc. are NEVER hijacked.
-#[derive(Clone, Debug)]
-enum PendingBuiltinOp {
-    MapSet {
-        recv: usize,
-        key_arg: Option<usize>,
-        key: TaintPropKey,
-        val_arg: Option<usize>,
-        result: usize,
-    },
-    MapGet {
-        recv: usize,
-        key_arg: Option<usize>,
-        key: TaintPropKey,
-        result: usize,
-    },
-    SetAdd {
-        recv: usize,
-        elem_arg: Option<usize>,
-        result: usize,
-    },
-    LookupPredicate {
-        recv: usize,
-        key_arg: Option<usize>,
-        allow_map: bool,
-        allow_set: bool,
-        allow_array: bool,
-        allow_string: bool,
-    },
-    ArrayPush {
-        recv: usize,
-        args: Vec<(usize, bool)>,
-    },
-    ArraySplice {
-        recv: usize,
-        inserted: Vec<(usize, bool)>,
-        removed_arr: usize,
-        result: usize,
-    },
-    ArrayElemRead {
-        recv: usize,
-        allow_string: bool,
-        result: usize,
-    },
-    ContainerValues {
-        recv: usize,
-        iter_arr: usize,
-        result: usize,
-    },
-    ContainerEntries {
-        recv: usize,
-        iter_arr: usize,
-        pair: usize,
-        result: usize,
-    },
-    StringTransform {
-        recv: usize,
-        result: usize,
-    },
-    ArrayTransform {
-        recv: usize,
-        concat_args: Vec<(usize, bool)>,
-        allow_string: bool,
-        allow_array_like: bool,
-        flatten_once: bool,
-        out_arr: usize,
-        result: usize,
-    },
-    ContainerCallback {
-        recv: usize,
-        cb: Option<usize>,
-        this_arg: Option<usize>,
-        allow_map_set: bool,
-        elem: usize,
-        cb_res: usize,
-        out_arr: Option<usize>,
-        out_arr_copies_elem: bool,
-        returns_elem: bool,
-        result: usize,
-    },
-    ArrayReduce {
-        recv: usize,
-        cb: Option<usize>,
-        init: Option<usize>,
-        elem: usize,
-        acc: usize,
-        cb_res: usize,
-        result: usize,
-    },
-    FnCall {
-        recv: usize,
-        this_arg: Option<usize>,
-        args: Vec<usize>,
-        spread_args: Vec<usize>,
-        shifted_raw_args: Vec<(usize, bool)>,
-        shifted_static_keys: Vec<Option<String>>,
-        result: usize,
-    },
-    FnApply {
-        recv: usize,
-        this_arg: Option<usize>,
-        args_arr: Option<usize>,
-        args_arr_from_spread: bool,
-        result: usize,
-    },
-    FnBind {
-        recv: usize,
-        this_arg: Option<usize>,
-        args: Vec<usize>,
-        spread_args: Vec<usize>,
-        shifted_raw_args: Vec<(usize, bool)>,
-        shifted_static_keys: Vec<Option<String>>,
-        result: usize,
-    },
-    ModuleCreateRequire {
-        arg0: Option<usize>,
-        caller_mod: usize,
-        result: usize,
-    },
-}
+mod builtin_storage;
+use builtin_storage::{BuiltinOps, PendingBuiltinOp};
 
 type BoundBuiltinFn = (
     StaticBuiltinFn,
@@ -2154,6 +2161,18 @@ type BoundBuiltinFn = (
     Vec<(usize, bool)>,
     Vec<Option<String>>,
 );
+
+mod collection;
+mod exposure;
+mod graph;
+mod literal_spans;
+use literal_spans::LiteralSpans;
+mod properties;
+use graph::{
+    module_components, Adjacency, Frontier, NodeConstants, NodeModules, NodeSet, PointsTo,
+    ValueEdges,
+};
+use properties::{PropertyEdges, WriteIndex};
 
 /// Whole-module forward points-to + backward key-taint analyzer.
 ///
@@ -2168,12 +2187,12 @@ type BoundBuiltinFn = (
 struct KeyTaintAnalyzer {
     envs: Vec<TaintScopeEnv>,
     globals: HashMap<String, usize>,
-    span_nodes: HashMap<(usize, u32, u32), usize>,
+    span_nodes: Vec<LiteralSpans>,
     current_module_idx: usize,
     modules: Vec<ModuleTaintInfo>,
     module_path_index: HashMap<String, usize>,
     resolver: ArchiveModuleIndex,
-    node_modules: Vec<usize>,
+    node_modules: NodeModules,
     module_edges: Vec<(usize, usize)>,
     module_dynamic_imports: HashSet<usize>,
     cjs_ns_bridges: Vec<(usize, usize)>,
@@ -2184,8 +2203,8 @@ struct KeyTaintAnalyzer {
     unbound_module_require_allocs: HashSet<usize>,
     resolved_archive_paths: std::cell::RefCell<HashSet<String>>,
     require_cache_alloc: Option<usize>,
-    const_strings: HashMap<usize, Option<String>>,
-    const_paths: HashMap<usize, Option<ConstPathKind>>,
+    const_strings: NodeConstants<String>,
+    const_paths: NodeConstants<ConstPathKind>,
     omitted_readonly_pkgs: HashSet<String>,
     omitted_readonly_paths: HashSet<String>,
     bounded_omitted_imports: HashMap<String, Vec<(String, bool)>>,
@@ -2197,20 +2216,24 @@ struct KeyTaintAnalyzer {
     node_module_ns_alloc: Option<usize>,
     node_url_ns_alloc: Option<usize>,
     strict_depth: usize,
-    pts: Vec<Vec<usize>>,
-    container_kinds: HashMap<usize, ContainerKind>,
-    array_literal_elems: HashMap<usize, Vec<(usize, bool)>>,
-    value_edges: Vec<(usize, usize)>,
-    prop_writes: Vec<(usize, usize, TaintPropKey)>,
+    pts: PointsTo,
+    container_kinds: Containers,
+    array_literal_elems: ArrayLiterals,
+    value_edges: ValueEdges,
+    edge_limit: usize,
+    empty_member_callee: Option<usize>,
+    prop_writes: PropertyEdges,
     // Object.assign copies named values onto the existing target allocation, including aliases.
     property_copies: Vec<(usize, usize)>,
-    prop_reads: Vec<(usize, TaintPropKey, usize)>,
-    protected_sinks: Vec<usize>,
-    fn_sigs: HashMap<usize, TaintFnSig>,
+    prop_reads: PropertyEdges,
+    saturated_reads: Option<ValueEdges>,
+    next_read_check: usize,
+    protected_sinks: NodeSet,
+    fn_sigs: FunctionTable,
     bound_user_fns: HashMap<usize, BoundUserFn>,
     class_sigs: HashMap<usize, TaintClassSig>,
-    pending_calls: Vec<TaintPendingCall>,
-    pending_builtin_ops: Vec<PendingBuiltinOp>,
+    pending_calls: PendingCalls,
+    pending_builtin_ops: BuiltinOps,
     opaque_seeds: Vec<usize>,
     static_global_allocs: HashMap<StaticGlobalObj, usize>,
     builtin_fn_allocs: HashMap<StaticBuiltinFn, usize>,
@@ -2237,15 +2260,15 @@ impl KeyTaintAnalyzer {
         let mut analyzer = Self {
             envs: vec![TaintScopeEnv {
                 parent: None,
-                vars: HashMap::new(),
+                vars: ScopeBindings::default(),
             }],
             globals: HashMap::new(),
-            span_nodes: HashMap::new(),
+            span_nodes: vec![LiteralSpans::default()],
             current_module_idx: 0,
             modules: Vec::new(),
             module_path_index: HashMap::new(),
             resolver: ArchiveModuleIndex::new(false),
-            node_modules: Vec::new(),
+            node_modules: NodeModules::default(),
             module_edges: Vec::new(),
             module_dynamic_imports: HashSet::new(),
             cjs_ns_bridges: Vec::new(),
@@ -2256,8 +2279,8 @@ impl KeyTaintAnalyzer {
             unbound_module_require_allocs: HashSet::new(),
             resolved_archive_paths: std::cell::RefCell::new(HashSet::new()),
             require_cache_alloc: None,
-            const_strings: HashMap::new(),
-            const_paths: HashMap::new(),
+            const_strings: NodeConstants::default(),
+            const_paths: NodeConstants::default(),
             omitted_readonly_pkgs: HashSet::new(),
             omitted_readonly_paths: HashSet::new(),
             bounded_omitted_imports: HashMap::new(),
@@ -2269,19 +2292,23 @@ impl KeyTaintAnalyzer {
             node_module_ns_alloc: None,
             node_url_ns_alloc: None,
             strict_depth: 0,
-            pts: Vec::new(),
-            container_kinds: HashMap::new(),
-            array_literal_elems: HashMap::new(),
-            value_edges: Vec::new(),
-            prop_writes: Vec::new(),
+            pts: PointsTo::default(),
+            container_kinds: Containers::default(),
+            array_literal_elems: ArrayLiterals::default(),
+            value_edges: ValueEdges::default(),
+            edge_limit: Self::MAX_SOLVE_EDGES,
+            empty_member_callee: None,
+            prop_writes: PropertyEdges::default(),
             property_copies: Vec::new(),
-            prop_reads: Vec::new(),
-            protected_sinks: Vec::new(),
-            fn_sigs: HashMap::new(),
+            prop_reads: PropertyEdges::default(),
+            saturated_reads: None,
+            next_read_check: 0,
+            protected_sinks: NodeSet::new(0),
+            fn_sigs: FunctionTable::default(),
             bound_user_fns: HashMap::new(),
             class_sigs: HashMap::new(),
-            pending_calls: Vec::new(),
-            pending_builtin_ops: Vec::new(),
+            pending_calls: PendingCalls::default(),
+            pending_builtin_ops: BuiltinOps::default(),
             opaque_seeds: Vec::new(),
             static_global_allocs: HashMap::new(),
             builtin_fn_allocs: HashMap::new(),
@@ -2570,7 +2597,7 @@ impl KeyTaintAnalyzer {
                 let mut cur = env;
                 loop {
                     if let Some(&node) = self.envs[cur].vars.get(name) {
-                        return self.const_strings.get(&node).and_then(|opt| opt.clone());
+                        return self.const_strings.get(node).flatten().cloned();
                     }
                     {
                         let p = self.envs[cur].parent?;
@@ -2721,7 +2748,7 @@ impl KeyTaintAnalyzer {
             BindingPattern::BindingIdentifier(id) => {
                 let name = id.name.as_str();
                 let var = self.lookup_var(env, name);
-                self.add_prop_write(var, esm_ns, TaintPropKey::Named(name.to_owned()));
+                self.add_prop_write(var, esm_ns, TaintPropKey::Named(name.into()));
             }
             BindingPattern::ObjectPattern(obj) => {
                 for p in &obj.properties {
@@ -2805,21 +2832,24 @@ impl KeyTaintAnalyzer {
         }
         for &(method, kind) in static_global_members(global) {
             let fn_alloc = self.get_or_init_builtin_fn_alloc(kind);
-            self.add_prop_write(fn_alloc, alloc, TaintPropKey::Named(method.to_owned()));
+            self.add_prop_write(fn_alloc, alloc, TaintPropKey::Named(method.into()));
         }
         alloc
     }
 
     fn next_node(&mut self) -> usize {
-        let id = self.pts.len();
-        self.pts.push(Vec::new());
-        self.node_modules.push(self.current_module_idx);
-        id
+        self.pts.add_node()
+    }
+
+    fn select_module(&mut self, module: usize) {
+        self.node_modules
+            .finish(self.pts.len(), self.current_module_idx);
+        self.current_module_idx = module;
     }
 
     fn new_alloc_node(&mut self) -> usize {
         let id = self.next_node();
-        self.pts[id].push(id);
+        self.pts.append(id, id);
         id
     }
 
@@ -2831,7 +2861,7 @@ impl KeyTaintAnalyzer {
 
     fn is_locally_bound(&self, mut env: usize, name: &str) -> bool {
         loop {
-            if self.envs[env].vars.contains_key(name) {
+            if self.envs[env].vars.get(name).is_some() {
                 return true;
             }
             match self.envs[env].parent {
@@ -2846,9 +2876,9 @@ impl KeyTaintAnalyzer {
     }
 
     fn ensure_self_alloc(&mut self, node: usize) {
-        let p = &mut self.pts[node];
+        let p = &self.pts.values(node);
         if p.len() < Self::MAX_PTS_PER_NODE && !p.contains(&node) {
-            p.push(node);
+            self.pts.append(node, node);
         }
     }
 
@@ -2856,7 +2886,7 @@ impl KeyTaintAnalyzer {
         let id = self.envs.len();
         self.envs.push(TaintScopeEnv {
             parent: Some(parent),
-            vars: HashMap::new(),
+            vars: ScopeBindings::default(),
         });
         id
     }
@@ -2866,7 +2896,7 @@ impl KeyTaintAnalyzer {
             return existing;
         }
         let n = self.next_node();
-        self.envs[env].vars.insert(name.to_owned(), n);
+        self.envs[env].vars.insert(name, n);
         n
     }
 
@@ -2879,41 +2909,47 @@ impl KeyTaintAnalyzer {
         object
     }
 
-    fn lookup_var(&mut self, mut env: usize, name: &str) -> usize {
+    fn lookup_var(&mut self, env: usize, name: &str) -> usize {
+        self.resolve_binding(env, name).0
+    }
+
+    // Report whether lookup reached a lexical binding. Checking for a global
+    // after lookup would otherwise traverse the same scope chain twice.
+    fn resolve_binding(&mut self, mut env: usize, name: &str) -> (usize, bool) {
         loop {
             if let Some(&n) = self.envs[env].vars.get(name) {
-                return n;
+                return (n, true);
             }
             match self.envs[env].parent {
                 Some(p) => env = p,
                 None => {
-                    let object = self.global_object();
                     if matches!(name, "globalThis" | "global" | "self" | "window") {
-                        return object;
+                        return (self.global_object(), false);
                     }
                     if let Some(&g) = self.globals.get(name) {
-                        return g;
+                        return (g, false);
                     }
+                    let object = self.global_object();
                     let g = self.new_alloc_node();
                     self.unresolved_global_allocs.insert(g);
                     self.globals.insert(name.to_owned(), g);
                     // Only unresolved lexical references can observe a realm property. Keep
                     // ordinary block, parameter and module bindings separate from that property.
-                    self.add_prop_read(object, TaintPropKey::Named(name.to_owned()), g);
-                    return g;
+                    self.add_prop_read(object, TaintPropKey::Named(name.into()), g);
+                    return (g, false);
                 }
             }
         }
     }
 
     fn write_identifier(&mut self, env: usize, name: &str, value: usize) {
-        let var = self.lookup_var(env, name);
+        let (var, local) = self.resolve_binding(env, name);
         self.const_strings.insert(var, None);
         self.const_paths.insert(var, None);
         self.add_edge(value, var);
-        if !self.is_locally_bound(env, name) {
+        if !local {
             let object = self.global_object();
-            self.add_prop_write(value, object, TaintPropKey::Named(name.to_owned()));
+            self.add_prop_write(value, object, TaintPropKey::Named(name.into()));
         }
     }
 
@@ -2929,11 +2965,59 @@ impl KeyTaintAnalyzer {
     }
 
     fn add_prop_read(&mut self, obj: usize, key: TaintPropKey, val_dst: usize) {
-        self.prop_reads.push((obj, key, val_dst));
+        if let Some(edges) = &mut self.saturated_reads {
+            edges.push((obj, val_dst));
+        } else {
+            self.prop_reads.push((obj, val_dst, key));
+        }
+    }
+
+    fn add_named_read(&mut self, obj: usize, dst: usize, name: &str) {
+        if let Some(edges) = &mut self.saturated_reads {
+            edges.push((obj, dst));
+        } else {
+            self.prop_reads.push_named(obj, dst, name);
+        }
+    }
+
+    fn add_index_read(&mut self, obj: usize, dst: usize, index: usize) {
+        if let Some(edges) = &mut self.saturated_reads {
+            edges.push((obj, dst));
+        } else {
+            self.prop_reads.push_index(obj, dst, index);
+        }
+    }
+
+    // Initial edges, module connectivity and sinks only grow. After all
+    // modules have been registered, a direct wildcard in a single saturated
+    // component already guarantees the all-writes guard. Reads still feed
+    // both traversals, but no dispatch or guard can observe their names.
+    fn compact_saturated_reads(&mut self) {
+        if self.saturated_reads.is_some() || self.value_edges.len() < self.edge_limit {
+            return;
+        }
+        let count = self.modules.len().max(1);
+        if count > 1 && !self.module_dynamic_imports.iter().any(|&id| id < count) {
+            return;
+        }
+        // Limit unsuccessful checks to a geometric series, even for an
+        // archive containing thousands of modules without wildcard sinks.
+        if self.prop_reads.len() < self.next_read_check {
+            return;
+        }
+        self.next_read_check = self.prop_reads.len().max(1).saturating_mul(2);
+        self.protected_sinks.resize(self.pts.len());
+        if self
+            .prop_reads
+            .iter()
+            .any(|(_, dst, k)| matches!(k, TaintPropKey::Any) && self.protected_sinks.contains(dst))
+        {
+            self.saturated_reads = Some(std::mem::take(&mut self.prop_reads).into_pairs());
+        }
     }
 
     fn add_sink(&mut self, node: usize) {
-        self.protected_sinks.push(node);
+        self.protected_sinks.insert_growing(node);
     }
 
     fn predeclare_pattern(&mut self, pat: &BindingPattern<'_>, env: usize) {
@@ -3027,16 +3111,15 @@ impl KeyTaintAnalyzer {
             BindingPattern::ObjectPattern(obj) => {
                 for p in &obj.properties {
                     if let Some(ke) = p.key.as_expression() {
-                        let kn = self.eval_expr(ke, env, this_node, fn_ret);
-                        self.add_sink(kn);
+                        self.eval_effects(ke, env, this_node, fn_ret, true);
                     }
-                    let key = p
-                        .key
-                        .static_name()
-                        .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.to_owned())))
-                        .unwrap_or(TaintPropKey::Any);
                     let pv = self.next_node();
-                    self.add_prop_read(val, key, pv);
+                    let key = p.key.static_name();
+                    if let Some(name) = key.as_ref().and_then(|k| k.as_str()) {
+                        self.add_named_read(val, pv, name);
+                    } else {
+                        self.add_prop_read(val, TaintPropKey::Any, pv);
+                    }
                     self.bind_pattern(&p.value, pv, env, this_node, fn_ret);
                 }
                 if let Some(rest) = &obj.rest {
@@ -3047,7 +3130,7 @@ impl KeyTaintAnalyzer {
                 for (i, el_opt) in arr.elements.iter().enumerate() {
                     if let Some(el) = el_opt {
                         let ev = self.next_node();
-                        self.add_prop_read(val, TaintPropKey::Named(i.to_string()), ev);
+                        self.add_index_read(val, ev, i);
                         self.add_edge(val, ev);
                         self.bind_pattern(el, ev, env, this_node, fn_ret);
                     }
@@ -3070,6 +3153,14 @@ impl KeyTaintAnalyzer {
         this_node: Option<usize>,
         fn_ret: Option<usize>,
     ) -> usize {
+        // With no solve edges left, the private parameter node would stay
+        // empty. Its sole edge is to this binding. Supplied inputs can start
+        // at the binding directly, including mapped arguments and aliases.
+        if self.value_edges.len() >= self.edge_limit {
+            if let BindingPattern::BindingIdentifier(id) = pat {
+                return self.declare_var(env, id.name.as_str());
+            }
+        }
         let p_node = self.next_node();
         self.bind_pattern(pat, p_node, env, this_node, fn_ret);
         p_node
@@ -3089,19 +3180,16 @@ impl KeyTaintAnalyzer {
             }
             AssignmentTarget::StaticMemberExpression(m) => {
                 let obj = self.eval_expr(&m.object, env, this_node, fn_ret);
-                self.add_prop_write(
-                    rhs,
-                    obj,
-                    TaintPropKey::Named(m.property.name.as_str().to_owned()),
-                );
+                self.ensure_self_alloc(obj);
+                self.prop_writes
+                    .push_named(rhs, obj, m.property.name.as_str());
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
                 let obj = self.eval_expr(&m.object, env, this_node, fn_ret);
-                let idx = self.eval_expr(&m.expression, env, this_node, fn_ret);
-                self.add_sink(idx);
+                self.eval_effects(&m.expression, env, this_node, fn_ret, true);
                 let key = static_prop_key_of_expr(&m.expression)
                     .or_else(|| self.eval_const_string(&m.expression, env))
-                    .map(TaintPropKey::Named)
+                    .map(|s| TaintPropKey::Named(s.into()))
                     .unwrap_or(TaintPropKey::Any);
                 self.add_prop_write(rhs, obj, key);
             }
@@ -3116,7 +3204,7 @@ impl KeyTaintAnalyzer {
                             let pv = self.next_node();
                             self.add_prop_read(
                                 rhs,
-                                TaintPropKey::Named(id.binding.name.as_str().to_owned()),
+                                TaintPropKey::Named(id.binding.name.as_str().into()),
                                 pv,
                             );
                             if let Some(init) = &id.init {
@@ -3127,13 +3215,12 @@ impl KeyTaintAnalyzer {
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(prop) => {
                             if let Some(ke) = prop.name.as_expression() {
-                                let kn = self.eval_expr(ke, env, this_node, fn_ret);
-                                self.add_sink(kn);
+                                self.eval_effects(ke, env, this_node, fn_ret, true);
                             }
                             let key = prop
                                 .name
                                 .static_name()
-                                .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.to_owned())))
+                                .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.into())))
                                 .unwrap_or(TaintPropKey::Any);
                             let pv = self.next_node();
                             self.add_prop_read(rhs, key, pv);
@@ -3155,7 +3242,7 @@ impl KeyTaintAnalyzer {
                 for (i, el_opt) in arr.elements.iter().enumerate() {
                     if let Some(el) = el_opt {
                         let ev = self.next_node();
-                        self.add_prop_read(rhs, TaintPropKey::Named(i.to_string()), ev);
+                        self.add_index_read(rhs, ev, i);
                         self.add_edge(rhs, ev);
                         self.write_assignment_target_maybe_default(el, ev, env, this_node, fn_ret);
                     }
@@ -3203,11 +3290,12 @@ impl KeyTaintAnalyzer {
         this_node: Option<usize>,
         fn_ret: Option<usize>,
     ) -> usize {
+        let Some(init) = &param.initializer else {
+            return self.bind_param_pattern(&param.pattern, env, this_node, fn_ret);
+        };
         let p_node = self.next_node();
-        if let Some(init) = &param.initializer {
-            let def = self.eval_expr(init, env, this_node, fn_ret);
-            self.add_edge(def, p_node);
-        }
+        let def = self.eval_expr(init, env, this_node, fn_ret);
+        self.add_edge(def, p_node);
         self.bind_pattern(&param.pattern, p_node, env, this_node, fn_ret);
         p_node
     }
@@ -3244,15 +3332,13 @@ impl KeyTaintAnalyzer {
         // (e.g. `function f(x, copy = arguments[0])`) unless shadowed by an explicit `arguments`
         // parameter. Nested arrows inherit it lexically.
         if !param_shadows_arguments {
-            self.envs[fn_env]
-                .vars
-                .insert("arguments".to_owned(), fn_args);
+            self.envs[fn_env].vars.insert("arguments", fn_args);
         }
 
         if body_has_use_strict {
             self.strict_depth += 1;
         }
-        let mut params = Vec::new();
+        let mut params = SmallVec::<[usize; 3]>::with_capacity(f.params.items.len());
         for (idx, p) in f.params.items.iter().enumerate() {
             let p_node = self.bind_formal_param(p, fn_env, Some(fn_this), Some(ret));
             params.push(p_node);
@@ -3261,8 +3347,9 @@ impl KeyTaintAnalyzer {
             if !is_strict && has_simple_params && !param_shadows_arguments {
                 if let BindingPattern::BindingIdentifier(id) = &p.pattern {
                     let var = self.declare_var(fn_env, id.name.as_str());
-                    self.add_prop_write(var, fn_args, TaintPropKey::Named(idx.to_string()));
-                    self.add_prop_read(fn_args, TaintPropKey::Named(idx.to_string()), var);
+                    // fn_args is a fresh allocation with its own points-to entry.
+                    self.prop_writes.push_index(var, fn_args, idx);
+                    self.add_index_read(fn_args, var, idx);
                 }
             }
         }
@@ -3276,11 +3363,14 @@ impl KeyTaintAnalyzer {
         if body_has_use_strict {
             self.strict_depth -= 1;
         }
+        // Captures already refer to node IDs. Nothing in the graph retains
+        // references to the function's lexical scope or any nested blocks.
+        self.envs.truncate(fn_env);
         self.fn_sigs.insert(
             fn_alloc,
             TaintFnSig {
                 this_param: Some(fn_this),
-                params,
+                params: &params,
                 rest_param,
                 arguments_node: Some(fn_args),
                 ret,
@@ -3308,7 +3398,7 @@ impl KeyTaintAnalyzer {
         if body_has_use_strict {
             self.strict_depth += 1;
         }
-        let mut params = Vec::new();
+        let mut params = SmallVec::<[usize; 3]>::with_capacity(arrow.params.items.len());
         for p in &arrow.params.items {
             params.push(self.bind_formal_param(p, fn_env, this_node, Some(ret)));
         }
@@ -3331,11 +3421,12 @@ impl KeyTaintAnalyzer {
         if body_has_use_strict {
             self.strict_depth -= 1;
         }
+        self.envs.truncate(fn_env);
         self.fn_sigs.insert(
             fn_alloc,
             TaintFnSig {
                 this_param: None,
-                params,
+                params: &params,
                 rest_param,
                 arguments_node: None,
                 ret,
@@ -3374,14 +3465,13 @@ impl KeyTaintAnalyzer {
             match elem {
                 ClassElement::MethodDefinition(m) => {
                     if let Some(ke) = m.key.as_expression() {
-                        let kn = self.eval_expr(ke, env, Some(cls_alloc), fn_ret);
-                        self.add_sink(kn);
+                        self.eval_effects(ke, env, Some(cls_alloc), fn_ret, true);
                     }
                     let target_obj = if m.r#static { cls_alloc } else { inst_alloc };
                     let fn_node = self.eval_function(&m.value, env, Some(target_obj));
                     if m.kind == MethodDefinitionKind::Constructor {
-                        if let Some(sig) = self.fn_sigs.get(&fn_node).cloned() {
-                            ctor_params = sig.params;
+                        if let Some(sig) = self.fn_sigs.get(&fn_node) {
+                            ctor_params = sig.params.to_vec();
                             ctor_rest = sig.rest_param;
                             ctor_arguments = sig.arguments_node;
                         }
@@ -3389,7 +3479,7 @@ impl KeyTaintAnalyzer {
                         let key = m
                             .key
                             .static_name()
-                            .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.to_owned())))
+                            .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.into())))
                             .unwrap_or(TaintPropKey::Any);
                         if m.kind == MethodDefinitionKind::Get {
                             if let Some(sig) = self.fn_sigs.get(&fn_node) {
@@ -3402,8 +3492,7 @@ impl KeyTaintAnalyzer {
                 }
                 ClassElement::PropertyDefinition(p) => {
                     if let Some(ke) = p.key.as_expression() {
-                        let kn = self.eval_expr(ke, env, Some(cls_alloc), fn_ret);
-                        self.add_sink(kn);
+                        self.eval_effects(ke, env, Some(cls_alloc), fn_ret, true);
                     }
                     let target_obj = if p.r#static { cls_alloc } else { inst_alloc };
                     if let Some(val) = &p.value {
@@ -3411,15 +3500,14 @@ impl KeyTaintAnalyzer {
                         let key = p
                             .key
                             .static_name()
-                            .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.to_owned())))
+                            .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.into())))
                             .unwrap_or(TaintPropKey::Any);
                         self.add_prop_write(vn, target_obj, key);
                     }
                 }
                 ClassElement::AccessorProperty(a) => {
                     if let Some(ke) = a.key.as_expression() {
-                        let kn = self.eval_expr(ke, env, Some(cls_alloc), fn_ret);
-                        self.add_sink(kn);
+                        self.eval_effects(ke, env, Some(cls_alloc), fn_ret, true);
                     }
                     let target_obj = if a.r#static { cls_alloc } else { inst_alloc };
                     if let Some(val) = &a.value {
@@ -3427,7 +3515,7 @@ impl KeyTaintAnalyzer {
                         let key = a
                             .key
                             .static_name()
-                            .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.to_owned())))
+                            .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.into())))
                             .unwrap_or(TaintPropKey::Any);
                         self.add_prop_write(vn, target_obj, key);
                     }
@@ -3479,7 +3567,7 @@ impl KeyTaintAnalyzer {
                 self.eval_stmts(&b.body, child, this_node, fn_ret);
             }
             Statement::ExpressionStatement(e) => {
-                let _ = self.eval_expr(&e.expression, env, this_node, fn_ret);
+                self.eval_effects(&e.expression, env, this_node, fn_ret, false);
             }
             Statement::ReturnStatement(r) => {
                 if let Some(arg) = &r.argument {
@@ -3490,10 +3578,10 @@ impl KeyTaintAnalyzer {
                 }
             }
             Statement::ThrowStatement(t) => {
-                let _ = self.eval_expr(&t.argument, env, this_node, fn_ret);
+                self.eval_effects(&t.argument, env, this_node, fn_ret, false);
             }
             Statement::IfStatement(i) => {
-                let _ = self.eval_expr(&i.test, env, this_node, fn_ret);
+                self.eval_effects(&i.test, env, this_node, fn_ret, false);
                 self.eval_stmt(&i.consequent, env, this_node, fn_ret);
                 if let Some(alt) = &i.alternate {
                     self.eval_stmt(alt, env, this_node, fn_ret);
@@ -3512,12 +3600,12 @@ impl KeyTaintAnalyzer {
                 }
             }
             Statement::WhileStatement(w) => {
-                let _ = self.eval_expr(&w.test, env, this_node, fn_ret);
+                self.eval_effects(&w.test, env, this_node, fn_ret, false);
                 self.eval_stmt(&w.body, env, this_node, fn_ret);
             }
             Statement::DoWhileStatement(dw) => {
                 self.eval_stmt(&dw.body, env, this_node, fn_ret);
-                let _ = self.eval_expr(&dw.test, env, this_node, fn_ret);
+                self.eval_effects(&dw.test, env, this_node, fn_ret, false);
             }
             Statement::ForStatement(f) => {
                 let child = self.new_child_env(env);
@@ -3528,16 +3616,16 @@ impl KeyTaintAnalyzer {
                         }
                         other => {
                             if let Some(e) = other.as_expression() {
-                                let _ = self.eval_expr(e, child, this_node, fn_ret);
+                                self.eval_effects(e, child, this_node, fn_ret, false);
                             }
                         }
                     }
                 }
                 if let Some(t) = &f.test {
-                    let _ = self.eval_expr(t, child, this_node, fn_ret);
+                    self.eval_effects(t, child, this_node, fn_ret, false);
                 }
                 if let Some(u) = &f.update {
-                    let _ = self.eval_expr(u, child, this_node, fn_ret);
+                    self.eval_effects(u, child, this_node, fn_ret, false);
                 }
                 self.eval_stmt(&f.body, child, this_node, fn_ret);
             }
@@ -3558,7 +3646,7 @@ impl KeyTaintAnalyzer {
             }
             Statement::LabeledStatement(l) => self.eval_stmt(&l.body, env, this_node, fn_ret),
             Statement::WithStatement(w) => {
-                let _ = self.eval_expr(&w.object, env, this_node, fn_ret);
+                self.eval_effects(&w.object, env, this_node, fn_ret, false);
                 self.eval_stmt(&w.body, env, this_node, fn_ret);
             }
             Statement::TryStatement(t) => {
@@ -3615,7 +3703,7 @@ impl KeyTaintAnalyzer {
                                         {
                                             self.add_prop_read(
                                                 target_ns,
-                                                TaintPropKey::Named(imp_name.to_owned()),
+                                                TaintPropKey::Named(imp_name.into()),
                                                 local,
                                             );
                                         }
@@ -3772,7 +3860,7 @@ impl KeyTaintAnalyzer {
                                 self.add_prop_write(
                                     var,
                                     ns,
-                                    TaintPropKey::Named(id.name.as_str().to_owned()),
+                                    TaintPropKey::Named(id.name.as_str().into()),
                                 );
                             }
                         }
@@ -3786,7 +3874,7 @@ impl KeyTaintAnalyzer {
                                 self.add_prop_write(
                                     var,
                                     ns,
-                                    TaintPropKey::Named(id.name.as_str().to_owned()),
+                                    TaintPropKey::Named(id.name.as_str().into()),
                                 );
                             }
                         }
@@ -3806,7 +3894,7 @@ impl KeyTaintAnalyzer {
                             module_export_name_str(&sp.exported),
                         ) {
                             let var = self.lookup_var(env, local_name);
-                            self.add_prop_write(var, ns, TaintPropKey::Named(exp_name.to_owned()));
+                            self.add_prop_write(var, ns, TaintPropKey::Named(exp_name.into()));
                             if exp_name == "module.exports" {
                                 if let Some(m) = self.modules.get_mut(self.current_module_idx) {
                                     m.esm_module_exports_override = Some(var);
@@ -3843,13 +3931,13 @@ impl KeyTaintAnalyzer {
                                 let forwarded = self.next_node();
                                 self.add_prop_read(
                                     target_ns,
-                                    TaintPropKey::Named(local_name.to_owned()),
+                                    TaintPropKey::Named(local_name.into()),
                                     forwarded,
                                 );
                                 self.add_prop_write(
                                     forwarded,
                                     ns,
-                                    TaintPropKey::Named(exp_name.to_owned()),
+                                    TaintPropKey::Named(exp_name.into()),
                                 );
                                 if exp_name == "module.exports" {
                                     if let Some(m) = self.modules.get_mut(self.current_module_idx) {
@@ -3884,11 +3972,7 @@ impl KeyTaintAnalyzer {
                         let target_ns = self.target_esm_namespace_alloc(target_idx);
                         if let Some(alias) = exp.exported.as_ref().and_then(module_export_name_str)
                         {
-                            self.add_prop_write(
-                                target_ns,
-                                ns,
-                                TaintPropKey::Named(alias.to_owned()),
-                            );
+                            self.add_prop_write(target_ns, ns, TaintPropKey::Named(alias.into()));
                             if alias == "module.exports" {
                                 if let Some(m) = self.modules.get_mut(self.current_module_idx) {
                                     m.esm_module_exports_override = Some(target_ns);
@@ -3941,16 +4025,16 @@ impl KeyTaintAnalyzer {
             if let Some(init) = &d.init {
                 let const_str = self.eval_const_string(init, env);
                 let v = self.eval_expr(init, env, this_node, fn_ret);
-                self.bind_pattern(&d.id, v, env, this_node, fn_ret);
                 if let BindingPattern::BindingIdentifier(id) = &d.id {
-                    let var = self.lookup_var(env, id.name.as_str());
+                    let var = self.declare_var(env, id.name.as_str());
+                    self.add_edge(v, var);
                     if vd.kind == VariableDeclarationKind::Const {
                         self.const_strings.insert(var, const_str);
-                        if let Some(cp) = self.const_paths.get(&v).cloned() {
-                            self.const_paths.insert(var, cp);
+                        if let Some(cp) = self.const_paths.get(v) {
+                            self.const_paths.insert(var, cp.cloned());
                         }
                     } else if let Some(s) = const_str {
-                        match self.const_strings.get(&var) {
+                        match self.const_strings.get(var) {
                             None => {
                                 self.const_strings.insert(var, Some(s));
                             }
@@ -3963,6 +4047,8 @@ impl KeyTaintAnalyzer {
                         self.const_strings.insert(var, None);
                         self.const_paths.insert(var, None);
                     }
+                } else {
+                    self.bind_pattern(&d.id, v, env, this_node, fn_ret);
                 }
             } else {
                 self.predeclare_pattern(&d.id, env);
@@ -4004,15 +4090,11 @@ impl KeyTaintAnalyzer {
                 let get_trap = self.next_node();
                 self.add_prop_read(h, TaintPropKey::Named("get".into()), get_trap);
                 let trap_res = self.next_node();
-                let trap_args = target_node.map(|t| vec![t]).unwrap_or_default();
-                let trap_raw_args = trap_args.iter().map(|&n| (n, false)).collect();
                 self.pending_calls.push(TaintPendingCall {
                     callee: get_trap,
                     receiver: Some(h),
-                    args: trap_args,
-                    spread_args: Vec::new(),
-                    raw_args: trap_raw_args,
-                    static_arg_keys: Vec::new(),
+                    raw_args: target_node.into_iter().map(|n| (n, false)).collect(),
+                    static_arg_keys: Some(Vec::new()),
                     result: trap_res,
                     is_new: false,
                     builtin_op_idx: None,
@@ -4137,13 +4219,13 @@ impl KeyTaintAnalyzer {
         self.add_prop_write(
             fn_node,
             target_node,
-            TaintPropKey::Named(GETTER_ANY_SLOT.to_owned()),
+            TaintPropKey::Named(GETTER_ANY_SLOT.into()),
         );
         if let TaintPropKey::Named(name) = key {
             self.add_prop_write(
                 fn_node,
                 target_node,
-                TaintPropKey::Named(getter_named_slot(name)),
+                TaintPropKey::Named(getter_named_slot(name).into()),
             );
         }
     }
@@ -4171,10 +4253,8 @@ impl KeyTaintAnalyzer {
         self.pending_calls.push(TaintPendingCall {
             callee: getter,
             receiver: Some(receiver_this),
-            args: Vec::new(),
-            spread_args: Vec::new(),
-            raw_args: Vec::new(),
-            static_arg_keys: Vec::new(),
+            raw_args: RawArgs::new(),
+            static_arg_keys: Some(Vec::new()),
             result: getter_res,
             is_new: false,
             builtin_op_idx: None,
@@ -4192,7 +4272,7 @@ impl KeyTaintAnalyzer {
         static_keys: &[Option<String>],
         res: usize,
         extra_sinks: &mut Vec<usize>,
-        builtin_ops: &mut Vec<PendingBuiltinOp>,
+        builtin_ops: &mut BuiltinOps,
         builtin_matched: &mut Vec<bool>,
     ) -> Option<usize> {
         let key_at = |pos: usize| -> TaintPropKey {
@@ -4206,7 +4286,7 @@ impl KeyTaintAnalyzer {
             static_keys
                 .get(pos)
                 .and_then(|s| s.as_ref())
-                .map(|s| TaintPropKey::Named(s.clone()))
+                .map(|s| TaintPropKey::Named(s.as_str().into()))
                 .unwrap_or(TaintPropKey::Any)
         };
         match kind {
@@ -4225,13 +4305,10 @@ impl KeyTaintAnalyzer {
                 let this_arg = self.arg_node_at(raw_args, 0);
                 let (shifted_raw_args, shifted_static_keys) =
                     shift_args_past_this(raw_args, static_keys);
-                let (args, spread_args) = split_positional_and_spread(&shifted_raw_args);
-                let op_idx = builtin_ops.len();
+                let op_idx = builtin_matched.len();
                 builtin_ops.push(PendingBuiltinOp::FnCall {
                     recv: target_fn,
                     this_arg,
-                    args,
-                    spread_args,
                     shifted_raw_args,
                     shifted_static_keys,
                     result: res,
@@ -4244,7 +4321,7 @@ impl KeyTaintAnalyzer {
                 let this_arg = self.arg_node_at(raw_args, 0);
                 let args_arr = self.arg_node_at(raw_args, 1);
                 let args_arr_from_spread = raw_args.iter().take(2).any(|(_, is_sp)| *is_sp);
-                let op_idx = builtin_ops.len();
+                let op_idx = builtin_matched.len();
                 builtin_ops.push(PendingBuiltinOp::FnApply {
                     recv: target_fn,
                     this_arg,
@@ -4260,13 +4337,10 @@ impl KeyTaintAnalyzer {
                 let this_arg = self.arg_node_at(raw_args, 0);
                 let (shifted_raw_args, shifted_static_keys) =
                     shift_args_past_this(raw_args, static_keys);
-                let (args, spread_args) = split_positional_and_spread(&shifted_raw_args);
-                let op_idx = builtin_ops.len();
+                let op_idx = builtin_matched.len();
                 builtin_ops.push(PendingBuiltinOp::FnBind {
                     recv: target_fn,
                     this_arg,
-                    args,
-                    spread_args,
                     shifted_raw_args,
                     shifted_static_keys,
                     result: res,
@@ -4285,10 +4359,8 @@ impl KeyTaintAnalyzer {
                         self.pending_calls.push(TaintPendingCall {
                             callee: map_fn,
                             receiver: None,
-                            args: vec![elem],
-                            spread_args: Vec::new(),
-                            raw_args: vec![(elem, false)],
-                            static_arg_keys: Vec::new(),
+                            raw_args: smallvec::smallvec![(elem, false)],
+                            static_arg_keys: Some(Vec::new()),
                             result: mapped,
                             is_new: false,
                             builtin_op_idx: None,
@@ -4312,7 +4384,7 @@ impl KeyTaintAnalyzer {
                     let key = if saw_sp {
                         TaintPropKey::Any
                     } else {
-                        TaintPropKey::Named(i.to_string())
+                        TaintPropKey::Named(i.to_string().into())
                     };
                     self.add_prop_write(a, arr, key);
                 }
@@ -4329,7 +4401,7 @@ impl KeyTaintAnalyzer {
                     } else {
                         Vec::new()
                     };
-                    let op_idx = builtin_ops.len();
+                    let op_idx = builtin_matched.len();
                     builtin_ops.push(PendingBuiltinOp::ArrayTransform {
                         recv,
                         concat_args,
@@ -4374,7 +4446,7 @@ impl KeyTaintAnalyzer {
                 let this_arg = self.arg_node_at(raw_args, 1);
                 let args_arr = self.arg_node_at(raw_args, 2);
                 let args_arr_from_spread = raw_args.iter().take(3).any(|(_, is_sp)| *is_sp);
-                let op_idx = builtin_ops.len();
+                let op_idx = builtin_matched.len();
                 builtin_ops.push(PendingBuiltinOp::FnApply {
                     recv: target_fn,
                     this_arg,
@@ -4420,8 +4492,10 @@ impl KeyTaintAnalyzer {
                     self.add_prop_write(val, desc, TaintPropKey::Named("value".into()));
                     let getter = self.next_node();
                     let getter_key = match &key {
-                        TaintPropKey::Named(name) => TaintPropKey::Named(getter_named_slot(name)),
-                        TaintPropKey::Any => TaintPropKey::Named(GETTER_ANY_SLOT.to_owned()),
+                        TaintPropKey::Named(name) => {
+                            TaintPropKey::Named(getter_named_slot(name).into())
+                        }
+                        TaintPropKey::Any => TaintPropKey::Named(GETTER_ANY_SLOT.into()),
                     };
                     self.add_prop_read(target, getter_key, getter);
                     self.add_prop_write(getter, desc, TaintPropKey::Named("get".into()));
@@ -4437,11 +4511,7 @@ impl KeyTaintAnalyzer {
                     let desc = self.new_alloc_node();
                     self.add_prop_write(val, desc, TaintPropKey::Named("value".into()));
                     let getter = self.next_node();
-                    self.add_prop_read(
-                        target,
-                        TaintPropKey::Named(GETTER_ANY_SLOT.to_owned()),
-                        getter,
-                    );
+                    self.add_prop_read(target, TaintPropKey::Named(GETTER_ANY_SLOT.into()), getter);
                     self.add_prop_write(getter, desc, TaintPropKey::Named("get".into()));
                     self.add_prop_write(desc, descs, TaintPropKey::Any);
                 }
@@ -4466,10 +4536,8 @@ impl KeyTaintAnalyzer {
                     self.pending_calls.push(TaintPendingCall {
                         callee: getter,
                         receiver: Some(target),
-                        args: Vec::new(),
-                        spread_args: Vec::new(),
-                        raw_args: Vec::new(),
-                        static_arg_keys: Vec::new(),
+                        raw_args: RawArgs::new(),
+                        static_arg_keys: Some(Vec::new()),
                         result: getter_res,
                         is_new: false,
                         builtin_op_idx: None,
@@ -4562,8 +4630,12 @@ impl KeyTaintAnalyzer {
             }
             StaticBuiltinFn::ModuleCreateRequire => {
                 let arg0 = self.arg_node_at(raw_args, 0);
-                let caller_mod = self.node_modules.get(res).copied().unwrap_or(0);
-                let op_idx = builtin_ops.len();
+                let caller_mod = self
+                    .node_modules
+                    .get(res)
+                    .copied()
+                    .unwrap_or(self.current_module_idx);
+                let op_idx = builtin_matched.len();
                 builtin_ops.push(PendingBuiltinOp::ModuleCreateRequire {
                     arg0,
                     caller_mod,
@@ -4581,6 +4653,68 @@ impl KeyTaintAnalyzer {
         }
     }
 
+    fn eval_identifier(&mut self, env: usize, name: &str) -> (usize, bool) {
+        let (node, local) = self.resolve_binding(env, name);
+        if !local {
+            match name {
+                "Object" => {
+                    self.unresolved_global_allocs.remove(&node);
+                    let ga = self.get_or_init_global_alloc(StaticGlobalObj::Object);
+                    self.add_edge(ga, node);
+                }
+                "Reflect" => {
+                    self.unresolved_global_allocs.remove(&node);
+                    let ga = self.get_or_init_global_alloc(StaticGlobalObj::Reflect);
+                    self.add_edge(ga, node);
+                }
+                "JSON" => {
+                    self.unresolved_global_allocs.remove(&node);
+                    let ga = self.get_or_init_global_alloc(StaticGlobalObj::Json);
+                    self.add_edge(ga, node);
+                }
+                "Function" => {
+                    self.unresolved_global_allocs.remove(&node);
+                    let ga = self.get_or_init_global_alloc(StaticGlobalObj::Function);
+                    self.add_edge(ga, node);
+                }
+                "Array" => {
+                    self.unresolved_global_allocs.remove(&node);
+                    let ga = self.get_or_init_global_alloc(StaticGlobalObj::Array);
+                    self.add_edge(ga, node);
+                }
+                "String" | "structuredClone" => {
+                    self.unresolved_global_allocs.remove(&node);
+                    let fa = self.get_or_init_builtin_fn_alloc(StaticBuiltinFn::StringOrClone);
+                    self.add_edge(fa, node);
+                }
+                _ => {}
+            }
+        }
+        (node, local)
+    }
+
+    // A direct member call has a private read result, used only as its
+    // callee. Once the initial edges fill the budget, no property read can
+    // gain an allocation. Share an empty dispatch slot, never its provenance:
+    // the receiver still flows to the result and to supplied-input exposures.
+    fn member_callee(&mut self, receiver: usize, method: Option<&str>) -> usize {
+        if self.value_edges.len() >= self.edge_limit {
+            if let Some(empty) = self.empty_member_callee {
+                return empty;
+            }
+            let empty = self.next_node();
+            self.empty_member_callee = Some(empty);
+            return empty;
+        }
+        let callee = self.next_node();
+        if let Some(name) = method {
+            self.add_named_read(receiver, callee, name);
+        } else {
+            self.add_prop_read(receiver, TaintPropKey::Any, callee);
+        }
+        callee
+    }
+
     fn eval_call(
         &mut self,
         call: &CallExpression<'_>,
@@ -4589,35 +4723,61 @@ impl KeyTaintAnalyzer {
         fn_ret: Option<usize>,
     ) -> usize {
         let res = self.next_node();
-        let recv_node = static_member_parts(&call.callee)
-            .map(|(r, m)| (self.eval_expr(r, env, this_node, fn_ret), m.to_owned()));
-        let (callee_node, call_receiver) = if let Some((rn, ref method)) = recv_node {
-            let cn = self.next_node();
-            self.add_prop_read(rn, TaintPropKey::Named(method.clone()), cn);
-            (cn, Some(rn))
+        let member = static_member_parts(&call.callee);
+        let recv_node = member.map(|(r, m)| (self.eval_expr(r, env, this_node, fn_ret), m));
+        let (callee_node, call_receiver) = if let Some((rn, method)) = recv_node {
+            (self.member_callee(rn, Some(method)), Some(rn))
         } else if let Expression::ComputedMemberExpression(cm) = unwrap_expr(&call.callee) {
             let rn = self.eval_expr(&cm.object, env, this_node, fn_ret);
-            let idx = self.eval_expr(&cm.expression, env, this_node, fn_ret);
-            self.add_sink(idx);
-            let cn = self.next_node();
-            self.add_prop_read(rn, TaintPropKey::Any, cn);
-            (cn, Some(rn))
+            self.eval_effects(&cm.expression, env, this_node, fn_ret, true);
+            (self.member_callee(rn, None), Some(rn))
         } else {
             (self.eval_expr(&call.callee, env, this_node, fn_ret), None)
         };
 
-        let mut arg_nodes = Vec::with_capacity(call.arguments.len());
-        let mut static_arg_keys = Vec::with_capacity(call.arguments.len());
-        for a in &call.arguments {
-            let (n, is_sp) = self.eval_arg(a, env, this_node, fn_ret);
-            arg_nodes.push((n, is_sp));
-            static_arg_keys.push(
-                a.as_expression()
-                    .and_then(|e| self.eval_const_string(e, env)),
-            );
+        let mut arg_nodes = RawArgs::with_capacity(call.arguments.len());
+        let mut static_arg_keys = Vec::new();
+        // Empty member dispatch cannot consume keys via a resolved callee.
+        // Built-in Map operations and call/bind still consult them directly.
+        let dispatch_keys = self.empty_member_callee != Some(callee_node)
+            || matches!(recv_node, Some((_, "call" | "bind")));
+        let map_key = matches!(recv_node, Some((_, "get" | "set")));
+        for (idx, a) in call.arguments.iter().enumerate() {
+            // Only skip pure constant lookups. Complex expressions may record
+            // require.resolve paths even if their string value isn't retained.
+            if !(dispatch_keys || (idx == 0 && map_key))
+                && matches!(
+                    a.as_expression(),
+                    Some(Expression::Identifier(_) | Expression::StringLiteral(_))
+                )
+            {
+                arg_nodes.push(self.eval_arg(a, env, this_node, fn_ret));
+                continue;
+            }
+            let (arg, key) = match a.as_expression() {
+                Some(Expression::Identifier(id)) => {
+                    // eval_const_string would resolve the same binding again.
+                    let (node, local) = self.eval_identifier(env, id.name.as_str());
+                    let key = if local {
+                        self.const_strings.get(node).flatten().cloned()
+                    } else {
+                        None
+                    };
+                    ((node, false), key)
+                }
+                other => (
+                    self.eval_arg(a, env, this_node, fn_ret),
+                    other.and_then(|e| self.eval_const_string(e, env)),
+                ),
+            };
+            arg_nodes.push(arg);
+            if let Some(value) = key {
+                if static_arg_keys.is_empty() {
+                    static_arg_keys.resize_with(call.arguments.len(), || None);
+                }
+                static_arg_keys[idx] = Some(value);
+            }
         }
-        let (plain_args, spread_args) = split_positional_and_spread(&arg_nodes);
-
         // 1. Reflection & sensitive built-in sinks (identical call shapes to `AstPatcher`).
         //    In multi-module archive mode, CommonJS `require` / `module.require` and `createRequire`
         //    are modeled as first-class points-to allocations dispatched inside `solve()`, so local
@@ -4640,7 +4800,7 @@ impl KeyTaintAnalyzer {
         }
         if let Some(target) = classify_reflection_fn(&call.callee) {
             self.sink_reflection_args(&arg_nodes, target);
-        } else if let Some((recv, method)) = static_member_parts(&call.callee) {
+        } else if let Some((recv, method)) = member {
             match method {
                 "bind" => {
                     if let Some(target) = classify_reflection_fn(recv) {
@@ -4733,14 +4893,14 @@ impl KeyTaintAnalyzer {
                 let key = if saw_sp {
                     TaintPropKey::Any
                 } else {
-                    TaintPropKey::Named(i.to_string())
+                    TaintPropKey::Named(i.to_string().into())
                 };
                 self.add_prop_write(a, arr, key);
             }
             self.add_edge(arr, res);
             return res;
         }
-        if let Some((recv, method)) = static_member_parts(&call.callee) {
+        if let Some((recv, method)) = member {
             if self.is_global_ident(env, recv, "Proxy") && method == "revocable" {
                 let proxy_alloc = self.eval_proxy_alloc(&call.arguments, env, this_node, fn_ret);
                 let wrapper = self.new_alloc_node();
@@ -4759,7 +4919,7 @@ impl KeyTaintAnalyzer {
                         let key = if saw_sp {
                             TaintPropKey::Any
                         } else {
-                            TaintPropKey::Named(i.to_string())
+                            TaintPropKey::Named(i.to_string().into())
                         };
                         self.add_prop_write(a, arr, key);
                     }
@@ -4772,10 +4932,8 @@ impl KeyTaintAnalyzer {
                         self.pending_calls.push(TaintPendingCall {
                             callee: map_fn,
                             receiver: None,
-                            args: vec![elem],
-                            spread_args: Vec::new(),
-                            raw_args: vec![(elem, false)],
-                            static_arg_keys: Vec::new(),
+                            raw_args: smallvec::smallvec![(elem, false)],
+                            static_arg_keys: Some(Vec::new()),
                             result: mapped,
                             is_new: false,
                             builtin_op_idx: None,
@@ -4796,9 +4954,9 @@ impl KeyTaintAnalyzer {
         //    function semantics activate inside `solve()` ONLY when the receiver matches that
         //    runtime kind, while plain objects with custom `.get()`/`.slice()`/etc. run their own
         //    user method cleanly.
-        let builtin_op_idx = if let Some((rn, ref method)) = recv_node {
+        let builtin_op_idx = if let Some((rn, method)) = recv_node {
             let leading_spread = arg_nodes.first().is_some_and(|(_, sp)| *sp);
-            let op = match method.as_str() {
+            let op = match method {
                 "set" => {
                     let key = if leading_spread {
                         TaintPropKey::Any
@@ -4806,7 +4964,7 @@ impl KeyTaintAnalyzer {
                         static_arg_keys
                             .first()
                             .and_then(|s| s.as_ref())
-                            .map(|s| TaintPropKey::Named(s.clone()))
+                            .map(|s| TaintPropKey::Named(s.as_str().into()))
                             .unwrap_or(TaintPropKey::Any)
                     };
                     let key_arg = self.arg_node_at(&arg_nodes, 0);
@@ -4826,7 +4984,7 @@ impl KeyTaintAnalyzer {
                         static_arg_keys
                             .first()
                             .and_then(|s| s.as_ref())
-                            .map(|s| TaintPropKey::Named(s.clone()))
+                            .map(|s| TaintPropKey::Named(s.as_str().into()))
                             .unwrap_or(TaintPropKey::Any)
                     };
                     let key_arg = self.arg_node_at(&arg_nodes, 0);
@@ -4869,7 +5027,7 @@ impl KeyTaintAnalyzer {
                 }
                 "push" | "unshift" => Some(PendingBuiltinOp::ArrayPush {
                     recv: rn,
-                    args: arg_nodes.clone(),
+                    args: arg_nodes.to_vec(),
                 }),
                 "splice" => {
                     let removed_arr = self.new_container_alloc(ContainerKind::Array);
@@ -4925,14 +5083,14 @@ impl KeyTaintAnalyzer {
                 | "toSpliced" => {
                     let out_arr = self.new_container_alloc(ContainerKind::Array);
                     let concat_args = if method == "concat" {
-                        arg_nodes.clone()
+                        arg_nodes.to_vec()
                     } else {
                         Vec::new()
                     };
                     Some(PendingBuiltinOp::ArrayTransform {
                         recv: rn,
                         concat_args,
-                        allow_string: matches!(method.as_str(), "slice" | "concat"),
+                        allow_string: matches!(method, "slice" | "concat"),
                         allow_array_like: false,
                         flatten_once: method == "flat",
                         out_arr,
@@ -4943,7 +5101,7 @@ impl KeyTaintAnalyzer {
                 | "some" | "findIndex" | "findLastIndex" => {
                     let elem = self.next_node();
                     let cb_res = self.next_node();
-                    let out_arr = matches!(method.as_str(), "map" | "flatMap" | "filter")
+                    let out_arr = matches!(method, "map" | "flatMap" | "filter")
                         .then(|| self.new_container_alloc(ContainerKind::Array));
                     let cb = self.arg_node_at(&arg_nodes, 0);
                     let this_arg = self.arg_node_at(&arg_nodes, 1);
@@ -4956,7 +5114,7 @@ impl KeyTaintAnalyzer {
                         cb_res,
                         out_arr,
                         out_arr_copies_elem: method == "filter",
-                        returns_elem: matches!(method.as_str(), "find" | "findLast"),
+                        returns_elem: matches!(method, "find" | "findLast"),
                         result: res,
                     })
                 }
@@ -4978,20 +5136,11 @@ impl KeyTaintAnalyzer {
                 }
                 "call" => {
                     let this_arg = self.arg_node_at(&arg_nodes, 0);
-                    let (shifted_raw_args, shifted_static_keys) = if leading_spread {
-                        (arg_nodes.clone(), vec![None; arg_nodes.len()])
-                    } else {
-                        (
-                            arg_nodes.get(1..).unwrap_or(&[]).to_vec(),
-                            static_arg_keys.get(1..).unwrap_or(&[]).to_vec(),
-                        )
-                    };
-                    let (call_args, call_sp) = split_positional_and_spread(&shifted_raw_args);
+                    let (shifted_raw_args, shifted_static_keys) =
+                        shift_call_args(&arg_nodes, &static_arg_keys);
                     Some(PendingBuiltinOp::FnCall {
                         recv: rn,
                         this_arg,
-                        args: call_args,
-                        spread_args: call_sp,
                         shifted_raw_args,
                         shifted_static_keys,
                         result: res,
@@ -5011,20 +5160,11 @@ impl KeyTaintAnalyzer {
                 }
                 "bind" => {
                     let this_arg = self.arg_node_at(&arg_nodes, 0);
-                    let (shifted_raw_args, shifted_static_keys) = if leading_spread {
-                        (arg_nodes.clone(), vec![None; arg_nodes.len()])
-                    } else {
-                        (
-                            arg_nodes.get(1..).unwrap_or(&[]).to_vec(),
-                            static_arg_keys.get(1..).unwrap_or(&[]).to_vec(),
-                        )
-                    };
-                    let (bound_args, bound_sp) = split_positional_and_spread(&shifted_raw_args);
+                    let (shifted_raw_args, shifted_static_keys) =
+                        shift_call_args(&arg_nodes, &static_arg_keys);
                     Some(PendingBuiltinOp::FnBind {
                         recv: rn,
                         this_arg,
-                        args: bound_args,
-                        spread_args: bound_sp,
                         shifted_raw_args,
                         shifted_static_keys,
                         result: res,
@@ -5044,16 +5184,60 @@ impl KeyTaintAnalyzer {
         self.pending_calls.push(TaintPendingCall {
             callee: callee_node,
             receiver: call_receiver,
-            args: plain_args,
-            spread_args,
             raw_args: arg_nodes,
-            static_arg_keys,
+            static_arg_keys: (!static_arg_keys.is_empty()
+                && self.empty_member_callee != Some(callee_node))
+            .then_some(static_arg_keys),
             result: res,
             is_new: false,
             builtin_op_idx,
             optional_synthetic: false,
         });
         res
+    }
+
+    fn record_literal(&mut self, start: u32, end: u32, node: usize) {
+        // The node and every incident edge must survive, but only writable
+        // modules can emit replacements. Single-file analysis has no module row.
+        if !self
+            .modules
+            .get(self.current_module_idx)
+            .is_some_and(|m| m.read_only)
+        {
+            self.span_nodes[self.current_module_idx].push((start, end, node));
+        }
+    }
+
+    // Unused results and direct sinks still evaluate in source order. Only
+    // omit isolated non-text leaves and unary results: they have no recorded
+    // span, allocation or incoming edge. A typeof operand is itself a sink.
+    fn eval_effects(
+        &mut self,
+        expr: &Expression<'_>,
+        env: usize,
+        this_node: Option<usize>,
+        fn_ret: Option<usize>,
+        as_sink: bool,
+    ) {
+        match expr {
+            Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_) => {}
+            Expression::UnaryExpression(u) => self.eval_effects(
+                &u.argument,
+                env,
+                this_node,
+                fn_ret,
+                u.operator == UnaryOperator::Typeof,
+            ),
+            _ => {
+                let node = self.eval_expr(expr, env, this_node, fn_ret);
+                if as_sink {
+                    self.add_sink(node);
+                }
+            }
+        }
     }
 
     fn eval_expr(
@@ -5066,15 +5250,13 @@ impl KeyTaintAnalyzer {
         match expr {
             Expression::StringLiteral(s) => {
                 let n = self.next_node();
-                self.span_nodes
-                    .insert((self.current_module_idx, s.span.start, s.span.end), n);
+                self.record_literal(s.span.start, s.span.end, n);
                 n
             }
             Expression::TemplateLiteral(t) => {
                 let n = self.next_node();
                 if t.expressions.is_empty() && t.quasis.len() == 1 {
-                    self.span_nodes
-                        .insert((self.current_module_idx, t.span.start, t.span.end), n);
+                    self.record_literal(t.span.start, t.span.end, n);
                 } else {
                     for e in &t.expressions {
                         let en = self.eval_expr(e, env, this_node, fn_ret);
@@ -5084,7 +5266,7 @@ impl KeyTaintAnalyzer {
                 n
             }
             Expression::TaggedTemplateExpression(t) => {
-                let _ = self.eval_expr(&t.tag, env, this_node, fn_ret);
+                self.eval_effects(&t.tag, env, this_node, fn_ret, false);
                 for e in &t.quasi.expressions {
                     let en = self.eval_expr(e, env, this_node, fn_ret);
                     self.add_sink(en);
@@ -5095,7 +5277,7 @@ impl KeyTaintAnalyzer {
                 let sn = self.eval_expr(&imp.source, env, this_node, fn_ret);
                 self.add_sink(sn);
                 if let Some(o) = &imp.options {
-                    let _ = self.eval_expr(o, env, this_node, fn_ret);
+                    self.eval_effects(o, env, this_node, fn_ret, false);
                 }
                 let res = self.next_node();
                 let spec_opt = self.eval_const_string(&imp.source, env);
@@ -5147,47 +5329,7 @@ impl KeyTaintAnalyzer {
                 }
                 res
             }
-            Expression::Identifier(id) => {
-                let name = id.name.as_str();
-                let node = self.lookup_var(env, name);
-                if !self.is_locally_bound(env, name) {
-                    match name {
-                        "Object" => {
-                            self.unresolved_global_allocs.remove(&node);
-                            let ga = self.get_or_init_global_alloc(StaticGlobalObj::Object);
-                            self.add_edge(ga, node);
-                        }
-                        "Reflect" => {
-                            self.unresolved_global_allocs.remove(&node);
-                            let ga = self.get_or_init_global_alloc(StaticGlobalObj::Reflect);
-                            self.add_edge(ga, node);
-                        }
-                        "JSON" => {
-                            self.unresolved_global_allocs.remove(&node);
-                            let ga = self.get_or_init_global_alloc(StaticGlobalObj::Json);
-                            self.add_edge(ga, node);
-                        }
-                        "Function" => {
-                            self.unresolved_global_allocs.remove(&node);
-                            let ga = self.get_or_init_global_alloc(StaticGlobalObj::Function);
-                            self.add_edge(ga, node);
-                        }
-                        "Array" => {
-                            self.unresolved_global_allocs.remove(&node);
-                            let ga = self.get_or_init_global_alloc(StaticGlobalObj::Array);
-                            self.add_edge(ga, node);
-                        }
-                        "String" | "structuredClone" => {
-                            self.unresolved_global_allocs.remove(&node);
-                            let fa =
-                                self.get_or_init_builtin_fn_alloc(StaticBuiltinFn::StringOrClone);
-                            self.add_edge(fa, node);
-                        }
-                        _ => {}
-                    }
-                }
-                node
-            }
+            Expression::Identifier(id) => self.eval_identifier(env, id.name.as_str()).0,
             Expression::ThisExpression(_) => this_node.unwrap_or_else(|| self.next_node()),
             Expression::ObjectExpression(obj) => {
                 let alloc = self.new_alloc_node();
@@ -5199,15 +5341,14 @@ impl KeyTaintAnalyzer {
                         }
                         ObjectPropertyKind::ObjectProperty(prop) => {
                             if let Some(ke) = prop.key.as_expression() {
-                                let kn = self.eval_expr(ke, env, this_node, fn_ret);
-                                self.add_sink(kn);
+                                self.eval_effects(ke, env, this_node, fn_ret, true);
                             }
-                            let key = prop
-                                .key
-                                .static_name()
-                                .and_then(|s| s.as_str().map(|n| TaintPropKey::Named(n.to_owned())))
-                                .unwrap_or(TaintPropKey::Any);
+                            let key = prop.key.static_name();
+                            let name = key.as_ref().and_then(|k| k.as_str());
                             if prop.kind == PropertyKind::Get {
+                                let key = name
+                                    .map(|n| TaintPropKey::Named(n.into()))
+                                    .unwrap_or(TaintPropKey::Any);
                                 let fn_node = self.eval_expr(&prop.value, env, Some(alloc), fn_ret);
                                 self.record_getter_fn(fn_node, alloc, &key);
                                 if let Some(sig) = self.fn_sigs.get(&fn_node) {
@@ -5218,12 +5359,15 @@ impl KeyTaintAnalyzer {
                                 if prop.kind == PropertyKind::Init
                                     && !prop.method
                                     && !prop.shorthand
-                                    && matches!(key, TaintPropKey::Named(ref n) if n == "__proto__")
+                                    && name == Some("__proto__")
                                 {
                                     self.add_edge(vn, alloc);
-                                    self.add_prop_write(vn, alloc, key);
+                                }
+                                // Object and array literals already point to themselves.
+                                if let Some(name) = name {
+                                    self.prop_writes.push_named(vn, alloc, name);
                                 } else {
-                                    self.add_prop_write(vn, alloc, key);
+                                    self.prop_writes.push((vn, alloc, TaintPropKey::Any));
                                 }
                             }
                         }
@@ -5233,7 +5377,7 @@ impl KeyTaintAnalyzer {
             }
             Expression::ArrayExpression(arr) => {
                 let alloc = self.new_container_alloc(ContainerKind::Array);
-                let mut lit_elems: Vec<(usize, bool)> = Vec::with_capacity(arr.elements.len());
+                let start = self.array_literal_elems.start();
                 let mut saw_elision = false;
                 for (i, el) in arr.elements.iter().enumerate() {
                     match el {
@@ -5242,7 +5386,7 @@ impl KeyTaintAnalyzer {
                             let elem = self.next_node();
                             self.add_prop_read(sv, TaintPropKey::Any, elem);
                             self.add_prop_write(elem, alloc, TaintPropKey::Any);
-                            lit_elems.push((elem, true));
+                            self.array_literal_elems.push(elem, true);
                         }
                         ArrayExpressionElement::Elision(_) => {
                             saw_elision = true;
@@ -5250,15 +5394,13 @@ impl KeyTaintAnalyzer {
                         other => {
                             if let Some(e) = other.as_expression() {
                                 let vn = self.eval_expr(e, env, this_node, fn_ret);
-                                self.add_prop_write(vn, alloc, TaintPropKey::Named(i.to_string()));
-                                lit_elems.push((vn, false));
+                                self.prop_writes.push_index(vn, alloc, i);
+                                self.array_literal_elems.push(vn, false);
                             }
                         }
                     }
                 }
-                if !saw_elision {
-                    self.array_literal_elems.insert(alloc, lit_elems);
-                }
+                self.array_literal_elems.finish(alloc, start, saw_elision);
                 alloc
             }
             Expression::StaticMemberExpression(m) => {
@@ -5275,25 +5417,24 @@ impl KeyTaintAnalyzer {
                 let obj = self.eval_expr(&m.object, env, this_node, fn_ret);
                 let prop = m.property.name.as_str();
                 if prop == "href" {
-                    if let Some(Some(cp)) = self.const_paths.get(&obj).cloned() {
+                    if let Some(cp) = self.const_paths.get(obj).flatten().cloned() {
                         let res = self.new_alloc_node();
                         self.const_paths.insert(res, Some(cp));
                         return res;
                     }
                 }
                 let res = self.next_node();
-                self.add_prop_read(obj, TaintPropKey::Named(prop.to_owned()), res);
+                self.add_named_read(obj, res, prop);
                 res
             }
             Expression::ComputedMemberExpression(m) => {
                 let obj = self.eval_expr(&m.object, env, this_node, fn_ret);
-                let idx = self.eval_expr(&m.expression, env, this_node, fn_ret);
-                self.add_sink(idx);
+                self.eval_effects(&m.expression, env, this_node, fn_ret, true);
                 let res = self.next_node();
                 if let Some(s) = static_prop_key_of_expr(&m.expression)
                     .or_else(|| self.eval_const_string(&m.expression, env))
                 {
-                    self.add_prop_read(obj, TaintPropKey::Named(s), res);
+                    self.add_named_read(obj, res, &s);
                 } else {
                     self.add_prop_read(obj, TaintPropKey::Any, res);
                     self.add_edge(obj, res);
@@ -5312,18 +5453,17 @@ impl KeyTaintAnalyzer {
                     let obj = self.eval_expr(&m.object, env, this_node, fn_ret);
                     let prop = m.property.name.as_str();
                     let res = self.next_node();
-                    self.add_prop_read(obj, TaintPropKey::Named(prop.to_owned()), res);
+                    self.add_named_read(obj, res, prop);
                     res
                 }
                 ChainElement::ComputedMemberExpression(m) => {
                     let obj = self.eval_expr(&m.object, env, this_node, fn_ret);
-                    let idx = self.eval_expr(&m.expression, env, this_node, fn_ret);
-                    self.add_sink(idx);
+                    self.eval_effects(&m.expression, env, this_node, fn_ret, true);
                     let res = self.next_node();
                     if let Some(s) = static_prop_key_of_expr(&m.expression)
                         .or_else(|| self.eval_const_string(&m.expression, env))
                     {
-                        self.add_prop_read(obj, TaintPropKey::Named(s), res);
+                        self.add_named_read(obj, res, &s);
                     } else {
                         self.add_prop_read(obj, TaintPropKey::Any, res);
                         self.add_edge(obj, res);
@@ -5362,7 +5502,7 @@ impl KeyTaintAnalyzer {
                         self.eval_arg(&n.arguments[1], env, this_node, fn_ret);
                     if !base_sp {
                         if let (Some(rel), Some(Some(base_path))) =
-                            (a0_str, self.const_paths.get(&base_node).cloned())
+                            (a0_str, self.const_paths.get(base_node))
                         {
                             let base_dir = base_path.base_dir();
                             if let Some((joined, is_dir)) =
@@ -5393,7 +5533,7 @@ impl KeyTaintAnalyzer {
                         let key = if is_sp {
                             TaintPropKey::Any
                         } else {
-                            TaintPropKey::Named(i.to_string())
+                            TaintPropKey::Named(i.to_string().into())
                         };
                         self.add_prop_write(an, container, key);
                     }
@@ -5416,13 +5556,12 @@ impl KeyTaintAnalyzer {
                                         .first()
                                         .and_then(|e| e.as_expression())
                                         .and_then(static_string_of_expr)
-                                        .map(|s| TaintPropKey::Named(s.to_owned()))
+                                        .map(|s| TaintPropKey::Named(s.into()))
                                         .unwrap_or(TaintPropKey::Any);
                                     if let Some(k_expr) =
                                         pair.elements.first().and_then(|e| e.as_expression())
                                     {
-                                        let kn = self.eval_expr(k_expr, env, this_node, fn_ret);
-                                        self.add_sink(kn);
+                                        self.eval_effects(k_expr, env, this_node, fn_ret, true);
                                     }
                                     if let Some(v_expr) =
                                         pair.elements.get(1).and_then(|e| e.as_expression())
@@ -5432,7 +5571,7 @@ impl KeyTaintAnalyzer {
                                     }
                                     for extra in pair.elements.iter().skip(2) {
                                         if let Some(e) = extra.as_expression() {
-                                            let _ = self.eval_expr(e, env, this_node, fn_ret);
+                                            self.eval_effects(e, env, this_node, fn_ret, false);
                                         }
                                     }
                                 } else if let Some(e) = entry.as_expression() {
@@ -5479,24 +5618,22 @@ impl KeyTaintAnalyzer {
                     }
                     return res;
                 }
-                let mut raw_args = Vec::with_capacity(n.arguments.len());
-                let mut static_arg_keys = Vec::with_capacity(n.arguments.len());
-                for a in &n.arguments {
+                let mut raw_args = RawArgs::with_capacity(n.arguments.len());
+                let mut static_arg_keys = Vec::new();
+                for (idx, a) in n.arguments.iter().enumerate() {
                     raw_args.push(self.eval_arg(a, env, this_node, fn_ret));
-                    static_arg_keys.push(
-                        a.as_expression()
-                            .and_then(static_string_of_expr)
-                            .map(str::to_owned),
-                    );
+                    if let Some(value) = a.as_expression().and_then(static_string_of_expr) {
+                        if static_arg_keys.is_empty() {
+                            static_arg_keys.resize_with(n.arguments.len(), || None);
+                        }
+                        static_arg_keys[idx] = Some(value.to_owned());
+                    }
                 }
-                let (plain_args, spread_args) = split_positional_and_spread(&raw_args);
                 self.pending_calls.push(TaintPendingCall {
                     callee,
                     receiver: None,
-                    args: plain_args,
-                    spread_args,
                     raw_args,
-                    static_arg_keys,
+                    static_arg_keys: (!static_arg_keys.is_empty()).then_some(static_arg_keys),
                     result: res,
                     is_new: true,
                     builtin_op_idx: None,
@@ -5505,30 +5642,30 @@ impl KeyTaintAnalyzer {
                 res
             }
             Expression::BinaryExpression(b) => {
-                let l = self.eval_expr(&b.left, env, this_node, fn_ret);
-                let r = self.eval_expr(&b.right, env, this_node, fn_ret);
-                let res = self.next_node();
-                match b.operator {
-                    BinaryOperator::Equality
-                    | BinaryOperator::Inequality
-                    | BinaryOperator::StrictEquality
-                    | BinaryOperator::StrictInequality
-                    | BinaryOperator::In
-                    | BinaryOperator::Instanceof
-                    | BinaryOperator::LessThan
-                    | BinaryOperator::LessEqualThan
-                    | BinaryOperator::GreaterThan
-                    | BinaryOperator::GreaterEqualThan => {
-                        self.add_sink(l);
-                        self.add_sink(r);
-                    }
-                    BinaryOperator::Addition => {
-                        self.add_edge(l, res);
-                        self.add_edge(r, res);
-                    }
-                    _ => {}
+                if b.operator == BinaryOperator::Addition {
+                    let l = self.eval_expr(&b.left, env, this_node, fn_ret);
+                    let r = self.eval_expr(&b.right, env, this_node, fn_ret);
+                    let res = self.next_node();
+                    self.add_edge(l, res);
+                    self.add_edge(r, res);
+                    return res;
                 }
-                res
+                let comparison = matches!(
+                    b.operator,
+                    BinaryOperator::Equality
+                        | BinaryOperator::Inequality
+                        | BinaryOperator::StrictEquality
+                        | BinaryOperator::StrictInequality
+                        | BinaryOperator::In
+                        | BinaryOperator::Instanceof
+                        | BinaryOperator::LessThan
+                        | BinaryOperator::LessEqualThan
+                        | BinaryOperator::GreaterThan
+                        | BinaryOperator::GreaterEqualThan
+                );
+                self.eval_effects(&b.left, env, this_node, fn_ret, comparison);
+                self.eval_effects(&b.right, env, this_node, fn_ret, comparison);
+                self.next_node()
             }
             Expression::PrivateInExpression(p) => {
                 let r = self.eval_expr(&p.right, env, this_node, fn_ret);
@@ -5536,14 +5673,17 @@ impl KeyTaintAnalyzer {
                 self.next_node()
             }
             Expression::UnaryExpression(u) => {
-                let a = self.eval_expr(&u.argument, env, this_node, fn_ret);
-                if u.operator == UnaryOperator::Typeof {
-                    self.add_sink(a);
-                }
+                self.eval_effects(
+                    &u.argument,
+                    env,
+                    this_node,
+                    fn_ret,
+                    u.operator == UnaryOperator::Typeof,
+                );
                 self.next_node()
             }
             Expression::ConditionalExpression(c) => {
-                let _ = self.eval_expr(&c.test, env, this_node, fn_ret);
+                self.eval_effects(&c.test, env, this_node, fn_ret, false);
                 let a = self.eval_expr(&c.consequent, env, this_node, fn_ret);
                 let b = self.eval_expr(&c.alternate, env, this_node, fn_ret);
                 let res = self.next_node();
@@ -5562,11 +5702,13 @@ impl KeyTaintAnalyzer {
                 res
             }
             Expression::SequenceExpression(s) => {
-                let mut last = self.next_node();
-                for e in &s.expressions {
-                    last = self.eval_expr(e, env, this_node, fn_ret);
+                let Some((last, prefix)) = s.expressions.split_last() else {
+                    return self.next_node();
+                };
+                for e in prefix {
+                    self.eval_effects(e, env, this_node, fn_ret, false);
                 }
-                last
+                self.eval_expr(last, env, this_node, fn_ret)
             }
             Expression::ParenthesizedExpression(p) => {
                 self.eval_expr(&p.expression, env, this_node, fn_ret)
@@ -5580,9 +5722,8 @@ impl KeyTaintAnalyzer {
                 if let Some(MemberExpression::ComputedMemberExpression(cm)) =
                     u.argument.as_member_expression()
                 {
-                    let _ = self.eval_expr(&cm.object, env, this_node, fn_ret);
-                    let idx = self.eval_expr(&cm.expression, env, this_node, fn_ret);
-                    self.add_sink(idx);
+                    self.eval_effects(&cm.object, env, this_node, fn_ret, false);
+                    self.eval_effects(&cm.expression, env, this_node, fn_ret, true);
                 }
                 self.next_node()
             }
@@ -5607,19 +5748,19 @@ impl KeyTaintAnalyzer {
                         JSXAttributeItem::Attribute(a) => {
                             if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &a.value {
                                 if let Some(e) = ec.expression.as_expression() {
-                                    let _ = self.eval_expr(e, env, this_node, fn_ret);
+                                    self.eval_effects(e, env, this_node, fn_ret, false);
                                 }
                             }
                         }
                         JSXAttributeItem::SpreadAttribute(sp) => {
-                            let _ = self.eval_expr(&sp.argument, env, this_node, fn_ret);
+                            self.eval_effects(&sp.argument, env, this_node, fn_ret, false);
                         }
                     }
                 }
                 for child in &el.children {
                     if let JSXChild::ExpressionContainer(ec) = child {
                         if let Some(e) = ec.expression.as_expression() {
-                            let _ = self.eval_expr(e, env, this_node, fn_ret);
+                            self.eval_effects(e, env, this_node, fn_ret, false);
                         }
                     }
                 }
@@ -5629,7 +5770,7 @@ impl KeyTaintAnalyzer {
                 for child in &frag.children {
                     if let JSXChild::ExpressionContainer(ec) = child {
                         if let Some(e) = ec.expression.as_expression() {
-                            let _ = self.eval_expr(e, env, this_node, fn_ret);
+                            self.eval_effects(e, env, this_node, fn_ret, false);
                         }
                     }
                 }
@@ -5656,17 +5797,7 @@ impl KeyTaintAnalyzer {
             .directives
             .iter()
             .any(|d| d.directive.as_str() == "use strict");
-        let is_esm = program.body.iter().any(|s| {
-            matches!(
-                s,
-                Statement::ImportDeclaration(_)
-                    | Statement::ExportDeclaration(_)
-                    | Statement::ExportDefaultDeclaration(_)
-                    | Statement::ExportNamedDeclaration(_)
-                    | Statement::ExportFromDeclaration(_)
-                    | Statement::ExportAllDeclaration(_)
-            )
-        });
+        let is_esm = has_esm_syntax(program);
         if has_use_strict || is_esm {
             this.strict_depth += 1;
         }
@@ -5674,19 +5805,56 @@ impl KeyTaintAnalyzer {
         if has_use_strict || is_esm {
             this.strict_depth -= 1;
         }
-        this.solve()
-            .0
-            .into_iter()
-            .map(|(_, start, end)| (start, end))
-            .collect()
+        this.solve().modules[0].iter().copied().collect()
+    }
+
+    fn collect_module_graph(
+        &mut self,
+        idx: usize,
+        module: &ArchiveJsModule,
+        allocator: &Allocator,
+    ) {
+        if self.modules[idx].parse_failed || module.source.is_empty() {
+            return;
+        }
+        let program = parse_js_for_path(allocator, &module.relative_path, &module.source);
+        self.collect_program(idx, program.as_ref());
+    }
+
+    fn collect_program(&mut self, idx: usize, program: Option<&Program<'_>>) {
+        let Some(program) = program else {
+            self.modules[idx].parse_failed = true;
+            return;
+        };
+        self.compact_saturated_reads();
+        self.select_module(idx);
+        let mod_env = self.modules[idx].env;
+        let is_esm = self.modules[idx].is_esm;
+        let has_use_strict = program
+            .directives
+            .iter()
+            .any(|d| d.directive.as_str() == "use strict");
+        if is_esm || has_use_strict {
+            self.strict_depth += 1;
+        }
+        let module_envs = self.envs.len();
+        self.eval_stmts(&program.body, mod_env, None, None);
+        if is_esm || has_use_strict {
+            self.strict_depth -= 1;
+        }
+        self.envs.truncate(module_envs);
+        self.envs[mod_env].vars = ScopeBindings::default();
     }
 
     fn analyze_modules_with_limits(
-        modules: &[(String, bool, bool, Option<&Program<'_>>)],
+        modules: &mut std::borrow::Cow<'_, [ArchiveJsModule]>,
+        scans: &[ModuleScan],
         package_jsons: BTreeMap<String, OrderedJson>,
         limits: &ArchiveAnalysisLimits,
-    ) -> (HashSet<(usize, u32, u32)>, bool) {
+    ) -> ProtectedSpans {
         let mut this = Self::new();
+        this.span_nodes
+            .resize_with(modules.len(), LiteralSpans::default);
         this.resolver.package_jsons = package_jsons;
         this.omitted_readonly_pkgs = limits.omitted_readonly_pkgs.clone();
         this.omitted_readonly_paths = limits.omitted_readonly_paths.clone();
@@ -5712,23 +5880,18 @@ impl KeyTaintAnalyzer {
         }
         let require_cache_alloc = this.new_alloc_node();
         this.require_cache_alloc = Some(require_cache_alloc);
-        for (idx, (path, read_only, parse_failed, prog_opt)) in modules.iter().enumerate() {
-            this.current_module_idx = idx;
-            let norm_path = normalize_archive_rel_path(path);
+        for (idx, module) in modules.iter().enumerate() {
+            this.select_module(idx);
+            let norm_path = normalize_archive_rel_path(&module.relative_path);
             let lower = norm_path.to_ascii_lowercase();
-            let has_esm_syntax = prog_opt.is_some_and(|p| {
-                p.body.iter().any(|s| {
-                    matches!(
-                        s,
-                        Statement::ImportDeclaration(_)
-                            | Statement::ExportDeclaration(_)
-                            | Statement::ExportDefaultDeclaration(_)
-                            | Statement::ExportNamedDeclaration(_)
-                            | Statement::ExportFromDeclaration(_)
-                            | Statement::ExportAllDeclaration(_)
-                    )
-                })
+            // Read-only dependency syntax is only needed on a cache miss.
+            let syntax = scans[idx].syntax.unwrap_or_else(|| {
+                debug_assert!(module.read_only);
+                let allocator = Allocator::default();
+                let program = parse_js_for_path(&allocator, &module.relative_path, &module.source);
+                ModuleSyntax::from_program(module, program.as_ref())
             });
+            let has_esm_syntax = syntax.esm;
             let is_esm = if lower.ends_with(".mjs") {
                 true
             } else if lower.ends_with(".cjs") {
@@ -5749,7 +5912,7 @@ impl KeyTaintAnalyzer {
             this.add_prop_write(
                 cjs_module_alloc,
                 require_cache_alloc,
-                TaintPropKey::Named(norm_path.clone()),
+                TaintPropKey::Named(norm_path.as_str().into()),
             );
             let cjs_require_alloc = this.new_alloc_node();
             let cjs_module_require_alloc = this.new_alloc_node();
@@ -5786,17 +5949,13 @@ impl KeyTaintAnalyzer {
                 // __filename, __dirname]`) so rebinding does not mutate `cjs_require_alloc`.
                 let mod_var = this.next_node();
                 this.add_edge(cjs_module_alloc, mod_var);
-                this.envs[mod_env].vars.insert("module".to_owned(), mod_var);
+                this.envs[mod_env].vars.insert("module", mod_var);
                 let exp_var = this.next_node();
                 this.add_edge(cjs_exports_alloc, exp_var);
-                this.envs[mod_env]
-                    .vars
-                    .insert("exports".to_owned(), exp_var);
+                this.envs[mod_env].vars.insert("exports", exp_var);
                 let req_var = this.next_node();
                 this.add_edge(cjs_require_alloc, req_var);
-                this.envs[mod_env]
-                    .vars
-                    .insert("require".to_owned(), req_var);
+                this.envs[mod_env].vars.insert("require", req_var);
                 let filename_alloc = this.new_alloc_node();
                 this.const_paths
                     .insert(filename_alloc, Some(ConstPathKind::File(norm_path.clone())));
@@ -5804,9 +5963,7 @@ impl KeyTaintAnalyzer {
                 this.add_edge(filename_alloc, filename_var);
                 this.const_paths
                     .insert(filename_var, Some(ConstPathKind::File(norm_path.clone())));
-                this.envs[mod_env]
-                    .vars
-                    .insert("__filename".to_owned(), filename_var);
+                this.envs[mod_env].vars.insert("__filename", filename_var);
                 let dirname_alloc = this.new_alloc_node();
                 this.const_paths
                     .insert(dirname_alloc, Some(ConstPathKind::Dir(base_dir.clone())));
@@ -5814,9 +5971,7 @@ impl KeyTaintAnalyzer {
                 this.add_edge(dirname_alloc, dirname_var);
                 this.const_paths
                     .insert(dirname_var, Some(ConstPathKind::Dir(base_dir)));
-                this.envs[mod_env]
-                    .vars
-                    .insert("__dirname".to_owned(), dirname_var);
+                this.envs[mod_env].vars.insert("__dirname", dirname_var);
                 let cjs_args_alloc = this.new_alloc_node();
                 this.add_prop_write(
                     cjs_exports_alloc,
@@ -5843,9 +5998,7 @@ impl KeyTaintAnalyzer {
                     cjs_args_alloc,
                     TaintPropKey::Named("4".into()),
                 );
-                this.envs[mod_env]
-                    .vars
-                    .insert("arguments".to_owned(), cjs_args_alloc);
+                this.envs[mod_env].vars.insert("arguments", cjs_args_alloc);
             }
             let cjs_exports_node = this.next_node();
             this.add_prop_read(
@@ -5856,7 +6009,7 @@ impl KeyTaintAnalyzer {
             let cjs_cache_slot = this.next_node();
             this.add_prop_read(
                 require_cache_alloc,
-                TaintPropKey::Named(norm_path.clone()),
+                TaintPropKey::Named(norm_path.as_str().into()),
                 cjs_cache_slot,
             );
             this.add_prop_read(
@@ -5886,28 +6039,35 @@ impl KeyTaintAnalyzer {
                 esm_ns_alloc,
                 esm_module_exports_override: None,
                 is_esm,
-                read_only: *read_only,
-                parse_failed: *parse_failed,
+                read_only: module.read_only,
+                parse_failed: syntax.parse_failed,
             });
         }
-        for (idx, (_, _, _, prog_opt)) in modules.iter().enumerate() {
-            let Some(program) = prog_opt else {
-                continue;
-            };
-            this.current_module_idx = idx;
-            let mod_env = this.modules[idx].env;
-            let is_esm = this.modules[idx].is_esm;
-            let has_use_strict = program
-                .directives
-                .iter()
-                .any(|d| d.directive.as_str() == "use strict");
-            if is_esm || has_use_strict {
-                this.strict_depth += 1;
+        // Each file needs all import targets registered, but nothing in the
+        // resulting graph borrows an AST. Discard local scopes after each file.
+        let pipelined = match modules {
+            std::borrow::Cow::Owned(owned)
+                if owned.len() >= 64
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+                    && owned.iter().map(|m| m.source.len()).sum::<usize>()
+                        >= cache::MIN_ARCHIVE =>
+            {
+                this.pipeline(owned, scans)
             }
-            this.eval_stmts(&program.body, mod_env, None, None);
-            if is_esm || has_use_strict {
-                this.strict_depth -= 1;
+            _ => false,
+        };
+        if !pipelined {
+            let mut allocator = Allocator::default();
+            for idx in 0..modules.len() {
+                this.collect_module_graph(idx, &modules[idx], &allocator);
+                recycle_arena(&mut allocator);
+                if scans[idx].discard_source {
+                    if let std::borrow::Cow::Owned(owned) = modules {
+                        owned[idx].source = String::new();
+                    }
+                }
             }
+            drop(allocator);
         }
         // Propagate `export { x as 'module.exports' }` transitively through `export * from '...'`
         // (Node.js forwards `'module.exports'` across wildcard re-exports; only `'default'` is excluded).
@@ -5949,15 +6109,76 @@ impl KeyTaintAnalyzer {
         this.solve()
     }
 
-    fn solve(mut self) -> (HashSet<(usize, u32, u32)>, bool) {
+    // With no capacity for new value edges, only writes copied into other
+    // containers or arguments can still affect the result. Include aliases and
+    // the inner arrays of flat(). Calls may have just materialized new ops.
+    fn builtin_write_sources(&self, ops: &BuiltinOps) -> NodeSet {
+        let mut needed = NodeSet::new(self.pts.len());
+        let mut mark = |node: usize| {
+            for &alloc in &self.pts.values(node) {
+                needed.insert(alloc);
+            }
+        };
+        let mut flatten = false;
+        for op in ops.iter() {
+            match &op {
+                PendingBuiltinOp::ArraySplice { recv, .. }
+                | PendingBuiltinOp::ContainerValues { recv, .. }
+                | PendingBuiltinOp::ContainerEntries { recv, .. } => mark(*recv),
+                PendingBuiltinOp::ArrayTransform {
+                    recv,
+                    concat_args,
+                    flatten_once,
+                    ..
+                } => {
+                    mark(*recv);
+                    flatten |= *flatten_once;
+                    for &(arg, spread) in concat_args.iter() {
+                        if !spread {
+                            mark(arg);
+                        }
+                    }
+                }
+                PendingBuiltinOp::FnApply {
+                    args_arr: Some(arr),
+                    ..
+                } => mark(*arr),
+                _ => {}
+            }
+        }
+        if flatten {
+            for alloc in self.container_kinds.arrays() {
+                needed.insert(alloc);
+            }
+        }
+        needed
+    }
+
+    fn solve(mut self) -> ProtectedSpans {
+        self.node_modules
+            .finish(self.pts.len(), self.current_module_idx);
+        let edge_limit = self.edge_limit;
+        // Lexical lookup is complete. The solver only uses the graph's node IDs.
+        self.envs = Vec::new();
+        self.const_strings = NodeConstants::default();
         let mut builtin_ops = std::mem::take(&mut self.pending_builtin_ops);
         let mut builtin_matched = vec![false; builtin_ops.len()];
-        let mut truncated = vec![false; self.pts.len()];
+        let mut truncated = NodeSet::new(self.pts.len());
         let mut extra_sinks: Vec<usize> = Vec::new();
-        let mut added_edges: HashSet<(usize, usize)> = self.value_edges.iter().copied().collect();
+        // Initial edges are never removed. A full graph still needs its entire first
+        // round (including call resolution and dynamic writes), but no delta cursors.
+        let single_pass = self.value_edges.len() >= edge_limit;
+        self.compact_saturated_reads();
+        let mut all_writes_proven = self.saturated_reads.is_some();
+        let mut read_edges = self.saturated_reads.take().unwrap_or_default();
+        let mut added_edges: HashSet<(usize, usize)> = if single_pass {
+            HashSet::new()
+        } else {
+            self.value_edges.iter().collect()
+        };
         let mut budget_exceeded = false;
-        let mut push_edge = |edges: &mut Vec<(usize, usize)>, src: usize, dst: usize| -> bool {
-            if edges.len() >= Self::MAX_SOLVE_EDGES {
+        let mut push_edge = |edges: &mut ValueEdges, src: usize, dst: usize| -> bool {
+            if edges.len() >= edge_limit {
                 return false;
             }
             if src != dst && added_edges.insert((src, dst)) {
@@ -5967,10 +6188,19 @@ impl KeyTaintAnalyzer {
                 false
             }
         };
-        let mut added_writes: HashSet<(usize, usize, TaintPropKey)> = HashSet::new();
-        let mut dynamic_writes: Vec<(usize, usize, TaintPropKey)> = Vec::new();
+        // Dynamic argument writes repeatedly use the same small indices.
+        // Reuse those keys without formatting a number for every edge.
+        let positions: [_; 32] = std::array::from_fn(|i| TaintPropKey::Named(i.to_string().into()));
+        let position_key = |i: usize| {
+            positions
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| TaintPropKey::Named(i.to_string().into()))
+        };
+        let mut added_writes = WriteIndex::default();
+        let mut dynamic_writes = PropertyEdges::default();
         let mut copied_values_by_target = HashSet::new();
-        let mut push_write = |writes: &mut Vec<(usize, usize, TaintPropKey)>,
+        let mut push_write = |writes: &mut PropertyEdges,
                               val_src: usize,
                               target_alloc: usize,
                               key: TaintPropKey|
@@ -5978,7 +6208,7 @@ impl KeyTaintAnalyzer {
             if writes.len() >= Self::MAX_SOLVE_DYNAMIC_WRITES {
                 return false;
             }
-            if added_writes.insert((val_src, target_alloc, key.clone())) {
+            if added_writes.insert(val_src, target_alloc, &key) {
                 writes.push((val_src, target_alloc, key));
                 true
             } else {
@@ -5986,55 +6216,73 @@ impl KeyTaintAnalyzer {
             }
         };
 
+        // Most allocations have very few writes. Keep their values once, in
+        // insertion order. Build a secondary index only for large objects.
         #[derive(Default)]
         struct AllocWrites {
             all: Vec<(TaintPropKey, usize)>,
-            named: HashMap<String, Vec<usize>>,
-            any_vals: Vec<usize>,
+            // The outer table contains an entry for *every* allocation. A nullable
+            // pointer saves the inline map header for millions of small objects.
+            #[expect(clippy::box_collection, reason = "keep small allocations compact")]
+            index: Option<Box<HashMap<TaintPropKey, Vec<usize>>>>,
         }
         impl AllocWrites {
-            fn insert(&mut self, key: TaintPropKey, val_src: usize) {
-                match &key {
-                    TaintPropKey::Named(name) => {
-                        self.named.entry(name.clone()).or_default().push(val_src);
+            fn values<'a>(&'a self, key: &'a TaintPropKey) -> impl Iterator<Item = usize> + 'a {
+                let indexed = self.index.as_ref().and_then(|index| index.get(key));
+                let small = if self.index.is_none() {
+                    &self.all[..]
+                } else {
+                    &[]
+                };
+                indexed.into_iter().flatten().copied().chain(
+                    small
+                        .iter()
+                        .filter_map(move |(k, v)| (k == key).then_some(*v)),
+                )
+            }
+
+            fn insert(&mut self, key: &TaintPropKey, value: usize) {
+                if self.all.len() == 8 {
+                    let mut index = HashMap::<TaintPropKey, Vec<usize>>::new();
+                    for (k, v) in &self.all {
+                        index.entry(k.clone()).or_default().push(*v);
                     }
-                    TaintPropKey::Any => {
-                        self.any_vals.push(val_src);
-                    }
+                    self.index = Some(Box::new(index));
                 }
-                self.all.push((key, val_src));
+                if let Some(index) = self.index.as_mut() {
+                    index.entry(key.clone()).or_default().push(value);
+                }
+                if self.all.is_empty() {
+                    self.all.reserve_exact(1);
+                }
+                self.all.push((key.clone(), value));
             }
         }
-        let mut indexed_writes: HashSet<(usize, usize, TaintPropKey)> = HashSet::new();
         let mut writes_by_alloc: HashMap<usize, AllocWrites> = HashMap::new();
-        let mut index_alloc_write = |map: &mut HashMap<usize, AllocWrites>,
-                                     truncated: &mut [bool],
-                                     alloc: usize,
-                                     key: &TaintPropKey,
-                                     val_src: usize|
+        let index_alloc_write = |map: &mut HashMap<usize, AllocWrites>,
+                                 truncated: &mut NodeSet,
+                                 alloc: usize,
+                                 key: &TaintPropKey,
+                                 val_src: usize|
          -> bool {
-            if alloc < truncated.len() && truncated[alloc] {
-                return false;
-            }
-            if !indexed_writes.insert((alloc, val_src, key.clone())) {
+            if truncated.contains(alloc) {
                 return false;
             }
             let entry = map.entry(alloc).or_default();
-            let key_over = match key {
-                TaintPropKey::Named(name) => entry
-                    .named
-                    .get(name)
-                    .is_some_and(|v| v.len() >= Self::MAX_WRITES_PER_KEY),
-                TaintPropKey::Any => entry.any_vals.len() >= Self::MAX_WRITES_PER_KEY,
-            };
-            if key_over || entry.all.len() >= Self::MAX_TOTAL_WRITES_PER_ALLOC {
-                if alloc < truncated.len() && !truncated[alloc] {
-                    truncated[alloc] = true;
-                    return true;
+            let mut count = 0;
+            for existing in entry.values(key) {
+                if existing == val_src {
+                    return false;
                 }
-                return false;
+                count += 1;
             }
-            entry.insert(key.clone(), val_src);
+            if count >= Self::MAX_WRITES_PER_KEY
+                || entry.all.len() >= Self::MAX_TOTAL_WRITES_PER_ALLOC
+            {
+                truncated.insert(alloc);
+                return true;
+            }
+            entry.insert(key, val_src);
             false
         };
         let mut edge_pts_cursor: Vec<u8> = Vec::new();
@@ -6079,81 +6327,97 @@ impl KeyTaintAnalyzer {
 
             // 1. Incrementally propagate points-to allocations & truncation markers along value edges
             //    with zero heap allocations and O(delta) work per edge.
-            if edge_pts_cursor.len() < self.value_edges.len() {
+            if !single_pass && edge_pts_cursor.len() < self.value_edges.len() {
                 edge_pts_cursor.resize(self.value_edges.len(), 0);
                 edge_trunc_propagated.resize(self.value_edges.len(), false);
             }
-            for idx in 0..self.value_edges.len() {
-                let (src, dst) = self.value_edges[idx];
-                if truncated[src] && !edge_trunc_propagated[idx] {
-                    edge_trunc_propagated[idx] = true;
-                    if !truncated[dst] {
-                        truncated[dst] = true;
-                        changed = true;
+            for (idx, (src, dst)) in self.value_edges.iter().enumerate() {
+                if truncated.contains(src) && (single_pass || !edge_trunc_propagated[idx]) {
+                    if !single_pass {
+                        edge_trunc_propagated[idx] = true;
                     }
+                    changed |= truncated.insert(dst);
                 }
-                let seen = edge_pts_cursor[idx] as usize;
-                let src_len = self.pts[src].len();
-                if seen < src_len {
-                    let count = src_len - seen;
-                    src_buf[..count].copy_from_slice(&self.pts[src][seen..src_len]);
-                    edge_pts_cursor[idx] = src_len as u8;
-                    let dst_pts = &mut self.pts[dst];
-                    for &alloc in &src_buf[..count] {
-                        if !dst_pts.contains(&alloc) {
-                            if dst_pts.len() >= Self::MAX_PTS_PER_NODE {
-                                if !truncated[dst] {
-                                    truncated[dst] = true;
-                                    changed = true;
-                                }
-                                break;
-                            }
-                            dst_pts.push(alloc);
-                            changed = true;
-                        }
-                    }
+                let seen = edge_pts_cursor.get(idx).copied().unwrap_or(0) as usize;
+                let values = &self.pts.values(src);
+                if seen >= values.len() {
+                    continue;
+                }
+                if !single_pass {
+                    edge_pts_cursor[idx] = values.len() as u8;
+                }
+                let delta = &values[seen..];
+                let mut overflow = truncated.contains(dst);
+                if let &[alloc] = delta {
+                    changed |= self.pts.propagate_one(dst, alloc, &mut overflow);
+                } else {
+                    let count = delta.len();
+                    src_buf[..count].copy_from_slice(delta);
+                    changed |= self.pts.propagate(dst, &src_buf[..count], &mut overflow);
+                }
+                if overflow {
+                    truncated.insert(dst);
                 }
             }
 
             // 2. Incrementally index property writes (direct + container dynamic writes) by target
             //    allocation with O(1) key lookup for `TaintPropKey::Named`.
-            if prop_write_pts_cursor.len() < self.prop_writes.len() {
-                prop_write_pts_cursor.resize(self.prop_writes.len(), 0);
+            // With no second round, index just the sources consumed by the
+            // copies and module bridges below. Per-allocation caps are independent.
+            let initial_writes = self.prop_writes.len();
+            let bridge_inputs = single_pass.then(|| {
+                let mut needed = NodeSet::new(self.pts.len());
+                for &(source, _) in self.property_copies.iter().chain(&self.cjs_ns_bridges) {
+                    for &alloc in &self.pts.values(source) {
+                        needed.insert(alloc);
+                    }
+                }
+                for &(source, _) in &self.export_star_bridges {
+                    needed.insert(source);
+                }
+                needed
+            });
+            if !single_pass && prop_write_pts_cursor.len() < initial_writes {
+                prop_write_pts_cursor.resize(initial_writes, 0);
             }
             for (w_idx, (val_src, obj, key)) in self.prop_writes.iter().enumerate() {
-                let seen = prop_write_pts_cursor[w_idx] as usize;
-                let obj_pts = &self.pts[*obj];
+                let seen = prop_write_pts_cursor.get(w_idx).copied().unwrap_or(0) as usize;
+                let obj_pts = &self.pts.values(obj);
                 if seen < obj_pts.len() {
                     for &alloc in &obj_pts[seen..] {
-                        if index_alloc_write(
+                        if bridge_inputs
+                            .as_ref()
+                            .is_some_and(|set| !set.contains(alloc))
+                        {
+                            continue;
+                        }
+                        changed |= index_alloc_write(
                             &mut writes_by_alloc,
                             &mut truncated,
                             alloc,
                             key,
-                            *val_src,
-                        ) {
-                            changed = true;
-                        }
+                            val_src,
+                        );
                     }
-                    prop_write_pts_cursor[w_idx] = obj_pts.len() as u8;
+                    if !single_pass {
+                        prop_write_pts_cursor[w_idx] = obj_pts.len() as u8;
+                    }
                 }
             }
             if dyn_write_indexed_cursor < dynamic_writes.len() {
-                for (val_src, alloc, key) in &dynamic_writes[dyn_write_indexed_cursor..] {
-                    if index_alloc_write(
+                for (val_src, alloc, key) in dynamic_writes.iter_from(dyn_write_indexed_cursor) {
+                    changed |= index_alloc_write(
                         &mut writes_by_alloc,
                         &mut truncated,
-                        *alloc,
+                        alloc,
                         key,
-                        *val_src,
-                    ) {
-                        changed = true;
-                    }
+                        val_src,
+                    );
                 }
                 dyn_write_indexed_cursor = dynamic_writes.len();
             }
             for &(source, target) in &self.property_copies {
-                for source_alloc in &self.pts[source] {
+                for source_alloc in &self.pts.values(source) {
                     let Some(writes) = writes_by_alloc.get(source_alloc) else {
                         continue;
                     };
@@ -6164,7 +6428,7 @@ impl KeyTaintAnalyzer {
                             continue;
                         }
                         copied_values_by_target.insert((target, *value));
-                        for &target_alloc in &self.pts[target] {
+                        for &target_alloc in &self.pts.values(target) {
                             changed |=
                                 push_write(&mut dynamic_writes, *value, target_alloc, key.clone());
                         }
@@ -6176,10 +6440,10 @@ impl KeyTaintAnalyzer {
             //     so `ns.default` ALWAYS stays `module.exports` even when `module.exports` defines
             //     its own `.default` property, while named CJS exports (`ns.cfg`) still propagate!
             for &(cjs_exp_node, cjs_esm_ns) in &self.cjs_ns_bridges {
-                for &exp_alloc in &self.pts[cjs_exp_node] {
+                for &exp_alloc in &self.pts.values(cjs_exp_node) {
                     if let Some(writes) = writes_by_alloc.get(&exp_alloc) {
                         for (write_key, val_src) in &writes.all {
-                            if *write_key != TaintPropKey::Named("default".to_owned())
+                            if !matches!(write_key, TaintPropKey::Named(name) if name.as_ref() == "default")
                                 && push_write(
                                     &mut dynamic_writes,
                                     *val_src,
@@ -6196,7 +6460,7 @@ impl KeyTaintAnalyzer {
             for &(src_ns, dst_ns) in &self.export_star_bridges {
                 if let Some(writes) = writes_by_alloc.get(&src_ns) {
                     for (write_key, val_src) in &writes.all {
-                        if *write_key != TaintPropKey::Named("default".to_owned())
+                        if !matches!(write_key, TaintPropKey::Named(name) if name.as_ref() == "default")
                             && push_write(&mut dynamic_writes, *val_src, dst_ns, write_key.clone())
                         {
                             changed = true;
@@ -6204,104 +6468,106 @@ impl KeyTaintAnalyzer {
                     }
                 }
             }
-            for (read_idx, (obj, read_key, val_dst)) in self.prop_reads.iter().enumerate() {
-                for &alloc in &self.pts[*obj] {
-                    let mut matched_own = false;
-                    if let Some(writes) = writes_by_alloc.get(&alloc) {
-                        match read_key {
-                            TaintPropKey::Named(name) => {
-                                if let Some(vals) = writes.named.get(name) {
-                                    matched_own = true;
-                                    for &val_src in vals {
-                                        if push_edge(&mut self.value_edges, val_src, *val_dst) {
+            // Reads, prototype lookups and inheritance only add value edges here.
+            // Keep all original reads for reverse provenance and the incomplete-source guard.
+            if self.value_edges.len() < edge_limit {
+                for (read_idx, (obj, val_dst, read_key)) in self.prop_reads.iter().enumerate() {
+                    for &alloc in &self.pts.values(obj) {
+                        let mut matched_own = false;
+                        if let Some(writes) = writes_by_alloc.get(&alloc) {
+                            match read_key {
+                                TaintPropKey::Named(_) => {
+                                    for val_src in writes
+                                        .values(read_key)
+                                        .chain(writes.values(&TaintPropKey::Any))
+                                    {
+                                        matched_own = true;
+                                        if push_edge(&mut self.value_edges, val_src, val_dst) {
                                             changed = true;
                                         }
                                     }
                                 }
-                                if !writes.any_vals.is_empty() {
-                                    matched_own = true;
-                                    for &val_src in &writes.any_vals {
-                                        if push_edge(&mut self.value_edges, val_src, *val_dst) {
-                                            changed = true;
-                                        }
-                                    }
-                                }
-                            }
-                            TaintPropKey::Any => {
-                                if !writes.all.is_empty() {
-                                    matched_own = true;
-                                    let entry =
-                                        prop_read_any_cursor.entry((read_idx, alloc)).or_insert(0);
-                                    if *entry < writes.all.len() {
-                                        for &(_, val_src) in &writes.all[*entry..] {
-                                            if push_edge(&mut self.value_edges, val_src, *val_dst) {
-                                                changed = true;
+                                TaintPropKey::Any => {
+                                    if !writes.all.is_empty() {
+                                        matched_own = true;
+                                        let entry = prop_read_any_cursor
+                                            .entry((read_idx, alloc))
+                                            .or_insert(0);
+                                        if *entry < writes.all.len() {
+                                            for &(_, val_src) in &writes.all[*entry..] {
+                                                if push_edge(
+                                                    &mut self.value_edges,
+                                                    val_src,
+                                                    val_dst,
+                                                ) {
+                                                    changed = true;
+                                                }
                                             }
+                                            *entry = writes.all.len();
                                         }
-                                        *entry = writes.all.len();
                                     }
                                 }
                             }
                         }
-                    }
-                    // Function.prototype.{call,apply,bind} inherited on every callable allocation
-                    // (`(() => {}).call.bind(describe)`, `describe.call.bind(describe)`, etc.).
-                    if !matched_own
-                        && (self.fn_sigs.contains_key(&alloc)
-                            || self.bound_user_fns.contains_key(&alloc)
-                            || self.static_builtin_fns.contains_key(&alloc)
-                            || self.bound_builtin_fns.contains_key(&alloc))
-                    {
-                        if let TaintPropKey::Named(name) = read_key {
-                            let proto_fn = match name.as_str() {
-                                "call" => Some(self.fn_proto_call_alloc),
-                                "apply" => Some(self.fn_proto_apply_alloc),
-                                "bind" => Some(self.fn_proto_bind_alloc),
-                                _ => None,
-                            };
-                            if let Some(pf) = proto_fn {
-                                if push_edge(&mut self.value_edges, pf, *val_dst) {
-                                    changed = true;
+                        // Function.prototype.{call,apply,bind} inherited on every callable allocation
+                        // (`(() => {}).call.bind(describe)`, `describe.call.bind(describe)`, etc.).
+                        if !matched_own
+                            && (self.fn_sigs.contains_key(&alloc)
+                                || self.bound_user_fns.contains_key(&alloc)
+                                || self.static_builtin_fns.contains_key(&alloc)
+                                || self.bound_builtin_fns.contains_key(&alloc))
+                        {
+                            if let TaintPropKey::Named(name) = read_key {
+                                let proto_fn = match name.as_ref() {
+                                    "call" => Some(self.fn_proto_call_alloc),
+                                    "apply" => Some(self.fn_proto_apply_alloc),
+                                    "bind" => Some(self.fn_proto_bind_alloc),
+                                    _ => None,
+                                };
+                                if let Some(pf) = proto_fn {
+                                    if push_edge(&mut self.value_edges, pf, val_dst) {
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
-                    }
-                    // Array.prototype.{slice,concat,flat} inherited on genuine Array allocations
-                    // (`[].slice.call(arguments)`, etc.) without hijacking plain user objects.
-                    if !matched_own
-                        && self.container_kinds.get(&alloc) == Some(&ContainerKind::Array)
-                    {
-                        if let TaintPropKey::Named(name) = read_key {
-                            let proto_fn = match name.as_str() {
-                                "slice" => Some(self.array_proto_slice_alloc),
-                                "concat" => Some(self.array_proto_concat_alloc),
-                                "flat" => Some(self.array_proto_flat_alloc),
-                                _ => None,
-                            };
-                            if let Some(pf) = proto_fn {
-                                if push_edge(&mut self.value_edges, pf, *val_dst) {
-                                    changed = true;
+                        // Array.prototype.{slice,concat,flat} inherited on genuine Array allocations
+                        // (`[].slice.call(arguments)`, etc.) without hijacking plain user objects.
+                        if !matched_own
+                            && self.container_kinds.get(&alloc) == Some(&ContainerKind::Array)
+                        {
+                            if let TaintPropKey::Named(name) = read_key {
+                                let proto_fn = match name.as_ref() {
+                                    "slice" => Some(self.array_proto_slice_alloc),
+                                    "concat" => Some(self.array_proto_concat_alloc),
+                                    "flat" => Some(self.array_proto_flat_alloc),
+                                    _ => None,
+                                };
+                                if let Some(pf) = proto_fn {
+                                    if push_edge(&mut self.value_edges, pf, val_dst) {
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // 2b. Propagate class inheritance onto subclass instance allocations.
-            let class_inherit_edges: Vec<(usize, usize)> = self
-                .class_sigs
-                .values()
-                .filter_map(|csig| {
-                    let parent_node = csig.parent_cls?;
-                    Some((parent_node, csig.instance_node))
-                })
-                .collect();
-            for (parent_node, child_inst) in class_inherit_edges {
-                for &parent_alloc in &self.pts[parent_node] {
-                    if let Some(parent_csig) = self.class_sigs.get(&parent_alloc) {
-                        if push_edge(&mut self.value_edges, parent_csig.instance_node, child_inst) {
-                            changed = true;
+                // 2b. Propagate class inheritance onto subclass instance allocations.
+                for csig in self.class_sigs.values() {
+                    let Some(parent_node) = csig.parent_cls else {
+                        continue;
+                    };
+                    let child_inst = csig.instance_node;
+                    for &parent_alloc in &self.pts.values(parent_node) {
+                        if let Some(parent_csig) = self.class_sigs.get(&parent_alloc) {
+                            if push_edge(
+                                &mut self.value_edges,
+                                parent_csig.instance_node,
+                                child_inst,
+                            ) {
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -6310,39 +6576,46 @@ impl KeyTaintAnalyzer {
             // 3. Incrementally resolve direct and indirect user calls / `new` / first-class static
             //    built-ins into `this`, param, & return edges (each callee alloc wired once per call).
             let pending_len = self.pending_calls.len();
-            if call_callee_cursor.len() < pending_len {
+            if !single_pass && call_callee_cursor.len() < pending_len {
                 call_callee_cursor.resize(pending_len, 0);
             }
             for call_idx in 0..pending_len {
                 let (callee, receiver, is_new, result) = {
-                    let c = &self.pending_calls[call_idx];
+                    let c = self.pending_calls.header(call_idx);
                     (c.callee, c.receiver, c.is_new, c.result)
                 };
-                let seen = call_callee_cursor[call_idx] as usize;
-                let callee_len = self.pts[callee].len();
-                let has_unbound_req = receiver.is_some()
-                    && self.pts[callee]
+                let seen = call_callee_cursor.get(call_idx).copied().unwrap_or(0) as usize;
+                let callee_len = self.pts.values(callee).len();
+                let has_unbound_req = seen != 0
+                    && receiver.is_some()
+                    && self
+                        .pts
+                        .values(callee)
                         .iter()
                         .any(|a| self.unbound_module_require_allocs.contains(a));
                 let start = if has_unbound_req { 0 } else { seen };
                 if start >= callee_len {
                     continue;
                 }
-                let callees: Vec<usize> = self.pts[callee][start..callee_len].to_vec();
-                if !has_unbound_req {
+                // Snapshot before dispatch, which may append nodes to pts.
+                let count = callee_len - start;
+                src_buf[..count].copy_from_slice(&self.pts.values(callee)[start..callee_len]);
+                if !single_pass && !has_unbound_req {
                     call_callee_cursor[call_idx] = callee_len as u8;
                 }
-                for alloc in callees {
+                for &alloc in &src_buf[..count] {
                     if is_new {
-                        if let Some(csig) = self.class_sigs.get(&alloc).cloned() {
+                        if let Some(csig) = self.class_sigs.get(&alloc) {
+                            if single_pass && csig.ctor_arguments.is_none() {
+                                continue;
+                            }
                             if push_edge(&mut self.value_edges, csig.instance_node, result) {
                                 changed = true;
                             }
-                            let (args, spread_args) = {
-                                let c = &self.pending_calls[call_idx];
-                                (c.args.clone(), c.spread_args.clone())
-                            };
-                            for (i, &arg) in args.iter().enumerate() {
+                            let raw = self.pending_calls.get_without_keys(call_idx).raw_args;
+                            let (args, spread_args) = raw.split();
+                            let fixed = args.len();
+                            for (i, arg) in args.enumerate() {
                                 if let Some(&p) = csig.ctor_params.get(i) {
                                     if push_edge(&mut self.value_edges, arg, p) {
                                         changed = true;
@@ -6357,14 +6630,14 @@ impl KeyTaintAnalyzer {
                                         &mut dynamic_writes,
                                         arg,
                                         arg_obj,
-                                        TaintPropKey::Named(i.to_string()),
+                                        position_key(i),
                                     ) {
                                         changed = true;
                                     }
                                 }
                             }
-                            for &sp in &spread_args {
-                                for &p in csig.ctor_params.iter().skip(args.len()) {
+                            for sp in spread_args {
+                                for &p in csig.ctor_params.iter().skip(fixed) {
                                     if push_edge(&mut self.value_edges, sp, p) {
                                         changed = true;
                                     }
@@ -6386,7 +6659,10 @@ impl KeyTaintAnalyzer {
                                 }
                             }
                         }
-                    } else if let Some(fsig) = self.fn_sigs.get(&alloc).cloned() {
+                    } else if let Some(fsig) = self.fn_sigs.get(&alloc) {
+                        if single_pass && fsig.arguments_node.is_none() {
+                            continue;
+                        }
                         if let (Some(rn), Some(tp)) = (receiver, fsig.this_param) {
                             if push_edge(&mut self.value_edges, rn, tp) {
                                 changed = true;
@@ -6395,11 +6671,10 @@ impl KeyTaintAnalyzer {
                         if push_edge(&mut self.value_edges, fsig.ret, result) {
                             changed = true;
                         }
-                        let (args, spread_args) = {
-                            let c = &self.pending_calls[call_idx];
-                            (c.args.clone(), c.spread_args.clone())
-                        };
-                        for (i, &arg) in args.iter().enumerate() {
+                        let raw = self.pending_calls.get_without_keys(call_idx).raw_args;
+                        let (args, spread_args) = raw.split();
+                        let fixed = args.len();
+                        for (i, arg) in args.enumerate() {
                             if let Some(&p) = fsig.params.get(i) {
                                 if push_edge(&mut self.value_edges, arg, p) {
                                     changed = true;
@@ -6410,18 +6685,13 @@ impl KeyTaintAnalyzer {
                                 }
                             }
                             if let Some(arg_obj) = fsig.arguments_node {
-                                if push_write(
-                                    &mut dynamic_writes,
-                                    arg,
-                                    arg_obj,
-                                    TaintPropKey::Named(i.to_string()),
-                                ) {
+                                if push_write(&mut dynamic_writes, arg, arg_obj, position_key(i)) {
                                     changed = true;
                                 }
                             }
                         }
-                        for &sp in &spread_args {
-                            for &p in fsig.params.iter().skip(args.len()) {
+                        for sp in spread_args {
+                            for &p in fsig.params.iter().skip(fixed) {
                                 if push_edge(&mut self.value_edges, sp, p) {
                                     changed = true;
                                 }
@@ -6438,7 +6708,7 @@ impl KeyTaintAnalyzer {
                             }
                         }
                     } else if let Some(bound) = self.bound_user_fns.get(&alloc).cloned() {
-                        if let Some(fsig) = self.fn_sigs.get(&bound.target_fn).cloned() {
+                        if let Some(fsig) = self.fn_sigs.get(&bound.target_fn) {
                             if let (Some(rn), Some(tp)) =
                                 (bound.bound_this.or(receiver), fsig.this_param)
                             {
@@ -6449,12 +6719,16 @@ impl KeyTaintAnalyzer {
                             if push_edge(&mut self.value_edges, fsig.ret, result) {
                                 changed = true;
                             }
-                            let (call_args, call_spreads) = {
-                                let c = &self.pending_calls[call_idx];
-                                (c.args.clone(), c.spread_args.clone())
-                            };
-                            let (args, spread_args) =
-                                combine_bound_user_args(&bound, &call_args, &call_spreads);
+                            let (call_args, call_spreads) = self
+                                .pending_calls
+                                .get_without_keys(call_idx)
+                                .raw_args
+                                .split();
+                            let (args, spread_args) = combine_bound_user_args(
+                                &bound,
+                                &call_args.collect::<Vec<_>>(),
+                                &call_spreads.collect::<Vec<_>>(),
+                            );
                             for (i, &arg) in args.iter().enumerate() {
                                 if let Some(&p) = fsig.params.get(i) {
                                     if push_edge(&mut self.value_edges, arg, p) {
@@ -6470,7 +6744,7 @@ impl KeyTaintAnalyzer {
                                         &mut dynamic_writes,
                                         arg,
                                         arg_obj,
-                                        TaintPropKey::Named(i.to_string()),
+                                        position_key(i),
                                     ) {
                                         changed = true;
                                     }
@@ -6507,7 +6781,7 @@ impl KeyTaintAnalyzer {
                         let mut effective_bases: Vec<(usize, String)> = Vec::new();
                         if self.unbound_module_require_allocs.contains(&alloc) {
                             if let Some(rn) = receiver {
-                                for &r_alloc in &self.pts[rn] {
+                                for &r_alloc in &self.pts.values(rn) {
                                     if let Some(mb) = self.module_obj_bases.get(&r_alloc) {
                                         if !effective_bases.contains(mb) {
                                             effective_bases.push(mb.clone());
@@ -6521,15 +6795,10 @@ impl KeyTaintAnalyzer {
                         }
                         for (req_mod_idx, base_dir) in effective_bases {
                             if materialized_static_calls.insert((1, call_idx, req_mod_idx)) {
-                                let spec_opt = self.pending_calls[call_idx]
-                                    .static_arg_keys
-                                    .first()
-                                    .and_then(|o| o.clone());
-                                let raw_args = self.pending_calls[call_idx].raw_args.clone();
-                                let has_spread = raw_args.iter().any(|(_, sp)| *sp);
-                                for (arg_n, _) in raw_args {
-                                    extra_sinks.push(arg_n);
-                                }
+                                let call = self.pending_calls.get(call_idx);
+                                let spec_opt = call.first_static_key().map(str::to_owned);
+                                let has_spread = call.raw_args.iter().any(|(_, sp)| sp);
+                                extra_sinks.extend(call.raw_args.iter().map(|(node, _)| node));
                                 if !has_spread {
                                     if let Some(ref spec) = spec_opt {
                                         if let Some(target_idx) = self
@@ -6537,8 +6806,11 @@ impl KeyTaintAnalyzer {
                                                 &base_dir, spec, false,
                                             )
                                         {
-                                            let caller_mod =
-                                                self.node_modules.get(result).copied().unwrap_or(0);
+                                            let caller_mod = self
+                                                .node_modules
+                                                .get(result)
+                                                .copied()
+                                                .unwrap_or(self.current_module_idx);
                                             self.add_module_edge(req_mod_idx, target_idx);
                                             self.add_module_edge(caller_mod, target_idx);
                                             if self.target_touches_omitted_nm(target_idx) {
@@ -6564,7 +6836,7 @@ impl KeyTaintAnalyzer {
                                                 && !self.modules.is_empty()
                                             {
                                                 let ns = self.get_or_init_node_module_ns_alloc();
-                                                truncated.resize(self.pts.len(), false);
+                                                truncated.resize(self.pts.len());
                                                 if push_edge(&mut self.value_edges, ns, result) {
                                                     changed = true;
                                                 }
@@ -6572,7 +6844,7 @@ impl KeyTaintAnalyzer {
                                                 && !self.modules.is_empty()
                                             {
                                                 let ns = self.get_or_init_node_url_ns_alloc();
-                                                truncated.resize(self.pts.len(), false);
+                                                truncated.resize(self.pts.len());
                                                 if push_edge(&mut self.value_edges, ns, result) {
                                                     changed = true;
                                                 }
@@ -6601,10 +6873,10 @@ impl KeyTaintAnalyzer {
                         }
                     } else if let Some(&kind) = self.static_builtin_fns.get(&alloc) {
                         if materialized_static_calls.insert((0, call_idx, alloc)) {
-                            let (raw_args, static_keys) = {
-                                let c = &self.pending_calls[call_idx];
-                                (c.raw_args.clone(), c.static_arg_keys.clone())
-                            };
+                            let (mut raw_args, mut static_keys) = (Vec::new(), Vec::new());
+                            self.pending_calls
+                                .get(call_idx)
+                                .append_arguments(&mut raw_args, &mut static_keys);
                             let prev_edges = self.value_edges.len();
                             if let Some(del_op) = self.materialize_static_builtin(
                                 kind,
@@ -6618,11 +6890,11 @@ impl KeyTaintAnalyzer {
                             ) {
                                 delegated_call_ops.entry(call_idx).or_default().push(del_op);
                             }
-                            let new_edges: Vec<_> = self.value_edges.drain(prev_edges..).collect();
+                            let new_edges: Vec<_> = self.value_edges.take_tail(prev_edges);
                             for (s, d) in new_edges {
                                 push_edge(&mut self.value_edges, s, d);
                             }
-                            truncated.resize(self.pts.len(), false);
+                            truncated.resize(self.pts.len());
                             changed = true;
                         }
                     } else if let Some((kind, bound_this, bound_raw, bound_keys)) =
@@ -6630,11 +6902,9 @@ impl KeyTaintAnalyzer {
                     {
                         if materialized_static_calls.insert((0, call_idx, alloc)) {
                             let (mut raw_args, mut static_keys) = (bound_raw, bound_keys);
-                            {
-                                let c = &self.pending_calls[call_idx];
-                                raw_args.extend(c.raw_args.iter().copied());
-                                static_keys.extend(c.static_arg_keys.iter().cloned());
-                            }
+                            self.pending_calls
+                                .get(call_idx)
+                                .append_arguments(&mut raw_args, &mut static_keys);
                             let prev_edges = self.value_edges.len();
                             if let Some(del_op) = self.materialize_static_builtin(
                                 kind,
@@ -6648,21 +6918,51 @@ impl KeyTaintAnalyzer {
                             ) {
                                 delegated_call_ops.entry(call_idx).or_default().push(del_op);
                             }
-                            let new_edges: Vec<_> = self.value_edges.drain(prev_edges..).collect();
+                            let new_edges: Vec<_> = self.value_edges.take_tail(prev_edges);
                             for (s, d) in new_edges {
                                 push_edge(&mut self.value_edges, s, d);
                             }
-                            truncated.resize(self.pts.len(), false);
+                            truncated.resize(self.pts.len());
                             changed = true;
                         }
                     }
                 }
             }
 
+            if single_pass {
+                // Only step 3 reads a call's static keys. No second round can run.
+                self.pending_calls.release_keys();
+            }
             // 4. Resolve type-verified built-in container / string / function method semantics.
-            let ops_len = builtin_ops.len();
-            for op_idx in 0..ops_len {
-                let op = builtin_ops[op_idx].clone();
+            if let Some(indexed) = bridge_inputs {
+                if dynamic_writes.len() >= Self::MAX_SOLVE_DYNAMIC_WRITES {
+                    // Both budgets are exhausted. Still resolve calls, sinks and imports.
+                    writes_by_alloc = HashMap::new();
+                } else {
+                    // Only writes present at the start of step 2 are visible this round.
+                    // Each original write already gave its object a self allocation,
+                    // so materializing calls cannot extend that object's points-to set.
+                    let needed = self.builtin_write_sources(&builtin_ops);
+                    for (val_src, obj, key) in self.prop_writes.iter().take(initial_writes) {
+                        for &alloc in &self.pts.values(obj) {
+                            if needed.contains(alloc) && !indexed.contains(alloc) {
+                                index_alloc_write(
+                                    &mut writes_by_alloc,
+                                    &mut truncated,
+                                    alloc,
+                                    key,
+                                    val_src,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Only the operations at round entry are executable. Keep their
+            // argument buffers borrowed and append newly delegated operations
+            // afterwards. builtin_matched assigns indices across both lists.
+            let mut staged_ops = BuiltinOps::default();
+            for (op_idx, op) in builtin_ops.iter().enumerate() {
                 match &op {
                     PendingBuiltinOp::MapSet {
                         recv,
@@ -6671,14 +6971,14 @@ impl KeyTaintAnalyzer {
                         val_arg,
                         result,
                     } => {
-                        for &alloc in &self.pts[*recv] {
+                        for &alloc in &self.pts.values(*recv) {
                             if self.container_kinds.get(&alloc) == Some(&ContainerKind::Map) {
                                 builtin_matched[op_idx] = true;
                                 if let Some(ka) = *key_arg {
                                     extra_sinks.push(ka);
                                 }
                                 if let Some(va) = *val_arg {
-                                    if push_write(&mut dynamic_writes, va, alloc, key.clone()) {
+                                    if push_write(&mut dynamic_writes, va, alloc, (*key).clone()) {
                                         changed = true;
                                     }
                                 }
@@ -6694,27 +6994,19 @@ impl KeyTaintAnalyzer {
                         key,
                         result,
                     } => {
-                        for &alloc in &self.pts[*recv] {
+                        for &alloc in &self.pts.values(*recv) {
                             if self.container_kinds.get(&alloc) == Some(&ContainerKind::Map) {
                                 builtin_matched[op_idx] = true;
                                 if let Some(ka) = *key_arg {
                                     extra_sinks.push(ka);
                                 }
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
-                                    match key {
-                                        TaintPropKey::Named(name) => {
-                                            if let Some(vals) = writes.named.get(name) {
-                                                for &val_src in vals {
-                                                    if push_edge(
-                                                        &mut self.value_edges,
-                                                        val_src,
-                                                        *result,
-                                                    ) {
-                                                        changed = true;
-                                                    }
-                                                }
-                                            }
-                                            for &val_src in &writes.any_vals {
+                                    match *key {
+                                        TaintPropKey::Named(_) => {
+                                            for val_src in writes
+                                                .values(key)
+                                                .chain(writes.values(&TaintPropKey::Any))
+                                            {
                                                 if push_edge(
                                                     &mut self.value_edges,
                                                     val_src,
@@ -6745,7 +7037,7 @@ impl KeyTaintAnalyzer {
                         elem_arg,
                         result,
                     } => {
-                        for &alloc in &self.pts[*recv] {
+                        for &alloc in &self.pts.values(*recv) {
                             if self.container_kinds.get(&alloc) == Some(&ContainerKind::Set) {
                                 builtin_matched[op_idx] = true;
                                 if let Some(ea) = *elem_arg {
@@ -6769,7 +7061,7 @@ impl KeyTaintAnalyzer {
                         allow_array,
                         allow_string,
                     } => {
-                        let recv_pts = &self.pts[*recv];
+                        let recv_pts = &self.pts.values(*recv);
                         let matches_container =
                             recv_pts
                                 .iter()
@@ -6788,10 +7080,10 @@ impl KeyTaintAnalyzer {
                         }
                     }
                     PendingBuiltinOp::ArrayPush { recv, args } => {
-                        for &alloc in &self.pts[*recv] {
+                        for &alloc in &self.pts.values(*recv) {
                             if self.container_kinds.get(&alloc) == Some(&ContainerKind::Array) {
                                 builtin_matched[op_idx] = true;
-                                for &(a, _) in args {
+                                for &(a, _) in args.iter() {
                                     if push_write(&mut dynamic_writes, a, alloc, TaintPropKey::Any)
                                     {
                                         changed = true;
@@ -6806,10 +7098,10 @@ impl KeyTaintAnalyzer {
                         removed_arr,
                         result,
                     } => {
-                        for &alloc in &self.pts[*recv] {
+                        for &alloc in &self.pts.values(*recv) {
                             if self.container_kinds.get(&alloc) == Some(&ContainerKind::Array) {
                                 builtin_matched[op_idx] = true;
-                                for &(a, _) in inserted {
+                                for &(a, _) in inserted.iter() {
                                     if push_write(&mut dynamic_writes, a, alloc, TaintPropKey::Any)
                                     {
                                         changed = true;
@@ -6838,7 +7130,7 @@ impl KeyTaintAnalyzer {
                         allow_string,
                         result,
                     } => {
-                        let recv_pts = &self.pts[*recv];
+                        let recv_pts = &self.pts.values(*recv);
                         for &alloc in recv_pts {
                             if self.container_kinds.get(&alloc) == Some(&ContainerKind::Array) {
                                 builtin_matched[op_idx] = true;
@@ -6863,7 +7155,7 @@ impl KeyTaintAnalyzer {
                         iter_arr,
                         result,
                     } => {
-                        for &alloc in &self.pts[*recv] {
+                        for &alloc in &self.pts.values(*recv) {
                             if self.container_kinds.contains_key(&alloc) {
                                 builtin_matched[op_idx] = true;
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
@@ -6890,7 +7182,7 @@ impl KeyTaintAnalyzer {
                         pair,
                         result,
                     } => {
-                        for &alloc in &self.pts[*recv] {
+                        for &alloc in &self.pts.values(*recv) {
                             if self.container_kinds.contains_key(&alloc) {
                                 builtin_matched[op_idx] = true;
                                 if let Some(writes) = writes_by_alloc.get(&alloc) {
@@ -6899,7 +7191,7 @@ impl KeyTaintAnalyzer {
                                             &mut dynamic_writes,
                                             *val_src,
                                             *pair,
-                                            TaintPropKey::Named("1".into()),
+                                            position_key(1),
                                         ) {
                                             changed = true;
                                         }
@@ -6928,7 +7220,7 @@ impl KeyTaintAnalyzer {
                         }
                     }
                     PendingBuiltinOp::StringTransform { recv, result } => {
-                        if self.pts[*recv].is_empty() {
+                        if self.pts.is_empty_at(*recv) {
                             builtin_matched[op_idx] = true;
                             if push_edge(&mut self.value_edges, *recv, *result) {
                                 changed = true;
@@ -6944,7 +7236,7 @@ impl KeyTaintAnalyzer {
                         out_arr,
                         result,
                     } => {
-                        let recv_pts = &self.pts[*recv];
+                        let recv_pts = &self.pts.values(*recv);
                         let mut matched_arr = false;
                         for &alloc in recv_pts {
                             let ok = self.container_kinds.get(&alloc)
@@ -6965,7 +7257,7 @@ impl KeyTaintAnalyzer {
                                             changed = true;
                                         }
                                         if *flatten_once {
-                                            for &inner_alloc in &self.pts[*val_src] {
+                                            for &inner_alloc in &self.pts.values(*val_src) {
                                                 if self.container_kinds.get(&inner_alloc)
                                                     == Some(&ContainerKind::Array)
                                                 {
@@ -6991,7 +7283,7 @@ impl KeyTaintAnalyzer {
                             }
                         }
                         if matched_arr {
-                            for &(a, is_sp) in concat_args {
+                            for &(a, is_sp) in concat_args.iter() {
                                 if is_sp {
                                     if push_write(
                                         &mut dynamic_writes,
@@ -7003,7 +7295,7 @@ impl KeyTaintAnalyzer {
                                     }
                                 } else {
                                     let mut copied_arr = false;
-                                    for &a_alloc in &self.pts[a] {
+                                    for &a_alloc in &self.pts.values(a) {
                                         if self.container_kinds.get(&a_alloc)
                                             == Some(&ContainerKind::Array)
                                         {
@@ -7042,7 +7334,7 @@ impl KeyTaintAnalyzer {
                             if push_edge(&mut self.value_edges, *recv, *result) {
                                 changed = true;
                             }
-                            for &(a, _) in concat_args {
+                            for &(a, _) in concat_args.iter() {
                                 if push_edge(&mut self.value_edges, a, *result) {
                                     changed = true;
                                 }
@@ -7062,7 +7354,7 @@ impl KeyTaintAnalyzer {
                         result,
                     } => {
                         let mut matched = false;
-                        for &alloc in &self.pts[*recv] {
+                        for &alloc in &self.pts.values(*recv) {
                             let ok = match self.container_kinds.get(&alloc) {
                                 Some(ContainerKind::Array) => true,
                                 Some(ContainerKind::Map | ContainerKind::Set) => *allow_map_set,
@@ -7082,7 +7374,7 @@ impl KeyTaintAnalyzer {
                         }
                         if matched {
                             if let Some(cb_node) = *cb {
-                                for &cb_alloc in &self.pts[cb_node] {
+                                for &cb_alloc in &self.pts.values(cb_node) {
                                     if let Some(fsig) = self.fn_sigs.get(&cb_alloc) {
                                         if let (Some(ta), Some(tp)) = (*this_arg, fsig.this_param) {
                                             if push_edge(&mut self.value_edges, ta, tp) {
@@ -7106,7 +7398,7 @@ impl KeyTaintAnalyzer {
                                                 &mut dynamic_writes,
                                                 *elem,
                                                 arg_obj,
-                                                TaintPropKey::Named("0".into()),
+                                                position_key(0),
                                             ) {
                                                 changed = true;
                                             }
@@ -7140,7 +7432,7 @@ impl KeyTaintAnalyzer {
                                                         &mut dynamic_writes,
                                                         arg,
                                                         arg_obj,
-                                                        TaintPropKey::Named(i.to_string()),
+                                                        position_key(i),
                                                     ) {
                                                         changed = true;
                                                     }
@@ -7197,7 +7489,7 @@ impl KeyTaintAnalyzer {
                         result,
                     } => {
                         let mut matched = false;
-                        for &alloc in &self.pts[*recv] {
+                        for &alloc in &self.pts.values(*recv) {
                             if self.container_kinds.get(&alloc) == Some(&ContainerKind::Array) {
                                 matched = true;
                                 builtin_matched[op_idx] = true;
@@ -7222,7 +7514,7 @@ impl KeyTaintAnalyzer {
                                 changed = true;
                             }
                             if let Some(cb_node) = *cb {
-                                for &cb_alloc in &self.pts[cb_node] {
+                                for &cb_alloc in &self.pts.values(cb_node) {
                                     if let Some(fsig) = self.fn_sigs.get(&cb_alloc) {
                                         if push_edge(&mut self.value_edges, fsig.ret, *cb_res) {
                                             changed = true;
@@ -7250,7 +7542,7 @@ impl KeyTaintAnalyzer {
                                                 &mut dynamic_writes,
                                                 *acc,
                                                 arg_obj,
-                                                TaintPropKey::Named("0".into()),
+                                                position_key(0),
                                             ) {
                                                 changed = true;
                                             }
@@ -7258,7 +7550,7 @@ impl KeyTaintAnalyzer {
                                                 &mut dynamic_writes,
                                                 *elem,
                                                 arg_obj,
-                                                TaintPropKey::Named("1".into()),
+                                                position_key(1),
                                             ) {
                                                 changed = true;
                                             }
@@ -7285,7 +7577,7 @@ impl KeyTaintAnalyzer {
                                                         &mut dynamic_writes,
                                                         arg,
                                                         arg_obj,
-                                                        TaintPropKey::Named(i.to_string()),
+                                                        position_key(i),
                                                     ) {
                                                         changed = true;
                                                     }
@@ -7328,18 +7620,21 @@ impl KeyTaintAnalyzer {
                     PendingBuiltinOp::FnCall {
                         recv,
                         this_arg,
-                        args,
-                        spread_args,
                         shifted_raw_args,
                         shifted_static_keys,
                         result,
                     } => {
-                        let recv_allocs = self.pts[*recv].clone();
+                        if self.pts.is_empty_at(*recv) {
+                            continue;
+                        }
+                        let (ref args, ref spread_args) =
+                            split_positional_and_spread(shifted_raw_args);
+                        let recv_allocs = self.pts.values(*recv).to_vec();
                         let recv_has_unresolved = recv_allocs
                             .iter()
                             .any(|a| self.unresolved_global_allocs.contains(a));
                         for alloc in recv_allocs {
-                            if let Some(fsig) = self.fn_sigs.get(&alloc).cloned() {
+                            if let Some(fsig) = self.fn_sigs.get(&alloc) {
                                 if !recv_has_unresolved {
                                     builtin_matched[op_idx] = true;
                                 }
@@ -7366,7 +7661,7 @@ impl KeyTaintAnalyzer {
                                             &mut dynamic_writes,
                                             arg,
                                             arg_obj,
-                                            TaintPropKey::Named(i.to_string()),
+                                            position_key(i),
                                         ) {
                                             changed = true;
                                         }
@@ -7398,7 +7693,7 @@ impl KeyTaintAnalyzer {
                                 if !recv_has_unresolved {
                                     builtin_matched[op_idx] = true;
                                 }
-                                if let Some(fsig) = self.fn_sigs.get(&bound.target_fn).cloned() {
+                                if let Some(fsig) = self.fn_sigs.get(&bound.target_fn) {
                                     if let (Some(ta), Some(tp)) =
                                         (bound.bound_this.or(*this_arg), fsig.this_param)
                                     {
@@ -7426,7 +7721,7 @@ impl KeyTaintAnalyzer {
                                                 &mut dynamic_writes,
                                                 arg,
                                                 arg_obj,
-                                                TaintPropKey::Named(i.to_string()),
+                                                position_key(i),
                                             ) {
                                                 changed = true;
                                             }
@@ -7468,7 +7763,7 @@ impl KeyTaintAnalyzer {
                                         shifted_static_keys,
                                         *result,
                                         &mut extra_sinks,
-                                        &mut builtin_ops,
+                                        &mut staged_ops,
                                         &mut builtin_matched,
                                     ) {
                                         delegated_builtin_ops
@@ -7476,12 +7771,11 @@ impl KeyTaintAnalyzer {
                                             .or_default()
                                             .push(del_op);
                                     }
-                                    let new_edges: Vec<_> =
-                                        self.value_edges.drain(prev_edges..).collect();
+                                    let new_edges: Vec<_> = self.value_edges.take_tail(prev_edges);
                                     for (s, d) in new_edges {
                                         push_edge(&mut self.value_edges, s, d);
                                     }
-                                    truncated.resize(self.pts.len(), false);
+                                    truncated.resize(self.pts.len());
                                     changed = true;
                                 }
                             } else if let Some((kind, bound_this, bound_raw, bound_keys)) =
@@ -7503,7 +7797,7 @@ impl KeyTaintAnalyzer {
                                         &static_keys,
                                         *result,
                                         &mut extra_sinks,
-                                        &mut builtin_ops,
+                                        &mut staged_ops,
                                         &mut builtin_matched,
                                     ) {
                                         delegated_builtin_ops
@@ -7511,12 +7805,11 @@ impl KeyTaintAnalyzer {
                                             .or_default()
                                             .push(del_op);
                                     }
-                                    let new_edges: Vec<_> =
-                                        self.value_edges.drain(prev_edges..).collect();
+                                    let new_edges: Vec<_> = self.value_edges.take_tail(prev_edges);
                                     for (s, d) in new_edges {
                                         push_edge(&mut self.value_edges, s, d);
                                     }
-                                    truncated.resize(self.pts.len(), false);
+                                    truncated.resize(self.pts.len());
                                     changed = true;
                                 }
                             } else if let Some((default_mod_idx, default_base_dir)) =
@@ -7525,7 +7818,7 @@ impl KeyTaintAnalyzer {
                                 let mut effective_bases: Vec<(usize, String)> = Vec::new();
                                 if self.unbound_module_require_allocs.contains(&alloc) {
                                     if let Some(ta) = *this_arg {
-                                        for &t_alloc in &self.pts[ta] {
+                                        for &t_alloc in &self.pts.values(ta) {
                                             if let Some(mb) = self.module_obj_bases.get(&t_alloc) {
                                                 if !effective_bases.contains(mb) {
                                                     effective_bases.push(mb.clone());
@@ -7557,7 +7850,7 @@ impl KeyTaintAnalyzer {
                                                         .node_modules
                                                         .get(*result)
                                                         .copied()
-                                                        .unwrap_or(0);
+                                                        .unwrap_or(self.current_module_idx);
                                                     self.add_module_edge(req_mod_idx, target_idx);
                                                     self.add_module_edge(caller_mod, target_idx);
                                                     if self.target_touches_omitted_nm(target_idx) {
@@ -7612,12 +7905,12 @@ impl KeyTaintAnalyzer {
                         args_arr_from_spread,
                         result,
                     } => {
-                        let recv_allocs = self.pts[*recv].clone();
+                        let recv_allocs = self.pts.values(*recv).to_vec();
                         let recv_has_unresolved = recv_allocs
                             .iter()
                             .any(|a| self.unresolved_global_allocs.contains(a));
                         for alloc in recv_allocs {
-                            if let Some(fsig) = self.fn_sigs.get(&alloc).cloned() {
+                            if let Some(fsig) = self.fn_sigs.get(&alloc) {
                                 if !recv_has_unresolved {
                                     builtin_matched[op_idx] = true;
                                 }
@@ -7631,7 +7924,7 @@ impl KeyTaintAnalyzer {
                                 }
                                 if let Some(arr_node) = *args_arr {
                                     let mut elem_srcs = Vec::new();
-                                    for &a_alloc in &self.pts[arr_node] {
+                                    for &a_alloc in &self.pts.values(arr_node) {
                                         if let Some(writes) = writes_by_alloc.get(&a_alloc) {
                                             for (_, val_src) in &writes.all {
                                                 elem_srcs.push(*val_src);
@@ -7640,7 +7933,7 @@ impl KeyTaintAnalyzer {
                                     }
                                     elem_srcs.push(arr_node);
                                     for src in elem_srcs {
-                                        for &p in &fsig.params {
+                                        for &p in fsig.params {
                                             if push_edge(&mut self.value_edges, src, p) {
                                                 changed = true;
                                             }
@@ -7666,7 +7959,7 @@ impl KeyTaintAnalyzer {
                                 if !recv_has_unresolved {
                                     builtin_matched[op_idx] = true;
                                 }
-                                if let Some(fsig) = self.fn_sigs.get(&bound.target_fn).cloned() {
+                                if let Some(fsig) = self.fn_sigs.get(&bound.target_fn) {
                                     if let (Some(ta), Some(tp)) =
                                         (bound.bound_this.or(*this_arg), fsig.this_param)
                                     {
@@ -7679,7 +7972,7 @@ impl KeyTaintAnalyzer {
                                     }
                                     let mut call_spreads = Vec::new();
                                     if let Some(arr_node) = *args_arr {
-                                        for &a_alloc in &self.pts[arr_node] {
+                                        for &a_alloc in &self.pts.values(arr_node) {
                                             if let Some(writes) = writes_by_alloc.get(&a_alloc) {
                                                 for (_, val_src) in &writes.all {
                                                     call_spreads.push(*val_src);
@@ -7705,7 +7998,7 @@ impl KeyTaintAnalyzer {
                                                 &mut dynamic_writes,
                                                 arg,
                                                 arg_obj,
-                                                TaintPropKey::Named(i.to_string()),
+                                                position_key(i),
                                             ) {
                                                 changed = true;
                                             }
@@ -7740,11 +8033,11 @@ impl KeyTaintAnalyzer {
                                 }
                                 let arr_targets: Vec<Option<usize>> = match *args_arr {
                                     Some(arr_node) if !*args_arr_from_spread => {
-                                        let pts_arr = self.pts[arr_node].clone();
+                                        let pts_arr = &self.pts.values(arr_node);
                                         if pts_arr.is_empty() {
                                             vec![None]
                                         } else {
-                                            pts_arr.into_iter().map(Some).collect()
+                                            pts_arr.iter().copied().map(Some).collect()
                                         }
                                     }
                                     _ => vec![None],
@@ -7758,7 +8051,7 @@ impl KeyTaintAnalyzer {
                                         ) = match (args_arr, arr_opt) {
                                             (Some(_), Some(a_alloc)) => {
                                                 if let Some(lit) =
-                                                    self.array_literal_elems.get(&a_alloc).cloned()
+                                                    self.array_literal_elems.arguments(a_alloc)
                                                 {
                                                     let k = vec![None; lit.len()];
                                                     (lit, k)
@@ -7792,7 +8085,7 @@ impl KeyTaintAnalyzer {
                                             &apply_keys,
                                             *result,
                                             &mut extra_sinks,
-                                            &mut builtin_ops,
+                                            &mut staged_ops,
                                             &mut builtin_matched,
                                         ) {
                                             delegated_builtin_ops
@@ -7801,11 +8094,11 @@ impl KeyTaintAnalyzer {
                                                 .push(del_op);
                                         }
                                         let new_edges: Vec<_> =
-                                            self.value_edges.drain(prev_edges..).collect();
+                                            self.value_edges.take_tail(prev_edges);
                                         for (s, d) in new_edges {
                                             push_edge(&mut self.value_edges, s, d);
                                         }
-                                        truncated.resize(self.pts.len(), false);
+                                        truncated.resize(self.pts.len());
                                         changed = true;
                                     }
                                 }
@@ -7817,11 +8110,11 @@ impl KeyTaintAnalyzer {
                                 }
                                 let arr_targets: Vec<Option<usize>> = match *args_arr {
                                     Some(arr_node) if !*args_arr_from_spread => {
-                                        let pts_arr = self.pts[arr_node].clone();
+                                        let pts_arr = &self.pts.values(arr_node);
                                         if pts_arr.is_empty() {
                                             vec![None]
                                         } else {
-                                            pts_arr.into_iter().map(Some).collect()
+                                            pts_arr.iter().copied().map(Some).collect()
                                         }
                                     }
                                     _ => vec![None],
@@ -7834,7 +8127,7 @@ impl KeyTaintAnalyzer {
                                         match (args_arr, arr_opt) {
                                             (Some(_), Some(a_alloc)) => {
                                                 if let Some(lit) =
-                                                    self.array_literal_elems.get(&a_alloc).cloned()
+                                                    self.array_literal_elems.arguments(a_alloc)
                                                 {
                                                     let k_len = lit.len();
                                                     raw_args.extend(lit);
@@ -7872,7 +8165,7 @@ impl KeyTaintAnalyzer {
                                             &static_keys,
                                             *result,
                                             &mut extra_sinks,
-                                            &mut builtin_ops,
+                                            &mut staged_ops,
                                             &mut builtin_matched,
                                         ) {
                                             delegated_builtin_ops
@@ -7881,11 +8174,11 @@ impl KeyTaintAnalyzer {
                                                 .push(del_op);
                                         }
                                         let new_edges: Vec<_> =
-                                            self.value_edges.drain(prev_edges..).collect();
+                                            self.value_edges.take_tail(prev_edges);
                                         for (s, d) in new_edges {
                                             push_edge(&mut self.value_edges, s, d);
                                         }
-                                        truncated.resize(self.pts.len(), false);
+                                        truncated.resize(self.pts.len());
                                         changed = true;
                                     }
                                 }
@@ -7895,13 +8188,16 @@ impl KeyTaintAnalyzer {
                     PendingBuiltinOp::FnBind {
                         recv,
                         this_arg,
-                        args,
-                        spread_args,
                         shifted_raw_args,
                         shifted_static_keys,
                         result,
                     } => {
-                        let recv_allocs = self.pts[*recv].clone();
+                        if self.pts.is_empty_at(*recv) {
+                            continue;
+                        }
+                        let (ref args, ref spread_args) =
+                            split_positional_and_spread(shifted_raw_args);
+                        let recv_allocs = self.pts.values(*recv).to_vec();
                         let recv_has_unresolved = recv_allocs
                             .iter()
                             .any(|a| self.unresolved_global_allocs.contains(a));
@@ -7921,7 +8217,7 @@ impl KeyTaintAnalyzer {
                                         existing
                                     } else {
                                         let na = self.new_alloc_node();
-                                        truncated.resize(self.pts.len(), false);
+                                        truncated.resize(self.pts.len());
                                         self.bound_user_fns.insert(
                                             na,
                                             BoundUserFn {
@@ -7955,7 +8251,7 @@ impl KeyTaintAnalyzer {
                                         existing
                                     } else {
                                         let na = self.new_alloc_node();
-                                        truncated.resize(self.pts.len(), false);
+                                        truncated.resize(self.pts.len());
                                         let (comb_args, comb_spreads) =
                                             combine_bound_user_args(&prev_bound, args, spread_args);
                                         self.bound_user_fns.insert(
@@ -7989,14 +8285,14 @@ impl KeyTaintAnalyzer {
                                         existing
                                     } else {
                                         let na = self.new_alloc_node();
-                                        truncated.resize(self.pts.len(), false);
+                                        truncated.resize(self.pts.len());
                                         self.bound_builtin_fns.insert(
                                             na,
                                             (
                                                 kind,
                                                 *this_arg,
-                                                shifted_raw_args.clone(),
-                                                shifted_static_keys.clone(),
+                                                shifted_raw_args.to_vec(),
+                                                shifted_static_keys.to_vec(),
                                             ),
                                         );
                                         bound_allocs.insert((op_idx, alloc), na);
@@ -8023,7 +8319,7 @@ impl KeyTaintAnalyzer {
                                         existing
                                     } else {
                                         let na = self.new_alloc_node();
-                                        truncated.resize(self.pts.len(), false);
+                                        truncated.resize(self.pts.len());
                                         let mut raw_args = prev_raw;
                                         raw_args.extend(shifted_raw_args.iter().copied());
                                         let mut static_keys = prev_keys;
@@ -8051,7 +8347,7 @@ impl KeyTaintAnalyzer {
                                 let mut target_bases: Vec<(usize, String)> = Vec::new();
                                 if self.unbound_module_require_allocs.contains(&alloc) {
                                     if let Some(ta) = *this_arg {
-                                        for &t_alloc in &self.pts[ta] {
+                                        for &t_alloc in &self.pts.values(ta) {
                                             if let Some(mb) = self.module_obj_bases.get(&t_alloc) {
                                                 if !target_bases.contains(mb) {
                                                     target_bases.push(mb.clone());
@@ -8070,7 +8366,7 @@ impl KeyTaintAnalyzer {
                                         existing
                                     } else {
                                         let na = self.new_alloc_node();
-                                        truncated.resize(self.pts.len(), false);
+                                        truncated.resize(self.pts.len());
                                         self.require_fn_bases.insert(na, (m_idx, base_dir.clone()));
                                         created_require_allocs.insert((m_idx, base_dir), na);
                                         na
@@ -8088,24 +8384,24 @@ impl KeyTaintAnalyzer {
                         result,
                     } => {
                         if let Some(a0) = *arg0 {
-                            let poisoned = self.const_paths.get(&a0) == Some(&None);
+                            let poisoned = self.const_paths.get(a0) == Some(None);
                             let mut base_dirs: Vec<String> = Vec::new();
                             let mut all_known = !poisoned;
                             if !poisoned {
-                                if let Some(Some(cp)) = self.const_paths.get(&a0) {
+                                if let Some(Some(cp)) = self.const_paths.get(a0) {
                                     let d = cp.base_dir();
                                     if !base_dirs.contains(&d) {
                                         base_dirs.push(d);
                                     }
                                 }
-                                let a0_pts = self.pts[a0].clone();
+                                let a0_pts = &self.pts.values(a0);
                                 if a0_pts.is_empty() {
                                     if base_dirs.is_empty() {
                                         all_known = false;
                                     }
                                 } else {
                                     for alloc in a0_pts {
-                                        if let Some(Some(cp)) = self.const_paths.get(&alloc) {
+                                        if let Some(Some(cp)) = self.const_paths.get(*alloc) {
                                             let d = cp.base_dir();
                                             if !base_dirs.contains(&d) {
                                                 base_dirs.push(d);
@@ -8126,7 +8422,7 @@ impl KeyTaintAnalyzer {
                                         existing
                                     } else {
                                         let na = self.new_alloc_node();
-                                        truncated.resize(self.pts.len(), false);
+                                        truncated.resize(self.pts.len());
                                         self.require_fn_bases
                                             .insert(na, (*caller_mod, base_dir.clone()));
                                         created_require_allocs.insert((*caller_mod, base_dir), na);
@@ -8143,8 +8439,9 @@ impl KeyTaintAnalyzer {
                     }
                 }
             }
+            builtin_ops.append(&mut staged_ops);
 
-            if self.value_edges.len() >= Self::MAX_SOLVE_EDGES
+            if self.value_edges.len() >= edge_limit
                 || dynamic_writes.len() >= Self::MAX_SOLVE_DYNAMIC_WRITES
             {
                 budget_exceeded = true;
@@ -8156,32 +8453,66 @@ impl KeyTaintAnalyzer {
             }
         }
         let solver_incomplete = !converged || budget_exceeded;
+        // The fixed-point indices are larger than the final graph. Release
+        // them before allocating the two traversal directions.
+        drop(added_edges);
+        drop(added_writes);
+        drop(writes_by_alloc);
+        drop(prop_read_any_cursor);
+        drop(materialized_static_calls);
+        drop(materialized_apply_calls);
+        drop(bound_allocs);
+        drop(bound_user_allocs);
+        drop(created_require_allocs);
+        drop(edge_pts_cursor);
+        drop(edge_trunc_propagated);
+        drop(prop_write_pts_cursor);
+        drop(call_callee_cursor);
+        self.const_paths = Default::default();
+        self.prop_reads.release_index();
+        self.prop_writes.release_index();
+        dynamic_writes.release_index();
+        self.pending_calls.release_keys();
+        self.array_literal_elems = Default::default();
+        self.container_kinds = Default::default();
         let n_nodes = self.pts.len();
-        truncated.resize(n_nodes, false);
+        self.node_modules.finish(n_nodes, self.current_module_idx);
+        if solver_incomplete {
+            truncated = NodeSet::new(0);
+        } else {
+            truncated.resize(n_nodes);
+        }
 
         // Track opaque/unresolved call results, truncated points-to sets, and opaque seeds,
         // propagating opaqueness via O(V + E) forward worklist BFS so ANY property read whose
         // provenance is incomplete or truncated fails closed when flowing into a protected sink!
-        let mut opaque = vec![false; n_nodes];
-        let mut op_stack: Vec<usize> = Vec::new();
-        let mark_opaque = |node: usize, opaque: &mut [bool], op_stack: &mut Vec<usize>| {
-            if node < opaque.len() && !opaque[node] {
-                opaque[node] = true;
+        let has_omitted =
+            self.omitted_nm_reachable || !self.bounded_omitted_reached_files.is_empty();
+        // Non-convergence already makes *every* property read incomplete.
+        // Opaque propagation cannot add a guard then, but omitted exports may
+        // still need forward edges. Do not relax either fallback.
+        let opaque_nodes = if solver_incomplete { 0 } else { n_nodes };
+        let mut opaque = NodeSet::new(opaque_nodes);
+        let mut op_stack = Frontier::new(opaque_nodes);
+        let mark_opaque = |node: usize, opaque: &mut NodeSet, op_stack: &mut Frontier| {
+            if node < opaque_nodes && opaque.insert(node) {
                 op_stack.push(node);
             }
         };
-        for (node, &is_trunc) in truncated.iter().enumerate() {
-            if is_trunc {
-                mark_opaque(node, &mut opaque, &mut op_stack);
+        if !solver_incomplete {
+            if !truncated.is_empty() {
+                for node in truncated.nodes() {
+                    mark_opaque(node, &mut opaque, &mut op_stack);
+                }
+                for (node, allocs) in self.pts.iter().enumerate() {
+                    if allocs.iter().any(|&a| a < n_nodes && truncated.contains(a)) {
+                        mark_opaque(node, &mut opaque, &mut op_stack);
+                    }
+                }
             }
-        }
-        for (node, allocs) in self.pts.iter().enumerate() {
-            if allocs.iter().any(|&a| a < n_nodes && truncated[a]) {
-                mark_opaque(node, &mut opaque, &mut op_stack);
+            for &seed in &self.opaque_seeds {
+                mark_opaque(seed, &mut opaque, &mut op_stack);
             }
-        }
-        for &seed in &self.opaque_seeds {
-            mark_opaque(seed, &mut opaque, &mut op_stack);
         }
         fn is_op_resolved(
             op_idx: usize,
@@ -8189,10 +8520,10 @@ impl KeyTaintAnalyzer {
             delegated_builtin_ops: &HashMap<usize, Vec<usize>>,
             visited: &mut HashSet<usize>,
         ) -> bool {
-            if !visited.insert(op_idx) {
-                return false;
-            }
             if let Some(children) = delegated_builtin_ops.get(&op_idx) {
+                if !visited.insert(op_idx) {
+                    return false;
+                }
                 children
                     .iter()
                     .any(|&c| is_op_resolved(c, builtin_matched, delegated_builtin_ops, visited))
@@ -8200,8 +8531,25 @@ impl KeyTaintAnalyzer {
                 builtin_matched.get(op_idx).copied().unwrap_or(false)
             }
         }
-        let is_call_resolved = |call_idx: usize, call: &TaintPendingCall| -> bool {
-            let has_unresolved_global = self.pts[call.callee]
+        let is_call_resolved = |call_idx: usize, call: &CallRef<'_>| -> bool {
+            let callee = self.pts.values(call.callee);
+            // Dispatch records are only created for an observed allocation.
+            // Points-to sets grow monotonically, so an empty callee can only
+            // be resolved by a syntactically recognized builtin.
+            let builtin_resolved = || {
+                call.builtin_op_idx.is_some_and(|i| {
+                    is_op_resolved(
+                        i,
+                        &builtin_matched,
+                        &delegated_builtin_ops,
+                        &mut HashSet::new(),
+                    )
+                })
+            };
+            if callee.is_empty() {
+                return builtin_resolved();
+            }
+            let has_unresolved_global = callee
                 .iter()
                 .any(|alloc| self.unresolved_global_allocs.contains(alloc));
             if has_unresolved_global {
@@ -8221,7 +8569,7 @@ impl KeyTaintAnalyzer {
                 }
             }
             let resolved_fn = resolved_require_calls.contains(&call_idx)
-                || self.pts[call.callee].iter().any(|alloc| {
+                || callee.iter().any(|alloc| {
                     if call.is_new {
                         self.class_sigs.contains_key(alloc)
                     } else {
@@ -8231,29 +8579,27 @@ impl KeyTaintAnalyzer {
                             || self.bound_builtin_fns.contains_key(alloc)
                     }
                 });
-            resolved_fn
-                || call.builtin_op_idx.is_some_and(|i| {
-                    is_op_resolved(
-                        i,
-                        &builtin_matched,
-                        &delegated_builtin_ops,
-                        &mut HashSet::new(),
-                    )
-                })
+            resolved_fn || builtin_resolved()
         };
-        for (call_idx, call) in self.pending_calls.iter().enumerate() {
-            if call.optional_synthetic && self.pts[call.callee].is_empty() {
-                continue;
-            }
-            if !is_call_resolved(call_idx, call) {
+        let mut unresolved = NodeSet::new(self.pending_calls.len());
+        for (call_idx, call) in self.pending_calls.iter_without_keys().enumerate() {
+            if !(call.optional_synthetic && self.pts.is_empty_at(call.callee))
+                && !is_call_resolved(call_idx, &call)
+            {
+                unresolved.insert(call_idx);
                 mark_opaque(call.result, &mut opaque, &mut op_stack);
             }
         }
+        drop(delegated_builtin_ops);
+        drop(delegated_call_ops);
+        drop(resolved_require_calls);
+        self.static_builtin_fns = Default::default();
+        self.bound_builtin_fns = Default::default();
 
         for (op_idx, op) in builtin_ops.iter().enumerate() {
             if let PendingBuiltinOp::ModuleCreateRequire {
                 caller_mod, result, ..
-            } = op
+            } = &op
             {
                 if !builtin_matched[op_idx] {
                     self.module_dynamic_imports.insert(*caller_mod);
@@ -8262,267 +8608,345 @@ impl KeyTaintAnalyzer {
             }
         }
 
-        let mut fwd_op: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-        for &(src, dst) in &self.value_edges {
-            if src < n_nodes && dst < n_nodes {
-                fwd_op[src].push(dst);
+        // Initial sinks are already deduplicated. Reuse the same bits for
+        // the entire backward closure and enqueue each root exactly once.
+        let mut tainted = std::mem::take(&mut self.protected_sinks);
+        tainted.resize(n_nodes);
+        for sink in extra_sinks {
+            if sink < n_nodes {
+                tainted.insert(sink);
             }
         }
-        for &(obj, _, val_dst) in &self.prop_reads {
-            if obj < n_nodes && val_dst < n_nodes {
-                fwd_op[obj].push(val_dst);
-            }
-        }
-        for call in &self.pending_calls {
-            if call.callee < n_nodes && call.result < n_nodes {
-                fwd_op[call.callee].push(call.result);
-            }
-            if let Some(rn) = call.receiver {
-                if rn < n_nodes && call.result < n_nodes {
-                    fwd_op[rn].push(call.result);
-                }
-            }
-        }
-        for op in &builtin_ops {
-            let (recv, targets): (usize, Vec<usize>) = match op {
-                PendingBuiltinOp::MapSet { recv, result, .. }
-                | PendingBuiltinOp::MapGet { recv, result, .. }
-                | PendingBuiltinOp::SetAdd { recv, result, .. }
-                | PendingBuiltinOp::ArrayElemRead { recv, result, .. }
-                | PendingBuiltinOp::StringTransform { recv, result }
-                | PendingBuiltinOp::FnCall { recv, result, .. }
-                | PendingBuiltinOp::FnApply { recv, result, .. }
-                | PendingBuiltinOp::FnBind { recv, result, .. } => (*recv, vec![*result]),
-                PendingBuiltinOp::ArraySplice {
-                    recv,
-                    removed_arr,
-                    result,
-                    ..
-                } => (*recv, vec![*removed_arr, *result]),
-                PendingBuiltinOp::ContainerValues {
-                    recv,
-                    iter_arr,
-                    result,
-                } => (*recv, vec![*iter_arr, *result]),
-                PendingBuiltinOp::ContainerEntries {
-                    recv,
-                    iter_arr,
-                    pair,
-                    result,
-                } => (*recv, vec![*pair, *iter_arr, *result]),
-                PendingBuiltinOp::ArrayTransform {
-                    recv,
-                    out_arr,
-                    result,
-                    ..
-                } => (*recv, vec![*out_arr, *result]),
-                PendingBuiltinOp::ContainerCallback {
-                    recv,
-                    elem,
-                    cb_res,
-                    out_arr,
-                    result,
-                    ..
-                } => {
-                    let mut t = vec![*elem, *cb_res, *result];
-                    if let Some(oa) = *out_arr {
-                        t.push(oa);
-                    }
-                    (*recv, t)
-                }
-                PendingBuiltinOp::ArrayReduce {
-                    recv,
-                    elem,
-                    acc,
-                    cb_res,
-                    result,
-                    ..
-                } => (*recv, vec![*elem, *acc, *cb_res, *result]),
-                PendingBuiltinOp::ModuleCreateRequire { arg0, result, .. } => {
-                    if let Some(a0) = *arg0 {
-                        (a0, vec![*result])
-                    } else {
-                        continue;
-                    }
-                }
-                PendingBuiltinOp::LookupPredicate { .. } | PendingBuiltinOp::ArrayPush { .. } => {
-                    continue
-                }
-            };
-            if recv < n_nodes {
-                for dst in targets {
-                    if dst < n_nodes {
-                        fwd_op[recv].push(dst);
-                    }
-                }
-            }
-        }
-        while let Some(cur) = op_stack.pop() {
-            for &next in &fwd_op[cur] {
-                if !opaque[next] {
-                    opaque[next] = true;
-                    op_stack.push(next);
-                }
-            }
-        }
-
-        // Backward BFS from all protected sinks over resolved reverse edges, PLUS reverse
-        // provenance links across incomplete/opaque property-read chains (`obj.a.b.c`) and
-        // unresolved call chains (`f1(f2(cfg)).x.y`) so multi-hop unmodeled wrappers ALWAYS
-        // propagate taint back to EVERY intermediate property name AND the originating argument!
-        let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-        for &(src, dst) in &self.value_edges {
-            rev[dst].push(src);
-        }
-        for (obj, _, val_dst) in &self.prop_reads {
-            if *val_dst < n_nodes
-                && *obj < n_nodes
-                && (solver_incomplete || self.pts[*obj].is_empty() || opaque[*obj])
-            {
-                rev[*val_dst].push(*obj);
-            }
-        }
-        for (call_idx, call) in self.pending_calls.iter().enumerate() {
-            if call.optional_synthetic && self.pts[call.callee].is_empty() {
-                continue;
-            }
-            if !is_call_resolved(call_idx, call) && call.result < n_nodes {
-                if let Some(rn) = call.receiver {
-                    if rn < n_nodes {
-                        rev[call.result].push(rn);
-                    }
-                }
-                for &arg in call.args.iter().chain(call.spread_args.iter()) {
-                    if arg < n_nodes {
-                        rev[call.result].push(arg);
-                    }
-                }
-            }
-        }
-        let mut tainted = vec![false; n_nodes];
-        let mut stack = Vec::new();
-        for &sink in self.protected_sinks.iter().chain(extra_sinks.iter()) {
-            if sink < n_nodes && !tainted[sink] {
-                tainted[sink] = true;
-                stack.push(sink);
-            }
-        }
-        let run_backward_bfs = |tainted: &mut [bool], stack: &mut Vec<usize>| {
-            while let Some(cur) = stack.pop() {
-                for &prev in &rev[cur] {
-                    if !tainted[prev] {
-                        tainted[prev] = true;
-                        stack.push(prev);
-                    }
-                }
-            }
-        };
-        run_backward_bfs(&mut tainted, &mut stack);
-
         // Partition archive modules into undirected dependency components so conservative
         // incomplete-source / unresolved-call fallbacks in an unrelated/disconnected module
         // (e.g. an unused entrypoint referencing a third-party package) NEVER suppress genuine UI
         // labels in independent modules. Any module with a truly dynamic unresolved `require(expr)`
         // or `import(expr)` conservatively links to all archive modules.
-        let num_modules = self.modules.len().max(1);
-        let mut mod_adj: Vec<Vec<usize>> = vec![Vec::new(); num_modules];
-        for &(a, b) in &self.module_edges {
-            if a < num_modules && b < num_modules && a != b {
-                mod_adj[a].push(b);
-                mod_adj[b].push(a);
-            }
-        }
-        for &dyn_mod in &self.module_dynamic_imports {
-            if dyn_mod < num_modules {
-                for other in 0..num_modules {
-                    if other != dyn_mod {
-                        mod_adj[dyn_mod].push(other);
-                        mod_adj[other].push(dyn_mod);
-                    }
-                }
-            }
-        }
-        let mut comp_of_mod = vec![usize::MAX; num_modules];
-        let mut next_comp = 0usize;
-        for m in 0..num_modules {
-            if comp_of_mod[m] != usize::MAX {
-                continue;
-            }
-            let mut q = vec![m];
-            comp_of_mod[m] = next_comp;
-            while let Some(cur) = q.pop() {
-                for &nbr in &mod_adj[cur] {
-                    if comp_of_mod[nbr] == usize::MAX {
-                        comp_of_mod[nbr] = next_comp;
-                        q.push(nbr);
-                    }
-                }
-            }
-            next_comp += 1;
-        }
-        let node_comp = |node: usize| -> usize {
-            let m = self.node_modules.get(node).copied().unwrap_or(0);
-            comp_of_mod.get(m).copied().unwrap_or(0)
-        };
+        let comp_of_mod = module_components(
+            self.modules.len().max(1),
+            &self.module_edges,
+            &self.module_dynamic_imports,
+        );
+        self.module_edges = Vec::new();
+        let one_component = comp_of_mod.iter().all(|&component| component == 0);
+        all_writes_proven |= solver_incomplete
+            && one_component
+            && self
+                .prop_reads
+                .iter()
+                .any(|(_, dst, k)| matches!(k, TaintPropKey::Any) && tainted.contains(dst));
 
-        // Fail-closed guard for unresolved calls whose return value flows DIRECTLY into a
-        // protected sink (e.g. `items[mysteryBox.get()]` or `items[dynamicTrap()]` with no
-        // trailing `.label` read), scoped to the caller's connected module component:
-        let mut tainted_unresolved_comps: HashSet<usize> = HashSet::new();
-        let mut tainted_call_arg_roots: Vec<usize> = Vec::new();
-        for (call_idx, call) in self.pending_calls.iter().enumerate() {
-            if call.optional_synthetic && self.pts[call.callee].is_empty() {
-                continue;
+        if all_writes_proven && read_edges.len() == 0 {
+            read_edges = std::mem::take(&mut self.prop_reads).into_pairs();
+        }
+        // No additional reverse walk can change either decision when both
+        // guards already have witnesses among the original sinks. Never use
+        // returns, writes or omitted exports as evidence for these decisions.
+        let all_guards_proven = all_writes_proven
+            && self
+                .pending_calls
+                .headers()
+                .enumerate()
+                .any(|(idx, call)| unresolved.contains(idx) && tainted.contains(call.result));
+        let mut sealed_writes = ValueEdges::default();
+        if all_guards_proven {
+            for ret in self.fn_sigs.returns() {
+                tainted.insert(ret);
             }
-            if call.result < n_nodes && tainted[call.result] && !is_call_resolved(call_idx, call) {
-                tainted_unresolved_comps.insert(node_comp(call.result));
-                if let Some(rn) = call.receiver {
-                    tainted_call_arg_roots.push(rn);
+            // Only writes with an allocation have successors in the omitted
+            // closure. The write value itself is already a protected root.
+            for (value, object) in std::mem::take(&mut self.prop_writes).into_endpoints() {
+                tainted.insert(value);
+                if has_omitted && !self.pts.is_empty_at(value) {
+                    sealed_writes.push((value, object));
                 }
-                tainted_call_arg_roots.extend(call.args.iter().copied());
-                tainted_call_arg_roots.extend(call.spread_args.iter().copied());
+            }
+            for (value, _) in dynamic_writes.endpoints() {
+                tainted.insert(value);
             }
         }
-        if !tainted_unresolved_comps.is_empty() {
-            for fsig in self.fn_sigs.values() {
-                if fsig.ret < n_nodes
-                    && !tainted[fsig.ret]
-                    && tainted_unresolved_comps.contains(&node_comp(fsig.ret))
-                {
-                    tainted[fsig.ret] = true;
-                    stack.push(fsig.ret);
+
+        let fwd_op = (!solver_incomplete || has_omitted).then(|| {
+            Adjacency::build(n_nodes, |add| {
+                for (src, dst) in self.value_edges.iter() {
+                    if src < n_nodes && dst < n_nodes {
+                        add(src, dst);
+                    }
                 }
-            }
-            if !tainted_call_arg_roots.is_empty() {
-                let mut reachable_allocs: HashSet<usize> = HashSet::new();
-                let mut alloc_worklist: Vec<usize> = Vec::new();
-                for root in tainted_call_arg_roots {
-                    if root < n_nodes {
-                        for &alloc in &self.pts[root] {
-                            if reachable_allocs.insert(alloc) {
-                                alloc_worklist.push(alloc);
-                            }
+                for (obj, val_dst) in read_edges.iter().chain(self.prop_reads.endpoints()) {
+                    if obj < n_nodes && val_dst < n_nodes {
+                        add(obj, val_dst);
+                    }
+                }
+                for call in self.pending_calls.headers() {
+                    if self.empty_member_callee != Some(call.callee)
+                        && call.callee < n_nodes
+                        && call.result < n_nodes
+                    {
+                        add(call.callee, call.result);
+                    }
+                    if let Some(rn) = call.receiver {
+                        if rn < n_nodes && call.result < n_nodes {
+                            add(rn, call.result);
                         }
                     }
                 }
-                let mut alloc_writes_map: HashMap<usize, Vec<usize>> = HashMap::new();
-                for (val_src, obj, _) in &self.prop_writes {
-                    for &alloc in &self.pts[*obj] {
-                        alloc_writes_map.entry(alloc).or_default().push(*val_src);
+                let mut connect = |recv: usize, targets: &[usize]| {
+                    if recv < n_nodes {
+                        for &dst in targets {
+                            if dst < n_nodes {
+                                add(recv, dst);
+                            }
+                        }
+                    }
+                };
+                for op in builtin_ops.iter() {
+                    match &op {
+                        PendingBuiltinOp::MapSet { recv, result, .. }
+                        | PendingBuiltinOp::MapGet { recv, result, .. }
+                        | PendingBuiltinOp::SetAdd { recv, result, .. }
+                        | PendingBuiltinOp::ArrayElemRead { recv, result, .. }
+                        | PendingBuiltinOp::StringTransform { recv, result }
+                        | PendingBuiltinOp::FnCall { recv, result, .. }
+                        | PendingBuiltinOp::FnApply { recv, result, .. }
+                        | PendingBuiltinOp::FnBind { recv, result, .. } => {
+                            connect(*recv, &[*result])
+                        }
+                        PendingBuiltinOp::ArraySplice {
+                            recv,
+                            removed_arr,
+                            result,
+                            ..
+                        } => connect(*recv, &[*removed_arr, *result]),
+                        PendingBuiltinOp::ContainerValues {
+                            recv,
+                            iter_arr,
+                            result,
+                        } => connect(*recv, &[*iter_arr, *result]),
+                        PendingBuiltinOp::ContainerEntries {
+                            recv,
+                            iter_arr,
+                            pair,
+                            result,
+                        } => connect(*recv, &[*pair, *iter_arr, *result]),
+                        PendingBuiltinOp::ArrayTransform {
+                            recv,
+                            out_arr,
+                            result,
+                            ..
+                        } => connect(*recv, &[*out_arr, *result]),
+                        PendingBuiltinOp::ContainerCallback {
+                            recv,
+                            elem,
+                            cb_res,
+                            out_arr,
+                            result,
+                            ..
+                        } => {
+                            connect(*recv, &[*elem, *cb_res, *result]);
+                            if let Some(oa) = *out_arr {
+                                connect(*recv, &[oa]);
+                            }
+                        }
+                        PendingBuiltinOp::ArrayReduce {
+                            recv,
+                            elem,
+                            acc,
+                            cb_res,
+                            result,
+                            ..
+                        } => connect(*recv, &[*elem, *acc, *cb_res, *result]),
+                        PendingBuiltinOp::ModuleCreateRequire { arg0, result, .. } => {
+                            if let Some(a0) = *arg0 {
+                                connect(a0, &[*result])
+                            } else {
+                                continue;
+                            }
+                        }
+                        PendingBuiltinOp::LookupPredicate { .. }
+                        | PendingBuiltinOp::ArrayPush { .. } => continue,
+                    };
+                }
+            })
+        });
+        if let Some(graph) = &fwd_op {
+            if !solver_incomplete {
+                graph.propagate(&mut opaque, &mut op_stack);
+            }
+        }
+        drop(op_stack);
+        let fwd_op = fwd_op.filter(|_| has_omitted);
+
+        // A missing module without a local binding can trigger export protection
+        // without seeding any values. Its supplied-input traversal still runs.
+        let mut is_omitted_nm_val = NodeSet::new(0);
+        if let Some(graph) = fwd_op
+            .as_ref()
+            .filter(|_| !self.omitted_nm_nodes.is_empty())
+        {
+            is_omitted_nm_val.resize(n_nodes);
+            let mut om_stack = Frontier::new(n_nodes);
+            for &n in &self.omitted_nm_nodes {
+                if n < n_nodes && is_omitted_nm_val.insert(n) {
+                    om_stack.push(n);
+                }
+            }
+            graph.propagate(&mut is_omitted_nm_val, &mut om_stack);
+        }
+        let has_omitted_values = !is_omitted_nm_val.is_empty();
+
+        let mut alloc_writes = None;
+        let (exposed_values, conservative_export_protection) = if let Some(graph) = fwd_op {
+            let writes = self.allocation_writes(&dynamic_writes, &sealed_writes, all_guards_proven);
+            let closure = self.omitted_exposure(exposure::ExposureInputs {
+                forward: &graph,
+                omitted: &is_omitted_nm_val,
+                alloc_writes: &writes,
+                copies: &copied_values_by_target,
+                ops: &builtin_ops,
+                matched: &builtin_matched,
+                sealed_writes: &sealed_writes,
+            });
+            if !all_writes_proven {
+                alloc_writes = Some(writes);
+            }
+            closure
+        } else {
+            (NodeSet::new(0), false)
+        };
+        drop(sealed_writes);
+        drop(builtin_ops);
+        drop(builtin_matched);
+        drop(copied_values_by_target);
+        let return_nodes: Vec<_> = if all_guards_proven {
+            self.pts = PointsTo::default();
+            dynamic_writes = PropertyEdges::default();
+            for value in exposed_values.nodes() {
+                tainted.insert(value);
+            }
+            Vec::new()
+        } else {
+            self.fn_sigs.returns().collect()
+        };
+        self.fn_sigs = Default::default();
+        self.class_sigs = Default::default();
+        self.bound_user_fns = Default::default();
+
+        // Backward BFS from all protected sinks over resolved reverse edges, PLUS reverse
+        // provenance links across incomplete/opaque property-read chains (`obj.a.b.c`) and
+        // unresolved call chains (`f1(f2(cfg)).x.y`) so multi-hop unmodeled wrappers ALWAYS
+        // propagate taint back to EVERY intermediate property name AND the originating argument!
+        let rev = Adjacency::build(n_nodes, |add| {
+            for (src, dst) in self.value_edges.iter() {
+                add(dst, src);
+            }
+            for (obj, val_dst) in read_edges.iter().chain(self.prop_reads.endpoints()) {
+                if val_dst < n_nodes
+                    && obj < n_nodes
+                    && (solver_incomplete || self.pts.is_empty_at(obj) || opaque.contains(obj))
+                {
+                    add(val_dst, obj);
+                }
+            }
+            for (call_idx, call) in self.pending_calls.iter_without_keys().enumerate() {
+                if unresolved.contains(call_idx) && call.result < n_nodes {
+                    if let Some(rn) = call.receiver {
+                        if rn < n_nodes {
+                            add(call.result, rn);
+                        }
+                    }
+                    for (arg, _) in call.raw_args.iter() {
+                        if arg < n_nodes {
+                            add(call.result, arg);
+                        }
                     }
                 }
-                for (val_src, alloc, _) in &dynamic_writes {
-                    alloc_writes_map.entry(*alloc).or_default().push(*val_src);
+            }
+        });
+        self.value_edges = Default::default();
+        drop(read_edges);
+        if all_guards_proven {
+            self.pending_calls = PendingCalls::default();
+        }
+        let mut stack = Frontier::new(n_nodes);
+        for sink in tainted.nodes() {
+            stack.push(sink);
+        }
+        rev.propagate(&mut tainted, &mut stack);
+
+        if !all_guards_proven {
+            let node_comp = |node: usize| -> usize {
+                if one_component {
+                    return 0;
                 }
-                while let Some(alloc) = alloc_worklist.pop() {
-                    if let Some(vals) = alloc_writes_map.get(&alloc) {
-                        for &val_src in vals {
+                let m = self.node_modules.get(node).copied().unwrap_or(0);
+                comp_of_mod.get(m).copied().unwrap_or(0)
+            };
+
+            // An already-tainted wildcard in a single incomplete component guarantees
+            // every write will be protected. Nested argument traversal can only add
+            // a subset of those writes. Keep the initial unresolved-call test separate:
+            // only the original sinks can trigger the return-value guard.
+            let mut protect_all_writes = all_writes_proven
+                || solver_incomplete
+                    && one_component
+                    && self.prop_reads.iter().any(|(_, dst, key)| {
+                        matches!(key, TaintPropKey::Any) && tainted.contains(dst)
+                    });
+
+            // Fail-closed guard for unresolved calls whose return value flows DIRECTLY into a
+            // protected sink (e.g. `items[mysteryBox.get()]` or `items[dynamicTrap()]` with no
+            // trailing `.label` read), scoped to the caller's connected module component:
+            let mut tainted_unresolved_comps: HashSet<usize> = HashSet::new();
+            let mut tainted_call_arg_roots: Vec<usize> = Vec::new();
+            for (call_idx, call) in self.pending_calls.iter_without_keys().enumerate() {
+                if call.result < n_nodes
+                    && tainted.contains(call.result)
+                    && unresolved.contains(call_idx)
+                {
+                    tainted_unresolved_comps.insert(node_comp(call.result));
+                    if protect_all_writes {
+                        break;
+                    }
+                    if let Some(rn) = call.receiver {
+                        tainted_call_arg_roots.push(rn);
+                    }
+                    tainted_call_arg_roots.extend(call.raw_args.iter().map(|(arg, _)| arg));
+                }
+            }
+            drop(unresolved);
+            self.pending_calls = PendingCalls::default();
+            if !tainted_unresolved_comps.is_empty() {
+                for ret in return_nodes {
+                    if ret < n_nodes
+                        && tainted_unresolved_comps.contains(&node_comp(ret))
+                        && tainted.insert(ret)
+                    {
+                        stack.push(ret);
+                    }
+                }
+                if !tainted_call_arg_roots.is_empty() {
+                    let mut reachable_allocs = NodeSet::new(n_nodes);
+                    let mut alloc_worklist: Vec<usize> = Vec::new();
+                    for root in tainted_call_arg_roots {
+                        if root < n_nodes {
+                            for &alloc in &self.pts.values(root) {
+                                if reachable_allocs.insert(alloc) {
+                                    alloc_worklist.push(alloc);
+                                }
+                            }
+                        }
+                    }
+                    let alloc_writes_map = alloc_writes.unwrap_or_else(|| {
+                        self.allocation_writes(&dynamic_writes, &ValueEdges::default(), false)
+                    });
+                    while let Some(alloc) = alloc_worklist.pop() {
+                        for val_src in alloc_writes_map.neighbors(alloc) {
                             if val_src < n_nodes {
-                                if !tainted[val_src] {
-                                    tainted[val_src] = true;
+                                if tainted.insert(val_src) {
                                     stack.push(val_src);
                                 }
-                                for &nested_alloc in &self.pts[val_src] {
+                                for &nested_alloc in &self.pts.values(val_src) {
                                     if reachable_allocs.insert(nested_alloc) {
                                         alloc_worklist.push(nested_alloc);
                                     }
@@ -8531,327 +8955,110 @@ impl KeyTaintAnalyzer {
                         }
                     }
                 }
+                if !protect_all_writes {
+                    rev.propagate(&mut tainted, &mut stack);
+                }
             }
-            run_backward_bfs(&mut tainted, &mut stack);
-        }
 
-        let mut is_omitted_nm_val = vec![false; n_nodes];
-        if self.omitted_nm_reachable || !self.bounded_omitted_reached_files.is_empty() {
-            let mut om_stack: Vec<usize> = Vec::new();
-            for &n in &self.omitted_nm_nodes {
-                if n < n_nodes && !is_omitted_nm_val[n] {
-                    is_omitted_nm_val[n] = true;
-                    om_stack.push(n);
-                }
-            }
-            while let Some(cur) = om_stack.pop() {
-                for &next in &fwd_op[cur] {
-                    if !is_omitted_nm_val[next] {
-                        is_omitted_nm_val[next] = true;
-                        om_stack.push(next);
-                    }
-                }
-            }
-        }
-
-        // Fail-closed incomplete-source guard (scoped to connected module component): if ANY
-        // property read `obj.<key>` flows into a protected sink while `obj`'s provenance is
-        // incomplete (`solver_incomplete`, `pts[obj]` empty, or `opaque[obj]` including any
-        // truncated points-to set), conservatively protect all writes to `<key>` within the same
-        // connected module component!
-        // Note: when `*obj` is purely a direct return from an omitted external module covered by
-        // the `omitted_nm_unbounded` guard below (which already protects all writable module
-        // exports, `globalThis` writes, and arguments passed into omitted module calls), skip
-        // over-tainting unrelated non-escaping local object literals in the caller module.
-        let mut incomplete_named_by_comp: HashMap<usize, HashSet<String>> = HashMap::new();
-        let mut incomplete_any_comps: HashSet<usize> = HashSet::new();
-        for (obj, read_key, val_dst) in &self.prop_reads {
-            let purely_omitted_external = self.omitted_nm_unbounded
-                && !solver_incomplete
-                && !truncated[*obj]
-                && self.pts[*obj].is_empty()
-                && is_omitted_nm_val[*obj];
-            if tainted[*val_dst]
-                && !purely_omitted_external
-                && (solver_incomplete || self.pts[*obj].is_empty() || opaque[*obj])
-            {
-                let comp = node_comp(*val_dst);
-                match read_key {
-                    TaintPropKey::Named(name) => {
-                        incomplete_named_by_comp
-                            .entry(comp)
-                            .or_default()
-                            .insert(name.clone());
-                    }
-                    TaintPropKey::Any => {
-                        incomplete_any_comps.insert(comp);
-                    }
-                }
-            }
-        }
-        if !incomplete_any_comps.is_empty() || !incomplete_named_by_comp.is_empty() {
-            for (val_src, obj, write_key) in self.prop_writes.iter().chain(dynamic_writes.iter()) {
-                let comp_src = node_comp(*val_src);
-                let comp_obj = node_comp(*obj);
-                let matches_comp = |comp: usize| -> bool {
-                    incomplete_any_comps.contains(&comp)
-                        || match write_key {
-                            TaintPropKey::Any => incomplete_named_by_comp.contains_key(&comp),
-                            TaintPropKey::Named(name) => incomplete_named_by_comp
-                                .get(&comp)
-                                .is_some_and(|set| set.contains(name)),
+            // Fail-closed incomplete-source guard (scoped to connected module component): if ANY
+            // property read `obj.<key>` flows into a protected sink while `obj`'s provenance is
+            // incomplete (`solver_incomplete`, `pts[obj]` empty, or `opaque.contains(obj)` including any
+            // truncated points-to set), conservatively protect all writes to `<key>` within the same
+            // connected module component!
+            // Note: when `*obj` is purely a direct return from an omitted external module covered by
+            // the `omitted_nm_unbounded` guard below (which already protects all writable module
+            // exports, `globalThis` writes, and arguments passed into omitted module calls), skip
+            // over-tainting unrelated non-escaping local object literals in the caller module.
+            let mut incomplete_named_by_comp: HashMap<usize, HashSet<Arc<str>>> = HashMap::new();
+            let mut incomplete_any_comps: HashSet<usize> = HashSet::new();
+            if !protect_all_writes {
+                for (obj, val_dst, read_key) in self.prop_reads.iter() {
+                    let purely_omitted_external = has_omitted_values
+                        && self.omitted_nm_unbounded
+                        && !solver_incomplete
+                        && !truncated.contains(obj)
+                        && self.pts.is_empty_at(obj)
+                        && is_omitted_nm_val.contains(obj);
+                    if tainted.contains(val_dst)
+                        && !purely_omitted_external
+                        && (solver_incomplete || self.pts.is_empty_at(obj) || opaque.contains(obj))
+                    {
+                        let comp = node_comp(val_dst);
+                        match read_key {
+                            TaintPropKey::Named(name) => {
+                                incomplete_named_by_comp
+                                    .entry(comp)
+                                    .or_default()
+                                    .insert(name.clone());
+                            }
+                            TaintPropKey::Any => {
+                                if one_component {
+                                    protect_all_writes = true;
+                                    break;
+                                }
+                                incomplete_any_comps.insert(comp);
+                            }
                         }
-                };
-                if (matches_comp(comp_src) || matches_comp(comp_obj)) && !tainted[*val_src] {
-                    tainted[*val_src] = true;
-                    stack.push(*val_src);
+                    }
                 }
             }
-            run_backward_bfs(&mut tainted, &mut stack);
-        }
-
-        // Fail-closed guard when a reachable read-only file/package was omitted due to unpacked
-        // status, size cap, or file-count budget:
-        // - If every reached over-budget file was proven by the linear token scanner to use ONLY
-        //   bounded static imports (`bounded_omitted_imports`), protect ONLY the exports of the
-        //   modules transitively reachable from those static imports (plus arguments passed to
-        //   calls on the omitted module's exports), leaving unrelated exported menus localized!
-        // - Otherwise (`omitted_nm_unbounded`), fail closed conservatively across all writable
-        //   module exports and report `conservative_export_protection = true` to callers.
-        let mut conservative_export_protection = false;
-        if self.omitted_nm_reachable || !self.bounded_omitted_reached_files.is_empty() {
-            let mut bounded_target_mods: HashSet<usize> = HashSet::new();
-            if !self.omitted_nm_unbounded {
-                let mut visited_bounded: HashSet<String> = HashSet::new();
-                let mut queue: Vec<String> =
-                    self.bounded_omitted_reached_files.iter().cloned().collect();
-                while let Some(omitted_file) = queue.pop() {
-                    if !visited_bounded.insert(omitted_file.clone()) {
-                        continue;
+            drop(truncated);
+            drop(opaque);
+            self.prop_reads = PropertyEdges::default();
+            if protect_all_writes {
+                for (value, _) in self
+                    .prop_writes
+                    .endpoints()
+                    .chain(dynamic_writes.endpoints())
+                {
+                    if tainted.insert(value) {
+                        stack.push(value);
                     }
-                    let Some(specs) = self.bounded_omitted_imports.get(&omitted_file).cloned()
-                    else {
-                        self.omitted_nm_unbounded = true;
-                        break;
+                }
+                rev.propagate(&mut tainted, &mut stack);
+            } else if !incomplete_any_comps.is_empty() || !incomplete_named_by_comp.is_empty() {
+                for (val_src, obj, write_key) in
+                    self.prop_writes.iter().chain(dynamic_writes.iter())
+                {
+                    let comp_src = node_comp(val_src);
+                    let comp_obj = node_comp(obj);
+                    let matches_comp = |comp: usize| -> bool {
+                        incomplete_any_comps.contains(&comp)
+                            || match write_key {
+                                TaintPropKey::Any => incomplete_named_by_comp.contains_key(&comp),
+                                TaintPropKey::Named(name) => incomplete_named_by_comp
+                                    .get(&comp)
+                                    .is_some_and(|set| set.contains(name)),
+                            }
                     };
-                    let dir = omitted_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                    for (spec, is_esm) in specs {
-                        if is_node_builtin_specifier(&spec) {
-                            continue;
-                        }
-                        let res = self.resolver.resolve_specifier(dir, &spec, is_esm);
-                        match res {
-                            ResolveOutcome::Found(target_path) => {
-                                if let Some(m_idx) = self.lookup_exact_module(&target_path) {
-                                    if self.modules[m_idx].parse_failed {
-                                        self.omitted_nm_unbounded = true;
-                                        break;
-                                    }
-                                    bounded_target_mods.insert(m_idx);
-                                } else {
-                                    self.omitted_nm_unbounded = true;
-                                    break;
-                                }
-                            }
-                            ResolveOutcome::NodeBuiltin(_) => {}
-                            ResolveOutcome::Omitted { target, .. } => {
-                                if let Some(next_key) = self.lookup_bounded_omitted_key(&target) {
-                                    queue.push(next_key);
-                                } else {
-                                    self.omitted_nm_unbounded = true;
-                                    break;
-                                }
-                            }
-                            ResolveOutcome::NotFound => {
-                                self.omitted_nm_unbounded = true;
-                                break;
-                            }
-                        }
-                    }
-                    if self.omitted_nm_unbounded {
-                        break;
+                    if (matches_comp(comp_src) || matches_comp(comp_obj)) && tainted.insert(val_src)
+                    {
+                        stack.push(val_src);
                     }
                 }
+                rev.propagate(&mut tainted, &mut stack);
             }
 
-            let mut escape_roots: Vec<usize> = Vec::new();
-            // Static imports bound module loading, but an omitted script can always read
-            // published realm properties, including through a bare identifier.
-            escape_roots.extend(self.globals.get("globalThis").copied());
-            if self.omitted_nm_unbounded {
-                conservative_export_protection = true;
-                escape_roots.extend(self.globals.values().copied());
-                for m in &self.modules {
-                    if !m.read_only {
-                        escape_roots.push(m.cjs_exports_node);
-                        escape_roots.push(m.esm_ns_alloc);
-                        if let Some(ov) = m.esm_module_exports_override {
-                            escape_roots.push(ov);
-                        }
-                    }
-                }
-            } else {
-                for m_idx in bounded_target_mods {
-                    if let Some(m) = self.modules.get(m_idx) {
-                        escape_roots.push(m.cjs_exports_node);
-                        escape_roots.push(m.esm_ns_alloc);
-                        if let Some(ov) = m.esm_module_exports_override {
-                            escape_roots.push(ov);
-                        }
-                    }
+            // Merge escape roots last. They may reach the original guards but
+            // must not retroactively trigger unresolved-call or wildcard guards.
+            for value in exposed_values.nodes() {
+                if tainted.insert(value) {
+                    stack.push(value);
                 }
             }
-            for call in &self.pending_calls {
-                let hits_omitted_callee = (call.callee < n_nodes && is_omitted_nm_val[call.callee])
-                    || call
-                        .receiver
-                        .is_some_and(|rn| rn < n_nodes && is_omitted_nm_val[rn]);
-                if hits_omitted_callee {
-                    escape_roots.extend(call.args.iter().copied());
-                    escape_roots.extend(call.spread_args.iter().copied());
-                }
-            }
-
-            let mut alloc_writes_map: HashMap<usize, Vec<usize>> = HashMap::new();
-            for (val_src, obj, _) in &self.prop_writes {
-                for &alloc in &self.pts[*obj] {
-                    alloc_writes_map.entry(alloc).or_default().push(*val_src);
-                }
-            }
-            for (val_src, alloc, _) in &dynamic_writes {
-                alloc_writes_map.entry(*alloc).or_default().push(*val_src);
-            }
-
-            // The omitted consumer can read exposed values and supply its own objects or
-            // callbacks as function inputs. Follow both directions to a fixed point: a callback
-            // can receive another function whose return values and callback arguments also escape.
-            #[derive(Clone, Copy)]
-            enum Flow {
-                Exposed(usize),
-                Supplied(usize),
-            }
-            let mut exposures_by_input: HashMap<usize, Vec<usize>> = HashMap::new();
-            for call in &self.pending_calls {
-                exposures_by_input
-                    .entry(call.callee)
-                    .or_default()
-                    .extend(call.raw_args.iter().map(|&(arg, _)| arg));
-            }
-            for &(value, object, _) in &self.prop_writes {
-                exposures_by_input.entry(object).or_default().push(value);
-            }
-            // A target or callback supplied by omitted code has no concrete allocation here.
-            // Describe what the caller receives even when ordinary points-to dispatch cannot run.
-            for (target, value) in copied_values_by_target {
-                exposures_by_input.entry(target).or_default().push(value);
-            }
-            for (idx, op) in builtin_ops.iter().enumerate() {
-                match op {
-                    PendingBuiltinOp::FnCall {
-                        recv,
-                        this_arg,
-                        shifted_raw_args,
-                        ..
-                    }
-                    | PendingBuiltinOp::FnBind {
-                        recv,
-                        this_arg,
-                        shifted_raw_args,
-                        ..
-                    } => {
-                        let exposed = exposures_by_input.entry(*recv).or_default();
-                        exposed.extend(this_arg);
-                        exposed.extend(shifted_raw_args.iter().map(|&(arg, _)| arg));
-                    }
-                    PendingBuiltinOp::FnApply {
-                        recv,
-                        this_arg,
-                        args_arr,
-                        ..
-                    } => {
-                        let exposed = exposures_by_input.entry(*recv).or_default();
-                        exposed.extend(this_arg);
-                        exposed.extend(args_arr);
-                    }
-                    PendingBuiltinOp::ContainerCallback {
-                        recv,
-                        cb: Some(cb),
-                        this_arg,
-                        ..
-                    } if builtin_matched[idx] => {
-                        let exposed = exposures_by_input.entry(*cb).or_default();
-                        exposed.push(*recv);
-                        exposed.extend(this_arg);
-                    }
-                    PendingBuiltinOp::ArrayReduce {
-                        recv,
-                        cb: Some(cb),
-                        acc,
-                        ..
-                    } if builtin_matched[idx] => {
-                        exposures_by_input
-                            .entry(*cb)
-                            .or_default()
-                            .extend([*recv, *acc]);
-                    }
-                    _ => {}
-                }
-            }
-            let mut flows: Vec<_> = escape_roots.into_iter().map(Flow::Exposed).collect();
-            let mut exposed_values = HashSet::new();
-            let mut exposed_allocs = HashSet::new();
-            let mut supplied = HashSet::new();
-            while let Some(flow) = flows.pop() {
-                match flow {
-                    Flow::Exposed(value) if exposed_values.insert(value) => {
-                        if !tainted[value] {
-                            tainted[value] = true;
-                            stack.push(value);
-                        }
-                        for &alloc in &self.pts[value] {
-                            if !exposed_allocs.insert(alloc) {
-                                continue;
-                            }
-                            if let Some(values) = alloc_writes_map.get(&alloc) {
-                                flows.extend(values.iter().copied().map(Flow::Exposed));
-                            }
-                            let target = self
-                                .bound_user_fns
-                                .get(&alloc)
-                                .map_or(alloc, |b| b.target_fn);
-                            if let Some(sig) = self.fn_sigs.get(&target) {
-                                flows.push(Flow::Exposed(sig.ret));
-                                flows.extend(sig.params.iter().copied().map(Flow::Supplied));
-                                flows.extend(sig.rest_param.map(Flow::Supplied));
-                                flows.extend(sig.arguments_node.map(Flow::Supplied));
-                                flows.extend(sig.this_param.map(Flow::Supplied));
-                            }
-                            if let Some(class) = self.class_sigs.get(&alloc) {
-                                flows.push(Flow::Exposed(class.instance_node));
-                                flows.extend(class.ctor_params.iter().copied().map(Flow::Supplied));
-                                flows.extend(class.ctor_rest.map(Flow::Supplied));
-                                flows.extend(class.ctor_arguments.map(Flow::Supplied));
-                            }
-                        }
-                    }
-                    Flow::Supplied(input) if supplied.insert(input) => {
-                        flows.extend(fwd_op[input].iter().copied().map(Flow::Supplied));
-                        if let Some(values) = exposures_by_input.get(&input) {
-                            flows.extend(values.iter().copied().map(Flow::Exposed));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            run_backward_bfs(&mut tainted, &mut stack);
+            rev.propagate(&mut tainted, &mut stack);
         }
+        drop(rev);
 
-        let spans = self
+        let modules = self
             .span_nodes
             .into_iter()
-            .filter_map(|(span, node)| if tainted[node] { Some(span) } else { None })
+            .map(|entries| entries.protected(&tainted))
             .collect();
-        (spans, conservative_export_protection)
+        ProtectedSpans {
+            modules,
+            conservative_export_protection,
+        }
     }
 }
 
@@ -14032,7 +14239,8 @@ pub fn patch_js_menu_literals_with_options(
         return (JsLiteralPatchStats::default(), source.to_string());
     };
 
-    let mut patcher = AstPatcher::new(source, dictionary, options);
+    let dictionary = index_literals(dictionary);
+    let mut patcher = AstPatcher::new(source, &dictionary, options);
     patcher.visit_program(&program);
 
     // Only pay for whole-module key-taint dataflow analysis when at least one translatable
@@ -14052,13 +14260,12 @@ pub fn patch_js_menu_literals_with_options(
         }
     }
 
-    let (stats, mut edits) = patcher.finalize();
+    let (stats, edits) = patcher.finalize();
 
     if edits.is_empty() {
         return (stats, source.to_string());
     }
 
-    edits.sort_by_key(|(start, end, _)| (*start, *end));
     let mut out = String::with_capacity(source.len() + 64);
     let mut cursor = 0usize;
     for (start, end, replacement) in edits {
@@ -14559,7 +14766,9 @@ pub struct ModuleLoaderHints {
     pub has_dynamic_loader: bool,
 }
 
+#[derive(Default)]
 struct LoaderHintVisitor {
+    collect_packages: bool,
     const_strings: HashMap<String, Option<String>>,
     create_require_vars: HashSet<String>,
     seen_pkgs: HashSet<String>,
@@ -14570,18 +14779,6 @@ struct LoaderHintVisitor {
 }
 
 impl LoaderHintVisitor {
-    fn new() -> Self {
-        Self {
-            const_strings: HashMap::new(),
-            create_require_vars: HashSet::new(),
-            seen_pkgs: HashSet::new(),
-            packages: Vec::new(),
-            seen_explicit: HashSet::new(),
-            explicit_specs: Vec::new(),
-            has_dynamic_loader: false,
-        }
-    }
-
     fn record_spec(&mut self, spec: &str) {
         if let Some(pkg) = extract_pkg_name_from_specifier(spec) {
             if self.seen_pkgs.insert(pkg.clone()) {
@@ -14591,7 +14788,9 @@ impl LoaderHintVisitor {
     }
 
     fn record_explicit_spec(&mut self, spec: &str, is_esm: bool) {
-        self.record_spec(spec);
+        if self.collect_packages {
+            self.record_spec(spec);
+        }
         let key = (spec.to_owned(), is_esm);
         if self.seen_explicit.insert(key.clone()) {
             self.explicit_specs.push(key);
@@ -14846,7 +15045,7 @@ impl LoaderHintVisitor {
 
     fn scan_expr(&mut self, expr: &Expression<'_>) {
         match expr {
-            Expression::StringLiteral(s) => {
+            Expression::StringLiteral(s) if self.collect_packages => {
                 if let Some(raw) = s.value.as_str() {
                     if raw.len() <= 160 {
                         self.record_spec(raw);
@@ -14854,9 +15053,11 @@ impl LoaderHintVisitor {
                 }
             }
             Expression::TemplateLiteral(t) => {
-                if let Some(s) = self.eval_const_str(expr) {
-                    if s.len() <= 160 {
-                        self.record_spec(&s);
+                if self.collect_packages {
+                    if let Some(s) = self.eval_const_str(expr) {
+                        if s.len() <= 160 {
+                            self.record_spec(&s);
+                        }
                     }
                 }
                 for e in &t.expressions {
@@ -14967,7 +15168,7 @@ impl LoaderHintVisitor {
             }
             Expression::PrivateFieldExpression(m) => self.scan_expr(&m.object),
             Expression::BinaryExpression(b) => {
-                if b.operator == BinaryOperator::Addition {
+                if self.collect_packages && b.operator == BinaryOperator::Addition {
                     if let Some(s) = self.eval_const_str(expr) {
                         if s.len() <= 160 {
                             self.record_spec(&s);
@@ -15037,8 +15238,28 @@ pub fn extract_module_loader_hints(source: &str) -> ModuleLoaderHints {
         return ModuleLoaderHints::default();
     }
     let allocator = Allocator::default();
-    if let Some(program) = parse_js(&allocator, source) {
-        let mut visitor = LoaderHintVisitor::new();
+    let program = parse_js(&allocator, source);
+    loader_hints(source, program.as_ref())
+}
+
+/// When every package has already been loaded, only explicit edges can
+/// bring in more files. Keep the same traversal and constant tracking but
+/// skip guessing package names from ordinary literals and concatenations.
+fn explicit_loader_specs(program: Option<&Program<'_>>) -> Vec<(String, bool)> {
+    let mut visitor = LoaderHintVisitor::default();
+    if let Some(program) = program {
+        visitor.scan_stmts(&program.body);
+    }
+    // As in loader_hints, syntax fallback never synthesizes explicit edges.
+    visitor.explicit_specs
+}
+
+fn loader_hints(source: &str, program: Option<&Program<'_>>) -> ModuleLoaderHints {
+    if let Some(program) = program {
+        let mut visitor = LoaderHintVisitor {
+            collect_packages: true,
+            ..LoaderHintVisitor::default()
+        };
         visitor.scan_stmts(&program.body);
         return ModuleLoaderHints {
             packages: visitor.packages,
@@ -15115,7 +15336,7 @@ pub fn prioritize_nm_candidates(
     let mut entrypoints: HashSet<String> = HashSet::new();
     for (raw_path, text) in package_jsons_raw {
         let norm_pkg = normalize_archive_rel_path(raw_path);
-        if !norm_pkg.to_ascii_lowercase().contains("node_modules/") {
+        if crate::js_module_resolver::node_modules_suffix(&norm_pkg).is_none() {
             continue;
         }
         let dir = norm_pkg.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
@@ -15155,7 +15376,7 @@ pub fn prioritize_nm_candidates(
         if entrypoints.contains(&norm) {
             return 0;
         }
-        if let Some((_, after_nm)) = norm.rsplit_once("node_modules/") {
+        if let Some(after_nm) = crate::js_module_resolver::node_modules_suffix(&norm) {
             let segs: Vec<&str> = after_nm.split('/').filter(|s| !s.is_empty()).collect();
             let depth = if segs.first().is_some_and(|s| s.starts_with('@')) {
                 3
@@ -15174,7 +15395,10 @@ pub fn prioritize_nm_candidates(
         2
     };
 
-    candidates.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+    // Rank normalizes the path and looks up package metadata. Compute it once
+    // per candidate while preserving lexical order within each priority.
+    candidates.sort_by(|(a, _), (b, _)| a.cmp(b));
+    candidates.sort_by_cached_key(|(path, _)| rank(path));
 }
 
 /// Parse a whole-archive set of JS modules with `package.json` metadata, optional read-only
@@ -15209,131 +15433,134 @@ pub fn patch_js_modules_with_archive_context_report(
     }
 }
 
-/// Analyze cross-file keys together, then emit each edited body once. Callers
-/// can spool it immediately. None denotes an unchanged or read-only module.
-pub fn visit_js_module_patches<E>(
-    modules: &[ArchiveJsModule],
-    package_jsons_raw: &BTreeMap<String, String>,
-    dictionary: &BTreeMap<String, String>,
-    options: &JsPatchOptions<'_>,
+#[derive(Clone, Copy)]
+struct ModuleSyntax {
+    esm: bool,
+    parse_failed: bool,
+}
+
+impl ModuleSyntax {
+    fn from_program(module: &ArchiveJsModule, program: Option<&Program<'_>>) -> Self {
+        Self {
+            esm: program.is_some_and(has_esm_syntax),
+            parse_failed: !module.source.is_empty() && program.is_none(),
+        }
+    }
+}
+
+fn has_esm_syntax(program: &Program<'_>) -> bool {
+    program.body.iter().any(|s| {
+        matches!(
+            s,
+            Statement::ImportDeclaration(_)
+                | Statement::ExportDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportFromDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+        )
+    })
+}
+
+struct ProtectedSpans {
+    modules: Vec<Box<[(u32, u32)]>>,
+    conservative_export_protection: bool,
+}
+
+impl ProtectedSpans {
+    fn storage_bytes(&self) -> usize {
+        std::mem::size_of_val(self.modules.as_slice())
+            + self
+                .modules
+                .iter()
+                .map(|spans| std::mem::size_of_val(&**spans))
+                .sum::<usize>()
+    }
+}
+
+// Only the cross-module key analysis is language independent. Never cache
+// source text, translations, user predicates, ASTs or the points-to graph.
+fn protected_spans(
+    modules: &mut std::borrow::Cow<'_, [ArchiveJsModule]>,
+    scans: &[ModuleScan],
+    packages: &BTreeMap<String, String>,
     limits: &ArchiveAnalysisLimits,
-    mut emit: impl FnMut(usize, JsLiteralPatchStats, Option<String>) -> Result<(), E>,
-) -> Result<bool, E> {
-    if dictionary.is_empty() || modules.is_empty() {
-        for idx in 0..modules.len() {
-            emit(idx, JsLiteralPatchStats::default(), None)?;
-        }
-        return Ok(false);
-    }
-
-    let mut package_jsons: BTreeMap<String, OrderedJson> = BTreeMap::new();
-    for (raw_path, text) in package_jsons_raw {
-        if let Some(val) = OrderedJson::parse(text) {
-            let norm = normalize_archive_rel_path(raw_path);
-            package_jsons.insert(norm.clone(), val.clone());
-            let lower = norm.to_ascii_lowercase();
-            if lower != norm {
-                package_jsons.entry(lower).or_insert(val);
-            }
-        }
-    }
-
-    let allocator = Allocator::default();
-    let parsed: Vec<Option<Program<'_>>> = modules
-        .iter()
-        .map(|m| {
-            if m.source.is_empty() {
-                None
-            } else {
-                parse_js_for_path(&allocator, &m.relative_path, &m.source)
-            }
-        })
-        .collect();
-
-    let mut patchers: Vec<Option<AstPatcher<'_, '_>>> = parsed
-        .iter()
-        .enumerate()
-        .map(|(idx, prog_opt)| {
-            if modules[idx].read_only {
-                return None;
-            }
-            prog_opt.as_ref().map(|program| {
-                let mut patcher = AstPatcher::new(&modules[idx].source, dictionary, options);
-                patcher.visit_program(program);
-                patcher
-            })
-        })
-        .collect();
-
-    let any_translate_candidate = patchers.iter().any(|p_opt| {
-        p_opt.as_ref().is_some_and(|p| {
-            p.decisions
-                .values()
-                .any(|d| matches!(d, SpanDecision::Translate(_)))
-        })
-    });
-
-    let mut conservative_export_protection = false;
-    if any_translate_candidate {
-        let mod_refs: Vec<(String, bool, bool, Option<&Program<'_>>)> = modules
-            .iter()
-            .zip(parsed.iter())
-            .map(|(m, prog)| {
-                let parse_failed = m.read_only && !m.source.trim().is_empty() && prog.is_none();
-                (
-                    m.relative_path.clone(),
-                    m.read_only,
-                    parse_failed,
-                    prog.as_ref(),
-                )
-            })
-            .collect();
-        let (tainted_spans, conservative) =
-            KeyTaintAnalyzer::analyze_modules_with_limits(&mod_refs, package_jsons, limits);
-        conservative_export_protection = conservative;
-        for (mod_idx, start, end) in tainted_spans {
-            if let Some(Some(patcher)) = patchers.get_mut(mod_idx) {
-                if let Some(decision) = patcher.decisions.get_mut(&(start, end)) {
-                    if matches!(decision, SpanDecision::Translate(_)) {
-                        *decision = SpanDecision::ProtectedTrap;
-                    }
+) -> std::sync::Arc<ProtectedSpans> {
+    let analyze = |modules: &mut std::borrow::Cow<'_, [ArchiveJsModule]>| {
+        let mut package_jsons: BTreeMap<String, OrderedJson> = BTreeMap::new();
+        for (raw_path, text) in packages {
+            if let Some(val) = OrderedJson::parse(text) {
+                let norm = normalize_archive_rel_path(raw_path);
+                package_jsons.insert(norm.clone(), val.clone());
+                let lower = norm.to_ascii_lowercase();
+                if lower != norm {
+                    package_jsons.entry(lower).or_insert(val);
                 }
             }
         }
-    }
 
-    let decisions: Vec<_> = patchers
-        .into_iter()
-        .map(|p| p.map(AstPatcher::finalize))
-        .collect();
-    drop(parsed);
-    drop(allocator);
-    for (idx, decision) in decisions.into_iter().enumerate() {
-        let Some((stats, mut edits)) = decision else {
-            emit(idx, JsLiteralPatchStats::default(), None)?;
-            continue;
-        };
-        if edits.is_empty() {
-            emit(idx, stats, None)?;
-            continue;
-        }
-        edits.sort_by_key(|(start, end, _)| (*start, *end));
-        let source = &modules[idx].source;
-        let mut out = String::with_capacity(source.len() + 64);
-        let mut cursor = 0;
-        for (start, end, replacement) in edits {
-            if start < cursor {
-                continue;
-            }
-            out.push_str(&source[cursor..start]);
-            out.push_str(&replacement);
-            cursor = end;
-        }
-        out.push_str(&source[cursor..]);
-        emit(idx, stats, Some(out))?;
+        Arc::new(KeyTaintAnalyzer::analyze_modules_with_limits(
+            modules,
+            scans,
+            package_jsons,
+            limits,
+        ))
+    };
+    // Avoid serializing independent small patches. Allow one expensive
+    // analysis at a time, including concurrent requests for the same archive.
+    if modules.iter().map(|m| m.source.len()).sum::<usize>() < cache::MIN_ARCHIVE {
+        return analyze(modules);
     }
-    Ok(conservative_export_protection)
+    match graph_key(modules, scans, packages, limits) {
+        Some(key) => cache::graph(key, modules, scans, analyze),
+        None => analyze(modules),
+    }
 }
+
+fn graph_key(
+    modules: &[ArchiveJsModule],
+    scans: &[ModuleScan],
+    packages: &BTreeMap<String, String>,
+    limits: &ArchiveAnalysisLimits,
+) -> Option<cache::Key> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"archive-key-flow-v3");
+    digest.update((modules.len() as u64).to_le_bytes());
+    for (module, scan) in modules.iter().zip(scans) {
+        digest.update(scan.key.unwrap_or_else(|| cache::module_key(module)));
+    }
+    use std::collections::BTreeSet;
+    let context = (
+        packages,
+        limits.omitted_readonly_pkgs.iter().collect::<BTreeSet<_>>(),
+        limits
+            .omitted_readonly_paths
+            .iter()
+            .collect::<BTreeSet<_>>(),
+        limits.omitted_package_jsons.iter().collect::<BTreeSet<_>>(),
+        limits
+            .bounded_omitted_imports
+            .iter()
+            .collect::<BTreeMap<_, _>>(),
+        limits.has_unloaded_nm_for_dynamic,
+        &limits.degraded_reasons,
+    );
+    serde_json::to_writer(&mut digest, &context).ok()?;
+    Some(digest.finalize().into())
+}
+
+mod cache;
+mod codec;
+mod prepass;
+pub use cache::{
+    analysis_cache_stats, install_analysis_cache, AnalysisCacheStats, AnalysisCacheStore,
+};
+mod archive;
+mod inputs;
+use archive::ModuleScan;
+pub use archive::{visit_js_module_patches, JsModuleBatch};
+pub use inputs::{ArchiveSource, FULL_LOAD_NM_THRESHOLD};
 
 /// Parse a whole-archive set of JS modules with `package.json` metadata, optional read-only
 /// `node_modules/` consumers, and explicit omission metadata (for files skipped due to size/budget
@@ -15396,6 +15623,340 @@ pub fn patch_js_modules_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_loader_scan_matches_full_scan_including_nested_loads_and_fallback() {
+        let source = r#"
+            import "package-a";
+            const load = createRequire(import.meta.url);
+            const prefix = "./view";
+            const path = `${prefix}.txt`;
+            load(path);
+            require(path);
+            import(path);
+            const message = `content: ${require("./icon.css")}`;
+            display("unused" + require("./nested.md"));
+            require(unknown);
+        "#;
+        let arena = Allocator::default();
+        let program = parse_js(&arena, source).unwrap();
+        let full = extract_module_loader_hints(source);
+        assert!(full.has_dynamic_loader);
+        assert!(full.packages.iter().any(|p| p == "package-a"));
+        let specs = explicit_loader_specs(Some(&program));
+        assert_eq!(specs, full.explicit_specs);
+        assert_eq!(
+            specs,
+            [
+                ("package-a".into(), true),
+                ("./view.txt".into(), false),
+                ("./view.txt".into(), true),
+                ("./icon.css".into(), false),
+                ("./nested.md".into(), false),
+            ]
+        );
+        let invalid = "require('./entry.txt'); const =";
+        assert_eq!(
+            explicit_loader_specs(parse_js(&arena, invalid).as_ref()),
+            extract_module_loader_hints(invalid).explicit_specs,
+        );
+    }
+
+    #[test]
+    fn folded_property_names_preserve_structural_precedence() {
+        let source = r#"const view = {
+            ["LaBeL"]: "Show report", Title: "Show report",
+            statusICONName: { label: "Show report" }, unknown: "Show report"
+        };"#;
+        let options = JsPatchOptions {
+            extra_structural_props: &["title"],
+            extra_skip_literal: None,
+        };
+        let dict = BTreeMap::from([("Show report".into(), "显示报告".into())]);
+        let (stats, output) = patch_js_menu_literals_with_options(source, &dict, &options);
+        assert_eq!(output, source.replacen("Show report", "显示报告", 1));
+        assert_eq!(stats.replaced_count, 1);
+        assert_eq!(stats.skipped_trap_count, 3);
+    }
+
+    fn protected_at_edge_limit(
+        source: &str,
+        prepare: impl FnOnce(&mut KeyTaintAnalyzer),
+    ) -> Vec<&str> {
+        let allocator = Allocator::default();
+        let program = parse_js_for_path(&allocator, "limited.js", source).unwrap();
+        let mut graph = KeyTaintAnalyzer::new();
+        graph.eval_stmts(&program.body, 0, None, None);
+        prepare(&mut graph);
+        graph.edge_limit = graph.value_edges.len();
+        graph.solve().modules[0]
+            .iter()
+            .map(|&(start, end)| &source[start as usize..end as usize])
+            .collect()
+    }
+
+    #[test]
+    fn effect_only_operands_preserve_nested_sinks_and_side_effects() {
+        let source = r#"
+            void table[0];
+            if (!false) void table['subscript'];
+            void (1, 2n, typeof 'type');
+            void (null !== 'comparison');
+            const slot = {};
+            void (slot.value = 'assigned');
+            void table[slot.value];
+            void !!'ordinary';
+            void ('arithmetic' * 3);
+        "#;
+        let allocator = Allocator::default();
+        let program = parse_js_for_path(&allocator, "effects.js", source).unwrap();
+        let spans = KeyTaintAnalyzer::analyze(&program);
+        let mut actual: Vec<_> = spans
+            .into_iter()
+            .map(|(start, end)| &source[start as usize..end as usize])
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            ["'assigned'", "'comparison'", "'subscript'", "'type'"]
+        );
+    }
+
+    #[test]
+    fn forward_exposure_and_direct_guards_match_indirect_propagation() {
+        let source = r#"
+            function exported(cb) {
+                const inner = function (item) { item.hook('escaped argument'); };
+                cb.invoke(inner);
+                return 'return value';
+            }
+            globalThis.fn = exported;
+            const cfg = { label: 'written', child: { text: 'nested' } };
+            void table[cfg[key]];
+            void table[missing('unknown argument')];
+            const unrelated = 'not exposed';
+        "#;
+        let arena = Allocator::default();
+        let program = parse_js_for_path(&arena, "guards.cjs", source).unwrap();
+        let run = |indirect, omitted| {
+            let mut graph = KeyTaintAnalyzer::new();
+            graph.edge_limit = 0;
+            graph.eval_stmts(&program.body, 0, None, None);
+            graph.omitted_nm_reachable = omitted;
+            graph.omitted_nm_unbounded = omitted;
+            // The same sinks, reached through an extra hop, cannot satisfy
+            // either direct-witness shortcut. Exercise the general path too.
+            if indirect {
+                let sinks = std::mem::take(&mut graph.protected_sinks);
+                for node in sinks.nodes() {
+                    let sink = graph.next_node();
+                    graph.add_edge(node, sink);
+                    graph.add_sink(sink);
+                }
+            }
+            let result = graph.solve();
+            assert_eq!(result.conservative_export_protection, omitted);
+            result.modules[0]
+                .iter()
+                .map(|&(a, b)| &source[a as usize..b as usize])
+                .collect::<Vec<_>>()
+        };
+        for omitted in [false, true] {
+            let full = run(true, omitted);
+            assert_eq!(run(false, omitted), full);
+            for text in [
+                "'written'",
+                "'nested'",
+                "'return value'",
+                "'unknown argument'",
+            ] {
+                assert!(full.contains(&text), "{text} in {full:?}");
+            }
+            assert_eq!(full.contains(&"'escaped argument'"), omitted);
+            assert!(!full.contains(&"'not exposed'"));
+        }
+    }
+
+    #[test]
+    fn ordered_graph_collection_matches_serial_across_batches_and_failed_modules() {
+        use std::borrow::Cow;
+        let mut files: Vec<_> = (0..146)
+            .map(|i| ArchiveJsModule {
+                relative_path: format!("bundle/{i}.js"),
+                source: format!("export const id{i} = 'Label {i}';"),
+                read_only: false,
+            })
+            .collect();
+        files[0].source = "export const name = 'protected';".into();
+        files[63].source.clear();
+        files[64].source = "function broken(".into();
+        files[65].source = format!(
+            "/*{}*/ export const s = 'unrelated';",
+            "x".repeat(cache::MIN_ARCHIVE)
+        );
+        files[66].source = "export { name } from './0.js';".into();
+        files[145].source = "import { name } from './66.js'; void table[name];".into();
+        files[145].read_only = true;
+        let mut scans: Vec<_> = (0..files.len())
+            .map(|i| {
+                let mut scan = ModuleScan::default();
+                scan.syntax = Some(ModuleSyntax {
+                    esm: true,
+                    parse_failed: false,
+                });
+                scan.discard_source = i % 2 == 1;
+                scan
+            })
+            .collect();
+        scans[6].syntax.as_mut().unwrap().parse_failed = true;
+        let run = |modules: &mut Cow<'_, [ArchiveJsModule]>| {
+            KeyTaintAnalyzer::analyze_modules_with_limits(
+                modules,
+                &scans,
+                BTreeMap::new(),
+                &ArchiveAnalysisLimits::default(),
+            )
+        };
+        let reference = run(&mut Cow::Borrowed(&files));
+        let mut owned = Cow::Owned(files.clone());
+        let pipelined = run(&mut owned);
+        assert!(!reference.modules[0].is_empty());
+        assert_eq!(reference.modules, pipelined.modules);
+        assert_eq!(
+            reference.conservative_export_protection,
+            pipelined.conservative_export_protection
+        );
+        for (i, module) in owned.iter().enumerate() {
+            assert_eq!(
+                module.source.is_empty(),
+                scans[i].discard_source || files[i].source.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn scope_filter_only_rejects_definite_misses() {
+        let mut scope = ScopeBindings::default();
+        let names = ["a", "abc", "α", "β", "ab", "A", "arguments", "𠮷"];
+        for (i, name) in names.iter().enumerate() {
+            scope.insert(name, i);
+            for (j, key) in names.iter().enumerate() {
+                assert_eq!(scope.get(key).copied(), (j <= i).then_some(j));
+            }
+            assert_eq!(scope.get("absent"), None);
+        }
+    }
+
+    #[test]
+    fn saturated_private_nodes_match_the_expanded_graph() {
+        let source = r#"
+            function publish(input, ...rest) {
+                input.send('callback');
+                input[key]('computed');
+                rest.map(x => x);
+                return 'public return';
+            }
+            globalThis.exported = publish;
+            const local = {};
+            local.send('unrelated');
+            void table[local.get('direct')];
+            function defaults(p = 'default') { return p; }
+            function mapped(a) { arguments[0] = 'mapped'; return a; }
+            const dynamic = 'selector';
+            local[dynamic]('unused');
+        "#;
+        let allocator = Allocator::default();
+        let program = parse_js_for_path(&allocator, "budget.js", source).unwrap();
+        let run = |build_limit| {
+            let mut graph = KeyTaintAnalyzer::new();
+            graph.edge_limit = build_limit;
+            graph.eval_stmts(&program.body, 0, None, None);
+            graph.omitted_nm_reachable = true;
+            graph.omitted_nm_unbounded = true;
+            graph.edge_limit = 0;
+            let nodes = graph.pts.len();
+            let edges = graph.value_edges.len();
+            let spans = graph.solve();
+            (
+                nodes,
+                edges,
+                spans.modules,
+                spans.conservative_export_protection,
+            )
+        };
+        let (nodes, edges, full, conservative) = run(usize::MAX);
+        let (small, reduced, folded, guard) = run(0);
+        assert!(small < nodes && reduced < edges);
+        assert!(guard && conservative);
+        assert_eq!(folded, full);
+        for limit in 1..edges {
+            let (_, _, mixed, guard) = run(limit);
+            assert_eq!(mixed, full, "saturation at edge {limit}");
+            assert_eq!(guard, conservative);
+        }
+        let literals: Vec<_> = folded[0]
+            .iter()
+            .map(|&(start, end)| &source[start as usize..end as usize])
+            .collect();
+        for lit in ["'callback'", "'computed'", "'direct'", "'selector'"] {
+            assert!(literals.contains(&lit), "{lit:?} in {literals:?}");
+        }
+        assert!(!literals.contains(&"'unrelated'"));
+        assert!(!literals.contains(&"'unused'"));
+    }
+
+    #[test]
+    fn full_edge_budget_keeps_dynamic_writes_but_not_unrelated_array_literals() {
+        // The original numeric indices do not match the named read. Copying
+        // these values into wildcard slots is what protects them.
+        let source = r#"
+            const list = ['copied'];
+            list.values();
+            [].concat(['concatenated']);
+            [['flattened']].flat();
+            function f() {}
+            f.apply(null, ['applied']);
+            const spare = ['ordinary'];
+            const state = {};
+            void table[state.label];
+        "#;
+        assert_eq!(
+            protected_at_edge_limit(source, |_| {}),
+            ["'copied'", "'concatenated'", "'flattened'", "'applied'"]
+        );
+    }
+
+    #[test]
+    fn wildcard_protection_preserves_the_initial_unresolved_call_boundary() {
+        let source = r#"
+            function f() { return 'return'; }
+            const row = { label: 'written', other: unknown() };
+            void table[row[index]];
+            const spare = 'ordinary';
+        "#;
+        assert_eq!(protected_at_edge_limit(source, |_| {}), ["'written'"]);
+        let with_sink = format!("{source} void table[unknown()];");
+        assert_eq!(
+            protected_at_edge_limit(&with_sink, |_| {}),
+            ["'return'", "'written'"]
+        );
+    }
+
+    #[test]
+    fn full_edge_budget_distinguishes_missing_exports_from_missing_call_inputs() {
+        let source = "const alias = missing; alias('argument');";
+        for has_binding in [false, true] {
+            let protected = protected_at_edge_limit(source, |graph| {
+                graph.omitted_nm_reachable = true;
+                graph.omitted_nm_unbounded = true;
+                if has_binding {
+                    let node = graph.lookup_var(0, "missing");
+                    graph.omitted_nm_nodes.push(node);
+                }
+            });
+            assert_eq!(protected.contains(&"'argument'"), has_binding);
+        }
+    }
 
     #[test]
     fn ast_patcher_protects_class_expression_static_subscript_and_quoted_object_method_names() {
@@ -16609,6 +17170,43 @@ console.log(JSON.stringify([a, b]));
         assert_eq!(scan10.changed_count, 2);
         assert_eq!(scan10.ambiguous_count, 0);
         assert_eq!(run_node_inline(&out10), serde_json::json!([true, true]));
+    }
+
+    #[test]
+    fn large_archive_protection_is_language_independent_and_tracks_readonly_changes() {
+        let mut modules = vec![
+            ArchiveJsModule {
+                relative_path: "ui.mjs".into(),
+                source: format!(r#"export const menu = {{ label: "Quit Claude", title: "New Conversation" }}; /*{}*/"#, " ".repeat(1024 * 1024)),
+                read_only: false,
+            },
+            ArchiveJsModule {
+                relative_path: "reader.mjs".into(),
+                source: r#"import {menu} from "./ui.mjs"; const commands = {}; void commands[menu.label];"#.into(),
+                read_only: true,
+            },
+        ];
+        let patch = |modules: &[ArchiveJsModule], value: &str| {
+            let dict = BTreeMap::from([
+                ("Quit Claude".into(), "退出".into()),
+                ("New Conversation".into(), value.into()),
+            ]);
+            patch_js_modules_with_archive_context(
+                modules,
+                &BTreeMap::new(),
+                &dict,
+                &JsPatchOptions::default(),
+            )
+            .remove(0)
+            .1
+        };
+        for value in ["新建对话", "新增對話"] {
+            let text = patch(&modules, value);
+            assert!(text.contains("Quit Claude"));
+            assert!(text.contains(value));
+        }
+        modules[1].source = "export const unused = 0;".into();
+        assert!(patch(&modules, "新建对话").contains("退出"));
     }
 
     #[test]

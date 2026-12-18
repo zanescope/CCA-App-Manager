@@ -3,6 +3,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use serde::Deserialize;
@@ -17,6 +18,10 @@ pub(super) fn is_rollout_path(path: &Path) -> bool {
 }
 
 pub(super) fn files(home: &Path) -> Result<Vec<PathBuf>> {
+    collect_files(home, None)
+}
+
+fn collect_files(home: &Path, deadline: Option<Instant>) -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     let mut dirs = Vec::new();
     for name in ["sessions", "archived_sessions"] {
@@ -27,6 +32,7 @@ pub(super) fn files(home: &Path) -> Result<Vec<PathBuf>> {
     }
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(scoped_path(home, &dir)?)? {
+            super::check_deadline(deadline)?;
             let entry = entry?;
             let path = dir.join(entry.file_name());
             let meta = fs::symlink_metadata(entry.path())?;
@@ -190,13 +196,34 @@ pub(super) fn read_header(path: &Path) -> Result<Option<Header>> {
     Header::parse(&line)
 }
 
-pub(super) fn locations(home: &Path) -> Result<std::collections::BTreeMap<String, PathBuf>> {
-    let mut map = std::collections::BTreeMap::new();
+/// Sibling/fork rollouts can share one session_meta ID. Never choose the first
+/// match. Other threads can still be writing, so only deny writers on the
+/// selected file, when it is re-opened for the compare-and-set.
+pub(super) fn unique_thread_path(home: &Path, id: &str, deadline: Instant) -> Result<PathBuf> {
+    const HEADER_LIMIT: u64 = 2 * 1024 * 1024;
+    let mut selected = None;
+    let mut line = Vec::new();
+    for relative in collect_files(home, Some(deadline))? {
+        super::check_deadline(Some(deadline))?;
+        let path = scoped_path(home, &relative)?;
+        line.clear();
+        let reader = BufReader::new(File::open(&path)?);
+        if reader.take(HEADER_LIMIT + 1).read_until(b'\n', &mut line)? as u64 > HEADER_LIMIT {
+            return Err(HistoryError::Format);
+        }
+        if Header::parse(&line)?.is_some_and(|h| h.id == id) && selected.replace(path).is_some() {
+            return Err(HistoryError::Conflict);
+        }
+    }
+    selected.ok_or(HistoryError::Conflict)
+}
+
+pub(super) fn locations(home: &Path) -> Result<std::collections::BTreeMap<String, Vec<PathBuf>>> {
+    let mut map: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
     for rel in files(home)? {
         if let Some(header) = read_header(&super::scoped_path(home, &rel)?)? {
-            if map.insert(header.id, rel).is_some() {
-                return Err(HistoryError::Conflict);
-            }
+            map.entry(header.id).or_default().push(rel);
         }
     }
     Ok(map)

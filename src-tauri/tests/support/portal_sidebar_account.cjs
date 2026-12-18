@@ -18,7 +18,8 @@ function view() {
   const page = fs.readFileSync(join(codex, 'view.html'), 'utf8');
   assert.doesNotMatch(page, /<small>\s*(?:https?:|cca(?:-portal)?:)/);
   const manager = page.match(/data-manager="([^"]+)"/)[1].replaceAll('&amp;', '&');
-  assert.match(manager, /^cca-portal:\/\/portal\?.*&app=codex&action=account_status$/);
+  assert.equal(manager.split(':')[0], process.platform === 'darwin' ? 'cca' : 'cca-portal');
+  assert.match(manager, /^cca(?:-portal)?:\/\/portal\?.*&app=codex&action=account_status$/);
   assert.match(page, /<button type="button" id="account-open">在本机查看余额与密钥状态<\/button>/);
   assert.doesNotMatch(page, /data-url="[^"]*action=account_status/);
   const calls = [], elements = new Map(), events = {}, intervals = new Map();
@@ -250,7 +251,7 @@ async function stdio() {
     for (const field of ['structuredContent', 'ttlMs', 'cacheScope']) assert.ok(!(field in result));
     const value = result._meta[key];
     const session = result._meta['cca/portalSession'];
-    assert.equal(result._meta['cca/statusPageViaTool'], !unix);
+    assert.equal(result._meta['cca/statusPageViaTool'], process.platform !== 'linux');
     if (value === null) {
       assert.equal(session, null);
     } else {
@@ -266,7 +267,7 @@ async function stdio() {
       ['open_codex_official_preview', 'cca/officialPreview', 'preview\n'],
       ['open_codex_saved_provider_preview', 'cca/savedProviderPreview', 'saved-preview\n'],
     ];
-    if (!unix) routes.unshift(['open_codex_status_page', 'cca/statusPage', 'dispatched\n']);
+    if (process.platform !== 'linux') routes.unshift(['open_codex_status_page', 'cca/statusPage', 'dispatched\n']);
     assert.deepEqual(listing.map(tool => tool.name), [
       'open_portal', 'read_account_status', ...routes.map(([name]) => name),
     ]);

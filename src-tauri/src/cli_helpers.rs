@@ -41,6 +41,7 @@ const ROUTE_DISPATCH_COOLDOWN: Duration = Duration::from_secs(1);
 pub enum CliHelperCommand {
     None,
     ClaudeStatusLine,
+    PortalBalance(crate::portal::PortalClient),
     CodexMcpStdio(PathBuf),
     Invalid(&'static str),
 }
@@ -54,6 +55,20 @@ pub fn parse_cli_helper_command(args: impl IntoIterator<Item = OsString>) -> Cli
         return CliHelperCommand::None;
     };
     let first_str = first.to_string_lossy();
+    use crate::portal::PortalClient;
+    let balance_client = match first_str.as_ref() {
+        "--cca-claude-portal-balance" => Some(PortalClient::Claude),
+        "--cca-codex-portal-balance" => Some(PortalClient::Codex),
+        "--cca-antigravity-portal-balance" => Some(PortalClient::Antigravity),
+        _ => None,
+    };
+    if let Some(client) = balance_client {
+        return if iter.next().is_none() {
+            CliHelperCommand::PortalBalance(client)
+        } else {
+            CliHelperCommand::Invalid("unexpected balance arguments")
+        };
+    }
     if first_str == CCA_STATUSLINE_MARKER {
         if iter.next().is_some() {
             return CliHelperCommand::Invalid("unexpected arguments for --cca-claude-statusline");
@@ -81,6 +96,31 @@ pub fn maybe_run_cli_helper(args: impl IntoIterator<Item = OsString>) -> Option<
         CliHelperCommand::Invalid(msg) => {
             let _ = writeln!(io::stderr(), "CCA CLI helper error: {msg}");
             Some(2)
+        }
+        CliHelperCommand::PortalBalance(client) => {
+            // No renderer-controlled URL, key, profile or config path.
+            let snapshot = (|| -> Option<serde_json::Value> {
+                let connections = crate::connections::ConnectionIpcState::production();
+                connections.account.policy.balance.as_ref()?;
+                let state = crate::AppState::production().ok()?;
+                let privacy = PrivacyMode::new(state.coordinator.shared_state.base_dir());
+                let (identity, amount) =
+                    tauri::async_runtime::block_on(crate::commands::profile_balance_snapshot(
+                        client,
+                        None,
+                        &privacy,
+                        &state,
+                        &connections,
+                    ))
+                    .ok()
+                    .flatten()?;
+                Some(json!({"identity":identity, "amountCny":amount}))
+            })();
+            Some(if writeln!(io::stdout(), "{}", json!(snapshot)).is_ok() {
+                0
+            } else {
+                1
+            })
         }
         CliHelperCommand::ClaudeStatusLine => {
             let mut stdin_buf = String::new();
@@ -249,19 +289,25 @@ fn is_valid_portal_ident(s: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Strictly validate fixed `cca-portal://portal?...` route URIs from `catalog.json`,
+/// Strictly validate fixed portal routes from `catalog.json`,
 /// matching `sidebar/navigation.cjs::fixedUri` so untrusted widgets or forged catalogs
 /// can never inject arbitrary destinations or community-build routes.
 fn validate_fixed_codex_portal_uri(
     catalog: &CodexMcpCatalog,
     raw_uri: Option<&str>,
     expected_action: &str,
+    macos: bool,
 ) -> Option<String> {
     if catalog.client != "codex" {
         return None;
     }
     let uri = raw_uri?;
-    let query = uri.strip_prefix("cca-portal://portal?")?;
+    // Older packages always used the component scheme. Validate the original
+    // query before routing these through the registered macOS manager instead.
+    let prefix = crate::portal::host_portal_prefix(macos);
+    let query = uri
+        .strip_prefix(prefix)
+        .or_else(|| uri.strip_prefix(crate::portal::COMPONENT_PREFIX))?;
     let mut parts = query.split('&');
     let flavor = parts.next()?.strip_prefix("flavor=")?;
     let portal = parts.next()?.strip_prefix("portal=")?;
@@ -284,7 +330,7 @@ fn validate_fixed_codex_portal_uri(
     if catalog.bridge_id.as_deref() == Some(expected_bridge_id.as_str())
         && catalog.name == expected_name
     {
-        Some(uri.to_string())
+        Some(format!("{prefix}{query}"))
     } else {
         None
     }
@@ -370,11 +416,13 @@ impl CodexMcpStdioSession {
         dispatcher: UriDispatcher,
     ) -> Self {
         let mut routes = Vec::new();
-        if cfg!(windows) {
+        let macos = cfg!(target_os = "macos");
+        if cfg!(windows) || macos {
             if let Some(uri) = validate_fixed_codex_portal_uri(
                 &catalog,
                 catalog.account_status_url.as_deref(),
                 "account_status",
+                macos,
             ) {
                 routes.push(NativePortalRoute {
                     name: "open_codex_status_page",
@@ -390,6 +438,7 @@ impl CodexMcpStdioSession {
             &catalog,
             catalog.official_preview_url.as_deref(),
             "switch_official",
+            macos,
         ) {
             routes.push(NativePortalRoute {
                 name: "open_codex_official_preview",
@@ -404,6 +453,7 @@ impl CodexMcpStdioSession {
             &catalog,
             catalog.saved_provider_preview_url.as_deref(),
             "switch_saved_provider",
+            macos,
         ) {
             routes.push(NativePortalRoute {
                 name: "open_codex_saved_provider_preview",
@@ -1106,7 +1156,57 @@ mod tests {
     }
 
     #[test]
+    fn macos_mcp_opens_only_bound_manager_routes_including_old_component_catalogues() {
+        let catalog = sample_catalog();
+        for (raw, action) in [
+            (catalog.official_preview_url.as_deref(), "switch_official"),
+            (
+                catalog.saved_provider_preview_url.as_deref(),
+                "switch_saved_provider",
+            ),
+            (catalog.account_status_url.as_deref(), "account_status"),
+        ] {
+            let raw = raw.unwrap();
+            let manager = raw.replacen("cca-portal:", "cca:", 1);
+            let validate = |uri: &str, macos| {
+                validate_fixed_codex_portal_uri(&catalog, Some(uri), action, macos)
+            };
+            assert_eq!(validate(raw, false).as_deref(), Some(raw));
+            assert!(validate(&manager, false).is_none());
+            for link in [raw, manager.as_str()] {
+                assert_eq!(validate(link, true).as_deref(), Some(manager.as_str()));
+                for bad in [
+                    link.replace("partner-demo", "other"),
+                    link.replace("app=codex", "app=claude"),
+                    link.replace(action, "confirm"),
+                    link.replace("://portal?", "://switch-mode?"),
+                    format!("{link}&confirmation=forbidden"),
+                    format!("{link}#fragment"),
+                ] {
+                    assert!(validate(&bad, true).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parses_cli_helper_flags_and_rejects_malformed_invocations() {
+        use crate::portal::PortalClient;
+        for (name, client) in [
+            ("claude", PortalClient::Claude),
+            ("codex", PortalClient::Codex),
+            ("antigravity", PortalClient::Antigravity),
+        ] {
+            let balance = OsString::from(format!("--cca-{name}-portal-balance"));
+            assert_eq!(
+                parse_cli_helper_command([balance.clone()]),
+                CliHelperCommand::PortalBalance(client)
+            );
+            assert!(matches!(
+                parse_cli_helper_command([balance, OsString::from("https://other.invalid")]),
+                CliHelperCommand::Invalid(_)
+            ));
+        }
         assert_eq!(
             parse_cli_helper_command(Vec::<OsString>::new()),
             CliHelperCommand::None

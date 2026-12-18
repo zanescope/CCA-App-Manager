@@ -7,6 +7,11 @@ import { WorkbenchHeader } from "../../src/app/WorkbenchHeader";
 import { OperationProgressBar } from "../../src/app/OperationProgressBar";
 import { LocalizationPage, PackUpdaterCard } from "../../src/features/localization/LocalizationPage";
 import { DEFAULT_REPO_I18N_PACKS_MANIFEST_URL } from "../../src/features/lifecycle/catalogSources";
+import {
+  isBackupPending,
+  formatClientInstallKind,
+  formatClientInstallKindTooltip,
+} from "../../src/features/localization/clientMetadata";
 import { SidebarAppManagementPage } from "../../src/features/localization/SidebarAppManagementPage";
 import { DeepCleanSection } from "../../src/features/lifecycle/DeepCleanSection";
 import {
@@ -23,6 +28,15 @@ vi.mock("../../src/shared/ipc");
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let root;
 let container;
+
+test("completed clients stop showing pending while another backup is checked", () => {
+  const scan = { codex: { detected: true }, claude: { detected: true }, backupCheckPending: true };
+  expect(isBackupPending("codex", scan)).toBe(true);
+  const partial = { ...scan, pendingBackups: ["claude"] };
+  expect(isBackupPending("codex", partial)).toBe(false);
+  expect(isBackupPending("claude", partial)).toBe(true);
+  expect(isBackupPending("claude", { ...partial, backupCheckPending: false })).toBe(false);
+});
 beforeEach(() => {
   vi.resetAllMocks();
   container = document.createElement("div");
@@ -64,11 +78,11 @@ test("header reads the neutral default and the supplied distribution identity", 
   expect(container.querySelector("h1").textContent).toContain("Fixture Workbench");
 });
 
-function SidebarSetupFixture({ kind = "portable", privacyMode = true, onStatus, refreshAll }) {
+function SidebarSetupFixture({ kind = "portable", portalInstalled = false, privacyMode = true, onStatus, refreshAll }) {
   const scan = {
     os: "windows",
     codex: { detected: true, installKind: kind, installRoot: "D:/private-user/portable",
-      asarPath: "D:/private-user/portable/resources/app.asar", notes: [] },
+      asarPath: "D:/private-user/portable/resources/app.asar", portalInstalled, notes: [] },
     claude: { detected: false, notes: [] },
     antigravity: { detected: false, notes: [] },
   };
@@ -76,26 +90,41 @@ function SidebarSetupFixture({ kind = "portable", privacyMode = true, onStatus, 
   return <LocalizationPage scan={scan} privacyMode={privacyMode} actions={actions} handleCodexPortableClone={vi.fn()} />;
 }
 
-test("the Codex account setup only appears in opted-in editions on Windows portable copies", async () => {
+test("the Codex config plugin option only activates in opted-in editions on Windows portable copies", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  const optedIn = { flavorId: "fixture", clientPortal: { codexInProcessSidebar: true } };
-  for (const [flavor, kind, visible] of [
-    [{ ...optedIn, flavorId: "community" }, "portable", false],
-    [{ ...optedIn, clientPortal: { codexInProcessSidebar: false } }, "portable", false],
-    [optedIn, "msix-store", false],
-    [optedIn, "portable", true],
+  const optedIn = { flavorId: "fixture", clientPortal: {
+    codexInProcessSidebar: true, clients: { codex: true }, presentations: { codex: "sidebar" },
+  } };
+  for (const [flavor, kind, shown, enabled] of [
+    [{ ...optedIn, flavorId: "community" }, "portable", false, false],
+    [{ ...optedIn, clientPortal: { codexInProcessSidebar: false } }, "portable", false, false],
+    [{ ...optedIn, clientPortal: { ...optedIn.clientPortal, clients: { codex: false } } }, "portable", false, false],
+    [{ ...optedIn, clientPortal: { ...optedIn.clientPortal, presentations: { codex: null } } }, "portable", false, false],
+    [optedIn, "msix-store", true, false],
+    [optedIn, "portable", true, true],
   ]) {
     ipc.getBuildFlavor.mockResolvedValue(flavor);
     await act(async () => root.render(<FlavorProvider key={JSON.stringify([flavor, kind])}>
       <BusyProvider><SidebarSetupFixture kind={kind} /></BusyProvider>
     </FlavorProvider>));
-    expect(container.textContent.includes("预览安装账户侧栏")).toBe(visible);
+    expect(container.querySelector("#connection-install-plugin")).toBeNull();
+    const badge = container.querySelector(".connection-plugin-badge");
+    expect(Boolean(badge)).toBe(shown);
+    if (shown) {
+      expect(badge.textContent).toBe("配置插件未安装");
+      const trigger = container.querySelector('[aria-label="更多配置操作"][aria-haspopup="menu"]');
+      if (!trigger.disabled) await act(async () => trigger.click());
+      const install = [...container.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === "插件安装");
+      expect(Boolean(install && !install.disabled)).toBe(enabled);
+    }
   }
 });
 
-test("Codex account setup previews, masks the target and applies only the latest approved action", async () => {
+test("Codex config plugin installs and removes via preview + apply confirmation tokens", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "fixture", clientPortal: { codexInProcessSidebar: true } });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "fixture", clientPortal: {
+    codexInProcessSidebar: true, clients: { codex: true }, presentations: { codex: "sidebar" },
+  } });
   const refreshAll = vi.fn(async () => {});
   const onStatus = vi.fn();
   const asarPath = "D:/private-user/portable/resources/app.asar";
@@ -115,19 +144,29 @@ test("Codex account setup previews, masks the target and applies only the latest
     expect(button).toBeDefined();
     await act(async () => button.click());
   };
-  await click("预览安装账户侧栏");
-  expect(container.textContent).toContain("26.1120.6357.0");
-  expect(container.querySelector('[aria-label="Codex 原侧栏账户入口"]').textContent).not.toContain("private-user");
+  await act(async () => container.querySelector('[aria-label="更多配置操作"][aria-haspopup="menu"]').click());
+  await click("插件安装");
   expect(ipc.invokeCommand).toHaveBeenNthCalledWith(1, "preview_codex_account_sidebar", { asarPath, action: "install" });
-  await click("取消");
-  expect(ipc.invokeCommand).toHaveBeenCalledTimes(1);
-  await click("预览移除账户侧栏");
-  await click("确认移除");
+  expect(ipc.invokeCommand).toHaveBeenNthCalledWith(2, "apply_codex_account_sidebar", {
+    asarPath, action: "install", confirmation: "fixture-install",
+  });
+  expect(refreshAll).toHaveBeenCalledWith(true);
+  expect(onStatus).toHaveBeenLastCalledWith("已安装 Codex 配置插件。");
+
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <SidebarSetupFixture portalInstalled onStatus={onStatus} refreshAll={refreshAll} />
+  </BusyProvider></FlavorProvider>));
+  expect(container.textContent).toContain("已安装");
+  await act(async () => container.querySelector('[aria-label="更多配置操作"][aria-haspopup="menu"]').click());
+  await click("插件更新");
+  expect(onStatus).toHaveBeenLastCalledWith("已更新 Codex 配置插件。");
+  expect(ipc.invokeCommand).toHaveBeenLastCalledWith("apply_codex_account_sidebar", { asarPath, action: "install", confirmation: "fixture-install" });
+  await act(async () => container.querySelector('[aria-label="更多配置操作"][aria-haspopup="menu"]').click());
+  await click("插件卸载");
   expect(ipc.invokeCommand).toHaveBeenLastCalledWith("apply_codex_account_sidebar", {
     asarPath, action: "remove", confirmation: "fixture-remove",
   });
-  expect(refreshAll).toHaveBeenCalledWith(true);
-  expect(onStatus).toHaveBeenLastCalledWith("已移除账户入口并还原 Codex 原版文件。");
+  expect(onStatus).toHaveBeenLastCalledWith("已移除 Codex 配置插件。");
 });
 
 test("a remounted workbench attaches to progress, rejects stale snapshots, and honors the commit boundary", async () => {
@@ -222,6 +261,45 @@ test("OperationProgressBar renders multiple concurrent operations and cancels th
   expect(updatedCards[1].querySelector("button").disabled).toBe(false);
 });
 
+test("queued operations can be cancelled individually and start in place when the previous operation ends", async () => {
+  let changed;
+  ipc.listenOperationProgress.mockImplementation(async (handler) => { changed = handler; return vi.fn(); });
+  const plugin = {
+    operationId: "plugin", operationKind: "claude-claude-portal-install", phase: "applying",
+    cancellable: true, completedBytes: null, totalBytes: null, revision: 1,
+  };
+  const localize = { ...plugin, operationId: "localize", operationKind: "claude-localize", phase: "queued" };
+  const backup = { ...localize, operationId: "backup", operationKind: "claude-backup" };
+  const snapshot = (...operations) => ({
+    busy: true, phase: operations[0].phase, activeCount: operations.length, operations,
+  });
+  ipc.getOperationSnapshot.mockResolvedValue(snapshot(plugin, localize, backup));
+  await act(async () => root.render(<BusyProvider><OperationProgressBar /></BusyProvider>));
+
+  const queued = [...container.querySelectorAll(".op-progress-toast")].filter((card) => card.textContent.includes("排队中"));
+  expect(queued).toHaveLength(2);
+  expect(queued[0].textContent).toContain("汉化 Claude · 排队中");
+  expect(queued[0].textContent).toContain("自动执行");
+  expect(queued[0].querySelector("progress")).toBeNull();
+  expect(queued[1].querySelector("button").textContent).toBe("取消排队");
+
+  ipc.cancelOperation.mockResolvedValue("accepted");
+  ipc.getOperationSnapshot.mockResolvedValue(snapshot(plugin, localize));
+  await act(async () => queued[1].querySelector("button").click());
+  expect(ipc.cancelOperation).toHaveBeenCalledTimes(1);
+  expect(ipc.cancelOperation).toHaveBeenCalledWith("backup");
+  expect(container.textContent).not.toContain("备份 Claude");
+  expect(queued[0].querySelector("button").disabled).toBe(false);
+
+  ipc.getOperationSnapshot.mockResolvedValue(snapshot({ ...localize, phase: "preparing", revision: 2 }));
+  await act(async () => changed());
+  expect(container.querySelector(".op-progress-toast")).toBe(queued[0]);
+  expect(queued[0].textContent).toContain("汉化 Claude · 准备中");
+  expect(queued[0].textContent).not.toContain("自动执行");
+  expect(queued[0].querySelector("progress")).not.toBeNull();
+  expect(queued[0].querySelector("button").textContent).toBe("取消此操作");
+});
+
 test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-process portals follow safety rules", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
   const onStatus = vi.fn();
@@ -274,8 +352,8 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
     <FlavorProvider key="comm-store"><BusyProvider><Harness claudeKind="msix-store" /></BusyProvider></FlavorProvider>,
   ));
   expect(container.textContent).toContain("启用原生状态栏");
-  expect(container.textContent).not.toContain("安装进程内托盘与底栏");
-  expect(container.textContent).not.toContain("安装进程内底栏与网关");
+  expect(container.querySelector(".connection-plugin-badge")).toBeNull();
+  expect(container.textContent).not.toContain("安装配置插件");
 
   // Direct one-click localize on Windows Store (MSIX) Claude clones into writable portable copy & localizes in one step
   ipc.prepareClaudePortableCopy.mockResolvedValue({
@@ -301,7 +379,7 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   expect(directLocalizeBtn).toBeDefined();
   await act(async () => directLocalizeBtn.click());
   expect(ipc.prepareClaudePortableCopy).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable");
-  expect(ipc.localizeClaude).toHaveBeenCalledWith("C:/Users/secret-user/.claude/portable-app/app/resources/ion-dist.asar");
+  expect(ipc.localizeClaude).toHaveBeenCalledWith("C:/Users/secret-user/.claude/portable-app/app/resources/ion-dist.asar", { locale: "zh-CN" });
   expect(refreshAll).toHaveBeenCalledWith(true);
 
   // Manual portable copy creation & path inspection live in ClientPathInspector (高级工具)
@@ -393,7 +471,7 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   expect(codexDirectBtn).toBeDefined();
   await act(async () => codexDirectBtn.click());
   expect(ipc.prepareCodexPortableCopy).toHaveBeenCalledWith("C:/Program Files/WindowsApps/OpenAI.Codex");
-  expect(ipc.localizeCodex).toHaveBeenCalledWith("C:/Users/demo/.codex/zh-cn-patched/app/resources/app.asar");
+  expect(ipc.localizeCodex).toHaveBeenCalledWith("C:/Users/demo/.codex/zh-cn-patched/app/resources/app.asar", { locale: "zh-CN" });
   expect(codexRefresh).toHaveBeenCalledWith(true);
 
   // Re-render Claude harness before continuing section 2/3 below
@@ -406,7 +484,7 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   await act(async () => slBtn.click());
   expect(ipc.applyClaudeCodeStatusline).toHaveBeenCalledTimes(1);
 
-  // 2. macOS custom build: MUST hide Windows-only ASAR in-process portals!
+  // 2. macOS custom build: MUST hide Windows-only ASAR in-process config plugins!
   ipc.getBuildFlavor.mockResolvedValue({
     flavorId: "locked-fixture",
     clientPortal: { clients: { codex: true, claude: true, antigravity: true } },
@@ -414,44 +492,61 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   await act(async () => root.render(
     <FlavorProvider key="mac-custom"><BusyProvider><Harness os="macos" claudeKind="macos-app" /></BusyProvider></FlavorProvider>,
   ));
-  expect(container.textContent).not.toContain("安装进程内托盘与底栏");
-  expect(container.textContent).not.toContain("安装进程内底栏与网关");
+  expect(container.querySelector(".connection-plugin-badge")).toBeNull();
 
-  // 3. Windows custom build on portable Claude & Antigravity: requires 2-step confirmation & masks paths
+  // 3. Windows custom build on portable Claude & Antigravity: unified 安装配置插件 inside Step 3
   await act(async () => root.render(
     <FlavorProvider key="win-custom"><BusyProvider><Harness os="windows" claudeKind="portable" /></BusyProvider></FlavorProvider>,
   ));
-  // Scheme B auto-focuses the first detected client (Claude)
-  expect(container.textContent).toContain("安装进程内托盘与底栏");
+  // Auto-focuses the first detected client (Claude) and shows default-checked 安装配置插件 + 插件安装
+  expect(container.querySelector(".connection-plugin-badge")?.textContent).toBe("配置插件未安装");
 
   ipc.applyClaudeInProcessPortal.mockResolvedValue({
     txId: "tx-cl-1", alreadyUpToDate: false, mainProcessChunk: ".vite/build/index.chunk-X.js", touchedEntries: ["a", "b"],
   });
-  const clInit = [...container.querySelectorAll("button")].find((b) => b.textContent === "安装进程内托盘与底栏");
-  await act(async () => clInit.click());
-  const clGroup = container.querySelector('[aria-label="Claude 桌面端进程内入口"]');
-  expect(clGroup.textContent).toContain("安装路径已隐藏");
-  expect(clGroup.textContent).not.toContain("secret-user");
-  const clConfirm = [...clGroup.querySelectorAll("button")].find((b) => b.textContent === "确认安装");
-  await act(async () => clConfirm.click());
+  await act(async () => container.querySelector('[aria-label="更多配置操作"][aria-haspopup="menu"]').click());
+  const clInstall = [...container.querySelectorAll("button")].find((b) => b.textContent === "插件安装");
+  expect(clInstall).toBeTruthy();
+  await act(async () => clInstall.click());
   expect(ipc.applyClaudeInProcessPortal).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable/resources/app.asar", true);
 
-  // Switch single-client focus to Antigravity in Scheme B
+  // Switch single-client focus to Antigravity
   const agSwitch = container.querySelector('[data-client-switch="antigravity"]');
   expect(agSwitch).toBeTruthy();
   await act(async () => agSwitch.click());
-  expect(container.textContent).toContain("安装进程内底栏与网关");
+  expect(container.querySelector(".connection-plugin-badge")?.textContent).toBe("配置插件未安装");
 
   ipc.applyAntigravityInProcessPortal.mockResolvedValue({
     txId: "tx-ag-1", alreadyUpToDate: false, touchedEntries: ["a", "b", "c", "d"], routeStatePath: "state/ag.json",
   });
-  const agInit = [...container.querySelectorAll("button")].find((b) => b.textContent === "安装进程内底栏与网关");
-  await act(async () => agInit.click());
-  const agGroup = container.querySelector('[aria-label="Antigravity 进程内底栏与原生网关"]');
-  expect(agGroup.textContent).not.toContain("secret-user");
-  const agConfirm = [...agGroup.querySelectorAll("button")].find((b) => b.textContent === "确认安装");
-  await act(async () => agConfirm.click());
+  await act(async () => container.querySelector('[aria-label="更多配置操作"][aria-haspopup="menu"]').click());
+  const agInstall = [...container.querySelectorAll("button")].find((b) => b.textContent === "插件安装");
+  expect(agInstall).toBeTruthy();
+  await act(async () => agInstall.click());
   expect(ipc.applyAntigravityInProcessPortal).toHaveBeenCalledWith("C:/Users/secret-user/Antigravity/resources/app.asar", true);
+});
+
+test("macOS Portal describes manager previews without Windows injection prompts", async () => {
+  const portal = {
+    displayName: "Fixture Portal", portalId: "fixture", clients: { codex: true },
+    presentations: { codex: "sidebar" }, codexInProcessSidebar: true,
+    actions: [{ id: "switch_official", kind: "manager_deep_link", label: "切回官方" }],
+    requestedHostPlacements: ["codexNativeMenu"], allowedPortalHosts: [],
+  };
+  await act(async () => root.render(
+    <BusyProvider>
+      <ClientPortalPage
+        portal={portal} available={["codex"]} privacyMode={false}
+        scan={{ os: "macos", codex: { detected: true, appVersion: "26.1" } }}
+        canInstallAntigravityApp={false} canInstallCodexNativeMcp={true}
+        canConfigureCodexSidebar={false} onConfigureCodexSidebar={vi.fn()} onSwitchQueued={vi.fn()}
+      />
+    </BusyProvider>,
+  ));
+  expect(container.textContent).toContain("管理器主窗口");
+  expect(container.textContent).toContain("可导出 macOS 服务");
+  expect(container.textContent).not.toContain("未装配置插件");
+  expect(container.textContent).not.toContain("Windows 便携副本");
 });
 
 test("ClientPortalPage offers zero-Node native MCP local deployment for Codex sidebar and respects privacy mode", async () => {
@@ -505,7 +600,49 @@ function PackUpdaterFixture({ privacyMode = true, onStatus, refreshAll }) {
   return <PackUpdaterCard privacyMode={privacyMode} actions={actions} />;
 }
 
-test("PackUpdaterCard keeps remote i18n pack updates strictly user-initiated and supports sync + clear", async () => {
+test("PackUpdaterCard groups regions only within the same app, version and source", async () => {
+  const base = { app: "codex", locale: "zh-CN", packVersion: "1.0", sourceKind: "builtin", entryCount: 12 };
+  const activePacks = [
+    base,
+    { ...base, app: "claude" },
+    { ...base, locale: "zh-TW", entryCount: 15 },
+    { ...base, app: "claude", locale: "zh-TW", sourceKind: "verified-override" },
+    { ...base, locale: "zh-HK", packVersion: "2.0" },
+    { ...base, app: "claude", locale: "zh-HK", sourceKind: "verified-override" },
+  ];
+  await act(async () => root.render(
+    <BusyProvider>
+      <PackUpdaterCard privacyMode={false} actions={{ activePacks }} defaultExpanded />
+    </BusyProvider>,
+  ));
+  expect(container.textContent).toContain("1 个应用已启用远程词库");
+  const tiles = [...container.querySelectorAll(".pack-status-tile")];
+  expect(tiles.map(tile => tile.querySelector("strong").textContent)).toEqual(["Codex", "Claude", "Claude", "Codex"]);
+  expect(tiles.map(tile => tile.querySelector(".inline-tip").textContent)).toEqual([
+    "v1.0 · 简中 12 条、台繁 15 条",
+    "v1.0 · 简中 12 条",
+    "v1.0 · 台繁、港繁各 12 条",
+    "v2.0 · 港繁 12 条",
+  ]);
+  expect(tiles[1].textContent).toContain("内置词库");
+  expect(tiles[2].textContent).toContain("远程已校验覆盖");
+});
+
+test("PackUpdaterCard distinguishes the signed channel from removable manual overrides", async () => {
+  const activePacks = [
+    { app: "claude", locale: "zh-CN", packVersion: "2", sourceKind: "signed-channel", entryCount: 73 },
+  ];
+  await act(async () => root.render(
+    <BusyProvider>
+      <PackUpdaterCard privacyMode={false} actions={{ activePacks }} defaultExpanded />
+    </BusyProvider>,
+  ));
+  expect(container.textContent).toContain("签名渠道词库");
+  expect(container.textContent).not.toContain("内置词库");
+  expect([...container.querySelectorAll("button")].find(b => b.textContent === "清除手动覆盖").disabled).toBe(true);
+});
+
+test("PackUpdaterCard keeps manual i18n overrides user-initiated and supports sync + clear", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
   const builtinSummaries = [
@@ -582,7 +719,8 @@ test("PackUpdaterCard keeps remote i18n pack updates strictly user-initiated and
   expect(ipc.syncRemoteI18nPacks).toHaveBeenCalledWith("https://packs.example.com/manifest.json", "e".repeat(64));
   expect(container.textContent).toContain("远程已校验覆盖");
 
-  const clearBtn = [...packSection.querySelectorAll("button")].find((b) => b.textContent === "恢复内置离线词库");
+  const clearBtn = [...packSection.querySelectorAll("button")].find((b) => b.textContent === "清除手动覆盖");
+  expect(clearBtn.title).toContain("签名渠道词库");
   await act(async () => clearBtn.click());
   expect(ipc.clearOverrideI18nPacks).toHaveBeenCalledTimes(1);
   expect(container.textContent).not.toContain("远程已校验覆盖");
@@ -634,18 +772,18 @@ test("App renders floating monochrome dock without sidebar in default light mode
     expect(container.querySelectorAll(".hint-callout")).toHaveLength(0);
     expect(container.querySelectorAll(".note-box")).toHaveLength(0);
 
-    // 3-step homepage with top recessed Claude / Codex / Antigravity well + localized Claude 桌面端 label
+    // 3-step homepage with top recessed Claude / Codex / Antigravity well + Claude Desktop label
     expect(container.querySelector(".client-well")).toBeTruthy();
     expect(container.querySelector('[aria-label="第 1 步：安装客户端"]')).toBeTruthy();
     expect(container.querySelector('[aria-label="第 2 步：汉化增强"]')).toBeTruthy();
     expect(container.querySelector('[aria-label="第 3 步：配置接口"]')).toBeTruthy();
-    expect(container.textContent).toContain("Claude 桌面端");
-    expect(container.textContent).not.toContain("Claude Desktop");
+    expect(container.textContent).toContain("Claude Desktop");
+    expect(container.textContent).not.toContain("Claude 桌面端");
     expect(container.textContent).not.toContain("品牌标题策略");
 
     // Claude Desktop is placed first and selected by default before Claude Code, with companion sync enabled
     const claudeSubTabs = [...container.querySelectorAll('[aria-label="选择 Claude 客户端"] [role="tab"]')];
-    expect(claudeSubTabs.map((t) => t.textContent?.trim())).toEqual(["Claude 桌面端", "Claude Code"]);
+    expect(claudeSubTabs.map((t) => t.textContent?.trim())).toEqual(["Claude Desktop", "Claude Code"]);
     expect(claudeSubTabs[0].getAttribute("aria-selected")).toBe("true");
     expect(container.querySelector("#connection-sync-companion")?.checked).toBe(true);
 
@@ -653,7 +791,8 @@ test("App renders floating monochrome dock without sidebar in default light mode
     expect(container.querySelector("#connection-mode")).toBeNull();
     expect(container.querySelector("#connection-url")).toBeTruthy();
     expect(container.querySelector("#connection-api-key")).toBeTruthy();
-    expect([...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "切回官方默认")).toBeUndefined();
+    expect([...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "无损还原")).toBeUndefined();
+    expect([...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "应用配置")?.disabled).toBe(true);
 
     // Switching to Antigravity shows native ~/.gemini/config/config.json gateway form with protocol selector
     const agTab = container.querySelector('[data-client-switch="antigravity"]');
@@ -671,7 +810,7 @@ test("App renders floating monochrome dock without sidebar in default light mode
     expect(container.textContent).toContain("仅清缓存");
     expect(container.textContent).toContain("彻底卸载");
 
-    // Advanced tools houses verify / catalog / packs+paths / audit+privacy with zero native <select>
+    // Advanced tools houses verify / catalog / packs+paths / compatibility / audit+privacy.
     const advNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("高级工具"));
     expect(advNav).toBeTruthy();
     await act(async () => advNav.click());
@@ -686,6 +825,12 @@ test("App renders floating monochrome dock without sidebar in default light mode
     await act(async () => packsSeg.click());
     expect(container.textContent).toContain("中文词库更新");
     expect(container.textContent).toContain("安装路径与 ASAR 详情");
+
+    const compatibilitySeg = packsSeg.nextElementSibling;
+    expect(compatibilitySeg.textContent).toBe("版本兼容性");
+    expect(compatibilitySeg.nextElementSibling).toBe(auditSeg);
+    await act(async () => compatibilitySeg.click());
+    expect(container.querySelectorAll('[aria-label="客户端兼容性"] li')).toHaveLength(3);
 
     // Floating dock utility bar: GitHub repo + Dark/Light theme toggle
     const utilityBar = container.querySelector(".floating-utility-bar");
@@ -754,9 +899,19 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
     flavorId: "fixture",
     allowCustomEndpoints: true,
     presets: [],
+    branding: {
+      appName: "Fixture Workbench",
+      subtitle: "",
+      badgeText: "",
+      footerText: "Fixture Footer",
+      themeAccent: null,
+      logoDataUrl: null,
+      supportLinks: [],
+    },
     clientPortal: {
       displayName: "快捷入口",
       codexInProcessSidebar: true,
+      presentations: { codex: "sidebar" },
       statusEnabled: false,
       clients: { codex: true, claude: false, antigravity: false },
       actions: [{ id: "switch_official", label: "切回官方", kind: "manager_deep_link" }],
@@ -786,9 +941,12 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
     const startNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("开始使用"));
     expect(startNav.getAttribute("aria-current")).toBe("page");
 
-    // Navigate to Portal -> click "前往设置 Codex 原侧栏" (triggers focusCodex)
-    const portalNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("快捷入口"));
-    await act(async () => portalNav.click());
+    // Navigate to 高级工具 -> Portal subtab -> click "前往设置 Codex 原侧栏" (triggers focusCodex)
+    const advOpen = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("高级工具"));
+    await act(async () => advOpen.click());
+    const portalSubTab = [...container.querySelectorAll('[aria-label="高级工具分类"] button')].find((b) => b.textContent.includes("快捷入口"));
+    expect(portalSubTab).toBeTruthy();
+    await act(async () => portalSubTab.click());
     const goSetup = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("前往设置 Codex 原侧栏"));
     expect(goSetup).toBeTruthy();
     await act(async () => goSetup.click());
@@ -813,6 +971,8 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
     // Open 高级工具 -> 模型核验: verify bound labels to custom combobox Select & verifier state persistence across tab switch
     const advNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("高级工具"));
     await act(async () => advNav.click());
+    const verifySubTab = [...container.querySelectorAll('[aria-label="高级工具分类"] button')].find((b) => b.textContent.includes("模型核验"));
+    if (verifySubTab) await act(async () => verifySubTab.click());
     expect(advNav.getAttribute("aria-current")).toBe("page");
 
     const protocolLabel = [...container.querySelectorAll("label")].find((l) => l.textContent.trim() === "协议类型");
@@ -902,6 +1062,7 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
+    codexMsixPackageVersion: "26.1201.4107.0",
     codex: {
       detected: true,
       installKind: "msix-store",
@@ -963,6 +1124,16 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
   ipc.getPendingConnectionImport.mockResolvedValue(null);
   ipc.listenQuitBlocked.mockResolvedValue(() => {});
   ipc.openRepositoryUrl.mockResolvedValue();
+  ipc.getActivePackSummaries.mockResolvedValue([
+    {
+      app: "codex",
+      locale: "zh-CN",
+      packVersion: "0.4.0-builtin",
+      entryCount: 420,
+      sourceKind: "builtin",
+      sha256: "a".repeat(64),
+    },
+  ]);
 
   try {
     await act(async () => root.render(<BusyProvider><App /></BusyProvider>));
@@ -991,8 +1162,12 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     expect(container.querySelector(".sidebar-tabs").children).toHaveLength(4);
     expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("应用管理");
 
-    // App Management: custom Select update bar, 3-client switcher cards + keyboard nav, expandable path drawer, 3 sub-tabs
-    expect(container.querySelector('[aria-label="快速切换更新源"]')?.getAttribute("role")).toBe("combobox");
+    // App Management: top bar exposes mirror Select, client update check, and 更新词库 dialog; single-line hero row
+    const updateBar = container.querySelector('[aria-label="版本与词库更新"]');
+    expect(updateBar).toBeTruthy();
+    expect(updateBar.querySelector('[aria-label="快速切换更新源"]')?.getAttribute("role")).toBe("combobox");
+    const topPackBtn = [...updateBar.querySelectorAll("button")].find((b) => b.textContent.trim() === "更新词库");
+    expect(topPackBtn).toBeTruthy();
     const switcherList = container.querySelector('[aria-label="选择客户端工作区"]');
     expect(switcherList).toBeTruthy();
     expect(container.querySelector('[data-client-switch="claude"]').getAttribute("aria-selected")).toBe("true");
@@ -1000,8 +1175,21 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
       switcherList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     });
     expect(container.querySelector('[data-client-switch="codex"]').getAttribute("aria-selected")).toBe("true");
+    const heroTitleRow = container.querySelector(".client-hero-title-row");
+    expect(heroTitleRow).toBeTruthy();
+    expect(heroTitleRow.textContent).toContain("v26.1201.4107.0");
+    expect(heroTitleRow.textContent).not.toContain("应用内");
+    expect(heroTitleRow.querySelector(".mono")?.getAttribute("title")).toContain("26.1201.41126");
 
-    // Expandable Path & ASAR drawer + hero overflow menu (更新词库) with pure-text buttons
+    // Top bar 更新词库 opens PackUpdaterDialog directly inside 应用管理
+    await act(async () => topPackBtn.click());
+    const packDialog = container.querySelector('[role="dialog"].pack-updater-dialog');
+    expect(packDialog).toBeTruthy();
+    expect(packDialog.textContent).toContain("更新中文词库");
+    await act(async () => packDialog.querySelector('[aria-label="关闭对话框"]').click());
+    expect(container.querySelector('[role="dialog"].pack-updater-dialog')).toBeNull();
+
+    // Expandable Path & ASAR drawer + hero overflow menu with pure-text buttons
     const heroActions = container.querySelector(".client-hero-actions");
     expect(heroActions).toBeTruthy();
     const heroTextBtns = [...heroActions.querySelectorAll("button:not(.step-more-btn)")];
@@ -1011,7 +1199,7 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     await act(async () => heroMoreBtn.click());
     const heroMenu = container.querySelector('[role="menu"][aria-label="更多客户端操作"]');
     expect(heroMenu).toBeTruthy();
-    expect(heroMenu.textContent).toContain("更新词库");
+    expect(heroMenu.textContent).toContain("重新安装");
     await act(async () => heroMoreBtn.click());
 
     const pathToggle = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("路径与 ASAR"));
@@ -1019,7 +1207,10 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     await act(async () => pathToggle.click());
     expect(container.textContent).toContain("检查 ASAR 信息");
 
-    // Per-client sub-tabs: 汉化与扩展 -> 安装与更新 -> 清理与卸载
+    // Embedded PackUpdaterCard lives directly inside 应用管理 (汉化与扩展)
+    expect(container.querySelector('[aria-label="词库版本与远程更新"]')).toBeTruthy();
+
+    // Per-client sub-tabs: 汉化与扩展 -> 安装与更新 -> 版本兼容性 -> 清理与卸载
     const subTabList = container.querySelector('[aria-label="当前客户端管理分区"]');
     expect(subTabList).toBeTruthy();
     await act(async () => {
@@ -1032,27 +1223,34 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     await act(async () => {
       subTabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     });
+    expect(container.querySelector('[data-app-subtab="compatibility"]').getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelectorAll('[aria-label="客户端兼容性"] li')).toHaveLength(3);
+    await act(async () => {
+      subTabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
     expect(container.querySelector('[data-app-subtab="clean"]').getAttribute("aria-selected")).toBe("true");
     expect(container.textContent).toContain("仅清缓存");
 
-    // Switch back to overview and jump to 日志与词库 via quick strip; PackUpdaterCard sits above AuditLogPanel
-    await act(async () => container.querySelector('[data-app-subtab="overview"]').click());
-    const openAuditBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("管理离线与远程词库"));
-    expect(openAuditBtn).toBeTruthy();
-    await act(async () => openAuditBtn.click());
-    expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("操作日志与词库管理");
-    const packEl = container.querySelector('[aria-label="词库版本与远程更新"]');
+    // 4th sidebar tab is 操作日志 and focuses solely on AuditLogPanel (PackUpdaterCard moved to 应用管理)
+    const auditNav = [...container.querySelectorAll(".sidebar-tab")].find((b) => b.textContent.includes("操作日志"));
+    expect(auditNav).toBeTruthy();
+    await act(async () => auditNav.click());
+    expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("操作日志");
+    expect(container.querySelector('[aria-label="词库版本与远程更新"]')).toBeNull();
     const auditHeading = [...container.querySelectorAll("h2, h3")].find((el) => el.textContent.includes("操作审计日志"));
-    expect(packEl).toBeTruthy();
     expect(auditHeading).toBeTruthy();
-    expect(Boolean(packEl.compareDocumentPosition(auditHeading) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
-    // 接口配置 uses custom Select (zero native selects)
+    // Both layouts use the same setup page, including the client shortcuts and step menus.
     const connectNav = [...container.querySelectorAll(".sidebar-tab")].find((b) => b.textContent.includes("接口配置"));
     await act(async () => connectNav.click());
+    expect(container.querySelector(".client-action-group").textContent).toContain("打开应用");
+    expect(container.querySelector(".step-stack").textContent).toContain("配置接口");
     expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("接口配置与切换");
-    expect(container.querySelector("#connection-client")?.getAttribute("role")).toBe("combobox");
+    expect(container.querySelector('[role="tablist"][aria-label="选择客户端"]')).toBeTruthy();
+    expect(container.querySelector("#connection-client")).toBeNull();
     expect(container.querySelector("select")).toBeNull();
+    expect(container.querySelector(".sidebar .brand-footer")).toBeNull();
+    expect(container.querySelector(".sidebar-meta")?.textContent?.trim()).toBe("● 无数据上报");
 
     // 模型核验 keeps state alive across sidebar tab switches and shortcuts ignore focused inputs
     const verifyNav = [...container.querySelectorAll(".sidebar-tab")].find((b) => b.textContent.includes("模型核验"));
@@ -1123,9 +1321,19 @@ test("Sidebar layout boots from persisted preference, supports portal Ctrl+5 sho
     flavorId: "fixture",
     allowCustomEndpoints: true,
     presets: [],
+    branding: {
+      appName: "Fixture Workbench",
+      subtitle: "",
+      badgeText: "",
+      footerText: "Fixture Footer",
+      themeAccent: null,
+      logoDataUrl: null,
+      supportLinks: [],
+    },
     clientPortal: {
       displayName: "快捷入口",
       codexInProcessSidebar: true,
+      presentations: { codex: "sidebar" },
       statusEnabled: false,
       clients: { codex: true, claude: false, antigravity: false },
       actions: [{ id: "switch_official", label: "切回官方", kind: "manager_deep_link" }],
@@ -1178,7 +1386,40 @@ test("Sidebar layout boots from persisted preference, supports portal Ctrl+5 sho
   try {
     await act(async () => root.render(<BusyProvider><App /></BusyProvider>));
     expect(container.querySelector(".sidebar")).toBeTruthy();
+    expect(container.querySelector(".sidebar .brand-footer")).toBeNull();
+    expect(container.querySelector(".main-column > .brand-footer")?.textContent).toContain("Fixture Footer");
     expect(container.querySelector(".sidebar-tabs").children).toHaveLength(5);
+    expect(container.querySelector('[data-client-switch="codex"]').textContent).toContain("便携副本");
+    expect(
+      formatClientInstallKind("codex", {
+        os: "windows",
+        arch: "x86_64",
+        codexMsixPackageVersion: "26.1209.4107.0",
+        codex: { detected: true, installKind: "portable", notes: [] },
+        claude: { detected: false, notes: [] },
+        antigravity: { detected: false, notes: [] },
+      }),
+    ).toBe("便携副本");
+    expect(
+      formatClientInstallKindTooltip("codex", {
+        os: "windows",
+        arch: "x86_64",
+        codexMsixPackageVersion: "26.1209.4107.0",
+        codex: { detected: true, installKind: "portable", notes: [] },
+        claude: { detected: false, notes: [] },
+        antigravity: { detected: false, notes: [] },
+      }),
+    ).toContain("26.1209.4107.0");
+    expect(
+      formatClientInstallKind("codex", {
+        os: "windows",
+        arch: "x86_64",
+        codexMsixPackageVersion: "26.1209.4107.0",
+        codex: { detected: true, installKind: "msix-store", notes: [] },
+        claude: { detected: false, notes: [] },
+        antigravity: { detected: false, notes: [] },
+      }),
+    ).toBe("商店版");
 
     // Ctrl+5 jumps to Portal tab
     await act(async () => {
@@ -1186,16 +1427,21 @@ test("Sidebar layout boots from persisted preference, supports portal Ctrl+5 sho
     });
     expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("快捷入口");
 
-    // Click "前往设置 Codex 原侧栏" -> focuses Codex in 应用管理 without locking navigation
+    // Click "前往设置 Codex 原侧栏" -> switches to 接口配置 where 安装配置插件 lives without locking navigation
     const goSetup = [...container.querySelectorAll("button")].find((b) =>
       b.textContent.includes("前往设置 Codex 原侧栏"),
     );
     expect(goSetup).toBeTruthy();
     await act(async () => goSetup.click());
-    expect(container.querySelector('[data-client-switch="codex"]').getAttribute("aria-selected")).toBe("true");
-    expect(container.textContent).toContain("预览安装账户侧栏");
+    expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("接口配置与切换");
+    expect(container.querySelector(".connection-plugin-badge")).toBeTruthy();
 
-    // User can immediately switch back to Claude without being locked
+    expect(container.querySelector(".connection-status-actions .step-more-btn")?.title).toBe("更多配置操作");
+    // User can immediately switch back to 应用管理 & select Claude without being locked
+    const localizeNav = [...container.querySelectorAll(".sidebar-tab")].find((b) =>
+      b.textContent.includes("应用管理"),
+    );
+    await act(async () => localizeNav.click());
     const claudeCard = container.querySelector('[data-client-switch="claude"]');
     await act(async () => claudeCard.click());
     expect(claudeCard.getAttribute("aria-selected")).toBe("true");
@@ -1206,6 +1452,52 @@ test("Sidebar layout boots from persisted preference, supports portal Ctrl+5 sho
     document.documentElement.dataset.theme = "light";
     document.documentElement.classList.remove("dark");
   }
+});
+
+test.each([
+  ["dock", LocalizationPage],
+  ["sidebar", SidebarAppManagementPage],
+])("%s keeps policy checks on the home page without showing the compatibility panel", async (layout, Page) => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  const scan = {
+    os: "windows", arch: "x86_64",
+    codex: { detected: true, installKind: "portable", installRoot: "C:/Codex", asarPath: "C:/Codex/app.asar", notes: [] },
+    claude: { detected: false, notes: [] },
+    antigravity: { detected: true, installKind: "windows-user", installRoot: "C:/Ag", asarPath: "C:/Ag/app.asar", notes: [] },
+  };
+  const report = {
+    autoRestore: false, configured: true, syncEnabled: false,
+    clients: [
+      { app: "codex", matchKind: "blocked", localization: "blocked", plugin: "blocked", message: "需要更新管理器" },
+      { app: "antigravity", matchKind: "verified", localization: "available", plugin: "unsupported" },
+    ],
+  };
+  function Harness({ client }) {
+    const actions = useLocalization({ onStatus: vi.fn(), refreshAll: vi.fn() });
+    return <Page scan={scan} privacyMode={false} actions={actions} selectedClient={client}
+      lifecycle={{ compatibility: { report, check: vi.fn() } }} />;
+  }
+  const view = client => <FlavorProvider><BusyProvider><Harness client={client} /></BusyProvider></FlavorProvider>;
+  const action = () => [...container.querySelectorAll("button")].find(b => b.textContent.trim() === "一键汉化");
+  await act(async () => root.render(view("codex")));
+  expect(container.querySelector('[aria-label="客户端兼容性"]')).toBeNull();
+  expect(action().title).toContain("当前版本汉化受限");
+  expect(action().disabled).toBe(true);
+  await act(async () => root.render(view("antigravity")));
+  expect(container.querySelector('[aria-label="客户端兼容性"]')).toBeNull();
+  expect(container.textContent).not.toContain("当前版本汉化受限");
+  expect(action().disabled).toBe(false);
+  if (layout === "sidebar") {
+    await act(async () => container.querySelector('[data-app-subtab="compatibility"]').click());
+    const panel = container.querySelector('[aria-label="客户端兼容性"]');
+    expect(panel.textContent).toContain("需要更新管理器");
+    expect(panel.textContent).toContain("已验证版本");
+    expect([...panel.querySelectorAll("input")].map(input => input.checked)).toEqual([false, false]);
+  }
+  expect(ipc.syncRemoteI18nPacks).not.toHaveBeenCalled();
+  expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
+  expect(ipc.reconcileClientCompatibility).not.toHaveBeenCalled();
 });
 
 test("one-click localization prompts to close running app and auto-continues after confirmation", async () => {
@@ -1311,6 +1603,7 @@ test("running-app prompt also works in sidebar layout, handles close failures, a
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});
 
+  const clearCloseFailure = vi.fn();
   function SidebarHarness({ client = "claude" }) {
     const scan = {
       os: "windows",
@@ -1336,7 +1629,7 @@ test("running-app prompt also works in sidebar layout, handles close failures, a
       },
       antigravity: { detected: false, notes: [] },
     };
-    const actions = useLocalization({ onStatus, refreshAll });
+    const actions = useLocalization({ onStatus, refreshAll, clearCloseFailure });
     return (
       <SidebarAppManagementPage
         scan={scan}
@@ -1377,6 +1670,12 @@ test("running-app prompt also works in sidebar layout, handles close failures, a
   expect(ipc.closeAppProcesses).toHaveBeenCalledWith("claude", "C:/Users/demo/ClaudePortable");
   expect(ipc.localizeClaude).toHaveBeenCalledTimes(1);
   expect(onStatus).toHaveBeenLastCalledWith(expect.stringContaining("关闭 Claude 失败"));
+  const failedMessage = onStatus.mock.lastCall[0];
+  expect(clearCloseFailure).not.toHaveBeenCalled();
+  ipc.localizeClaude.mockResolvedValueOnce({totalStats: {replacedCount: 4}});
+  await act(async () => findButton("一键汉化").click());
+  expect(clearCloseFailure).toHaveBeenCalledWith("claude", failedMessage);
+  expect(onStatus).toHaveBeenLastCalledWith(expect.stringContaining("Claude 汉化完成"));
 
   // Case B: Codex MSIX step 1 succeeds, step 2 hits process_running -> retry only re-runs localizeCodex (no re-clone).
   ipc.prepareCodexPortableCopy.mockResolvedValueOnce({
@@ -1420,6 +1719,26 @@ test("running-app prompt also works in sidebar layout, handles close failures, a
   );
   expect(ipc.localizeCodex).toHaveBeenCalledTimes(2);
   expect(onStatus).toHaveBeenLastCalledWith("Codex 汉化完成（v26.1120.0）。");
+});
+
+test("Codex localization reports sealed plugin manifests only for macOS applications", async () => {
+  const onStatus = vi.fn();
+  const refreshAll = vi.fn(async () => {});
+  let actions;
+  function Harness() {
+    actions = useLocalization({ onStatus, refreshAll });
+    return null;
+  }
+  ipc.localizeCodex.mockResolvedValue({ menuStats: { replacedCount: 42 } });
+  await act(async () => root.render(<BusyProvider><Harness /></BusyProvider>));
+  const done = "Codex 汉化完成（替换 42 处菜单文案）。";
+  for (const name of ["Codex", "ChatGPT"]) {
+    const app = `/Applications/${name}.app`;
+    await act(async () => actions.handleLocalizeCodex(`${app}/Contents/Resources/app.asar`, app));
+    expect(onStatus).toHaveBeenLastCalledWith(done + "macOS 保留应用包内置插件清单原文。");
+  }
+  await act(async () => actions.handleLocalizeCodex("C:/Codex/resources/app.asar", "C:/Codex"));
+  expect(onStatus).toHaveBeenLastCalledWith(done);
 });
 
 test("background-only process hint, restore prompt, Deep Clean close-and-rescan, and error toast close action work end-to-end", async () => {
@@ -1536,7 +1855,6 @@ test("background-only process hint, restore prompt, Deep Clean close-and-rescan,
     canConfirmDeepClean: false,
     lastDeepCleanReport: null,
     handleSelectDeepCleanApp: vi.fn(),
-    handleSelectDeepCleanMode: vi.fn(),
     handleUpdateDeepCleanSelection: vi.fn(),
     handleCloseDeepCleanPreview: vi.fn(),
     handlePreviewDeepClean,
@@ -1869,12 +2187,21 @@ test("completed localization card shows launch button before relocalize and invo
   // Clicking 更新词库 opens PackUpdaterDialog pre-filled with this repo's remote URL and active route mirror.
   ipc.getActivePackSummaries.mockResolvedValueOnce([
     { app: "antigravity", locale: "zh-CN", packVersion: "2026.12.13", sourceKind: "builtin", entryCount: 9733 },
+    { app: "antigravity", locale: "zh-HK", packVersion: "2026.12.13", sourceKind: "builtin", entryCount: 9733 },
   ]);
   await act(async () => moreItems[1].click());
   const packDialog = container.querySelector('[role="dialog"]');
   expect(packDialog).toBeTruthy();
   expect(packDialog.textContent).toContain("更新中文词库");
-  expect(packDialog.textContent).toContain("9733");
+  expect(packDialog.querySelector(".pack-dialog-summary").textContent)
+    .toBe("v2026.12.13 · 简中、港繁各 9733 条 · 内置离线");
+  const language = packDialog.querySelector('select[aria-label="下次汉化语言"]');
+  expect(language.value).toBe("zh-CN");
+  await act(async () => {
+    language.value = "zh-HK";
+    language.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(step2.textContent).toContain("下次使用 zh-HK");
   expect(packDialog.textContent).toContain("当前线路：国内镜像 · gh-proxy.com");
   const urlInput = packDialog.querySelector('input[type="url"]');
   expect(urlInput.value).toBe(DEFAULT_REPO_I18N_PACKS_MANIFEST_URL);
@@ -1886,22 +2213,33 @@ test("completed localization card shows launch button before relocalize and invo
     manifestSha256: "f".repeat(64),
     updatedPacks: [
       { app: "antigravity", locale: "zh-CN", packVersion: "0.4.1-remote", sourceKind: "verified-override", entryCount: 9750 },
+      { app: "antigravity", locale: "zh-HK", packVersion: "0.4.1-remote", sourceKind: "verified-override", entryCount: 9750 },
     ],
   });
   ipc.getActivePackSummaries.mockResolvedValueOnce([
     { app: "antigravity", locale: "zh-CN", packVersion: "0.4.1-remote", sourceKind: "verified-override", entryCount: 9750 },
+    { app: "antigravity", locale: "zh-HK", packVersion: "0.4.1-remote", sourceKind: "verified-override", entryCount: 9750 },
   ]);
   const syncDialogBtn = [...packDialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "下载并核验词库");
   expect(syncDialogBtn.disabled).toBe(false);
   await act(async () => syncDialogBtn.click());
+  expect(onStatus).toHaveBeenCalledWith("已同步 1 个应用的中文词库。");
   expect(ipc.syncRemoteI18nPacks).toHaveBeenCalledWith(
     DEFAULT_REPO_I18N_PACKS_MANIFEST_URL,
     null,
     "https://gh-proxy.com/",
   );
+  expect(packDialog.querySelector(".pack-dialog-summary").textContent)
+    .toBe("v0.4.1-remote · 简中、港繁各 9750 条 · 远程已校验覆盖");
+  expect(language.value).toBe("zh-HK");
 
   await act(async () => [...packDialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "关闭").click());
   expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+  ipc.localizeAntigravity.mockResolvedValueOnce({ entryCount: 9750, clearedCacheDirs: [] });
+  await act(async () => buttonEls[1].click());
+  await act(async () => step2.querySelector('[role="menuitem"]').click());
+  expect(ipc.localizeAntigravity).toHaveBeenCalledWith(asarPath, expect.objectContaining({ locale: "zh-HK" }));
 
   await act(async () => launchBtn.click());
   expect(ipc.launchDesktopApp).toHaveBeenCalledWith("antigravity", installRoot);
@@ -2012,3 +2350,502 @@ test("fast catalog-fetch suppresses instant flicker and only appears as a floati
   }
 });
 
+test("Unified 3-client 便携副本 labels, 2-channel Claude switcher, symmetrical 打开商店原版, and dismissible protocol notice", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.configureClaudeProtocolHandler.mockResolvedValue({
+    activeTrack: "store",
+    displayName: "Claude Desktop（便携副本）",
+    targetExe: "C:/Users/demo/.claude/portable-app/app/Claude.exe",
+    win32Registered: true,
+    requiresSystemDefaultSelection: true,
+    openedSystemSettings: true,
+    status: {
+      registeredCommandExe: "C:/Users/demo/.claude/portable-app/app/Claude.exe",
+      msixProtocolPresent: true,
+      matchesActiveExe: true,
+      win32ProgIdRegistered: true,
+      userChoiceProgid: null,
+    },
+    guidance: "已切换至「Claude Desktop（便携副本）」并同步快捷方式与协议注册。",
+  });
+  ipc.syncClientProtocolHandler.mockResolvedValue({
+    activeTrack: "store",
+    displayName: "Codex Desktop（便携副本）",
+    targetExe: "C:/Users/demo/AppData/Local/CCA-App-Manager/Apps/codex/LaunchCodex.exe",
+    win32Registered: true,
+    requiresSystemDefaultSelection: true,
+    openedSystemSettings: true,
+    status: {
+      registeredCommandExe: "C:/Users/demo/AppData/Local/CCA-App-Manager/Apps/codex/LaunchCodex.exe",
+      msixProtocolPresent: true,
+      matchesActiveExe: true,
+      win32ProgIdRegistered: true,
+      userChoiceProgid: null,
+    },
+    guidance: "已打开系统默认应用：请搜索「codex」并选择「Codex Desktop（便携副本）」确认一次。",
+  });
+
+  // 1. Store-backed Claude portable copy displays unified 便携副本 label (parity with Codex).
+  const storePortableScan = {
+    os: "windows",
+    arch: "x86_64",
+    codex: {
+      detected: true,
+      installKind: "portable",
+      installRoot: "C:/Users/demo/AppData/Local/CCA-App-Manager/Apps/codex",
+      asarPath: "C:/Users/demo/AppData/Local/CCA-App-Manager/Apps/codex/app/resources/app.asar",
+      exePath: "C:/Users/demo/AppData/Local/CCA-App-Manager/Apps/codex/app/ChatGPT.exe",
+      appVersion: "26.1209.5187",
+      hasBackup: true,
+      localized: true,
+      portalInstalled: false,
+      cliDetected: true,
+      portableRecommended: false,
+      notes: [],
+    },
+    codexMsixPackageVersion: "26.1209.5187.0",
+    codexMsixInstallRoot: "C:/Program Files/WindowsApps/OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0",
+    codexProtocolStatus: {
+      scheme: "codex",
+      ccaProgid: "CCA.CodexDesktop",
+      registeredCommandExe: "C:/Users/demo/AppData/Local/CCA-App-Manager/Apps/codex/LaunchCodex.exe",
+      msixProtocolPresent: true,
+      matchesActiveExe: true,
+      win32ProgidRegistered: true,
+      userChoiceProgid: null,
+    },
+    claude: {
+      detected: true,
+      installKind: "portable",
+      installRoot: "C:/Users/demo/.claude/portable-app",
+      appAsarPath: "C:/Users/demo/.claude/portable-app/app/resources/app.asar",
+      exePath: "C:/Users/demo/.claude/portable-app/app/Claude.exe",
+      appVersion: "19.9903.1",
+      hasBackup: true,
+      localized: true,
+      portalInstalled: false,
+      cliDetected: false,
+      hasStaleApiKeyHelper: false,
+      notes: [],
+    },
+    claudeMsixPackageVersion: "19.9903.1",
+    claudeMsixInstallRoot: "C:/Program Files/WindowsApps/Claude_19.9903.1.0_x64__pzs8sxrjxfjjc",
+    claudeInstallOptions: [
+      {
+        track: "store",
+        installKind: "portable",
+        label: "微软商店版",
+        installRoot: "C:/Users/demo/.claude/portable-app",
+        exePath: "C:/Users/demo/.claude/portable-app/app/Claude.exe",
+        appVersion: "19.9903.1",
+        active: true,
+      },
+    ],
+    claudeProtocolStatus: {
+      registeredCommandExe: "C:/Users/demo/.claude/portable-app/app/Claude.exe",
+      msixProtocolPresent: true,
+      matchesActiveExe: true,
+      win32ProgidRegistered: true,
+      userChoiceProgid: "CCA.ClaudeDesktop",
+    },
+    antigravity: { detected: false, notes: [] },
+  };
+  expect(formatClientInstallKind("claude", storePortableScan)).toBe("便携副本");
+  expect(formatClientInstallKindTooltip("claude", storePortableScan)).toContain("19.9903.1");
+
+  const onStatus = vi.fn();
+  const refreshAll = vi.fn(async () => {});
+  const minimalLifecycle = {
+    activeDownloadSource: { id: "official", label: "官方直连", kind: "direct" },
+    allDownloadSources: [],
+    clientUpdates: null,
+    busyAction: false,
+    busyByClient: {},
+    handleCheckClientUpdates: vi.fn(async () => {}),
+    handleOneClickInstallClient: vi.fn(async () => {}),
+  };
+  function ClaudeTrackHarness({ scan }) {
+    const actions = useLocalization({ onStatus, refreshAll });
+    return (
+      <LocalizationPage
+        scan={scan}
+        privacyMode={false}
+        actions={actions}
+        lifecycle={minimalLifecycle}
+      />
+    );
+  }
+
+  // Single-channel Store Claude (backed by portable copy) + confirmed UserChoice hides notice completely (parity with Codex).
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <ClaudeTrackHarness scan={storePortableScan} />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+  expect(container.querySelector('[aria-label="Claude 版本选择与登录回调设置"]')).toBeNull();
+
+  // Step 1 "..." menu offers symmetrical 打开商店原版 escape hatch when on Store-backed portable copy.
+  ipc.launchDesktopApp.mockResolvedValueOnce({
+    app: "claude",
+    installRoot: "C:/Program Files/WindowsApps/Claude_19.9903.1.0_x64__pzs8sxrjxfjjc",
+    launchedPath: "shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude",
+  });
+  const moreBtn = container.querySelector('[aria-label="更多安装操作"]');
+  expect(moreBtn).toBeTruthy();
+  await act(async () => moreBtn.click());
+  const openStoreItem = [...container.querySelectorAll('[role="menuitem"]')].find(
+    (b) => b.textContent?.trim() === "打开商店原版",
+  );
+  expect(openStoreItem).toBeTruthy();
+  await act(async () => openStoreItem.click());
+  expect(ipc.launchDesktopApp).toHaveBeenLastCalledWith(
+    "claude",
+    "C:/Program Files/WindowsApps/Claude_19.9903.1.0_x64__pzs8sxrjxfjjc",
+  );
+
+  // Switch to Codex tab -> unified dismissible codex:// one-time Default Apps floating capsule appears (zero layout shift inside .step-stack).
+  const codexTab = container.querySelector('[data-client-switch="codex"]');
+  await act(async () => codexTab.click());
+  const codexNotice = container.querySelector('[aria-label="codex 协议回调设置"]');
+  expect(codexNotice).toBeTruthy();
+  expect(codexNotice.classList.contains("claude-track-floating")).toBe(true);
+  expect(container.querySelector(".step-stack")?.contains(codexNotice)).toBe(false);
+  expect(codexNotice.textContent).toContain("确认 codex:// 回调");
+  const confirmCodexBtn = [...codexNotice.querySelectorAll("button")].find((b) =>
+    b.textContent.includes("确认 codex:// 回调"),
+  );
+  expect(confirmCodexBtn).toBeTruthy();
+  await act(async () => confirmCodexBtn.click());
+  expect(ipc.syncClientProtocolHandler).toHaveBeenLastCalledWith("codex", null, true);
+
+  // Dismiss button cleanly hides the notice for the current session.
+  const dismissBtn = codexNotice.querySelector('[aria-label="暂时收起回调提示"]');
+  expect(dismissBtn).toBeTruthy();
+  await act(async () => dismissBtn.click());
+  expect(container.querySelector('[aria-label="codex 协议回调设置"]')).toBeNull();
+
+  // Switch back to Claude with dual channels (官网安装版 + 微软商店版 backed by portable copy) -> floating bottom-right capsule with strictly 2 pills!
+  const claudeTab = container.querySelector('[data-client-switch="claude"]');
+  await act(async () => claudeTab.click());
+  const dualChannelScan = {
+    ...storePortableScan,
+    claude: {
+      ...storePortableScan.claude,
+      installKind: "official-installer",
+      installRoot: "C:/Users/demo/AppData/Local/AnthropicClaude/app-19.9903.1",
+      exePath: "C:/Users/demo/AppData/Local/AnthropicClaude/app-19.9903.1/claude.exe",
+    },
+    claudeInstallOptions: [
+      {
+        track: "official",
+        installKind: "official-installer",
+        label: "官网安装版",
+        installRoot: "C:/Users/demo/AppData/Local/AnthropicClaude/app-19.9903.1",
+        exePath: "C:/Users/demo/AppData/Local/AnthropicClaude/app-19.9903.1/claude.exe",
+        appVersion: "19.9903.1",
+        active: true,
+      },
+      {
+        track: "store",
+        installKind: "portable",
+        label: "微软商店版",
+        installRoot: "C:/Users/demo/.claude/portable-app",
+        exePath: "C:/Users/demo/.claude/portable-app/app/Claude.exe",
+        appVersion: "19.9903.1",
+        active: false,
+      },
+    ],
+    claudeProtocolStatus: {
+      registeredCommandExe: "C:/Users/demo/AppData/Local/AnthropicClaude/app-19.9903.1/claude.exe",
+      msixProtocolPresent: true,
+      matchesActiveExe: true,
+      win32ProgidRegistered: false,
+      userChoiceProgid: null,
+    },
+  };
+  await act(async () =>
+    root.render(
+      <FlavorProvider>
+        <BusyProvider>
+          <ClaudeTrackHarness scan={dualChannelScan} />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+  const notice = container.querySelector('[aria-label="Claude 版本选择与登录回调设置"]');
+  expect(notice).toBeTruthy();
+  expect(notice.classList.contains("claude-track-floating")).toBe(true);
+  expect(container.querySelector(".step-stack")?.contains(notice)).toBe(false);
+  expect(notice.textContent).not.toContain("微软商店副本");
+  const channelPills = [...notice.querySelectorAll('[role="group"] button')];
+  expect(channelPills.map((b) => b.textContent?.trim())).toEqual(["官网安装版", "微软商店版"]);
+
+  await act(async () => channelPills[1].click());
+  expect(ipc.configureClaudeProtocolHandler).toHaveBeenLastCalledWith("store", false);
+  expect(refreshAll).toHaveBeenCalledWith(false);
+
+  const confirmClaudeBtn = [...notice.querySelectorAll("button")].find((b) =>
+    b.textContent.includes("确认 claude:// 回调"),
+  );
+  expect(confirmClaudeBtn).toBeTruthy();
+  await act(async () => confirmClaudeBtn.click());
+  expect(ipc.configureClaudeProtocolHandler).toHaveBeenLastCalledWith("official", true);
+});
+
+function makeDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("confirming RunningProcessDialog and UnverifiedVersionDialog closes modal immediately so other clients can run in parallel", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  const onStatus = vi.fn();
+  const refreshAll = vi.fn(async () => {});
+  const refreshAuditLogs = vi.fn(async () => {});
+  const agRoot = "C:/Users/demo/AppData/Local/Programs/Antigravity";
+  const agAsar = `${agRoot}/resources/app.asar`;
+  const claudeRoot = "C:/Users/demo/AppData/Local/AnthropicClaude/app-1.0.0";
+  const claudeAsar = `${claudeRoot}/resources/app.asar`;
+
+  const scan = {
+    os: "windows",
+    arch: "x86_64",
+    codex: { detected: false, notes: [] },
+    claude: {
+      detected: true,
+      installKind: "official-installer",
+      installRoot: claudeRoot,
+      appAsarPath: claudeAsar,
+      appVersion: "1.0.0",
+      hasBackup: false,
+      localized: false,
+      notes: [],
+    },
+    antigravity: {
+      detected: true,
+      installKind: "windows-user",
+      installRoot: agRoot,
+      asarPath: agAsar,
+      appVersion: "2.40.0",
+      hasBackup: false,
+      localized: false,
+      cacheDirsFound: 0,
+      notes: [],
+    },
+  };
+
+  function Harness() {
+    const actions = useLocalization({ onStatus, refreshAll, refreshAuditLogs });
+    const [selected, setSelected] = React.useState("antigravity");
+    return (
+      <LocalizationPage
+        scan={scan}
+        privacyMode={false}
+        actions={actions}
+        selectedClient={selected}
+        onSelectClient={setSelected}
+      />
+    );
+  }
+
+  const closeDeferred = makeDeferred();
+  const acceptDeferred = makeDeferred();
+  ipc.localizeAntigravity
+    .mockRejectedValueOnce({
+      code: "process_running",
+      message: "检测到目标进程正在运行（Antigravity.exe、language_server.exe），请先退出应用。",
+    })
+    .mockRejectedValueOnce({
+      code: "precondition_failed",
+      message: "baseline state 'UnverifiedVersionChange' refuses operation: 未通过官方验签",
+    })
+    .mockResolvedValueOnce({
+      entryCount: 5300,
+      clearedCacheDirs: [],
+      skippedCacheDirs: [],
+    });
+  ipc.closeAppProcesses.mockReturnValueOnce(closeDeferred.promise);
+  ipc.acceptUnverifiedVersion.mockReturnValueOnce(acceptDeferred.promise);
+  ipc.localizeClaude.mockResolvedValueOnce({
+    totalStats: { replacedCount: 42 },
+  });
+
+  await act(async () =>
+    root.render(
+      <FlavorProvider key="non-blocking-modals">
+        <BusyProvider>
+          <Harness />
+        </BusyProvider>
+      </FlavorProvider>,
+    ),
+  );
+
+  const findButton = (label) =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+
+  // Trigger Antigravity localization -> hits process_running -> RunningProcessDialog opens.
+  await act(async () => findButton("一键汉化").click());
+  expect(container.querySelector('[role="alertdialog"]')?.textContent).toContain("Antigravity 正在运行");
+
+  // Confirm close while closeAppProcesses is still pending:
+  // Modal MUST disappear immediately so the user can switch to Claude and work in parallel!
+  await act(async () => {
+    findButton("关闭并继续汉化").click();
+  });
+  expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(findButton("一键汉化")?.disabled).toBe(true);
+
+  // Switch to Claude tab and localize Claude while Antigravity is still closing!
+  const claudeTab = [...container.querySelectorAll('[role="tab"]')].find((b) =>
+    b.textContent?.includes("Claude"),
+  );
+  await act(async () => claudeTab.click());
+  await act(async () => findButton("一键汉化").click());
+  expect(ipc.localizeClaude).toHaveBeenCalledWith(claudeAsar, { locale: "zh-CN" });
+
+  // Resolve Antigravity close -> retry hits UnverifiedVersionChange -> dialog opens.
+  await act(async () => {
+    closeDeferred.resolve({
+      app: "antigravity",
+      closedProcesses: ["Antigravity.exe", "language_server.exe"],
+      remainingProcesses: [],
+      alreadyStopped: false,
+      usedForce: false,
+      guidance: "已关闭",
+    });
+    await Promise.resolve();
+  });
+  expect(container.querySelector('[role="alertdialog"]')?.textContent).toContain("检测到 Antigravity 已更新");
+
+  // Confirm accept baseline while acceptUnverifiedVersion is still pending:
+  // Modal MUST also dismiss immediately instead of blocking the workbench!
+  await act(async () => {
+    findButton("接纳新版本并继续汉化").click();
+  });
+  expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+
+  await act(async () => {
+    acceptDeferred.resolve({
+      app: "antigravity",
+      appVersion: "2.40.0",
+      backupId: "bak-2",
+      baselineProvenance: "RecordedLocalInitialBaseline",
+      fileCount: 1,
+    });
+    await Promise.resolve();
+  });
+  expect(ipc.localizeAntigravity).toHaveBeenCalledTimes(3);
+  expect(onStatus).toHaveBeenCalledWith("Antigravity 汉化完成（加载 5300 条词库，清理 0 处缓存）。");
+});
+
+test.each(["switch client", "dismiss preview"])("DeepCleanSection discards a pending rescan after %s", async (change) => {
+  const closeDeferred = makeDeferred();
+  ipc.closeAppProcesses.mockReturnValueOnce(closeDeferred.promise);
+  const handlePreviewDeepClean = vi.fn(async () => {});
+  const initDc = createInitialDeepCleanState("antigravity", "clean-traces-only");
+  const reqDc = beginDeepCleanPreview(initDc, "antigravity");
+  const loadedDc = applyDeepCleanPreviewResult(reqDc.state, reqDc.requestSeq, {
+    app: "antigravity",
+    mode: "clean-traces-only",
+    effectiveSelection: reqDc.effectiveSelection,
+    installedDetected: true,
+    runningProcesses: ["Antigravity.exe"],
+    items: [],
+    protectedItems: [],
+    advisories: [],
+    totalDiscoveredBytes: 0,
+    totalRemoveBytes: 0,
+    removeItemCount: 0,
+    l4ConfirmationRequired: false,
+    planDigest: "digest-ag-nonblocking",
+  });
+
+  function DcHarness() {
+    const [activeApp, setActiveApp] = React.useState("antigravity");
+    const [plan, setPlan] = React.useState(loadedDc.plan);
+    const dcLifecycle = {
+      scan: {
+        os: "windows",
+        arch: "x86_64",
+        codex: { detected: false, notes: [] },
+        claude: { detected: true, installRoot: "C:/Claude", notes: [] },
+        antigravity: {
+          detected: true,
+          installRoot: "C:/Users/demo/AppData/Local/Programs/Antigravity",
+          notes: [],
+        },
+      },
+      busyAction: false,
+      busyByClient: { claude: false, codex: false, antigravity: false },
+      deepCleanApp: activeApp,
+      deepCleanSelection: loadedDc.selection,
+      deepCleanPlan: plan,
+      deepCleanPreviewError: null,
+      deepCleanPreviewLoading: false,
+      canConfirmDeepClean: false,
+      lastDeepCleanReport: null,
+      handleSelectDeepCleanApp: setActiveApp,
+      handleUpdateDeepCleanSelection: vi.fn(),
+      handleCloseDeepCleanPreview: () => setPlan(null),
+      handlePreviewDeepClean,
+      handleExecuteDeepClean: vi.fn(async () => {}),
+    };
+    return (
+      <BusyProvider>
+        <DeepCleanSection privacyMode={false} lifecycle={dcLifecycle} />
+      </BusyProvider>
+    );
+  }
+
+  await act(async () => root.render(<DcHarness />));
+
+  const findButton = (label) =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+
+  await act(async () => findButton("关闭 Antigravity 并重新扫描").click());
+  expect(container.querySelector('[role="alertdialog"]')?.textContent).toContain("Antigravity 正在运行");
+
+  await act(async () => {
+    findButton("关闭并重新扫描").click();
+  });
+
+  // Modal closes immediately; Antigravity close button reflects in-flight status;
+  // switching to Claude tab remains enabled and works immediately.
+  expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(findButton("正在关闭 Antigravity…")?.disabled).toBe(true);
+
+  if (change === "switch client") {
+    const claudeTab = [...container.querySelectorAll('[role="tab"]')].find((b) =>
+      b.textContent?.includes("Claude"),
+    );
+    expect(claudeTab?.disabled).toBe(false);
+    await act(async () => claudeTab.click());
+  } else {
+    await act(async () => findButton("收起清单").click());
+  }
+
+  // Finishing the old shutdown must not bring back a dismissed plan or switch clients.
+  await act(async () => {
+    closeDeferred.resolve({
+      app: "antigravity",
+      closedProcesses: ["Antigravity.exe"],
+      remainingProcesses: [],
+      alreadyStopped: false,
+      usedForce: false,
+      guidance: "已关闭",
+    });
+    await Promise.resolve();
+  });
+  expect(handlePreviewDeepClean).not.toHaveBeenCalled();
+});

@@ -11,6 +11,9 @@ pub trait CredentialVault: Send + Sync {
     fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError>;
     fn put(&self, id: &str, bytes: &[u8]) -> Result<(), ConnectionError>;
     fn remove(&self, id: &str) -> Result<(), ConnectionError>;
+    fn is_system_vault(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -86,6 +89,10 @@ impl CredentialVault for SystemVault {
     fn remove(&self, id: &str) -> Result<(), ConnectionError> {
         self.with_slot(id, |slot| slot.remove())
     }
+
+    fn is_system_vault(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -105,6 +112,43 @@ impl CredentialVault for SystemVault {
     fn remove(&self, _: &str) -> Result<(), ConnectionError> {
         Err(ConnectionError::Vault(
             "system credential store unsupported on this platform".into(),
+        ))
+    }
+}
+
+pub const ANTIGRAVITY_PORTAL_SECRET_TARGET: &str = "cca-ag-portal:gateway-api-key";
+
+/// Store the Antigravity in-process portal gateway API key in the OS credential store under
+/// a dedicated single-entry target so Antigravity's main process can read it without ever
+/// persisting plaintext secrets inside `antigravity-portal-route.json`.
+pub fn write_antigravity_portal_secret(api_key: &str) -> Result<(), ConnectionError> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(ConnectionError::Invalid);
+    }
+    #[cfg(windows)]
+    {
+        use bank::NativeEntries;
+        windows::NativeStore.write(ANTIGRAVITY_PORTAL_SECRET_TARGET, trimmed.as_bytes())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ConnectionError::Vault(
+            "Antigravity in-process portal requires Windows".into(),
+        ))
+    }
+}
+
+pub fn delete_antigravity_portal_secret() -> Result<(), ConnectionError> {
+    #[cfg(windows)]
+    {
+        use bank::NativeEntries;
+        windows::NativeStore.delete(ANTIGRAVITY_PORTAL_SECRET_TARGET)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ConnectionError::Vault(
+            "Antigravity in-process portal requires Windows".into(),
         ))
     }
 }

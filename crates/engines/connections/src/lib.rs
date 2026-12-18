@@ -39,14 +39,19 @@ pub enum ConnectionError {
     Transaction(#[from] tx_engine::TxError),
 }
 
+mod compatible_profiles;
 mod desktop_policy;
+mod public_import;
+pub use compatible_profiles::compatible_profiles;
 pub use desktop_policy::require_local_desktop_configuration;
+pub use public_import::local_profiles;
 mod switch;
 pub use profiles::{Client, ProviderProfile};
 pub use switch::{
-    require_no_pending_switch, CodexLiveCommit, CodexLiveEdit, ConnectionEngine, ConnectionStatus,
-    EndpointPolicy, FieldChange, FileChange, OfficialProfile, PortalProbeContext,
-    PortalProbeCredential, Selection, Slot, SwitchPreview,
+    require_no_pending_switch, CodexHistorySummary, CodexHistorySyncResult, CodexLiveCommit,
+    CodexLiveEdit, ConnectionEngine, ConnectionStatus, EndpointPolicy, FieldChange, FileChange,
+    OfficialProfile, PortalProbeContext, PortalProbeCredential, ProfileChoice, ProfileEntry,
+    SavedConnectionProfile, Selection, Slot, SwitchPreview,
 };
 
 impl From<profiles::ProfileError> for ConnectionError {
@@ -62,10 +67,19 @@ impl From<history::HistoryError> for ConnectionError {
         match value {
             history::HistoryError::Conflict => Self::Conflict,
             history::HistoryError::Io(e) => Self::Io(e),
+            history::HistoryError::Database(ref e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                Self::Busy
+            }
             _ => Self::Invalid,
         }
     }
 }
+pub mod claude_history;
 pub mod history;
 pub mod profiles;
 pub mod vault;

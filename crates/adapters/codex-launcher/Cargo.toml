@@ -1,0 +1,10 @@
+[package]
+name = "codex-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight Windows portable wrapper launcher for Codex Desktop copies (.ccalnch PE marker)."
+
+[[bin]]
+name = "LaunchCodex"
+path = "src/main.rs"

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use electron_state::{InstallTargetFiles, SignatureVerifier};
+use i18n_pack::PackLocale;
 use installer::inspect_msix_manifest_identity;
 use serde::{Deserialize, Serialize};
 use tx_engine::{file_sha256_hex, next_tx_id, AuditRecord};
@@ -32,6 +33,18 @@ use crate::{ErrorCode, WorkbenchError};
 
 pub const DEFAULT_CODEX_STORE_PRODUCT_ID: &str = "9PLM9XGG6VKS";
 const CODEX_STORE_PACKAGE_NAME: &str = "OpenAI.Codex";
+
+fn relocalization_locale(configured: &str) -> PackLocale {
+    let requested = match configured {
+        "zh-Hant" => PackLocale::ZhTw.as_str(),
+        other => other,
+    };
+    PackLocale::bundled()
+        .iter()
+        .copied()
+        .find(|locale| locale.as_str() == requested)
+        .unwrap_or(PackLocale::ZhCn)
+}
 
 #[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -167,35 +180,7 @@ pub fn validate_store_product_id(raw: Option<&str>) -> Result<String, WorkbenchE
     Ok(candidate)
 }
 
-pub fn compare_dotted_versions(a: &str, b: &str) -> Option<Ordering> {
-    fn parse(raw: &str) -> Option<Vec<u64>> {
-        let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-        let core = cleaned.split(['-', '+']).next()?.trim();
-        if core.is_empty() {
-            return None;
-        }
-        let mut nums = Vec::new();
-        for seg in core.split('.') {
-            if seg.is_empty() || !seg.bytes().all(|ch| ch.is_ascii_digit()) {
-                return None;
-            }
-            nums.push(seg.parse::<u64>().ok()?);
-        }
-        Some(nums)
-    }
-    let pa = parse(a)?;
-    let pb = parse(b)?;
-    let max_len = pa.len().max(pb.len());
-    for idx in 0..max_len {
-        let va = *pa.get(idx).unwrap_or(&0);
-        let vb = *pb.get(idx).unwrap_or(&0);
-        match va.cmp(&vb) {
-            Ordering::Equal => continue,
-            non_eq => return Some(non_eq),
-        }
-    }
-    Some(Ordering::Equal)
-}
+pub use installer::compare_dotted_versions;
 
 pub(crate) fn ensure_no_portable_downgrade(root: &Path, next: &str) -> Result<(), WorkbenchError> {
     if !root.is_dir() || fs::read_dir(root)?.next().is_none() {
@@ -624,7 +609,7 @@ impl OperationCoordinator {
 
         let before = driver.query_installed_store_codex()?;
         let mut locale_options = CodexLocalizeOptions::default();
-        if options.auto_relocalize {
+        if options.auto_relocalize && PackLocale::bundled().len() > 1 {
             if let Some(locale) = self
                 .codex_config_path
                 .as_deref()
@@ -635,11 +620,7 @@ impl OperationCoordinator {
                         .flatten()
                 })
             {
-                locale_options.locale = match locale.as_str() {
-                    "zh-TW" | "zh-Hant" => i18n_pack::PackLocale::ZhTw,
-                    "zh-HK" => i18n_pack::PackLocale::ZhHk,
-                    _ => locale_options.locale,
-                };
+                locale_options.locale = relocalization_locale(&locale);
             }
         }
         let before_version = before.as_ref().and_then(|pkg| {
@@ -1026,11 +1007,7 @@ impl OperationCoordinator {
                             exe_path: existing_portable.exe_path.as_ref().map(PathBuf::from),
                             explicit_app_version: None,
                         };
-                        let was_localized = portable_target_before.primary_asar.is_file()
-                            && self
-                                .scan_backup_status(&portable_target_before, sig_verifier)
-                                .map(|st| st.is_patched)
-                                .unwrap_or(false);
+                        let language = self.handoff_language(&portable_target_before, sig_verifier);
 
                         let _ = self
                             .path_guard
@@ -1043,7 +1020,11 @@ impl OperationCoordinator {
                             Ok(sync_report) => {
                                 portable_synced = true;
                                 portable_install_root = Some(sync_report.dest_root.clone());
-                                if was_localized && options.auto_relocalize {
+                                if let Some((locale, patch_config)) =
+                                    language.filter(|_| options.auto_relocalize)
+                                {
+                                    locale_options.locale = locale;
+                                    locale_options.patch_config_toml = patch_config;
                                     let synced_target = InstallTargetFiles {
                                         app: "codex".into(),
                                         install_root: PathBuf::from(&sync_report.dest_root),
@@ -1191,6 +1172,24 @@ mod tests {
     use installer::build_zip_from_files;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+
+    #[test]
+    fn store_relocalization_preserves_only_bundled_locales() {
+        for (configured, locale) in [
+            ("zh-Hant", PackLocale::ZhTw),
+            ("zh-TW", PackLocale::ZhTw),
+            ("zh-HK", PackLocale::ZhHk),
+            ("zh-CN", PackLocale::ZhCn),
+            ("en-US", PackLocale::ZhCn),
+        ] {
+            let expected = if locale.is_bundled() {
+                locale
+            } else {
+                PackLocale::ZhCn
+            };
+            assert_eq!(relocalization_locale(configured), expected);
+        }
+    }
 
     struct IdleProbe;
     impl ProcessProbe for IdleProbe {

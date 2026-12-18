@@ -1,0 +1,145 @@
+{
+  "assets/v1/c080e4a8b-Dx8jM3Q4.js": [
+    [6328,"Toggle coordinator mode"]
+  ],
+  "assets/v1/c10f0af0c-IOZt4Rcq.js": [
+    [315733,"Needs attention"],
+    [315828,"Pull requests"],
+    [315962,"Completed threads"],
+    [316086,"Active threads"]
+  ],
+  "assets/v1/c30d5c3e1-BMaO-MeH.js": [
+    [2403,"Name (optional)"],
+    [2450,"Name (optional)"],
+    [5508,"Billing accounts"],
+    [10546,"Usage type"],
+    [10624,"About usage type"],
+    [10740,"Admin contact"],
+    [14504,"Tenant ID"],
+    [14598,"Moving from"],
+    [14868,"Add details"],
+    [15736,"Setup guide"],
+    [17514,"Answer Yes or No"],
+    [18068,"Admin contact"],
+    [18884,"Add a brief reason for declining this account."]
+  ],
+  "assets/v1/c36734a81-CW7X9hiS.js": [
+    [347,"Allowed sites"]
+  ],
+  "assets/v1/c3a6295ec-Crh2Kjej.js": [
+    [16710,"Open in Slack"]
+  ],
+  "assets/v1/c3d030feb-D8bXArjn.js": [
+    [189627,"Group members"],
+    [399762,"Seat type ID"],
+    [423673,"Spent so far this month"],
+    [424385,"Monthly limit"],
+    [426268,"Custom monthly limits"],
+    [427113,"Custom monthly limit"],
+    [427311,"New limit comes from"],
+    [430341,"Seat type"],
+    [430626,"Members on this seat type"],
+    [430785,"Default monthly limit"],
+    [433185,"Member cap"],
+    [433994,"New custom role"],
+    [434194,"New group"],
+    [434584,"Role type"],
+    [438329,"Requested seat"],
+    [439659,"Organization setting"],
+    [441851,"Plugin name"],
+    [442264,"Marketplace name"],
+    [442957,"Sync automatically"],
+    [443518,"Add repository"],
+    [443818,"Delete marketplace"],
+    [443895,"Plugins deleted with it"],
+    [451803,"Tool name"],
+    [465165,"Email domains"]
+  ],
+  "assets/v1/c5a5d8e85--gXmJZC4.js": [
+    [4853,"Expand all"],
+    [4932,"Collapse all"],
+    [10956,"Session ID"],
+    [11027,"Conversation ID"],
+    [16059,"Message Structure"],
+    [17732,"Loading debug information"],
+    [17887,"Read the transcript"],
+    [18332,"Send feedback"],
+    [18869,"Feedback description"]
+  ],
+  "assets/v1/c626327b2-pjs1-NMf.js": [
+    [93602,"Curated by Anthropic"],
+    [93636,"Cowork plugins"],
+    [93794,"Claude Code plugins"],
+    [105851,"GitHub repo"],
+    [105949,"Marketplace URL"],
+    [106029,"From partners"],
+    [157744,"GitHub repo"]
+  ],
+  "assets/v1/c63747910-CYZZoamy.js": [
+    [1670,"Usage type"],
+    [1763,"Admin contact"],
+    [4928,"Tenant ID"],
+    [5286,"Tenant ID"],
+    [5367,"Moving from"]
+  ],
+  "assets/v1/c71860c77-Cwb60M9M.js": [
+    [33002,"Work email"],
+    [35471,"Send request"],
+    [40241,"Request received"]
+  ],
+  "assets/v1/c71860c77-D2ELtKj1.js": [
+    [21758,"Billing details"],
+    [21896,"Billing details"],
+    [21988,"Billing details"],
+    [38400,"This link has expired"],
+    [45513,"Send a new code"],
+    [46266,"Verification code"],
+    [56032,"Review and submit"],
+    [57493,"Go to the next step"],
+    [64995,"Back to summary"]
+  ],
+  "assets/v1/c99c084af-D-K1KLVF.js": [
+    [71191,"Account Settings"],
+    [71420,"Organization Settings"],
+    [120325,"Tenant ID"],
+    [120697,"Moving from"],
+    [120829,"Tenant ID"],
+    [123222,"About usage type"],
+    [123699,"Usage type"],
+    [127843,"Answer Yes or No"],
+    [128815,"Add a brief reason for declining this account."],
+    [132578,"Admin contact"],
+    [134140,"Moving from"],
+    [137546,"Admin contact"],
+    [140933,"Enter a valid email address."],
+    [141409,"Admin contact"],
+    [142646,"Admin contact"],
+    [142897,"Tenant ID"]
+  ],
+  "assets/v1/ce459c687-BZ8-UY7P.js": [
+    [35541,"Test failed"],
+    [35833,"Sign-in failed"]
+  ],
+  "assets/v1/frame-connect-BGNDFO9o.js": [
+    [557,"Requested connectors"],
+    [1075,"Already connected"],
+    [1280,"Not now"]
+  ],
+  "assets/v1/frame-manage-EtuAwz5q.js": [
+    [349,"Sharing opens here."]
+  ],
+  "assets/v1/frame-shell-chrome-CeLMJlKN.js": [
+    [1676369,"Review plan"],
+    [1677771,"Review plan"],
+    [1679591,"Why reject? (sent to the session)"],
+    [1679897,"Reject plan"],
+    [1680141,"Approve plan"],
+    [1680752,"Message session"]
+  ],
+  "assets/v1/frame-window-CGNJ1hr9.js": [
+    [278561,"Sign in to Claude, then open this again from the artifact."],
+    [278701,"Switch accounts to continue"],
+    [278953,"This link has expired"],
+    [278995,"Go back to the artifact and try again."]
+  ]
+}

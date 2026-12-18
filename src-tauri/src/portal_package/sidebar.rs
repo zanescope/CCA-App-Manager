@@ -3,7 +3,7 @@
 use super::*;
 
 // Codex stores installed plugins by manifest version. Bump when its bundled reader or UI changes.
-pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.7";
+pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.8";
 
 pub(crate) fn export(
     flavor: &BuildFlavor,

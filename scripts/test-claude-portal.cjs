@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { runPortalPreload } = require("./portal-preload-fixture.cjs");
 
 const portal = require("../crates/adapters/claude/src/portal/main.cjs");
 
@@ -85,7 +86,7 @@ function createMockElectron({ confirmResponse = 1 } = {}) {
   };
 }
 
-test("Claude portal augments tray & application menus idempotently without hardcoding locale", () => {
+test("Claude portal exposes footer IPC and preserves native tray and application menus", async () => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-portal-menu-"));
   try {
     fs.mkdirSync(path.join(rootDir, "configLibrary"), { recursive: true });
@@ -95,7 +96,14 @@ test("Claude portal augments tray & application menus idempotently without hardc
     );
     fs.writeFileSync(
       path.join(rootDir, "configLibrary", "prof-1.json"),
-      JSON.stringify({ id: "prof-1", name: "Provider" }),
+      JSON.stringify({
+        id: "prof-1",
+        name: "Provider",
+        deploymentMode: "3p",
+        inferenceProvider: "gateway",
+        inferenceGatewayBaseUrl: "https://gateway.example.com",
+        inferenceGatewayApiKey: "sk-test-fixture",
+      }),
     );
     fs.writeFileSync(
       path.join(rootDir, "claude_desktop_config.json"),
@@ -106,6 +114,8 @@ test("Claude portal augments tray & application menus idempotently without hardc
     const res = portal.installClaudePortalMain(electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       config: {
         brandName: "CCA Fixture",
         websiteUrl: "https://portal.example.com/account",
@@ -114,7 +124,7 @@ test("Claude portal augments tray & application menus idempotently without hardc
     });
     assert.equal(res.installed, true);
 
-    // 1. System tray augmentation inserts right before Exit/退出 regardless of locale
+    // Native menus keep their original objects while the renderer owns the footer entry.
     const tray = new electron.Tray();
     const stockTrayMenu = electron.Menu.buildFromTemplate([
       { label: "显示窗口" },
@@ -126,36 +136,36 @@ test("Claude portal augments tray & application menus idempotently without hardc
     assert.ok(augmentedTray);
     const trayLabels = augmentedTray.template.map((i) => i.id || i.label || i.type);
     assert.equal(trayLabels.at(-1), "退出");
-    assert.ok(trayLabels.includes(portal.CCA_CLAUDE_TRAY_ID));
-    const ccaTrayItem = augmentedTray.template.find((i) => i.id === portal.CCA_CLAUDE_TRAY_ID);
-    assert.match(ccaTrayItem.label, /\*\*\*\*/);
-    assert.equal(ccaTrayItem.submenu[0].label, "当前模式：3P 服务商线路（****）");
+    assert.equal(augmentedTray, stockTrayMenu);
+    assert.equal(trayLabels.includes(portal.CCA_CLAUDE_TRAY_ID), false);
 
-    // Re-applying augmented tray menu does NOT duplicate the item
     tray.setContextMenu(augmentedTray);
     assert.equal(
       inspect().lastTrayMenu.template.filter((i) => i.id === portal.CCA_CLAUDE_TRAY_ID).length,
-      1,
+      0,
     );
 
-    // 2. Application menu & BrowserWindow.setMenu augmentation
     const stockAppMenu = electron.Menu.buildFromTemplate([
       { label: "文件", submenu: [{ label: "关闭" }] },
       { label: "视图", submenu: [{ label: "重新加载" }] },
     ]);
     electron.Menu.setApplicationMenu(stockAppMenu);
     const appMenu = inspect().lastAppMenu;
-    assert.equal(appMenu.template.at(-1).id, portal.CCA_CLAUDE_MENU_ID);
-    assert.equal(appMenu.template.at(-1).label, "CCA Fixture");
+    assert.equal(appMenu, stockAppMenu);
 
     const win = new electron.BrowserWindow();
     win.setMenu(stockAppMenu);
-    assert.equal(inspect().lastWindowMenu.template.at(-1).id, portal.CCA_CLAUDE_MENU_ID);
+    assert.equal(inspect().lastWindowMenu, stockAppMenu);
 
-    // 3. Website button opens validated HTTPS URL
-    const webItem = appMenu.template.at(-1).submenu.find((i) => i.label && i.label.includes("门户"));
-    assert.ok(webItem);
-    webItem.click();
+    const frame = { url: "app://-/index.html" };
+    const event = { sender: { mainFrame: frame }, senderFrame: frame };
+    const state = await inspect().handlers.get("cca-claude-portal:get-state")(event, { footerMounted: true });
+    assert.equal(state.mode, "3p");
+    assert.equal(state.maskedBalance, "****");
+    assert.equal(state.hasAppMenuEntry, false);
+    assert.equal(state.hasTrayEntry, false);
+    assert.equal(JSON.stringify(state).includes("sk-test-fixture"), false);
+    await inspect().handlers.get("cca-claude-portal:open-website")(event);
     assert.deepEqual(inspect().openedUrls, ["https://portal.example.com/account"]);
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
@@ -175,7 +185,13 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
     );
     fs.writeFileSync(
       path.join(rootDir, "configLibrary", "prof-3p.json"),
-      JSON.stringify({ id: "prof-3p" }),
+      JSON.stringify({
+        id: "prof-3p",
+        deploymentMode: "3p",
+        inferenceProvider: "gateway",
+        inferenceGatewayBaseUrl: "https://gateway.example.com",
+        inferenceGatewayApiKey: "sk-test-fixture",
+      }),
     );
     fs.writeFileSync(
       path.join(rootDir, "claude_desktop_config.json"),
@@ -191,13 +207,21 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
     portal.installClaudePortalMain(cancelMock.electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       argv: ["Claude.exe", "--startup", "--some-flag"],
       config: { brandName: "CCA", websiteUrl: null, allowModeRelaunch: true },
     });
     const switchHandlerCancel = cancelMock.inspect().handlers.get("cca-claude-portal:switch-mode");
-    const untrustedDenied = await switchHandlerCancel(untrustedEvent, { targetMode: "1p" });
-    assert.equal(untrustedDenied.ok, false);
-    assert.equal(untrustedDenied.reason, "untrusted-sender");
+    const emptyFrame = { url: "" };
+    for (const event of [
+      untrustedEvent, {}, { sender: trustedEvent.sender }, { senderFrame: trustedMainFrame },
+      { sender: { mainFrame: emptyFrame, getURL: () => trustedMainFrame.url }, senderFrame: emptyFrame },
+    ]) {
+      const denied = await switchHandlerCancel(event, { targetMode: "1p", confirmed: true });
+      assert.equal(denied.ok, false);
+      assert.equal(denied.reason, "untrusted-sender");
+    }
 
     const cancelled = await switchHandlerCancel(trustedEvent, { targetMode: "1p" });
     assert.equal(cancelled.ok, false);
@@ -210,6 +234,8 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
     portal.installClaudePortalMain(okMock.electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       argv: ["Claude.exe", "--startup", "--keep-me"],
       config: { brandName: "CCA", websiteUrl: null, allowModeRelaunch: true },
     });
@@ -244,15 +270,54 @@ test("Claude portal performs confirmed same-window-bounds 1P <-> 3P relaunch pre
     ]);
     assert.equal(portal.readCurrentClaudeMode(rootDir), "3p");
 
+    const savedMeta = JSON.parse(fs.readFileSync(path.join(rootDir, "configLibrary", "_meta.json"), "utf8"));
+    assert.equal(savedMeta.appliedId, "prof-3p");
+
     // Corrupt claude_desktop_config.json MUST fail closed without wiping user config
     fs.writeFileSync(path.join(rootDir, "claude_desktop_config.json"), "{ invalid-json");
     const corruptSwitch = await switchHandler(trustedEvent, { targetMode: "1p" });
     assert.equal(corruptSwitch.ok, false);
     assert.ok(typeof corruptSwitch.reason === "string" && corruptSwitch.reason.length > 0);
     assert.equal(fs.readFileSync(path.join(rootDir, "claude_desktop_config.json"), "utf8"), "{ invalid-json");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(rootDir, "configLibrary", "_meta.json"), "utf8")), savedMeta);
+    assert.equal(okMock.inspect().relaunchCalls.length, 2);
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
+});
+
+test("Claude mode switch protects the profile index on parse and write failures", t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-switch-"));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const lib = path.join(rootDir, "configLibrary");
+  const meta = path.join(lib, "_meta.json");
+  const config = path.join(rootDir, "claude_desktop_config.json");
+  const original = JSON.stringify({ deploymentMode: "1p", mcpServers: { keep: {} } });
+  fs.mkdirSync(lib);
+  fs.writeFileSync(config, original);
+  fs.writeFileSync(path.join(lib, "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b.json"), JSON.stringify({
+    inferenceGatewayBaseUrl: "https://gateway.example.com", inferenceGatewayApiKey: "fixture",
+  }));
+  const switchMode = () => portal.switchClaudeModeAndRelaunch({ rootDir, targetMode: "3p", skipRelaunch: true });
+  const corrupt = '{"entries":[';
+  fs.writeFileSync(meta, corrupt);
+  assert.throws(switchMode);
+  assert.equal(fs.readFileSync(meta, "utf8"), corrupt);
+  assert.equal(fs.readFileSync(config, "utf8"), original);
+
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (dest === config) throw new Error("write failure");
+    rename(src, dest);
+  });
+  const index = '\uFEFF{"entries":[{"id":"default","name":"Default"}]}\r\n';
+  fs.writeFileSync(meta, index);
+  assert.throws(switchMode, /write failure/);
+  assert.equal(fs.readFileSync(meta, "utf8"), index);
+  fs.unlinkSync(meta);
+  assert.throws(switchMode, /write failure/);
+  assert.equal(fs.existsSync(meta), false);
+  assert.equal(fs.readFileSync(config, "utf8"), original);
 });
 
 test("Claude portal refuses switching to 3P when no saved 3P profile exists and rejects non-HTTPS URLs", async () => {
@@ -262,6 +327,8 @@ test("Claude portal refuses switching to 3P when no saved 3P profile exists and 
     portal.installClaudePortalMain(electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       config: { brandName: "CCA", websiteUrl: "http://insecure.example.com", allowModeRelaunch: true },
     });
     const trustedMainFrame = { url: "app://-/index.html" };
@@ -273,14 +340,14 @@ test("Claude portal refuses switching to 3P when no saved 3P profile exists and 
     assert.equal(inspect().relaunchCalls.length, 0);
 
     const openWeb = inspect().handlers.get("cca-claude-portal:open-website");
-    await openWeb(trustedEvent);
+    assert.equal((await openWeb(trustedEvent)).ok, false);
     assert.equal(inspect().openedUrls.length, 0);
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
 
-test("Claude portal preserves Windows Menu identity for hamburger popup and augments Tray.popUpContextMenu", () => {
+test("Claude portal preserves Windows hamburger and tray popup identity across repeated opens", () => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-portal-win-"));
   try {
     fs.mkdirSync(path.join(rootDir, "configLibrary"), { recursive: true });
@@ -290,7 +357,14 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     );
     fs.writeFileSync(
       path.join(rootDir, "configLibrary", "prof-1.json"),
-      JSON.stringify({ id: "prof-1", name: "Provider" }),
+      JSON.stringify({
+        id: "prof-1",
+        name: "Provider",
+        deploymentMode: "3p",
+        inferenceProvider: "gateway",
+        inferenceGatewayBaseUrl: "https://gateway.example.com",
+        inferenceGatewayApiKey: "sk-test-fixture",
+      }),
     );
     fs.writeFileSync(
       path.join(rootDir, "claude_desktop_config.json"),
@@ -353,10 +427,12 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     portal.installClaudePortalMain(electron, {
       force: true,
       rootDir,
+      firstPartyRootDir: path.join(rootDir, "first-party"),
+      claudeHome: path.join(rootDir, "claude-home"),
       config: { brandName: "CCA Win", websiteUrl: "https://portal.example.com", allowModeRelaunch: true },
     });
 
-    // Application menu appended in-place preserves strict object identity (`M9.menu === Menu.getApplicationMenu()`)
+    // The Windows hamburger retains the exact native Menu object.
     const stockAppMenu = electron.Menu.buildFromTemplate([
       { label: "文件", submenu: [{ label: "关闭" }] },
       { label: "帮助", submenu: [{ label: "关于" }] },
@@ -365,7 +441,7 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     assert.equal(electron.Menu.getApplicationMenu(), stockAppMenu);
     assert.equal(
       stockAppMenu.items.filter((i) => i.id === portal.CCA_CLAUDE_MENU_ID).length,
-      1,
+      0,
     );
 
     // Windows top-left hamburger menu invokes `Menu.getApplicationMenu().popup(...)`
@@ -374,7 +450,7 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     assert.equal(appPopupCalls, 2);
     assert.equal(
       stockAppMenu.items.filter((i) => i.id === portal.CCA_CLAUDE_MENU_ID).length,
-      1,
+      0,
     );
 
     // Windows right-click tray invokes `Tray.prototype.popUpContextMenu(menu)`
@@ -388,15 +464,617 @@ test("Claude portal preserves Windows Menu identity for hamburger popup and augm
     assert.ok(lastPoppedTrayMenu);
     const poppedLabels = lastPoppedTrayMenu.template.map((i) => i.id || i.label || i.type);
     assert.equal(poppedLabels.at(-1), "退出");
-    assert.ok(poppedLabels.includes(portal.CCA_CLAUDE_TRAY_ID));
+    assert.equal(lastPoppedTrayMenu, trayMenu);
+    assert.equal(poppedLabels.includes(portal.CCA_CLAUDE_TRAY_ID), false);
 
-    // Re-invoking with already-augmented menu remains idempotent
     tray.popUpContextMenu(lastPoppedTrayMenu);
     assert.equal(
       lastPoppedTrayMenu.template.filter((i) => i.id === portal.CCA_CLAUDE_TRAY_ID).length,
-      1,
+      0,
     );
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
+});
+
+test("Code sync skips incomplete and mismatched destination indexes", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cca-sync-"));
+  t.after(() => fs.rmSync(tmp, {recursive:true, force:true}));
+  const sourceRoot = path.join(tmp,"source");
+  const targetRoot = path.join(tmp,"target");
+  function index(root) {
+    const dir = path.join(root, "claude-code-sessions", "28d92e8d-e9e5-4b3c-8308-60d4b2c7543e", "00000000-0000-4000-8000-000000000001");
+    fs.mkdirSync(dir,{recursive:true});
+    return path.join(dir,"local_11223344.json");
+  }
+  const source = index(sourceRoot);
+  const target = index(targetRoot);
+  fs.writeFileSync(source, JSON.stringify({sessionId:"local_11223344",lastActivityAt:4102444800000}));
+  for (const raw of ['{"sessionId":', '{"sessionId":"other","lastActivityAt":1}']) {
+    fs.writeFileSync(target,raw);
+    assert.equal(portal.syncClaudeCodeSessions({sourceRoot,targetRoot,claudeHome:tmp}).synced,0);
+    assert.equal(fs.readFileSync(target,"utf8"),raw);
+  }
+  fs.writeFileSync(target,JSON.stringify({sessionId:"local_11223344",lastActivityAt:1}));
+  assert.equal(portal.syncClaudeCodeSessions({sourceRoot,targetRoot,claudeHome:tmp}).synced,1);
+});
+
+test("Code signature cleanup preserves a turn appended during staging", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cca-append-"));
+  t.after(() => fs.rmSync(home, {recursive:true, force:true}));
+  fs.mkdirSync(path.join(home,"projects"));
+  const file = path.join(home,"projects","session.jsonl");
+  const original = JSON.stringify({message:{content:[{type:"thinking",signature:"demo"}]}})+"\n";
+  const extra = JSON.stringify({message:{content:[{type:"text",text:"latest"}]}})+"\n";
+  fs.writeFileSync(file,original);
+  const write = fs.writeFileSync;
+  t.mock.method(fs,"writeFileSync",(name, ...args) => {
+    write(name,...args);
+    if (String(name).startsWith(file+".cca-tmp-")) write(file,extra,{flag:"a"});
+  });
+  assert.equal(portal.sanitizeClaudeCodeThinkingSignatures(home),0);
+  assert.equal(fs.readFileSync(file,"utf8"),original+extra);
+});
+
+test("Code sync does not guess an active account or organization from session counts", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cca-sync-ambiguous-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const sourceRoot = path.join(tmp, "source");
+  const targetRoot = path.join(tmp, "target");
+  const account = "28d92e8d-e9e5-4b3c-8308-60d4b2c7543e";
+  const org = "00000000-0000-4000-8000-000000000001";
+  function bucket(root, user, tenant) {
+    const dir = path.join(root, "claude-code-sessions", user, tenant);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  const source = bucket(sourceRoot, account, org);
+  const target = bucket(targetRoot, account, org);
+  const name = "local_11223344.json";
+  fs.writeFileSync(path.join(source, name), JSON.stringify({ sessionId: "local_11223344" }));
+  fs.writeFileSync(path.join(target, "local_99887766.json"), JSON.stringify({
+    sessionId: "local_99887766", cliSessionId: "target-session",
+  }));
+  fs.mkdirSync(path.join(tmp, "projects"));
+  const transcript = path.join(tmp, "projects", "target-session.jsonl");
+  const raw = JSON.stringify({ message: { content: [{ type: "thinking", signature: "demo" }] } });
+  fs.writeFileSync(transcript, raw);
+  for (const other of [
+    [sourceRoot, "00000000-0000-4000-8000-000000000002", org],
+    [targetRoot, account, "00000000-0000-4000-8000-000000000002"],
+  ]) {
+    const extra = bucket(...other);
+    assert.deepEqual(portal.syncClaudeCodeSessions({ sourceRoot, targetRoot, claudeHome: tmp }), {
+      synced: 0, sanitized: 0,
+    });
+    assert.equal(fs.existsSync(path.join(target, name)), false);
+    assert.equal(fs.existsSync(path.join(extra, name)), false);
+    assert.equal(fs.readFileSync(transcript, "utf8"), raw);
+    fs.rmdirSync(extra);
+  }
+  assert.equal(portal.syncClaudeCodeSessions({ sourceRoot, targetRoot, claudeHome: tmp }).synced, 1);
+});
+
+test("Claude balance checks managed route and privacy on both sides of a read", async (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-balance-"));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const local = path.join(rootDir, "CCA-Shared-State");
+  const lib = path.join(rootDir, "configLibrary");
+  const id = "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b";
+  fs.mkdirSync(local);
+  fs.mkdirSync(lib);
+  const pref = path.join(local, "privacy-mode.json");
+  fs.writeFileSync(pref, "false");
+  fs.writeFileSync(path.join(local, "privacy-display.guard"), "");
+  fs.writeFileSync(path.join(rootDir, "claude_desktop_config.json"), JSON.stringify({deploymentMode:"3p"}));
+  fs.writeFileSync(path.join(lib, id + ".json"), "{}");
+  const frame = { url: "app://-/index.html" };
+  const event = { sender: { mainFrame: frame }, senderFrame: frame };
+  let count = 0;
+  const setup = (readBalance) => {
+    const { electron, inspect } = createMockElectron();
+    portal.installClaudePortalMain(electron, {
+      rootDir, force: true, env: { LOCALAPPDATA: rootDir },
+      config: { brandName: "Fixture", balanceHelper: ["private-path", "digest"], actions: [] },
+      readBalance,
+    });
+    return (key) => inspect().handlers.get("cca-claude-portal:" + key);
+  };
+  const handlers = setup(async () => { count++; return 0; });
+  const read = handlers("balance");
+  assert.equal(await read(event), null);
+  fs.writeFileSync(path.join(lib, "_meta.json"), JSON.stringify({appliedId:id}));
+  assert.equal(await read({...event, senderFrame: {url:frame.url}}), null);
+  assert.equal(count, 0);
+  assert.equal(await read(event), 0);
+  assert.equal(await handlers("display")(event), true);
+  const state = await handlers("get-state")(event);
+  assert.equal(state.balanceEnabled, true);
+  assert.doesNotMatch(JSON.stringify(state), /private-path|digest/);
+  fs.writeFileSync(pref, "true");
+  assert.equal(await handlers("display")(event), false);
+  assert.equal(await setup(async () => 1)("balance")(event), null);
+  fs.writeFileSync(pref, "false");
+  const late = setup(async () => { fs.writeFileSync(pref, "true"); return 18; });
+  assert.equal(await late("balance")(event), null);
+  fs.writeFileSync(pref, "false");
+  fs.writeFileSync(path.join(rootDir, "claude_desktop_config.json"), JSON.stringify({deploymentMode:"1p"}));
+  const official = setup(async () => ({ identity: "a".repeat(64), amountCny: 2 }));
+  const saved = await official("balance")(event);
+  assert.equal(saved.amountCny, 2);
+  assert.ok(saved.updatedAt > 0);
+  assert.equal("identity" in saved, false);
+  assert.equal(await official("display")(event), true);
+  assert.equal((await official("balance")(event)).updatedAt, saved.updatedAt);
+  assert.equal(await setup(async () => null)("balance")(event), null);
+  const web = { url: "https://claude.ai/new" };
+  const page = { sender: {mainFrame: web}, senderFrame: web };
+  assert.equal((await official("balance")(page)).amountCny, 2);
+  web.url = "https://example.invalid/";
+  assert.equal(await official("balance")(page), null);
+});
+
+test("Claude main shares five-minute automatic attempts across windows, including failures, and throttles only explicit manual probes to five seconds", async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-clock-"));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const local = path.join(rootDir, "CCA-Shared-State");
+  fs.mkdirSync(local);
+  fs.writeFileSync(path.join(local, "privacy-mode.json"), "false");
+  fs.writeFileSync(path.join(local, "privacy-display.guard"), "");
+  const frame = { url: "https://claude.ai/new" };
+  const first = { sender: { mainFrame: frame }, senderFrame: frame };
+  const second = { sender: { mainFrame: frame }, senderFrame: frame };
+  let now = 0, calls = 0;
+  t.mock.method(performance, "now", () => now);
+  const identity = "a".repeat(64);
+  let response = null;
+  const { electron, inspect } = createMockElectron();
+  portal.installClaudePortalMain(electron, {
+    rootDir, force: true, env: { LOCALAPPDATA: rootDir },
+    config: { brandName: "Fixture", balanceHelper: ["private-path", "digest"], actions: [] },
+    readBalance: async () => { calls++; return response; },
+  });
+  const read = inspect().handlers.get("cca-claude-portal:balance");
+  assert.equal(await read(first, "auto"), null);
+  now += 299_999;
+  assert.equal(await read(second), null);
+  assert.equal(await read(first, "manual", "unexpected"), null);
+  assert.equal(await read(first, "unrecognized"), null);
+  assert.equal(calls, 1);
+  now++;
+  response = { identity, amountCny: 8.76 };
+  const saved = await read(second, "auto");
+  assert.equal(saved.amountCny, 8.76);
+  assert.equal(calls, 2);
+  now += 4_999;
+  assert.deepEqual(await read(first, "manual"), saved);
+  assert.equal(calls, 2);
+  now++;
+  response = { identity, amountCny: null };
+  assert.deepEqual(await read(second, "manual"), saved);
+  assert.equal(calls, 3);
+  now += 299_999;
+  assert.deepEqual(await read(first, "auto"), saved);
+  assert.equal(calls, 3);
+  now++;
+  response = { identity: "b".repeat(64), amountCny: null };
+  assert.equal(await read(first, "auto"), null);
+  assert.equal(await read(second, "auto"), null);
+  assert.equal(calls, 4);
+  now += 5_000;
+  const pending = Promise.withResolvers();
+  response = pending.promise;
+  const reads = [read(first, "manual"), read(second, "manual")];
+  pending.resolve({ identity, amountCny: 0 });
+  assert.deepEqual((await Promise.all(reads)).map(item => item.amountCny), [0, 0]);
+  assert.equal(calls, 5);
+
+  // Hold the first window at its final privacy check. The second window
+  // must see the new result even if it finishes that check first.
+  now += 5_000;
+  response = { identity, amountCny: 4.25 };
+  const reached = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const readFile = fs.promises.readFile;
+  let privacyReads = 0;
+  t.mock.method(fs.promises, "readFile", async (file, ...args) => {
+    if (file === path.join(local, "privacy-mode.json") && ++privacyReads === 2) {
+      reached.resolve();
+      await resume.promise;
+    }
+    return readFile(file, ...args);
+  });
+  const slow = read(first, "manual");
+  await reached.promise;
+  let fast;
+  try {
+    fast = await read(second, "manual");
+  } finally {
+    resume.resolve();
+  }
+  assert.equal(fast?.amountCny, 4.25);
+  assert.deepEqual(await slow, fast);
+  assert.equal(calls, 6);
+});
+
+async function mountClaudePreload(t, handlers = {}, clock = {}) {
+  const { Window } = await import("happy-dom");
+  const win = new Window({ url: "https://claude.ai/new" });
+  t.after(() => win.happyDOM.close());
+  const document = win.document;
+  const state = { mode: "1p", hasSaved3pProfile: true, allowModeRelaunch: true };
+  let adapter;
+  let view;
+  const sandbox = {
+    window: win, document, Event: win.Event, HTMLTextAreaElement: win.HTMLTextAreaElement,
+    setTimeout, clearTimeout, ...clock, navigator: { clipboard: { writeText: async () => { throw new Error("denied"); } } },
+    createCcaUnifiedPortalWidget: (callbacks) => {
+      adapter = callbacks;
+      callbacks.onMounted({ render: (next) => { view = next; }, isOpen: () => true });
+    },
+    ipcRenderer: {
+      invoke: async (channel, arg) => {
+        const action = channel.split(":").pop();
+        if (handlers[action]) return handlers[action](arg);
+        if (action === "get-state") return { ...state };
+        return { ok: true };
+      },
+    },
+  };
+  const preload = fs.readFileSync(path.join(__dirname, "../crates/adapters/claude/src/portal/preload.js"), "utf8");
+  runPortalPreload(preload, sandbox);
+  await new Promise(resolve => setImmediate(resolve));
+  return { adapter, state, document, view: () => view };
+}
+
+test("Claude narrow sign-in views can open the portal and confirm a saved gateway without an account", async t => {
+  const { Window } = await import("happy-dom");
+  const source = fs.readFileSync(path.join(__dirname, "../crates/adapters/claude/src/portal/preload.js"), "utf8");
+  for (const url of ["https://claude.ai/", "https://claude.ai/login?returnTo=/new", "app://localhost/login"]) {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-login-"));
+    t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+    const lib = path.join(rootDir, "configLibrary");
+    const meta = path.join(lib, "_meta.json");
+    fs.mkdirSync(lib);
+    fs.writeFileSync(meta, JSON.stringify({ entries: [{ id: "fixture" }] }));
+    fs.writeFileSync(path.join(lib, "fixture.json"), JSON.stringify({
+      inferenceGatewayBaseUrl: "https://gateway.example.com", inferenceGatewayApiKey: "test-only",
+    }));
+    const { electron, inspect } = createMockElectron();
+    portal.installClaudePortalMain(electron, {
+      force: true, rootDir, firstPartyRootDir: path.join(rootDir, "missing"),
+      argv: ["Claude.exe", portal.FIRST_PARTY_FLAG],
+      config: { brandName: "Fixture", allowModeRelaunch: true },
+    });
+    const frame = { url };
+    const event = { sender: { mainFrame: frame }, senderFrame: frame };
+    const win = new Window({ url, width: 360, height: 600 });
+    t.after(() => win.happyDOM.close());
+    win.document.body.innerHTML = '<main><button>Log in</button></main>';
+    runPortalPreload(source, {
+      window: win, document: win.document, NodeFilter: win.NodeFilter,
+      MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
+      setTimeout: win.setTimeout.bind(win), clearTimeout: win.clearTimeout.bind(win),
+      ipcRenderer: { invoke: (channel, arg) => inspect().handlers.get(channel)(event, arg) },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    const shadow = win.document.getElementById("cca-claude-portal-host").shadowRoot;
+    const click = element => {
+      const e = new win.MouseEvent("click", { bubbles: true, cancelable: true });
+      Object.defineProperty(e, "isTrusted", { value: true });
+      element.dispatchEvent(e);
+    };
+    const toggle = shadow.querySelector("[data-cca-claude-toggle]");
+    assert.equal(toggle.getAttribute("data-cca-claude-layout"), "collapsed", url);
+    click(toggle);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    const action = shadow.querySelector(".actions .pill:not(.primary):not(.compact)");
+    assert.match(action.textContent, /切换至 Fixture 网关/);
+    click(action);
+    assert.equal(inspect().relaunchCalls.length, 0);
+    assert.equal(JSON.parse(fs.readFileSync(meta, "utf8")).appliedId, undefined);
+    click(shadow.querySelector(".actions .primary"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(JSON.parse(fs.readFileSync(meta, "utf8")).appliedId, "fixture");
+    assert.equal(portal.readCurrentClaudeMode(rootDir), "3p");
+    assert.deepEqual(inspect().relaunchCalls, [{ args: [portal.RESTARTED_FLAG] }]);
+    const state = await inspect().handlers.get("cca-claude-portal:get-state")(event);
+    assert.equal(state.mode, url.startsWith("app:") ? "3p" : "1p");
+  }
+});
+
+test("Claude preload distinguishes five-minute panel refresh from a manual click and preserves the deadline on focus", async t => {
+  const calls = [], timers = new Set();
+  let now = 50_000;
+  const clock = {
+    Date: { now: () => now },
+    setTimeout: (run, delay) => {
+      const timer = { run, delay };
+      timers.add(timer);
+      return timer;
+    },
+    clearTimeout: timer => timers.delete(timer),
+  };
+  const poll = () => [...timers].find(timer => timer.delay > 2000);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const { adapter, document, view } = await mountClaudePreload(t, {
+    "get-state": () => ({ mode: "1p", balanceEnabled: true }),
+    balance: reason => { calls.push(reason); return { amountCny: 9, updatedAt: 50_000 }; },
+    display: () => true,
+  }, clock);
+  assert.deepEqual(calls, ["auto"]);
+  assert.equal(view().balanceText, "剩余额度 ¥9.00");
+  assert.equal(poll().delay, 300_000);
+  now += 4_999;
+  await adapter.onRefresh();
+  adapter.onOpen();
+  await settle();
+  assert.deepEqual(calls, ["auto"]);
+  now++;
+  await adapter.onRefresh();
+  assert.deepEqual(calls, ["auto", "manual"]);
+  assert.equal(poll().delay, 300_000);
+  const win = document.defaultView;
+  win.dispatchEvent(new win.Event("blur"));
+  assert.equal(view().remainingText, "");
+  assert.equal(timers.size, 0);
+  now += 60_000;
+  win.dispatchEvent(new win.Event("focus"));
+  await settle();
+  assert.deepEqual(calls, ["auto", "manual", "auto"]);
+  assert.equal(poll().delay, 240_000);
+  now += poll().delay;
+  poll().run();
+  await settle();
+  assert.deepEqual(calls, ["auto", "manual", "auto", "auto"]);
+  assert.equal(poll().delay, 300_000);
+  adapter.onOpenChange(false);
+  assert.equal(poll(), undefined);
+});
+
+test("Claude handoff retains unavailable drafts and reports clipboard failure accurately", async t => {
+  let cleared = 0;
+  const { adapter, document, view, state } = await mountClaudePreload(t, {
+    "take-handoff": () => ({ handoff: { fromMode: "3p", content: "progress" } }),
+    "clear-handoff": () => { cleared++; return { ok: true }; },
+  });
+  state.hasPendingHandoff = true;
+  await adapter.onRefresh();
+  document.execCommand = () => { throw new Error("clipboard unavailable"); };
+  const taking = adapter.onSecondaryAction();
+  assert.equal(view().busy, true);
+  assert.equal(view().switchHint, "");
+  await taking;
+  assert.equal(cleared, 0);
+  assert.match(view().errorText, /重试/);
+  assert.equal(document.querySelector("textarea"), null);
+  assert.match(view().secondaryActionLabel, /填入/);
+
+  document.body.innerHTML = '<textarea aria-label="Composer">draft</textarea>';
+  const editor = document.querySelector("textarea");
+  editor.getBoundingClientRect = () => ({ width: 300, height: 80 });
+  await adapter.onSecondaryAction();
+  assert.match(editor.value, /^draft\n\n[\s\S]*progress/);
+  assert.equal(cleared, 1);
+  assert.match(view().noteText, /已填入/);
+  assert.doesNotMatch(view().noteText, /并备份|已复制/);
+});
+
+test("Claude shows the confirmed destination only during the switch and restores the route on failure", async t => {
+  const switches = [];
+  const request = Promise.withResolvers();
+  const { adapter, state, view } = await mountClaudePreload(t, {
+    "switch-mode": payload => { switches.push({ ...payload }); return request.promise; },
+  });
+  state.brandName = "Fixture";
+  state.hasCodeSessions = true;
+  await adapter.onRefresh();
+  adapter.onSwitch();
+  assert.equal(view().switchHint, "");
+  assert.equal(view().routeText, "官方订阅");
+  assert.match(view().noteText, /重启.*Code/);
+  const switching = adapter.onConfirmSecondary();
+  assert.equal(view().busy, true);
+  assert.equal(view().confirmPending, false);
+  assert.equal(view().routeLabel, "目标线路");
+  assert.equal(view().routeText, "Fixture 网关");
+  assert.equal(view().activeSlot, "official");
+  assert.match(view().switchHint, /重启/);
+  assert.equal(view().noteText, "");
+  adapter.onSwitch();
+  await adapter.onConfirmSwitch();
+  await adapter.onConfirmSecondary();
+  assert.deepEqual(switches, [{ targetMode: "3p", confirmed: true }]);
+  request.reject(new Error("IPC failed"));
+  await switching;
+  assert.equal(view().busy, false);
+  assert.equal(view().switchHint, "");
+  assert.equal(view().routeLabel, "当前线路");
+  assert.equal(view().routeText, "官方订阅");
+  assert.match(view().errorText, /重试/);
+});
+
+test("Claude handoff is offered at confirmation and keeps repeated short turns only when chosen", async t => {
+  let saved;
+  const switches = [];
+  const { adapter, document, view } = await mountClaudePreload(t, {
+    "save-handoff": (payload) => { saved = payload; return { ok: true }; },
+    "switch-mode": (payload) => { switches.push({ ...payload }); return { ok: true }; },
+  });
+  document.body.innerHTML = [
+    '<main><article><div data-testid="user-message">好</div></article>',
+    '<article><div class="font-claude-response">next</div>',
+    '<div role="dialog">hidden dialog</div><textarea>draft</textarea></article>',
+    '<article><div data-testid="user-message">好</div></article></main>',
+  ].join("");
+  await adapter.onRefresh();
+  assert.equal(view().secondaryActionLabel, "");
+  await adapter.onSecondaryAction();
+  assert.equal(saved, undefined);
+  adapter.onSwitch();
+  assert.equal(view().confirmLabel, "带上当前对话并切换");
+  assert.equal(view().confirmSecondaryLabel, "仅切换线路");
+  assert.match(view().noteText, /网关.*重启.*本机.*不会自动发送/);
+  adapter.onCancelSwitch();
+  await adapter.onConfirmSwitch();
+  assert.deepEqual(switches, []);
+  adapter.onSwitch();
+  await adapter.onConfirmSecondary();
+  assert.equal(saved, undefined);
+  assert.deepEqual(switches, [{ targetMode: "3p", confirmed: true }]);
+  adapter.onSwitch();
+  await adapter.onConfirmSwitch();
+  assert.equal(saved.content, "【用户】\n好\n\n---\n\n【Claude】\nnext\n\n---\n\n【用户】\n好");
+  assert.equal(switches.length, 2);
+});
+
+test("Claude offers Code sync without a chat and skips it on route-only switches", async t => {
+  const switches = [];
+  let saved = 0;
+  const { adapter, document, state, view } = await mountClaudePreload(t, {
+    "save-handoff": () => { saved++; return { ok: true }; },
+    "switch-mode": (payload) => { switches.push({ ...payload }); return { ok: true }; },
+  });
+  document.body.innerHTML = "<main><p>Welcome</p><article><button>Menu</button></article></main>";
+  adapter.onSwitch();
+  assert.equal(view().confirmLabel, "确认切换");
+  assert.equal(view().confirmSecondaryLabel, "");
+  await adapter.onConfirmSecondary();
+  assert.equal(switches.length, 0);
+  state.mode = "3p";
+  state.hasCodeSessions = true;
+  await adapter.onRefresh();
+  adapter.onSwitch();
+  assert.equal(view().confirmLabel, "带上任务进展并切换");
+  assert.equal(view().confirmSecondaryLabel, "仅切换线路");
+  assert.match(view().noteText, /官方订阅.*重启.*Code/);
+  await adapter.onConfirmSecondary();
+  adapter.onSwitch();
+  const switching = adapter.onConfirmSwitch();
+  assert.equal(view().routeLabel, "目标线路");
+  assert.equal(view().routeText, "官方订阅");
+  assert.equal(view().activeSlot, "provider");
+  await switching;
+  assert.equal(view().switchHint, "");
+  assert.equal(saved, 0);
+  assert.deepEqual(switches, [
+    { targetMode: "1p", confirmed: true },
+    { targetMode: "1p", confirmed: true, syncCode: true },
+  ]);
+});
+
+test("Claude main process checks for eligible Code indexes and copies only on explicit consent", async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cca-code-choice-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const rootDir = path.join(tmp, "provider");
+  const firstPartyRootDir = path.join(tmp, "official");
+  const bucket = (root) => path.join(root, "claude-code-sessions",
+    "28d92e8d-e9e5-4b3c-8308-60d4b2c7543e", "00000000-0000-4000-8000-000000000001");
+  fs.mkdirSync(bucket(rootDir), { recursive: true });
+  fs.mkdirSync(bucket(firstPartyRootDir), { recursive: true });
+  const config = path.join(rootDir, "claude_desktop_config.json");
+  const original = JSON.stringify({ deploymentMode: "3p" });
+  fs.writeFileSync(config, original);
+  const { electron, inspect } = createMockElectron();
+  portal.installClaudePortalMain(electron, {
+    force: true, rootDir, firstPartyRootDir, claudeHome: tmp,
+    config: { brandName: "Fixture", allowModeRelaunch: true },
+  });
+  const frame = { url: "app://-/index.html" };
+  const event = { senderFrame: frame, sender: { mainFrame: frame } };
+  const getState = inspect().handlers.get("cca-claude-portal:get-state");
+  const switchMode = inspect().handlers.get("cca-claude-portal:switch-mode");
+  const file = "local_11223344.json";
+  const src = path.join(bucket(rootDir), file);
+  const dst = path.join(bucket(firstPartyRootDir), file);
+  assert.equal((await getState(event)).hasCodeSessions, false);
+  fs.writeFileSync(src, "{");
+  assert.equal((await getState(event)).hasCodeSessions, false);
+  fs.writeFileSync(src, JSON.stringify({ sessionId: "local_11223344" }));
+  const state = await getState(event);
+  assert.equal(state.hasCodeSessions, true);
+  assert.doesNotMatch(JSON.stringify(state), /local_11223344/);
+  await switchMode(event, { targetMode: "1p", confirmed: true });
+  assert.equal(fs.existsSync(dst), false);
+  fs.writeFileSync(config, original);
+  const result = await switchMode(event, { targetMode: "1p", confirmed: true, syncCode: true });
+  assert.equal(result.codeSync.synced, 1);
+  assert.equal(fs.readFileSync(dst, "utf8"), fs.readFileSync(src, "utf8"));
+});
+
+test("Claude refresh and link errors are visible and stale switches cannot be confirmed", async t => {
+  const handlers = { "open-action": () => ({ ok: false }) };
+  let switches = 0;
+  handlers["switch-mode"] = () => { switches++; return { ok: true }; };
+  const { adapter, view } = await mountClaudePreload(t, handlers);
+  assert.equal(await adapter.onRefresh(), true);
+  await adapter.onOpenAction("missing");
+  assert.match(view().errorText, /打开/);
+  adapter.onSwitch();
+  assert.equal(view().confirmPending, true);
+  handlers["get-state"] = () => { throw new Error("unavailable"); };
+  assert.equal(await adapter.onRefresh(), false);
+  assert.equal(view().activeSlot, "unknown");
+  assert.equal(view().allowSwitch, false);
+  await adapter.onConfirmSwitch();
+  assert.equal(switches, 0);
+});
+
+test("Claude ignores an older failed state read and clears only recovered route errors on focus", async t => {
+  const handlers = {};
+  const { adapter, document, state, view } = await mountClaudePreload(t, handlers);
+  const delayed = Promise.withResolvers();
+  handlers["get-state"] = () => delayed.promise;
+  const older = adapter.onRefresh();
+  state.balanceEnabled = true;
+  state.actions = [{ id: "balance", label: "充值" }];
+  delete handlers["get-state"];
+  handlers.balance = () => null;
+  assert.equal(await adapter.onRefresh(), true);
+  delayed.resolve({ ok: false });
+  assert.equal(await older, null);
+  assert.equal(view().activeSlot, "official");
+  assert.equal(view().errorText, "");
+  assert.equal(view().actions[0].id, "balance");
+  assert.equal(view().remainingText, "");
+
+  handlers["get-state"] = () => null;
+  assert.equal(await adapter.onRefresh(), false);
+  assert.match(view().errorText, /无法读取线路状态/);
+  delete handlers["get-state"];
+  const win = document.defaultView;
+  win.dispatchEvent(new win.Event("focus"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view().activeSlot, "official");
+  assert.equal(view().errorText, "");
+  adapter.onOpenChange(false);
+});
+
+test("Claude ignores superseded link replies without masking a real switch error", async t => {
+  const handlers = {};
+  const { adapter, state, view } = await mountClaudePreload(t, handlers);
+  const late = Promise.withResolvers();
+  handlers["open-action"] = () => late.promise;
+  const older = adapter.onOpenAction("balance");
+  handlers["open-action"] = () => ({ ok: true });
+  await adapter.onOpenAction("balance");
+  late.resolve({ ok: false });
+  await older;
+  assert.equal(view().errorText, "");
+  state.hasSaved3pProfile = false;
+  await adapter.onRefresh();
+  adapter.onSwitch();
+  await adapter.onOpenAction("balance");
+  assert.equal(view().errorText, "尚未配置网关线路");
+});
+
+test("Claude installs the footer without accessing native menu or window classes", () => {
+  const { electron, inspect } = createMockElectron();
+  for (const key of ["Menu", "Tray", "BrowserWindow"]) {
+    Object.defineProperty(electron, key, { get() { throw new Error("native menu unavailable"); } });
+  }
+  const result = portal.installClaudePortalMain(electron, { force: true, config: { brandName: "Fixture" } });
+  assert.equal(result.installed, true);
+  assert.equal(typeof inspect().handlers.get("cca-claude-portal:get-state"), "function");
 });

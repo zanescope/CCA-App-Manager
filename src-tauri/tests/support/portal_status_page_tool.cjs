@@ -6,13 +6,26 @@ const { appendFileSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 
 const server = resolve(process.argv[2]);
-const catalog = require(join(server, 'catalog.json'));
+const exported = require(join(server, 'catalog.json'));
 const api = require(join(server, 'navigation.cjs'));
 const { createNavigation } = api;
 const status = { field: 'accountStatusUrl', action: 'account_status', name: 'open_codex_status_page', receipt: 'cca/statusPage' };
 const official = { field: 'officialPreviewUrl', action: 'switch_official', name: 'open_codex_official_preview', receipt: 'cca/officialPreview' };
 const saved = { field: 'savedProviderPreviewUrl', action: 'switch_saved_provider', name: 'open_codex_saved_provider_preview', receipt: 'cca/savedProviderPreview' };
 const targets = [status, official, saved];
+
+// Run both delivery policies on every CI host. Keep the signed pipe test on
+// the actual unmodified package, including its macOS manager URLs.
+function catalogFor(platform, input = exported) {
+  const scheme = platform === 'darwin' ? 'cca:' : 'cca-portal:';
+  const spec = { ...input };
+  for (const { field } of targets) {
+    if (field in spec) spec[field] = spec[field].replace(/^cca(?:-portal)?:/, scheme);
+  }
+  return spec;
+}
+const catalog = catalogFor('win32');
+assert.deepEqual(exported, catalogFor(process.platform));
 
 function route(spec, target, dispatch, platform = 'win32') {
   return createNavigation(spec, dispatch, platform).find(r => r.tool.name === target.name);
@@ -21,6 +34,7 @@ function route(spec, target, dispatch, platform = 'win32') {
 async function fixedRoute(target) {
   const others = targets.filter(candidate => candidate !== target);
   const url = catalog[target.field];
+  const macURL = catalogFor('darwin')[target.field];
   assert.ok(url.endsWith('&app=codex&action=' + target.action));
   for (const invalid of [
     url.replace('app=codex', 'app=claude'), ...others.map(other => url.replace(target.action, other.action)),
@@ -30,6 +44,9 @@ async function fixedRoute(target) {
     url.replace('flavor=', 'flavor=other'), null,
   ]) {
     assert.equal(route({ ...catalog, [target.field]: invalid }, target), undefined);
+    if (invalid !== macURL) {
+      assert.equal(route({ ...catalog, [target.field]: invalid }, target, null, 'darwin'), undefined);
+    }
   }
   for (const change of [{ name: 'other' }, { bridgeId: 'wrong' }, { client: 'claude' }]) {
     assert.equal(route({ ...catalog, ...change }, target), undefined);
@@ -38,12 +55,15 @@ async function fixedRoute(target) {
   assert.equal(route({ ...catalog, bridgeId, name: bridgeId + '-sidebar',
     [target.field]: 'cca-portal://portal?flavor=Community&portal=a&app=codex&action=' + target.action }, target), undefined);
   assert.equal(route(catalog, target, null, 'unknown'), undefined);
-  for (const platform of ['darwin', 'linux']) {
+  for (const change of [{ name: 'other' }, { bridgeId: 'wrong' }, { client: 'claude' }]) {
+    assert.equal(route({ ...catalogFor('darwin'), ...change }, target, null, 'darwin'), undefined);
+  }
+  for (const [platform, spec] of [['darwin', catalog], ['darwin', catalogFor('darwin')], ['linux', catalog]]) {
     const calls = [];
-    const local = route(catalog, target, (...args) => calls.push(args), platform);
-    if (target !== status) {
+    const local = route(spec, target, (...args) => calls.push(args), platform);
+    if (platform === 'darwin' || target !== status) {
       assert.equal(await local.open(), 'dispatched');
-      assert.deepEqual(calls, [[url, platform]]);
+      assert.deepEqual(calls, [[platform === 'darwin' ? macURL : url, platform]]);
     } else assert.equal(local, undefined);
   }
 
@@ -72,7 +92,7 @@ async function fixedRoute(target) {
 
 function instrumentedServer(target) {
   let dispatches = 0;
-  api.createNavigation = spec => createNavigation(spec, async fixed => {
+  api.createNavigation = spec => createNavigation(catalogFor('win32', spec), async fixed => {
     assert.equal(fixed, catalog[target.field]);
     dispatches++;
   }, 'win32');
@@ -128,15 +148,15 @@ function stdio(target) {
 // only the OS dispatch in the isolated fixture, independent of that pipe.
 function signedPipeServer(receipt) {
   api.createNavigation = spec => createNavigation(spec, async url => {
-    const marker = new Map([[catalog.accountStatusUrl, 'dispatched\n'], [catalog.officialPreviewUrl, 'preview\n'],
-      [catalog.savedProviderPreviewUrl, 'saved-preview\n']]).get(url);
+    const marker = new Map([[exported.accountStatusUrl, 'dispatched\n'], [exported.officialPreviewUrl, 'preview\n'],
+      [exported.savedProviderPreviewUrl, 'saved-preview\n']]).get(url);
     assert.ok(marker);
     appendFileSync(receipt, marker);
   });
   require(join(server, 'stdio.cjs'));
 }
 
-async function windowsShellDispatch() {
+async function systemShellDispatch() {
   // Exercise the actual command builder. Only the OS call is replaced; the
   // test must never open a host window or inspect its installed associations.
   const childProcess = require('node:child_process');
@@ -152,6 +172,20 @@ async function windowsShellDispatch() {
   const modulePath = require.resolve(join(server, 'navigation.cjs'));
   delete require.cache[modulePath];
   try {
+    const macCatalog = catalogFor('darwin');
+    const macRoutes = require(modulePath).createNavigation(macCatalog, undefined, 'darwin');
+    for (const target of targets) {
+      const page = macRoutes.find(route => route.tool.name === target.name);
+      installed = false;
+      assert.equal(await page.open(), 'unavailable');
+      installed = true;
+      assert.equal(await page.open(), 'dispatched');
+      assert.equal(shellCalls.length, 2);
+      for (const { program, args } of shellCalls.splice(0)) {
+        assert.equal(program, '/usr/bin/open');
+        assert.deepEqual(args, [macCatalog[target.field]]);
+      }
+    }
     const routes = require(modulePath).createNavigation(catalog, undefined, 'win32');
     for (const [index, target] of targets.entries()) {
       const page = routes.find(route => route.tool.name === target.name);
@@ -184,7 +218,7 @@ async function run() {
     await fixedRoute(target);
     stdio(target);
   }
-  await windowsShellDispatch();
+  await systemShellDispatch();
 }
 if (process.argv[3] === 'signed-pipe-stdio') signedPipeServer(process.argv[4]);
 else if (process.argv[3] === 'instrumented-stdio') instrumentedServer(targets.find(t => t.name === process.argv[4]));

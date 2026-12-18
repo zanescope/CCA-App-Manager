@@ -5,6 +5,7 @@ export interface SelectOption {
   value: string;
   label: string;
   group?: string;
+  badge?: string;
   disabled?: boolean;
 }
 
@@ -256,6 +257,7 @@ export function Select({
                 onClick={() => commitSelection(option)}
               >
                 <span className="custom-select-option-label">{option.label}</span>
+                {option.badge && <span className="custom-select-badge">{option.badge}</span>}
                 {isSelected && <CheckIcon size={14} className="custom-select-check" />}
               </button>
             );

@@ -1,8 +1,9 @@
 //! Bounded native protocol requests. Raw payloads stay inside the verifier.
 use super::ProbeUsage;
-use crate::{ApiProtocol, CancellationToken, Result, VerifierError};
-use http_transport::{AddressPolicy, PinnedClients, TransportError};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use crate::http::{auth_headers, is_json, read_body};
+use crate::{ApiProtocol, AuthMode, CancellationToken, Result, VerifierError};
+use http_transport::{AddressPolicy, PinnedClients};
+use reqwest::header::{HeaderMap, CONTENT_TYPE};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -14,6 +15,7 @@ pub(super) const TOOL_NAME: &str = "record_marker";
 
 pub(super) struct Adapter<'a> {
     pub protocol: ApiProtocol,
+    pub auth: AuthMode,
     pub base: &'a Url,
     pub model: &'a str,
     pub key: &'a str,
@@ -42,40 +44,22 @@ impl Reply {
 }
 
 fn has_error(body: &Value) -> bool {
-    body.get("error").is_some_and(|e| !e.is_null())
+    crate::reports_failure(body)
+        || body.get("error").is_some_and(|e| !e.is_null())
         || body.get("type").and_then(Value::as_str) == Some("error")
 }
 
-fn auth(protocol: ApiProtocol, key: &str) -> Result<HeaderMap> {
-    if key.trim().is_empty() || key.len() > 8192 {
-        return Err(VerifierError::EmptyApiKey);
-    }
-    let mut headers = HeaderMap::new();
-    let invalid = |_| VerifierError::InvalidPlan("鉴权信息包含无效字符");
-    let mut value = HeaderValue::from_str(key).map_err(invalid)?;
-    match protocol {
-        ApiProtocol::OpenAi => {
-            let bearer = privacy_redact::SecretString::new(format!("Bearer {key}"));
-            value = HeaderValue::from_str(bearer.expose_secret()).map_err(invalid)?;
-            value.set_sensitive(true);
-            headers.insert(AUTHORIZATION, value);
-        }
-        ApiProtocol::Anthropic => {
-            value.set_sensitive(true);
-            headers.insert("x-api-key", value);
-            headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-        }
-        ApiProtocol::Gemini => {
-            value.set_sensitive(true);
-            headers.insert("x-goog-api-key", value);
-        }
-    }
-    Ok(headers)
-}
-
 impl Adapter<'_> {
+    fn headers(&self) -> Result<HeaderMap> {
+        if self.key.trim().is_empty() || self.key.len() > 8192 {
+            return Err(VerifierError::EmptyApiKey);
+        }
+        auth_headers(self.protocol, self.key, self.auth)
+            .map_err(|_| VerifierError::InvalidPlan("鉴权信息包含无效字符"))
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
-        auth(self.protocol, self.key)?;
+        self.headers()?;
         self.endpoint(Operation::Generate)?;
         Ok(())
     }
@@ -99,10 +83,7 @@ impl Adapter<'_> {
             (Anthropic, Generate) => "v1/messages".into(),
             (Anthropic, CountTokens) => "v1/messages/count_tokens".into(),
             (Gemini, action) => {
-                let model = self.model.strip_prefix("models/").unwrap_or(self.model);
-                if model.contains(['/', ':']) {
-                    return Err(VerifierError::InvalidPlan("Gemini 模型标识无效"));
-                }
+                let model = super::plan::gemini_model_id(self.model)?;
                 let verb = match action {
                     Generate => "generateContent",
                     CountTokens => "countTokens",
@@ -191,7 +172,7 @@ impl Adapter<'_> {
     }
 
     pub(super) async fn call(&self, endpoint: &Url, payload: &Value) -> Result<Reply> {
-        let headers = auth(self.protocol, self.key)?;
+        let headers = self.headers()?;
         let bytes = serde_json::to_vec(payload)
             .map_err(|_| VerifierError::InvalidPlan("核验请求编码失败"))?;
         if bytes.len() > REQUEST_LIMIT {
@@ -199,7 +180,7 @@ impl Adapter<'_> {
         }
         let call = async {
             let started = Instant::now();
-            let mut response = self
+            let response = self
                 .pool
                 .post_json(
                     AddressPolicy::PublicHttpsOrLocalService,
@@ -208,54 +189,22 @@ impl Adapter<'_> {
                     bytes,
                     CALL_TIMEOUT,
                 )
-                .await
-                .map_err(|error| match error {
-                    TransportError::Policy(reason) => VerifierError::InvalidUrl(reason.into()),
-                    TransportError::Dns => VerifierError::Dns,
-                    TransportError::Http(error) => VerifierError::Http(error),
-                })?;
+                .await?;
             let status = response.status().as_u16();
-            let json_mime = response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .map(|raw| {
-                    raw.split(';')
-                        .next()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_ascii_lowercase()
-                })
-                .is_some_and(|mime| {
-                    mime == "application/json"
-                        || (mime.starts_with("application/") && mime.ends_with("+json"))
-                });
-            let mut reply = Reply {
-                status,
-                latency_ms: 0,
-                body: None,
+            let body = if response.headers().get(CONTENT_TYPE).is_some_and(is_json) {
+                read_body(response, BODY_LIMIT)
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            } else {
+                None
             };
-            if json_mime
-                && response
-                    .content_length()
-                    .is_none_or(|length| length <= BODY_LIMIT as u64)
-            {
-                let mut bytes = Vec::new();
-                loop {
-                    match response.chunk().await {
-                        Ok(Some(chunk)) if chunk.len() <= BODY_LIMIT - bytes.len() => {
-                            bytes.extend(&chunk)
-                        }
-                        Ok(None) => {
-                            reply.body = serde_json::from_slice(&bytes).ok();
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-            }
-            reply.latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-            Ok(reply)
+            let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            Ok(Reply {
+                status,
+                latency_ms,
+                body,
+            })
         };
         tokio::select! {
             biased;
@@ -266,12 +215,21 @@ impl Adapter<'_> {
 
     pub(super) fn text(&self, response: &Value) -> Option<String> {
         let text: String = match self.protocol {
-            ApiProtocol::Anthropic => response["content"]
-                .as_array()?
-                .iter()
-                .filter(|block| block["type"] == "text")
-                .filter_map(|block| block["text"].as_str())
-                .collect(),
+            ApiProtocol::Anthropic => {
+                // Some compatible gateways omit the reason. An explicit partial
+                // turn, refusal or tool request is never a completed text sample.
+                if let Some(reason) = response.get("stop_reason") {
+                    if !matches!(reason.as_str(), Some("end_turn" | "stop_sequence")) {
+                        return None;
+                    }
+                }
+                response["content"]
+                    .as_array()?
+                    .iter()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .collect()
+            }
             ApiProtocol::OpenAi if response["status"] == "completed" => response["output"]
                 .as_array()?
                 .iter()

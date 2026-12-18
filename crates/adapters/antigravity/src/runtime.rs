@@ -36,6 +36,8 @@ const STANDALONE_APP_CHROME_SELECTORS: &[&str] = &[
     "body.theme-standalone [role='menubar']",
     "body.theme-standalone [role='listbox']",
     "body.theme-standalone [role='tooltip']",
+    "body.theme-standalone [data-testid='toast-notification']",
+    "body.theme-standalone [data-testid='toast-permission']",
     "body.theme-standalone [data-cca-i18n-scope]",
     "body.theme-standalone [data-testid^='window-control-']",
 ];
@@ -216,10 +218,7 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
     } else {
         ""
     };
-    let traditional = matches!(
-        pack.locale,
-        i18n_pack::PackLocale::ZhTw | i18n_pack::PackLocale::ZhHk
-    );
+    let traditional = pack.locale.is_traditional();
     let script = format!(
         r#"{begin}
 ;(function(){{
@@ -1150,4 +1149,21 @@ pub fn upsert_sentinel_block(preload_source: &str, runtime_block: &str) -> Resul
 
     let changed = updated != preload_source;
     Ok((updated, changed))
+}
+
+#[test]
+fn standalone_runtime_uses_traditional_labels_for_both_regions() {
+    use i18n_pack::{builtin_pack, PackLocale, TargetApp};
+
+    for &locale in PackLocale::bundled() {
+        let pack = builtin_pack(TargetApp::Antigravity, locale).unwrap();
+        let (runtime, _, _) =
+            render_antigravity_i18n_runtime_for_shell(&pack, BrandTitleMode::English, true)
+                .unwrap();
+        let expected = match locale {
+            PackLocale::ZhCn => "const CCA_TW = false;",
+            PackLocale::ZhTw | PackLocale::ZhHk => "const CCA_TW = true;",
+        };
+        assert!(runtime.contains(expected), "{locale:?}");
+    }
 }

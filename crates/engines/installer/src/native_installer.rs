@@ -8,6 +8,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +24,11 @@ use crate::records::{
     get_managed_install, upsert_managed_install, verify_managed_install_binding,
     ManagedInstallRecord,
 };
-use crate::{InstallerError, Result};
+use crate::{compare_dotted_versions, InstallerError, Result};
+
+fn same_version(a: &str, b: &str) -> bool {
+    a == b || compare_dotted_versions(a, b) == Some(Ordering::Equal)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeExecOutcome {
@@ -35,6 +40,10 @@ pub enum NativeExecOutcome {
 
 /// Injectable driver for system installers / uninstallers (testable without real OS installers).
 pub trait NativeInstallerDriver {
+    /// A user can cancel an interactive handoff without an exit status.
+    fn interactive_handoff(&self) -> bool {
+        false
+    }
     fn query_installed_version(&self, product_id: &str) -> Result<Option<String>>;
     fn run_installer(
         &self,
@@ -62,6 +71,10 @@ pub struct NativeInstallerIntent {
     pub app_id: String,
     pub product_id: String,
     pub expected_version: String,
+    /// The version before the user opened the installer. Older journals have
+    /// no such evidence, so they keep their conservative recovery behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
     pub installer_sha256: String,
     pub provenance: ManifestProvenance,
     pub state: NativeIntentState,
@@ -87,6 +100,131 @@ fn intent_file_path(lock: &TargetLockGuard) -> PathBuf {
 
 fn product_lock_anchor(shared: &SharedStateRoot, product_id: &str) -> PathBuf {
     shared.base_dir().join("native-products").join(product_id)
+}
+
+/// A desktop handoff tracks a product, not a particular copy of its bundle.
+/// Forget only that record after the last copy has moved to the Trash.
+pub fn forget_removed_desktop(
+    shared: &SharedStateRoot,
+    client: &str,
+    flavor_id: &str,
+    absent: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    validate_id(client)?;
+    let id = format!("{client}-native");
+    if get_managed_install(shared, &id)?.is_none() {
+        return Ok(());
+    }
+    let anchor = product_lock_anchor(shared, client);
+    let lock = shared.try_acquire_lock(
+        &anchor,
+        flavor_id,
+        &tx_engine::next_tx_id("forget"),
+        "native-unregister",
+    )?;
+    if intent_file_path(&lock).try_exists()? || !absent()? {
+        return Ok(());
+    }
+    verify_managed_install_binding(
+        shared,
+        &id,
+        client,
+        CatalogAppKind::Desktop,
+        InstallerKind::NativeInstaller,
+        &anchor,
+        None,
+        Some(client),
+    )?;
+    crate::records::remove_managed_install(shared, &id)?;
+    Ok(())
+}
+
+/// Finish an asynchronous desktop handoff only after fresh, unambiguous
+/// discovery under the product lock. This entry point cannot run an installer.
+/// Absence, cancellation and a still-running wizard leave the intent pending.
+pub fn reconcile_desktop_handoff(
+    shared: &SharedStateRoot,
+    client: &str,
+    flavor_id: &str,
+    audit: &dyn AuditSink,
+    observe: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    validate_id(client)?;
+    let anchor = product_lock_anchor(shared, client);
+    let (_, state) = shared.install_dir_for(&anchor)?;
+    let path = state.join("native-intent.json");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let lock = shared.try_acquire_lock(
+        &anchor,
+        flavor_id,
+        &tx_engine::next_tx_id("recheck"),
+        "native-recheck",
+    )?;
+    let path = intent_file_path(&lock);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let mut intent = read_intent(&path, &format!("{client}-native"), client, client)?;
+    if !matches!(&intent.provenance, ManifestProvenance::TrustedPinnedDigest { manifest_sha256, .. }
+        if tx_engine::is_sha256_hex(manifest_sha256))
+    {
+        return Err(InstallerError::ManualReviewRequired(
+            "原生安装缺少受信任的目录记录。".into(),
+        ));
+    }
+    let Some(version) = observe()? else {
+        return Ok(None);
+    };
+    if !same_version(&version, &intent.expected_version) {
+        return Ok(None);
+    }
+    verify_managed_install_binding(
+        shared,
+        &intent.install_id,
+        client,
+        CatalogAppKind::Desktop,
+        InstallerKind::NativeInstaller,
+        &anchor,
+        None,
+        Some(client),
+    )?;
+    persist_native_completion(shared, &lock, &intent, audit, true)?;
+    intent.state = NativeIntentState::Completed;
+    intent.updated_at = Utc::now().to_rfc3339();
+    write_atomic_json(&path, &intent, &format!("intent-{}", intent.tx_id))?;
+    retry_transient_fs(|| fs::remove_file(&path))?;
+    Ok(Some(version))
+}
+
+fn read_intent(
+    path: &Path,
+    install_id: &str,
+    app_id: &str,
+    product_id: &str,
+) -> Result<NativeInstallerIntent> {
+    let meta = fs::symlink_metadata(path)?;
+    tx_engine::checked_path(path)?;
+    if !meta.is_file() || meta.len() > 128 * 1024 {
+        return Err(InstallerError::ManualReviewRequired(
+            "原生安装记录的文件类型或路径异常。".into(),
+        ));
+    }
+    let prev: NativeInstallerIntent = serde_json::from_slice(&fs::read(path)?)?;
+    validate_id(&prev.tx_id)?;
+    if prev.schema_version != 1
+        || prev.product_id != product_id
+        || prev.app_id != app_id
+        || prev.install_id != install_id
+        || !tx_engine::is_sha256_hex(&prev.installer_sha256)
+        || compare_dotted_versions(&prev.expected_version, &prev.expected_version).is_none()
+    {
+        return Err(InstallerError::ManualReviewRequired(
+            "原生安装记录与当前产品不匹配。".into(),
+        ));
+    }
+    Ok(prev)
 }
 
 fn persist_native_completion(
@@ -132,7 +270,7 @@ fn persist_native_completion(
             files: vec![],
             note: if reconciled {
                 format!(
-                    "系统安装程序上次退出状态丢失，重启核对实际安装版本已为 {}，未重复启动安装程序",
+                    "重新核对实际安装版本已为 {}，未重复启动安装程序",
                     intent.expected_version
                 )
             } else {
@@ -172,33 +310,46 @@ pub fn run_or_reconcile_native_installer(
     // 1. Check any prior unfinished intent FIRST — even if the temporary installer file was
     //    already deleted after a crash, query the OS version before touching `installer_path`!
     if intent_path.try_exists()? {
-        let mut prev: NativeInstallerIntent = serde_json::from_slice(&fs::read(&intent_path)?)?;
-        if prev.product_id != product_id || prev.app_id != app_id || prev.install_id != install_id {
-            return Err(InstallerError::ManualReviewRequired(
-                "原生安装记录与当前产品不匹配。".into(),
-            ));
-        }
+        let mut prev = read_intent(&intent_path, install_id, app_id, product_id)?;
         if matches!(
             prev.state,
             NativeIntentState::Pending | NativeIntentState::NeedsManualReview
         ) {
             let observed = driver.query_installed_version(&prev.product_id)?;
-            if observed.as_deref() == Some(prev.expected_version.as_str()) {
+            if observed
+                .as_deref()
+                .is_some_and(|v| same_version(v, &prev.expected_version))
+            {
+                verify_managed_install_binding(
+                    shared,
+                    install_id,
+                    app_id,
+                    CatalogAppKind::Desktop,
+                    InstallerKind::NativeInstaller,
+                    &anchor,
+                    None,
+                    Some(product_id),
+                )?;
                 persist_native_completion(shared, &lock, &prev, audit_sink, true)?;
                 prev.state = NativeIntentState::Completed;
                 prev.updated_at = Utc::now().to_rfc3339();
                 write_atomic_json(&intent_path, &prev, &format!("intent-{}", prev.tx_id))?;
                 let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
-                if prev.expected_version == expected_version {
+                if same_version(&prev.expected_version, expected_version) {
                     return Ok(NativeInstallResolution::ReconciledAlreadyInstalled {
-                        version: prev.expected_version,
+                        version: observed.expect("version was checked"),
                         invoked_installer: false,
                     });
                 }
                 // The previous version finished late. The caller requested another
                 // release, so verify its artifact and proceed with that request below.
             } else if let Some(other_ver) = observed {
-                if other_ver != expected_version {
+                let cancelled = driver.interactive_handoff()
+                    && prev
+                        .previous_version
+                        .as_deref()
+                        .is_some_and(|old| same_version(&other_ver, old));
+                if !same_version(&other_ver, expected_version) && !cancelled {
                     prev.state = NativeIntentState::NeedsManualReview;
                     prev.updated_at = Utc::now().to_rfc3339();
                     write_atomic_json(&intent_path, &prev, &format!("intent-{}", prev.tx_id))?;
@@ -214,9 +365,12 @@ pub fn run_or_reconcile_native_installer(
             // P2-B: Crash occurred right after marking `Completed` and BEFORE deleting `native-intent.json`.
             // Query OS version & ensure record/audit completion FIRST — ONLY delete `native-intent.json`
             // AFTER reconciliation succeeds, so a transient OS query failure never loses the Completed marker!
-            if prev.expected_version == expected_version {
+            if same_version(&prev.expected_version, expected_version) {
                 let observed = driver.query_installed_version(&prev.product_id)?;
-                if observed.as_deref() == Some(expected_version) {
+                if observed
+                    .as_deref()
+                    .is_some_and(|v| same_version(v, expected_version))
+                {
                     match get_managed_install(shared, &prev.install_id)? {
                         None => persist_native_completion(shared, &lock, &prev, audit_sink, true)?,
                         Some(_) => verify_managed_install_binding(
@@ -232,7 +386,7 @@ pub fn run_or_reconcile_native_installer(
                     }
                     let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
                     return Ok(NativeInstallResolution::ReconciledAlreadyInstalled {
-                        version: prev.expected_version,
+                        version: observed.expect("version was checked"),
                         invoked_installer: false,
                     });
                 }
@@ -264,6 +418,28 @@ pub fn run_or_reconcile_native_installer(
     // A cancelled wizard can return zero. Keep it retryable when the installed
     // version is demonstrably unchanged, including a cancelled first install.
     let before = driver.query_installed_version(product_id)?;
+    // A same-version drag cannot be distinguished from a cancelled drag.
+    // Avoid recording ownership of an existing installation in that case.
+    if driver.interactive_handoff()
+        && before
+            .as_deref()
+            .is_some_and(|v| same_version(v, expected_version))
+    {
+        return Err(InstallerError::PreconditionFailed(
+            "已安装目标版本，无需再次打开安装包。".into(),
+        ));
+    }
+    // Another update can finish between the workbench preflight and this product lock.
+    if before.as_deref().is_some_and(|v| {
+        !matches!(
+            compare_dotted_versions(v, expected_version),
+            Some(Ordering::Less | Ordering::Equal)
+        )
+    }) {
+        return Err(InstallerError::PreconditionFailed(
+            "安装包版本较低或无法比较，已保留当前版本。".into(),
+        ));
+    }
     // 3. Persist durable `Pending` intent BEFORE invoking external installer.
     let now = Utc::now().to_rfc3339();
     let mut intent = NativeInstallerIntent {
@@ -273,6 +449,11 @@ pub fn run_or_reconcile_native_installer(
         app_id: app_id.to_string(),
         product_id: product_id.to_string(),
         expected_version: expected_version.to_string(),
+        previous_version: if driver.interactive_handoff() {
+            before.clone()
+        } else {
+            None
+        },
         installer_sha256: actual_sha,
         provenance,
         state: NativeIntentState::Pending,
@@ -284,7 +465,10 @@ pub fn run_or_reconcile_native_installer(
     match driver.run_installer(installer_path, product_id, expected_version)? {
         NativeExecOutcome::Succeeded => {
             let observed = driver.query_installed_version(product_id)?;
-            if observed.as_deref() != Some(expected_version) {
+            if !observed
+                .as_deref()
+                .is_some_and(|v| same_version(v, expected_version))
+            {
                 if observed == before {
                     retry_transient_fs(|| fs::remove_file(&intent_path))?;
                     return Err(InstallerError::PreconditionFailed(format!(
@@ -302,7 +486,7 @@ pub fn run_or_reconcile_native_installer(
             persist_native_completion(shared, &lock, &intent, audit_sink, false)?;
             let _ = retry_transient_fs(|| fs::remove_file(&intent_path));
             Ok(NativeInstallResolution::InstalledFresh {
-                version: expected_version.to_string(),
+                version: observed.expect("version was checked"),
                 invoked_installer: true,
             })
         }

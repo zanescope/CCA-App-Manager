@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,14 @@ impl<T> Change<T> {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySummary {
+    pub matching_threads: u32,
+    pub mismatched_threads: u32,
+    pub total_threads: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HistoryPlan {
     databases: BTreeMap<String, Vec<Change<Option<String>>>>,
@@ -88,6 +97,61 @@ impl HistoryPlan {
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.databases.is_empty() && self.rollouts.is_empty()
+    }
+
+    pub fn database_change_count(&self) -> usize {
+        self.databases.values().map(Vec::len).sum()
+    }
+
+    pub fn rollout_change_count(&self) -> usize {
+        self.rollouts.len()
+    }
+}
+
+/// Read-only count of local Codex threads matching vs mismatched against `active` provider.
+pub fn summarize(home: &Path, active: &str, other: &str) -> Result<HistorySummary> {
+    if active.is_empty() || other.is_empty() || active == other {
+        return Err(HistoryError::Format);
+    }
+    let mut matching = BTreeSet::new();
+    let mut mismatched = BTreeSet::new();
+    for name in database::NAMES {
+        let path = scoped_path(home, Path::new(name))?;
+        if !path.try_exists()? {
+            continue;
+        }
+        let (db_match, db_mismatch) = database::summarize(&path, active, other)?;
+        matching.extend(db_match);
+        mismatched.extend(db_mismatch);
+    }
+    for relative in rollout::files(home)? {
+        let path = scoped_path(home, &relative)?;
+        let Some(header) = rollout::read_header(&path)? else {
+            continue;
+        };
+        let provider = header.provider.value()?;
+        let effective = provider.as_deref().unwrap_or("openai");
+        if effective == active {
+            matching.insert(header.id);
+        } else if effective == other {
+            mismatched.insert(header.id);
+        }
+    }
+    // If a thread appears mismatched in either SQLite or rollout, treat it as mismatched
+    // so sync is offered until both stores agree.
+    for id in &mismatched {
+        matching.remove(id);
+    }
+    let matching_threads = matching.len() as u32;
+    let mismatched_threads = mismatched.len() as u32;
+    Ok(HistorySummary {
+        matching_threads,
+        mismatched_threads,
+        total_threads: matching_threads.saturating_add(mismatched_threads),
+    })
 }
 
 /// Inspect both supported database layouts and both rollout trees without creating a file.
@@ -121,6 +185,56 @@ pub fn prepare(
         previous,
         HistoryOrigin::default(),
     )
+}
+
+// The sidebar calls this operation synchronously in the Electron main process.
+// Bound discovery and backup together. Once publishing, always finish or roll back.
+const THREAD_PREPARE_BUDGET: Duration = Duration::from_secs(2);
+
+fn check_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+    }
+    Ok(())
+}
+
+/// Migrate exactly one unloaded local thread. Do not reuse the all-history plan:
+/// it permits sibling rollouts and follows moved files during recovery.
+pub(crate) fn sync_thread(home: &Path, work: &Path, id: &str, from: &str, to: &str) -> Result<()> {
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    {
+        return Err(HistoryError::Conflict);
+    }
+    let deadline = Instant::now() + THREAD_PREPARE_BUDGET;
+    let path = rollout::unique_thread_path(home, id, deadline)?;
+    let header = rollout::read_header(&path)?.ok_or(HistoryError::Conflict)?;
+    if header.id != id || header.provider.value()?.as_deref().unwrap_or("openai") != from {
+        return Err(HistoryError::Conflict);
+    }
+    let change = Change {
+        id: header.id,
+        before: header.provider,
+        after: JsonProvider(Some(
+            serde_json::to_string(to).map_err(|_| HistoryError::Format)?,
+        )),
+    };
+    let tag = tx_engine::next_tx_id("history");
+    let mut replaced = false;
+    let result = database::update_thread(home, work, id, &path, (from, to), deadline, || {
+        rollout::apply(&path, &change, true, &tag)?;
+        replaced = true;
+        Ok(())
+    });
+    if replaced && result.is_err() {
+        // SQLite commit failed after the atomic rename. Restore only this
+        // provider token; never overwrite other threads from the snapshot.
+        rollout::apply(&path, &change, false, &tag)?;
+    }
+    result
 }
 
 /// Prepare a separately sealed, replayable delta for sessions created while a committed
@@ -157,7 +271,6 @@ fn collect(
         return Err(HistoryError::Format);
     }
     let mut plan = HistoryPlan::default();
-    let mut ids = BTreeSet::new();
     for name in database::NAMES {
         let path = scoped_path(home, Path::new(name))?;
         if !path.try_exists()? {
@@ -182,26 +295,52 @@ fn collect(
             plan.backup_hashes.insert(name.to_string(), hash);
         }
     }
+    let mut parsed_rollouts = Vec::new();
+    let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     for relative in rollout::files(home)? {
         let path = scoped_path(home, &relative)?;
         let Some(header) = rollout::read_header(&path)? else {
             continue;
         };
+        *id_counts.entry(header.id.clone()).or_insert(0) += 1;
+        parsed_rollouts.push((relative, header));
+    }
+    let mut seen_keys = BTreeSet::new();
+    for (relative, header) in parsed_rollouts {
         let provider = header.provider.value()?;
         let id = header.id;
-        if !ids.insert(id.clone()) {
+        // Codex 26.x can emit sibling/forked rollout files sharing one `session_meta.payload.id`
+        // (e.g. `<id>.jsonl` and `<id>_<fork_id>.jsonl`). Keep the bare `id` key when unique so
+        // archive/rename tracking is preserved, and disambiguate shared-id siblings by filename.
+        let origin_key = if id_counts.get(&id).copied().unwrap_or(0) > 1 {
+            let file_key = relative
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|name| format!("{id}#{name}"))
+                .unwrap_or_else(|| format!("{id}#{}", relative.display()));
+            if seen_keys.contains(&file_key) {
+                format!("{id}#{}", relative.display())
+            } else {
+                file_key
+            }
+        } else {
+            id.clone()
+        };
+        if !seen_keys.insert(origin_key.clone()) {
             return Err(HistoryError::Format);
         }
         if let Some(prior) = previous {
-            if prior.rollouts.protected.contains(&id) || provider.as_deref() != Some(from) {
+            let is_protected = prior.rollouts.protected.contains(&origin_key)
+                || prior.rollouts.protected.contains(&id);
+            if is_protected || provider.as_deref() != Some(from) {
                 continue;
             }
         } else if provider.as_deref() == Some(to) {
-            if !origin.rollouts.originals.contains_key(&id) {
-                origin.rollouts.protected.insert(id);
+            if !origin.rollouts.originals.contains_key(&origin_key) {
+                origin.rollouts.protected.insert(origin_key);
             }
             continue;
-        } else if origin.rollouts.protected.contains(&id)
+        } else if origin.rollouts.protected.contains(&origin_key)
             || provider.as_deref().unwrap_or("openai") != from
         {
             continue;
@@ -209,11 +348,16 @@ fn collect(
             origin
                 .rollouts
                 .originals
-                .entry(id.clone())
+                .entry(origin_key.clone())
                 .or_insert_with(|| header.provider.clone());
         }
         let after = previous
-            .and_then(|p| p.rollouts.originals.get(&id))
+            .and_then(|p| {
+                p.rollouts
+                    .originals
+                    .get(&origin_key)
+                    .or_else(|| p.rollouts.originals.get(&id))
+            })
             .cloned()
             .unwrap_or(JsonProvider(Some(
                 serde_json::to_string(to).map_err(|_| HistoryError::Format)?,
@@ -269,7 +413,9 @@ pub(crate) fn discard_stages(home: &Path, plan: &HistoryPlan) -> Result<()> {
             if locations.is_none() {
                 locations = Some(rollout::locations(home)?);
             }
-            if let Some(moved) = locations.as_ref().and_then(|index| index.get(&change.id)) {
+            if let Some(moved) =
+                resolve_relocated(locations.as_ref().unwrap(), relative, &change.id)?
+            {
                 rollout::clear_stage(&tx_engine::tx_scoped_sibling_path(
                     &scoped_path(home, moved)?,
                     &plan.transaction_tag,
@@ -309,9 +455,7 @@ fn execute(home: &Path, work: &Path, plan: &HistoryPlan, forward: bool) -> Resul
             if relocated.is_none() {
                 relocated = Some(rollout::locations(home)?);
             }
-            let found = relocated
-                .as_ref()
-                .and_then(|index| index.get(&change.id))
+            let found = resolve_relocated(relocated.as_ref().unwrap(), relative, &change.id)?
                 .ok_or(HistoryError::Conflict)?;
             rollout::clear_stage(&tx_engine::tx_scoped_sibling_path(
                 &path,
@@ -323,6 +467,31 @@ fn execute(home: &Path, work: &Path, plan: &HistoryPlan, forward: bool) -> Resul
         rollout::apply(&path, change, forward, &plan.transaction_tag)?;
     }
     Ok(())
+}
+
+fn resolve_relocated<'a>(
+    locations: &'a BTreeMap<String, Vec<PathBuf>>,
+    relative: &Path,
+    id: &str,
+) -> Result<Option<&'a PathBuf>> {
+    let Some(candidates) = locations.get(id) else {
+        return Ok(None);
+    };
+    if candidates.len() == 1 {
+        return Ok(Some(&candidates[0]));
+    }
+    let Some(target_name) = relative.file_name() else {
+        return Err(HistoryError::Conflict);
+    };
+    let mut matching = candidates
+        .iter()
+        .filter(|path| path.file_name() == Some(target_name));
+    let first = matching.next();
+    if first.is_some() && matching.next().is_none() {
+        Ok(first)
+    } else {
+        Err(HistoryError::Conflict)
+    }
 }
 
 // Check every component below the trusted root, including existing parents and broken links.

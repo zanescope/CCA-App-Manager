@@ -9,6 +9,7 @@
 | 功能模块 | 当前状态 |
 |---|---|
 | 环境检测、备份与崩溃恢复 | 已实现本机安装检测、跨进程文件锁、多文件事务与崩溃恢复、版本化备份，以及本地操作审计日志。 |
+| 三端版本兼容与自动恢复 | 管理器检测到客户端升级后，按安装位置恢复先前启用的汉化和配置插件。支持独立关闭自动恢复或同步。发行方可[签发兼容规则、词库与安装目录](docs/design/compatibility-feed.md)。 |
 | Codex Desktop 汉化 | 已支持从微软商店版或现有目录创建可写便携副本，并完成一键汉化、安全校验与无损还原。 |
 | Claude / Antigravity 汉化 | M2.2–M2.4 自动化验收已签收。Claude 支持主副 ASAR 联合汉化，Antigravity 支持纯 ASAR 汉化并保护用户消息。套件 A 已验证两端重复汉化与逐字节还原。 |
 | 软件安装、更新与分级卸载 | 已实现 `crates/engines/installer` 引擎、Tab 2 界面与桌面端 IPC，支持开放软件清单与摘要信任分离、多源断点续传下载、本地离线压缩包导入、两代便携目录安全切换与中断恢复、独立命令行工具安装与共享 `PATH` 引用计数、系统安装程序意图核对，以及 L1–L4 分级预览与安全卸载（默认保留用户个人配置与聊天记录）。 |
@@ -18,6 +19,15 @@
 
 详细架构、模块职责与边界说明见[架构设计](docs/ARCHITECTURE.md)，分阶段计划与验收条件见[路线图与验收标准](docs/roadmap.md)。
 
+## 客户端更新后怎么办
+
+打开管理器，在「高级工具 → 版本兼容性」查看三个客户端的状态并设置恢复与同步。侧栏布局的入口在「应用管理 → 版本兼容性」。首次启用前请先让管理器扫描已汉化或已安装插件的客户端。管理器在完整扫描后检查，也会在回到前台和窗口可见期间定期复查。退出管理器后会在下次打开时继续。
+
+- 「插件自动更新」在支持配置插件的 Windows 定制版中按客户端独立设置，默认开启并保留此前的选择。保存配置时安装缺少的插件，应用配置时检查并按需安装或更新。关闭后仍可手动更新。
+- 客户端升级后的「自动恢复」单独设置，默认开启。管理器只恢复有本地记录的功能，不会关闭正在运行的客户端。退出客户端后可重新扫描。移除插件会取消它的自动恢复，完整还原会清除该安装的两项选择。
+- 商店原目录保持只读。配置插件还需要操作系统、安装类型和发行版支持。无法确认官方来源、版本、入口结构或备份状态时，管理器会提示需要检查的项目。
+- 未配置签名源的构建可离线使用。已配置的发行版可自动同步，也可手动刷新。需要新解析算法或插件程序时，请按提示升级管理器。
+
 ## 仓库目录结构
 
 - **桌面前端**：[src/app](src/app) 负责整体布局、导航与会话状态；[src/features](src/features) 按汉化、安装管理、接口配置、模型核验与审计日志拆分功能页面，并通过 [src/shared/ipc](src/shared/ipc) 调用后端命令。
@@ -26,8 +36,9 @@
 - **通用基础设施（`crates/foundation`）**：
   - [tx-engine](crates/foundation/tx-engine)：跨进程路径锁、Windows 文件锁重试、原子替换、通用事务日志与审计数据结构；
   - [asar-core](crates/foundation/asar-core)：Electron ASAR 解析与重包、分块 SHA-256 完整性计算、可执行文件摘要同步与测试辅助工具；
+  - [endpoint-policy](crates/foundation/endpoint-policy) 统一处理 API 版本路径、门户主机与公网地址判断，[http-transport](crates/foundation/http-transport) 负责请求时的地址校验和连接复用；
   - [privacy-redact](crates/foundation/privacy-redact)：文本和 URL 脱敏、凭据遮蔽与内存清零；
-  - [i18n-pack](crates/foundation/i18n-pack)：内置离线词库、外部词库清单校验与质量检查规则。
+  - [i18n-pack](crates/foundation/i18n-pack) 管理[三地区词条主库](crates/foundation/i18n-pack/catalog)、离线词库和热更新校验。修改译文后运行 `npm run i18n:build`，详见[编译与验证说明](docs/design/localization.md#词条主库与编译)。
 - **核心能力引擎（`crates/engines`）**：
   - [electron-state](crates/engines/electron-state)：Electron 应用的七种状态基线识别、版本化备份集与受保护的补丁/还原事务；
   - [installer](crates/engines/installer)：开放软件清单与摘要校验、多源断点续传下载器、防越界 ZIP 解压、两代目录切换发布、命令行工具与共享 `PATH` 引用计数、系统安装程序意图核对与 L1–L4 分级安全卸载；
@@ -58,4 +69,4 @@ CARGO_TARGET_DIR="$PWD/target/linux-release" npm run tauri:build -- --bundles de
 
 本项目为独立开源社区工具，与 OpenAI、Anthropic、Google 均无任何官方从属或合作关系。公开仓库不存储、也不分发任何第三方商业安装包或客户端专有文件。
 
-[开源许可证](LICENSE) · [商标与品牌声明](TRADEMARK.md) · [第三方开源致谢](THIRD_PARTY_NOTICES.md) · [安全说明与漏洞反馈](SECURITY.md) · [v0.1.0-rc.1 发行说明](docs/release-notes-v0.1.0-rc.1.md)
+[开源许可证](LICENSE) · [商标与品牌声明](TRADEMARK.md) · [第三方开源致谢](THIRD_PARTY_NOTICES.md) · [安全说明与漏洞反馈](SECURITY.md) · [v1.0.0 发行说明](docs/release-notes-v1.0.0.md)

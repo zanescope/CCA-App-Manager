@@ -24,6 +24,14 @@ impl std::fmt::Debug for PortalProbeCredential {
 }
 
 impl PortalProbeCredential {
+    pub(super) fn new(key: Zeroizing<String>, identity: String, permitted: Vec<String>) -> Self {
+        Self {
+            key,
+            identity,
+            permitted,
+        }
+    }
+
     pub fn key(&self) -> &str {
         self.key.as_str()
     }
@@ -59,7 +67,7 @@ impl ConnectionEngine<'_> {
         endpoint_urls: &[&str],
     ) -> Result<PortalProbeContext> {
         use PortalProbeContext::{MissingKey, Official, Ready, Unavailable};
-        if endpoint_urls.is_empty() || matches!(client, Client::ClaudeCode | Client::Antigravity) {
+        if endpoint_urls.is_empty() || client == Client::ClaudeCode {
             return Ok(Unavailable);
         }
         let scope = Scope::new(self.shared, home, client)?;
@@ -90,12 +98,8 @@ impl ConnectionEngine<'_> {
         // Serialize vault revision, live selectors, and local key reads against every
         // switch/recovery. Release before networking so an offline service cannot block
         // returning to a subscription. The caller rechecks identity before using results.
-        let _lock = self.shared.try_acquire_lock(
-            &scope.home,
-            self.flavor,
-            &tx_engine::next_tx_id("probe"),
-            "connection-read",
-        )?;
+        let _lock =
+            self.acquire_read_lock(&scope, &tx_engine::next_tx_id("probe"), "connection-read")?;
         scope.require_other_idle()?;
         if scope.has_pending()? || scope.active()? != active {
             return Ok(Unavailable);
@@ -112,7 +116,13 @@ impl ConnectionEngine<'_> {
                 profile_text::clear(&mut current);
                 route?
             }
-            Client::ClaudeCode | Client::Antigravity => return Ok(Unavailable),
+            Client::Antigravity => {
+                let mut current = scope.read_profiles()?;
+                let route = profiles::antigravity_probe_route(&current);
+                profile_text::clear(&mut current);
+                route?
+            }
+            Client::ClaudeCode => return Ok(Unavailable),
         };
         let Some(route) = route else {
             return Ok(Unavailable);
@@ -147,10 +157,10 @@ impl ConnectionEngine<'_> {
             return Ok(Unavailable);
         }
         let identity = digest(&(&scope.id, revision, &saved.key))?;
-        Ok(Ready(PortalProbeCredential {
-            key: Zeroizing::new(std::mem::take(&mut saved.key)),
+        Ok(Ready(PortalProbeCredential::new(
+            Zeroizing::new(std::mem::take(&mut saved.key)),
             identity,
             permitted,
-        }))
+        )))
     }
 }

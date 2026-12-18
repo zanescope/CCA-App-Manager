@@ -398,3 +398,175 @@ fn switching_official_while_balance_is_in_flight_drops_stale_evidence_before_rev
         assert_calls(&calls, &[Kind::Balance, Kind::Balance]);
     }
 }
+
+#[test]
+fn saved_balance_is_reused_per_real_identity_across_profile_changes_and_failed_reads() {
+    let f = Fixture::new();
+    let upstream = Upstream::new(
+        policy(),
+        [
+            Outcome::Balance { amount_cny: 7.0 },
+            Outcome::Unavailable,
+            Outcome::Balance { amount_cny: 0.0 },
+        ],
+    );
+    let (_app, view) = f.with_portal_account(flavor(), Some(upstream.account));
+    let save = |name: &str, key: &str, id: &Value| {
+        let mut selection = selection("gateway.fixture.test");
+        selection["apiKey"] = json!(key);
+        selection["profileName"] = json!(name);
+        selection["profileId"] = id.clone();
+        let ticket = invoke(
+            &view,
+            "stage_connection_provider",
+            json!({"client":"codex","selection":selection}),
+        )
+        .unwrap();
+        invoke(
+            &view,
+            "save_connection_provider",
+            json!({"client":"codex","confirmation":ticket["confirmation"]}),
+        )
+        .unwrap()["savedProfileId"]
+            .clone()
+    };
+    let query = |id: &Value, manual: bool| {
+        invoke(
+            &view,
+            "query_profile_balance",
+            json!({"client":"codex","profileId":id,"forceRefresh":manual}),
+        )
+        .unwrap()
+    };
+    let a = save("A", KEY, &Value::Null);
+    let b = save("B", ROTATED, &Value::Null);
+    invoke(&view, "set_privacy_mode", json!({"privacyMode":false})).unwrap();
+    assert_eq!(query(&a, false), json!(7.0));
+    assert_eq!(query(&a, true), json!(7.0));
+    assert!(query(&b, false).is_null());
+    assert!(query(&b, false).is_null());
+    assert_eq!(query(&a, false), json!(7.0));
+    invoke(&view, "set_privacy_mode", json!({"privacyMode":true})).unwrap();
+    assert!(query(&a, false).is_null());
+    invoke(&view, "set_privacy_mode", json!({"privacyMode":false})).unwrap();
+    assert_eq!(query(&a, false), json!(7.0));
+    assert_eq!(save("A", ROTATED, &a), a);
+    assert_eq!(query(&a, false), json!(0.0));
+    assert_calls(&upstream.calls, &[Kind::Balance; 3]);
+}
+
+#[test]
+fn saved_balance_coalesces_overlapping_requests_before_returning_to_the_renderer() {
+    let f = Fixture::new();
+    let (entered, started) = mpsc::channel();
+    let (release, pending) = tokio::sync::oneshot::channel::<()>();
+    let pending = Mutex::new(Some(pending));
+    let account = PortalAccount::new(policy(), move |url, key, kind| {
+        assert!(url == BALANCE && key == KEY && kind == Kind::Balance);
+        let gate = pending.lock().unwrap().take().expect("single request");
+        entered.send(()).unwrap();
+        Box::pin(async move {
+            let _ = gate.await;
+            Outcome::Balance { amount_cny: 8.0 }
+        })
+    });
+    let (_app, view) = f.with_portal_account(flavor(), Some(account));
+    select_provider(&view, KEY);
+    invoke(&view, "set_privacy_mode", json!({"privacyMode":false})).unwrap();
+    let rows = invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+    let query = || {
+        invoke(
+            &view,
+            "query_profile_balance",
+            json!({"client":"codex","profileId":rows[0]["id"]}),
+        )
+        .unwrap()
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(query);
+        started.recv_timeout(Duration::from_secs(20)).unwrap();
+        let second = scope.spawn(query);
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), json!(8.0));
+        assert_eq!(second.join().unwrap(), json!(8.0));
+    });
+}
+
+#[test]
+fn manual_balance_uses_saved_credentials_on_both_routes_and_honors_privacy() {
+    let f = Fixture::new();
+    let upstream = Upstream::new(
+        policy(),
+        [
+            Outcome::Balance { amount_cny: 12.34 },
+            Outcome::Balance { amount_cny: 0.0 },
+        ],
+    );
+    let (_app, view) = f.with_portal_account(flavor(), Some(upstream.account));
+    select_provider(&view, KEY);
+    let profiles = invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+    let id = profiles[0]["id"].as_str().unwrap();
+    let query = |profile: &str| {
+        invoke(&view,"query_profile_balance",json!({"client":"codex","profileId":profile,"url":"https://other.invalid","apiKey":"untrusted"})).unwrap()
+    };
+    let privacy =
+        |hidden: bool| invoke(&view, "set_privacy_mode", json!({"privacyMode":hidden})).unwrap();
+    privacy(true);
+    assert!(query(id).is_null());
+    privacy(false);
+    assert!(query("unknown").is_null());
+    assert_eq!(query(id), json!(12.34));
+    return_official(&view);
+    let config = fs::read(f.home.join("config.toml")).unwrap();
+    privacy(true);
+    assert!(query(id).is_null());
+    privacy(false);
+    assert!(query("unknown").is_null());
+    assert_eq!(query(id), json!(0.0));
+    assert!(fs::read(f.home.join("config.toml")).unwrap() == config);
+    invoke(
+        &view,
+        "delete_connection_profile",
+        json!({"client":"codex","profileId":id}),
+    )
+    .unwrap();
+    assert!(query(id).is_null());
+    assert_calls(&upstream.calls, &[Kind::Balance, Kind::Balance]);
+}
+
+#[test]
+fn manual_balance_rechecks_the_route_and_privacy_after_the_probe() {
+    for hide in [false, true] {
+        let f = Fixture::new();
+        let (entered, started) = mpsc::channel();
+        let (release, pending) = tokio::sync::oneshot::channel::<()>();
+        let pending = Mutex::new(Some(pending));
+        let account = PortalAccount::new(policy(), move |url, key, kind| {
+            assert!(url == BALANCE && key == KEY && kind == Kind::Balance);
+            let gate = pending.lock().unwrap().take().unwrap();
+            entered.send(()).unwrap();
+            Box::pin(async move {
+                let _ = gate.await;
+                Outcome::Balance { amount_cny: 12.34 }
+            })
+        });
+        let (_app, view) = f.with_portal_account(flavor(), Some(account));
+        select_provider(&view, KEY);
+        invoke(&view, "set_privacy_mode", json!({"privacyMode":false})).unwrap();
+        let profiles =
+            invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+        let args = json!({"client":"codex","profileId":profiles[0]["id"]});
+        std::thread::scope(|scope| {
+            let reading = scope.spawn(|| invoke(&view, "query_profile_balance", args).unwrap());
+            started.recv_timeout(Duration::from_secs(20)).unwrap();
+            if hide {
+                invoke(&view, "set_privacy_mode", json!({"privacyMode":true})).unwrap();
+            } else {
+                // Same saved ID and key remain eligible. A route change still invalidates the reply.
+                return_official(&view);
+            }
+            release.send(()).unwrap();
+            assert!(reading.join().unwrap().is_null());
+        });
+    }
+}

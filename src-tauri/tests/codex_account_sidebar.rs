@@ -359,7 +359,6 @@ fn exercise_stock_sidebar(validation_only: bool) {
         assert_sidebar_payload(&asar, validation_only);
         assert!(apply(&view, &asar, "install", &latest["confirmation"]).is_err());
         assert_ne!(hashes(&dest), original);
-        assert!(invoke(&view, "localize_codex", json!({"asarPath":asar})).is_err());
         // The HTTPS release policy was exercised above. Use the same engine with an isolated
         // synthetic loopback service for real host UI and process measurements.
         let removal = review(&view, &asar, "remove");

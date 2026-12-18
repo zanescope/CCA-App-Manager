@@ -4,10 +4,11 @@ version = 4
 
 [[package]]
 name = "adapter-antigravity"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "asar-core",
  "directories",
+ "endpoint-policy",
  "i18n-pack",
  "oxc_allocator",
  "oxc_ast",
@@ -23,11 +24,16 @@ dependencies = [
 
 [[package]]
 name = "adapter-claude"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "asar-core",
  "directories",
+ "endpoint-policy",
  "i18n-pack",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
  "regex",
  "serde",
  "serde_json",
@@ -37,13 +43,17 @@ dependencies = [
 
 [[package]]
 name = "adapter-codex"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "asar-core",
  "chrono",
  "directories",
  "fs-guard",
  "i18n-pack",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
  "regex",
  "serde",
  "serde_json",
@@ -117,7 +127,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "asar-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "fs-guard",
  "memchr",
@@ -571,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "cca-app-manager"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "asar-core",
  "base64 0.22.1",
@@ -596,6 +606,7 @@ dependencies = [
  "webview2-com",
  "windows-core",
  "windows-sys 0.61.2",
+ "winreg",
  "workbench",
  "zeroize",
 ]
@@ -681,8 +692,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "codex-launcher"
+version = "1.0.0"
+
+[[package]]
 name = "codex-sidebar-native"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "connections",
  "serde",
@@ -726,13 +741,15 @@ dependencies = [
 
 [[package]]
 name = "connections"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "core-foundation",
+ "endpoint-policy",
  "fs-guard",
  "idna",
  "plist",
+ "ring",
  "rusqlite",
  "secret-service",
  "serde",
@@ -1172,7 +1189,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "electron-state"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "asar-core",
  "chrono",
@@ -1211,6 +1228,13 @@ name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
+
+[[package]]
+name = "endpoint-policy"
+version = "1.0.0"
+dependencies = [
+ "url",
+]
 
 [[package]]
 name = "enumflags2"
@@ -1384,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "fs-guard"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "futures-channel"
@@ -1897,8 +1921,9 @@ dependencies = [
 
 [[package]]
 name = "http-transport"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "endpoint-policy",
  "reqwest 0.12.28",
  "thiserror 2.0.21",
  "tokio",
@@ -1982,17 +2007,22 @@ dependencies = [
 
 [[package]]
 name = "i18n-pack"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "compact_str",
+ "hashlink",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
  "oxc_span",
  "oxc_syntax",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "smallvec",
+ "tempfile",
  "thiserror 2.0.21",
  "ts-rs",
 ]
@@ -2231,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "installer"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -2242,6 +2272,7 @@ dependencies = [
  "rawzip",
  "rcgen",
  "reqwest 0.12.28",
+ "roxmltree",
  "rustls",
  "serde",
  "serde_json",
@@ -3527,7 +3558,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "privacy-redact"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5299,14 +5330,14 @@ dependencies = [
 
 [[package]]
 name = "tx-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "directories",
  "fs-guard",
+ "ring",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "ts-rs",
  "uuid",
@@ -5425,8 +5456,9 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "verifier"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "endpoint-policy",
  "getrandom 0.4.3",
  "http-transport",
  "privacy-redact",
@@ -6057,7 +6089,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workbench"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "adapter-antigravity",
  "adapter-claude",
@@ -6071,7 +6103,10 @@ dependencies = [
  "i18n-pack",
  "installer",
  "libc",
+ "objc2-foundation",
+ "plist",
  "privacy-redact",
+ "ring",
  "rustix",
  "serde",
  "serde_json",
@@ -6083,7 +6118,10 @@ dependencies = [
  "url",
  "uuid",
  "verifier",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -315,6 +315,9 @@ pub fn execute_versioned_asar_patch_with_precommit(
     verify_reviewed_core(&classification, extra_expected_before)?;
 
     let requires_signing = crate::bundle_signing::signing_required(target, bundle_sync, signer)?;
+    if requires_signing {
+        signer.verify_source(target, &classification)?;
+    }
     let bundle_targets = discover_macos_bundle_sync_targets(target, bundle_sync)?;
 
     let mut backup_manifest = match classification.state {

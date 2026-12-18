@@ -1,4 +1,5 @@
 //! End-to-end loopback Tauri IPC verification boundary tests:
+//! - Pasted URL credentials are rejected before connecting
 //! - Transport failure (`connection refused`) scrubs full request URL and API key before IPC
 //! - Successful response strips MIME parameters on `Content-Type` and scrubs echoed secrets
 //!
@@ -89,12 +90,13 @@ fn verify_endpoint_models_ipc_scrubs_transport_error_url_and_content_type_mime_p
         &webview,
         "verify_endpoint_models",
         serde_json::json!({
-            "baseUrl": format!("http://127.0.0.1:{closed_port}/tenant/{secret}"),
+            "baseUrl": format!("http://127.0.0.1:{closed_port}/tenant/relay"),
             "apiKey": secret,
             "protocol": "openai",
         }),
     )
     .expect_err("closed loopback port must return an IPC error");
+    assert!(err_raw.contains("network"), "{err_raw}");
     assert!(
         !err_raw.contains(secret),
         "IPC transport error leaked API key: {err_raw}"
@@ -104,11 +106,33 @@ fn verify_endpoint_models_ipc_scrubs_transport_error_url_and_content_type_mime_p
         "IPC transport error leaked request URL path: {err_raw}"
     );
 
-    // 2. Real loopback 200 response carrying a secret inside Content-Type MIME parameters
-    //    must expose only the `type/subtype` essence (`application/json`) across IPC.
+    // Reject pasted credentials before opening any connection, even when encoded.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let body = r#"{"object":"list","data":[{"id":"gpt-5"}]}"#;
+    listener.set_nonblocking(true).unwrap();
+    for path in [secret.to_owned(), secret.replace('_', "%5F")] {
+        let invalid = call_ipc(
+            &webview,
+            "verify_endpoint_models",
+            serde_json::json!({
+                "baseUrl": format!("http://{addr}/tenant/{path}"),
+                "apiKey": secret,
+                "protocol": "openai",
+            }),
+        )
+        .expect_err("credentials in the URL must be rejected");
+        assert!(invalid.contains("precondition_failed"), "{invalid}");
+        assert!(!invalid.contains(secret) && !invalid.contains(&path));
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+
+    // 2. Real loopback 200 response carrying a secret inside Content-Type MIME parameters
+    //    and the model list must expose only the MIME essence and scrubbed sample.
+    let body = format!(r#"{{"object":"list","data":[{{"id":"gpt-5-{secret}"}}]}}"#);
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json; profile=\"https://internal.test/{secret}\"; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -126,7 +150,7 @@ fn verify_endpoint_models_ipc_scrubs_transport_error_url_and_content_type_mime_p
         &webview,
         "verify_endpoint_models",
         serde_json::json!({
-            "baseUrl": format!("http://127.0.0.1:{}/tenant/{secret}", addr.port()),
+            "baseUrl": format!("http://{addr}/tenant/relay"),
             "apiKey": secret,
             "protocol": "openai",
         }),
@@ -137,6 +161,7 @@ fn verify_endpoint_models_ipc_scrubs_transport_error_url_and_content_type_mime_p
     handle.join().unwrap();
 
     assert_eq!(report["ok"].as_bool(), Some(true));
+    assert_eq!(report["sampleModels"][0], "gpt-5-***");
     assert_eq!(report["contentType"].as_str(), Some("application/json"));
     let report_json = serde_json::to_string(&report).unwrap();
     assert!(
@@ -293,6 +318,8 @@ fn deep_verification_uses_the_real_budget_command_and_records_only_sanitized_evi
     .deserialize()
     .unwrap();
     driver.join().unwrap();
+    assert_eq!(report["attemptedRequests"], 2);
+    assert_eq!(report["completedRequests"], 2);
     assert_eq!(report["probeReports"][0]["detail"]["observed"], 63);
     assert_eq!(report["probeReports"][0]["verdict"], "observed");
     assert_eq!(
@@ -300,7 +327,25 @@ fn deep_verification_uses_the_real_budget_command_and_records_only_sanitized_evi
         format!("{url}/v1/responses/input_tokens")
     );
     assert!(!report.to_string().contains(KEY));
-    let audit = fs::read_to_string(audit_path).unwrap();
+    let audit = fs::read_to_string(&audit_path).unwrap();
     assert!(audit.contains("verify-evidence") && !audit.contains(KEY));
     assert_eq!(audit.lines().count(), 1);
+    assert!(audit.contains("收到 2 次 HTTP 响应"));
+    // The fixture has closed its socket. Repeating the quoted request
+    // must preserve the attempt count without reporting any HTTP response.
+    let unavailable: Value = call_ipc(
+        &webview,
+        "run_model_verification",
+        json!({"selection":options,"planId":budget["planId"],"apiKey":KEY}),
+    )
+    .unwrap()
+    .deserialize()
+    .unwrap();
+    assert_eq!(unavailable["attemptedRequests"], 2);
+    assert_eq!(unavailable["completedRequests"], 0);
+    assert_eq!(unavailable["probeReports"][0]["verdict"], "inconclusive");
+    let audit = fs::read_to_string(audit_path).unwrap();
+    assert_eq!(audit.lines().count(), 2);
+    assert!(audit.contains("尝试 2 / 2 次计划请求，收到 0 次 HTTP 响应"));
+    assert!(!audit.contains(KEY));
 }

@@ -10,8 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // The compiled bootstrap routes its whole menu template through a generic dispatcher.
 // On this exact archive the visible fields below have been reviewed independently.
 // Unknown bundles must use the normal cross-file structural analysis.
-const REVIEWED_ASAR: &str = "69c846b9720db5bacfec65e7a2e85171ac2b972bfec9977c1fc5ccf693ec69f6";
-const MODULES: &[&str] = &[
+const MODULES_1209: &[&str] = &[
     ".vite/build/browser-page-preload.js",
     ".vite/build/early-bootstrap-573-739e31d3ac000c03.js",
     ".vite/build/early-bootstrap-687-a78bb11d9e37aa42.js",
@@ -30,42 +29,33 @@ const MODULES_1212: &[&str] = &[
     ".vite/build/worker-862-bc85494432b71bdf.js",
 ];
 
-fn token_labels<'a>(
+// Only include reviewed keys. The scripts and module names never come from a pack.
+fn preload_messages<'a>(
+    prefix: &str,
     pack: &'a LocalizationPack,
     builtin: &'a LocalizationPack,
-) -> Option<BTreeMap<&'static str, &'a str>> {
-    let mut labels = BTreeMap::new();
-    for id in [
-        "composer.contextWindowUsageTooltip",
-        "tabThumbnail.goal.tokens",
-        "chatgpt.profile.usage.tooltip.activity",
-        "chatgpt.profile.usage.tooltip.cumulative",
-        "chatgpt.profile.usage.tooltip.daily",
-        "chatgpt.profile.usage.tooltip.summary_multiline",
-        "chatgpt.profile.usage.tooltip.weekly",
-        "mcp.stats.tools",
-        "pages.personMention.profileTokensWithEmphasis",
-        "security.scanDetail.inputTokens.cached",
-        "security.scanDetail.inputTokens.value",
-        "security.scanDetail.outputTokens.value",
-        "security.scanDetail.tokenUsage.partial",
-        "security.scanDetail.tokenUsage.total",
-        "settings.automations.saveTooltip.requirement.promptTooLong",
-        "settings.usage.billing.chart.tooltip.tokens",
-    ] {
-        let key = format!("ui.renderer.{id}");
-        let rule = builtin.entries.iter().find(|e| e.key == key)?;
-        // Older packs can lack some IDs. Only fall back within this locale.
-        let entry = pack.entries.iter().find(|e| e.key == key).unwrap_or(rule);
+) -> Option<BTreeMap<&'a str, &'a str>> {
+    let mut messages = BTreeMap::new();
+    for rule in &builtin.entries {
+        let Some(key) = rule.key.strip_prefix(prefix) else {
+            continue;
+        };
+        // A managed pack can predate new usage and renderer IDs. Only inherit
+        // missing keys from this reviewed locale. Still reject invalid overrides.
+        let entry = pack
+            .entries
+            .iter()
+            .find(|e| e.key == rule.key)
+            .unwrap_or(rule);
         if entry.static_js
             || entry.source != rule.source
             || !i18n_pack::message_compatible(&rule.source, &entry.target)
         {
             return None;
         }
-        labels.insert(id, entry.target.as_str());
+        messages.insert(key, entry.target.as_str());
     }
-    Some(labels)
+    (!messages.is_empty()).then_some(messages)
 }
 
 pub(super) fn native_locale(
@@ -94,10 +84,14 @@ pub(super) fn reviewed_menu(
     sink: &ReplacementSink<'_>,
 ) -> Result<Option<CodexAsarPatchPlan>> {
     let version = archive.extract_package_version();
+    // Re-localization plans from the verified active backup. On 26.1212 the
+    // backup and the installation differ only in three CCA portal files.
+    // Both share the exact same preload, native locales and reviewed modules.
     let (accepted, modules): (&[&str], _) = match version.as_deref() {
-        Some("26.1209.22210") => (&[REVIEWED_ASAR], MODULES),
-        // The verified backup and the installation with the CCA portal share
-        // the same locale loader, menu modules and preload entry point.
+        Some("26.1209.22210") => (
+            &["69c846b9720db5bacfec65e7a2e85171ac2b972bfec9977c1fc5ccf693ec69f6"],
+            MODULES_1209,
+        ),
         Some("26.1212.32238") => (
             &[
                 "7d3be15d2ce776023127a77c5856c26540151557aba7dee9ee805e17251725e1",
@@ -127,13 +121,29 @@ pub(super) fn reviewed_menu(
     let mut stats = JsLiteralPatchStats::default();
     let mut patched = Vec::new();
     let mut supplement = BTreeMap::new();
+    // On this pinned archive some command labels are looked up by constructed
+    // IDs (no defaultMessage literal). Only override reviewed built-in IDs.
+    for (id, original) in &catalog {
+        if !builtin.json_catalog.contains_key(id) {
+            continue;
+        }
+        if let Some(text) = pack
+            .json_catalog
+            .get(id)
+            .filter(|text| *text != original && i18n_pack::message_compatible(original, text))
+        {
+            supplement.insert(id.clone(), text.clone());
+        }
+    }
+    stats.already_localized_count = catalog.len() - supplement.len();
+    stats.replaced_count = supplement.len();
     for &file in modules {
         let mut source = archive.read_entry_utf8(file)?;
         let mut edits = BTreeMap::new();
         for field in display_literals(&source) {
             let en = field.source.as_str();
             let value = match &field.message_id {
-                Some(id) if !catalog.contains_key(id) && builtin.json_catalog.contains_key(id) => {
+                Some(id) if builtin.json_catalog.contains_key(id) => {
                     let Some(text) = pack
                         .json_catalog
                         .get(id)
@@ -166,21 +176,32 @@ pub(super) fn reviewed_menu(
         spec.replace_output(file.to_owned(), source.into_bytes(), sink)?;
         patched.push(file.to_owned());
     }
-    stats.already_localized_count = catalog.len();
+    let mut script = String::new();
+    // Dynamic usage rows have no message IDs. Only the final action is local.
+    if let Some(labels) = preload_messages("ui.usage.", pack, &builtin) {
+        script.push_str(&format!(
+            "\n;({})({});\n",
+            include_str!("usage_menu.js"),
+            serde_json::to_string(&labels)?
+        ));
+    }
     if version.as_deref() == Some("26.1212.32238") {
-        if let Some(labels) = token_labels(pack, &builtin) {
-            let file = ".vite/build/preload.js";
-            let mut preload = archive.read_entry_utf8(file)?;
-            preload.push_str(&format!(
+        if let Some(labels) = preload_messages("ui.renderer.", pack, &builtin) {
+            script.push_str(&format!(
                 "\n;({})(\"{}\",{});\n",
                 include_str!("renderer_locale.js"),
                 pack.locale.as_str(),
                 serde_json::to_string(&labels)?
             ));
-            spec.replace_output(file, preload.into_bytes(), sink)?;
-            patched.push(file.into());
-            stats.replaced_count += 1;
         }
+    }
+    if !script.is_empty() {
+        let file = ".vite/build/preload.js";
+        let mut preload = archive.read_entry_utf8(file)?;
+        preload.push_str(&script);
+        spec.replace_output(file, preload.into_bytes(), sink)?;
+        patched.push(file.into());
+        stats.replaced_count += 1;
     }
     if !supplement.is_empty() {
         catalog.extend(supplement);
@@ -208,22 +229,29 @@ pub(super) fn reviewed_menu(
 
 #[cfg(test)]
 mod tests {
-    use super::token_labels;
+    use super::*;
     use i18n_pack::{builtin_pack, PackLocale, TargetApp};
 
     #[test]
-    fn token_labels_accept_older_packs_and_keep_the_reviewed_scope() {
-        for locale in [PackLocale::ZhCn, PackLocale::ZhTw, PackLocale::ZhHk] {
-            let builtin = builtin_pack(TargetApp::Codex, locale).unwrap();
-            let labels = token_labels(&builtin, &builtin).unwrap();
-            assert_eq!(labels.len(), 16);
-            assert!(labels.contains_key("mcp.stats.tools"));
-            assert!(!labels.contains_key("settings.usage.surface.exec"));
-            let mut older = builtin.clone();
-            older
-                .entries
-                .retain(|e| e.key != "ui.renderer.mcp.stats.tools");
-            assert_eq!(token_labels(&older, &builtin).unwrap(), labels);
+    fn older_packs_inherit_new_messages_without_trusting_invalid_replacements() {
+        for locale in PackLocale::bundled() {
+            let builtin = builtin_pack(TargetApp::Codex, *locale).unwrap();
+            for (prefix, key) in [
+                ("ui.usage.", "resetsIn"),
+                ("ui.renderer.", "appUpdate.relaunchNotice.titleMinutes"),
+            ] {
+                let id = format!("{prefix}{key}");
+                let mut older = builtin.clone();
+                older.entries.retain(|e| e.key != id);
+                assert_eq!(
+                    preload_messages(prefix, &older, &builtin).unwrap(),
+                    preload_messages(prefix, &builtin, &builtin).unwrap()
+                );
+                let mut invalid = builtin.clone();
+                let entry = invalid.entries.iter_mut().find(|e| e.key == id).unwrap();
+                entry.target = "无参数".to_string();
+                assert!(preload_messages(prefix, &invalid, &builtin).is_none());
+            }
         }
     }
 }

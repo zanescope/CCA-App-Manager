@@ -62,29 +62,41 @@ impl OfficialPublisherPin {
     /// Pinned official publisher anchor for OpenAI Codex Desktop:
     /// - Windows Store MSIX package publisher GUID (`CN=50BDFD77-...` / `Microsoft Marketplace CA`)
     /// - Windows official OpenAI Codex PE binary (`CN="OpenAI OpCo, LLC"`, `O="OpenAI OpCo, LLC"`,
-    ///   issued by `Microsoft ID Verified CS AOC CA*` / `O=Microsoft Corporation`), corroborated
+    ///   issued by `Microsoft ID Verified CS AOC CA*` or `Microsoft ID Verified CS EOC CA 03/04`
+    ///   with `O=Microsoft Corporation`), corroborated
     ///   with product identity (`OpenAI.Codex` / `codex` package metadata) so ChatGPT Classic
     ///   cannot spoof Codex.
     /// - macOS Apple Developer Team `2DC432GLL2` + `com.openai.codex` (explicitly excluding
     ///   ChatGPT Classic `com.openai.chat` which shares the same Team ID).
     pub fn openai_codex() -> Self {
+        let aoc = WindowsPublisherProfile {
+            label: "OpenAI OpCo, LLC (Microsoft Trusted Signing)".into(),
+            subject_exact: vec![],
+            subject_required_components: vec![
+                "cn=openai opco, llc".into(),
+                "o=openai opco, llc".into(),
+            ],
+            issuer_required_prefixes: vec!["cn=microsoft id verified cs aoc ca".into()],
+            issuer_required_exact: vec!["o=microsoft corporation".into()],
+            require_product_identity: true,
+        };
+        // Signed Codex launchers use EOC CA 03 (26.1212.32238) and 04 (26.1209.22210).
+        // Keep the full issuer CN pinned for each observed certificate chain.
+        let [eoc03, eoc04] = ["03", "04"].map(|id| WindowsPublisherProfile {
+            issuer_required_prefixes: vec![],
+            issuer_required_exact: vec![
+                format!("cn=microsoft id verified cs eoc ca {id}"),
+                "o=microsoft corporation".into(),
+            ],
+            ..aoc.clone()
+        });
         Self {
             display_name: "OpenAI Codex Official".into(),
             windows_subject_exact: vec!["cn=50bdfd77-8903-4850-9ffe-6e8522f64d5b".into()],
             windows_subject_required_components: vec![],
             windows_issuer_required_prefixes: vec!["cn=microsoft marketplace ca".into()],
             windows_issuer_required_exact: vec!["o=microsoft corporation".into()],
-            windows_additional_profiles: vec![WindowsPublisherProfile {
-                label: "OpenAI OpCo, LLC (Microsoft Trusted Signing)".into(),
-                subject_exact: vec![],
-                subject_required_components: vec![
-                    "cn=openai opco, llc".into(),
-                    "o=openai opco, llc".into(),
-                ],
-                issuer_required_prefixes: vec!["cn=microsoft id verified cs aoc ca".into()],
-                issuer_required_exact: vec!["o=microsoft corporation".into()],
-                require_product_identity: true,
-            }],
+            windows_additional_profiles: vec![aoc, eoc03, eoc04],
             windows_expected_appx_identity: Some("OpenAI.Codex".into()),
             windows_expected_package_marker: Some("codex".into()),
             windows_allow_developer_msix: false,
@@ -198,6 +210,13 @@ impl OfficialPublisherPin {
             || !self.windows_subject_required_components.is_empty()
             || !self.windows_additional_profiles.is_empty()
     }
+
+    pub fn has_macos_pin(&self) -> bool {
+        self.macos_team_id
+            .as_deref()
+            .is_some_and(|team| !team.trim().is_empty())
+            && self.macos_bundle_ids.iter().any(|id| !id.trim().is_empty())
+    }
 }
 
 mod authenticode;
@@ -220,6 +239,10 @@ pub struct PlatformSignatureVerifier {
 impl PlatformSignatureVerifier {
     pub fn new(pin: OfficialPublisherPin) -> Self {
         Self { pin }
+    }
+
+    pub fn has_macos_pin(&self) -> bool {
+        self.pin.has_macos_pin()
     }
 
     pub fn for_openai_codex() -> Self {

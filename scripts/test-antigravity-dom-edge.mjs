@@ -50,8 +50,8 @@ function findBrowserBinary() {
   );
 }
 
-function loadProductionRuntime(standaloneApp = false, tw = false) {
-  const argIndex = process.argv.indexOf(tw ? "--tw-app-runtime-file" : standaloneApp ? "--app-runtime-file" : "--runtime-file");
+function loadProductionRuntime(standaloneApp = false, region = "cn") {
+  const argIndex = process.argv.indexOf(region !== "cn" ? `--${region}-app-runtime-file` : standaloneApp ? "--app-runtime-file" : "--runtime-file");
   if (argIndex !== -1 && process.argv[argIndex + 1]) {
     return fs.readFileSync(process.argv[argIndex + 1], "utf8");
   }
@@ -66,7 +66,7 @@ function loadProductionRuntime(standaloneApp = false, tw = false) {
       "--example",
       "dump_runtime",
       "--",
-      ...(tw ? ["--zh-tw"] : []),
+      ...(region === "cn" ? [] : [`--zh-${region}`]),
       ...(standaloneApp
         ? ["--standalone-app", "--brand-mode", "translated"]
         : ["--extra-entry", "rev.dollar|Review literal|保留 $&|menu"]),
@@ -102,7 +102,8 @@ async function main() {
   const sidebarArg = process.argv.indexOf("--sidebar-view");
   const runtime = sidebarArg === -1 ? loadProductionRuntime() : null;
   const appRuntime = sidebarArg === -1 ? loadProductionRuntime(true) : null;
-  const twRuntime = sidebarArg === -1 ? loadProductionRuntime(true, true) : null;
+  const twRuntime = sidebarArg === -1 ? loadProductionRuntime(true, "tw") : null;
+  const hkRuntime = sidebarArg === -1 ? loadProductionRuntime(true, "hk") : null;
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-ag-dom-edge-"));
 
   const browser = spawn(
@@ -696,8 +697,9 @@ async function main() {
       { label: "restore dynamic-pattern text moved into data-markdown-root" });
     console.log("PASS standalone App: pinned chrome, dialog dynamic patterns, and new content boundaries verified");
 
-    await checkStandaloneLabels({ send, ev, runtime: appRuntime, tw: false });
-    await checkStandaloneLabels({ send, ev, runtime: twRuntime, tw: true });
+    await checkStandaloneLabels({ send, ev, runtime: appRuntime, locale: "zh-CN" });
+    await checkStandaloneLabels({ send, ev, runtime: twRuntime, locale: "zh-TW" });
+    await checkStandaloneLabels({ send, ev, runtime: hkRuntime, locale: "zh-HK" });
 
     // A host can collapse the panel by clipping it while leaving the iframe alive.
     const visibilityPath = path.join(REPO_ROOT, "src-tauri/src/portal_package/antigravity-account-visibility.js");
@@ -763,7 +765,7 @@ async function main() {
     }
     console.log("PASS standalone App account panel: collapsing clears balance and discards delayed replies");
 
-    console.log("ALL 11 REAL-BROWSER ANTIGRAVITY DOM REGRESSION SUITES PASSED.");
+    console.log("ALL 12 REAL-BROWSER ANTIGRAVITY DOM REGRESSION SUITES PASSED.");
   } finally {
     clearTimeout(guardTimer);
     try {

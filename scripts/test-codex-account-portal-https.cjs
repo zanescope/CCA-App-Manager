@@ -712,6 +712,21 @@ test("route changes, navigation and cancellation stop pending account requests",
   assert.deepEqual(requests.map(req => req.url), ["/balance", "/balance", "/balance", "/balance"]);
 });
 
+test("the brand website opens via a trusted frame with no account or balance probes", async t => {
+  const { client, requests, opened } = await fixture(t);
+  const website = "https://brand.example.test/";
+  const sidebar = client({ validationOnly: true, webActions: [
+    { id: "website", label: "品牌官网", url: website },
+    { id: "homepage", label: "密钥帮助", url: "https://account.example.test/help" },
+  ] });
+  assert.equal(await sidebar.read("open-link", "homepage"), false);
+  assert.equal(await sidebar.read("open-link", "website"), true);
+  sidebar.frame.url = "https://other.example.test/";
+  assert.deepEqual(await sidebar.read("open-link", "website"), unavailable);
+  assert.deepEqual(opened, [website]);
+  assert.equal(requests.length, 0);
+});
+
 test("native web actions keep L1 available and require fresh same-route evidence to open the homepage", async t => {
   const { client, requests, opened, wire } = await fixture(t);
   const homepage = "https://account.example.test/";
@@ -935,4 +950,27 @@ test("native New API homepage rechecks both same-origin endpoints before opening
     ["/v1/models", "/balance", "/v1/models", "/balance", "/v1/models", "/balance"]);
   assert.equal(opened.length, 1);
   assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
+});
+
+test("CNY usage accepts only valid nonnegative remaining balances and masks them in privacy mode", async t => {
+  const {client,wire,setPrivacy} = await fixture(t);
+  const sidebar = client({balanceFormat:"cnyUsage"});
+  const valid = {unit:"CNY",isValid:true,remaining:12.34};
+  let body = valid;
+  wire.respond = (req,res) => json(res,req.url === "/v1/models" ? {data:[{id:"demo"}]} : body);
+  for (const amount of [0,12.34]) {
+    body = {...valid,remaining:amount};
+    assert.deepEqual(await sidebar.read(),{...status("valid"),balance:{amount,scope:"accountAvailable",currency:"CNY"}});
+    sidebar.advance(1000);
+  }
+  for (const bad of [{unit:"USD"},{isValid:false},{remaining:-1},{remaining:"123"},{error:{message:firstKey}}]) {
+    body = {...valid,...bad};
+    const reply = await sidebar.read();
+    assert.equal(reply.balance,undefined);
+    assert.ok(!JSON.stringify(reply).includes(firstKey));
+    sidebar.advance(1000);
+  }
+  body = valid;
+  await setPrivacy(true);
+  assert.equal((await sidebar.read()).balance,undefined);
 });

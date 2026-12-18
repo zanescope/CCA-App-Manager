@@ -322,7 +322,11 @@ fn restore_config(
         if equals(now, old.get(name)) {
             continue;
         }
-        if !equals(now, after.get(name)) {
+        // Users routinely switch models inside Codex Desktop (e.g. picking another gateway model
+        // from the model selector) while on `cca_managed`. Treat `model` drift as an ordinary
+        // preference and restore the saved official model cleanly, while still failing closed if
+        // `model_provider` itself was pointed at an unrecognized third-party provider.
+        if name != "model" && !equals(now, after.get(name)) {
             return Err(ProfileError::Conflict(CONFIG));
         }
         if let Some(prior) = old.get(name) {

@@ -124,6 +124,26 @@ fn m2_2h_portable_clone_writes_owned_files_and_launch_spawner_enforces_isolation
 fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chatgpt_guard() {
     use workbench::process_guard::ActiveProcessInfo;
 
+    // A developer's CLI override intentionally permits launch without a bundled
+    // CLI. Exercise this suite's missing-binary case in a clean child instead
+    // of mutating the environment shared by concurrent tests.
+    if std::env::var_os("CODEX_CLI_PATH").is_some() {
+        let current = std::thread::current();
+        let name = current.name().expect("named Rust test thread");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_remove("CODEX_CLI_PATH")
+            .args(["--exact", name, "--test-threads=1"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     struct PathAwareProbe(Vec<ActiveProcessInfo>);
     impl ProcessProbe for PathAwareProbe {
         fn list_active_process_names(&self) -> Result<Vec<String>, String> {
@@ -2397,14 +2417,19 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
         msix_path.display()
     );
 
-    let base = fresh_base("live_official_codex_msix");
+    // Also release the extracted package and backups on a failed assertion.
+    let temp = tempfile::Builder::new()
+        .prefix("cca-msix-")
+        .tempdir()
+        .unwrap();
+    let base = temp.path();
     let dest_root = base.join("Apps").join("codex");
     let codex_home = base.join("codex-home");
     fs::create_dir_all(&codex_home).unwrap();
     fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
 
     let guard = PathGuard::empty();
-    guard.allow_root(&base).unwrap();
+    guard.allow_root(base).unwrap();
     let shared_root = SharedStateRoot::with_base_dir(base.join("shared"));
     let coord = OperationCoordinator::new(
         shared_root.clone(),
@@ -2447,7 +2472,14 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
         .join("app/resources/app.asar.unpacked/node_modules/@worklouder/device-kit-oai/node_modules/@serialport/bindings-cpp/build/Release/bindings.node")
         .is_file());
 
-    if res.relocalize_status == workbench::coordinator::RelocalizeHandoffStatus::Applied {
+    assert_eq!(res.relocalize_status, RelocalizeHandoffStatus::Applied);
+    let original = load_active_backup(&shared_root.backups_dir_for(&state_dir))
+        .unwrap()
+        .expect("auto-localization must create a backup");
+    if let Some(native) = std::env::var_os("CCA_LIVE_CODEX_SIDEBAR_DLL") {
+        exercise_localized_msix_sidebar(&coord, Path::new(&res.asar_path), Path::new(&native));
+    }
+    {
         let target = coord
             .resolve_install_target_from_asar("codex", Path::new(&res.asar_path))
             .unwrap();
@@ -2460,6 +2492,116 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
             )
             .expect("restore on live official Codex MSIX must succeed");
     }
+    assert!(original.files.len() >= 2);
+    for file in original.files {
+        assert_eq!(
+            tx_engine::file_sha256_hex(&dest_root.join(&file.relative_path)).unwrap(),
+            file.original_sha256,
+            "restored file differs from original: {}",
+            file.relative_path
+        );
+        eprintln!("RESTORED {} {}", file.relative_path, file.original_sha256);
+    }
+}
 
-    let _ = fs::remove_dir_all(&base);
+// Optional because the native bridge is produced separately by the desktop build.
+// Operate only on the isolated, registered MSIX copy and never launch the client.
+fn exercise_localized_msix_sidebar(coord: &OperationCoordinator, asar: &Path, native: &Path) {
+    use adapter_codex::account_portal::{
+        has_account_sidebar, inspect_sidebar_layout, CODEX_SIDEBAR_PRELOAD_ENTRY,
+    };
+    use workbench::{AccountSidebarAssets, AccountSidebarPolicy, CodexAccountSidebarAction};
+
+    let native = fs::read(native).unwrap();
+    assert!(native.starts_with(b"MZ"));
+    let assets = AccountSidebarAssets {
+        main: include_bytes!("../../../adapters/codex/src/account_portal/main.cjs"),
+        preload: include_bytes!("../../../adapters/codex/src/account_portal/preload.js"),
+        route_switch: Some((
+            include_bytes!("../../../adapters/codex/src/account_portal/route-switch.cjs"),
+            &native,
+        )),
+    };
+    let policy = AccountSidebarPolicy::configured_balance(
+        "https://gateway.example.com/v1/usage",
+        "https://gateway.example.com/v1/models",
+        60,
+        60,
+        workbench::AccountSidebarBalanceFormat::CnyUsage,
+        false,
+    )
+    .unwrap()
+    .with_windows_menu()
+    .with_route_switch("test", false, ["gateway.example.com".to_owned()]);
+    let launcher = coord
+        .resolve_install_target_from_asar("codex", asar)
+        .unwrap()
+        .exe_path
+        .unwrap();
+    let layout = inspect_sidebar_layout(asar).unwrap();
+    let scripts = |archive: &Path| {
+        let parsed = asar_core::open_header(archive).unwrap();
+        [layout.main_chunk.as_str(), CODEX_SIDEBAR_PRELOAD_ENTRY]
+            .map(|entry| parsed.read_entry_bytes(entry).unwrap())
+    };
+    let localized = scripts(asar);
+    assert!(!has_account_sidebar(asar).unwrap());
+    use CodexAccountSidebarAction::{Install, Remove};
+    // A plugin update must replace the earlier payload without an uninstall,
+    // and a subsequent removal must preserve the localized client.
+    let mut prior_preload = assets.preload.to_vec();
+    prior_preload.extend_from_slice(b"\n/* fixture-previous-release */");
+    for (step, action) in [Install, Install, Remove, Install].into_iter().enumerate() {
+        let assets = if step == 0 {
+            AccountSidebarAssets {
+                preload: &prior_preload,
+                ..assets
+            }
+        } else {
+            assets
+        };
+        let installing = action == Install;
+        let preview = coord
+            .preview_codex_account_sidebar(asar, action, installing.then_some(&policy))
+            .unwrap();
+        coord
+            .apply_codex_account_sidebar(
+                asar,
+                action,
+                &preview.confirmation,
+                installing.then_some((&policy, assets)),
+                &StaticProbe(vec![]),
+            )
+            .unwrap();
+        assert_eq!(has_account_sidebar(asar).unwrap(), installing);
+        assert_eq!(
+            asar_core::integrity::read_embedded_asar_hash_file(&launcher, "app.asar").unwrap(),
+            asar_core::open_header(asar).unwrap().header_sha256()
+        );
+        if installing {
+            let js = asar_core::open_header(asar)
+                .unwrap()
+                .read_entry_utf8(&layout.main_chunk)
+                .unwrap();
+            assert!(js.contains("https://gateway.example.com/v1/usage"));
+            assert!(js.contains("cnyUsage"));
+            let preload = asar_core::open_header(asar)
+                .unwrap()
+                .read_entry_utf8(CODEX_SIDEBAR_PRELOAD_ENTRY)
+                .unwrap();
+            assert_eq!(preload.contains("fixture-previous-release"), step == 0);
+            assert_eq!(
+                preload
+                    .matches("function createCcaUnifiedPortalWidget(")
+                    .count(),
+                1
+            );
+        } else {
+            assert!(
+                scripts(asar) == localized,
+                "removal changed localized scripts"
+            );
+        }
+        eprintln!("CODEX_SIDEBAR {action:?} OK {}", layout.version);
+    }
 }

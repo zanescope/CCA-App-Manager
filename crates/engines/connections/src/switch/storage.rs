@@ -61,8 +61,11 @@ fn client_dir(client: Client) -> &'static str {
 }
 /// Called under the same profile lock by writers of shared client configuration.
 pub fn require_no_pending_switch(home_state_dir: &Path, client: Client) -> Result<()> {
-    if safe(&home_state_dir.join(client_dir(client)).join("pending.json"))?.try_exists()? {
-        return Err(Error::Pending);
+    let dir = home_state_dir.join(client_dir(client));
+    for name in ["pending.json", "library-publish.json"] {
+        if safe(&dir.join(name))?.try_exists()? {
+            return Err(Error::Pending);
+        }
     }
     Ok(())
 }
@@ -114,6 +117,9 @@ impl Scope {
         } else if active.slot == Slot::Provider {
             return Err(Error::Invalid);
         }
+        if let Some(id) = &active.staged_provider {
+            valid_revision(id)?;
+        }
         Ok(active)
     }
     pub fn dormant_gateway(
@@ -134,6 +140,43 @@ impl Scope {
             .iter()
             .map(|p| Ok((p.to_string(), read(&self.home.join(p))?)))
             .collect()
+    }
+    pub fn write_profiles_atomic(
+        &self,
+        before: &ProfileFiles,
+        after: &ProfileFiles,
+        tx: &str,
+    ) -> Result<()> {
+        for name in profiles::paths(self.client) {
+            let path = safe(&self.home.join(name))?;
+            let expected_before = before.get(*name).and_then(|v| v.as_ref());
+            let desired = after.get(*name).and_then(|v| v.as_ref());
+            let now = read(&path)?;
+            if now.as_ref() == desired {
+                continue;
+            }
+            if now.as_ref() != expected_before {
+                return Err(Error::Conflict);
+            }
+            if let Some(bytes) = desired {
+                if let Some(parent) = path.parent() {
+                    tx_engine::create_synced_directories(parent)?;
+                }
+                let tmp = tx_engine::tx_scoped_sibling_path(&path, tx, "tmp");
+                unlink(&tmp)?;
+                tx_engine::write_synced_bytes(&tmp, bytes)?;
+                #[cfg(unix)]
+                {
+                    fs::rename(&tmp, &path)?;
+                    tx_engine::sync_parent(&path)?;
+                }
+                #[cfg(not(unix))]
+                tx_engine::atomic_replace_file_with_tx_id(&tmp, &path, tx)?;
+            } else {
+                unlink(&path)?;
+            }
+        }
+        Ok(())
     }
     pub fn read_desktop_applied_entry(
         &self,
@@ -229,7 +272,7 @@ impl Scope {
     }
     fn extension(&self, id: &str, hash: &str) -> Result<PathBuf> {
         valid_revision(id)?;
-        if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+        if !tx_engine::is_sha256_hex(hash) {
             return Err(Error::Invalid);
         }
         safe(&self.dir.join("extensions").join(id).join(hash))
@@ -237,6 +280,9 @@ impl Scope {
     pub fn origin_for(&self, vault: &dyn CredentialVault, p: &Pending) -> Result<HistoryOrigin> {
         let id = p.previous.as_deref().ok_or(Error::Invalid)?;
         let saved: Saved = self.secret(vault, id, "slot")?;
+        if saved.origin_hash.is_empty() {
+            return Ok(HistoryOrigin::default());
+        }
         self.read_origin(vault, id, &saved.origin_hash)
     }
     pub fn clean_resources(&self, vault: &dyn CredentialVault, p: &Pending) -> Result<()> {
@@ -252,6 +298,11 @@ impl Scope {
                 vault.remove(&self.key(id, "extended-origin")?)?;
                 tx_engine::remove_tree_no_links(&safe(&self.dir.join("extensions").join(id))?)?;
                 unlink(&self.origin_path(id)?)?;
+            }
+        }
+        if let Some(staged_id) = p.previous_staged.as_deref() {
+            if active.staged_provider.as_deref() != Some(staged_id) {
+                vault.remove(&self.key(staged_id, "staged")?)?;
             }
         }
         vault.remove(&self.key(&p.tx, "intent")?)?;

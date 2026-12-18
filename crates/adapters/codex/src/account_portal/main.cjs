@@ -16,7 +16,7 @@ const maxBody = 64 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const unavailable = () => ({ mode: "unavailable", keyStatus: "unknown" });
 const hasValue = value => value !== undefined && value !== null && value !== false;
-const balanceFormats = new Set(["reportedBalance", "usdKeyBudget", "usdKeyLimit", "sub2ApiUsage"]);
+const balanceFormats = new Set(["reportedBalance", "cnyUsage", "usdKeyBudget", "usdKeyLimit", "sub2ApiUsage"]);
 const balanceScopes = new Set(["accountAvailable", "wallet", "subscription", "rebate", "keyBudget"]);
 const successCodes = [0, 200, "0", "200", "ok", "success"];
 
@@ -61,6 +61,11 @@ function allowedUrl(raw, fixture) {
   return url;
 }
 
+function isTunFakeIpV4(ip) {
+  const [a, b] = ip.split(".").map(Number);
+  return a === 198 && (b === 18 || b === 19);
+}
+
 function publicV4(ip) {
   const [a,b,c,d] = ip.split(".").map(Number);
   return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
@@ -84,9 +89,15 @@ function publicAddress({ address, family }) {
     !(a === 0x3fff && b < 0x1000);
 }
 
+function allowedDnsAnswer(entry) {
+  // Permit desktop TUN Fake-IP DNS answers (198.18.0.0/15, matching http-transport) only for
+  // validated public HTTPS domain names whose TLS certificate is still verified end-to-end.
+  return publicAddress(entry) || (entry.family === 4 && isIP(entry.address) === 4 && isTunFakeIpV4(entry.address));
+}
+
 function pinLookup(host, options, done) {
   lookup(host, { all: true }, (error, answers) => {
-    if (error || !answers?.length || !answers.every(publicAddress)) {
+    if (error || !answers?.length || !answers.every(allowedDnsAnswer)) {
       done(new Error("portal address unavailable"));
       return;
     }
@@ -213,6 +224,16 @@ function newApiTokenBalance(data, quota, numeric) {
 function inspectBalance(result, format, token, newApiQuota) {
   if (result.code !== 200) return {};
   const numeric = amount => Number.isFinite(amount) && amount !== Number(token);
+  if (format === "cnyUsage") {
+    const data = result.data;
+    if (errorEnvelope(data)) return {};
+    const valid = data.isValid === true && data.unit === "CNY" &&
+      numeric(data.remaining) && data.remaining >= 0;
+    return {
+      successfulJson: true,
+      fields: valid ? { balance: { amount: data.remaining, scope: "accountAvailable", currency: "CNY" } } : undefined,
+    };
+  }
   if (format === "sub2ApiUsage") {
     const data = result.data;
     const keyStatuses = data?.mode === "quota_limited" ? ["active", "quota_exhausted"] : undefined;
@@ -275,6 +296,62 @@ function trustedWindow({sender: contents, senderFrame: frame}) {
     !view.port && ["/","/index.html"].includes(view.pathname);
 }
 
+// Only pair live notifications from the same local connection. Never send the
+// notification, a thread ID or a turn ID to the renderer.
+function turnCompletionObserver(getLocalConnection) {
+  const subscriptions = new WeakMap();
+  return ({ sender, senderFrame }) => {
+    const prior = subscriptions.get(sender);
+    try {
+      const local = getLocalConnection();
+      if (prior && prior.local === local && prior.frame === senderFrame) return;
+      prior?.dispose();
+      if (typeof local?.registerInternalNotificationHandler !== "function") return;
+      const pending = new Map();
+      const finished = new Set();
+      const subscribedAt = Math.floor(Date.now() / 1000);
+      let unsubscribe, stopState;
+      function dispose() {
+        if (subscriptions.get(sender)?.dispose !== dispose) return;
+        subscriptions.delete(sender);
+        sender.removeListener?.("destroyed", dispose);
+        unsubscribe?.();
+        stopState?.();
+      }
+      function observe({ method, params }) {
+        if (subscriptions.get(sender)?.dispose !== dispose) return;
+        try {
+          if (local !== getLocalConnection() || !trustedWindow({ sender, senderFrame })) return dispose();
+          if (local.getConnectionState() !== "connected") return pending.clear();
+          const { threadId, turn } = params ?? {};
+          if (typeof threadId !== "string" || !threadId || typeof turn?.id !== "string" || !turn.id) return;
+          if (method === "turn/started") {
+            if (finished.has(turn.id) || (Number.isFinite(turn.startedAt) && turn.startedAt < subscribedAt)) return;
+            pending.set(threadId, turn.id);
+            if (pending.size > 256) pending.delete(pending.keys().next().value);
+          } else if (method === "turn/completed" && pending.get(threadId) === turn.id) {
+            pending.delete(threadId);
+            finished.add(turn.id);
+            if (finished.size > 256) finished.delete(finished.values().next().value);
+            if (turn.status === "completed" && turn.error == null) sender.send("cca:codex-account:turn-completed");
+          }
+        } catch { dispose(); }
+      }
+      subscriptions.set(sender, { local, frame: senderFrame, dispose });
+      sender.once?.("destroyed", dispose);
+      unsubscribe = local.registerInternalNotificationHandler(observe, {
+        methods: ["turn/started", "turn/completed"], excludeEphemeralTurnCompletions: true,
+      });
+      stopState = local.registerInternalConnectionStateHandler?.(state => {
+        if (state !== "connected") pending.clear();
+      });
+    } catch {
+      // Older clients without this optional API can still refresh manually.
+      subscriptions.get(sender)?.dispose();
+    }
+  };
+}
+
 // The Windows shell derives its View menu from Electron's application menu.
 function withWindowsMenu(template, viewId) {
   if (process.platform !== "win32") return template;
@@ -291,6 +368,24 @@ function withWindowsMenu(template, viewId) {
     : item);
 }
 
+// The installer selects this executable. No argument, URL or key comes from
+// the renderer. Only the amount and the timestamp can cross the IPC boundary.
+async function readSavedBalance(helper) {
+  if (process.platform !== "win32" || !Array.isArray(helper) || helper.length !== 2) return null;
+  const [exe, digest] = helper;
+  if (typeof exe !== "string" || !/^[a-z]:[\\/].+\.exe$/i.test(exe) || !/^[a-f0-9]{64}$/.test(digest)) return null;
+  const hash = require("node:crypto").createHash("sha256");
+  for await (const bytes of require("node:fs").createReadStream(exe)) hash.update(bytes);
+  if (hash.digest("hex") !== digest) return null;
+  return new Promise(resolve => {
+    require("node:child_process").execFile(exe, ["--cca-codex-portal-balance"],
+      { windowsHide: true, timeout: 15000, maxBuffer: 1024, encoding: "utf8" },
+      (error, output) => {
+        try { resolve(error ? null : JSON.parse(output)); } catch { resolve(null); }
+      });
+  });
+}
+
 function install(getLocalConnection, rawPolicy) {
   if (rawPolicy.routeSwitch) {
     try {
@@ -302,12 +397,49 @@ function install(getLocalConnection, rawPolicy) {
       ipcMain.handle("cca:codex-route:switch", () => ({ status: "unavailable" }));
     }
   }
+  const brandName = typeof rawPolicy.brandName === "string" && rawPolicy.brandName.trim()
+    ? rawPolicy.brandName.trim()
+    : "CCA";
+  const badgeIconDataUrl = typeof rawPolicy.badgeIconDataUrl === "string" &&
+    rawPolicy.badgeIconDataUrl.length <= 700000 &&
+    !/[\r\n\0]/.test(rawPolicy.badgeIconDataUrl) &&
+    (rawPolicy.badgeIconDataUrl.startsWith("data:image/svg+xml;base64,") ||
+      rawPolicy.badgeIconDataUrl.startsWith("data:image/png;base64,"))
+    ? rawPolicy.badgeIconDataUrl
+    : null;
+  const themeAccent = typeof rawPolicy.themeAccent === "string" &&
+    /^#[0-9a-fA-F]{6}$/.test(rawPolicy.themeAccent.trim())
+    ? rawPolicy.themeAccent.trim()
+    : null;
   const fixture = rawPolicy.fixture === true;
   const balance = rawPolicy.balance === undefined ? null : allowedUrl(rawPolicy.balance, fixture);
+  const savedBalanceEnabled = Boolean(!fixture && balance && rawPolicy.balanceHelper);
+  let credit = null;
+  let reading = null;
+  let attempted = -Infinity;
+  async function savedBalance(event, reason) {
+    if (!savedBalanceEnabled || await privacyHidden()) { credit = null; return null; }
+    // Keep the throttle here so all renderer windows share the same clock,
+    // including when a previous lookup failed or an old panel was destroyed.
+    const interval = reason === "manual" ? 5000 : reason === "turn" ? 15000 : 300000;
+    if (!reading && performance.now() - attempted >= interval) {
+      attempted = performance.now();
+      reading = readSavedBalance(rawPolicy.balanceHelper).catch(() => null).then(value => {
+        if (!/^[a-f0-9]{64}$/.test(value?.identity)) { credit = null; return; }
+        if (Number.isFinite(value.amountCny) && value.amountCny >= 0) {
+          credit = { identity: value.identity, amountCny: value.amountCny, updatedAt: Date.now() };
+        } else if (credit?.identity !== value.identity) credit = null;
+      }).finally(() => { reading = null; });
+    }
+    if (reading) await reading;
+    if (await privacyHidden()) { credit = null; return null; }
+    if (!credit || !trustedWindow(event)) return null;
+    return { amountCny: credit.amountCny, updatedAt: credit.updatedAt };
+  }
   const validation = allowedUrl(rawPolicy.validation, fixture);
   const webActions = new Map();
   for (const { id, url } of rawPolicy.webActions ?? []) {
-    if (!["homepage", "balance", "recharge", "usage", "keys"].includes(id) || webActions.has(id)) {
+    if (!["website", "homepage", "balance", "recharge", "usage", "keys"].includes(id) || webActions.has(id)) {
       throw new Error();
     }
     webActions.set(id, allowedUrl(url, false));
@@ -423,11 +555,20 @@ function install(getLocalConnection, rawPolicy) {
     await shell.openExternal(target.href);
     return true;
   }
+  const observeTurns = turnCompletionObserver(getLocalConnection);
   ipcMain.handle(channel, async (event, action, ...extra) => {
     try {
       if (!trustedWindow(event)) return unavailable();
       if (action === "open-link" && extra.length === 1) return await openLink(event, extra[0]);
+      if (action === "saved-balance" && extra.length === 1 && ["manual", "turn"].includes(extra[0])) {
+        if (savedBalanceEnabled) observeTurns(event);
+        return await savedBalance(event, extra[0]);
+      }
       if (extra.length > 0) return unavailable();
+      if (savedBalanceEnabled && (action === "account" || action === "saved-balance")) observeTurns(event);
+      if (action === "meta") return { brandName, badgeIconDataUrl, themeAccent,
+        ...(savedBalanceEnabled ? { savedBalanceEnabled: true } : {}) };
+      if (action === "saved-balance") return await savedBalance(event);
       if (action === "privacy") return { hidden: await privacyHidden() };
       if (action === "display") return await displayState(event);
       if (action !== "account" || running) return unavailable();
@@ -450,12 +591,23 @@ function install(getLocalConnection, rawPolicy) {
           accountEvidence = undefined;
           if (!config || (config.model_provider ?? "openai") !== "openai") return unavailable();
           const method = await local.getAuthMethod?.();
-          if (trustedWindow(event) && local === getLocalConnection() &&
-              local.getConnectionState() === "connected" &&
-              (method === "chatgpt" || method?.type === "chatgpt")) {
+          if (!trustedWindow(event) || local !== getLocalConnection() ||
+              local.getConnectionState() !== "connected") return unavailable();
+          // A missing method on an unsupported client yields undefined. Only
+          // the explicit null returned by a signed-out local server qualifies.
+          if (method === null) return { mode: "signed-out" };
+          if (["chatgpt", "chatgptAuthTokens"].includes(method) ||
+              ["chatgpt", "chatgptAuthTokens"].includes(method?.type)) {
             return { mode: "official", keyStatus: "not-applicable" };
           }
           return unavailable();
+        }
+        // The manager already queries the saved account, including on the
+        // gateway route. Reading the local route must not bill a second probe.
+        if (savedBalanceEnabled) {
+          return showAccount(event, local, identityFor(scoped), {
+            mode: "provider", keyStatus: "unknown", hidden: initiallyHidden,
+          });
         }
         const {token} = scoped;
         const identity = identityFor(scoped);

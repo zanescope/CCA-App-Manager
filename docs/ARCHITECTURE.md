@@ -37,6 +37,7 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
                          ├── fs-guard/       (符号链接与 Windows 重解析点识别，只读)
                          ├── tx-engine/      (跨进程锁、重试、原子替换、通用 WAL、审计结构)
                          ├── asar-core/      (ASAR 格式、分块哈希、可执行文件/plist 摘要槽)
+                         ├── endpoint-policy/ (API 版本路径、门户主机与公网 IP 规则，无网络请求)
                          ├── http-transport/ (逐跳地址校验、固定 IP 和连接池)
                          ├── privacy-redact/ (文本脱敏、凭据遮蔽和内存清零)
                          └── i18n-pack/      (词库格式、内置离线词库、SHA-256 校验与质检)
@@ -93,6 +94,8 @@ Antigravity App 通过原生 Plugins 加载定制版配置的 HTTPS MCP Apps 面
 | [engines/verifier](../crates/engines/verifier) | L0 执行模型列表与响应结构核验。L1–L3 复用地址校验和 DNS 固定，生成请求禁用重定向与自动重试。 | 套件 D 覆盖三协议传输、计量、长上下文、统计结论、预算与取消边界。 |
 | [engines/installer](../crates/engines/installer) | 核心安装、下载、两代目录切换、命令行工具与 L1–L4 卸载引擎及套件 E 已落地；系统级安装程序驱动与用户 `PATH` 存储采用可替换接口，当前测试使用隔离实现。 | 在后续阶段对接 Windows / macOS 真实系统安装程序、注册表/壳层 `PATH` 及快捷方式创建。 |
 | `engines/connections` | 已接入工作台、Tauri IPC、Tab 3、构建期端点策略及受限深链导入。 | 构建期品牌与可选静态入口已接入；余额与密钥核验已接入，宿主原生位置验收见 [M3A 路线图](roadmap.md)。 |
+
+Mac 的安装、写入及回退边界见 [M4 实机交接](acceptance/macos-handoff-2026-12-18.md)。DMG/PKG 交给系统后，完整扫描才在产品锁内核对唯一的已安装应用与目标版本。确认版本不会授予官方签名状态。升级和汉化分别执行本地检查。新写入要求发布者已核验，Claude 还要检查受限权限。arm64 和 x64 统一使用暂存签名与最终校验，精确还原仍使用原版备份。深度清理单独选择实际应用包，使用系统废纸篓并保留钥匙串。
 
 ## 开源与发行边界
 

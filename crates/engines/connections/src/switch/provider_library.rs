@@ -1,0 +1,639 @@
+use super::*;
+use zeroize::Zeroizing;
+
+#[derive(Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedConnectionProfile {
+    pub id: String,
+    pub name: String,
+    pub profile: ProviderProfile,
+    pub key_hint: Option<String>,
+    pub verification_revision: String,
+    pub is_active: bool,
+    pub has_pending_changes: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredProvider {
+    id: String,
+    name: String,
+    profile: ProviderProfile,
+    key: String,
+}
+
+impl StoredProvider {
+    // The UI needs an equality token, not a reusable hash of the credential.
+    // Bind it to this process, client and row without changing the vault format.
+    fn verification_revision(&self, scope: &Scope) -> Result<String> {
+        use ring::{hmac, rand::SystemRandom};
+        use std::sync::LazyLock;
+        static SIGNER: LazyLock<Option<hmac::Key>> =
+            LazyLock::new(|| hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).ok());
+        let key = SIGNER.as_ref().ok_or(Error::Invalid)?;
+        let data = Zeroizing::new(encode(&(&scope.id, scope.client, self))?);
+        Ok(tx_engine::sha256_hex(hmac::sign(key, &data).as_ref()))
+    }
+}
+
+impl Drop for StoredProvider {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ProviderLibrary {
+    entries: Vec<StoredProvider>,
+    // Disambiguate identical profiles after an explicit switch. Never sufficient
+    // by itself: always compare the applied profile and its credential as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_applied_id: Option<String>,
+    // Bind a saved edit to the live slot revision, independently of the last staged profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_edit: Option<(String, String)>,
+}
+
+impl ProviderLibrary {
+    fn pending_id(&self, revision: Option<&str>) -> Option<&str> {
+        self.pending_edit.as_ref().and_then(|(id, saved_revision)| {
+            (revision == Some(saved_revision.as_str())).then_some(id.as_str())
+        })
+    }
+
+    fn active_id(&self, saved: &Saved) -> Option<&str> {
+        let mut matches = self
+            .entries
+            .iter()
+            .filter(|entry| entry.profile == saved.profile && entry.key == saved.key);
+        let first = matches.next()?;
+        if matches.clone().next().is_none() {
+            return Some(first.id.as_str());
+        }
+        let last = self.last_applied_id.as_deref()?;
+        std::iter::once(first)
+            .chain(matches)
+            .find(|entry| entry.id == last)
+            .map(|entry| entry.id.as_str())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct LibraryEdit {
+    pub(super) id: String,
+    previous: Option<String>,
+    library: ProviderLibrary,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Publication {
+    tx: String,
+    before: String,
+    after: String,
+    published: bool,
+}
+
+impl Scope {
+    fn library_key(&self) -> String {
+        format!("{}-provider-library", self.id)
+    }
+    pub(super) fn publication_path(&self) -> PathBuf {
+        self.dir.join("library-publish.json")
+    }
+}
+
+impl<'a> ConnectionEngine<'a> {
+    fn provider_library(&self, scope: &Scope) -> Result<ProviderLibrary> {
+        let key = scope.library_key();
+        if let Some(bytes) = self.vault.get(&key)? {
+            return decode(bytes.as_slice());
+        }
+        let mut library = ProviderLibrary::default();
+        if let Some((_, profile, secret)) =
+            self.saved_provider_credentials(&scope.home, scope.client)?
+        {
+            let name = url::Url::parse(&profile.base_url)
+                .map_err(|_| Error::Invalid)?
+                .host_str()
+                .ok_or(Error::Invalid)?
+                .to_string();
+            library.entries.push(StoredProvider {
+                id: "profile-imported".into(),
+                name,
+                profile,
+                key: secret.as_str().to_owned(),
+            });
+        }
+        Ok(library)
+    }
+
+    // When a saved edit is reverted, discard only its own staged copy.
+    pub(super) fn staged_is_pending_edit(&self, scope: &Scope, active: &Active) -> Result<bool> {
+        let Some(staged_id) = active.staged_provider.as_deref() else {
+            return Ok(false);
+        };
+        let library = self.provider_library(scope)?;
+        let Some((id, revision)) = library.pending_edit else {
+            return Ok(false);
+        };
+        if active.provider.as_ref() != Some(&revision) {
+            return Ok(false);
+        }
+        let staged: StagedProvider = scope.secret(self.vault, staged_id, "staged")?;
+        Ok(library.entries.iter().any(|entry| {
+            entry.id == id && entry.profile == staged.profile && entry.key == staged.key
+        }))
+    }
+
+    // The desktop client can change selectors without updating the manager's slot.
+    // Use the same observation for the list and for a manual balance lookup.
+    fn library_slot(
+        &self,
+        scope: &Scope,
+        active: &Active,
+    ) -> Result<(Option<Slot>, Option<Saved>)> {
+        if scope.has_pending()? {
+            return Ok((None, None));
+        }
+        let applied = if scope.client == Client::ClaudeDesktop || active.slot == Slot::Provider {
+            active
+                .provider
+                .as_deref()
+                .and_then(|id| scope.secret::<Saved>(self.vault, id, "slot").ok())
+        } else {
+            None
+        };
+        let slot = if scope.client == Client::ClaudeDesktop {
+            self.observed_desktop_slot(scope, applied.as_ref())?
+        } else {
+            Some(active.slot)
+        };
+        Ok((slot, applied.filter(|_| slot == Some(Slot::Provider))))
+    }
+
+    pub fn list_provider_profiles(
+        &self,
+        home: &Path,
+        client: Client,
+    ) -> Result<Vec<SavedConnectionProfile>> {
+        let scope = Scope::new(self.shared, home, client)?;
+        let tx = tx_engine::next_tx_id("connection-library");
+        let _lock = self.acquire_read_lock(&scope, &tx, "connection-library")?;
+        if !scope.has_pending()? {
+            self.settle_library(&scope, None)?;
+        }
+        let library = self.provider_library(&scope)?;
+        let active = scope.active()?;
+        let (_, applied) = self.library_slot(&scope, &active)?;
+        let pending_id = applied
+            .as_ref()
+            .and_then(|_| library.pending_id(active.provider.as_deref()));
+        // A duplicate may still match the old bytes after the live row is edited.
+        // It did not become the applied profile merely because that row changed.
+        let active_id = applied
+            .as_ref()
+            .filter(|_| pending_id.is_none())
+            .and_then(|saved| library.active_id(saved));
+        library
+            .entries
+            .iter()
+            .filter(|entry| {
+                self.endpoints
+                    .validated_endpoint(&entry.profile.base_url)
+                    .is_ok()
+            })
+            .map(|entry| {
+                Ok(SavedConnectionProfile {
+                    id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    profile: entry.profile.clone(),
+                    key_hint: mask_saved_key_hint(&entry.key),
+                    verification_revision: entry.verification_revision(&scope)?,
+                    is_active: active_id == Some(entry.id.as_str()),
+                    has_pending_changes: pending_id == Some(entry.id.as_str()),
+                })
+            })
+            .collect()
+    }
+
+    /// Publish the gateway attached to the committed slot, never a staged edit.
+    /// Keep the home lock until the companion route has been written so a later
+    /// switch or deletion cannot be overtaken by an older credential mirror.
+    pub fn with_antigravity_portal_profile<T>(
+        &self,
+        home: &Path,
+        publish: impl FnOnce(Slot, &ProviderProfile, &str) -> T,
+    ) -> Result<Option<T>> {
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        let tx = tx_engine::next_tx_id("ag-portal-profile");
+        let _lock = self.acquire_read_lock(&scope, &tx, "connection-read")?;
+        scope.require_other_idle()?;
+        self.require_settled_library(&scope)?;
+        let active = scope.active()?;
+        let Some(revision) = active.provider.as_deref() else {
+            return Ok(None);
+        };
+        let saved: Saved = scope.secret(self.vault, revision, "slot")?;
+        // Legacy installs can predate the library. A published empty library,
+        // however, means the last entry was explicitly removed.
+        if let Some(bytes) = self.vault.get(&scope.library_key())? {
+            let library: ProviderLibrary = decode(bytes.as_slice())?;
+            let applied = library.active_id(&saved);
+            let pending = library.pending_id(Some(revision));
+            let present = library.entries.iter().any(|entry| {
+                let id = Some(entry.id.as_str());
+                (id == applied || (active.slot == Slot::Provider && id == pending))
+                    && self.endpoints.check(&entry.profile).is_ok()
+            });
+            if !present {
+                return Ok(None);
+            }
+        }
+        self.stage_provider(&saved.profile, &saved.key)?;
+        Ok(Some(publish(active.slot, &saved.profile, &saved.key)))
+    }
+
+    /// Resolve an explicit balance request against the compiled endpoint. Hold the
+    /// home lock across selection and credential lookup, never across the HTTP call.
+    pub fn profile_balance_credential(
+        &self,
+        home: &Path,
+        client: Client,
+        profile_id: Option<&str>,
+        endpoint_url: &str,
+    ) -> Result<Option<PortalProbeCredential>> {
+        if client == Client::ClaudeCode {
+            return Ok(None);
+        }
+        let origin = self.endpoints.validated_endpoint(endpoint_url)?.origin();
+        let eligible = |profile: &ProviderProfile, key: &str| {
+            !key.trim().is_empty()
+                && !key.chars().any(char::is_control)
+                && self
+                    .endpoints
+                    .validated_endpoint(&profile.base_url)
+                    .is_ok_and(|base| base.origin() == origin)
+        };
+        let scope = Scope::new(self.shared, home, client)?;
+        let _lock =
+            self.acquire_read_lock(&scope, &tx_engine::next_tx_id("balance"), "connection-read")?;
+        scope.require_other_idle()?;
+        self.require_settled_library(&scope)?;
+        let active = scope.active()?;
+        let (slot, applied) = self.library_slot(&scope, &active)?;
+        // Resolve exactly the list shown to the user. A legacy saved gateway can
+        // appear there as profile-imported without publishing a library or switching.
+        let library = self.provider_library(&scope)?;
+        let (id, profile, key, revision) = match (slot, applied.as_ref()) {
+            (Some(Slot::Provider), Some(saved)) => {
+                // Editing a live row replaces its library key immediately. Only the
+                // revision-bound slot still contains the applied URL and credential.
+                let revision = active.provider.as_deref();
+                let Some(id) = library
+                    .pending_id(revision)
+                    .or_else(|| library.active_id(saved))
+                else {
+                    return Ok(None);
+                };
+                if profile_id.is_some_and(|requested| requested != id)
+                    || !library
+                        .entries
+                        .iter()
+                        .any(|entry| entry.id == id && self.endpoints.check(&entry.profile).is_ok())
+                    || !eligible(&saved.profile, &saved.key)
+                {
+                    return Ok(None);
+                }
+                (id, &saved.profile, &saved.key, revision)
+            }
+            (Some(Slot::Official), _) => {
+                let Some(entry) = library.entries.iter().find(|entry| {
+                    profile_id.is_none_or(|id| id == entry.id)
+                        && eligible(&entry.profile, &entry.key)
+                }) else {
+                    return Ok(None);
+                };
+                (entry.id.as_str(), &entry.profile, &entry.key, None)
+            }
+            _ => return Ok(None),
+        };
+        let identity = digest(&(&scope.id, slot, revision, id, profile, key, endpoint_url))?;
+        Ok(Some(PortalProbeCredential::new(
+            Zeroizing::new(key.clone()),
+            identity,
+            vec![endpoint_url.to_owned()],
+        )))
+    }
+
+    pub fn provider_profile_key(
+        &self,
+        home: &Path,
+        client: Client,
+        id: &str,
+        base_url: &str,
+    ) -> Result<Zeroizing<String>> {
+        self.checked_profile_key(home, client, id, base_url, None)
+    }
+
+    /// Check the verification selection and read its key under the same lock.
+    pub fn checked_profile_key(
+        &self,
+        home: &Path,
+        client: Client,
+        id: &str,
+        base_url: &str,
+        verification: Option<(&str, bool)>,
+    ) -> Result<Zeroizing<String>> {
+        tx_engine::validate_id(id)?;
+        self.endpoints.validated_endpoint(base_url)?;
+        let scope = Scope::new(self.shared, home, client)?;
+        let tx = tx_engine::next_tx_id("connection-library");
+        let _lock =
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
+        self.require_settled_library(&scope)?;
+        let entry = self
+            .provider_library(&scope)?
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == id && entry.profile.base_url == base_url)
+            .ok_or(Error::Conflict)?;
+        if let Some((revision, gemini)) = verification {
+            let saved_gemini = client == Client::Antigravity
+                && entry.profile.wire_protocol.as_deref().map(str::trim) == Some("genai");
+            if gemini != saved_gemini || revision != entry.verification_revision(&scope)? {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(Zeroizing::new(entry.key.clone()))
+    }
+
+    pub fn save_provider_profile(
+        &self,
+        home: &Path,
+        client: Client,
+        id: Option<&str>,
+        name: Option<&str>,
+        profile: &ProviderProfile,
+        key: &str,
+    ) -> Result<String> {
+        self.store_provider_profile(home, client, Some(ProfileEntry { id, name }), profile, key)
+    }
+
+    /// Add a user-supplied route to the manager's library without staging or
+    /// switching the client. Repeating the same import returns the existing ID.
+    pub fn import_provider_profile(
+        &self,
+        home: &Path,
+        client: Client,
+        profile: &ProviderProfile,
+        key: &str,
+    ) -> Result<String> {
+        self.store_provider_profile(home, client, None, profile, key)
+    }
+
+    fn store_provider_profile(
+        &self,
+        home: &Path,
+        client: Client,
+        requested: Option<ProfileEntry<'_>>,
+        profile: &ProviderProfile,
+        key: &str,
+    ) -> Result<String> {
+        self.stage_provider(profile, key)?;
+        let scope = Scope::new(self.shared, home, client)?;
+        let tx = tx_engine::next_tx_id("connection-library");
+        let _lock =
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
+        self.require_settled_library(&scope)?;
+        // An explicit save can intentionally create identical named entries.
+        // Only imports deduplicate, under the same lock as publication.
+        let entry = match requested {
+            Some(entry) => entry,
+            None => {
+                if let Some(existing) = self
+                    .provider_library(&scope)?
+                    .entries
+                    .iter()
+                    .find(|row| row.profile == *profile && row.key == key)
+                {
+                    return Ok(existing.id.clone());
+                }
+                ProfileEntry {
+                    id: None,
+                    name: None,
+                }
+            }
+        };
+        let edit = self.plan_library_edit(&scope, entry, profile, key, false)?;
+        self.publish_library(&scope, &edit)?;
+        Ok(edit.id)
+    }
+
+    pub(super) fn plan_library_edit(
+        &self,
+        scope: &Scope,
+        entry: ProfileEntry<'_>,
+        profile: &ProviderProfile,
+        key: &str,
+        applied: bool,
+    ) -> Result<LibraryEdit> {
+        let ProfileEntry { id, name } = entry;
+        let client = scope.client;
+        let previous = self.library_digest(scope)?;
+        let mut library = self.provider_library(scope)?;
+        if let Some(id) = id {
+            if !library.entries.iter().any(|entry| {
+                entry.id == id
+                    && self
+                        .endpoints
+                        .validated_endpoint(&entry.profile.base_url)
+                        .is_ok()
+            }) {
+                return Err(Error::Conflict);
+            }
+        }
+        let id = id
+            .map(str::to_owned)
+            .unwrap_or_else(|| tx_engine::next_tx_id("profile"));
+        tx_engine::validate_id(&id)?;
+        let name = name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "{} · {}",
+                    url::Url::parse(&profile.base_url)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    profile.model
+                )
+            });
+        if name.chars().count() > 120
+            || name.chars().any(char::is_control)
+            || name.contains(key)
+            || name.contains("sk-")
+            || name.contains("Bearer ")
+        {
+            return Err(Error::Invalid);
+        }
+        let entry = StoredProvider {
+            id: id.clone(),
+            name,
+            profile: profile.clone(),
+            key: key.to_owned(),
+        };
+        if let Some(index) = library.entries.iter().position(|entry| entry.id == id) {
+            let active = scope.active()?;
+            if let Some(revision) = active
+                .provider
+                .filter(|_| active.slot == Slot::Provider || client == Client::ClaudeDesktop)
+            {
+                if let Ok(saved) = scope.secret::<Saved>(self.vault, &revision, "slot") {
+                    if saved.profile == *profile && saved.key == key {
+                        if library
+                            .pending_edit
+                            .as_ref()
+                            .is_some_and(|(edited, _)| edited == &id)
+                        {
+                            library.pending_edit = None;
+                        }
+                    } else if library.pending_id(Some(&revision)).is_none()
+                        && library.active_id(&saved) == Some(id.as_str())
+                    {
+                        library.pending_edit = Some((id.clone(), revision));
+                    }
+                }
+            }
+            library.entries[index] = entry;
+        } else {
+            library.entries.push(entry);
+        }
+
+        if applied {
+            library.pending_edit = None;
+            library.last_applied_id = Some(id.clone());
+        }
+        Ok(LibraryEdit {
+            id,
+            previous,
+            library,
+        })
+    }
+
+    fn library_digest(&self, scope: &Scope) -> Result<Option<String>> {
+        Ok(self
+            .vault
+            .get(&scope.library_key())?
+            .map(|bytes| tx_engine::sha256_hex(bytes.as_slice())))
+    }
+
+    fn publish_library(&self, scope: &Scope, edit: &LibraryEdit) -> Result<()> {
+        let bytes = Zeroizing::new(encode(&edit.library)?);
+        let current = self.library_digest(scope)?;
+        if current == Some(tx_engine::sha256_hex(&bytes)) {
+            return Ok(());
+        }
+        if current != edit.previous {
+            return Err(Error::Conflict);
+        }
+        self.vault.put(&scope.library_key(), &bytes)?;
+        Ok(())
+    }
+
+    // The marker contains only a revision ID and digests of the two public cursors.
+    // Write it first so even an interrupted vault.put has a discoverable owner.
+    pub(super) fn stage_library(
+        &self,
+        scope: &Scope,
+        tx: &str,
+        before: &Active,
+        after: &Active,
+        edit: Option<LibraryEdit>,
+    ) -> Result<()> {
+        let Some(edit) = edit else { return Ok(()) };
+        if before == after {
+            return self.publish_library(scope, &edit);
+        }
+        let marker = Publication {
+            tx: tx.into(),
+            before: digest(before)?,
+            after: digest(after)?,
+            published: false,
+        };
+        tx_engine::write_atomic_json(&scope.publication_path(), &marker, tx)?;
+        scope.put(self.vault, tx, "library", &edit)?;
+        Ok(())
+    }
+
+    // Called with the home lock held. A pending switch must settle its WAL and
+    // materialize client files before publishing. A save commits at current.json.
+    pub(super) fn settle_library(&self, scope: &Scope, superseded: Option<&str>) -> Result<()> {
+        let Some(bytes) = read(&scope.publication_path())? else {
+            return Ok(());
+        };
+        let mut marker: Publication = decode(&bytes)?;
+        let key = scope.key(&marker.tx, "library")?;
+        let active = scope.active()?;
+        let cursor = digest(&active)?;
+        if cursor == marker.after
+            || (superseded == Some(marker.tx.as_str())
+                && active.slot == Slot::Official
+                && active.provider.as_ref() == Some(&marker.tx))
+        {
+            if !marker.published {
+                let edit: LibraryEdit = scope.secret(self.vault, &marker.tx, "library")?;
+                self.publish_library(scope, &edit)?;
+                marker.published = true;
+                tx_engine::write_atomic_json(&scope.publication_path(), &marker, &marker.tx)?;
+            }
+        } else if cursor != marker.before {
+            return Err(Error::Conflict);
+        }
+        self.vault.remove(&key)?;
+        unlink(&scope.publication_path())
+    }
+
+    pub(super) fn require_settled_library(&self, scope: &Scope) -> Result<()> {
+        if scope.has_pending()? {
+            return Err(Error::Pending);
+        }
+        self.settle_library(scope, None)
+    }
+
+    pub fn delete_provider_profile(&self, home: &Path, client: Client, id: &str) -> Result<()> {
+        tx_engine::validate_id(id)?;
+        let scope = Scope::new(self.shared, home, client)?;
+        let tx = tx_engine::next_tx_id("connection-library");
+        let _lock =
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
+        self.require_settled_library(&scope)?;
+        let mut library = self.provider_library(&scope)?;
+        library.entries.retain(|entry| {
+            entry.id != id
+                || self
+                    .endpoints
+                    .validated_endpoint(&entry.profile.base_url)
+                    .is_err()
+        });
+        if library
+            .pending_edit
+            .as_ref()
+            .is_some_and(|(edited, _)| edited == id)
+        {
+            library.pending_edit = None;
+        }
+        if library.last_applied_id.as_deref() == Some(id)
+            && !library.entries.iter().any(|entry| entry.id == id)
+        {
+            library.last_applied_id = None;
+        }
+        self.vault
+            .put(&scope.library_key(), &Zeroizing::new(encode(&library)?))?;
+        Ok(())
+    }
+}

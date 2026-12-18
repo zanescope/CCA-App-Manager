@@ -202,9 +202,10 @@ impl Fixture {
         (app, view)
     }
 }
+const OTHER_KEY: &str = "fixture-Tab3-alternate-api-key";
 fn confidential(v: &Value) {
     let text = v.to_string();
-    for s in [KEY, OAUTH] {
+    for s in [KEY, OTHER_KEY, OAUTH] {
         assert!(!text.contains(s), "sensitive fixture reached a response");
         let encoded = s
             .as_bytes()
@@ -313,7 +314,7 @@ fn desktop_preview_receipts_are_private_client_bound_single_use_and_enforce_lock
     assert_eq!(flavor["allowCustomEndpoints"], false);
     assert_eq!(
         status(&view),
-        json!({"slot":"Official","hasSavedProvider":false,"recoveryPending":false,"canReturnOfficial":false})
+        json!({"slot":"Official","hasSavedProvider":false,"hasStagedProvider":false,"recoveryPending":false,"canReturnOfficial":false})
     );
     let untrusted = json!({"client":"codex","selection":selection("gateway.fixture.test.other"),"policy":{"allowCustomEndpoints":true},"flavor":{"allowedEndpointHosts":["gateway.fixture.test.other"]}});
     assert_eq!(
@@ -372,10 +373,47 @@ fn desktop_preview_receipts_are_private_client_bound_single_use_and_enforce_lock
         confirm(&view, &stale).unwrap_err()["code"],
         "precondition_failed"
     );
+    let profiles = || invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+    assert_eq!(
+        profiles(),
+        json!([]),
+        "stale confirmation must not publish a profile"
+    );
     fs::write(f.home.join("config.toml"), CONFIG).unwrap();
     let provider = preview(&view, selection("gateway.fixture.test"));
     assert_eq!(confirm(&view, &provider).unwrap(), "Provider");
     assert!(confirm(&view, &provider).is_err());
+    assert_eq!(profiles().as_array().unwrap().len(), 1);
+    // A saved credential cannot be redirected to another host, even by a
+    // caller bypassing the shortcut UI. Neither verification path may connect.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let other = format!("http://{}/v1", listener.local_addr().unwrap());
+    let id = profiles()[0]["id"].clone();
+    let revision = profiles()[0]["verificationRevision"].clone();
+    assert!(revision.is_string());
+    let rejected = invoke(
+        &view,
+        "verify_endpoint_models",
+        json!({
+            "baseUrl": other, "protocol": "openai", "apiKey": "",
+            "profileClient": "codex", "profileId": id, "profileRevision": revision
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(rejected["code"], "precondition_failed");
+    let rejected_deep = invoke(&view, "run_model_verification", json!({
+        "selection": { "baseUrl": other, "protocol": "open-ai", "model": "synthetic-model",
+            "checks": ["longContext"], "contextLength": "standard", "samplesPerGroup": 12, "baseline": null },
+        "planId": "invalid", "apiKey": "", "profileClient": "codex", "profileId": id,
+        "profileRevision": revision
+    })).unwrap_err();
+    assert_eq!(rejected_deep, rejected);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
     assert_eq!(status(&view)["hasSavedProvider"], true);
     assert!(fs::read_to_string(f.home.join("config.toml"))
         .unwrap()
@@ -449,7 +487,7 @@ fn interrupted_switch_reopens_with_no_receipt_rechecks_flavor_and_replays_offici
     }
     assert_eq!(
         status(&view),
-        json!({"slot":"Official","hasSavedProvider":true,"recoveryPending":false,"canReturnOfficial":false})
+        json!({"slot":"Official","hasSavedProvider":true,"hasStagedProvider":false,"savedKeyHint":"fixt...-key","recoveryPending":false,"canReturnOfficial":false})
     );
     assert_eq!(
         fs::read(f.home.join("config.toml")).unwrap(),
@@ -505,4 +543,193 @@ fn locked_build_returns_directly_to_official_from_a_disallowed_pending_provider(
     );
     clean_logs(&view);
     scan_journals(&fixture.root.join("state"));
+}
+
+#[test]
+fn direct_apply_saves_new_and_edited_provider_without_a_separate_save() {
+    let f = Fixture::new();
+    let (_app, view) = f.open(&["gateway.fixture.test"]);
+    let list = || invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+    let config = || fs::read_to_string(f.home.join("config.toml")).unwrap();
+    let mut request = selection("gateway.fixture.test");
+    request["profileName"] = json!("Original");
+    let first = preview(&view, request.clone());
+    assert_eq!(list(), json!([]));
+    assert_eq!(confirm(&view, &first).unwrap(), "Provider");
+    let original = list();
+    assert_eq!(original.as_array().unwrap().len(), 1);
+    assert_eq!(original[0]["isActive"], true);
+    assert_eq!(original[0]["name"], "Original");
+    let id = &original[0]["id"];
+    assert!(id.is_string());
+    let before = config();
+    assert!(before.contains(KEY));
+
+    request["profileId"] = id.clone();
+    request["model"] = json!("edited-model");
+    request["apiKey"] = json!(OTHER_KEY);
+    // A rejected library edit must not change the active client or the saved row.
+    request["profileName"] = json!("x".repeat(121));
+    assert!(confirm(&view, &preview(&view, request.clone())).is_err());
+    assert_eq!(list(), original);
+    assert!(config() == before);
+
+    request["profileName"] = json!("Edited");
+    assert_eq!(
+        confirm(&view, &preview(&view, request)).unwrap(),
+        "Provider"
+    );
+    let edited = list();
+    assert_eq!(edited.as_array().unwrap().len(), 1);
+    assert_eq!(&edited[0]["id"], id);
+    assert_eq!(edited[0]["name"], "Edited");
+    assert_eq!(edited[0]["profile"]["model"], "edited-model");
+    assert_eq!(edited[0]["isActive"], true);
+    assert_eq!(edited[0]["hasPendingChanges"], false);
+    let after = config();
+    assert!(after.contains("edited-model") && after.contains(OTHER_KEY) && !after.contains(KEY));
+}
+
+#[test]
+fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
+    for custom in [false, true] {
+        let f = Fixture::new();
+        let (_app, view) = f.open_with_policy(&["gateway.fixture.test"], custom);
+        let list = || invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+        let request = |name: &str, key: &str, id: &Value| {
+            let mut body = selection("gateway.fixture.test");
+            body["apiKey"] = json!(key);
+            body["profileName"] = json!(name);
+            body["profileId"] = id.clone();
+            body
+        };
+        let save = |body: Value| {
+            let ticket = invoke(
+                &view,
+                "stage_connection_provider",
+                json!({"client":"codex","selection":body}),
+            )
+            .unwrap();
+            invoke(
+                &view,
+                "save_connection_provider",
+                json!({"client":"codex","confirmation":ticket["confirmation"]}),
+            )
+            .unwrap()
+        };
+        assert_eq!(list(), json!([]));
+        let primary = save(request("Primary", KEY, &Value::Null));
+        let secondary = save(request("Secondary", OTHER_KEY, &Value::Null));
+        assert_eq!(
+            fs::read(f.home.join("config.toml")).unwrap(),
+            CONFIG.as_bytes()
+        );
+        let rows = list();
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        let id = |name: &str| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == name)
+                .unwrap()["id"]
+                .clone()
+        };
+        let a = id("Primary");
+        let b = id("Secondary");
+        assert_ne!(a, b);
+        assert_eq!(primary["savedProfileId"], a);
+        assert_eq!(secondary["savedProfileId"], b);
+        assert!(status(&view).get("savedProfileId").is_none());
+        assert_eq!(save(request("Renamed", "", &a))["savedProfileId"], a);
+        for (name, selected, expected, other) in [
+            ("Renamed", &a, KEY, OTHER_KEY),
+            ("Secondary", &b, OTHER_KEY, KEY),
+            ("Renamed", &a, KEY, OTHER_KEY),
+        ] {
+            let plan = preview(&view, request(name, "", selected));
+            assert_eq!(confirm(&view, &plan).unwrap(), "Provider");
+            let config = fs::read_to_string(f.home.join("config.toml")).unwrap();
+            assert!(config.contains(expected) && !config.contains(other));
+            let current = list();
+            let entries = current.as_array().unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(
+                entries.iter().filter(|row| row["isActive"] == true).count(),
+                1
+            );
+            let active = entries.iter().find(|row| row["isActive"] == true).unwrap();
+            assert_eq!(&active["id"], selected);
+            assert_eq!(active["name"], name);
+        }
+        save(request("Live", "", &a));
+        assert_eq!(status(&view)["hasStagedProvider"], false);
+        assert_eq!(list()[0]["isActive"], true);
+        assert_eq!(list()[0]["hasPendingChanges"], false);
+        let rotated = "fixture-rotated-provider-key";
+        let previous = list()[0].clone();
+        save(request("Live", rotated, &a));
+        let current = list()[0].clone();
+        assert_ne!(
+            previous["verificationRevision"],
+            current["verificationRevision"]
+        );
+        // Even with an unchanged endpoint and row ID a stale key selection
+        // must fail before evaluating the plan. Neither path can issue HTTP.
+        let check = |row: &Value| {
+            invoke(&view, "run_model_verification", json!({
+            "selection": { "baseUrl": row["profile"]["base_url"], "protocol": "open-ai",
+                "model": "synthetic-model", "checks": ["tokenCount"], "contextLength": "standard",
+                "samplesPerGroup": 8, "baseline": null },
+            "planId": "invalid", "apiKey": "", "profileClient": "codex",
+            "profileId": a, "profileRevision": row["verificationRevision"]
+        })).unwrap_err()
+        };
+        let stale = check(&previous);
+        let valid = check(&current);
+        assert_eq!(stale["code"], "precondition_failed");
+        assert!(!stale.to_string().contains(rotated));
+        assert_ne!(stale, valid);
+        assert!(valid["message"].as_str().unwrap().contains("预算"));
+        assert_eq!(list()[0]["hasPendingChanges"], true);
+        save(request("Live", KEY, &a));
+        assert_eq!(status(&view)["hasStagedProvider"], false);
+        assert_eq!(list()[0]["isActive"], true);
+        save(request("Live", rotated, &a));
+        save(request("Secondary", "", &b));
+        assert_eq!(list()[0]["hasPendingChanges"], true);
+        assert_eq!(list()[0]["isActive"], false);
+        assert_eq!(list()[1]["hasPendingChanges"], false);
+        assert!(fs::read_to_string(f.home.join("config.toml"))
+            .unwrap()
+            .contains(KEY));
+        confirm(&view, &preview(&view, request("Live", "", &a))).unwrap();
+        assert_eq!(list()[0]["hasPendingChanges"], false);
+        assert_eq!(list()[0]["isActive"], true);
+        assert!(fs::read_to_string(f.home.join("config.toml"))
+            .unwrap()
+            .contains(rotated));
+        for selected in [&a, &b] {
+            invoke(
+                &view,
+                "delete_connection_profile",
+                json!({"client":"codex","profileId":selected}),
+            )
+            .unwrap();
+        }
+        assert_eq!(list(), json!([]));
+        assert!(fs::read_to_string(f.home.join("config.toml"))
+            .unwrap()
+            .contains(rotated));
+        assert_eq!(
+            confirm(&view, &preview(&view, json!({"kind":"official"}))).unwrap(),
+            "Official"
+        );
+        assert_eq!(
+            fs::read(f.home.join("config.toml")).unwrap(),
+            CONFIG.as_bytes()
+        );
+        assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+        clean_logs(&view);
+        scan_journals(&f.root.join("state"));
+    }
 }

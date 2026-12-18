@@ -1,7 +1,9 @@
+import { cleanDisplayPath, formatBytes } from "../../shared/format";
 import { BusyButton } from "../../shared/BusyButton";
 import { resolveFailure } from "../../shared/errorCopy";
 import { UninstallTier } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
+import { clientKeyForAppId } from "./clientUpdates";
 import type { LifecycleController } from "./useLifecycle";
 
 export interface ManagedUninstallSectionProps {
@@ -21,22 +23,6 @@ const TIER_LABELS: Record<UninstallTier, string> = {
   "l4-user-data-and-chats": "个人配置与聊天记录（高风险）",
 };
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function cleanDisplayPath(raw: string): string {
-  if (raw.startsWith("\\\\?\\UNC\\")) {
-    return `\\\\${raw.slice(8)}`;
-  }
-  if (raw.startsWith("\\\\?\\")) {
-    return raw.slice(4);
-  }
-  return raw;
-}
-
 export function ManagedUninstallSection({
   privacyMode,
   lifecycle,
@@ -49,6 +35,7 @@ export function ManagedUninstallSection({
   const {
     managedInstalls = [],
     busyAction = false,
+    busyByClient,
     selectedUninstallId = null,
     uninstallSelection,
     uninstallPlan = null,
@@ -62,13 +49,24 @@ export function ManagedUninstallSection({
     handleExecuteUninstall,
   } = lifecycle;
 
-  const visibleInstalls = filterAppId
-    ? managedInstalls.filter((rec) => rec.appId.toLowerCase().includes(filterAppId.toLowerCase()))
-    : managedInstalls;
+  const isAppBusy = (appId: string | undefined) => {
+    const key = appId ? clientKeyForAppId(appId) : null;
+    return key ? (busyByClient?.[key] ?? busyAction) : busyAction;
+  };
+  const selectedInstallRecord = selectedUninstallId
+    ? managedInstalls.find((rec) => rec.installId === selectedUninstallId)
+    : undefined;
+  const activeUninstallBusy = isAppBusy(uninstallPlan?.appId ?? selectedInstallRecord?.appId);
+
+  const mac = lifecycle.scan?.os === "macos" || lifecycle.scan?.os === "darwin";
+  const visibleInstalls = managedInstalls.filter((rec) => {
+    if (filterAppId && !rec.appId.toLowerCase().includes(filterAppId.toLowerCase())) return false;
+    return !mac || (rec.installMethod !== "native-installer" && !/\.app(?:\/|$)/i.test(rec.installRoot));
+  });
 
   const showActivePreview = Boolean(
     selectedUninstallId &&
-      (!filterAppId || visibleInstalls.some((rec) => rec.installId === selectedUninstallId)),
+      ((!filterAppId && !mac) || visibleInstalls.some((rec) => rec.installId === selectedUninstallId)),
   );
 
   if (hideWhenEmpty && visibleInstalls.length === 0 && !showActivePreview) {
@@ -79,7 +77,7 @@ export function ManagedUninstallSection({
     <>
       {!embedded && (
         <div className="card-header">
-          <h2 className="card-title">{sectionTitle ?? "受管便携版卸载"}</h2>
+          <h2 className="card-title">{sectionTitle ?? "受管便携副本卸载"}</h2>
         </div>
       )}
 
@@ -96,7 +94,7 @@ export function ManagedUninstallSection({
       )}
 
       {visibleInstalls.length === 0 ? (
-        <p className="inline-tip m-0">当前没有由本工具管理的便携版安装记录。</p>
+        <p className="inline-tip m-0">{mac ? "请在“卸载与清理”中按应用副本移到废纸篓。无法核实的应用请在 Finder 中处理。" : "当前没有由本工具管理的便携副本安装记录。"}</p>
       ) : (
         <div className="stack-xs">
           {visibleInstalls.map((rec) => {
@@ -117,7 +115,7 @@ export function ManagedUninstallSection({
                 <BusyButton
                   busyKey={"PreviewUninstall:" + rec.installId}
                   className="btn btn-sm"
-                  disabled={busyAction}
+                  disabled={isAppBusy(rec.appId)}
                   onAction={() => handlePreviewUninstall(rec.installId)}
                 >
                   预览卸载清单
@@ -145,7 +143,9 @@ export function ManagedUninstallSection({
                 {uninstallPlan.appId} {uninstallPlan.version}
               </strong>
               <span className="status-badge status-warn">
-                预计释放 {formatBytes(uninstallPlan.totalRemoveBytes)}
+                {uninstallPlan.filesAlreadyDeleted
+                  ? "文件已删除，待完成后续步骤"
+                  : `预计释放 ${formatBytes(uninstallPlan.totalRemoveBytes)}`}
               </span>
             </div>
           ) : (
@@ -176,7 +176,7 @@ export function ManagedUninstallSection({
               <input
                 type="checkbox"
                 checked={uninstallSelection.includeL2ToolState}
-                disabled={busyAction || Boolean(uninstallPlan?.resumingInterruptedTx)}
+                disabled={activeUninstallBusy || Boolean(uninstallPlan?.resumingInterruptedTx)}
                 onChange={(e) =>
                   void handlePreviewUninstall(selectedUninstallId, {
                     ...uninstallSelection,
@@ -190,7 +190,7 @@ export function ManagedUninstallSection({
               <input
                 type="checkbox"
                 checked={uninstallSelection.includeL3Caches}
-                disabled={busyAction || Boolean(uninstallPlan?.resumingInterruptedTx)}
+                disabled={activeUninstallBusy || Boolean(uninstallPlan?.resumingInterruptedTx)}
                 onChange={(e) =>
                   void handlePreviewUninstall(selectedUninstallId, {
                     ...uninstallSelection,
@@ -204,7 +204,7 @@ export function ManagedUninstallSection({
               <input
                 type="checkbox"
                 checked={uninstallSelection.includeL4UserData}
-                disabled={busyAction || Boolean(uninstallPlan?.resumingInterruptedTx)}
+                disabled={activeUninstallBusy || Boolean(uninstallPlan?.resumingInterruptedTx)}
                 onChange={(e) =>
                   void handlePreviewUninstall(selectedUninstallId, {
                     ...uninstallSelection,
@@ -234,7 +234,7 @@ export function ManagedUninstallSection({
                       <tr key={`${item.tier}-${item.path}`}>
                         <td>
                           <span className={`status-badge ${item.willRemove ? "status-danger" : "status-ok"}`}>
-                            {item.willRemove ? "移除" : "保留"}
+                            {item.willRemove ? (uninstallPlan.filesAlreadyDeleted ? "已移除" : "移除") : "保留"}
                           </span>
                         </td>
                         <td>{TIER_LABELS[item.tier]}</td>
@@ -251,10 +251,14 @@ export function ManagedUninstallSection({
                   <input
                     type="checkbox"
                     checked={uninstallSelection.confirmL4DataLoss}
-                    disabled={busyAction}
+                    disabled={activeUninstallBusy}
                     onChange={(e) => handleToggleL4Confirm(e.target.checked)}
                   />
-                  <strong>我已确认：删除上述 L4 个人配置与历史聊天记录后无法恢复</strong>
+                  <strong>
+                    {uninstallPlan.filesAlreadyDeleted
+                      ? "我已知晓上述 L4 个人配置与历史聊天记录已移除，确认继续完成上次卸载"
+                      : "我已确认：删除上述 L4 个人配置与历史聊天记录后无法恢复"}
+                  </strong>
                 </label>
               )}
             </>
@@ -267,7 +271,7 @@ export function ManagedUninstallSection({
               disabled={!canConfirmUninstall}
               onAction={() => handleExecuteUninstall()}
             >
-              {busyAction
+              {activeUninstallBusy
                 ? "正在卸载…"
                 : uninstallPlan?.resumingInterruptedTx
                   ? "继续完成上次卸载"
@@ -277,7 +281,7 @@ export function ManagedUninstallSection({
               <button
                 type="button"
                 className="btn btn-text"
-                disabled={busyAction}
+                disabled={activeUninstallBusy}
                 onClick={() => handleCloseUninstallPreview()}
               >
                 收起预览

@@ -60,9 +60,12 @@ export function useDesktopShortcuts({
         return;
       }
 
-      const map: Record<string, TabKey> = hasPortal
-        ? { "1": "start", "2": "clean", "3": "portal", "4": "advanced" }
-        : { "1": "start", "2": "clean", "3": "advanced" };
+      const map: Record<string, TabKey> = {
+        "1": "start",
+        "2": "clean",
+        "3": "advanced",
+        ...(hasPortal ? { "4": "portal" as const } : {}),
+      };
       const target = map[key];
       if (target) {
         event.preventDefault();

@@ -1,31 +1,38 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
+import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { DeepCleanSection } from "../lifecycle/DeepCleanSection";
+import { ClientCompatibilityPanel } from "../lifecycle/ClientCompatibilityPanel";
 import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
 import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
+import { ClaudeTrackNotice } from "./ClaudeTrackNotice";
 import {
   CLIENT_DISPLAY_NAMES,
   CLIENT_ORDER,
   firstDetectedClient,
-  formatInstallKind,
+  formatClientInstallKind,
+  formatClientInstallKindTooltip,
   installedClientVersion,
+  isBackupPending,
   isClientLocalized,
   type ClientKey,
 } from "./clientMetadata";
+import { PackUpdaterCard } from "./PackUpdaterCard";
 import { PackUpdaterDialog } from "./PackUpdaterDialog";
 import { RunningProcessDialog } from "./RunningProcessDialog";
 import { SidebarClientHeroCard } from "./SidebarClientHeroCard";
 import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
 import type { LocalizationController } from "./useLocalization";
 
-export type SidebarClientSubTab = "overview" | "install" | "clean";
-const SUBTAB_ORDER: readonly SidebarClientSubTab[] = ["overview", "install", "clean"];
+const SUBTAB_ORDER = ["overview", "install", "compatibility", "clean"] as const;
+export type SidebarClientSubTab = typeof SUBTAB_ORDER[number];
 
 export interface SidebarAppManagementPageProps {
   scan: AllAppsScanReport | null;
@@ -38,27 +45,9 @@ export interface SidebarAppManagementPageProps {
   onRequestedSubTabHandled?: () => void;
   focusCodex?: boolean;
   onFocusCodexHandled?: () => void;
-  onOpenAudit?: () => void;
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
-}
-
-function handleTabListKeyDown<T extends string>(
-  event: KeyboardEvent<HTMLElement>,
-  order: readonly T[],
-  current: T,
-  onSelect: (next: T) => void,
-) {
-  const idx = order.indexOf(current);
-  if (idx < 0) return;
-  let nextIdx: number | null = null;
-  if (event.key === "ArrowRight") nextIdx = (idx + 1) % order.length;
-  else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + order.length) % order.length;
-  else if (event.key === "Home") nextIdx = 0;
-  else if (event.key === "End") nextIdx = order.length - 1;
-  if (nextIdx === null) return;
-  event.preventDefault();
-  onSelect(order[nextIdx]);
+  renderDialogs?: boolean;
 }
 
 export function SidebarAppManagementPage({
@@ -72,9 +61,9 @@ export function SidebarAppManagementPage({
   onRequestedSubTabHandled,
   focusCodex,
   onFocusCodexHandled,
-  onOpenAudit,
   handleCodexPortableClone,
   handleClaudePortableClone,
+  renderDialogs = true,
 }: SidebarAppManagementPageProps) {
   const uid = useId();
   const codexHeading = useRef<HTMLHeadingElement>(null);
@@ -127,6 +116,7 @@ export function SidebarAppManagementPage({
     detected: boolean;
     version: string | null;
     kindLabel: string;
+    kindTooltip?: string;
     subRight: string;
     subLeft: string;
   }> = [
@@ -135,14 +125,15 @@ export function SidebarAppManagementPage({
       shortName: "Claude",
       detected: Boolean(scan?.claude.detected),
       version: scan?.claude.appVersion ?? null,
-      kindLabel: scan?.claude.detected ? formatInstallKind(scan.claude.installKind) : "未检测到",
+      kindLabel: formatClientInstallKind("claude", scan),
+      kindTooltip: formatClientInstallKindTooltip("claude", scan),
       subLeft: scan?.claude.appVersion
         ? `v${scan.claude.appVersion}`
         : scan?.claude.cliDetected
           ? "Code 已就绪"
           : "Code 未检测",
       subRight:
-        scan?.backupCheckPending && scan.claude.detected
+        isBackupPending("claude", scan)
           ? "校验中"
           : isClientLocalized("claude", scan)
             ? "已汉化"
@@ -155,14 +146,15 @@ export function SidebarAppManagementPage({
       shortName: "Codex",
       detected: Boolean(scan?.codex.detected),
       version: codexVersion,
-      kindLabel: scan?.codex.detected ? formatInstallKind(scan.codex.installKind) : "未检测到",
+      kindLabel: formatClientInstallKind("codex", scan),
+      kindTooltip: formatClientInstallKindTooltip("codex", scan),
       subLeft: codexVersion
         ? `v${codexVersion}`
         : scan?.codex.cliDetected
           ? "CLI 已就绪"
           : "CLI 未检测",
       subRight:
-        scan?.backupCheckPending && scan.codex.detected
+        isBackupPending("codex", scan)
           ? "校验中"
           : isClientLocalized("codex", scan)
             ? "已汉化"
@@ -175,12 +167,13 @@ export function SidebarAppManagementPage({
       shortName: "Antigravity",
       detected: Boolean(scan?.antigravity.detected),
       version: scan?.antigravity.appVersion ?? null,
-      kindLabel: scan?.antigravity.detected ? formatInstallKind(scan.antigravity.installKind) : "未检测到",
+      kindLabel: formatClientInstallKind("antigravity", scan),
+      kindTooltip: formatClientInstallKindTooltip("antigravity", scan),
       subLeft: scan?.antigravity.appVersion
         ? `v${scan.antigravity.appVersion}`
         : `缓存 ${scan?.antigravity.cacheDirsFound ?? 0} 处`,
       subRight:
-        scan?.backupCheckPending && scan.antigravity.detected
+        isBackupPending("antigravity", scan)
           ? "校验中"
           : isClientLocalized("antigravity", scan)
             ? "已汉化"
@@ -234,9 +227,9 @@ export function SidebarAppManagementPage({
   return (
     <div className="stack-sm">
       {lifecycle && lifecycle.handleCheckClientUpdates && quickSources.length > 0 && (
-        <section className="card card-compact update-check-bar" aria-label="客户端更新检查">
+        <section className="card card-compact update-check-bar" aria-label="版本与词库更新">
           <div className="row-wrap update-check-title-wrap">
-            <strong className="extension-title">版本更新检查</strong>
+            <strong className="extension-title">版本与词库更新</strong>
             {lifecycle.fetchedCatalog ? (
               availableUpdates > 0 ? (
                 <span className="status-badge status-warn">发现 {availableUpdates} 个客户端可更新</span>
@@ -248,7 +241,7 @@ export function SidebarAppManagementPage({
                 <span className="status-badge status-ok">已装客户端均为最新</span>
               )
             ) : (
-              <span className="status-badge status-missing">手动检查 · 不会在后台自动联网</span>
+              <span className="status-badge status-missing">手动检查客户端更新</span>
             )}
           </div>
           <div className="catalog-source-controls">
@@ -258,9 +251,9 @@ export function SidebarAppManagementPage({
               className="catalog-platform-select"
               value={lifecycle.activeDownloadSource?.id ?? ""}
               disabled={lifecycle.busyAction}
-              options={quickSources.map((src) => ({
+              options={quickSources.map((src, index) => ({
                 value: src.id,
-                label: privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label,
+                label: downloadSourceLabel(src, privacyMode, index),
               }))}
               onChange={(next) => lifecycle.selectDownloadSource?.(next)}
             />
@@ -272,6 +265,13 @@ export function SidebarAppManagementPage({
             >
               检查客户端更新
             </BusyButton>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setPackDialogOpen(true)}
+            >
+              更新词库
+            </button>
           </div>
         </section>
       )}
@@ -310,7 +310,10 @@ export function SidebarAppManagementPage({
                     {upd.latestVersion ? `可更新 v${upd.latestVersion}` : "MSIX 版本待校验"}
                   </span>
                 ) : (
-                  <span className={`status-badge ${c.detected ? "status-ok" : "status-missing"}`}>
+                  <span
+                    className={`status-badge ${c.detected ? "status-ok" : "status-missing"}`}
+                    title={c.kindTooltip}
+                  >
                     {c.kindLabel}
                   </span>
                 )}
@@ -337,7 +340,6 @@ export function SidebarAppManagementPage({
           privacyMode={privacyMode}
           actions={actions}
           lifecycle={lifecycle}
-          onOpenPackUpdater={() => setPackDialogOpen(true)}
           handleCodexPortableClone={handleCodexPortableClone}
           handleClaudePortableClone={handleClaudePortableClone}
           codexHeadingRef={codexHeading}
@@ -385,6 +387,19 @@ export function SidebarAppManagementPage({
                   )}
                 </button>
                 <button
+                  id={`${uid}-subtab-compatibility`}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeSubTab === "compatibility"}
+                  aria-controls={`${uid}-subpanel-compatibility`}
+                  tabIndex={activeSubTab === "compatibility" ? 0 : -1}
+                  data-app-subtab="compatibility"
+                  className={`seg-tab app-subtab ${activeSubTab === "compatibility" ? "active" : ""}`}
+                  onClick={() => selectSubTab("compatibility")}
+                >
+                  <span>版本兼容性</span>
+                </button>
+                <button
                   id={`${uid}-subtab-clean`}
                   type="button"
                   role="tab"
@@ -409,7 +424,7 @@ export function SidebarAppManagementPage({
                   className="stack-sm"
                 >
                   <div className="overview-grid" aria-label="当前客户端状态概览">
-                    <div className="overview-tile">
+                    <div className="overview-tile" title={focusedMeta.kindTooltip}>
                       <span className="overview-tile-label">安装类型</span>
                       <span className="overview-tile-value">{focusedMeta.kindLabel}</span>
                     </div>
@@ -439,24 +454,23 @@ export function SidebarAppManagementPage({
                     </div>
                   </div>
 
+                  <ClaudeTrackNotice client={focusedClient} scan={scan} actions={actions} />
+
                   <ClientExtensionsBlock
                     client={focusedClient}
                     scan={scan}
                     privacyMode={privacyMode}
                     actions={actions}
                     codexSidebarTitleRef={codexSidebarTitle}
+                    includeDesktopPortals={false}
                   />
 
-                  {onOpenAudit && (
-                    <div className="subtab-quick-strip">
-                      <span className="inline-tip">
-                        默认使用内置离线中文词库，可通过上方「··· → 更新词库」一键同步本仓最新词库。
-                      </span>
-                      <button type="button" className="btn btn-sm" onClick={onOpenAudit}>
-                        管理离线与远程词库
-                      </button>
-                    </div>
-                  )}
+                  <PackUpdaterCard
+                    privacyMode={privacyMode}
+                    actions={actions}
+                    activeSource={lifecycle.activeDownloadSource}
+                    embedded
+                  />
                 </div>
               )}
 
@@ -508,6 +522,21 @@ export function SidebarAppManagementPage({
                 </div>
               )}
 
+              {activeSubTab === "compatibility" && (
+                <div
+                  id={`${uid}-subpanel-compatibility`}
+                  role="tabpanel"
+                  aria-labelledby={`${uid}-subtab-compatibility`}
+                >
+                  <ClientCompatibilityPanel
+                    controller={lifecycle.compatibility}
+                    scan={scan}
+                    privacyMode={privacyMode}
+                    embedded
+                  />
+                </div>
+              )}
+
               {activeSubTab === "clean" && (
                 <div
                   id={`${uid}-subpanel-clean`}
@@ -528,11 +557,13 @@ export function SidebarAppManagementPage({
         )}
       </div>
 
-      <RunningProcessDialog
-        prompt={actions.runningProcessPrompt}
-        onConfirm={actions.confirmCloseAndContinue}
-        onCancel={actions.dismissRunningProcessPrompt}
-      />
+      {renderDialogs && (
+        <RunningProcessDialog
+          prompt={actions.runningProcessPrompt}
+          onConfirm={actions.confirmCloseAndContinue}
+          onCancel={actions.dismissRunningProcessPrompt}
+        />
+      )}
 
       <PackUpdaterDialog
         open={packDialogOpen}
@@ -544,20 +575,22 @@ export function SidebarAppManagementPage({
         onClose={() => setPackDialogOpen(false)}
       />
 
-      <UnverifiedVersionDialog
-        prompt={actions.unverifiedVersionPrompt}
-        detectedVersion={
-          actions.unverifiedVersionPrompt?.client === "claude"
-            ? (scan?.claude.appVersion ?? null)
-            : actions.unverifiedVersionPrompt?.client === "codex"
-              ? (scan?.codex.appVersion ?? null)
-              : actions.unverifiedVersionPrompt?.client === "antigravity"
-                ? (scan?.antigravity.appVersion ?? null)
-                : null
-        }
-        onConfirm={actions.confirmAcceptUnverifiedVersion}
-        onCancel={actions.dismissUnverifiedVersionPrompt}
-      />
+      {renderDialogs && (
+        <UnverifiedVersionDialog
+          prompt={actions.unverifiedVersionPrompt}
+          detectedVersion={
+            actions.unverifiedVersionPrompt?.client === "claude"
+              ? (scan?.claude.appVersion ?? null)
+              : actions.unverifiedVersionPrompt?.client === "codex"
+                ? (scan?.codex.appVersion ?? null)
+                : actions.unverifiedVersionPrompt?.client === "antigravity"
+                  ? (scan?.antigravity.appVersion ?? null)
+                  : null
+          }
+          onConfirm={actions.confirmAcceptUnverifiedVersion}
+          onCancel={actions.dismissUnverifiedVersionPrompt}
+        />
+      )}
     </div>
   );
 }

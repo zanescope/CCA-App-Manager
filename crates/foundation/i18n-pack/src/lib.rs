@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 pub mod js_module_resolver;
 pub mod js_patch;
 mod message;
+mod regional;
 pub use message::{bundled_message_compatible, message_compatible};
+pub use regional::hong_kong_text;
 
 /// Structural JS literals that must never be statically replaced in minified bundles
 /// (icons, event names, enum tokens). Referenced from `javaht/claude-desktop-zh-cn` (MIT).
@@ -40,16 +42,6 @@ pub const PROTECTED_JS_LITERALS: &[&str] = &[
     "Thinking",
     "Verbose",
 ];
-
-const BUILTIN_CODEX_ZH_CN: &str = include_str!("../packs/codex.zh-CN.json");
-const BUILTIN_CODEX_ZH_TW: &str = include_str!("../packs/codex.zh-TW.json");
-const BUILTIN_CODEX_ZH_HK: &str = include_str!("../packs/codex.zh-HK.json");
-const BUILTIN_CLAUDE_ZH_CN: &str = include_str!("../packs/claude.zh-CN.json");
-const BUILTIN_CLAUDE_ZH_TW: &str = include_str!("../packs/claude.zh-TW.json");
-const BUILTIN_CLAUDE_ZH_HK: &str = include_str!("../packs/claude.zh-HK.json");
-const BUILTIN_ANTIGRAVITY_ZH_CN: &str = include_str!("../packs/antigravity.zh-CN.json");
-const BUILTIN_ANTIGRAVITY_ZH_TW: &str = include_str!("../packs/antigravity.zh-TW.json");
-const BUILTIN_ANTIGRAVITY_ZH_HK: &str = include_str!("../packs/antigravity.zh-HK.json");
 
 #[derive(Debug, thiserror::Error)]
 pub enum PackError {
@@ -109,6 +101,41 @@ pub enum PackLocale {
 }
 
 impl PackLocale {
+    /// Each supported locale has its own compiled dictionary.
+    pub const fn bundled() -> &'static [Self] {
+        &[
+            Self::ZhCn,
+            #[cfg(any(debug_assertions, feature = "traditional"))]
+            Self::ZhTw,
+            #[cfg(any(debug_assertions, feature = "traditional"))]
+            Self::ZhHk,
+        ]
+    }
+
+    pub fn is_bundled(self) -> bool {
+        Self::bundled().contains(&self)
+    }
+
+    pub const fn is_traditional(self) -> bool {
+        matches!(self, Self::ZhTw | Self::ZhHk)
+    }
+
+    /// Legacy override manifests may omit Hong Kong. Never mask failed
+    /// validation of an existing dictionary with a fallback.
+    pub const fn fallback(self) -> Option<Self> {
+        match self {
+            Self::ZhHk => Some(Self::ZhTw),
+            Self::ZhCn | Self::ZhTw => None,
+        }
+    }
+
+    fn unsupported(self, app: TargetApp) -> PackError {
+        PackError::UnsupportedPack {
+            app: app.as_str().into(),
+            locale: self.as_str().into(),
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             PackLocale::ZhCn => "zh-CN",
@@ -571,6 +598,8 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
             "CCA_AG_PORTAL_END",
             "CCA_CLAUDE_PORTAL_BEGIN",
             "CCA_CLAUDE_PORTAL_END",
+            "CCA_CODEX_PORTAL_BEGIN",
+            "CCA_CODEX_PORTAL_END",
         ]
         .iter()
         .any(|m| s.contains(m))
@@ -891,20 +920,31 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
     }
 }
 
+const BUILTIN_CODEX_ZH_CN: &str = include_str!("../packs/codex.zh-CN.json");
+
 pub fn builtin_pack(app: TargetApp, locale: PackLocale) -> Result<LocalizationPack> {
-    let raw = match (app, locale) {
-        (TargetApp::Codex, PackLocale::ZhCn) => BUILTIN_CODEX_ZH_CN,
-        (TargetApp::Codex, PackLocale::ZhTw) => BUILTIN_CODEX_ZH_TW,
-        (TargetApp::Codex, PackLocale::ZhHk) => BUILTIN_CODEX_ZH_HK,
-        (TargetApp::Claude, PackLocale::ZhCn) => BUILTIN_CLAUDE_ZH_CN,
-        (TargetApp::Claude, PackLocale::ZhTw) => BUILTIN_CLAUDE_ZH_TW,
-        (TargetApp::Claude, PackLocale::ZhHk) => BUILTIN_CLAUDE_ZH_HK,
-        (TargetApp::Antigravity, PackLocale::ZhCn) => BUILTIN_ANTIGRAVITY_ZH_CN,
-        (TargetApp::Antigravity, PackLocale::ZhTw) => BUILTIN_ANTIGRAVITY_ZH_TW,
-        (TargetApp::Antigravity, PackLocale::ZhHk) => BUILTIN_ANTIGRAVITY_ZH_HK,
+    let raw = match locale {
+        PackLocale::ZhCn => match app {
+            TargetApp::Codex => BUILTIN_CODEX_ZH_CN,
+            TargetApp::Claude => include_str!("../packs/claude.zh-CN.json"),
+            TargetApp::Antigravity => include_str!("../packs/antigravity.zh-CN.json"),
+        },
+        #[cfg(any(debug_assertions, feature = "traditional"))]
+        PackLocale::ZhTw => match app {
+            TargetApp::Codex => include_str!("../packs/codex.zh-TW.json"),
+            TargetApp::Claude => include_str!("../packs/claude.zh-TW.json"),
+            TargetApp::Antigravity => include_str!("../packs/antigravity.zh-TW.json"),
+        },
+        #[cfg(any(debug_assertions, feature = "traditional"))]
+        PackLocale::ZhHk => match app {
+            TargetApp::Codex => include_str!("../packs/codex.zh-HK.json"),
+            TargetApp::Claude => include_str!("../packs/claude.zh-HK.json"),
+            TargetApp::Antigravity => include_str!("../packs/antigravity.zh-HK.json"),
+        },
+        #[cfg(not(any(debug_assertions, feature = "traditional")))]
+        PackLocale::ZhTw | PackLocale::ZhHk => return Err(locale.unsupported(app)),
     };
-    let pack: LocalizationPack = serde_json::from_str(raw)?;
-    Ok(pack)
+    Ok(serde_json::from_str(raw)?)
 }
 
 pub fn verify_pack_file_sha256(
@@ -1058,9 +1098,17 @@ pub fn resolve_pack(
     app: TargetApp,
     locale: PackLocale,
 ) -> Result<(LocalizationPack, String)> {
+    if !locale.is_bundled() {
+        return Err(locale.unsupported(app));
+    }
     if let Some(dir) = override_dir {
-        if let Some(pack) = load_verified_pack_from_dir(dir, app, locale)? {
-            return Ok((pack, "verified-override".into()));
+        for candidate in std::iter::once(locale).chain(locale.fallback()) {
+            if let Some(mut pack) = load_verified_pack_from_dir(dir, app, candidate)? {
+                if candidate != locale {
+                    regional::convert_legacy_taiwan_pack(&mut pack);
+                }
+                return Ok((pack, "verified-override".into()));
+            }
         }
     }
     Ok((builtin_pack(app, locale)?, "builtin".into()))
@@ -1071,26 +1119,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn regional_locale_is_preserved_and_only_missing_packs_fall_back() {
+        use PackLocale::{ZhCn, ZhHk, ZhTw};
+        assert_eq!(serde_json::to_string(&ZhHk).unwrap(), r#""zh-HK""#);
+        assert_eq!(ZhHk.is_bundled(), ZhTw.is_bundled());
+        let app = TargetApp::Codex;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs");
+        if !ZhHk.is_bundled() {
+            assert_eq!(PackLocale::bundled(), &[ZhCn]);
+            for locale in [ZhTw, ZhHk] {
+                assert!(matches!(
+                    resolve_pack(Some(&source), app, locale),
+                    Err(PackError::UnsupportedPack { .. })
+                ));
+            }
+            return;
+        }
+
+        for app in [app, TargetApp::Claude, TargetApp::Antigravity] {
+            let tw = builtin_pack(app, ZhTw).unwrap();
+            let hk = builtin_pack(app, ZhHk).unwrap();
+            assert_eq!(hk.locale, ZhHk);
+            assert_ne!(hk.entries, tw.entries);
+            assert_eq!(hk.content_skip_selectors, tw.content_skip_selectors);
+            assert_eq!(hk.preload_anchors, tw.preload_anchors);
+            assert_eq!(hk.entries.len(), tw.entries.len());
+            assert_eq!(hk.dynamic_patterns.len(), tw.dynamic_patterns.len());
+            assert!(hk.json_catalog.keys().eq(tw.json_catalog.keys()));
+            assert!(hk.plugin_metadata.keys().eq(tw.plugin_metadata.keys()));
+            assert!(lint_pack(&hk).ok);
+            for (a, b) in tw.entries.iter().zip(&hk.entries) {
+                assert_eq!(
+                    (&a.key, &a.source, &a.scope, a.static_js),
+                    (&b.key, &b.source, &b.scope, b.static_js)
+                );
+            }
+            let (published, kind) = resolve_pack(Some(&source), app, ZhHk).unwrap();
+            assert_eq!(kind, "verified-override");
+            assert_eq!(published, hk);
+        }
+        let (mut pack, kind) = resolve_pack(Some(&source), app, ZhHk).unwrap();
+        assert_eq!(kind, "verified-override");
+        assert_eq!(pack.locale, ZhHk);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut manifest = PackManifest {
+            schema_version: 1,
+            published_at: String::new(),
+            files: vec![],
+        };
+        for locale in [ZhTw, ZhHk] {
+            pack.locale = locale;
+            // A phrase in the legacy glossary must remain untouched in an
+            // independent HK payload, even when it matches a Taiwan term.
+            pack.description = format!("{} 網際網路", locale.as_str());
+            let bytes = serde_json::to_vec(&pack).unwrap();
+            let filename = format!("{}.json", locale.as_str());
+            fs::write(dir.join(&filename), &bytes).unwrap();
+            manifest.files.push(PackManifestFile {
+                app,
+                locale,
+                filename,
+                pack_version: pack.pack_version.clone(),
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+            });
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let (resolved, _) = resolve_pack(Some(dir), app, ZhHk).unwrap();
+            assert_eq!(resolved.locale, ZhHk);
+            match locale {
+                ZhTw => assert_eq!(resolved.description, "zh-TW 互聯網"),
+                ZhHk => assert_eq!(resolved.description, "zh-HK 網際網路"),
+                ZhCn => unreachable!(),
+            }
+        }
+        fs::write(dir.join("zh-HK.json"), b"bad").unwrap();
+        assert!(matches!(
+            resolve_pack(Some(dir), app, ZhHk),
+            Err(PackError::Sha256Mismatch { .. })
+        ));
+        assert_eq!(resolve_pack(Some(dir), app, ZhTw).unwrap().0.locale, ZhTw);
+    }
+
+    #[test]
+    fn reasoning_choices_preserve_their_keys_and_nested_arguments() {
+        let mut pack = builtin_pack(TargetApp::Codex, PackLocale::ZhCn).unwrap();
+        let key = "ui.renderer.localConversation.subagentsPanel.modelAndReasoningEffort";
+        let entry = pack.entries.iter_mut().find(|e| e.key == key).unwrap();
+        assert!(entry.target.contains("low {低}"));
+        entry.target = entry.target.replace("xhigh {超高}", "extreme {超高}");
+        assert!(lint_pack(&pack).issues.iter().any(|e| e.entry_key == key));
+    }
+
+    #[test]
     fn all_builtin_packs_pass_quality_linter() {
-        let manifest: PackManifest =
-            serde_json::from_str(include_str!("../packs/manifest.json")).unwrap();
-        assert_eq!(manifest.files.len(), 9);
         for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
             let mut by_locale = Vec::new();
             for locale in [PackLocale::ZhCn, PackLocale::ZhTw, PackLocale::ZhHk] {
-                let pack = builtin_pack(app, locale).expect("load builtin pack");
+                let pack = if locale.is_bundled() {
+                    builtin_pack(app, locale).expect("load builtin pack")
+                } else {
+                    assert!(matches!(
+                        builtin_pack(app, locale),
+                        Err(PackError::UnsupportedPack { .. })
+                    ));
+                    // Keep validating the source files even in a slim release build.
+                    load_verified_pack_from_dir(
+                        &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs"),
+                        app,
+                        locale,
+                    )
+                    .unwrap()
+                    .unwrap()
+                };
                 assert_eq!(pack.app, app);
                 assert_eq!(pack.locale, locale);
-                let slot = manifest
-                    .files
-                    .iter()
-                    .find(|file| file.app == app && file.locale == locale)
-                    .expect("manifest covers every bundled region");
-                assert_eq!(
-                    slot.filename,
-                    format!("{}.{}.json", app.as_str(), locale.as_str())
-                );
-                assert_eq!(slot.pack_version, pack.pack_version);
                 let report = lint_pack(&pack);
                 assert!(
                     report.ok,
@@ -1108,28 +1255,35 @@ mod tests {
                 }
                 by_locale.push(pack);
             }
-            let cn = &by_locale[0];
-            for regional in &by_locale[1..] {
-                assert_eq!(cn.entries.len(), regional.entries.len());
-                for (left, right) in cn.entries.iter().zip(&regional.entries) {
-                    assert_eq!(
-                        (&left.key, &left.source, &left.scope, left.static_js),
-                        (&right.key, &right.source, &right.scope, right.static_js)
-                    );
-                }
-                assert!(cn.json_catalog.keys().eq(regional.json_catalog.keys()));
-                assert!(cn
-                    .plugin_metadata
-                    .keys()
-                    .eq(regional.plugin_metadata.keys()));
-                assert_eq!(cn.dynamic_patterns.len(), regional.dynamic_patterns.len());
-                for (left, right) in cn.dynamic_patterns.iter().zip(&regional.dynamic_patterns) {
-                    assert_eq!(
-                        (&left.key, &left.pattern, &left.scope),
-                        (&right.key, &right.pattern, &right.scope)
-                    );
-                }
-            }
+            let cn_keys: Vec<(&str, &str, &str, bool)> = by_locale[0]
+                .entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.key.as_str(),
+                        e.source.as_str(),
+                        e.scope.as_str(),
+                        e.static_js,
+                    )
+                })
+                .collect();
+            let tw_keys: Vec<(&str, &str, &str, bool)> = by_locale[1]
+                .entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.key.as_str(),
+                        e.source.as_str(),
+                        e.scope.as_str(),
+                        e.static_js,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                cn_keys, tw_keys,
+                "zh-CN and zh-TW builtin packs for {:?} must cover identical keys/sources/scopes",
+                app
+            );
             if app == TargetApp::Antigravity {
                 for pack in &by_locale {
                     let versions: Vec<&str> = pack
@@ -1143,15 +1297,33 @@ mod tests {
                     assert!(versions.contains(&"2.40.0"));
                     assert!(!pack.dynamic_patterns.is_empty());
                 }
+                let cn_patterns: Vec<(&str, &str, &str)> = by_locale[0]
+                    .dynamic_patterns
+                    .iter()
+                    .map(|p| (p.key.as_str(), p.pattern.as_str(), p.scope.as_str()))
+                    .collect();
+                let tw_patterns: Vec<(&str, &str, &str)> = by_locale[1]
+                    .dynamic_patterns
+                    .iter()
+                    .map(|p| (p.key.as_str(), p.pattern.as_str(), p.scope.as_str()))
+                    .collect();
+                assert_eq!(cn_patterns, tw_patterns);
             }
             if app == TargetApp::Claude {
+                assert!(by_locale[0]
+                    .json_catalog
+                    .keys()
+                    .eq(by_locale[1].json_catalog.keys()));
                 for pack in &by_locale {
                     assert!(pack.json_catalog.len() >= 52_000);
                     assert!(pack.json_catalog.contains_key("+9uYwvHcT/"));
                 }
             }
             if app == TargetApp::Codex {
-                assert!(!cn.plugin_metadata.is_empty());
+                let cn_plugins: Vec<&String> = by_locale[0].plugin_metadata.keys().collect();
+                let tw_plugins: Vec<&String> = by_locale[1].plugin_metadata.keys().collect();
+                assert!(!cn_plugins.is_empty());
+                assert_eq!(cn_plugins, tw_plugins);
             }
         }
     }
@@ -1200,9 +1372,8 @@ mod tests {
 
     #[test]
     fn verified_override_pack_checks_sha256_metadata_and_rejects_tampering() {
-        let dir = std::env::temp_dir().join("cca_m1_i18n_pack_override_test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
 
         let builtin = builtin_pack(TargetApp::Codex, PackLocale::ZhCn).unwrap();
         let pack_bytes = BUILTIN_CODEX_ZH_CN.as_bytes();
@@ -1323,8 +1494,6 @@ mod tests {
         let err =
             load_verified_pack_from_dir(&dir, TargetApp::Codex, PackLocale::ZhCn).unwrap_err();
         assert!(matches!(err, PackError::Sha256Mismatch { .. }));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

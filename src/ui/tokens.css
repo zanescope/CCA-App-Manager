@@ -1,12 +1,12 @@
 /* =============================================================================
-   CCA-App-Manager Design Tokens — LampAPI Warm Paper Light & Warm Charcoal Dark
+   CCA-App-Manager Design Tokens — Warm Paper Light & Warm Charcoal Dark
    Zero external fonts or CDN dependencies; strict Tauri CSP compliant.
    ============================================================================= */
 
 :root {
   color-scheme: light;
 
-  /* LampAPI Foundation */
+  /* Warm Paper Foundation */
   --bg-canvas: #f9f8f7;
   --bg-surface: #ffffff;
   --bg-subtle: #efeee8;

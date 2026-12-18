@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState, type RefObject } from "react";
 import { MoreHorizontalIcon } from "./Icons";
 
 export interface StepMoreMenuItem {
   id: string;
   label: string;
+  description?: string;
+  group?: string;
+  opensDialog?: boolean;
   disabled?: boolean;
   onSelect: () => void | Promise<void>;
 }
@@ -13,6 +16,7 @@ export interface StepMoreMenuProps {
   items: StepMoreMenuItem[];
   disabled?: boolean;
   onOpenChange?: (open: boolean) => void;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
 }
 
 export function StepMoreMenu({
@@ -20,10 +24,12 @@ export function StepMoreMenu({
   items,
   disabled = false,
   onOpenChange,
+  triggerRef: externalTrigger,
 }: StepMoreMenuProps) {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const internalTrigger = useRef<HTMLButtonElement>(null);
+  const triggerRef = externalTrigger ?? internalTrigger;
 
   const updateOpen = (next: boolean) => {
     setOpen(next);
@@ -71,20 +77,25 @@ export function StepMoreMenu({
       </button>
       {open && (
         <div role="menu" aria-label={ariaLabel} className="custom-select-menu step-more-menu">
-          {items.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="menuitem"
-              className="custom-select-option"
-              disabled={item.disabled}
-              onClick={() => {
-                updateOpen(false);
-                void item.onSelect();
-              }}
-            >
-              <span className="custom-select-option-label">{item.label}</span>
-            </button>
+          {items.map((item, index) => (
+            <Fragment key={item.id}>
+              {index > 0 && items[index - 1].group !== item.group && <div role="separator" />}
+              <button
+                type="button"
+                role="menuitem"
+                className="custom-select-option"
+                title={item.description}
+                aria-description={item.description}
+                aria-haspopup={item.opensDialog ? "dialog" : undefined}
+                disabled={disabled || item.disabled}
+                onClick={() => {
+                  updateOpen(false);
+                  void item.onSelect();
+                }}
+              >
+                <span className="custom-select-option-label">{item.label}</span>
+              </button>
+            </Fragment>
           ))}
         </div>
       )}

@@ -14,10 +14,12 @@ import type {
   CachedCatalogArtifact,
   CancelOutcome,
   CatalogDownloadResult,
+  CcSwitchProvider,
   ClaudeLocalizeResult,
   ClaudePortalApplyResult,
   ClaudePortalRemoveResult,
   ClaudePortableCloneReport,
+  ClaudeProtocolApplyResult,
   ClaudeStatusLineApplyResult,
   ClaudeStatusLineRemoveResult,
   ClearOverridePacksReport,
@@ -43,6 +45,7 @@ import type {
   PackSummary,
   PortalClient,
   PortalPresentation,
+  ProcessCheckReport,
   QuitPolicy,
   RecoveryOutcome,
   RemotePackSyncReport,
@@ -57,8 +60,16 @@ import type {
 
 export type * from "./generated";
 
+export function reconcileClientCompatibility(options: {
+  forceSync?: boolean;
+  autoRestore?: boolean;
+  syncEnabled?: boolean;
+} = {}) {
+  return invokeCommand("reconcile_client_compatibility", options);
+}
+
 // The pending flag is local display state on a streamed discovery; the Rust wire DTO is shared.
-export type AllAppsScanReport = WireScanReport & { backupCheckPending?: boolean };
+export type AllAppsScanReport = WireScanReport & { backupCheckPending?: boolean; pendingBackups?: string[] };
 
 export function invokeCommand<K extends keyof IpcCommands>(
   name: K,
@@ -129,6 +140,38 @@ export function getPendingConnectionImport() {
   return invokeCommand("get_pending_connection_import");
 }
 
+export function getCcSwitchImportEnabled() {
+  return invokeCommand("get_cc_switch_import_enabled");
+}
+
+export function getCcSwitchDefaultStatus() {
+  return invokeCommand("get_cc_switch_default_status");
+}
+
+export function openCcSwitchDefaultApps() {
+  return invokeCommand("open_cc_switch_default_apps");
+}
+
+export function discoverConnectionProfiles(client: ConnectionClient, source: "local" | "ccSwitch") {
+  return invokeCommand("discover_connection_profiles", { client, source });
+}
+
+export function importProvidedProfile(client: ConnectionClient, provider: CcSwitchProvider, apiKey: string) {
+  return invokeCommand("import_provided_profile", { client, provider, apiKey });
+}
+
+export function savePendingConnectionProfile(importId: string) {
+  return invokeCommand("save_pending_connection_profile", { importId });
+}
+
+export async function setCcSwitchImportEnabled(enabled: boolean): Promise<void> {
+  await invokeCommand("set_cc_switch_import_enabled", { enabled });
+}
+
+export async function queueCcSwitchImport(provider: CcSwitchProvider): Promise<void> {
+  await invokeCommand("queue_cc_switch_import", { provider });
+}
+
 export function previewConnectionImport(importId: string, apiKey?: string) {
   return invokeCommand("preview_connection_import", { importId, apiKey });
 }
@@ -142,12 +185,36 @@ export async function listenConnectionImport(onWake: () => void): Promise<() => 
   return listen<null>("cca://connection-import", () => onWake(), { target: "main" });
 }
 
+export function balanceWindowActive() {
+  return invokeCommand("balance_window_active");
+}
+
+export function queryProfileBalance(client: PortalClient, profileId: string, forceRefresh = false) {
+  return invokeCommand("query_profile_balance", { client, profileId, forceRefresh });
+}
+
+export function listConnectionProfiles(client: ConnectionClient) {
+  return invokeCommand("list_connection_profiles", { client });
+}
+
+export function deleteConnectionProfile(client: ConnectionClient, profileId: string) {
+  return invokeCommand("delete_connection_profile", { client, profileId });
+}
+
 export function getConnectionStatus(client: ConnectionClient) {
   return invokeCommand("get_connection_status", { client });
 }
 
 export function previewConnectionSwitch(client: ConnectionClient, selection: ConnectionSelection) {
   return invokeCommand("preview_connection_switch", { client, selection });
+}
+
+export function stageConnectionProvider(client: ConnectionClient, selection: ConnectionSelection) {
+  return invokeCommand("stage_connection_provider", { client, selection });
+}
+
+export function saveConnectionProvider(client: ConnectionClient, confirmation: string) {
+  return invokeCommand("save_connection_provider", { client, confirmation });
 }
 
 export function verifyConnectionPreview(client: ConnectionClient, confirmation: string) {
@@ -188,6 +255,7 @@ export async function scanAllApps(
         appVersion: null,
         hasBackup: false,
         localized: false,
+        portalInstalled: false,
         cliDetected: false,
         portableRecommended: false,
         notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
@@ -202,11 +270,13 @@ export async function scanAllApps(
         appVersion: null,
         hasBackup: false,
         localized: false,
+        portalInstalled: false,
         cliDetected: false,
         settingsPath: null,
         hasStaleApiKeyHelper: false,
         notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
       },
+      claudeInstallOptions: [],
       antigravity: {
         detected: false,
         installKind: "not-found",
@@ -215,6 +285,7 @@ export async function scanAllApps(
         appVersion: null,
         hasBackup: false,
         localized: false,
+        portalInstalled: false,
         cacheDirsFound: 0,
         notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
       },
@@ -364,17 +435,21 @@ export async function resolveCodexLocaleConflict(
   });
 }
 
+export type VerificationProfileRef = { profileClient: ConnectionClient; profileId: string; profileRevision?: string };
+
 export async function verifyEndpointModels(
   baseUrl: string,
   apiKey: string,
   protocol: "openai" | "anthropic" | "gemini",
   allowSameOriginRedirects = false,
+  profile?: VerificationProfileRef,
 ): Promise<ModelsCheckReport> {
   return invokeCommand("verify_endpoint_models", {
     baseUrl,
     apiKey,
     protocol,
     allowSameOriginRedirects,
+    ...profile,
   });
 }
 
@@ -486,6 +561,10 @@ export async function localizeAntigravity(
     clearCaches: options?.clearCaches ?? true,
     overridePackDir: options?.overridePackDir ?? null,
   });
+}
+
+export async function checkAppProcesses(app: string): Promise<ProcessCheckReport> {
+  return invokeCommand("check_app_processes", { app });
 }
 
 export async function closeAppProcesses(
@@ -688,6 +767,30 @@ export async function upgradeCodexMsixStore(params: {
     autoRelocalize: params.autoRelocalize ?? true,
     acceptUnverifiedUpgrade: params.acceptUnverifiedUpgrade ?? false,
     openStoreOnFallback: params.openStoreOnFallback ?? true,
+  });
+}
+
+export type ClaudeInstallTrack = "official" | "store";
+
+export async function configureClaudeProtocolHandler(
+  targetTrack?: ClaudeInstallTrack | null,
+  openSystemSettings = false,
+): Promise<ClaudeProtocolApplyResult> {
+  return invokeCommand("configure_claude_protocol_handler", {
+    targetTrack: targetTrack ?? null,
+    openSystemSettings,
+  });
+}
+
+export async function syncClientProtocolHandler(
+  app: "claude" | "codex" | "antigravity",
+  targetTrack?: ClaudeInstallTrack | null,
+  openSystemSettings = false,
+): Promise<ClaudeProtocolApplyResult> {
+  return invokeCommand("sync_client_protocol_handler", {
+    app,
+    targetTrack: targetTrack ?? null,
+    openSystemSettings,
   });
 }
 

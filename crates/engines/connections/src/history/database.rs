@@ -1,11 +1,13 @@
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rusqlite::{
-    backup::Backup, params, Connection, OpenFlags, OptionalExtension, TransactionBehavior,
+    backup::{Backup, StepResult},
+    params, Connection, OpenFlags, OptionalExtension, TransactionBehavior,
 };
 
 use super::{deny_link, scoped_path, Change, HistoryError, Origin, Result};
@@ -84,20 +86,164 @@ pub(super) fn backup_path(work: &Path, name: &str) -> Result<PathBuf> {
     scoped_path(work, Path::new(file))
 }
 
-fn save_backup(source: &Connection, dst: &Path) -> Result<String> {
+fn save_backup(source: &Connection, dst: &Path, deadline: Option<Instant>) -> Result<()> {
     // Reserve a private file; never open or truncate another transaction's backup.
     tx_engine::write_synced_bytes(dst, &[])?;
     {
         let mut target = open(fs::canonicalize(dst)?, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        Backup::new(source, &mut target)?.run_to_completion(128, Duration::from_millis(5), None)?;
+        if deadline.is_some() {
+            target.busy_timeout(Duration::from_millis(100))?;
+            let copy = Backup::new(source, &mut target)?;
+            loop {
+                super::check_deadline(deadline)?;
+                match copy.step(128)? {
+                    StepResult::Done => break,
+                    StepResult::More => continue,
+                    _ => return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into()),
+                }
+            }
+        } else {
+            Backup::new(source, &mut target)?.run_to_completion(
+                128,
+                Duration::from_millis(5),
+                None,
+            )?;
+        }
         target.pragma_update(None, "journal_mode", "delete")?;
     }
     OpenOptions::new().write(true).open(dst)?.sync_all()?;
     tx_engine::sync_parent(dst)?;
-    Ok(tx_engine::file_sha256_hex(dst)?)
+    Ok(())
 }
 
 type RowChanges = Vec<Change<Option<String>>>;
+
+/// Single-thread sync runs while unrelated threads may still be live. Require
+/// one authoritative row, including its rollout binding, across both layouts.
+/// No path read from SQLite is ever opened. Only the path found below CODEX_HOME
+/// is used, allowing Windows' verbatim and ordinary spellings of the same file.
+pub(super) fn update_thread(
+    home: &Path,
+    work: &Path,
+    id: &str,
+    rollout: &Path,
+    (from, to): (&str, &str),
+    deadline: Instant,
+    replace_header: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let canonical = fs::canonicalize(rollout)?;
+    let full = canonical.to_str().ok_or(HistoryError::UnsafePath)?;
+    // A desktop profile may have persisted mixed separators or different drive
+    // letter casing. Compare spellings, never resolve an untrusted DB path.
+    #[cfg(windows)]
+    let normalized = full.replace('\\', "/");
+    #[cfg(windows)]
+    let full = normalized.as_str();
+    let plain = full.strip_prefix("//?/").unwrap_or(full);
+    let matches = |db: &Connection| -> Result<bool> {
+        #[cfg(windows)]
+        let sql = "SELECT id, model_provider, rollout_path FROM threads
+                   WHERE id=?1 COLLATE BINARY
+                   OR replace(rollout_path,char(92),'/') COLLATE NOCASE IN (?2,?3)";
+        #[cfg(not(windows))]
+        let sql = "SELECT id, model_provider, rollout_path FROM threads
+                   WHERE id=?1 COLLATE BINARY OR rollout_path IN (?2,?3)";
+        let mut query = db.prepare(sql)?;
+        let mut rows = query.query(params![id, full, plain])?;
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        let provider: Option<String> = row.get(1)?;
+        let recorded = row
+            .get::<_, Option<String>>(2)?
+            .ok_or(HistoryError::Conflict)?;
+        #[cfg(windows)]
+        let same_file = {
+            let normalized = recorded.replace('\\', "/");
+            normalized.eq_ignore_ascii_case(full) || normalized.eq_ignore_ascii_case(plain)
+        };
+        #[cfg(not(windows))]
+        let same_file = recorded == full;
+        if row.get::<_, String>(0)? != id
+            || provider.as_deref().unwrap_or("openai") != from
+            || !same_file
+            || rows.next()?.is_some()
+        {
+            return Err(HistoryError::Conflict);
+        }
+        Ok(true)
+    };
+    let mut selected = None;
+    for name in NAMES {
+        super::check_deadline(Some(deadline))?;
+        let path = scoped_path(home, Path::new(name))?;
+        if !path.try_exists()? {
+            continue;
+        }
+        let mut source = readonly(&path)?;
+        source.busy_timeout(Duration::from_millis(100))?;
+        let snapshot = source.transaction()?;
+        if matches(&snapshot)? {
+            if selected.is_some() {
+                return Err(HistoryError::Conflict);
+            }
+            save_backup(&snapshot, &backup_path(work, name)?, Some(deadline))?;
+            selected = Some(name);
+        }
+        snapshot.commit()?;
+    }
+    let name = selected.ok_or(HistoryError::Conflict)?;
+    super::check_deadline(Some(deadline))?;
+    let path = scoped_path(home, Path::new(name))?;
+    check_sidecars(&path)?;
+    let mut db = open(fs::canonicalize(&path)?, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_millis(100))?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !matches(&tx)?
+        || tx.execute(
+            "UPDATE threads SET model_provider=?1 WHERE id=?2 COLLATE BINARY",
+            params![to, id],
+        )? != 1
+    {
+        return Err(HistoryError::Conflict);
+    }
+    // Dropping the transaction rolls back the row if the rollout is in use or changed.
+    super::check_deadline(Some(deadline))?;
+    replace_header()?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn summarize(
+    path: &Path,
+    active: &str,
+    other: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let connection = readonly(path)?;
+    let _ = connection.busy_timeout(Duration::from_millis(500));
+    let mut query = connection.prepare(
+        "SELECT id, model_provider FROM threads
+         WHERE model_provider IS NULL OR model_provider COLLATE BINARY IN (?1, ?2)",
+    )?;
+    let rows = query.query_map([active, other], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut matching = BTreeSet::new();
+    let mut mismatched = BTreeSet::new();
+    for row in rows {
+        let (id, provider) = row?;
+        if id.is_empty() {
+            continue;
+        }
+        let effective = provider.as_deref().unwrap_or("openai");
+        if effective == active {
+            matching.insert(id);
+        } else if effective == other {
+            mismatched.insert(id);
+        }
+    }
+    Ok((matching, mismatched))
+}
 
 pub(super) fn plan(
     path: &Path,
@@ -156,7 +302,9 @@ pub(super) fn plan(
     }
     let mut backup = None;
     if let Some(work) = work.filter(|_| !changes.is_empty()) {
-        backup = Some(save_backup(&read, &backup_path(work, name)?)?);
+        let dst = backup_path(work, name)?;
+        save_backup(&read, &dst, None)?;
+        backup = Some(tx_engine::file_sha256_hex(&dst)?);
     }
     read.commit()?;
     Ok((changes, backup))

@@ -33,7 +33,8 @@ pub(crate) fn detect_claude_json_account_keys(path: &Path) -> Vec<&'static str> 
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Vec::new();
     };
-    if !meta.is_file()
+    if super::has_symlink_or_reparse_ancestor(path)
+        || !meta.is_file()
         || meta.file_type().is_symlink()
         || is_symlink_or_reparse(path).unwrap_or(true)
         || meta.len() > MAX_JSON_INSPECT_BYTES
@@ -67,9 +68,15 @@ pub struct HostDirs {
     pub managed_install_roots: Vec<PathBuf>,
     pub detected_install_roots: Vec<PathBuf>,
     pub l2_state_dirs: Vec<PathBuf>,
+    /// Exclusion only. Never infer a new deletion target from a custom profile or another app.
+    pub protected_roots: Vec<PathBuf>,
 }
 
 impl HostDirs {
+    pub(super) fn is_macos(&self) -> bool {
+        self.macos_library.is_some() || !self.applications_dirs.is_empty()
+    }
+
     pub fn from_system(
         shared_state_base: PathBuf,
         managed_install_roots: Vec<PathBuf>,
@@ -140,6 +147,7 @@ impl HostDirs {
             managed_install_roots,
             detected_install_roots,
             l2_state_dirs,
+            protected_roots: Vec::new(),
         }
     }
 }
@@ -153,10 +161,30 @@ pub struct DiscoveredFsCandidate {
     pub detail: String,
     pub bytes: u64,
     pub uninstaller_args: Vec<String>,
+    pub body_group: Option<String>,
+}
+
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(v) = raw.strip_prefix(r"\\?\") {
+        v.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+pub(crate) fn portable_body_group_id(path: &Path) -> String {
+    let norm = strip_verbatim_prefix(path)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    format!("portable:{norm}")
 }
 
 fn path_dedup_key(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = strip_verbatim_prefix(path).replace('\\', "/");
     #[cfg(windows)]
     {
         raw.trim_end_matches('/').to_ascii_lowercase()
@@ -222,10 +250,41 @@ impl Collector {
         detail: impl Into<String>,
         uninstaller_args: Vec<String>,
     ) {
+        self.push_existing_grouped(
+            category,
+            kind_override,
+            path,
+            label,
+            detail,
+            uninstaller_args,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_existing_grouped(
+        &mut self,
+        category: DeepCleanCategory,
+        kind_override: Option<DeepCleanItemKind>,
+        path: PathBuf,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        uninstaller_args: Vec<String>,
+        body_group: Option<String>,
+    ) {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             return;
         };
-        if meta.file_type().is_symlink() || is_symlink_or_reparse(&path).unwrap_or(true) {
+        if !path.is_absolute()
+            || path.to_str().is_none()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            || super::has_symlink_or_reparse_ancestor(&path)
+            || meta.file_type().is_symlink()
+            || is_symlink_or_reparse(&path).unwrap_or(true)
+            || (kind_override.is_some() && !meta.is_file())
+        {
             return;
         }
         let kind = match kind_override {
@@ -254,6 +313,7 @@ impl Collector {
             detail: detail.into(),
             bytes,
             uninstaller_args,
+            body_group,
         });
     }
 
@@ -308,6 +368,50 @@ fn matching_msix_package_dirs(local_app_data: &Path, prefixes: &[&str]) -> Vec<P
     out
 }
 
+/// Exclusions shared with managed uninstall. A registration alone never authorizes
+/// recursive removal of a profile (including a different client's profile).
+pub(crate) fn profile_roots(dirs: &HostDirs) -> Vec<PathBuf> {
+    let mut profiles = Vec::new();
+    if let Some(home) = &dirs.home_dir {
+        profiles.extend(
+            [
+                ".codex",
+                ".claude",
+                ".claude.json",
+                ".gemini",
+                ".antigravity",
+            ]
+            .map(|name| home.join(name)),
+        );
+    }
+    let support = dirs
+        .macos_library
+        .as_ref()
+        .map(|p| p.join("Application Support"));
+    for base in dirs
+        .roaming_app_data
+        .iter()
+        .chain(&dirs.local_app_data)
+        .chain(&support)
+    {
+        profiles.extend(
+            [
+                "Codex",
+                "Claude",
+                "Claude-3p",
+                "Claude-Data",
+                "Antigravity",
+                "Antigravity IDE",
+            ]
+            .map(|name| base.join(name)),
+        );
+    }
+    if let Some(local) = &dirs.local_app_data {
+        profiles.push(local.join("Packages"));
+    }
+    profiles
+}
+
 const ELECTRON_CACHE_SUBDIRS: &[(&str, &str)] = &[
     ("Cache", "Electron HTTP 缓存目录"),
     ("Code Cache", "V8/JS 编译代码缓存"),
@@ -320,6 +424,8 @@ const ELECTRON_CACHE_SUBDIRS: &[(&str, &str)] = &[
     ("logs", "客户端运行日志目录"),
 ];
 
+// Browser databases, offline stores and their Local State encryption envelope can
+// contain messages, drafts or attachments. They belong to the full L4 profile.
 const ELECTRON_SESSION_ENTRIES: &[(&str, &str)] = &[
     (
         "Network",
@@ -327,36 +433,22 @@ const ELECTRON_SESSION_ENTRIES: &[(&str, &str)] = &[
     ),
     ("Cookies", "本地登录 Cookie 数据库（清空后将退出登录）"),
     ("Cookies-journal", "Cookie 数据库日志"),
-    (
-        "Local Storage",
-        "Webview LocalStorage 状态（含账号/界面状态）",
-    ),
-    ("Session Storage", "Webview SessionStorage 临时会话"),
-    ("IndexedDB", "Webview IndexedDB 本地数据库"),
-    ("blob_storage", "Electron 二进制大对象存储"),
-    ("WebStorage", "WebStorage 状态目录"),
-    ("SharedStorage", "Chromium SharedStorage 数据"),
     ("Trust Tokens", "浏览器信任令牌存储"),
     ("DIPS", "站点跟踪保护数据库"),
     ("DIPS-wal", "DIPS 数据库 WAL 日志"),
-    (
-        "Local State",
-        "Electron 本地状态与加密主密钥封装（清空后将重置登录态）",
-    ),
-    ("Preferences", "Electron 浏览器偏好与会话状态"),
-    ("window-state.json", "窗口状态记录"),
 ];
 
 fn collect_claude(dirs: &HostDirs, out: &mut Collector) {
     // L1: Managed portable roots + Squirrel / user-scope dirs + Claude Code native CLI
     for root in &dirs.managed_install_roots {
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             root.clone(),
-            "Claude 受管便携安装目录",
-            "由本工具创建或纳管的 Claude Desktop 便携目录",
+            "Claude 便携副本目录",
+            "由本工具创建或纳管的 Claude Desktop 便携副本目录",
             Vec::new(),
+            Some(portable_body_group_id(root)),
         );
     }
 
@@ -364,31 +456,34 @@ fn collect_claude(dirs: &HostDirs, out: &mut Collector) {
         let squirrel = local.join("AnthropicClaude");
         let update_exe = squirrel.join("Update.exe");
         if update_exe.is_file() {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 Some(DeepCleanItemKind::NativeUninstaller),
                 update_exe,
-                "Claude 官方卸载器（Squirrel Update.exe）",
-                "执行官方 Update.exe --uninstall -s 卸载桌面端主体",
+                "Claude 官网安装版卸载器（Squirrel Update.exe）",
+                "执行官方 Update.exe --uninstall -s 卸载官网安装版桌面端",
                 vec!["--uninstall".into(), "-s".into()],
+                Some("official".into()),
             );
         }
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             squirrel,
-            "AnthropicClaude 安装目录",
-            "Windows 官方安装版 Claude Desktop 主目录及残留更新包",
+            "AnthropicClaude 官网安装版目录",
+            "Windows 官网安装版 Claude Desktop 主目录及残留更新包",
             Vec::new(),
+            Some("official".into()),
         );
         for user_prog in ["Claude", "claude-desktop"] {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 None,
                 local.join("Programs").join(user_prog),
                 format!("Programs\\{user_prog} 安装目录"),
                 "用户级 Claude Desktop 程序目录",
                 Vec::new(),
+                Some("official".into()),
             );
         }
 
@@ -511,22 +606,14 @@ fn collect_claude(dirs: &HostDirs, out: &mut Collector) {
     }
 
     // macOS .app & Library paths
-    for app_dir in &dirs.applications_dirs {
-        out.push_existing(
-            DeepCleanCategory::L1AppBody,
-            None,
-            app_dir.join("Claude.app"),
-            "Claude.app 应用本体",
-            "macOS Claude Desktop 应用程序包",
-            Vec::new(),
-        );
-    }
     if let Some(ref lib) = dirs.macos_library {
-        collect_claude_profile_dir(
-            &lib.join("Application Support").join("Claude"),
-            "Library/Application Support/Claude",
-            out,
-        );
+        for profile in ["Claude", "Claude-3p"] {
+            collect_claude_profile_dir(
+                &lib.join("Application Support").join(profile),
+                &format!("Library/Application Support/{profile}"),
+                out,
+            );
+        }
         let mac_claude_data = lib.join("Application Support").join("Claude-Data");
         out.push_named_children(
             &mac_claude_data,
@@ -617,9 +704,6 @@ fn collect_claude(dirs: &HostDirs, out: &mut Collector) {
                     ("cache", "Claude Code 本地缓存目录"),
                     ("statsig", "Claude Code 特性开关本地缓存"),
                     ("shell-snapshots", "Shell 环境快照缓存"),
-                    ("file-history", "临时文件编辑历史快照"),
-                    ("session-env", "会话环境变量临时目录"),
-                    ("todos", "历史任务临时快照"),
                 ],
                 "~/.claude",
             );
@@ -697,22 +781,24 @@ fn collect_claude(dirs: &HostDirs, out: &mut Collector) {
         }
         // Native Claude Code CLI binaries & XDG caches
         for bin_name in ["claude.exe", "claude"] {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 None,
                 home.join(".local").join("bin").join(bin_name),
                 format!("~/.local/bin/{bin_name}"),
                 "原生安装的 Claude Code CLI 可执行文件",
                 Vec::new(),
+                Some("cli".into()),
             );
         }
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             home.join(".local").join("share").join("claude"),
             "~/.local/share/claude",
             "原生安装的 Claude Code 运行文件目录",
             Vec::new(),
+            Some("cli".into()),
         );
         out.push_existing(
             DeepCleanCategory::L3CachesAndVm,
@@ -778,7 +864,6 @@ fn collect_claude_profile_dir(profile_dir: &Path, prefix: &str, out: &mut Collec
             ),
             ("claude-code-vm", "Claude Desktop 内置 VM 缓存与镜像目录"),
             ("LevelCache", "Claude 文件索引 LevelDB 缓存目录"),
-            ("Service Worker", "Chromium Service Worker 离线缓存"),
             ("Sentry", "Sentry 崩溃上报缓存"),
             ("sentry", "Sentry 崩溃上报缓存"),
             ("statsig", "特性开关本地缓存"),
@@ -857,33 +942,38 @@ fn collect_claude_profile_dir(profile_dir: &Path, prefix: &str, out: &mut Collec
 
 fn collect_codex(dirs: &HostDirs, out: &mut Collector) {
     for root in &dirs.managed_install_roots {
-        out.push_existing(
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
             root.clone(),
-            "Codex 受管便携安装目录",
-            "由本工具安装或纳管的 Codex Desktop 便携目录",
+            "Codex 便携副本目录",
+            "由本工具安装或纳管的 Codex Desktop 便携副本目录",
             Vec::new(),
+            Some(portable_body_group_id(root)),
         );
     }
     if let Some(ref home) = dirs.home_dir {
-        out.push_existing(
+        let default_portable = home.join(".codex").join("zh-cn-patched");
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
-            home.join(".codex").join("zh-cn-patched"),
+            default_portable.clone(),
             "~/.codex/zh-cn-patched 便携副本",
             "Codex Desktop 便携副本目录",
             Vec::new(),
+            Some(portable_body_group_id(&default_portable)),
         );
     }
     if let Some(ref local) = dirs.local_app_data {
-        out.push_existing(
+        let legacy_portable = local.join("CCA-App-Manager").join("CodexPortable");
+        out.push_existing_grouped(
             DeepCleanCategory::L1AppBody,
             None,
-            local.join("CCA-App-Manager").join("CodexPortable"),
-            "CodexPortable 便携目录",
-            "Codex Desktop 便携目录",
+            legacy_portable.clone(),
+            "CodexPortable 便携副本目录",
+            "Codex Desktop 便携副本目录",
             Vec::new(),
+            Some(portable_body_group_id(&legacy_portable)),
         );
         for pkg in matching_msix_package_dirs(local, &["openai.codex_"]) {
             let pkg_name = pkg
@@ -904,16 +994,6 @@ fn collect_codex(dirs: &HostDirs, out: &mut Collector) {
     }
     if let Some(ref roaming) = dirs.roaming_app_data {
         collect_codex_profile_dir(&roaming.join("Codex"), "AppData\\Codex", out);
-    }
-    for app_dir in &dirs.applications_dirs {
-        out.push_existing(
-            DeepCleanCategory::L1AppBody,
-            None,
-            app_dir.join("Codex.app"),
-            "Codex.app 应用本体",
-            "macOS Codex Desktop 应用程序包",
-            Vec::new(),
-        );
     }
     if let Some(ref lib) = dirs.macos_library {
         collect_codex_profile_dir(
@@ -967,7 +1047,16 @@ fn collect_codex(dirs: &HostDirs, out: &mut Collector) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        if name.contains(".tmp-") && p.is_file() {
+                        if name
+                            .strip_prefix("..codex-global-state.json.tmp-")
+                            .is_some_and(|suffix| {
+                                !suffix.is_empty()
+                                    && suffix
+                                        .bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            })
+                            && p.is_file()
+                        {
                             tmp_files.push(p);
                         }
                     }
@@ -1044,12 +1133,6 @@ fn collect_codex_profile_dir(profile_dir: &Path, prefix: &str, out: &mut Collect
         ELECTRON_SESSION_ENTRIES,
         prefix,
     );
-    out.push_named_children(
-        profile_dir,
-        DeepCleanCategory::L3SessionAndTraces,
-        &[("web", "Codex Web 渲染与本地缓存状态")],
-        prefix,
-    );
     out.push_existing(
         DeepCleanCategory::L4UserData,
         None,
@@ -1061,26 +1144,39 @@ fn collect_codex_profile_dir(profile_dir: &Path, prefix: &str, out: &mut Collect
 }
 
 fn collect_antigravity(dirs: &HostDirs, out: &mut Collector) {
+    for root in &dirs.managed_install_roots {
+        out.push_existing_grouped(
+            DeepCleanCategory::L1AppBody,
+            None,
+            root.clone(),
+            "Antigravity 便携副本目录",
+            "由本工具安装或纳管的 Antigravity 便携副本目录",
+            Vec::new(),
+            Some(portable_body_group_id(root)),
+        );
+    }
     if let Some(ref local) = dirs.local_app_data {
         let prog_dir = local.join("Programs").join("Antigravity");
         let uninstaller = prog_dir.join("Uninstall Antigravity.exe");
         if uninstaller.is_file() {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 Some(DeepCleanItemKind::NativeUninstaller),
                 uninstaller,
                 "Antigravity 官方卸载程序（Uninstall Antigravity.exe）",
                 "执行官方签名卸载向导移除 Antigravity Desktop 本体",
                 Vec::new(),
+                Some("official".into()),
             );
         } else {
-            out.push_existing(
+            out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 None,
                 prog_dir,
                 "Programs\\Antigravity 残余程序目录",
                 "Antigravity 残余安装目录",
                 Vec::new(),
+                Some("official".into()),
             );
         }
         out.push_existing(
@@ -1091,24 +1187,11 @@ fn collect_antigravity(dirs: &HostDirs, out: &mut Collector) {
             "自动更新器下载缓存（常含 170+ MB 旧版 installer.exe）",
             Vec::new(),
         );
-        out.push_existing(
+        out.push_named_children(
+            &local.join("Antigravity"),
             DeepCleanCategory::L3CachesAndVm,
-            None,
-            local.join("Antigravity"),
-            "LocalAppData\\Antigravity 缓存目录",
-            "Antigravity 本地缓存目录",
-            Vec::new(),
-        );
-    }
-
-    for app_dir in &dirs.applications_dirs {
-        out.push_existing(
-            DeepCleanCategory::L1AppBody,
-            None,
-            app_dir.join("Antigravity.app"),
-            "Antigravity.app 应用本体",
-            "macOS Antigravity Desktop 应用程序包",
-            Vec::new(),
+            ELECTRON_CACHE_SUBDIRS,
+            "LocalAppData\\Antigravity",
         );
     }
 
@@ -1261,7 +1344,6 @@ fn collect_antigravity_profile_dir(profile_dir: &Path, prefix: &str, out: &mut C
         DeepCleanCategory::L3SessionAndTraces,
         &[
             (".updaterId", "Antigravity 更新器设备标识文件"),
-            ("app_storage.json", "Antigravity 本地应用状态存储"),
             ("credential-user-scope", "本地用户范围登录凭据缓存目录"),
         ],
         prefix,
@@ -1281,23 +1363,71 @@ pub fn discover_filesystem_candidates(
     dirs: &HostDirs,
 ) -> Vec<DiscoveredFsCandidate> {
     let mut out = Collector::new();
+    // On macOS both data_dir and config_dir may point into Library/Application Support.
+    // Windows Squirrel, MSIX, .lnk and CLI rules do not belong in that directory.
+    let mac_dirs;
+    let dirs = if dirs.is_macos() {
+        for bundle in super::macos::bundles(app, dirs) {
+            out.push_existing_grouped(
+                DeepCleanCategory::L1AppBody,
+                None,
+                bundle.path,
+                bundle.label,
+                "仅移到废纸篓。失败时保留应用并停止后续清理。",
+                Vec::new(),
+                Some(bundle.group),
+            );
+        }
+        mac_dirs = HostDirs {
+            roaming_app_data: None,
+            local_app_data: None,
+            desktop_dir: None,
+            start_menu_programs: None,
+            managed_install_roots: Vec::new(),
+            // CLI executables, their state and IDE profiles have separate ownership.
+            home_dir: None,
+            ..dirs.clone()
+        };
+        &mac_dirs
+    } else {
+        dirs
+    };
 
     // L2: CCA tool state dirs associated with this app's known roots
     for state_dir in &dirs.l2_state_dirs {
-        out.push_existing(
-            DeepCleanCategory::L2ToolState,
-            None,
-            state_dir.clone(),
-            "CCA 工具备份与事务状态目录",
-            "本工具保存的版本绑定备份集与操作事务日志",
-            Vec::new(),
-        );
+        // Keep target.lock, registration, publish markers and recovery state.
+        for (child, label) in [("backups", "汉化备份集"), ("tx", "已完成的事务日志")] {
+            let path = state_dir.join(child);
+            if path.is_dir()
+                && fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_some())
+            {
+                out.push_existing(
+                    DeepCleanCategory::L2ToolState,
+                    None,
+                    path,
+                    label,
+                    "仅清理本安装对应的工具数据，未完成事务会阻止执行",
+                    Vec::new(),
+                );
+            }
+        }
     }
 
     match app {
         TargetApp::Claude => collect_claude(dirs, &mut out),
         TargetApp::Codex => collect_codex(dirs, &mut out),
         TargetApp::Antigravity => collect_antigravity(dirs, &mut out),
+    }
+
+    if dirs.is_macos() && app == TargetApp::Claude {
+        // Cowork disks can contain user state. Only remove them with the whole
+        // desktop profile following the separate L4 confirmation.
+        out.items.retain(|item| {
+            !matches!(
+                item.path.file_name().and_then(|s| s.to_str()),
+                Some("vm_bundles" | "claude-code-vm")
+            )
+        });
     }
 
     out.items
@@ -1354,7 +1484,7 @@ pub fn collect_protected_summaries(
                 });
                 items.push(DeepCleanProtectedSummary {
                     label: "全局 MCP 与项目信任（~/.claude.json）".into(),
-                    detail: if selection.include_l3_session_and_traces {
+                    detail: if selection.include_l3_session_and_traces && !dirs.is_macos() {
                         "仅窄范围移除顶层登录字段（先备份原件），完整保留 mcpServers 与项目配置"
                             .into()
                     } else {
@@ -1378,6 +1508,8 @@ pub fn collect_protected_summaries(
                 }
             }
             if let Some(ref lib) = dirs.macos_library {
+                mcp_paths
+                    .push(lib.join("Application Support/Claude-3p/claude_desktop_config.json"));
                 mcp_paths.push(
                     lib.join("Application Support")
                         .join("Claude")
@@ -1401,7 +1533,13 @@ pub fn collect_protected_summaries(
                 items.push(DeepCleanProtectedSummary {
                     label: "Codex 会话与历史记录（~/.codex/sessions、history.jsonl）".into(),
                     detail: "保留全部对话与工作区会话数据".into(),
-                    present: any_path_exists(&[dot.join("sessions"), dot.join("history.jsonl")]),
+                    present: any_path_exists(&[
+                        dot.join("sessions"),
+                        dot.join("archived_sessions"),
+                        dot.join("history.jsonl"),
+                        dot.join("session_index.jsonl"),
+                        dot.join("state_5.sqlite"),
+                    ]),
                 });
             }
         }

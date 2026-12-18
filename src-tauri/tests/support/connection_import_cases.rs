@@ -3,9 +3,267 @@ use cca_app_manager_lib::flavor::ConnectionPreset;
 use tauri::Manager;
 
 const DIRECT: &str = "cca://import?app=codex&baseUrl=https%3A%2F%2Fgateway.fixture.test%2Fprivate-path&model=private-model";
+const COMPATIBLE: &str = "cca://v1/import?resource=provider&app=codex&endpoint=https%3A%2F%2Fgateway.fixture.test%2Fv1&model=fixture-model";
 
 fn pending(view: &tauri::WebviewWindow<MockRuntime>) -> Value {
     invoke(view, "get_pending_connection_import", json!({})).unwrap()
+}
+
+#[test]
+fn provided_api_key_is_saved_once_and_never_applied_or_returned() {
+    let f = Fixture::new();
+    let (app, view) = f.open_with_policy(&[], true);
+    let command = "import_provided_profile";
+    let args = json!({
+        "client":"codex","apiKey":KEY,
+        "provider":{"app":"codex","endpoint":"https://gateway.fixture.test/v1","model":"fixture-model"}
+    });
+    let other = tauri::WebviewWindowBuilder::new(&app, "other", Default::default())
+        .build()
+        .unwrap();
+    assert!(invoke(&other, command, args.clone()).is_err());
+    let save_pending = "save_pending_connection_profile";
+    let draft = receive(&app, &view, DIRECT);
+    let args_id = json!({"importId":draft["id"]});
+    assert!(invoke(&other, save_pending, args_id.clone()).is_err());
+    assert!(invoke(&view, save_pending, args_id).is_err());
+    assert_eq!(pending(&view), draft);
+    assert!(invoke(
+        &view,
+        "discard_connection_import",
+        json!({"importId":draft["id"]})
+    )
+    .unwrap()
+    .as_bool()
+    .unwrap());
+    let mut mismatch = args.clone();
+    mismatch["provider"]["app"] = json!("claude");
+    assert!(invoke(&view, command, mismatch).is_err());
+    let mut unsafe_route = args.clone();
+    unsafe_route["provider"]["model"] = json!(KEY);
+    assert!(invoke(&view, command, unsafe_route).is_err());
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    let first = invoke(&view, command, args.clone()).unwrap();
+    assert!(first.is_string());
+    assert_eq!(first, invoke(&view, command, args.clone()).unwrap());
+    let mut second = args;
+    second["apiKey"] = json!(OTHER_KEY);
+    assert_ne!(first, invoke(&view, command, second).unwrap());
+    let list = invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["isActive"] == false));
+    confidential(&list);
+    assert_eq!(
+        fs::read(f.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+    assert!(pending(&view).is_null());
+    // Library-only imports must not create a switch record.
+    assert_eq!(status(&view)["slot"], "Official");
+    for privacy in [false, true] {
+        let args = json!({"privacyMode":privacy});
+        let logs = invoke(&view, "get_audit_logs", args.clone()).unwrap();
+        assert!(logs.as_array().unwrap().is_empty());
+        confidential(&invoke(&view, "export_audit_logs", args).unwrap());
+    }
+    scan_journals(&f.root.join("state"));
+}
+
+#[test]
+fn sync_only_returns_public_routes_for_the_selected_client_and_edition() {
+    let f = Fixture::new();
+    let config = r#"model_provider = "demo"
+model = "fixture-model"
+[model_providers.demo]
+base_url = "https://gateway.fixture.test/v1"
+wire_api = "responses"
+extra_note = "not-for-the-ui"
+"#;
+    fs::write(f.home.join("config.toml"), config).unwrap();
+    let (app, view) = f.open_with_policy(&[], true);
+    let command = "discover_connection_profiles";
+    let args = json!({"client":"codex","source":"local"});
+    let result = invoke(&view, command, args.clone()).unwrap();
+    assert_eq!(result.as_array().unwrap().len(), 1);
+    assert_eq!(result[0]["model"], "fixture-model");
+    assert_eq!(result[0]["base_url"], "https://gateway.fixture.test/v1");
+    assert!(!result.to_string().contains("not-for-the-ui"));
+    assert!(invoke(
+        &view,
+        command,
+        json!({"client":"codex","source":"../profile"})
+    )
+    .is_err());
+    let other = tauri::WebviewWindowBuilder::new(&app, "other", Default::default())
+        .build()
+        .unwrap();
+    assert!(invoke(&other, command, args.clone()).is_err());
+    let (_locked, locked_view) = f.open(&["other.fixture.test"]);
+    assert_eq!(
+        invoke(&locked_view, command, args.clone()).unwrap(),
+        json!([])
+    );
+    let preset: ConnectionPreset = serde_json::from_value(json!({
+        "id":"demo","name":"Demo","baseUrl":"https://gateway.fixture.test/v1",
+        "clients":["codex"],"model":"default"
+    }))
+    .unwrap();
+    let (_edition, branded) = f.open_with_presets(&["gateway.fixture.test"], false, vec![preset]);
+    assert_eq!(invoke(&branded, command, args.clone()).unwrap(), result);
+    assert_eq!(
+        fs::read_to_string(f.home.join("config.toml")).unwrap(),
+        config
+    );
+    assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    assert!(pending(&view).is_null());
+    fs::write(
+        f.home.join("config.toml"),
+        config.replace("fixture-model", "sk-redacted-fixture"),
+    )
+    .unwrap();
+    assert_eq!(invoke(&view, command, args).unwrap(), json!([]));
+}
+
+#[test]
+fn cc_switch_compatibility_is_opt_in_per_edition_and_preserves_other_imports() {
+    let f = Fixture::new();
+    let (app, view) = f.open_with_policy(&[], true);
+    let state = app.state::<ConnectionIpcState>();
+    let enabled = |view| invoke(view, "get_cc_switch_import_enabled", json!({})).unwrap();
+    let set = |value| {
+        invoke(
+            &view,
+            "set_cc_switch_import_enabled",
+            json!({"enabled":value}),
+        )
+        .unwrap()
+    };
+    let args = json!({"provider":{"app":"codex","endpoint":"https://gateway.fixture.test/v1","model":"fixture-model"}});
+    assert_eq!(enabled(&view), false);
+    assert!(invoke(&view, "open_cc_switch_default_apps", json!({})).is_err());
+    let existing = receive(&app, &view, DIRECT);
+    let external = COMPATIBLE.replacen("cca:", "ccswitch:", 1);
+    assert!(!state.receive_connection_link(&external));
+    assert!(!state.receive_connection_link(COMPATIBLE));
+    assert!(invoke(&view, "queue_cc_switch_import", args.clone()).is_err());
+    assert_eq!(pending(&view), existing);
+    set(true);
+    assert_eq!(enabled(&view), true);
+    let (_new_app, restarted) = f.open_with_policy(&[], true);
+    let (_locked_app, other) = f.open(&["gateway.fixture.test"]);
+    assert_eq!(enabled(&restarted), true);
+    assert_eq!(enabled(&other), false);
+    assert!(!state.receive_connection_link(&external.replace("v1/import", "v1/other")));
+    for extra in [
+        "&apiKey=invalid",
+        "&enabled=true",
+        "&usageScript=x",
+        "&config=x",
+        "&app=claude",
+    ] {
+        assert!(!state.receive_connection_link(&format!("{COMPATIBLE}{extra}")));
+    }
+    assert_eq!(pending(&view), existing);
+    set(false);
+    assert_eq!(pending(&view), existing);
+    set(true);
+    let activation = receive(
+        &app,
+        &view,
+        &format!("{external}&apiKey={KEY}&enabled=true"),
+    );
+    confidential(&activation);
+    assert_eq!(activation["client"], "codex");
+    assert_eq!(activation["kind"], "provider");
+    assert!(import_preview(&view, &activation, None).is_err());
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    set(false);
+    assert!(pending(&view).is_null());
+    set(true);
+    let draft = receive(&app, &view, COMPATIBLE);
+    assert_eq!(draft["kind"], "provider");
+    assert!(import_preview(&view, &draft, None).is_err());
+    let preview = import_preview(&view, &draft, Some(KEY)).unwrap();
+    assert_eq!(preview["providerHost"], "gateway.fixture.test");
+    set(false);
+    assert!(pending(&view).is_null());
+    assert!(confirm(&view, &preview).is_err());
+    assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+    assert_eq!(
+        fs::read(f.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    set(true);
+    invoke(&view, "queue_cc_switch_import", args).unwrap();
+    let pasted = pending(&view);
+    assert_eq!(pasted["client"], "codex");
+    assert!(import_preview(&view, &pasted, None).is_err());
+    let preview = import_preview(&view, &pasted, Some(KEY)).unwrap();
+    assert_eq!(confirm(&view, &preview).unwrap(), "Provider");
+    assert!(fs::read_to_string(f.home.join("config.toml"))
+        .unwrap()
+        .contains("fixture-model"));
+    clean_logs(&view);
+}
+
+#[test]
+fn cc_switch_paste_rejects_extra_fields_and_honors_the_locked_endpoint_policy() {
+    let f = Fixture::new();
+    let (app, view) = f.open(&["gateway.fixture.test"]);
+    let other = tauri::WebviewWindowBuilder::new(&app, "other", Default::default())
+        .build()
+        .unwrap();
+    let toggle = json!({"enabled":true});
+    assert!(invoke(&other, "set_cc_switch_import_enabled", toggle.clone()).is_err());
+    for command in [
+        "get_cc_switch_default_status",
+        "open_cc_switch_default_apps",
+    ] {
+        assert!(invoke(&other, command, json!({})).is_err());
+    }
+    invoke(&view, "set_cc_switch_import_enabled", toggle).unwrap();
+    let provider = json!({"app":"claude","endpoint":"https://gateway.fixture.test","sonnetModel":"fixture-sonnet"});
+    let command = "queue_cc_switch_import";
+    assert!(invoke(&other, command, json!({"provider":provider})).is_err());
+    for (key, value) in [
+        ("apiKey", KEY),
+        (KEY, KEY),
+        ("usageScript", "unexpected"),
+        ("config", "unexpected"),
+        ("endpoint", "https://other.fixture.test"),
+        ("endpoint", "http://gateway.fixture.test"),
+        ("endpoint", "https://user@gateway.fixture.test"),
+        ("app", "unknown"),
+        ("apiFormat", "openai_chat"),
+    ] {
+        let mut invalid = provider.clone();
+        invalid[key] = json!(value);
+        let error = invoke(&view, command, json!({"provider":invalid})).unwrap_err();
+        confidential(&error);
+        assert!(pending(&view).is_null());
+    }
+    for (app_name, client) in [
+        ("claude", "claude-code"),
+        ("claude-desktop", "claude-desktop"),
+    ] {
+        let mut public = provider.clone();
+        public["app"] = json!(app_name);
+        invoke(&view, command, json!({"provider":public})).unwrap();
+        let draft = pending(&view);
+        assert_eq!(draft["client"], client);
+        assert_eq!(draft["providerHost"], "gateway.fixture.test");
+        assert!(draft.get("previewOnOpen").is_none());
+        assert!(!draft.to_string().contains("fixture-sonnet"));
+    }
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    assert!(f.opened.lock().unwrap().is_empty());
 }
 
 #[test]

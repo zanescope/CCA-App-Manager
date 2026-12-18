@@ -1,0 +1,164 @@
+{"key":"ui.notice.refresh","pattern":"^Refreshes in (.{1,90}?)\\.?$","scope":"ui","zh-CN":"$1后刷新","zh-TW":"$1後重新整理","zh-HK":"$1後重新整理"}
+{"key":"ui.notice.upgrade_title","pattern":"^Upgrade to Antigravity\\s+(v?\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9.-]+)?(?:\\+[A-Za-z0-9.-]+)?)$","scope":"ui","zh-CN":"升级到 Antigravity $1","zh-TW":"升級至 Antigravity $1","zh-HK":"升級至 Antigravity $1"}
+{"key":"ui.notice.upgrade_workspace","pattern":"^Antigravity is now available to Google Workspace accounts\\.\\s+Upgrade to\\s+(v?\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9.-]+)?(?:\\+[A-Za-z0-9.-]+)?)\\s+today to get all of the capabilities!$","scope":"ui","zh-CN":"Google Workspace 账号现已可以使用 Antigravity。立即升级到 $1，即可使用全部功能！","zh-TW":"Google Workspace 帳號現已可使用 Antigravity。立即升級至 $1，即可使用所有功能！","zh-HK":"Google Workspace 帳戶現已可使用 Antigravity。立即升級至 $1，即可使用所有功能！"}
+{"key":"ui.notice.upgrade_call","pattern":"^Upgrade to\\s+(v?\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9.-]+)?(?:\\+[A-Za-z0-9.-]+)?)\\s+today to get all of the capabilities!$","scope":"ui","zh-CN":"立即升级到 $1，即可使用全部功能！","zh-TW":"立即升級至 $1，即可使用所有功能！","zh-HK":"立即升級至 $1，即可使用所有功能！"}
+{"key":"ui.notice.upgrade_version","pattern":"^Upgrade to (v?\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9.-]+)?(?:\\+[A-Za-z0-9.-]+)?)$","scope":"ui","zh-CN":"升级到 $1","zh-TW":"升級至 $1","zh-HK":"升級至 $1"}
+{"key":"ui.notice.backend_ready","pattern":"^Antigravity Backend (v?\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9.-]+)?(?:\\+[A-Za-z0-9.-]+)?) is ready\\. Restart the agent server to apply the update\\.$","scope":"ui","zh-CN":"Antigravity 后端 $1 已就绪。重启智能体服务器即可应用更新。","zh-TW":"Antigravity 後端 $1 已就緒。請重新啟動代理伺服器以套用更新。","zh-HK":"Antigravity 後端 $1 已就緒。請重新啟動代理伺服器以套用更新。"}
+{"key":"ui.notice.limit_weekly","pattern":"^You have (?:reached|used all of) your weekly limit, it will fully refresh in (.{1,90})\\.$","scope":"ui","zh-CN":"本周用量已达上限，$1后将全部重置。","zh-TW":"本週用量已達上限，將於 $1後全部重設。","zh-HK":"本週用量已達上限，將於 $1後全部重設。"}
+{"key":"ui.notice.limit_window","pattern":"^You have (?:reached|used all of) your (\\d+)-hour limit, it will fully refresh in (.{1,90})\\.$","scope":"ui","zh-CN":"已达 $1 小时用量上限，$2后将全部重置。","zh-TW":"已達 $1 小時用量上限，將於 $2後全部重設。","zh-HK":"已達 $1 小時用量限額，將於 $2後全部重設。"}
+{"key":"ui.notice.stop_selected","pattern":"^Stop (\\d+) selected$","scope":"ui","zh-CN":"停止选中的 $1 项","zh-TW":"停止所選的 $1 個項目","zh-HK":"停止所選的 $1 個項目"}
+{"key":"ui.notice.stop_dialog","pattern":"^Stop (\\d+) items?\\?$","scope":"ui","zh-CN":"要停止这 $1 项吗？","zh-TW":"要停止這 $1 個項目嗎？","zh-HK":"要停止這 $1 個項目嗎？"}
+{"key":"ui.notice.recordings_confirm","pattern":"^This deletes (\\d+) call recordings? \\((\\d+(?:\\.\\d+)?) MB\\) from your machine\\. You can['’]t undo this\\.$","scope":"ui","zh-CN":"将从这台电脑中删除 $1 段通话录音（$2 MB）。此操作无法撤销。","zh-TW":"將從這部電腦刪除 $1 段通話錄音（$2 MB）。此操作無法復原。","zh-HK":"將從這部電腦刪除 $1 段通話錄音（$2 MB）。此操作無法復原。"}
+{"key":"ui.notice.recordings_done","pattern":"^Deleted (\\d+) recordings? \\((\\d+(?:\\.\\d+)?) MB\\)$","scope":"ui","zh-CN":"已删除 $1 段录音（$2 MB）","zh-TW":"已刪除 $1 段錄音（$2 MB）","zh-HK":"已刪除 $1 段錄音（$2 MB）"}
+{"key":"ui.notice.recordings_count","pattern":"^(\\d+) calls? · (\\d+(?:\\.\\d+)?) MB$","scope":"ui","zh-CN":"$1 次通话 · $2 MB","zh-TW":"$1 次通話 · $2 MB","zh-HK":"$1 次通話 · $2 MB"}
+{"key":"ui.notice.cookie_import_partial","pattern":"^Imported (\\d+) cookies? for (\\d+) sites?; couldn['’]t import (.{1,130})\\.$","scope":"ui","zh-CN":"已为 $2 个网站导入 $1 个 Cookie，未能导入以下网站的 Cookie：$3。","zh-TW":"已為 $2 個網站匯入 $1 個 Cookie，無法匯入下列網站的 Cookie：$3。","zh-HK":"已為 $2 個網站匯入 $1 個 Cookie，無法匯入下列網站的 Cookie：$3。"}
+{"key":"ui.notice.cookie_import_error_many","pattern":"^Couldn['’]t import cookies for (\\d+) sites?\\. Try again\\.$","scope":"ui","zh-CN":"无法为 $1 个网站导入 Cookie。请重试。","zh-TW":"無法為 $1 個網站匯入 Cookie。請再試一次。","zh-HK":"無法為 $1 個網站匯入 Cookie。請再試一次。"}
+{"key":"ui.notice.cookie_import_error","pattern":"^Couldn['’]t import cookies for (.{1,120})\\. Try again\\.$","scope":"ui","zh-CN":"无法为 $1 导入 Cookie。请重试。","zh-TW":"無法為 $1 匯入 Cookie。請再試一次。","zh-HK":"無法為 $1 匯入 Cookie。請再試一次。"}
+{"key":"ui.notice.cookie_empty","pattern":"^No cookies found for (.{1,120}) in Chrome\\.$","scope":"ui","zh-CN":"在 Chrome 中未找到 $1 的 Cookie。","zh-TW":"在 Chrome 中找不到 $1 的 Cookie。","zh-HK":"在 Chrome 中找不到 $1 的 Cookie。"}
+{"key":"ui.notice.cookie_import_some_missing","pattern":"^Imported (\\d+) cookies? for (\\d+) sites? from (.{1,70})\\. No cookies found for (.{1,90}) in Chrome\\.$","scope":"ui","zh-CN":"已从 $3 导入 $2 个网站的 $1 个 Cookie。在 Chrome 中未找到 $4 的 Cookie。","zh-TW":"已從 $3 匯入 $2 個網站的 $1 個 Cookie。在 Chrome 中找不到 $4 的 Cookie。","zh-HK":"已從 $3 匯入 $2 個網站的 $1 個 Cookie。在 Chrome 中找不到 $4 的 Cookie。"}
+{"key":"ui.notice.cookie_import_missing","pattern":"^Imported (\\d+) cookies? for (.{1,70}) from (.{1,70})\\. No cookies found for (.{1,90}) in Chrome\\.$","scope":"ui","zh-CN":"已从 $3 导入 $2 的 $1 个 Cookie。在 Chrome 中未找到 $4 的 Cookie。","zh-TW":"已從 $3 匯入 $2 的 $1 個 Cookie。在 Chrome 中找不到 $4 的 Cookie。","zh-HK":"已從 $3 匯入 $2 的 $1 個 Cookie。在 Chrome 中找不到 $4 的 Cookie。"}
+{"key":"ui.notice.cookie_import_many","pattern":"^Imported (\\d+) cookies? for (\\d+) sites? from (.{1,90})\\.$","scope":"ui","zh-CN":"已从 $3 导入 $2 个网站的 $1 个 Cookie。","zh-TW":"已從 $3 匯入 $2 個網站的 $1 個 Cookie。","zh-HK":"已從 $3 匯入 $2 個網站的 $1 個 Cookie。"}
+{"key":"ui.notice.cookie_import","pattern":"^Imported (\\d+) cookies? for (.{1,90}) from (.{1,90})\\.$","scope":"ui","zh-CN":"已从 $3 导入 $2 的 $1 个 Cookie。","zh-TW":"已從 $3 匯入 $2 的 $1 個 Cookie。","zh-HK":"已從 $3 匯入 $2 的 $1 個 Cookie。"}
+{"key":"ui.notice.reset_overrides","pattern":"^Reset (\\d+) overrides?$","scope":"ui","zh-CN":"重置 $1 项覆盖设置","zh-TW":"重設 $1 項覆寫設定","zh-HK":"重設 $1 項覆寫設定"}
+{"key":"ui.notice.more_subagents","pattern":"^Show (\\d+) more subagents?$","scope":"ui","zh-CN":"再显示 $1 个子智能体","zh-TW":"再顯示 $1 個子代理","zh-HK":"再顯示 $1 個子代理"}
+{"key":"ui.notice.cost_summary","pattern":"^Cost summary: (.{1,90})$","scope":"ui","zh-CN":"费用汇总：$1","zh-TW":"費用摘要：$1","zh-HK":"費用摘要：$1"}
+{"key":"ui.notice.agent_finished","pattern":"^Agent finished: (.{1,160})$","scope":"ui","zh-CN":"智能体已完成任务：$1","zh-TW":"代理已完成工作：$1","zh-HK":"代理已完成工作：$1"}
+{"key":"ui.notice.pushed_to","pattern":"^Pushed to (\\S{1,130})\\.$","scope":"ui","zh-CN":"已推送到 $1。","zh-TW":"已推送至 $1。","zh-HK":"已推送至 $1。"}
+{"key":"ui.notice.publish_branch","pattern":"^Publish (\\S{1,120}) to origin$","scope":"ui","zh-CN":"将 $1 发布到 origin","zh-TW":"將 $1 發佈至 origin","zh-HK":"將 $1 發佈至 origin"}
+{"key":"ui.notice.published_branch","pattern":"^Published (\\S{1,120}) to origin\\.$","scope":"ui","zh-CN":"已将 $1 发布到 origin。","zh-TW":"已將 $1 發佈至 origin。","zh-HK":"已將 $1 發佈至 origin。"}
+{"key":"ui.version_number","pattern":"^Version (\\d+\\.\\d+\\.\\d+(?:[-+][A-Za-z0-9.-]+)?)$","scope":"ui","zh-CN":"版本 $1","zh-TW":"版本 $1","zh-HK":"版本 $1"}
+{"key":"ui.percent_left","pattern":"^(\\d+(?:\\.\\d+)?)%\\s+left$","scope":"ui","zh-CN":"剩余 $1%","zh-TW":"剩餘 $1%","zh-HK":"剩餘 $1%"}
+{"key":"ui.percent_used","pattern":"^(\\d+(?:\\.\\d+)?)%\\s+used$","scope":"ui","zh-CN":"已用 $1%","zh-TW":"已用 $1%","zh-HK":"已用 $1%"}
+{"key":"ui.hour_limit","pattern":"^(\\d+)\\s*h\\s+limit$","scope":"ui","zh-CN":"$1 小时限额","zh-TW":"$1 小時限額","zh-HK":"$1 小時限額"}
+{"key":"ui.day_limit","pattern":"^(\\d+)\\s*d\\s+limit$","scope":"ui","zh-CN":"$1 天限额","zh-TW":"$1 天限額","zh-HK":"$1 天限額"}
+{"key":"ui.minute_limit","pattern":"^(\\d+)\\s*m\\s+limit$","scope":"ui","zh-CN":"$1 分钟限额","zh-TW":"$1 分鐘限額","zh-HK":"$1 分鐘限額"}
+{"key":"ui.second_limit","pattern":"^(\\d+)\\s*s\\s+limit$","scope":"ui","zh-CN":"$1 秒限额","zh-TW":"$1 秒限額","zh-HK":"$1 秒限額"}
+{"key":"ui.hour_rate_limit","pattern":"^(\\d+)\\s*h\\s+rate\\s+limit$","scope":"ui","zh-CN":"$1 小时速率限制","zh-TW":"$1 小時速率限制","zh-HK":"$1 小時速率限制"}
+{"key":"ui.day_rate_limit","pattern":"^(\\d+)\\s*d\\s+rate\\s+limit$","scope":"ui","zh-CN":"$1 天速率限制","zh-TW":"$1 天速率限制","zh-HK":"$1 天速率限制"}
+{"key":"ui.resets_in","pattern":"^Resets in (.+)$","scope":"ui","zh-CN":"将在 $1 后重置","zh-TW":"將於 $1 後重設","zh-HK":"將於 $1 後重設"}
+{"key":"ui.reset_in","pattern":"^Reset in (.+)$","scope":"ui","zh-CN":"将在 $1 后重置","zh-TW":"將於 $1 後重設","zh-HK":"將於 $1 後重設"}
+{"key":"ui.files_changed_count","pattern":"^(\\d+) files? changed$","scope":"ui","zh-CN":"已更改 $1 个文件","zh-TW":"已變更 $1 個檔案","zh-HK":"已變更 $1 個檔案"}
+{"key":"ui.files_modified_count","pattern":"^(\\d+) files? modified$","scope":"ui","zh-CN":"已修改 $1 个文件","zh-TW":"已修改 $1 個檔案","zh-HK":"已修改 $1 個檔案"}
+{"key":"ui.agents_running_count","pattern":"^(\\d+) agents? running$","scope":"ui","zh-CN":"$1 个正在运行的智能体","zh-TW":"$1 個執行中的代理","zh-HK":"$1 個執行中的代理"}
+{"key":"ui.comments_count","pattern":"^(\\d+) [Cc]omments?$","scope":"ui","zh-CN":"$1 条评论","zh-TW":"$1 則評論","zh-HK":"$1 則評論"}
+{"key":"ui.matching_bundles_count","pattern":"^(\\d+) matching bundles?$","scope":"ui","zh-CN":"$1 个匹配的组合包","zh-TW":"$1 個相符的套件組合","zh-HK":"$1 個相符的套件組合"}
+{"key":"ui.mcp_servers_failed_count","pattern":"^(\\d+) MCP servers? failed to start$","scope":"ui","zh-CN":"$1 个 MCP 服务器启动失败","zh-TW":"$1 個 MCP 伺服器啟動失敗","zh-HK":"$1 個 MCP 伺服器啟動失敗"}
+{"key":"ui.results_count","pattern":"^(\\d+) results?$","scope":"ui","zh-CN":"$1 条结果","zh-TW":"$1 筆結果","zh-HK":"$1 筆結果"}
+{"key":"ui.items_selected_count","pattern":"^(\\d+) selected$","scope":"ui","zh-CN":"已选择 $1 项","zh-TW":"已選取 $1 項","zh-HK":"已選取 $1 項"}
+{"key":"ui.unread_count","pattern":"^(\\d+) unread$","scope":"ui","zh-CN":"$1 条未读","zh-TW":"$1 則未讀","zh-HK":"$1 則未讀"}
+{"key":"ui.active_tasks_count","pattern":"^(\\d+) active tasks?$","scope":"ui","zh-CN":"$1 个活跃任务","zh-TW":"$1 個進行中工作","zh-HK":"$1 個進行中工作"}
+{"key":"ui.running_tasks_count","pattern":"^(\\d+) running tasks?$","scope":"ui","zh-CN":"$1 个运行中任务","zh-TW":"$1 個執行中工作","zh-HK":"$1 個執行中工作"}
+{"key":"ui.search_marketplace_query","pattern":"^Search for \"(.+?)\" in the Marketplace$","scope":"ui","zh-CN":"在插件市场中搜索“$1”","zh-TW":"在市集中搜尋「$1」","zh-HK":"在市集中搜尋「$1」"}
+{"key":"ui.no_plugins_for_query","pattern":"^No plugins found for \"(.+?)\"\\.$","scope":"ui","zh-CN":"未找到与“$1”相关的插件。","zh-TW":"找不到與「$1」相關的外掛程式。","zh-HK":"找不到與「$1」相關的插件。"}
+{"key":"ui.select_theme_named","pattern":"^Select\\s+(.+?)\\s+Theme$","scope":"ui","zh-CN":"选择 $1 主题","zh-TW":"選擇 $1 佈景主題","zh-HK":"選擇 $1 佈景主題"}
+{"key":"ui.select_project_current","pattern":"^Select project, current: (.+)$","scope":"ui","zh-CN":"选择项目，当前：$1","zh-TW":"選擇專案，目前：$1","zh-HK":"選擇項目，目前：$1"}
+{"key":"ui.select_workspace_current","pattern":"^Select workspace, current: (.+)$","scope":"ui","zh-CN":"选择工作区，当前：$1","zh-TW":"選擇工作區，目前：$1","zh-HK":"選擇工作區，目前：$1"}
+{"key":"ui.voice_speed","pattern":"^Voice [Ss]peed, (\\d+(?:\\.\\d+)?)x$","scope":"ui","zh-CN":"语速：$1 倍","zh-TW":"語速：$1 倍","zh-HK":"語速：$1 倍"}
+{"key":"ui.voice_mode_timer","pattern":"^Voice mode, (\\d+:\\d{2})$","scope":"ui","zh-CN":"语音模式，$1","zh-TW":"語音模式，$1","zh-HK":"語音模式，$1"}
+{"key":"ui.open_voice_transcript","pattern":"^Open Voice transcript, (.+)$","scope":"ui","zh-CN":"打开语音转写，$1","zh-TW":"開啟語音逐字稿，$1","zh-HK":"開啟語音逐字稿，$1"}
+{"key":"ui.greeting_hi_today","pattern":"^Hi (.+), what can we get done today\\?$","scope":"ui","zh-CN":"你好，$1，今天想完成什么？","zh-TW":"你好，$1，今天想完成什麼？","zh-HK":"你好，$1，今天想完成什麼？"}
+{"key":"ui.greeting_hey_build","pattern":"^Hey (.+), what should we build today\\?$","scope":"ui","zh-CN":"你好，$1，今天想构建什么？","zh-TW":"你好，$1，今天想建置什麼？","zh-HK":"你好，$1，今天想建置什麼？"}
+{"key":"ui.greeting_welcome_pickup","pattern":"^Welcome back, (.+)\\. Where should we pick up\\?$","scope":"ui","zh-CN":"欢迎回来，$1。我们从哪里继续？","zh-TW":"歡迎回來，$1。我們從哪裡繼續？","zh-HK":"歡迎回來，$1。我們從哪裡繼續？"}
+{"key":"ui.greeting_good_to_see_next","pattern":"^Good to see you, (.+)\\. What's next\\?$","scope":"ui","zh-CN":"很高兴见到你，$1。接下来做什么？","zh-TW":"很高興見到你，$1。接下來要做什麼？","zh-HK":"很高興見到你，$1。接下來要做什麼？"}
+{"key":"ui.greeting_hello","pattern":"^Hello, (.+)\\.$","scope":"ui","zh-CN":"你好，$1。","zh-TW":"你好，$1。","zh-HK":"你好，$1。"}
+{"key":"ui.greeting_welcome","pattern":"^Welcome back, (.+)\\.$","scope":"ui","zh-CN":"欢迎回来，$1。","zh-TW":"歡迎回來，$1。","zh-HK":"歡迎回來，$1。"}
+{"key":"ui.greeting_hi","pattern":"^Hi (.+)\\.$","scope":"ui","zh-CN":"你好，$1。","zh-TW":"你好，$1。","zh-HK":"你好，$1。"}
+{"key":"ui.greeting_good_to_see","pattern":"^Good to see you, (.+)\\.$","scope":"ui","zh-CN":"很高兴见到你，$1。","zh-TW":"很高興見到你，$1。","zh-HK":"很高興見到你，$1。"}
+{"key":"ui.get_anything_done_with","pattern":"^Get Anything Done with\\s+(.+)$","scope":"ui","zh-CN":"借助 $1 搞定一切","zh-TW":"透過 $1 搞定一切","zh-HK":"透過 $1 搞定一切"}
+{"key":"dialog.allow_downloads_run","pattern":"^Yes, allow downloads from (.+) for this run$","scope":"dialog","zh-CN":"是，允许本次运行从 $1 下载","zh-TW":"是，允許本次執行從 $1 下載","zh-HK":"是，允許本次執行從 $1 下載"}
+{"key":"dialog.allow_downloads_conv","pattern":"^Yes, allow downloads from (.+) in this conversation$","scope":"dialog","zh-CN":"是，允许此对话从 $1 下载","zh-TW":"是，允許此對話從 $1 下載","zh-HK":"是，允許此對話從 $1 下載"}
+{"key":"dialog.allow_downloads_always","pattern":"^Yes, always allow downloads from (.+)$","scope":"dialog","zh-CN":"是，始终允许从 $1 下载","zh-TW":"是，一律允許從 $1 下載","zh-HK":"是，一律允許從 $1 下載"}
+{"key":"dialog.proceed_unsafe","pattern":"^Proceed to (.+) \\(unsafe\\)$","scope":"dialog","zh-CN":"继续前往 $1（不安全）","zh-TW":"繼續前往 $1（不安全）","zh-HK":"繼續前往 $1（不安全）"}
+{"key":"dialog.site_data_cleared","pattern":"^Site data cleared for (.+)\\.$","scope":"dialog","zh-CN":"已清除 $1 的网站数据。","zh-TW":"已清除 $1 的網站資料。","zh-HK":"已清除 $1 的網站資料。"}
+{"key":"dialog.site_data_clear_failed","pattern":"^Could not clear site data for (.+)\\.$","scope":"dialog","zh-CN":"无法清除 $1 的网站数据。","zh-TW":"無法清除 $1 的網站資料。","zh-HK":"無法清除 $1 的網站資料。"}
+{"key":"dialog.could_not_open_folder","pattern":"^Could not open folder:\\s*(.+)$","scope":"dialog","zh-CN":"无法打开文件夹：$1","zh-TW":"無法開啟資料夾：$1","zh-HK":"無法開啟資料夾：$1"}
+{"key":"dialog.attach_folder_empty","pattern":"^Could not attach folder \"(.+?)\":\\s*Folder is empty$","scope":"dialog","zh-CN":"无法附加文件夹“$1”：文件夹为空","zh-TW":"無法附加資料夾「$1」：資料夾為空","zh-HK":"無法附加資料夾「$1」：資料夾為空"}
+{"key":"dialog.attach_folder_too_many","pattern":"^Could not attach folder \"(.+?)\":\\s*Folder has more than 1000 files$","scope":"dialog","zh-CN":"无法附加文件夹“$1”：文件夹包含超过 1000 个文件","zh-TW":"無法附加資料夾「$1」：資料夾包含超過 1000 個檔案","zh-HK":"無法附加資料夾「$1」：資料夾包含超過 1000 個檔案"}
+{"key":"dialog.attach_folder_too_large","pattern":"^Could not attach folder \"(.+?)\":\\s*Folder is larger than 20MB$","scope":"dialog","zh-CN":"无法附加文件夹“$1”：文件夹大小超过 20MB","zh-TW":"無法附加資料夾「$1」：資料夾大小超過 20MB","zh-HK":"無法附加資料夾「$1」：資料夾大小超過 20MB"}
+{"key":"dialog.attach_folder_err","pattern":"^Could not attach folder \"(.+?)\":\\s*(.+)$","scope":"dialog","zh-CN":"无法附加文件夹“$1”：$2","zh-TW":"無法附加資料夾「$1」：$2","zh-HK":"無法附加資料夾「$1」：$2"}
+{"key":"dialog.embedded_device_usb_hid","pattern":"^An embedded page at (https?://\\S+) wants to connect to a (USB|HID) device$","scope":"dialog","zh-CN":"来自 $1 的嵌入页面请求连接 $2 设备","zh-TW":"來自 $1 的嵌入頁面要求連線至 $2 裝置","zh-HK":"來自 $1 的嵌入頁面要求連線至 $2 裝置"}
+{"key":"dialog.embedded_device_serial","pattern":"^An embedded page at (https?://\\S+) wants to connect to a serial port$","scope":"dialog","zh-CN":"来自 $1 的嵌入页面请求连接串口","zh-TW":"來自 $1 的嵌入頁面要求連線至序列埠","zh-HK":"來自 $1 的嵌入頁面要求連線至序列埠"}
+{"key":"dialog.site_device_usb_hid","pattern":"^(https?://\\S+) wants to connect to a (USB|HID) device$","scope":"dialog","zh-CN":"$1 请求连接 $2 设备","zh-TW":"$1 要求連線至 $2 裝置","zh-HK":"$1 要求連線至 $2 裝置"}
+{"key":"dialog.site_device_serial","pattern":"^(https?://\\S+) wants to connect to a serial port$","scope":"dialog","zh-CN":"$1 请求连接串口","zh-TW":"$1 要求連線至序列埠","zh-HK":"$1 要求連線至序列埠"}
+{"key":"dialog.update_available_ver","pattern":"^Version (\\d+\\.\\d+\\.\\d+(?:[-+][A-Za-z0-9.-]+)?) is available$","scope":"dialog","zh-CN":"新版本 $1 可用","zh-TW":"有新版本 $1 可用","zh-HK":"有新版本 $1 可用"}
+{"key":"ui.time_minutes_ago","pattern":"^(\\d+)m ago$","scope":"ui","zh-CN":"$1 分钟前","zh-TW":"$1 分鐘前","zh-HK":"$1 分鐘前"}
+{"key":"ui.time_hours_ago","pattern":"^(\\d+)h ago$","scope":"ui","zh-CN":"$1 小时前","zh-TW":"$1 小時前","zh-HK":"$1 小時前"}
+{"key":"ui.time_days_ago","pattern":"^(\\d+)d ago$","scope":"ui","zh-CN":"$1 天前","zh-TW":"$1 天前","zh-HK":"$1 天前"}
+{"key":"ui.time_seconds_ago","pattern":"^(\\d+)s ago$","scope":"ui","zh-CN":"$1 秒前","zh-TW":"$1 秒前","zh-HK":"$1 秒前"}
+{"key":"ui.steps_count","pattern":"^(\\d+) steps?$","scope":"ui","zh-CN":"$1 个步骤","zh-TW":"$1 個步驟","zh-HK":"$1 個步驟"}
+{"key":"ui.file_exceeds_display_limit_with_size","pattern":"^File exceeds the (\\d+(?:\\.\\d+)?)MB display limit \\((\\d+(?:\\.\\d+)?)MB\\), so it can't be opened or downloaded here\\.$","scope":"ui","zh-CN":"文件超过 $1MB 显示上限（当前 $2MB），无法在此打开或下载。","zh-TW":"檔案超過 $1MB 顯示上限（目前 $2MB），無法在此開啟或下載。","zh-HK":"檔案超過 $1MB 顯示上限（目前 $2MB），無法在此開啟或下載。"}
+{"key":"ui.file_exceeds_display_limit","pattern":"^File exceeds the (\\d+(?:\\.\\d+)?)MB display limit, so it can't be opened or downloaded here\\.$","scope":"ui","zh-CN":"文件超过 $1MB 显示上限，无法在此打开或下载。","zh-TW":"檔案超過 $1MB 顯示上限，無法在此開啟或下載。","zh-HK":"檔案超過 $1MB 顯示上限，無法在此開啟或下載。"}
+{"key":"ui.quota_left","pattern":"^Use banked reset \\((\\d+) left\\)$","scope":"ui","zh-CN":"使用备用配额重置（剩余 $1 次）","zh-TW":"使用備用配額重設（剩餘 $1 次）","zh-HK":"使用備用配額重設（剩餘 $1 次）"}
+{"key":"ui.quota_count","pattern":"^(\\d+) banked resets? available$","scope":"ui","zh-CN":"有 $1 次备用配额重置可用","zh-TW":"有 $1 次備用配額重設可用","zh-HK":"有 $1 次備用配額重設可用"}
+{"key":"ui.update_cancel","pattern":"^You have (\\d+) conversations in progress\\. Updating will cancel them and you'll need to manually restart them\\.$","scope":"ui","zh-CN":"有 $1 个对话正在进行。更新会取消这些对话，之后需要手动重新启动。","zh-TW":"有 $1 個對話正在進行。更新會取消這些對話，之後需要手動重新啟動。","zh-HK":"有 $1 個對話正在進行。更新會取消這些對話，之後需要手動重新啟動。"}
+{"key":"ui.update_resume","pattern":"^You have (\\d+) conversations in progress\\. Updating will interrupt them, and they will automatically resume once the update completes\\.$","scope":"ui","zh-CN":"有 $1 个对话正在进行。更新会暂时中断这些对话，完成后将自动恢复。","zh-TW":"有 $1 個對話正在進行。更新會暫時中斷這些對話，完成後將自動恢復。","zh-HK":"有 $1 個對話正在進行。更新會暫時中斷這些對話，完成後將自動恢復。"}
+{"key":"ui.agent_background","pattern":"^(\\d+) agents? (?:is|are) working quietly in the background\\. Anything that needs your input will show up here\\.$","scope":"ui","zh-CN":"有 $1 个智能体正在后台运行。需要您处理的事项会显示在这里。","zh-TW":"有 $1 個代理正在背景執行。需要您處理的事項會顯示在這裡。","zh-HK":"有 $1 個代理正在背景執行。需要您處理的事項會顯示在這裡。"}
+{"key":"ui.subagent_more","pattern":"^Show (\\d+) more subagents?$","scope":"ui","zh-CN":"再显示 $1 个子智能体","zh-TW":"再顯示 $1 個子代理","zh-HK":"再顯示 $1 個子代理"}
+{"key":"ui.task_running","pattern":"^(\\d+) tasks? running$","scope":"ui","zh-CN":"$1 个任务正在运行","zh-TW":"$1 個工作正在執行","zh-HK":"$1 個工作正在執行"}
+{"key":"ui.awaiting_action","pattern":"^(\\d+) waiting on you$","scope":"ui","zh-CN":"$1 项等待您处理","zh-TW":"$1 項等待您處理","zh-HK":"$1 項等待您處理"}
+{"key":"ui.input_needed","pattern":"^(\\d+) needing your input$","scope":"ui","zh-CN":"$1 项需要您确认","zh-TW":"$1 項需要您確認","zh-HK":"$1 項需要您確認"}
+{"key":"ui.mark_read","pattern":"^Marked (\\d+) conversations as read$","scope":"ui","zh-CN":"已将 $1 个对话标记为已读","zh-TW":"已將 $1 個對話標示為已讀","zh-HK":"已將 $1 個對話標示為已讀"}
+{"key":"ui.changed_lines","pattern":"^([\\d,]+) lines? added, ([\\d,]+) lines? removed$","scope":"ui","zh-CN":"新增 $1 行，删除 $2 行","zh-TW":"新增 $1 行，刪除 $2 行","zh-HK":"新增 $1 行，刪除 $2 行"}
+{"key":"ui.approval_revoke","pattern":"^All (\\d+) will be revoked\\. The plugin will ask before doing this again\\.$","scope":"ui","zh-CN":"将撤销全部 $1 项授权。插件下次执行此操作前会再次询问。","zh-TW":"將撤銷全部 $1 項授權。外掛程式下次執行此操作前會再次詢問。","zh-HK":"將撤銷全部 $1 項授權。插件下次執行此操作前會再次詢問。"}
+{"key":"ui.tools_on","pattern":"^(\\d+) tools? enabled$","scope":"ui","zh-CN":"已启用 $1 个工具","zh-TW":"已啟用 $1 個工具","zh-HK":"已啟用 $1 個工具"}
+{"key":"ui.tools_off","pattern":"^(\\d+) tools? disabled$","scope":"ui","zh-CN":"已禁用 $1 个工具","zh-TW":"已停用 $1 個工具","zh-HK":"已停用 $1 個工具"}
+{"key":"ui.tool_count","pattern":"^(\\d+) tools?$","scope":"ui","zh-CN":"$1 个工具","zh-TW":"$1 個工具","zh-HK":"$1 個工具"}
+{"key":"ui.account_count","pattern":"^(\\d+) accounts?$","scope":"ui","zh-CN":"$1 个账号","zh-TW":"$1 個帳號","zh-HK":"$1 個帳戶"}
+{"key":"ui.host_count","pattern":"^(\\d+) hidden hosts?$","scope":"ui","zh-CN":"已隐藏 $1 台主机","zh-TW":"已隱藏 $1 台主機","zh-HK":"已隱藏 $1 台主機"}
+{"key":"ui.user_count","pattern":"^(\\d+) users?$","scope":"ui","zh-CN":"$1 位用户","zh-TW":"$1 位使用者","zh-HK":"$1 位用戶"}
+{"key":"ui.ref_count","pattern":"^Showing first ([\\d,]+) references$","scope":"ui","zh-CN":"显示前 $1 条引用","zh-TW":"顯示前 $1 筆參照","zh-HK":"顯示前 $1 筆參照"}
+{"key":"ui.folders_invalid","pattern":"^(\\d+) folders in this project could not be loaded because their locations are invalid\\.$","scope":"ui","zh-CN":"此项目中有 $1 个文件夹因路径无效而无法加载。","zh-TW":"此專案中有 $1 個資料夾因路徑無效而無法載入。","zh-HK":"此項目中有 $1 個資料夾因路徑無效而無法載入。"}
+{"key":"ui.plan_done","pattern":"^Plan, (\\d+) of (\\d+) steps done$","scope":"ui","zh-CN":"计划，共 $2 步，已完成 $1 步","zh-TW":"計畫，共 $2 步，已完成 $1 步","zh-HK":"計劃，共 $2 步，已完成 $1 步"}
+{"key":"ui.steps_done","pattern":"^(\\d+) of (\\d+) steps done$","scope":"ui","zh-CN":"共 $2 步，已完成 $1 步","zh-TW":"共 $2 步，已完成 $1 步","zh-HK":"共 $2 步，已完成 $1 步"}
+{"key":"ui.steps_previous","pattern":"^Show (\\d+) earlier steps?$","scope":"ui","zh-CN":"显示前面的 $1 个步骤","zh-TW":"顯示前面的 $1 個步驟","zh-HK":"顯示前面的 $1 個步驟"}
+{"key":"ui.more_left","pattern":"^Show ([\\d,]+) more \\(([\\d,]+) remaining\\)$","scope":"ui","zh-CN":"再显示 $1 项（剩余 $2 项）","zh-TW":"再顯示 $1 項（剩餘 $2 項）","zh-HK":"再顯示 $1 項（剩餘 $2 項）"}
+{"key":"ui.more","pattern":"^(?:Show|See) ([\\d,]+) more$","scope":"ui","zh-CN":"再显示 $1 项","zh-TW":"再顯示 $1 項","zh-HK":"再顯示 $1 項"}
+{"key":"ui.more_all","pattern":"^\\+([\\d,]+) more \\(Show all\\)$","scope":"ui","zh-CN":"还有 $1 项（显示全部）","zh-TW":"還有 $1 項（顯示全部）","zh-HK":"還有 $1 項（顯示全部）"}
+{"key":"ui.row_count","pattern":"^([\\d,]+) rows?$","scope":"ui","zh-CN":"$1 行","zh-TW":"$1 列","zh-HK":"$1 列"}
+{"key":"ui.row_progress","pattern":"^([\\d,]+) / ([\\d,]+) rows$","scope":"ui","zh-CN":"$1 / $2 行","zh-TW":"$1 / $2 列","zh-HK":"$1 / $2 列"}
+{"key":"ui.question_count","pattern":"^(\\d+) questions?$","scope":"ui","zh-CN":"$1 个问题","zh-TW":"$1 個問題","zh-HK":"$1 個問題"}
+{"key":"ui.attachment_count","pattern":"^\\+(\\d+) attachments?$","scope":"ui","zh-CN":"另有 $1 个附件","zh-TW":"另有 $1 個附件","zh-HK":"另有 $1 個附件"}
+{"key":"ui.command_wait","pattern":"^Waiting for command completion \\(up to (\\d+) seconds\\)$","scope":"ui","zh-CN":"正在等待命令完成（最多 $1 秒）","zh-TW":"正在等待指令完成（最多 $1 秒）","zh-HK":"正在等待指令完成（最多 $1 秒）"}
+{"key":"ui.invitation_accept","pattern":"^Accept invitation to (.{1,140})$","scope":"ui","zh-CN":"接受加入 $1 的邀请","zh-TW":"接受加入 $1 的邀請","zh-HK":"接受加入 $1 的邀請"}
+{"key":"ui.invitation_decline","pattern":"^Decline invitation to (.{1,140})$","scope":"ui","zh-CN":"拒绝加入 $1 的邀请","zh-TW":"拒絕加入 $1 的邀請","zh-HK":"拒絕加入 $1 的邀請"}
+{"key":"ui.more_actions","pattern":"^More actions for (.{1,140})$","scope":"ui","zh-CN":"$1 的更多操作","zh-TW":"$1 的更多操作","zh-HK":"$1 的更多操作"}
+{"key":"ui.sidebar_show","pattern":"^Show (.{1,140}) in sidebar$","scope":"ui","zh-CN":"在侧边栏显示 $1","zh-TW":"在側邊欄顯示 $1","zh-HK":"在側邊欄顯示 $1"}
+{"key":"ui.sidebar_hide","pattern":"^Hide (.{1,140}) from sidebar$","scope":"ui","zh-CN":"在侧边栏隐藏 $1","zh-TW":"在側邊欄隱藏 $1","zh-HK":"在側邊欄隱藏 $1"}
+{"key":"ui.days","pattern":"^(\\d+) days?$","scope":"ui","zh-CN":"$1 天","zh-TW":"$1 天","zh-HK":"$1 天"}
+{"key":"ui.seconds","pattern":"^(\\d+) seconds?$","scope":"ui","zh-CN":"$1 秒","zh-TW":"$1 秒","zh-HK":"$1 秒"}
+{"key":"ui.push_commits","pattern":"^Push (\\d+) commits? to (.{1,140})$","scope":"ui","zh-CN":"将 $1 次提交推送到 $2","zh-TW":"將 $1 次提交推送到 $2","zh-HK":"將 $1 次提交推送到 $2"}
+{"key":"ui.pushed_commits","pattern":"^Pushed (\\d+) commits? to (.{1,140})\\.$","scope":"ui","zh-CN":"已将 $1 次提交推送到 $2。","zh-TW":"已將 $1 次提交推送到 $2。","zh-HK":"已將 $1 次提交推送到 $2。"}
+{"key":"ui.goto_page","pattern":"^Go to page (\\d+)$","scope":"ui","zh-CN":"转到第 $1 页","zh-TW":"前往第 $1 頁","zh-HK":"前往第 $1 頁"}
+{"key":"ui.page_failed","pattern":"^Page (\\d+) failed to load$","scope":"ui","zh-CN":"第 $1 页加载失败","zh-TW":"第 $1 頁載入失敗","zh-HK":"第 $1 頁載入失敗"}
+{"key":"ui.local_checkout","pattern":"^Work locally on (.{1,220})$","scope":"ui","zh-CN":"在本地处理 $1","zh-TW":"在本機處理 $1","zh-HK":"在本機處理 $1"}
+{"key":"ui.from_worktree","pattern":"^Worktree from (.{1,220})$","scope":"ui","zh-CN":"基于 $1 创建工作树","zh-TW":"從 $1 建立工作樹","zh-HK":"從 $1 建立工作樹"}
+{"key":"ui.select_environment_key","pattern":"^Select Environment \\(([^()]{1,48})\\)$","scope":"ui","zh-CN":"选择环境（$1）","zh-TW":"選擇環境（$1）","zh-HK":"選擇環境（$1）"}
+{"key":"ui.plan_fraction","pattern":"^(\\d+)/(\\d+) steps?$","scope":"ui","zh-CN":"已完成 $1/$2 步","zh-TW":"已完成 $1/$2 步","zh-HK":"已完成 $1/$2 步"}
+{"key":"ui.plan_show","pattern":"^(\\d+)/(\\d+) steps?\\. Show plan$","scope":"ui","zh-CN":"已完成 $1/$2 步，显示计划","zh-TW":"已完成 $1/$2 步，顯示計畫","zh-HK":"已完成 $1/$2 步，顯示計劃"}
+{"key":"ui.plan_hide","pattern":"^(\\d+)/(\\d+) steps?\\. Hide plan$","scope":"ui","zh-CN":"已完成 $1/$2 步，收起计划","zh-TW":"已完成 $1/$2 步，收合計畫","zh-HK":"已完成 $1/$2 步，收合計劃"}
+{"key":"ui.worked_seconds","pattern":"^Worked for (\\d+)s$","scope":"ui","zh-CN":"耗时 $1 秒","zh-TW":"耗時 $1 秒","zh-HK":"耗時 $1 秒"}
+{"key":"ui.worked_minutes","pattern":"^Worked for (\\d+)m$","scope":"ui","zh-CN":"耗时 $1 分钟","zh-TW":"耗時 $1 分鐘","zh-HK":"耗時 $1 分鐘"}
+{"key":"ui.worked_hour","pattern":"^Worked for (\\d+)h$","scope":"ui","zh-CN":"耗时 $1 小时","zh-TW":"耗時 $1 小時","zh-HK":"耗時 $1 小時"}
+{"key":"ui.worked_both","pattern":"^Worked for (\\d+)m\\s*(\\d+)s$","scope":"ui","zh-CN":"耗时 $1 分 $2 秒","zh-TW":"耗時 $1 分 $2 秒","zh-HK":"耗時 $1 分 $2 秒"}
+{"key":"ui.worked_long","pattern":"^Worked for (\\d+)h\\s*(\\d+)m$","scope":"ui","zh-CN":"耗时 $1 小时 $2 分钟","zh-TW":"耗時 $1 小時 $2 分鐘","zh-HK":"耗時 $1 小時 $2 分鐘"}
+{"key":"ui.exit_code","pattern":"^Exited with code (-?\\d+)$","scope":"ui","zh-CN":"退出代码 $1","zh-TW":"結束代碼 $1","zh-HK":"結束代碼 $1"}
+{"key":"ui.upload_all_local","pattern":"^Upload all local \\(([\\d,]+)\\)$","scope":"ui","zh-CN":"上传全部本地项（$1 项）","zh-TW":"上傳全部本機項目（$1 項）","zh-HK":"上載全部本機項目（$1 項）"}
+{"key":"ui.show_breakdowns","pattern":"^Show ([\\d,]+) breakdowns?$","scope":"ui","zh-CN":"显示 $1 项明细","zh-TW":"顯示 $1 項明細","zh-HK":"顯示 $1 項明細"}
+{"key":"ui.active_and_archived","pattern":"^([\\d,]+) active conversations? and ([\\d,]+) archived conversations?$","scope":"ui","zh-CN":"$1 个活跃对话和 $2 个已归档对话","zh-TW":"$1 個使用中的對話和 $2 個已封存的對話","zh-HK":"$1 個使用中的對話和 $2 個已封存的對話"}
+{"key":"ui.active_conversations","pattern":"^([\\d,]+) active conversations?$","scope":"ui","zh-CN":"$1 个活跃对话","zh-TW":"$1 個使用中的對話","zh-HK":"$1 個使用中的對話"}
+{"key":"ui.archived_conversations","pattern":"^([\\d,]+) archived conversations?$","scope":"ui","zh-CN":"$1 个已归档对话","zh-TW":"$1 個已封存的對話","zh-HK":"$1 個已封存的對話"}
+{"key":"ui.feedback_identity","pattern":"^Send feedback as (.{1,218})$","scope":"ui","zh-CN":"以 $1 的身份发送反馈","zh-TW":"以 $1 的身分傳送意見回饋","zh-HK":"以 $1 的身份提交意見"}
+{"key":"ui.model_group","pattern":"^Models within this group:\\s*(.{1,210})$","scope":"ui","zh-CN":"本组模型：$1","zh-TW":"此群組的模型：$1","zh-HK":"此群組的模型：$1"}
+{"key":"ui.skills_more","pattern":"^See ([\\d,]+) more skills and rules$","scope":"ui","zh-CN":"再显示 $1 项技能与规则","zh-TW":"再顯示 $1 個技能與規則","zh-HK":"再顯示 $1 個技能與規則"}
+{"key":"ui.rules_tokens","pattern":"^Rules: ([\\d,.]+[kKmMbB]?) tokens?$","scope":"ui","zh-CN":"规则占用 $1 Token","zh-TW":"規則占用 $1 Token","zh-HK":"規則占用 $1 Token"}
+{"key":"ui.skills_tokens","pattern":"^Skills: ([\\d,.]+[kKmMbB]?) tokens?$","scope":"ui","zh-CN":"技能占用 $1 Token","zh-TW":"技能占用 $1 Token","zh-HK":"技能占用 $1 Token"}
+{"key":"ui.ssh_hide_host","pattern":"^Hide (.{1,180}) from this list$","scope":"ui","zh-CN":"从此列表隐藏 $1","zh-TW":"從這份清單隱藏 $1","zh-HK":"從這份清單隱藏 $1"}
+{"key":"ui.older_messages","pattern":"^Load older messages, showing ([\\d,]+) of ([\\d,]+)$","scope":"ui","zh-CN":"加载更早的消息，已显示 $1 条，共 $2 条","zh-TW":"載入較早的訊息，已顯示 $1 則，共 $2 則","zh-HK":"載入較早的訊息，已顯示 $1 則，共 $2 則"}
+{"key":"ui.combo_tool_summary","pattern":"^Explored files?, ran commands?, edited files?$","scope":"ui","zh-CN":"已查看文件、执行命令并编辑文件","zh-TW":"已檢視檔案、執行命令並編輯檔案","zh-HK":"已查看檔案、執行命令並編輯檔案"}
+{"key":"ui.combo_tool_commands","pattern":"^Explored files?, ran commands?$","scope":"ui","zh-CN":"已查看文件并执行命令","zh-TW":"已檢視檔案並執行命令","zh-HK":"已查看檔案並執行命令"}
+{"key":"ui.combo_files","pattern":"^Explored files?, edited files?$","scope":"ui","zh-CN":"已查看并编辑文件","zh-TW":"已檢視並編輯檔案","zh-HK":"已查看並編輯檔案"}
+{"key":"ui.combo_cmd_edits","pattern":"^Ran commands?, edited files?$","scope":"ui","zh-CN":"已执行命令并编辑文件","zh-TW":"已執行命令並編輯檔案","zh-HK":"已執行命令並編輯檔案"}
+{"key":"ui.quota_weekly","pattern":"^You have used some of your weekly limit, it will fully refresh in (.{1,90})\\.$","scope":"ui","zh-CN":"已使用部分每周额度，$1后将全部重置。","zh-TW":"已使用部分每週額度，將於 $1後全部重設。","zh-HK":"已使用部分每週額度，將於 $1後全部重設。"}
+{"key":"ui.quota_window","pattern":"^You have used some of your (\\d+)-hour limit, it will fully refresh in (.{1,90})\\.$","scope":"ui","zh-CN":"已使用部分 $1 小时额度，$2后将全部重置。","zh-TW":"已使用部分 $1 小時額度，將於 $2後全部重設。","zh-HK":"已使用部分 $1 小時額度，將於 $2後全部重設。"}
+{"key":"ui.orchestrator_alias","pattern":"^Orchestrator \\(([^()]{1,46})\\)$","scope":"ui","zh-CN":"编排器（$1）","zh-TW":"協調器（$1）","zh-HK":"協調器（$1）"}
+{"key":"ui.fastpick_expand","pattern":"^Show ([\\d,]+) more\\.\\.\\.$","scope":"ui","zh-CN":"再显示 $1 项","zh-TW":"再顯示 $1 項","zh-HK":"再顯示 $1 項"}

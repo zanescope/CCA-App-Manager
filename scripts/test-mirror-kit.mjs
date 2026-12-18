@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +14,45 @@ import { parseElectronUpdaterYaml, runProbeCycle } from "../mirror-kit/scripts/p
 import { uploadFileToS3 } from "../mirror-kit/scripts/sync-s3.mjs";
 import { handleRequest, parseSingleByteRange, validateObjectKey } from "../mirror-kit/worker/download-router.mjs";
 import { dispatchAllTargets } from "../mirror-kit/worker/github-dispatcher.mjs";
+
+test("both catalog generators support ARM64 slots and validate explicit sources", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cca-catalog-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = "installer.bin";
+  const bytes = Buffer.alloc(256 * 1024 + 17, 42);
+  fs.writeFileSync(path.join(tmp, file), bytes);
+  const sources = [
+    { url: "https://example.org/one", priority: 1 },
+    { url: "https://example.org/two" },
+  ];
+  const apps = ["windows-arm64", "linux-arm64"].map(platform => ({
+    id: "codex-cli", kind: "cli", version: "1.2.3", installerKind: "cli-binary",
+    platform, localFile: file, sources,
+  }));
+  const config = path.join(tmp, "config.json");
+  const output = path.join(tmp, "catalog.json");
+  fs.writeFileSync(config, JSON.stringify({ apps }));
+  const script = fileURLToPath(new URL("./generate-catalog-manifest.mjs", import.meta.url));
+  const summary = JSON.parse(execFileSync(process.execPath, [script, config, output], { cwd: tmp }));
+  const raw = fs.readFileSync(output);
+  assert.equal(summary.manifestSha256, sha256(raw));
+  const entries = JSON.parse(raw).apps;
+  assert.equal(entries.length, 2);
+  for (const app of entries) {
+    assert.equal(app.sha256, sha256(bytes));
+    assert.equal(app.sizeBytes, bytes.length);
+    assert.deepEqual(app.sources.map(s => s.kind), ["official", "official"]);
+  }
+  const mirror = buildCatalogArtifacts({ entries: entries.map(entry => ({ ...entry, sources })) });
+  for (const app of mirror.manifest.apps) {
+    assert.deepEqual(app.sources.map(s => s.priority), [1, 2]);
+    assert.deepEqual(app.sources.map(s => s.kind), ["mirror", "mirror"]);
+  }
+  for (const invalid of [{ priority: -1 }, { priority: 2 ** 32 }, { url: "https://user:pass@example.org/" }]) {
+    const entry = { ...entries[0], sources: [{ ...sources[0], ...invalid }] };
+    assert.throws(() => buildCatalogArtifacts({ entries: [entry] }), /priority|valid HTTPS/);
+  }
+});
 
 function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -343,9 +384,11 @@ test("End-to-end probe -> dedupe -> catalog build -> S3 upload with SHA-256 skip
     }
     if (method === "PUT") {
       assert.match(init.headers?.authorization || "", /^AWS4-HMAC-SHA256 /);
+      assert.equal(init.duplex, "half");
+      assert.equal(typeof init.body?.pipe, "function");
       putCount += 1;
       s3Store.set(key, {
-        body: Buffer.from(init.body),
+        body: Buffer.from(await new Response(init.body).arrayBuffer()),
         sha256: String(init.headers?.["x-amz-meta-sha256"] || ""),
       });
       return new Response(null, { status: 200 });

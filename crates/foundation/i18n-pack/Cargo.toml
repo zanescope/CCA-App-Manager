@@ -5,7 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "Unified localization pack schema, offline baseline dictionaries, SHA-256 manifest verifier, and automated quality linter for CCA-App-Manager."
 
+[features]
+# Opt in to shared Traditional Chinese resources for regional tests. Debug includes them.
+traditional = []
+
 [dependencies]
+compact_str = "0.10"
+hashlink = "0.11"
+smallvec = "1"
 ts-rs.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
@@ -14,6 +21,13 @@ oxc_span.workspace = true
 oxc_syntax.workspace = true
 sha2.workspace = true
 regex.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+sha2.workspace = true

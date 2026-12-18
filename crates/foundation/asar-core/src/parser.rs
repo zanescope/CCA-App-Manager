@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tx_engine::hash::Sha256Hasher;
 
 /// Electron ASAR integrity block size (4 MiB).
 pub const ASAR_BLOCK_SIZE: usize = 4 * 1024 * 1024;
@@ -99,13 +100,13 @@ pub fn compute_file_integrity(bytes: &[u8]) -> AsarFileIntegrity {
         let hash = sha256_hex(bytes);
         (hash.clone(), vec![hash])
     } else {
-        let mut whole = Sha256::new();
+        let mut whole = Sha256Hasher::default();
         let mut blocks = Vec::with_capacity(bytes.len().div_ceil(ASAR_BLOCK_SIZE));
         for chunk in bytes.chunks(ASAR_BLOCK_SIZE) {
             whole.update(chunk);
             blocks.push(sha256_hex(chunk));
         }
-        (format!("{:x}", whole.finalize()), blocks)
+        (whole.finish(), blocks)
     };
     AsarFileIntegrity {
         algorithm: "SHA256".into(),
@@ -375,8 +376,8 @@ pub(crate) fn copy_hashed(
             "zero integrity block size".into(),
         ));
     }
-    let mut whole = Sha256::new();
-    let mut part = Sha256::new();
+    let mut whole = Sha256Hasher::default();
+    let mut part = Sha256Hasher::default();
     let mut used = 0usize;
     let mut length = 0u64;
     let mut buf = [0; 64 * 1024];
@@ -398,15 +399,15 @@ pub(crate) fn copy_hashed(
             used += n;
             chunk = &chunk[n..];
             if used == block_size {
-                block(format!("{:x}", part.finalize_reset()))?;
+                block(std::mem::take(&mut part).finish())?;
                 used = 0;
             }
         }
     }
     if used != 0 || length == 0 {
-        block(format!("{:x}", part.finalize()))?;
+        block(part.finish())?;
     }
-    Ok((length, format!("{:x}", whole.finalize())))
+    Ok((length, whole.finish()))
 }
 
 pub(crate) fn copy_verified(
@@ -414,42 +415,55 @@ pub(crate) fn copy_verified(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let bad = || {
+    if let Some(expected) = &entry.integrity {
+        verify_digests(entry, expected, |block| {
+            copy_hashed(reader, writer, expected.block_size, |hash| block(&hash))
+        })
+    } else if io::copy(reader, writer)? == entry.size as u64 {
+        Ok(())
+    } else {
+        Err(entry.invalid_integrity())
+    }
+}
+
+impl AsarEntryMeta {
+    fn invalid_integrity(&self) -> AsarError {
         AsarError::InvalidArchive(format!(
             "invalid size or integrity for {}",
-            entry.relative_path
+            self.relative_path
         ))
-    };
-    let length = if let Some(expected) = &entry.integrity {
-        if expected.algorithm != "SHA256" || expected.block_size == 0 {
-            return Err(bad());
+    }
+}
+
+/// Streaming copies and direct reads must validate the same whole-file and
+/// ordered block digests, including Electron's legacy trailing empty block.
+fn verify_digests(
+    entry: &AsarEntryMeta,
+    expected: &AsarFileIntegrity,
+    compute: impl FnOnce(&mut dyn FnMut(&str) -> Result<()>) -> Result<(u64, String)>,
+) -> Result<()> {
+    if expected.algorithm != "SHA256" || expected.block_size == 0 {
+        return Err(entry.invalid_integrity());
+    }
+    let mut blocks = expected.blocks.iter();
+    let (len, hash) = compute(&mut |hash| {
+        if !blocks.next().is_some_and(|b| b.eq_ignore_ascii_case(hash)) {
+            return Err(entry.invalid_integrity());
         }
-        let mut blocks = expected.blocks.iter();
-        let (len, hash) = copy_hashed(reader, writer, expected.block_size, |hash| {
-            if !blocks.next().is_some_and(|b| b.eq_ignore_ascii_case(&hash)) {
-                return Err(bad());
-            }
-            Ok(())
-        })?;
-        if !expected.hash.eq_ignore_ascii_case(&hash) {
-            return Err(bad());
+        Ok(())
+    })?;
+    if len != entry.size as u64 || !expected.hash.eq_ignore_ascii_case(&hash) {
+        return Err(entry.invalid_integrity());
+    }
+    // @electron/asar 3.x emitted an empty trailing digest at exact block boundaries.
+    if let Some(extra) = blocks.next() {
+        if len == 0
+            || len % expected.block_size as u64 != 0
+            || !extra.eq_ignore_ascii_case(&sha256_hex(&[]))
+            || blocks.next().is_some()
+        {
+            return Err(entry.invalid_integrity());
         }
-        // @electron/asar 3.x emitted an empty trailing digest at exact block boundaries.
-        if let Some(extra) = blocks.next() {
-            if len == 0
-                || len % expected.block_size as u64 != 0
-                || !extra.eq_ignore_ascii_case(&sha256_hex(&[]))
-                || blocks.next().is_some()
-            {
-                return Err(bad());
-            }
-        }
-        len
-    } else {
-        io::copy(reader, writer)?
-    };
-    if length != entry.size as u64 {
-        return Err(bad());
     }
     Ok(())
 }
@@ -503,9 +517,9 @@ pub fn compute_unpacked_tree_digest(asar_path: &Path) -> Result<Option<String>> 
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                let mut hash = Sha256::new();
-                let len = io::copy(&mut File::open(path)?, &mut hash)?;
-                out.insert(rel, (len, format!("{:x}", hash.finalize())));
+                let mut file = File::open(path)?;
+                let hash = tx_engine::hash::reader_sha256_hex(&mut file)?;
+                out.insert(rel, (file.stream_position()?, hash));
             }
         }
         Ok(())
@@ -514,22 +528,16 @@ pub fn compute_unpacked_tree_digest(asar_path: &Path) -> Result<Option<String>> 
     let mut files = BTreeMap::new();
     let physical = fs::canonicalize(&sidecar)?;
     walk(&physical, &physical, &mut files)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::default();
     for (rel, (len, hash)) in files {
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
-        hasher.update(len.to_le_bytes());
+        hasher.update(&len.to_le_bytes());
         hasher.update(b"\0");
         hasher.update(hash.as_bytes());
         hasher.update(b"\n");
     }
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Ok(Some(out))
+    Ok(Some(hasher.finish()))
 }
 
 const APPX_BLOCKMAP_CHUNK_SIZE: usize = 64 * 1024;
@@ -716,9 +724,7 @@ impl ParsedAsar {
                     .lock()
                     .map_err(|_| io::Error::other("archive handle poisoned"))?;
                 file.rewind()?;
-                let mut hash = Sha256::new();
-                io::copy(&mut *file, &mut hash)?;
-                Ok(format!("{:x}", hash.finalize()))
+                Ok(tx_engine::hash::reader_sha256_hex(&mut *file)?)
             }
         }
     }
@@ -818,24 +824,55 @@ impl ParsedAsar {
     }
 
     pub fn read_entry_bytes(&self, relative_path: &str) -> Result<Vec<u8>> {
-        let normalized = relative_path.replace('\\', "/");
-        let i = self
-            .index
-            .get(&normalized)
-            .ok_or(AsarError::EntryNotFound(normalized))?;
-        let entry = &self.entries[*i];
+        let normalized = relative_path
+            .contains('\\')
+            .then(|| relative_path.replace('\\', "/"));
+        let path = normalized.as_deref().unwrap_or(relative_path);
+        let entry = self
+            .entry(path)
+            .ok_or_else(|| AsarError::EntryNotFound(path.to_owned()))?;
         let offset = entry.offset.ok_or_else(|| {
             AsarError::InvalidArchive(format!("entry {} is not embedded", entry.relative_path))
         })?;
-        if let ArchiveSource::Bytes(bytes) = &self.source {
+        let start = self.payload_start + offset;
+        let holder = match &self.source {
             // Immutable input was verified by parse_asar_bytes.
-            let start = self.payload_start + offset;
-            return Ok(bytes[start..start + entry.size].to_vec());
-        }
+            ArchiveSource::Bytes(bytes) => return Ok(bytes[start..start + entry.size].to_vec()),
+            ArchiveSource::File(holder) => holder,
+        };
         let mut out = Vec::new();
         out.try_reserve_exact(entry.size)
             .map_err(|err| AsarError::InvalidArchive(err.to_string()))?;
-        self.copy_entry(entry, &mut out)?;
+        // Most JS entries fit in one block. Read into the final allocation,
+        // release the file lock, then check both digests from a single hash.
+        // Keep larger and multi-block entries on the bounded streaming path.
+        if entry.size > ASAR_BLOCK_SIZE
+            || entry
+                .integrity
+                .as_ref()
+                .is_some_and(|i| entry.size > i.block_size)
+        {
+            self.copy_entry(entry, &mut out)?;
+            return Ok(out);
+        }
+        out.resize(entry.size, 0);
+        {
+            let mut file = holder
+                .lock()
+                .map_err(|_| io::Error::other("archive handle poisoned"))?;
+            file.seek(SeekFrom::Start(start as u64))?;
+            file.read_exact(&mut out).map_err(|e| match e.kind() {
+                io::ErrorKind::UnexpectedEof => entry.invalid_integrity(),
+                _ => e.into(),
+            })?;
+        }
+        if let Some(expected) = &entry.integrity {
+            verify_digests(entry, expected, |block| {
+                let hash = sha256_hex(&out);
+                block(&hash)?;
+                Ok((out.len() as u64, hash))
+            })?;
+        }
         Ok(out)
     }
 
@@ -914,8 +951,8 @@ impl ParsedAsar {
         trusted_blockmap: Option<(&Path, &str)>,
         verify_pe_authenticode: Option<&dyn Fn(&Path) -> bool>,
     ) -> Result<usize> {
-        let entries = self.list_entries()?;
-        let unpacked_files: Vec<&AsarEntryMeta> = entries
+        let unpacked_files: Vec<&AsarEntryMeta> = self
+            .entries()
             .iter()
             .filter(|e| e.unpacked && !e.is_symlink)
             .collect();

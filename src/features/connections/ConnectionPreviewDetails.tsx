@@ -8,16 +8,19 @@ export function ConnectionPreviewDetails({
   preview,
   privacyMode,
   hideExitTip = false,
+  useOriginalConfigLabel = false,
 }: {
   clientName: string;
   preview: SwitchPreview;
   privacyMode: boolean;
   hideExitTip?: boolean;
+  useOriginalConfigLabel?: boolean;
 }) {
+  const names = useOriginalConfigLabel ? { Official: "原有配置", Provider: "网关配置" } : slotNames;
   return (
     <>
       <div>
-        {clientName} · {slotNames[preview.from]} → {slotNames[preview.to]}
+        {clientName} · {names[preview.from]} → {names[preview.to]}
       </div>
       {preview.providerHost && <div>目标主机　{privacyMode ? "已隐藏" : preview.providerHost}</div>}
       {preview.files.length > 0 ? (
@@ -49,7 +52,13 @@ export function ConnectionPreviewDetails({
       ) : (
         <p className="inline-tip m-0">配置文件无需改动。</p>
       )}
-      {preview.synchronizeHistory && <div>将同步本机 Codex 会话与归档历史。</div>}
+      {preview.synchronizeHistory && (
+        <div>
+          {preview.to === "Official"
+            ? `将同步本机 Codex 会话与归档历史到${names.Official}，包括使用网关期间新建的会话。`
+            : `将同步本机 Codex 会话与归档历史至网关线路，之后可全部迁回${names.Official}。`}
+        </div>
+      )}
       {!hideExitTip && <p className="inline-tip m-0">请先退出目标客户端后再确认。</p>}
     </>
   );

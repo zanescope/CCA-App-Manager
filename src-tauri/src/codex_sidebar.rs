@@ -14,10 +14,10 @@ use workbench::{
 use crate::{
     connections::ConnectionIpcState,
     flavor::{
-        CodexBalanceCurrency, CodexBalanceResponseFormat, CodexNewApiBalanceScope, PortalAction,
-        PortalHostPlacement, PortalPresentation,
+        CodexBalanceCurrency, CodexBalanceResponseFormat, CodexNewApiBalanceScope,
+        PortalPresentation,
     },
-    portal::{account_website, PortalClient},
+    portal::{account_website, plugin_web_actions, PortalClient},
 };
 
 pub(crate) fn installation_assets() -> Option<AccountSidebarAssets<'static>> {
@@ -84,6 +84,7 @@ pub(crate) fn installation_policy(
             CodexBalanceResponseFormat::ReportedBalance => {
                 AccountSidebarBalanceFormat::ReportedBalance
             }
+            CodexBalanceResponseFormat::CnyUsage => AccountSidebarBalanceFormat::CnyUsage,
             CodexBalanceResponseFormat::UsdKeyBudget => AccountSidebarBalanceFormat::UsdKeyBudget,
             CodexBalanceResponseFormat::UsdKeyLimit => AccountSidebarBalanceFormat::UsdKeyLimit,
             CodexBalanceResponseFormat::Sub2ApiUsage => AccountSidebarBalanceFormat::Sub2ApiUsage,
@@ -123,15 +124,7 @@ pub(crate) fn installation_policy(
     } else {
         AccountSidebarPolicy::validation_only(&validation.url, validation.cooldown_secs)?
     };
-    let web_actions = portal
-        .actions
-        .iter()
-        .filter_map(|action| match action {
-            PortalAction::OpenUrl { id, label, url } => {
-                Some((id.as_str(), label.as_str(), url.as_str()))
-            }
-            PortalAction::ManagerDeepLink { .. } => None,
-        })
+    let web_actions = plugin_web_actions(flavor, PortalClient::Codex)
         .chain(
             policy
                 .homepage
@@ -143,15 +136,18 @@ pub(crate) fn installation_policy(
         account_website(flavor, PortalClient::Codex, url)
             .map_err(|_| WorkbenchError::precondition("此发行版未授权 Codex 网页入口。"))?;
     }
-    let sidebar = sidebar.with_web_actions(web_actions)?;
-    let sidebar = if portal
-        .requested_host_placements
-        .contains(&PortalHostPlacement::CodexNativeMenu)
-    {
-        sidebar.with_windows_menu()
-    } else {
-        sidebar
-    };
+    let sidebar = sidebar
+        .with_web_actions(web_actions)?
+        .with_balance_helper(crate::commands::pinned_balance_helper(connections)?);
+    let badge_icon = portal
+        .badge_icon_data_url
+        .as_deref()
+        .or(flavor.branding.logo_data_url.as_deref());
+    let sidebar = sidebar.with_branding(
+        &portal.display_name,
+        badge_icon,
+        flavor.branding.theme_accent.as_deref(),
+    )?;
     Ok(Some(if assets.route_switch.is_some() {
         sidebar.with_route_switch(
             &flavor.flavor_id,

@@ -10,8 +10,13 @@ import {
   clearDeepCleanPreview,
   createInitialDeepCleanState,
   defaultDeepCleanSelection,
+  defaultSelectedL1Targets,
+  deepCleanReportTitle,
+  discoverClientBodies,
+  selectionForPreset,
+  activeDeepCleanPreset,
+  portableBodyGroupId,
   switchDeepCleanApp,
-  switchDeepCleanMode,
   updateDeepCleanSelection,
 } from "../../src/features/lifecycle/deepCleanState.ts";
 import { DeepCleanSection } from "../../src/features/lifecycle/DeepCleanSection";
@@ -99,7 +104,6 @@ function makeLifecycle(state, extra = {}) {
     canConfirmDeepClean: canExecuteDeepClean(state, false),
     lastDeepCleanReport: null,
     handleSelectDeepCleanApp: () => {},
-    handleSelectDeepCleanMode: () => {},
     handleUpdateDeepCleanSelection: () => {},
     handleCloseDeepCleanPreview: () => {},
     handlePreviewDeepClean: async () => {},
@@ -108,6 +112,46 @@ function makeLifecycle(state, extra = {}) {
   };
 }
 
+test("macOS excludes Keychain, Windows rules and shared data from the Trash preset", () => {
+  for (const name of ["uninstall", "relogin", "full-traces", "slim"]) {
+    const preset = selectionForPreset(name, [], true);
+    assert.equal(activeDeepCleanPreset(preset, true), name);
+    assert.equal(preset.includeL3Credentials, false);
+    assert.equal(preset.includeL3RegistryAndShortcuts, false);
+    assert.equal(preset.includeL2ToolState, false);
+    if (name === "uninstall") {
+      assert.deepEqual(preset.selectedL1Targets, []);
+      assert.equal(preset.includeL3CachesAndVm, false);
+      assert.equal(preset.includeL3SessionAndTraces, false);
+    }
+  }
+});
+
+test("macOS Claude Trash selection uses each validated preview identity and hides paths in privacy mode", () => {
+  const scan = { os: "macos", claude: { detected: true, installKind: "macos-app", installRoot: "/Applications/Claude.app", appVersion: "1.2.3" } };
+  const selection = { ...selectionForPreset("uninstall", [], true), selectedL1Targets: ["macos:user"] };
+  const plan = makePlan("claude", {
+    effectiveSelection: selection, removeItemCount: 1, totalRemoveBytes: 0, advisories: [], protectedItems: [],
+    items: ["system", "user"].map((id, i) => ({
+      id, category: "l1-app-body", kind: "directory", target: i ? "/Users/private-user/Applications/Claude.app" : scan.claude.installRoot,
+      label: i ? "个人应用程序 · Claude.app" : "系统应用程序 · Claude.app", detail: "仅移到废纸篓",
+      bytes: 30, willRemove: !!i, bodyGroup: "macos:" + id,
+    })),
+  });
+  const bodies = discoverClientBodies("claude", scan, [], false, plan);
+  assert.deepEqual(bodies.map((b) => [b.groupId, b.isActive]), [["macos:system", true], ["macos:user", false]]);
+  assert.deepEqual(discoverClientBodies("claude", scan), []);
+  const state = { ...createInitialDeepCleanState("claude"), selection, plan };
+  assert.equal(canExecuteDeepClean(state, false), true);
+  const html = renderToStaticMarkup(<DeepCleanSection privacyMode lifecycle={makeLifecycle(state, { scan })} />);
+  assert.match(html, /系统应用程序 · Claude.app/);
+  assert.match(html, /个人应用程序 · Claude.app/);
+  assert.match(html, /确认移到废纸篓/);
+  assert.match(html, /不读取或删除钥匙串/);
+  assert.doesNotMatch(html, /private-user|微软商店|注册表|系统凭据|登录态与凭据/);
+  assert.equal(canExecuteDeepClean({ ...state, plan: { ...plan, blockingReasons: ["重新扫描"] } }, false), false);
+});
+
 test("deepCleanState enforces mode presets, stale-reply discarding, process block, and L4 confirmation", () => {
   let state = createInitialDeepCleanState("claude", "clean-traces-only");
   assert.equal(state.selection.includeL1AppBody, false);
@@ -115,7 +159,7 @@ test("deepCleanState enforces mode presets, stale-reply discarding, process bloc
   assert.equal(canExecuteDeepClean(state, false), false);
 
   // Switch to uninstall-and-clean enables L1 by default
-  state = switchDeepCleanMode(state, "uninstall-and-clean");
+  state = updateDeepCleanSelection(state, selectionForPreset("uninstall", []));
   assert.equal(state.selection.includeL1AppBody, true);
   assert.equal(state.plan, null);
 
@@ -213,7 +257,8 @@ test("DeepCleanSection renders dual modes, protected summary, json scrub badge, 
   assert.equal(html.includes("恢复备份目录"), true);
   assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>确认清理<\/button>/);
 
-  // Per-client integrated portable uninstall: visible ONLY on matching client (Codex), hidden on Claude!
+  // Unified per-body picker replaces the duplicate bottom portable uninstall block:
+  // normal clean mode hides bottom block, while uninstall mode lists detected bodies per client with selective checkboxes!
   const managedCodex = [
     {
       installId: "codex-portable-1",
@@ -236,21 +281,34 @@ test("DeepCleanSection renders dual modes, protected summary, json scrub badge, 
       lifecycle: makeLifecycle(initial, { managedInstalls: managedCodex }),
     }),
   );
-  assert.equal(claudeWithCodexPortable.includes("便携版卸载"), false);
+  assert.equal(claudeWithCodexPortable.includes("便携副本卸载"), false);
   assert.equal(claudeWithCodexPortable.includes("26.1209.41427"), false);
 
-  const codexState = createInitialDeepCleanState("codex", "clean-traces-only");
+  const codexUninstall = createInitialDeepCleanState("codex", "uninstall-and-clean");
   const codexWithPortable = renderToStaticMarkup(
     React.createElement(DeepCleanSection, {
       privacyMode: false,
-      lifecycle: makeLifecycle(codexState, { managedInstalls: managedCodex }),
+      lifecycle: makeLifecycle(codexUninstall, {
+        managedInstalls: managedCodex,
+        scan: {
+          os: "windows",
+          arch: "x86_64",
+          codex: { detected: true, installKind: "portable", installRoot: "C:\\Users\\demo\\AppData\\Local\\CCA-App-Manager\\Apps\\codex", appVersion: "26.1209.41427" },
+          codexMsixInstallRoot: "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0",
+          codexMsixPackageVersion: "26.1209.5187.0",
+          claude: { detected: false, installKind: "not-found" },
+          antigravity: { detected: false, installKind: "not-found" },
+        },
+      }),
     }),
   );
-  assert.equal(codexWithPortable.includes("Codex 便携版卸载"), true);
+  assert.equal(codexWithPortable.includes("选择要卸载的本体"), true);
+  assert.equal(codexWithPortable.includes("微软商店版"), true);
+  assert.equal(codexWithPortable.includes("便携副本"), true);
   assert.equal(codexWithPortable.includes("26.1209.41427"), true);
-  // Verbatim \\?\ prefix stripped for clean display path
+  // Verbatim \\?\ prefix stripped from chip title attribute
   assert.equal(codexWithPortable.includes("\\\\?\\"), false);
-  assert.equal(codexWithPortable.includes("C:\\Users\\demo\\AppData\\Local\\CCA-App-Manager\\Apps\\codex"), true);
+  assert.equal(codexWithPortable.includes("便携副本卸载"), false);
 
   // Privacy mode must mask concrete user paths & backupDir!
   const maskedHtml = renderToStaticMarkup(
@@ -273,4 +331,210 @@ test("DeepCleanSection renders dual modes, protected summary, json scrub badge, 
   );
   assert.equal(maskedHtml.includes("secretuser"), false);
   assert.equal(maskedHtml.includes("C:\\Users\\demo"), false);
+});
+
+test("discoverClientBodies and defaultSelectedL1Targets pick active body for toggle and all desktop bodies excluding CLI for full uninstall", () => {
+  const scan = {
+    os: "windows",
+    arch: "x86_64",
+    claude: {
+      detected: true,
+      installKind: "official-installer",
+      installRoot: "C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-19.9903.1",
+      appVersion: "19.9903.1",
+      cliDetected: true,
+    },
+    claudeInstallOptions: [
+      {
+        track: "official",
+        installKind: "official-installer",
+        label: "官网安装版",
+        installRoot: "C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-19.9903.1",
+        appVersion: "19.9903.1",
+        active: true,
+      },
+      {
+        track: "store",
+        installKind: "portable",
+        label: "微软商店版",
+        installRoot: "C:\\Users\\demo\\.claude\\portable-app",
+        appVersion: "19.9903.1",
+        active: false,
+      },
+    ],
+    claudeMsixInstallRoot: "C:\\Program Files\\WindowsApps\\Claude_19.9903.1.0_x64__pzs8sxrjxfjjc",
+    claudeMsixPackageVersion: "19.9903.1",
+    codex: { detected: false, installKind: "not-found" },
+    antigravity: { detected: false, installKind: "not-found" },
+  };
+  const managed = [
+    {
+      installId: "claude-portable-1",
+      appId: "claude",
+      installMethod: "portable-zip",
+      version: "19.9903.1",
+      installRoot: "\\\\?\\C:\\Users\\demo\\.claude\\portable-app",
+    },
+  ];
+  const bodies = discoverClientBodies("claude", scan, managed);
+  assert.deepEqual(
+    bodies.map((b) => b.groupId),
+    ["official", "store-msix", portableBodyGroupId("C:\\Users\\demo\\.claude\\portable-app"), "cli"],
+  );
+  // Toggle 卸载应用本体 defaults ONLY to currently active version (official)
+  assert.deepEqual(defaultSelectedL1Targets(bodies, "active-only"), ["official"]);
+  // 彻底卸载 preset selects all desktop bodies while keeping Claude Code CLI unchecked by default
+  assert.deepEqual(defaultSelectedL1Targets(bodies, "all-desktop"), [
+    "official",
+    portableBodyGroupId("C:\\Users\\demo\\.claude\\portable-app"),
+    "store-msix",
+  ]);
+});
+
+test("all clients select the scanned portable copy even when it is not the first managed copy", () => {
+  for (const appId of ["antigravity", "codex", "claude"]) {
+    const managed = ["old-copy", "active-copy", "ACTIVE-COPY/"].map((dir) => ({
+      appId, installMethod: "portable-zip", installRoot: "C:/Apps/" + dir, version: "1.0",
+    }));
+    const info = {
+      detected: true, installKind: "portable", installRoot: "C:/Apps/active-copy", appVersion: "2.0",
+    };
+    const scan = { [appId]: info };
+    const bodies = discoverClientBodies(appId, scan, managed);
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[1].version, "2.0");
+    assert.deepEqual(defaultSelectedL1Targets(bodies, "active-only"), ["portable:c:/apps/active-copy"]);
+    assert.deepEqual(defaultSelectedL1Targets(discoverClientBodies(appId, null, managed), "active-only"), []);
+    assert.deepEqual(defaultSelectedL1Targets(discoverClientBodies(appId, scan), "active-only"),
+      ["portable:c:/apps/active-copy"]);
+
+    const state = createInitialDeepCleanState(appId, "uninstall-and-clean");
+    const html = renderToStaticMarkup(
+      <DeepCleanSection privacyMode={true} lifecycle={makeLifecycle(state, { scan, managedInstalls: managed })} />,
+    );
+    assert.doesNotMatch(html, /old-copy|active-copy/i);
+    assert.match(html, /便携副本 2/);
+  }
+});
+
+test("presets round-trip through the tier selector and never retain L4 consent", () => {
+  const bodies = [{ groupId: "official", isActive: true }, { groupId: "cli", isCli: true }];
+  for (const preset of ["slim", "relogin", "full-traces", "uninstall"]) {
+    const selection = selectionForPreset(preset, bodies);
+    assert.equal(activeDeepCleanPreset(selection), preset);
+    assert.equal(selection.includeL4UserData, false);
+    assert.equal(selection.confirmL4DataLoss, false);
+    assert.deepEqual(selection.selectedL1Targets, preset === "uninstall" ? ["official"] : undefined);
+    assert.equal(activeDeepCleanPreset({ ...selection, includeL4UserData: true }), undefined);
+  }
+});
+
+test("uninstall presets never silently select an undiscovered desktop or a CLI", () => {
+  assert.equal(portableBodyGroupId("C:/Users/Éric/APP"), "portable:c:/users/Éric/app");
+  const cli = [{ groupId: "cli", isCli: true, isActive: false }];
+  for (const scope of ["active-only", "all-desktop"]) {
+    assert.deepEqual(defaultSelectedL1Targets([], scope), []);
+    assert.deepEqual(defaultSelectedL1Targets(cli, scope), []);
+  }
+  const initial = createInitialDeepCleanState("claude", "uninstall-and-clean");
+  const request = beginDeepCleanPreview(initial);
+  assert.deepEqual(request.effectiveSelection.selectedL1Targets, []);
+  const plan = makePlan("claude", { effectiveSelection: request.effectiveSelection });
+  const loaded = applyDeepCleanPreviewResult(request.state, request.requestSeq, plan);
+  assert.equal(canExecuteDeepClean(loaded, false), false);
+  assert.deepEqual(switchDeepCleanApp(loaded, "codex").selection, defaultDeepCleanSelection("clean-traces-only"));
+  const rows = [
+    { appId: "claude-cli", installMethod: "cli-binary", installRoot: "C:/cli" },
+    { appId: "claude", installMethod: "cli-binary", installRoot: "C:/bin" },
+    { appId: "unrelated-claude", installMethod: "portable-zip", installRoot: "C:/unrelated" },
+  ];
+  assert.deepEqual(discoverClientBodies("claude", null, rows), []);
+  const unexpected = applyDeepCleanPreviewResult(request.state, request.requestSeq, {
+    ...plan, items: [{ category: "l1-app-body", bodyGroup: "cli", willRemove: true }],
+  });
+  assert.equal(unexpected.plan, null);
+  assert.match(unexpected.previewError, /范围不符/);
+});
+
+test("partial failures and external uninstaller launches are not labeled successful", () => {
+  const report = { mode: "uninstall-and-clean", failedItems: [{}], launchedUninstallers: [] };
+  assert.match(deepCleanReportTitle(report), /1 项未完成/);
+  assert.match(deepCleanReportTitle({ ...report, failedItems: [], launchedUninstallers: ["target"] }),
+    /请核对卸载结果/);
+});
+
+test("changing scope, dismissing and re-scanning discard deep-clean L4 consent on all clients", () => {
+  for (const app of ["claude", "codex", "antigravity"]) {
+    const selection = { ...defaultDeepCleanSelection("clean-traces-only"), includeL4UserData: true };
+    const req = beginDeepCleanPreview(createInitialDeepCleanState(app), app, selection);
+    const loaded = applyDeepCleanPreviewResult(req.state, req.requestSeq,
+      makePlan(app, { effectiveSelection: selection }));
+    const confirmed = updateDeepCleanSelection(loaded, { confirmL4DataLoss: true });
+    assert.equal(canExecuteDeepClean(confirmed, false), true);
+    const next = beginDeepCleanPreview(confirmed);
+    assert.equal(next.effectiveSelection.confirmL4DataLoss, false);
+    assert.equal(updateDeepCleanSelection(confirmed, { includeL2ToolState: true }).selection.confirmL4DataLoss, false);
+    assert.equal(clearDeepCleanPreview(confirmed).selection.includeL4UserData, false);
+    assert.equal(clearDeepCleanPreview(confirmed).selection.confirmL4DataLoss, false);
+  }
+});
+
+test("a blocked preview remains editable, masks paths and cannot be confirmed even with L4 consent", () => {
+  const selection = {
+    ...defaultDeepCleanSelection("uninstall-and-clean"),
+    selectedL1Targets: ["store-msix"],
+    includeL4UserData: true,
+  };
+  const req = beginDeepCleanPreview(createInitialDeepCleanState("codex"), "codex", selection);
+  const plan = makePlan("codex", {
+    effectiveSelection: selection,
+    items: [{ id: "store", category: "l1-app-body", kind: "msix-package", target: "package",
+      label: "Codex", detail: "商店应用包", willRemove: true, bodyGroup: "store-msix", bytes: 0 }],
+    removeItemCount: 1,
+    blockingReasons: ["目录冲突 C:\\Users\\secretuser\\.codex"],
+  });
+  const loaded = applyDeepCleanPreviewResult(req.state, req.requestSeq, plan);
+  const confirmed = updateDeepCleanSelection(loaded, { confirmL4DataLoss: true });
+  assert.equal(canExecuteDeepClean(confirmed, false), false);
+  const html = renderToStaticMarkup(
+    <DeepCleanSection privacyMode={true} lifecycle={makeLifecycle(confirmed)} />,
+  );
+  assert.match(html, /目录冲突/);
+  assert.doesNotMatch(html, /secretuser/);
+  assert.match(html, /<button[^>]*disabled=""[^>]*>确认卸载并清理<\/button>/);
+  assert.match(html, /<input(?![^>]*disabled)[^>]*aria-label="勾选卸载 Codex"/);
+  const changed = updateDeepCleanSelection(confirmed, { includeL4UserData: false });
+  assert.equal(changed.plan, null);
+  const refreshed = beginDeepCleanPreview(changed);
+  const allowed = applyDeepCleanPreviewResult(refreshed.state, refreshed.requestSeq, {
+    ...plan, effectiveSelection: refreshed.effectiveSelection, l4ConfirmationRequired: false, blockingReasons: [],
+  });
+  assert.equal(canExecuteDeepClean(allowed, false), true);
+});
+
+test("interrupted managed uninstall remains reachable from a blocked cleanup preview", () => {
+  const req = beginDeepCleanPreview(createInitialDeepCleanState("claude"));
+  const plan = makePlan("claude", {
+    effectiveSelection: req.effectiveSelection,
+    interruptedInstallId: "claude-test",
+    blockingReasons: ["请先核对原计划"],
+  });
+  const loaded = applyDeepCleanPreviewResult(req.state, req.requestSeq, plan);
+  assert.equal(canExecuteDeepClean(loaded, false), false);
+  const html = renderToStaticMarkup(<DeepCleanSection embedded privacyMode lifecycle={makeLifecycle(loaded)} />);
+  assert.match(html, /查看中断的卸载计划/);
+  assert.doesNotMatch(html, /claude-test/);
+});
+
+test("a preview may not promote a cache-only scan to deleting L4 data", () => {
+  const req = beginDeepCleanPreview(createInitialDeepCleanState("claude"));
+  const expanded = makePlan("claude", {
+    effectiveSelection: { ...req.effectiveSelection, includeL4UserData: true },
+  });
+  for (const plan of [expanded, { ...expanded, effectiveSelection: req.effectiveSelection, l4ConfirmationRequired: false }]) {
+    const result = applyDeepCleanPreviewResult(req.state, req.requestSeq, plan);
+    assert.equal(result.plan, null);
+    assert.equal(result.selection.includeL4UserData, false);
+    assert.match(result.previewError, /范围不符/);
+  }
 });

@@ -61,10 +61,7 @@ impl<'a> Slot<'a> {
             return Err(corrupted());
         }
         for entry in directory.active.iter().chain(&directory.spare) {
-            if entry.bank > 1
-                || entry.hash.len() != 64
-                || !entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
-            {
+            if entry.bank > 1 || !tx_engine::is_sha256_hex(&entry.hash) {
                 return Err(corrupted());
             }
         }

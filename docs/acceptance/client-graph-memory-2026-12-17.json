@@ -1,0 +1,304 @@
+{
+  "date": "2026-12-17",
+  "platform": "windows-x64",
+  "profile": "release",
+  "threads": 2,
+  "locales": [
+    "zh-CN",
+    "zh-TW"
+  ],
+  "units": {
+    "elapsedMs": "wall clock ms",
+    "peakBytes": "peak process working set bytes"
+  },
+  "inputs": {
+    "Antigravity 2.40.0 app.asar": "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+    "Codex 26.1209.22210 app.asar": "69c846b9720db5bacfec65e7a2e85171ac2b972bfec9977c1fc5ccf693ec69f6",
+    "Claude 19.9903.1 app.asar": "85c7ed7770a4ccd6fe24ce6f4daffc78106717f267ad9fd986f5862fa4162201",
+    "Claude 19.9903.1 ion-dist.asar": "1677f0f5732ab8b874d5631f8e207e721f4c9b6ccc7e194fa963851dc42fb86a"
+  },
+  "before": [
+    {
+      "client": "codex",
+      "peakBytes": 74616832,
+      "elapsedMs": 3630
+    },
+    {
+      "client": "antigravity",
+      "peakBytes": 24969216,
+      "elapsedMs": 875
+    },
+    {
+      "client": "claude",
+      "peakBytes": 5474996224,
+      "elapsedMs": 128414
+    },
+    {
+      "client": "all",
+      "peakBytes": 5483462656,
+      "elapsedMs": 124974
+    }
+  ],
+  "after": [
+    {
+      "client": "codex",
+      "peakBytes": 74473472,
+      "elapsedMs": 3665
+    },
+    {
+      "client": "antigravity",
+      "peakBytes": 25018368,
+      "elapsedMs": 774
+    },
+    {
+      "client": "claude",
+      "peakBytes": 2511044608,
+      "elapsedMs": 98876
+    },
+    {
+      "client": "all",
+      "peakBytes": 2517463040,
+      "elapsedMs": 81298
+    }
+  ],
+  "verifiedPlansSha256": {
+    "antigravity zh-CN app": {
+      "replace/dist/cablev2.js": "a9900249681f6737dfc38e345405cecb7f03ffeb6b11bd429fa1821fc812b7be",
+      "replace/dist/computer/desktopTrayController.js": "94598dbf27804b3ed47474fe423eb3918c7fcc6344f1390a71f4d1f0845a409d",
+      "replace/dist/deviceChooser.js": "0e76a9a9d44351ae331d30248e454f5ada6ec15638d9f895477b3174727a187b",
+      "replace/dist/ipcHandlers.js": "6746b3cbb68e056ff9e4688cba34b184e8feb74c6b72d545a2d453fb295b1036",
+      "replace/dist/main.js": "9b2f0815d390e78998262b99527fd65bdf6f42cc3f37a83847688665f079ffb3",
+      "replace/dist/menu.js": "17bcf2ad5b8cef2fa72e4a1c2d1170f7eb5551053bf87f09057a53a1347dd208",
+      "replace/dist/preload.js": "bfca53cc7ea1c7bff3a550c638acdde660397eab4bf19ca1541fe59229eca2b3",
+      "replace/dist/remote/remoteManager.js": "9a307bab9dfa86b73051c96f057cb9c3acb13fc9263a8bf4729e3884c18970d7",
+      "replace/dist/updater.js": "ce6e66e5363483a24ed71ae29de7d14d9a610e6e5b0494ed18c075826e5fecc3",
+      "replace/dist/webauthn.js": "cc5eae25eca291aebaea00c2f9d99b83e26e252ff60b385e752a11d3187d9aa8",
+      "replace/dist/webviewPopupSecurity.js": "e38c083870857b7f77828da0d769e1b8a0d363521427355ac7c435c7c2e5e2dc"
+    },
+    "antigravity zh-TW app": {
+      "replace/dist/cablev2.js": "09b7524b8cd229132eafa70837009745c86d84d3164c7290fc93b9706eb6d652",
+      "replace/dist/computer/desktopTrayController.js": "cd7dcebd50dae7f99f186b1abf064d2279e9708d1a7d95e11d49dc41775fb638",
+      "replace/dist/deviceChooser.js": "60ad36a0545ee160ded71cb086c00d181c2c346047cf0b6c0322c5d4e3366354",
+      "replace/dist/ipcHandlers.js": "c7bf05a196feff171e3a57548513cab886699ee9476eb085e6a60250f9e04952",
+      "replace/dist/main.js": "4854ff9b12bcbec023055d9f85e3a5fff9602e234aace260a20869d232f47e7d",
+      "replace/dist/menu.js": "026e7d49baee35675ee077d6a083cc46566b707f8bf2634f37892a5b854b5239",
+      "replace/dist/preload.js": "7120b9ce64673a347aa2687e7b576e8748bccec27a185d87c0ec2c36b2aaa1f1",
+      "replace/dist/remote/remoteManager.js": "ef52f787689a535ba060cbc0f598c38983555c978919a1d2e23bd267fe6886ca",
+      "replace/dist/updater.js": "e7c077a45a1bff9e97e40062149ed120c66166470b170527e4cde71a9bdbc465",
+      "replace/dist/webauthn.js": "45748ac50cfe681f16b96b4c84eee7b7705a2499c46d08f1e9c800300facbc7d",
+      "replace/dist/webviewPopupSecurity.js": "dbb675d8838b919e24663b42058fd00056355e69e6455a225d664ae72e052d94"
+    },
+    "claude zh-CN app": {
+      "replace/resources/frame/types/slides/artifact-type/export.js": "1609b6671bcbe47bb24eb181a80ab2faffaf531a99d5f04ef845956c90f0ae41",
+      "replace/resources/i18n/en-US.json": "877d67f7c9b185ff322f2c1134b8ef41f2cc0938be2a0e482f3c172344c33438"
+    },
+    "claude zh-CN ion-dist": {
+      "insert/i18n/dynamic/zh-Hans.json": "44bdbae0da1e2da9b77ce3e46aeda872ef7a4fd500204e1299645e3d6843bd26",
+      "insert/i18n/zh-Hans.json": "8762418260ca9e48e430e60755261a508cb753e891a5b11e121f65a2271ff4e8",
+      "replace/assets/v1/c6fce776d-C88z02CD.js": "5c5e0975c8717993d30aac1a48b163044fa70fede2afd9d9c45567268b09f3b3",
+      "replace/assets/v1/shared-0-CCCzegjP.js": "8f9d4ed1cdff0dbd52ecf20fe203b7aa380d0b55402311e2e680dbcd68f524ec",
+      "replace/assets/v1/shared-1-BGr9x_so.js": "8f433dd979d70bb08c24d6259deea9443dd2d48dda19daf96cc09bd28621aa64",
+      "replace/i18n/dynamic/en-US.json": "44bdbae0da1e2da9b77ce3e46aeda872ef7a4fd500204e1299645e3d6843bd26",
+      "replace/i18n/en-US.json": "8762418260ca9e48e430e60755261a508cb753e891a5b11e121f65a2271ff4e8",
+      "replace/index.html": "f6aede754ddf9595ed244cb4bff4192a2a4eecf274c0c7bb39de0a38f3bdec59"
+    },
+    "claude zh-TW app": {
+      "replace/resources/frame/types/slides/artifact-type/export.js": "e967626473090cb28b496fdcca0a40b04adc3af68ace94ac39f8ba13f34f07bd",
+      "replace/resources/i18n/en-US.json": "7c6bc71893b85d68929610ffa93a1e80555840a555cea92a7071b5ef541d2615"
+    },
+    "claude zh-TW ion-dist": {
+      "insert/i18n/dynamic/zh-Hant.json": "7189732c332c0fc5433a00c139fcb070eafff2cf1b8c5b1526b44b934248a1eb",
+      "insert/i18n/zh-Hant.json": "75d8b261b77ab3a4cb1035c346261aae8e65a680e0bd2d3a684959291a00b383",
+      "replace/assets/v1/c6fce776d-C88z02CD.js": "86d956f00aa86c7d5640a395ce6ffc31ee80a93493604b984cdf93f88aef1239",
+      "replace/assets/v1/shared-0-CCCzegjP.js": "97582046ca9935bb0c1121f662e6f5a0a3ccc3b3df802e7c28b2ec85cd4585fc",
+      "replace/assets/v1/shared-1-BGr9x_so.js": "94ae996203bde570027842edb6dea6d86e16a6bc9c866fcbac3b5a042f7afbe7",
+      "replace/i18n/dynamic/en-US.json": "7189732c332c0fc5433a00c139fcb070eafff2cf1b8c5b1526b44b934248a1eb",
+      "replace/i18n/en-US.json": "75d8b261b77ab3a4cb1035c346261aae8e65a680e0bd2d3a684959291a00b383",
+      "replace/index.html": "05087d7e95ad377d313f544a4dd4fdfb2c73e59dfa3143da61b7dc942c96c2eb"
+    },
+    "codex zh-CN app": {
+      "replace/.vite/build/browser-page-preload.js": "6450daf1cc0b66b252391a2cae5ad3cbe2e33a6a667a31b754e7d5650571362d",
+      "replace/.vite/build/early-bootstrap-573-739e31d3ac000c03.js": "1c564b28f5b32e1af62b5d19ab4be502a9ee625a8515404a670679cd370a2673",
+      "replace/.vite/build/early-bootstrap-687-a78bb11d9e37aa42.js": "50afe3493b8368503a3cb06bdf560c148e3be7c6eaba0e228d3d678172f2c8cf",
+      "replace/.vite/build/early-bootstrap-868-c7d409e86af173dd.js": "5a365dbb3a8d1adc1952af44d14e1ebd1464bfb02d7ce2e4e1c1addbe317ae79",
+      "replace/.vite/build/early-bootstrap-916-5ea20aa309c77d7b.js": "d226f4d9d5720dd3cf1afa0958badd3ec300016778f2ed8375bf9755b686a519",
+      "replace/.vite/build/mcp-annotation-runtime.js": "b1e104562d285ee8668c89d66cf48316fa9db6387a350e60c2f1307e1617e41e",
+      "replace/.vite/build/worker-862-2552257e795ccd53.js": "a8903cc572fbb6f9d6fb6416ebf6ea3836e0da4d9baf4add1e28f4154acaca48",
+      "replace/native-menu-locales/zh-CN.json": "00ad80053852ef8ae1946e000ce7d0d97f867e61cab8ddbf30a0da1f39878a5e"
+    },
+    "codex zh-TW app": {
+      "replace/.vite/build/browser-page-preload.js": "0c597a58de45e94b923399945a7fe88e4d07a41a73b800ce579bb44eca8b9070",
+      "replace/.vite/build/early-bootstrap-573-739e31d3ac000c03.js": "63841789100a1e569af3f275cc367d49b85bab6c51326b74df96dc02a8e155bb",
+      "replace/.vite/build/early-bootstrap-687-a78bb11d9e37aa42.js": "0d05f1aa15c73109c06ab274171f0ed0b73f017e91655d7af9dadd3b5a33d380",
+      "replace/.vite/build/early-bootstrap-868-c7d409e86af173dd.js": "1ba305593cb52a71ca358409e4a152e2a390850715893c024f0269c02dd87059",
+      "replace/.vite/build/early-bootstrap-916-5ea20aa309c77d7b.js": "8cdb59ada15b634a9fc01ebfd9e277646a379d7be77d7bc17428b12dea90f36d",
+      "replace/.vite/build/mcp-annotation-runtime.js": "335dd1ebefa9526bd64feed5bcfdef6bf442ef017f8314e55fc5564fb9b9251b",
+      "replace/.vite/build/worker-862-2552257e795ccd53.js": "bd981f2446a0dd26fc98e0ca86d9bbc0aa221de3c1aa6eccff0a1a40116171c1",
+      "replace/native-menu-locales/zh-TW.json": "f162a66ddae6674e5a3cb6c5ba9b34628ec9223356fb42f14a79949259e0e71e"
+    }
+  },
+  "verifiedStatistics": [
+    "AG ZhCn: 9733 entries, 11 files",
+    "AG ZhTw: 9733 entries, 11 files",
+    "Claude ZhCn: JsLiteralPatchStats { replaced_count: 54937, already_localized_count: 34, skipped_trap_count: 14823 }, 2+8 files",
+    "Claude ZhTw: JsLiteralPatchStats { replaced_count: 54940, already_localized_count: 31, skipped_trap_count: 14823 }, 2+8 files",
+    "Codex ZhCn: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 110, already_localized_count: 275, skipped_trap_count: 0 }, 8 files",
+    "Codex ZhTw: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 110, already_localized_count: 275, skipped_trap_count: 0 }, 8 files",
+    "Skipped keyed values 0 []",
+    "Skipped keyed values 0 []",
+    "ZhCn i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+    "ZhCn i18n/en-US.json: 52567/53085 mapped, 0 incompatible",
+    "ZhCn resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible",
+    "ZhTw i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+    "ZhTw i18n/en-US.json: 52567/53085 mapped, 0 incompatible",
+    "ZhTw resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+  ],
+  "baselineDate": "2026-12-16",
+  "simplifiedOnly": [
+    {
+      "client": "codex",
+      "peakBytes": 74113024,
+      "elapsedMs": 2250
+    },
+    {
+      "client": "antigravity",
+      "peakBytes": 22347776,
+      "elapsedMs": 553
+    },
+    {
+      "client": "claude",
+      "peakBytes": 2506514432,
+      "elapsedMs": 58489
+    },
+    {
+      "client": "all",
+      "peakBytes": 2510942208,
+      "elapsedMs": 62033
+    }
+  ],
+  "simplifiedChecks": {
+    "matchingPlans": 4,
+    "matchingFiles": 29,
+    "verifiedStatistics": [
+      "AG ZhCn: 9733 entries, 11 files",
+      "Claude ZhCn: JsLiteralPatchStats { replaced_count: 54937, already_localized_count: 34, skipped_trap_count: 14823 }, 2+8 files",
+      "Codex ZhCn: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 110, already_localized_count: 275, skipped_trap_count: 0 }, 8 files",
+      "Skipped keyed values 0 []",
+      "ZhCn i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+      "ZhCn i18n/en-US.json: 52567/53085 mapped, 0 incompatible",
+      "ZhCn resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+    ]
+  },
+  "hongKongChecks": {
+    "measuredDuringBuild": true,
+    "metrics": [
+      {
+        "client": "codex",
+        "peakBytes": 74141696,
+        "elapsedMs": 6156
+      },
+      {
+        "client": "antigravity",
+        "peakBytes": 22282240,
+        "elapsedMs": 1307
+      },
+      {
+        "client": "claude",
+        "peakBytes": 2510143488,
+        "elapsedMs": 105687
+      },
+      {
+        "client": "all",
+        "peakBytes": 2515480576,
+        "elapsedMs": 105547
+      }
+    ],
+    "verifiedPlansSha256": {
+      "antigravity zh-HK app": {
+        "replace/dist/cablev2.js": "09b7524b8cd229132eafa70837009745c86d84d3164c7290fc93b9706eb6d652",
+        "replace/dist/computer/desktopTrayController.js": "cd7dcebd50dae7f99f186b1abf064d2279e9708d1a7d95e11d49dc41775fb638",
+        "replace/dist/deviceChooser.js": "60ad36a0545ee160ded71cb086c00d181c2c346047cf0b6c0322c5d4e3366354",
+        "replace/dist/ipcHandlers.js": "c7bf05a196feff171e3a57548513cab886699ee9476eb085e6a60250f9e04952",
+        "replace/dist/main.js": "4854ff9b12bcbec023055d9f85e3a5fff9602e234aace260a20869d232f47e7d",
+        "replace/dist/menu.js": "026e7d49baee35675ee077d6a083cc46566b707f8bf2634f37892a5b854b5239",
+        "replace/dist/preload.js": "7120b9ce64673a347aa2687e7b576e8748bccec27a185d87c0ec2c36b2aaa1f1",
+        "replace/dist/remote/remoteManager.js": "ef52f787689a535ba060cbc0f598c38983555c978919a1d2e23bd267fe6886ca",
+        "replace/dist/updater.js": "e7c077a45a1bff9e97e40062149ed120c66166470b170527e4cde71a9bdbc465",
+        "replace/dist/webauthn.js": "45748ac50cfe681f16b96b4c84eee7b7705a2499c46d08f1e9c800300facbc7d",
+        "replace/dist/webviewPopupSecurity.js": "dbb675d8838b919e24663b42058fd00056355e69e6455a225d664ae72e052d94"
+      },
+      "claude zh-HK app": {
+        "replace/resources/frame/types/slides/artifact-type/export.js": "e967626473090cb28b496fdcca0a40b04adc3af68ace94ac39f8ba13f34f07bd",
+        "replace/resources/i18n/en-US.json": "7c6bc71893b85d68929610ffa93a1e80555840a555cea92a7071b5ef541d2615"
+      },
+      "claude zh-HK ion-dist": {
+        "insert/i18n/dynamic/zh-Hant.json": "7189732c332c0fc5433a00c139fcb070eafff2cf1b8c5b1526b44b934248a1eb",
+        "insert/i18n/zh-Hant.json": "75d8b261b77ab3a4cb1035c346261aae8e65a680e0bd2d3a684959291a00b383",
+        "replace/assets/v1/c6fce776d-C88z02CD.js": "86d956f00aa86c7d5640a395ce6ffc31ee80a93493604b984cdf93f88aef1239",
+        "replace/assets/v1/shared-0-CCCzegjP.js": "97582046ca9935bb0c1121f662e6f5a0a3ccc3b3df802e7c28b2ec85cd4585fc",
+        "replace/assets/v1/shared-1-BGr9x_so.js": "94ae996203bde570027842edb6dea6d86e16a6bc9c866fcbac3b5a042f7afbe7",
+        "replace/i18n/dynamic/en-US.json": "7189732c332c0fc5433a00c139fcb070eafff2cf1b8c5b1526b44b934248a1eb",
+        "replace/i18n/en-US.json": "75d8b261b77ab3a4cb1035c346261aae8e65a680e0bd2d3a684959291a00b383",
+        "replace/index.html": "05087d7e95ad377d313f544a4dd4fdfb2c73e59dfa3143da61b7dc942c96c2eb"
+      },
+      "codex zh-HK app": {
+        "replace/.vite/build/browser-page-preload.js": "0c597a58de45e94b923399945a7fe88e4d07a41a73b800ce579bb44eca8b9070",
+        "replace/.vite/build/early-bootstrap-573-739e31d3ac000c03.js": "63841789100a1e569af3f275cc367d49b85bab6c51326b74df96dc02a8e155bb",
+        "replace/.vite/build/early-bootstrap-687-a78bb11d9e37aa42.js": "0d05f1aa15c73109c06ab274171f0ed0b73f017e91655d7af9dadd3b5a33d380",
+        "replace/.vite/build/early-bootstrap-868-c7d409e86af173dd.js": "1ba305593cb52a71ca358409e4a152e2a390850715893c024f0269c02dd87059",
+        "replace/.vite/build/early-bootstrap-916-5ea20aa309c77d7b.js": "8cdb59ada15b634a9fc01ebfd9e277646a379d7be77d7bc17428b12dea90f36d",
+        "replace/.vite/build/mcp-annotation-runtime.js": "335dd1ebefa9526bd64feed5bcfdef6bf442ef017f8314e55fc5564fb9b9251b",
+        "replace/.vite/build/worker-862-2552257e795ccd53.js": "bd981f2446a0dd26fc98e0ca86d9bbc0aa221de3c1aa6eccff0a1a40116171c1",
+        "replace/native-menu-locales/zh-HK.json": "cc56a9144a35b5d2edd69f81aab4455eb9138b2426549a3edc8c0fba7331854c"
+      }
+    },
+    "verifiedStatistics": [
+      "AG ZhHk: 9733 entries, 11 files",
+      "Claude ZhHk: JsLiteralPatchStats { replaced_count: 54940, already_localized_count: 31, skipped_trap_count: 14823 }, 2+8 files",
+      "Codex ZhHk: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 110, already_localized_count: 275, skipped_trap_count: 0 }, 8 files",
+      "Skipped keyed values 0 []",
+      "ZhHk i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+      "ZhHk i18n/en-US.json: 52567/53085 mapped, 0 incompatible",
+      "ZhHk resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+    ],
+    "matchingTaiwanContent": 28,
+    "codexRegionalMenu": {
+      "originalKeys": 275,
+      "regionalDifferences": 115,
+      "supplemented": 53,
+      "finalKeys": 328
+    }
+  },
+  "windowsNSIS": {
+    "architecture": "windows-x64",
+    "snapshotNote": "Same frozen source, before the unsupported locale diagnostic text correction. Test fixtures changed afterwards.",
+    "traditional": {
+      "installer": 8011334,
+      "executable": 34061824,
+      "embedded": 11833019,
+      "installerSha256": "a4c8d5e0fdf68d9c2fd27a8a0426e696b6107ec03fbec4482f53f2de478c3f9b",
+      "dictionaries": 6
+    },
+    "simplified": {
+      "installer": 7432835,
+      "executable": 28147200,
+      "embedded": 5909985,
+      "installerSha256": "95c665891d2f8916da01758e139ab4d773d8df158b5105eb88d94e40dda78ee8",
+      "dictionaries": 3
+    }
+  },
+  "testCounts": {
+    "workspace": {
+      "passedAfterTargetedRetests": 611,
+      "windowsProtocol": 1,
+      "ignoredByDefault": 32,
+      "additionalIgnoredExecuted": 7
+    },
+    "desktopRetest": 128,
+    "debugWorkbenchRetest": 38,
+    "releaseWorkbenchRetest": 38,
+    "scripts": 79,
+    "frontend": 235,
+    "edge": 12
+  }
+}

@@ -7,6 +7,31 @@ use serde_json::{to_value, Value};
 use tx_engine::AuditRecord;
 
 const ACTION: &str = "codex-live-switch";
+const SYNC_HISTORY_ACTION: &str = "codex-history-sync";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexHistorySummary {
+    pub active_slot: Slot,
+    pub matching_threads: u32,
+    pub mismatched_threads: u32,
+    pub total_threads: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexHistorySyncResult {
+    pub slot: Slot,
+    pub migrated_databases: u32,
+    pub migrated_rollouts: u32,
+}
+
+struct SyncWorkGuard(PathBuf);
+impl Drop for SyncWorkGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Phase {
@@ -132,6 +157,7 @@ impl ConnectionEngine<'_> {
         let _outer = self
             .shared
             .try_acquire_lock(&scope.home, self.flavor, &tx, ACTION)?;
+        self.require_settled_library(&scope)?;
         let (mut plan, before, after) = self.plan_codex_live(&scope, to)?;
         if plan.preview.confirmation != confirmation {
             return Err(Error::Conflict);
@@ -142,6 +168,7 @@ impl ConnectionEngine<'_> {
             tx: tx.clone(),
             format: Format::CodexLiveV4,
             previous: plan.active.provider.clone(),
+            previous_staged: plan.active.staged_provider.clone(),
             supersedes: None,
             live: Some(Phase::Preparing),
         };
@@ -150,6 +177,11 @@ impl ConnectionEngine<'_> {
             format: Format::CodexLiveV4,
             slot: to,
             provider: pending.previous.clone(),
+            staged_provider: if to == Slot::Provider {
+                None
+            } else {
+                plan.active.staged_provider.clone()
+            },
         };
         if let Some(saved) = plan.saved.take() {
             scope.put(self.vault, &tx, "slot", &saved)?;
@@ -284,5 +316,127 @@ impl ConnectionEngine<'_> {
         scope.clean_resources(self.vault, &pending)?;
         unlink(&marker)?;
         Ok(scope.active()?.slot)
+    }
+
+    /// Read-only count of local Codex sessions matching vs mismatched against the active slot.
+    pub fn codex_history_summary(&self, home: &Path) -> Result<CodexHistorySummary> {
+        let scope = Scope::new(self.shared, home, Client::Codex)?;
+        let active = scope.active()?;
+        let (active_provider, other_provider) = match active.slot {
+            Slot::Official => ("openai", CODEX_PROVIDER_ID),
+            Slot::Provider => (CODEX_PROVIDER_ID, "openai"),
+        };
+        let summary = history::summarize(&scope.home, active_provider, other_provider)?;
+        Ok(CodexHistorySummary {
+            active_slot: active.slot,
+            matching_threads: summary.matching_threads,
+            mismatched_threads: summary.mismatched_threads,
+            total_threads: summary.total_threads,
+        })
+    }
+
+    /// Migrate all local Codex sessions on the opposite managed provider (`openai` <-> `cca_managed`)
+    /// so every existing conversation follows the currently active route.
+    /// Caller must ensure `codex.exe` App Server is stopped before invoking.
+    pub fn sync_codex_history(&self, home: &Path) -> Result<CodexHistorySyncResult> {
+        self.sync_history_scope(home, None)
+    }
+
+    /// The host must first confirm that this local thread is unloaded. Keep its
+    /// expected destination bound to the user's click even if the route changes.
+    pub fn sync_codex_thread(
+        &self,
+        home: &Path,
+        thread_id: &str,
+        to: Slot,
+    ) -> Result<CodexHistorySyncResult> {
+        self.sync_history_scope(home, Some((thread_id, to)))
+    }
+
+    fn sync_history_scope(
+        &self,
+        home: &Path,
+        thread: Option<(&str, Slot)>,
+    ) -> Result<CodexHistorySyncResult> {
+        let scope = Scope::new(self.shared, home, Client::Codex)?;
+        let tx = tx_engine::next_tx_id("history-sync");
+        let _outer =
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, &tx, SYNC_HISTORY_ACTION)?;
+        scope.require_other_idle()?;
+        if scope.has_pending()? {
+            return Err(Error::Pending);
+        }
+        let active = scope.active()?;
+        let observed = codex_live_route(&scope.read_profiles()?)?;
+        if !route_matches_slot(&observed, active.slot)
+            || thread.is_some_and(|(_, to)| to != active.slot)
+        {
+            return Err(Error::Conflict);
+        }
+        let (from, to) = match active.slot {
+            Slot::Official => (CODEX_PROVIDER_ID, "openai"),
+            Slot::Provider => ("openai", CODEX_PROVIDER_ID),
+        };
+        let work_dir = scope.dir.join("sync-work").join(&tx);
+        fs::create_dir_all(&work_dir)?;
+        let _guard = SyncWorkGuard(work_dir.clone());
+        let (migrated_databases, migrated_rollouts) = if let Some((id, _)) = thread {
+            match history::sync_thread(&scope.home, &work_dir, id, from, to) {
+                Err(history::HistoryError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) || cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) =>
+                {
+                    return Err(Error::Busy);
+                }
+                result => result?,
+            }
+            (1, 1)
+        } else {
+            let (plan, _) = history::prepare(&scope.home, &work_dir, from, to, None)?;
+            if plan.is_empty() {
+                return Ok(CodexHistorySyncResult {
+                    slot: active.slot,
+                    migrated_databases: 0,
+                    migrated_rollouts: 0,
+                });
+            }
+            if let Err(err) = history::apply(&scope.home, &work_dir, &plan) {
+                let _ = history::rollback(&scope.home, &work_dir, &plan);
+                let _ = history::discard_stages(&scope.home, &plan);
+                return Err(err.into());
+            }
+            (
+                plan.database_change_count() as u32,
+                plan.rollout_change_count() as u32,
+            )
+        };
+        let _ = self.audit.append_idempotent(AuditRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            app: "connections".into(),
+            action: SYNC_HISTORY_ACTION.into(),
+            tx_id: Some(tx),
+            root_id: Some(scope.id.clone()),
+            target_path: scope
+                .home
+                .join("state_5.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+            before_sha256: None,
+            after_sha256: None,
+            backup_path: None,
+            files: Vec::new(),
+            note: format!(
+                "Codex history sync -> {:?} (db: {}, rollouts: {})",
+                active.slot, migrated_databases, migrated_rollouts
+            ),
+        });
+        Ok(CodexHistorySyncResult {
+            slot: active.slot,
+            migrated_databases,
+            migrated_rollouts,
+        })
     }
 }

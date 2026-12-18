@@ -1,6 +1,22 @@
-import type { AllAppsScanReport } from "../../shared/ipc";
+import type { LocalizationController } from "./useLocalization";
+import type { AllAppsScanReport, ClientCompatibility, CompatibilityReport, TargetApp } from "../../shared/ipc";
 
-export type ClientKey = "claude" | "codex" | "antigravity";
+export type ClientKey = TargetApp;
+
+export function currentCompatibility(
+  client: ClientKey, scan: AllAppsScanReport | null, report?: CompatibilityReport | null,
+) {
+  const info = scan?.[client];
+  if (!info?.detected) return;
+  const status = report?.clients.find(entry => entry.app === client);
+  // A new installation may have been discovered before its checks completed.
+  if (status?.version && info.appVersion && status.version !== info.appVersion) return;
+  return status;
+}
+
+export function isBackupPending(client: ClientKey, scan: AllAppsScanReport | null | undefined): boolean {
+  return Boolean(scan?.backupCheckPending && scan[client]?.detected && (scan.pendingBackups?.includes(client) ?? true));
+}
 
 export const CLIENT_ORDER: readonly ClientKey[] = ["claude", "codex", "antigravity"];
 
@@ -12,7 +28,7 @@ export const CLIENT_DISPLAY_NAMES: Record<ClientKey, string> = {
 
 const INSTALL_KIND_LABELS: Record<string, string> = {
   "msix-store": "商店版",
-  portable: "便携版",
+  portable: "便携副本",
   "windows-user": "标准版",
   "official-installer": "官方版",
   "macos-app": "macOS 应用",
@@ -24,19 +40,52 @@ export function formatInstallKind(kind?: string | null): string {
   return INSTALL_KIND_LABELS[kind] ?? kind;
 }
 
+export function isStoreBackedPortable(client: ClientKey, scan: AllAppsScanReport | null): boolean {
+  if (client === "codex") {
+    return Boolean(
+      scan?.codex.detected &&
+        scan.codex.installKind === "portable" &&
+        scan.codexMsixPackageVersion,
+    );
+  }
+  if (client === "claude") {
+    return Boolean(
+      scan?.claude.detected &&
+        scan.claude.installKind === "portable" &&
+        scan.claudeMsixPackageVersion,
+    );
+  }
+  return false;
+}
+
+export function formatClientInstallKind(client: ClientKey, scan: AllAppsScanReport | null): string {
+  const info = scan?.[client];
+  if (!info?.detected) return "未检测到";
+  return formatInstallKind(info.installKind);
+}
+
+export function formatClientInstallKindTooltip(client: ClientKey, scan: AllAppsScanReport | null): string | undefined {
+  const info = scan?.[client];
+  if (!info?.detected) return undefined;
+  if (isStoreBackedPortable(client, scan)) {
+    const storeVer = client === "codex" ? scan?.codexMsixPackageVersion : scan?.claudeMsixPackageVersion;
+    return `已关联微软商店原版（包版本 v${storeVer}）：汉化与运行使用便携副本，更新时优先原地升级商店原版并自动同步`;
+  }
+  return info.installKind ? `安装类型：${info.installKind}` : undefined;
+}
+
 export function installedClientVersion(client: ClientKey, scan: AllAppsScanReport | null): string | null {
   if (client === "codex" && scan?.codex?.installKind === "msix-store") {
     return scan.codexMsixPackageVersion ?? null;
+  }
+  if (client === "claude" && scan?.claude?.installKind === "msix-store") {
+    return scan.claude.appVersion ?? scan.claudeMsixPackageVersion ?? null;
   }
   return scan?.[client]?.appVersion ?? null;
 }
 
 export function firstDetectedClient(scan: AllAppsScanReport | null): ClientKey {
-  if (!scan) return "claude";
-  if (scan.claude.detected) return "claude";
-  if (scan.codex.detected) return "codex";
-  if (scan.antigravity.detected) return "antigravity";
-  return "claude";
+  return CLIENT_ORDER.find((client) => scan?.[client]?.detected) ?? CLIENT_ORDER[0];
 }
 
 export function needsPortableCopy(client: ClientKey, scan: AllAppsScanReport | null): boolean {
@@ -47,14 +96,8 @@ export function needsPortableCopy(client: ClientKey, scan: AllAppsScanReport | n
 }
 
 export function isClientLocalized(client: ClientKey, scan: AllAppsScanReport | null): boolean {
-  if (!scan) return false;
-  const info =
-    client === "claude"
-      ? scan.claude
-      : client === "codex"
-        ? scan.codex
-        : scan.antigravity;
-  if (!info.detected) return false;
+  const info = scan?.[client];
+  if (!info?.detected) return false;
   // Trust explicit `localized` boolean from Rust baseline scan (`PatchedByCca`);
   // after 一键还原, `hasBackup` remains true while `localized` flips to false.
   if (typeof info.localized === "boolean") {
@@ -63,6 +106,46 @@ export function isClientLocalized(client: ClientKey, scan: AllAppsScanReport | n
   return Boolean(info.hasBackup);
 }
 
-export function isRedundantMsixNote(note: string): boolean {
-  return /(?:MSIX|AppX|WindowsApps).*(?:便携副本|副本模式)/i.test(note);
+export function localizationTarget(client: ClientKey, scan: AllAppsScanReport | null) {
+  const info = scan?.[client];
+  const detected = Boolean(info?.detected);
+  const installRoot = info?.installRoot ?? null;
+  const asarPath = client === "claude"
+    ? scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null
+    : scan?.[client].asarPath ?? null;
+  const autoPortable = needsPortableCopy(client, scan);
+  const hasBackup = Boolean(info?.hasBackup);
+  const isLocalized = isClientLocalized(client, scan);
+  const canBackup = detected && Boolean(asarPath) && !autoPortable && info?.installKind !== "msix-store";
+  return {
+    detected, installRoot, asarPath, autoPortable, hasBackup, isLocalized, canBackup,
+    canLocalize: detected && Boolean(autoPortable ? installRoot : asarPath),
+    canRestore: canBackup && hasBackup && isLocalized,
+  };
+}
+
+export function localizationAction(
+  client: ClientKey, scan: AllAppsScanReport | null, actions: LocalizationController, compatibility?: ClientCompatibility,
+) {
+  const target = localizationTarget(client, scan);
+  const { installRoot, asarPath, autoPortable } = target;
+  const name = CLIENT_DISPLAY_NAMES[client];
+  const busyKey = autoPortable ? `${client}:${name}PortableClone` : `${client}:Localize${name}`;
+  const runLocalize = () => {
+    switch (client) {
+      case "codex":
+        return autoPortable ? actions.handleOneClickLocalizeMsixCodex(installRoot) : actions.handleLocalizeCodex(asarPath, installRoot);
+      case "claude":
+        return autoPortable ? actions.handleOneClickLocalizeMsixClaude(installRoot) : actions.handleLocalizeClaude(asarPath, installRoot);
+      case "antigravity":
+        return actions.handleLocalizeAntigravity(asarPath, installRoot);
+    }
+  };
+  const blocked = compatibility?.localization === "blocked";
+  const unsupported = !autoPortable && compatibility?.localization === "unsupported";
+  const canLocalize = target.canLocalize && !blocked && !unsupported;
+  const localizationHint = blocked
+    ? "当前版本汉化受限，请查看「版本兼容性」"
+    : unsupported ? "当前版本暂不支持汉化" : undefined;
+  return { ...target, canLocalize, localizationHint, busyKey, runLocalize };
 }

@@ -24,23 +24,13 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { measureArtifact } from "./lib/artifact.mjs";
 import { sanitizeObjectKey } from "./lib/catalog.mjs";
 import { signS3Request } from "./lib/sigv4.mjs";
-
-function hashFileSha256(filePath) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash("sha256");
-    const stream = fs.createReadStream(filePath);
-    stream.on("error", reject);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("end", () => resolve(hash.digest("hex")));
-  });
-}
 
 export async function uploadFileToS3({
   filePath,
@@ -60,16 +50,12 @@ export async function uploadFileToS3({
   allowInsecureLocal = false,
   fetchImpl = globalThis.fetch,
 }) {
-  const stat = fs.lstatSync(filePath);
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new Error(`Refusing symlink or non-file upload source: ${filePath}`);
-  }
   const cleanKey = sanitizeObjectKey(objectKey);
   const cleanPrefix = String(prefix || "")
     .trim()
     .replace(/^\/+|\/+$/g, "");
   const fullKey = cleanPrefix ? `${cleanPrefix}/${cleanKey}` : cleanKey;
-  const sha256 = await hashFileSha256(filePath);
+  const { sizeBytes, sha256 } = await measureArtifact(filePath);
 
   if (skipIfMatched) {
     const signedHead = await signS3Request({
@@ -92,15 +78,15 @@ export async function uploadFileToS3({
     if (headResp.ok) {
       const remoteLen = Number.parseInt(headResp.headers.get("content-length") || "", 10);
       const remoteSha = (headResp.headers.get("x-amz-meta-sha256") || "").trim().toLowerCase();
-      if (remoteLen === stat.size && remoteSha === sha256) {
-        return { uploaded: false, skipped: true, key: fullKey, sizeBytes: stat.size, sha256 };
+      if (remoteLen === sizeBytes && remoteSha === sha256) {
+        return { uploaded: false, skipped: true, key: fullKey, sizeBytes, sha256 };
       }
     }
   }
 
   const putHeaders = {
     "content-type": contentType,
-    "content-length": String(stat.size),
+    "content-length": String(sizeBytes),
     "cache-control": cacheControl,
     "x-amz-meta-sha256": sha256,
   };
@@ -123,18 +109,25 @@ export async function uploadFileToS3({
     allowInsecureLocal,
   });
 
-  const body = fs.readFileSync(filePath);
-  const putResp = await fetchImpl(signedPut.url, {
-    method: "PUT",
-    headers: signedPut.headers,
-    body,
-  });
+  const body = fs.createReadStream(filePath);
+  let putResp;
+  try {
+    putResp = await fetchImpl(signedPut.url, {
+      method: "PUT",
+      headers: signedPut.headers,
+      body,
+      duplex: "half",
+      redirect: "error",
+    });
+  } finally {
+    body.destroy();
+  }
   if (!putResp.ok) {
     const errBody = await putResp.text().catch(() => "");
     throw new Error(`S3 PUT failed (${putResp.status}) for ${fullKey}: ${errBody.slice(0, 300)}`);
   }
 
-  return { uploaded: true, skipped: false, key: fullKey, sizeBytes: stat.size, sha256 };
+  return { uploaded: true, skipped: false, key: fullKey, sizeBytes, sha256 };
 }
 
 function parseCliArgs(argv) {

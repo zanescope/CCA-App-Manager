@@ -1,0 +1,328 @@
+use super::*;
+use crate::{audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+
+mod github_e2e;
+
+fn coordinator(root: &Path) -> OperationCoordinator {
+    OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(root.join("state")),
+        PathGuard::empty(),
+        AuditStore::open(root.join("audit.jsonl")),
+        "test",
+    )
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn key() -> Ed25519KeyPair {
+    let random = ring::rand::SystemRandom::new();
+    Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&random).unwrap().as_ref()).unwrap()
+}
+
+fn signed(key: &Ed25519KeyPair, release: &Value) -> Envelope {
+    let payload = release.to_string();
+    let signature = key.sign(&[DOMAIN, payload.as_bytes()].concat());
+    Envelope {
+        payload,
+        signature: hex(signature.as_ref()),
+    }
+}
+
+fn release(n: u32) -> Value {
+    json!({
+        "schemaVersion": 1, "revision": n, "flavorId": "test",
+        "expiresAt": (Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
+        "rules": [
+            {"app":"codex","plugin":false},
+            {"app":"codex","version":"26.1212.32238","pluginRevision":2,"verified":true},
+            {"app":"codex","version":"26.1212.32238","asarSha256":"ab".repeat(32),"localization":false},
+            {"app":"claude","minimumManagerVersion":"1.2.3"},
+            {"app":"antigravity","asarSha256":"ef".repeat(32),"verified":true}
+        ],
+        "catalogUrl": "https://example.org/catalog.json", "catalogSha256":"ab".repeat(32),
+        "managerUrl":"https://example.org/releases"
+    })
+}
+
+#[test]
+fn verifies_the_node_publishers_envelope() {
+    // Public test vector produced by scripts/sign-compatibility.mjs with a disposable key.
+    let source = Source::new(
+        "https://example.org/test.json",
+        "abaa66d18ac42abee6fa0a9241e4a3e6efd9c1a7dd232dc95fddcab5a42413d8",
+        AddressPolicy::PublicHttps,
+    )
+    .unwrap();
+    let data = r#"{"payload":"{\"schemaVersion\":1,\"flavorId\":\"test\",\"revision\":99,\"expiresAt\":\"2036-01-01T00:00:00Z\",\"rules\":[]}","signature":"e160f1a0b24cf25aa6b2482048858287314d616373c2c952fdf55d8dcfa5e51ceaa42300cc01263727fda09260c7fce45e3a7191613d422d49402f216289610c"}"#;
+    let envelope = serde_json::from_str(data).unwrap();
+    assert_eq!(source.verify(&envelope, "test").unwrap().revision, 99);
+}
+
+#[test]
+fn macos_review_requires_exact_architecture_and_both_claude_archives() {
+    let mut input = release(23);
+    let primary = "ab".repeat(32);
+    let secondary = "cd".repeat(32);
+    input["rules"] = json!([
+        {"app":"claude","version":"1.0","verified":true},
+        {"app":"claude","platform":"macos-arm64","asarSha256":primary,"secondaryAsarSha256":secondary,"verified":true},
+        {"app":"claude","platform":"macos-x64","asarSha256":primary,"localization":false},
+        {"app":"claude","platform":"windows-x64","asarSha256":primary,"pluginRevision":4}
+    ]);
+    let mut parsed: Release = serde_json::from_value(input).unwrap();
+    parsed.validate("test", AddressPolicy::PublicHttps).unwrap();
+    let feed = parsed.active();
+    let choose = |platform: &str, aux: Option<&str>| {
+        feed.rule_for_platform("claude", Some("1.0"), platform, Some(&primary), aux)
+            .unwrap()
+    };
+    assert!(
+        choose("macos-arm64", Some(&secondary.to_uppercase())).reviewed_for("macos-arm64", true)
+    );
+    for aux in [None, Some(primary.as_str())] {
+        let legacy = choose("macos-arm64", aux);
+        assert!(legacy.platform.is_none());
+        assert!(!legacy.reviewed_for("macos-arm64", true));
+    }
+    assert!(!choose("macos-x64", Some(&secondary)).localization);
+    assert_eq!(choose("windows-x64", None).plugin_revision, Some(4));
+    assert!(choose("linux-x64", None).reviewed_for("linux-x64", true));
+}
+
+#[test]
+fn requires_valid_signed_declarations_and_exact_app_version_and_digest() {
+    let key = key();
+    let pk = hex(key.public_key().as_ref());
+    let source = Source::new(
+        "https://example.org/compat.json",
+        &pk,
+        AddressPolicy::PublicHttps,
+    )
+    .unwrap();
+    let raw = release(7);
+    let mut envelope = signed(&key, &raw);
+    let feed = source.verify(&envelope, "test").unwrap().active();
+    let version = Some("26.1212.32238");
+    assert!(!feed.rule_for("codex", None, None).unwrap().plugin);
+    assert!(feed.rule_for("codex", version, None).unwrap().verified);
+    let exact = feed
+        .rule_for("codex", version, Some(&"AB".repeat(32)))
+        .unwrap();
+    assert!(!exact.localization);
+    assert!(!exact.verified);
+    assert!(feed.rule_for("antigravity", None, None).is_none());
+    assert!(
+        feed.rule_for("antigravity", None, Some(&"ef".repeat(32)))
+            .unwrap()
+            .verified
+    );
+    assert!(source.verify(&envelope, "other").is_err());
+    envelope.payload.push(' ');
+    assert!(source.verify(&envelope, "test").is_err());
+    for url in [
+        "http://example.org",
+        "https://127.0.0.1",
+        "https://evil.localhost",
+        "https:example.org",
+        "https://u:p@example.org",
+        "https://example.org/?secret=1",
+    ] {
+        assert!(Source::new(url, &pk, AddressPolicy::PublicHttps).is_err());
+    }
+    for update in [
+        json!({"schemaVersion": 2}),
+        json!({"revision": 0}),
+        json!({"catalogSha256":null}),
+        json!({"catalogUrl":"http://example.org/catalog"}),
+        json!({"manifestSha256":"12"}),
+        json!({"managerUrl":"javascript:alert(1)"}),
+        json!({"script":"not a rule"}),
+        json!({"rules":[{"app":"unknown"}]}),
+        json!({"rules":[{"app":"codex","pluginRevision":0}]}),
+        json!({"rules":[{"app":"claude","verified":true}]}),
+        json!({"rules":[{"app":"claude","minimumManagerVersion":"1.2.3.4.5"}]}),
+        json!({"rules":[{"app":"claude","minimumManagerVersion":"1.x"}]}),
+        json!({"rules":[{"app":"codex"},{"app":"codex"}]}),
+        json!({"rules":[{"app":"codex","exec":"x"}]}),
+        json!({"rules":[{"app":"codex","platform":"darwin"}]}),
+        json!({"rules":[{"app":"codex","platform":"macos-arm64","version":"1","verified":true}]}),
+        json!({"rules":[{"app":"claude","secondaryAsarSha256":"ab".repeat(32)}]}),
+        json!({"rules":[{"app":"codex","asarSha256":"ab".repeat(32),"secondaryAsarSha256":"cd".repeat(32)}]}),
+    ] {
+        let mut altered = raw.clone();
+        altered
+            .as_object_mut()
+            .unwrap()
+            .extend(update.as_object().unwrap().clone());
+        assert!(
+            source.verify(&signed(&key, &altered), "test").is_err(),
+            "{update}"
+        );
+    }
+}
+
+// No test changes a global endpoint or bypasses signature verification.
+fn serve(key: &Ed25519KeyPair, mut data: Value, bodies: Vec<Vec<u8>>) -> Source {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    if !bodies.is_empty() {
+        data["manifestUrl"] = json!(format!("{base}/manifest.json"));
+    }
+    let envelope = serde_json::to_vec(&signed(key, &data)).unwrap();
+    std::thread::spawn(move || {
+        for body in std::iter::once(envelope).chain(bodies) {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    Source::new(
+        &format!("{base}/compatibility.json"),
+        &hex(key.public_key().as_ref()),
+        AddressPolicy::PublicHttpsOrLocalService,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn checks_cache_offline_throttles_and_rejects_replays_and_equivocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut coord = coordinator(tmp.path());
+    let key = key();
+    let initial = release(7);
+    let source = serve(&key, initial.clone(), vec![]);
+    let dir = source.directory(&coord).unwrap();
+    let lock = coord
+        .shared_state
+        .try_acquire_lock(&dir, "test", "other", "compatibility-sync")
+        .unwrap();
+    assert!(source.sync(&coord, true).await.is_err());
+    drop(lock);
+    assert_eq!(source.sync(&coord, false).await.unwrap().revision, 7);
+    // Server is gone. These calls must not reconnect.
+    assert_eq!(source.load(&coord).unwrap().revision, 7);
+    assert_eq!(source.sync(&coord, false).await.unwrap().revision, 7);
+    coord.flavor_id = "other".into();
+    assert_eq!(source.load(&coord).unwrap().revision, 0);
+    coord.flavor_id = "test".into();
+    let mut revoked = initial.clone();
+    revoked["rules"] = json!([]);
+    let mut stale = release(8);
+    stale["expiresAt"] = json!("2020-01-01T00:00:00Z");
+    for invalid in [release(6), revoked, stale.clone()] {
+        assert!(serve(&key, invalid, vec![])
+            .sync(&coord, true)
+            .await
+            .is_err());
+        assert_eq!(source.load(&coord).unwrap().revision, 7);
+    }
+    let file = source.directory(&coord).unwrap().join("active.json");
+    let cache = Cache {
+        checked_at: 0,
+        envelope: signed(&key, &stale),
+    };
+    write_atomic_json(&file, &cache, "expired").unwrap();
+    let result = source.load(&coord).unwrap();
+    assert!(result.warning.is_some() && result.rules.is_empty() && result.catalog_url.is_none());
+    assert!(serve(&key, initial, vec![])
+        .sync(&coord, true)
+        .await
+        .is_err());
+    let mut bad = cache;
+    bad.envelope.signature = "00".repeat(64);
+    write_atomic_json(&file, &bad, "bad").unwrap();
+    assert!(source.load(&coord).is_err());
+    assert_eq!(
+        serve(&key, release(9), vec![])
+            .sync(&coord, true)
+            .await
+            .unwrap()
+            .revision,
+        9
+    );
+}
+
+#[tokio::test]
+async fn signed_pack_and_rules_publish_together_and_survive_failed_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let coord = coordinator(tmp.path());
+    let key = key();
+    let pack = json!({
+        "schemaVersion":1, "app":"codex", "locale":"zh-CN", "packVersion":"9.9.1",
+        "description":"test", "entries":[{"key":"welcome","scope":"ui","source":"Hello","target":"你好"}]
+    }).to_string().into_bytes();
+    let manifest = json!({
+        "schemaVersion":1, "publishedAt":"2026-01-01T00:00:00Z",
+        "files":[{"app":"codex","locale":"zh-CN","filename":"codex.json","packVersion":"9.9.1","sha256":sha256_hex(&pack)}]
+    }).to_string().into_bytes();
+    let mut data = release(3);
+    let hash = sha256_hex(&manifest);
+    data["manifestSha256"] = json!(hash);
+    let source = serve(&key, data.clone(), vec![manifest.clone(), pack.clone()]);
+    assert_eq!(source.sync(&coord, false).await.unwrap().revision, 3);
+    let dir = source
+        .directory(&coord)
+        .unwrap()
+        .join(format!("packs-{hash}"));
+    assert!(manifest_matches(&dir, &hash));
+    assert!(packs_intact(&dir, &hash));
+    assert!(!coord.managed_override_packs_dir().exists());
+    let installed = i18n_pack::load_verified_pack_from_dir(
+        &dir,
+        i18n_pack::TargetApp::Codex,
+        i18n_pack::PackLocale::ZhCn,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(installed.pack_version, "9.9.1");
+
+    data["revision"] = json!(4);
+    let bad = serve(
+        &key,
+        data.clone(),
+        vec![manifest.clone(), b"tampered".to_vec()],
+    );
+    assert!(bad.sync(&coord, true).await.is_err());
+    assert_eq!(source.load(&coord).unwrap().revision, 3);
+    assert_eq!(fs::read(dir.join("codex.json")).unwrap(), pack);
+    fs::write(dir.join("codex.json"), b"corrupted").unwrap();
+    assert!(!packs_intact(&dir, &hash));
+    let cache_dir = source.directory(&coord).unwrap();
+    fs::remove_file(cache_dir.join("attempt.json")).unwrap();
+    let (mut previous, _) = source.cached(&cache_dir, "test").unwrap().unwrap();
+    previous.checked_at = 0;
+    write_atomic_json(&cache_dir.join("active.json"), &previous, "retry").unwrap();
+    let repair = serve(&key, data, vec![manifest, pack]);
+    assert_eq!(repair.sync(&coord, false).await.unwrap().revision, 4);
+    assert!(packs_intact(&dir, &hash));
+    let index = fs::read(dir.join("manifest.json")).unwrap();
+    fs::write(dir.join("manifest.json"), b"{}").unwrap();
+    assert!(!manifest_matches(&dir, &hash));
+    fs::write(dir.join("manifest.json"), index).unwrap();
+    fs::write(dir.join("notes.txt"), b"mine").unwrap();
+    let current = "ab".repeat(32);
+    prune_packs(&cache_dir, Some(&current), Some(&hash));
+    assert!(packs_intact(&dir, &hash));
+    prune_packs(&cache_dir, None, Some(&current));
+    assert!(!dir.join("manifest.json").exists());
+    assert!(!dir.join("codex.json").exists());
+    assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"mine");
+}

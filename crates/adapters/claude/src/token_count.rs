@@ -61,6 +61,11 @@ fn calls(path: &str) -> &'static [&'static str] {
     }
 }
 
+pub(super) fn retain(path: &str) -> bool {
+    path.strip_prefix("ion-dist.asar/")
+        .is_some_and(|p| !calls(p).is_empty())
+}
+
 pub(super) fn patch(path: &str, source: &str, stats: &mut JsLiteralPatchStats) -> Option<String> {
     let patterns = calls(path);
     if patterns.is_empty() || !source.contains(SHARED) {

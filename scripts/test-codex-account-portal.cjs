@@ -7,6 +7,7 @@ const path=require('node:path');
 const http=require('node:http');
 const Module=require('node:module');
 const vm = require('node:vm');
+const { runPortalPreload } = require("./portal-preload-fixture.cjs");
 const {setTimeout:wait}=require('node:timers/promises');
 
 test('Codex account portal masks native results before and after probes and rechecks the active route',async t=>{
@@ -102,54 +103,277 @@ test('Codex account portal masks native results before and after probes and rech
   assert.equal(calls,count);
 });
 
-test('Codex account portal follows the open Codex sidebar, including when there is no drag overlay', async t => {
-  const { Window } = await import('happy-dom');
-  const window = new Window();
-  const { document } = window;
-  const source = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
+// Run the installed-policy branch without touching the real privacy preference,
+// an executable, a live client, or any network endpoint.
+async function savedBalanceMainFixture() {
+  const source = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/main.cjs'), 'utf8');
+  const exe = 'C:\\fixture\\manager.exe';
+  const bytes = Buffer.from('fixture manager contents');
+  const digest = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
   const calls = [];
-  t.after(() => window.happyDOM.close());
-  document.documentElement.dataset.codexWindowType = 'electron';
+  const state = { hidden: false, bytes, now: 1_700_000_000_000, result: null };
+  const frame = { url: 'app://-/index.html' };
+  const event = { senderFrame: frame, sender: { mainFrame: frame, getType: () => 'window', isDestroyed: () => false } };
+  let handler;
+  const mocks = {
+    electron: {
+      BrowserWindow: { fromWebContents: () => ({}) },
+      ipcMain: { handle: (_, fn) => { handler = fn; } },
+    },
+    'node:fs/promises': {
+      lstat: async file => {
+        if (file.endsWith('privacy-display.guard')) throw Object.assign(new Error(), { code: 'ENOENT' });
+        assert.ok(file.endsWith('privacy-mode.json'));
+        return { isFile: () => true, size: 5 };
+      },
+      open: async () => ({
+        read: async buffer => ({ bytesRead: buffer.write(JSON.stringify(state.hidden)) }),
+        close: async () => {},
+      }),
+    },
+    'node:fs': { createReadStream: file => { assert.equal(file, exe); return [state.bytes]; } },
+    'node:child_process': {
+      execFile: (file, args, options, done) => {
+        calls.push([file, ...args]);
+        Promise.resolve(state.result).then(result => done(null, JSON.stringify(result)));
+      },
+    },
+    'node:http': {}, 'node:https': {}, 'node:dns': {},
+  };
+  const module = { exports: {} };
   vm.runInNewContext(source, {
-    document, window, MutationObserver: window.MutationObserver, process: { isMainFrame: true },
-    location: { protocol: 'app:', hostname: '-' }, setTimeout, clearTimeout,
-    require: () => ({ ipcRenderer: { invoke: async (...args) => { calls.push(args); } } }),
+    module, Buffer, TextDecoder, URL, AbortSignal, Date: { now: () => state.now }, performance: { now: () => state.now },
+    process: { platform: 'win32', env: { LOCALAPPDATA: 'C:\\fixture' } },
+    require: id => mocks[id] ?? (['node:crypto', 'node:path', 'node:net'].includes(id) ? require(id) : assert.fail(id)),
   });
-  window.dispatchEvent(new window.Event('DOMContentLoaded'));
-  const tick = () => wait(25);
-  const panels = () => [...document.querySelectorAll('[data-cca-account-portal]')];
-  document.body.innerHTML = '<div data-sidebar-drag-cover="true">Onboarding fixture</div>';
-  await tick();
-  assert.equal(panels().length, 0);
-  document.body.innerHTML = `<div data-app-shell-frame data-app-shell-application-menu-bar="true" data-app-shell-sidebar-open="true">
-    <div id="app-shell-sidebar"><button aria-label="Mode: Codex">Codex</button>
-      <div><div><div class="sidebar-item"><button aria-label="Open profile menu"></button></div></div></div>
-    </div></div>`;
-  await tick();
-  assert.equal(panels().length, 1);
-  const frame = document.querySelector('[data-app-shell-frame]');
+  module.exports.install(() => state.local ?? null, {
+    validation: 'https://api.fixture.test/v1/models', balance: 'https://api.fixture.test/balance',
+    balanceHelper: [exe, digest],
+  });
+  const read = (...extra) => handler(event, 'saved-balance', ...extra);
+  return { calls, exe, state, read, handler, event };
+}
+
+function turnNotificationFixture() {
+  const fixture = {
+    subscriptions: 0, disposed: 0, connected: true,
+    getConnectionState: () => fixture.connected ? 'connected' : 'disconnected',
+    getAuthMethod: () => 'chatgpt',
+    sendAppServerRequest: async () => ({ config: {} }),
+    registerInternalNotificationHandler(notify, options) {
+      fixture.options = structuredClone(options);
+      fixture.notify = notify;
+      fixture.subscriptions++;
+      return () => { fixture.disposed++; };
+    },
+    registerInternalConnectionStateHandler(onState) {
+      fixture.onState = onState;
+      return () => { fixture.onState = null; };
+    },
+    start: (id, threadId = 'one', startedAt) => fixture.notify({
+      method: 'turn/started', params: { threadId, turn: { id, startedAt } },
+    }),
+    end: (id, status = 'completed', threadId = 'one', error = null) => fixture.notify({
+      method: 'turn/completed', params: { threadId, turn: { id, status, error, items: ['never forward'] } },
+    }),
+  };
+  return fixture;
+}
+
+test('Codex distinguishes a signed-out official connection from a failed, unsupported or stale account read', async () => {
+  const { state, event, handler, calls } = await savedBalanceMainFixture();
+  const local = state.local = turnNotificationFixture();
+  const mode = async () => (await handler(event, 'account')).mode;
+  local.getAuthMethod = () => null;
+  assert.equal(await mode(), 'signed-out');
+  delete local.getAuthMethod;
+  assert.equal(await mode(), 'unavailable');
+  local.getAuthMethod = () => { throw new Error('not connected'); };
+  assert.equal(await mode(), 'unavailable');
+  local.getAuthMethod = () => { local.connected = false; return null; };
+  assert.equal(await mode(), 'unavailable');
+  assert.equal(calls.length, 0);
+});
+
+test('Codex sends only a signal for a new, successfully completed, non-ephemeral turn', async () => {
+  const { state, event, handler, read } = await savedBalanceMainFixture();
+  const local = state.local = turnNotificationFixture();
+  const messages = [];
+  event.sender.send = (...args) => messages.push(args);
+  await handler(event, 'meta');
+  await handler({ ...event, senderFrame: { ...event.senderFrame } }, 'account');
+  await read('invalid');
+  assert.equal(local.subscriptions, 0);
+  assert.equal((await handler(event, 'account')).mode, 'official');
+  await read();
+  assert.equal(local.subscriptions, 1);
+  assert.deepEqual(local.options, { methods: ['turn/started', 'turn/completed'], excludeEphemeralTurnCompletions: true });
+  local.end('unseen');
+  local.start('history', 'one', state.now / 1000 - 3600);
+  local.end('history');
+  for (const status of ['interrupted', 'failed', 'cancelled', 'inProgress']) {
+    local.start(status);
+    local.end(status, status);
+    local.end(status);
+  }
+  local.start('with-error');
+  local.end('with-error', 'completed', 'one', {});
+  local.start('A');
+  local.start('B', 'two');
+  local.end('B');
+  assert.deepEqual(messages, []);
+  local.end('A');
+  local.end('A');
+  local.start('A');
+  local.end('A');
+  local.end('B', 'completed', 'two');
+  const signal = ['cca:codex-account:turn-completed'];
+  assert.deepEqual(messages, [signal, signal]);
+});
+
+test('Codex binds completion notifications to the current local, trusted frame and window lifetime', async () => {
+  const { state, event, read } = await savedBalanceMainFixture();
+  const messages = [];
+  const first = state.local = turnNotificationFixture();
+  event.sender = Object.assign(new (require('node:events').EventEmitter)(), event.sender, {
+    send: (...args) => messages.push(args),
+  });
+  await read();
+  assert.equal(first.subscriptions, 1);
+  first.start('reconnect');
+  first.onState('disconnected');
+  first.onState('connected');
+  first.end('reconnect');
+  first.start('old');
+  const next = state.local = turnNotificationFixture();
+  await read();
+  assert.equal(first.disposed, 1);
+  assert.equal(first.onState, null);
+  first.end('old');
+  next.start('navigate');
+  event.senderFrame.url = 'https://example.invalid/';
+  next.end('navigate');
+  assert.equal(next.disposed, 1);
+  assert.deepEqual(messages, []);
+  event.sender.mainFrame = event.senderFrame = { url: 'app://-/index.html' };
+  await read();
+  next.start('active');
+  next.end('active');
+  next.start('close');
+  event.sender.emit('destroyed');
+  next.end('close');
+  assert.equal(next.disposed, 2);
+  assert.deepEqual(messages, [['cca:codex-account:turn-completed']]);
+});
+
+test('Codex saved balance retains only a matching identity and exposes just amount and original timestamp', async () => {
+  const { calls, exe, state, read, handler, event } = await savedBalanceMainFixture();
+  assert.equal((await handler(event, 'meta')).savedBalanceEnabled, true);
+  assert.equal(calls.length, 0);
+  const first = 'a'.repeat(64), second = 'b'.repeat(64);
+  state.result = { identity: first, amountCny: 12.34, privateField: 'fixture-only' };
+  const initial = { amountCny: 12.34, updatedAt: state.now };
+  const publicResult = async () => structuredClone(await read());
+  assert.deepEqual(await Promise.all([publicResult(), publicResult()]), [initial, initial]);
+  state.now += 4_999;
+  assert.deepEqual(await publicResult(), initial);
+  assert.deepEqual(calls, [[exe, '--cca-codex-portal-balance']]);
+  state.now++;
+  state.result = { identity: first, amountCny: null };
+  assert.deepEqual(await publicResult(), initial);
+  assert.equal(calls.length, 1, 'reopening after 5 seconds does not query the service');
+  assert.deepEqual(structuredClone(await read('manual')), initial);
+  assert.equal(calls.length, 2);
+  state.now += 14_999;
+  assert.deepEqual(structuredClone(await read('turn')), initial);
+  assert.equal(calls.length, 2);
+  state.now++;
+  state.result = { identity: second, amountCny: null };
+  assert.equal(await read('turn'), null);
+  state.now += 299_999;
+  state.result = { identity: second, amountCny: 0 };
+  assert.equal(await read(), null);
+  state.now++;
+  assert.deepEqual(await publicResult(), { amountCny: 0, updatedAt: state.now });
+  state.now += 5_000;
+  state.result = { identity: 'invalid', amountCny: 25 };
+  assert.equal(await read('manual'), null);
+});
+
+test('Codex saved balance verifies the helper, frame and privacy before exposing any result', async () => {
+  const { calls, state, read, handler, event } = await savedBalanceMainFixture();
+  const deferred = Promise.withResolvers();
+  state.result = deferred.promise;
+  state.hidden = true;
+  assert.equal(await read(), null);
+  state.hidden = false;
+  assert.equal((await read('extra')).mode, 'unavailable');
+  assert.equal((await handler({ ...event, senderFrame: { ...event.senderFrame } }, 'saved-balance')).mode, 'unavailable');
+  const original = state.bytes;
+  state.bytes = Buffer.from('different manager contents');
+  assert.equal(await read(), null);
+  assert.equal(calls.length, 0);
+  state.bytes = original;
+  state.now += 5_000;
+  const pending = read('manual');
+  await wait(0);
+  assert.equal(calls.length, 1);
+  state.hidden = true;
+  deferred.resolve({ identity: 'a'.repeat(64), amountCny: 34.56 });
+  assert.equal(await pending, null);
+  state.hidden = false;
+  assert.equal(await read(), null);
+  assert.equal(calls.length, 1);
+});
+
+test('Codex unified widget follows sidebar geometry and blocks synthetic clicks', async t => {
+  const { Window } = await import('happy-dom');
+  const window = new Window({ url: 'app://-/index.html', width: 1200, height: 720 });
+  const { document } = window;
+  t.after(() => window.happyDOM.close());
+  const preload = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
+  const calls = [];
+  document.documentElement.dataset.codexWindowType = 'electron';
+  document.body.innerHTML = '<div data-app-shell-frame data-app-shell-sidebar-open="true"><div id="app-shell-sidebar"><button aria-label="Open profile menu">User</button></div></div>';
   const sidebar = document.getElementById('app-shell-sidebar');
-  assert.equal(panels()[0].parentElement, sidebar);
-  assert.equal(sidebar.querySelector('[data-cca-account-footer]'), null);
-  panels()[0].querySelector('button').click();
-  assert.deepEqual(calls, []);
-  frame.setAttribute('data-app-shell-sidebar-open', 'false');
-  await tick();
-  assert.equal(panels().length, 0);
-  frame.setAttribute('data-app-shell-sidebar-open', 'true');
-  await tick();
-  assert.equal(panels().length, 1);
-  const button = sidebar.querySelector('button');
-  button.textContent = 'ChatGPT';
-  button.setAttribute('aria-label', 'Mode: ChatGPT');
-  await tick();
-  assert.equal(panels().length, 0);
-  button.textContent = 'Codex';
-  button.setAttribute('aria-label', 'Mode: Codex');
-  await tick();
-  assert.equal(panels().length, 1);
-  window.dispatchEvent(new window.Event('pagehide'));
-  assert.equal(panels().length, 0);
+  sidebar.getBoundingClientRect = () => ({ left: 0, top: 0, right: 240, bottom: 720, width: 240, height: 720 });
+  sidebar.querySelector('button').getBoundingClientRect = () => ({ left: 12, top: 676, right: 228, bottom: 708, width: 216, height: 32 });
+  const sandbox = {
+    document, window, NodeFilter: window.NodeFilter,
+    MutationObserver: window.MutationObserver, ResizeObserver: window.ResizeObserver,
+    process: { isMainFrame: true }, location: window.location, setTimeout, clearTimeout,
+    require: () => ({ ipcRenderer: { invoke: async (...args) => {
+      calls.push(args);
+      return args[1] === 'meta' ? { brandName: 'Fixture' } : { mode: 'official' };
+    } } }),
+  };
+  const reposition = runPortalPreload(preload, sandbox);
+  await wait(30);
+  const host = document.getElementById('cca-codex-portal-host');
+  assert.ok(host?.shadowRoot);
+  const toggle = host.shadowRoot.querySelector('[data-cca-codex-toggle="1"]');
+  assert.equal(host.parentElement, document.body);
+  assert.equal(toggle.getAttribute('data-cca-layout'), 'expanded');
+  assert.ok(toggle.textContent.includes('Fixture'));
+  assert.equal(toggle.style.top, '678px');
+  const initialCalls = calls.length;
+  const synthetic = new window.MouseEvent('click', { bubbles: true });
+  Object.defineProperty(synthetic, 'isTrusted', { value: false });
+  toggle.dispatchEvent(synthetic);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(calls.length, initialCalls);
+  document.querySelector('[data-app-shell-frame]').setAttribute('data-app-shell-sidebar-open', 'false');
+  reposition();
+  assert.equal(toggle.getAttribute('data-cca-layout'), 'collapsed');
+  assert.equal(toggle.style.left, '12px');
+  assert.equal(toggle.style.bottom, '10px');
+  document.documentElement.dataset.codexWindowType = 'settings';
+  reposition();
+  assert.equal(toggle.getAttribute('data-cca-layout'), 'hidden');
+  document.documentElement.dataset.codexWindowType = 'electron';
+  reposition();
+  assert.equal(toggle.getAttribute('data-cca-layout'), 'collapsed');
+  assert.equal(document.querySelectorAll('#cca-codex-portal-host').length, 1);
 });
 
 test('Windows View menu opens only the owning top-level Codex window', async () => {
@@ -199,104 +423,778 @@ test('Windows View menu opens only the owning top-level Codex window', async () 
   assert.equal(load('darwin')(template, 'view'), template);
 });
 
-test('Windows toolbar, profile footer and View menu share one panel and discard it on layout changes', async t => {
+async function codexMenuFixture(t, { initial = {}, webActions = [], clock = {} } = {}) {
   const { Window } = await import('happy-dom');
-  const window = new Window();
+  const window = new Window({ url: 'app://-/index.html', width: 1200, height: 720 });
   const { document } = window;
-  const raw = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
-  const source = raw.replace('const windowsEntrypoints = false;', 'const windowsEntrypoints = true;');
-  const handlers = new Map();
+  t.after(() => {
+    window.dispatchEvent(new window.Event('blur'));
+    return window.happyDOM.close();
+  });
+  document.documentElement.dataset.codexWindowType = 'electron';
+  const preload = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
   const calls = [];
+  const listeners = new Map();
+  const replies = {
+    meta: { brandName: 'Fixture' },
+    account: { mode: 'official' },
+    status: { status: 'ready', from: 'Official' },
+    'thread-info': { status: 'ok', canSyncLive: true, totalThreads: 1 },
+    preview: { status: 'preview', id: 'ticket', from: 'Official', to: 'Provider', providerHost: 'api.fixture.test' },
+    'confirm-sync': { status: 'committed', to: 'Provider', syncStatus: 'busy' },
+    ...initial,
+  };
+  const ipcRenderer = {
+    on: (channel, listener) => listeners.set(channel, listener),
+    invoke: async (_, action, id) => {
+      calls.push([action, id]);
+      return replies[action];
+    },
+  };
+  const sandbox = {
+    document, window, NodeFilter: window.NodeFilter,
+    MutationObserver: window.MutationObserver, ResizeObserver: window.ResizeObserver,
+    process: { isMainFrame: true }, location: window.location, setTimeout, clearTimeout, ...clock,
+    require: () => ({ ipcRenderer }),
+  };
+  runPortalPreload(preload
+    .replace('const webActions = [];', 'const webActions = ' + JSON.stringify(webActions) + ';')
+    .replace('const windowsEntrypoints = false;', 'const windowsEntrypoints = true;')
+    .replace('const routeSwitchEnabled = false;', 'const routeSwitchEnabled = true;'), sandbox);
+  await wait(30);
+  const open = listeners.get('cca:codex-account:open');
+  const shadow = document.getElementById('cca-codex-portal-host').shadowRoot;
+  const find = selector => shadow.querySelector(selector);
+  const click = selector => {
+    const event = new window.MouseEvent('click', { bubbles: true });
+    Object.defineProperty(event, 'isTrusted', { value: true });
+    find(selector).dispatchEvent(event);
+  };
+  const close = () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }));
+  return { window, find, click, open, close, calls, replies, listeners };
+}
+
+const blockedId = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab0";
+function addProviderBlock(window, title = "模型提供商不匹配", settings = "打开提供商设置") {
+  const { document } = window;
+  const page = document.createElement("section");
+  page.innerHTML = '<div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-active="true" ' +
+    'data-app-action-sidebar-thread-kind="local" data-app-action-sidebar-thread-host-id="local" ' +
+    'data-sidebar-archive-thread-id="' + blockedId + '"></div>' +
+    '<aside role="alert"><div><h3>' + title + '</h3><span>说明</span></div>' +
+    '<div><button>在新聊天中继续</button><button>' + settings + '</button></div></aside>';
+  document.body.append(page);
+  const find = selector => page.querySelector("[data-cca-thread-actions] " + selector);
+  const click = (selector = 'button') => {
+    const event = new window.MouseEvent("click", { bubbles: true });
+    Object.defineProperty(event, "isTrusted", { value: true });
+    find(selector).dispatchEvent(event);
+  };
+  return { page, find, click, row: page.firstElementChild };
+}
+
+test("Codex mismatch action previews and migrates only the selected local conversation", async t => {
+  const { window, calls, replies } = await codexMenuFixture(t);
+  const before = calls.length;
+  const { page, click, find } = addProviderBlock(window);
+  await wait(30);
+  assert.equal(find("button").textContent, "迁移到当前线路");
+  assert.equal(find("button:last-child").hidden, true);
+  assert.equal(page.querySelector("aside button"), find("button"));
+  find("button").click();
+  assert.equal(calls.length, before, "no automatic IPC or synthetic activation");
+  replies["preview-thread"] = { status: "preview", id: "once", from: "Official", to: "Provider" };
+  click();
+  await wait(10);
+  assert.equal(find("button").textContent, "确认迁移");
+  assert.match(find("[role=status]").textContent, /仅迁移这条会话.*Fixture 网关/);
+  click("button:last-child");
+  assert.equal(find("button").textContent, "迁移到当前线路");
+  click();
+  await wait(10);
+  const writing = Promise.withResolvers();
+  replies["confirm-thread"] = writing.promise;
+  click();
+  click();
+  assert.equal(find("button").getAttribute("aria-busy"), "true");
+  writing.resolve({ status: "synced", to: "Provider" });
+  await wait(20);
+  assert.match(find("[role=status]").textContent, /已迁移到Fixture 网关/);
+  assert.equal(find("button").textContent, "刷新当前窗口");
+  assert.equal(page.querySelectorAll("[data-cca-thread-actions]").length, 1);
+  const native = [...page.querySelectorAll("aside button")].filter(button => !button.closest("[data-cca-thread-actions]"));
+  assert.deepEqual(native.map(button => button.textContent), ["在新聊天中继续", "打开提供商设置"]);
+  assert.deepEqual(calls.slice(before), [
+    ["preview-thread", blockedId], ["cancel-thread", "once"], ["preview-thread", blockedId], ["confirm-thread", "once"],
+  ]);
+});
+
+for (const [title, settings] of [
+  ["模型提供商不可用", "打开提供商设置"],
+  ["模型供應商無法使用", "開啟供應商設定"],
+  ["Model provider unavailable", "Open provider settings"],
+]) {
+  test(`Codex offers migration back to official after removing the gateway (${title})`, async t => {
+    const { window, calls, replies } = await codexMenuFixture(t);
+    const before = calls.length;
+    const { click, find } = addProviderBlock(window, title, settings);
+    await wait(30);
+    assert.equal(find("button").textContent, "迁移到当前线路");
+    assert.equal(calls.length, before);
+    replies["preview-thread"] = { status: "preview", id: "once", from: "Provider", to: "Official" };
+    click();
+    await wait(10);
+    assert.match(find("[role=status]").textContent, /仅迁移这条会话.*官方订阅/);
+    replies["confirm-thread"] = { status: "synced", to: "Official" };
+    click();
+    await wait(10);
+    assert.equal(find("button").textContent, "刷新当前窗口");
+    assert.deepEqual(calls.slice(before), [["preview-thread", blockedId], ["confirm-thread", "once"]]);
+  });
+}
+
+test("provider action ignores unrelated, hidden, ambiguous and remote blocks and invalidates navigation", async t => {
+  const { window, calls, replies } = await codexMenuFixture(t);
+  const { page, find, row, click } = addProviderBlock(window, "Model provider blocked by policy", "Open provider settings");
+  await wait(10);
+  assert.equal(find("button"), null);
+  page.dataset.appShellActivePage = "false";
+  page.querySelector("h3").textContent = "Model provider mismatch";
+  await wait(10);
+  assert.equal(find("button"), null);
+  row.dataset.appActionSidebarThreadHostId = "ssh";
+  page.dataset.appShellActivePage = "true";
+  await wait(10);
+  assert.equal(find("button"), null);
+  row.dataset.appActionSidebarThreadHostId = "local";
+  const other = row.cloneNode();
+  other.dataset.sidebarArchiveThreadId = "01a27fb7-9d11-7cc0-b263-ec6170580ec9";
+  page.append(other);
+  await wait(10);
+  assert.equal(find("button"), null);
+  other.remove();
+  await wait(10);
+  replies["preview-thread"] = { status: "loaded" };
+  click();
+  await wait(10);
+  assert.match(find("[role=status]").textContent, /正在使用|仍在使用/);
+  replies["preview-thread"] = { status: "preview", id: "stale", from: "Provider", to: "Official" };
+  click();
+  await wait(10);
+  row.dataset.sidebarArchiveThreadId = other.dataset.sidebarArchiveThreadId;
+  click();
+  await wait(20);
+  assert.equal(find("button"), null, "old alert is never reused for the next thread");
+  assert.deepEqual(calls.at(-1), ["cancel-thread", "stale"]);
+  assert.ok(!calls.some(([action]) => action === "confirm-thread"));
+});
+
+test("provider action requires an active local row and exactly one current mismatch", async t => {
+  const { window, calls } = await codexMenuFixture(t);
+  window.location.hash = "#/local/" + blockedId;
+  const { page, row, find, click } = addProviderBlock(window);
+  row.remove();
+  await wait(15);
+  assert.equal(find("button"), null);
+  page.prepend(row);
+  await wait(15);
+  const before = calls.length;
+  const another = addProviderBlock(window);
+  click();
+  await wait(15);
+  assert.equal(find("button"), null);
+  assert.equal(another.find("button"), null);
+  assert.equal(calls.length, before);
+  another.page.remove();
+  await wait(15);
+  assert.equal(find("button").textContent, "迁移到当前线路");
+  page.setAttribute("inert", "");
+  await wait(15);
+  assert.equal(find("button"), null);
+  page.removeAttribute("inert");
+  await wait(15);
+  assert.equal(find("button").textContent, "迁移到当前线路");
+  const title = page.querySelector("h3").firstChild;
+  title.data = "因政策限制，无法使用此模型提供商";
+  await wait(15);
+  assert.equal(find("button"), null);
+  page.setAttribute("data-right-panel-composer-overlay-content", "true");
+  title.data = "模型提供商不匹配";
+  await wait(15);
+  assert.equal(find("button"), null);
+});
+
+test('Codex brand opens only the public website and does not request account data', async t => {
+  const { find, click, calls } = await codexMenuFixture(t, {
+    initial: { meta: { brandName: 'Fixture' }, 'open-link': true },
+    webActions: [['website', '官网'], ['homepage', '密钥帮助'], ['balance', '充值']],
+  });
+  const before = calls.length;
+  assert.equal(find('[data-cca-codex-action="website"]'), null);
+  assert.equal(find('[data-cca-codex-action="homepage"]'), null);
+  click('.panel-brand');
+  assert.deepEqual(calls.slice(before), [['open-link', 'website']]);
+});
+
+function savedCreditMenu(t, credit, clock) {
+  return codexMenuFixture(t, {
+    clock,
+    initial: {
+      meta: { brandName: 'Fixture', savedBalanceEnabled: true },
+      privacy: { hidden: false }, 'saved-balance': credit, 'open-link': true,
+    },
+    webActions: [['balance', '查余额 · 充值'], ['usage', '使用记录'], ['keys', 'API 密钥']],
+  });
+}
+
+test('Codex preload coalesces completed turns after 15 seconds and never queries while blurred', async t => {
+  // Keep the DOM and the test runner on their real clocks.
+  let now = 1_700_000_000_000;
+  const timers = new Map();
+  const clock = {
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, delay) {
+      const id = Symbol();
+      timers.set(id, { fn, at: now + delay });
+      return id;
+    },
+    clearTimeout: id => timers.delete(id),
+  };
+  function tick(ms) {
+    const until = now + ms;
+    for (;;) {
+      const due = [...timers].filter(([, timer]) => timer.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      now = due[1].at;
+      due[1].fn();
+    }
+    now = until;
+  }
+  const { window, calls, listeners } = await savedCreditMenu(t, { amountCny: 12.34, updatedAt: now }, clock);
+  const completed = listeners.get('cca:codex-account:turn-completed');
+  const reads = () => calls.filter(([action]) => action === 'saved-balance');
+  assert.deepEqual(reads(), [['saved-balance', undefined]]);
+  completed();
+  tick(100);
+  completed();
+  tick(100);
+  completed();
+  tick(14_799);
+  assert.equal(reads().length, 1);
+  tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(reads(), [['saved-balance', undefined], ['saved-balance', 'turn']]);
+  tick(30_000);
+  assert.equal(reads().length, 2, 'the burst must leave no trailing duplicate');
+  completed();
+  window.dispatchEvent(new window.Event('blur'));
+  tick(20_000);
+  completed();
+  tick(20_000);
+  assert.equal(reads().length, 2, 'neither pending nor new notifications may query in the background');
+});
+
+test('Codex shows saved credit on official at startup and keeps the amount during a refresh', async t => {
+  const first = Promise.withResolvers();
+  const { find, click, open, calls, replies } = await savedCreditMenu(t, first.promise);
+  const reads = () => calls.filter(([action]) => action === 'saved-balance');
+  assert.deepEqual(reads(), [['saved-balance', undefined]]);
+  open();
+  await wait(10);
+  assert.equal(reads().length, 1, 'opening during initialization must reuse the pending query');
+  const credit = { amountCny: 12.34, updatedAt: Date.now() };
+  first.resolve(credit);
+  await wait(10);
+  assert.equal(find('.badge').getAttribute('data-slot'), 'official');
+  assert.equal(find('.link-amount').textContent, '¥12.34');
+  assert.equal(find('.link-caption').textContent, '充值');
+  assert.match(find('.link-amount').title, /上次更新/);
+  assert.doesNotMatch(find('.trigger').title + find('.trigger').textContent, /12\.34/);
+  const refresh = Promise.withResolvers();
+  replies['saved-balance'] = refresh.promise;
+  click('.actions .refresh');
+  await wait(10);
+  assert.equal(reads().length, 2);
+  assert.equal(find('.link-amount').textContent, '¥12.34');
+  const timestamp = find('.link-amount').title;
+  refresh.resolve(credit);
+  await wait(10);
+  assert.equal(find('.link-amount').title, timestamp);
+  click('[data-cca-codex-action="balance"]');
+  assert.deepEqual(calls.at(-1), ['open-link', 'balance']);
+});
+
+test('Codex keeps ordinary web links on a failed saved query and discards stale and private amounts', async t => {
+  const { window, find, open, click, calls, replies } = await savedCreditMenu(t, null);
+  open();
+  await wait(10);
+  const link = '[data-cca-codex-action="balance"]';
+  assert.equal(find('.link-amount'), null);
+  assert.match(find(link).textContent, /查余额 · 充值/);
+  assert.match(find('[data-cca-codex-action="usage"]').textContent, /使用记录/);
+  assert.match(find('[data-cca-codex-action="keys"]').textContent, /API 密钥/);
+  click(link);
+  assert.deepEqual(calls.at(-1), ['open-link', 'balance']);
+  const late = Promise.withResolvers();
+  replies['saved-balance'] = late.promise;
+  click('.actions .refresh');
+  assert.equal(calls.at(-1)[0], 'saved-balance');
+  window.dispatchEvent(new window.Event('blur'));
+  late.resolve({ amountCny: 45.67, updatedAt: Date.now() });
+  await wait(10);
+  assert.doesNotMatch(find('.panel').innerHTML, /45\.67/);
+  replies['saved-balance'] = { amountCny: 0, updatedAt: Date.now() };
+  window.dispatchEvent(new window.Event('focus'));
+  open();
+  await wait(10);
+  assert.equal(find('.link-amount').textContent, '¥0.00');
+  replies.privacy = { hidden: true };
+  await wait(800);
+  assert.doesNotMatch(find('.panel').innerHTML, /¥0\.00/);
+  assert.match(find(link).textContent, /查余额 · 充值/);
+});
+
+test('Codex sign-in screen can open the fallback, use a saved gateway and explicitly reload the window', async t => {
+  const { window, find, click, replies, calls } = await codexMenuFixture(t, { initial: {
+    account: { mode: 'signed-out' },
+    'thread-info': { status: 'ok', totalThreads: 0 },
+    confirm: { status: 'committed', to: 'Provider' },
+  } });
+  const reload = t.mock.method(window.location, 'reload', () => {});
+  assert.equal(window.document.querySelector('#app-shell-sidebar'), null);
+  click('.trigger');
+  await wait(10);
+  assert.equal(find('.trigger').getAttribute('aria-expanded'), 'true');
+  assert.equal(find('.error-line').textContent, '');
+  assert.equal(find('.badge').getAttribute('data-state'), 'standby');
+  assert.equal(find('.actions button:first-child').textContent, '切换至 Fixture 网关');
+  click('.actions button:first-child');
+  await wait(10);
+  assert.deepEqual(calls.at(-1), ['preview', undefined]);
+  replies.account = { mode: 'provider' };
+  click('.actions .primary');
+  await wait(10);
+  assert.ok(calls.some(([action, id]) => action === 'confirm' && id === 'ticket'));
+  assert.equal(find('.error-line').textContent, '');
+  assert.equal(find('[data-cca-codex-secondary]').textContent, '刷新当前窗口');
+  assert.equal(reload.mock.callCount(), 0);
+  click('[data-cca-codex-secondary]');
+  assert.equal(reload.mock.callCount(), 1);
+  window.document.body.insertAdjacentHTML('beforeend', '<div data-conversation-role="user"></div>');
+  click('[data-cca-codex-secondary]');
+  assert.equal(reload.mock.callCount(), 1, 'a conversation appeared after the switch');
+  assert.notEqual(find('[data-cca-codex-secondary]').textContent, '刷新当前窗口');
+});
+
+test('A normal signed-in switch never offers a sign-in window reload', async t => {
+  const { window, find, click, open, replies } = await codexMenuFixture(t, { initial: {
+    'thread-info': { status: 'ok', totalThreads: 0 }, confirm: { status: 'committed', to: 'Provider' },
+  } });
+  const reload = t.mock.method(window.location, 'reload', () => {});
+  open();
+  await wait(10);
+  click('.actions button:first-child');
+  await wait(10);
+  replies.account = { mode: 'provider' };
+  click('.actions .primary');
+  await wait(10);
+  assert.equal(find('.badge').getAttribute('data-state'), 'active');
+  assert.notEqual(find('[data-cca-codex-secondary]').textContent, '刷新当前窗口');
+  assert.equal(reload.mock.callCount(), 0);
+});
+
+test('Only an explicit sign-out and a ready official route can clear the Codex account warning', async t => {
+  const { find, click, open, replies } = await codexMenuFixture(t, { initial: { account: { mode: 'unavailable' } } });
+  open();
+  await wait(10);
+  assert.match(find('.error-line').textContent, /账户状态暂不可用/);
+  replies.account = { mode: 'signed-out' };
+  replies.status = { status: 'unavailable' };
+  click('.actions .refresh');
+  await wait(10);
+  assert.match(find('.error-line').textContent, /账户状态暂不可用/);
+  assert.equal(find('.actions button:first-child').style.display, 'none');
+});
+
+test('Windows menu opens the same Codex panel once and unavailable reads never imply official mode', async t => {
+  const { find, click, open, calls, replies } = await codexMenuFixture(t);
+  open();
+  await wait(10);
+  const count = calls.length;
+  open();
+  assert.equal(calls.length, count);
+  assert.equal(find('.trigger').getAttribute('aria-expanded'), 'true');
+  replies.account = { mode: 'unavailable' };
+  replies.status = { status: 'unavailable' };
+  click('.actions button:last-child');
+  await wait(220);
+  const refresh = find('.actions button:last-child');
+  assert.equal(refresh.textContent, '刷新');
+  assert.equal(refresh.getAttribute('aria-label'), '刷新失败');
+  assert.equal(refresh.dataset.feedback, 'error');
+  assert.equal(find('.badge').getAttribute('data-slot'), 'unknown');
+  assert.doesNotMatch(find('.trigger').title, /官方订阅|未配置/);
+  assert.match(find('.error-line').textContent, /账户状态暂不可用/);
+});
+
+test('Codex distinguishes an unreadable route from a missing configuration', async t => {
+  const { find, open, click, replies } = await codexMenuFixture(t, { initial: { status: { status: 'unavailable' } } });
+  open();
+  await wait(10);
+  assert.equal(find('.badge').getAttribute('data-state'), 'unknown');
+  assert.match(find('.error-line').textContent, /线路状态暂不可用/);
+  assert.equal(find('.actions button:first-child').style.display, 'none');
+  replies.status = { status: 'unconfigured' };
+  click('.actions .refresh');
+  await wait(10);
+  assert.equal(find('.badge').getAttribute('data-state'), 'unconfigured');
+  click('.actions button:first-child');
+  assert.equal(find('.error-line').textContent, '尚未配置网关线路');
+});
+
+test('Codex fails closed on rejected details without claiming missing credentials or losing fallback links', async t => {
+  const { find, open, click, replies } = await codexMenuFixture(t, {
+    initial: {
+      status: { status: 'ready', from: 'Provider' },
+      account: { mode: 'provider', keyStatus: 'missing', homepageAvailable: true, hidden: true },
+      display: { active: false, hidden: true },
+    },
+    webActions: [['homepage', '首页'], ['balance', '充值']],
+  });
+  open();
+  await wait(10);
+  const homepage = '[data-cca-codex-action="homepage"]';
+  assert.equal(find(homepage), null);
+  assert.ok(find('[data-cca-codex-action="balance"]'));
+  assert.match(find('.error-line').textContent, /账户详情.*已隐藏/);
+  assert.doesNotMatch(find('.row .val').textContent, /密钥未配置/);
+  replies.display = { active: true, hidden: true };
+  click('.actions .refresh');
+  await wait(10);
+  assert.match(find('.row .val').textContent, /密钥未配置/);
+  assert.ok(find(homepage));
+  assert.equal(find('.error-line').textContent, '');
+});
+
+test('Codex clears a failed web link on retry and ignores older failures', async t => {
+  const { find, open, click, replies, calls } = await codexMenuFixture(t, {
+    webActions: [['balance', '充值'], ['usage', '使用记录']],
+  });
+  open();
+  await wait(10);
+  const link = '[data-cca-codex-action="balance"]';
+  replies['open-link'] = false;
+  click(link);
+  await wait(10);
+  assert.match(find('.error-line').textContent, /网页入口/);
+  const late = Promise.withResolvers();
+  replies['open-link'] = late.promise;
+  click('[data-cca-codex-action="usage"]');
+  replies['open-link'] = true;
+  click(link);
+  await wait(10);
+  assert.equal(find('.error-line').textContent, '');
+  late.resolve(false);
+  await wait(10);
+  assert.equal(find('.error-line').textContent, '');
+  assert.equal(calls.filter(([action]) => action === 'open-link').length, 3);
+});
+
+test('Codex cancels delayed previews after dismissing or blurring the panel', async t => {
+  const { window, find, click, open, close, calls, replies } = await codexMenuFixture(t);
+  const preview = replies.preview;
+  for (const dismiss of [close, () => window.dispatchEvent(new window.Event('blur'))]) {
+    open();
+    await wait(10);
+    const deferred = Promise.withResolvers();
+    replies.preview = deferred.promise;
+    click('.actions button:first-child');
+    assert.equal(find('.actions button:first-child').getAttribute('aria-busy'), 'false');
+    assert.equal(find('.row .muted').textContent, '当前线路');
+    dismiss();
+    deferred.resolve(preview);
+    await wait(10);
+    assert.deepEqual(calls.at(-1), ['cancel', 'ticket']);
+    assert.equal(find('.actions .primary').style.display, 'none');
+    assert.doesNotMatch(find('.note-line').textContent, /api\.fixture\.test/);
+  }
+});
+
+test('Codex ignores dismissed preview errors but reports a current conflict', async t => {
+  const { find, open, close, click, replies } = await codexMenuFixture(t);
+  for (const rejection of [false, true]) {
+    open();
+    await wait(10);
+    const late = Promise.withResolvers();
+    replies.preview = late.promise;
+    click('.actions button:first-child');
+    close();
+    open();
+    if (rejection) late.reject(new Error('disconnected'));
+    else late.resolve({ status: 'stale' });
+    await wait(10);
+    assert.equal(find('.error-line').textContent, '');
+    close();
+  }
+  open();
+  await wait(10);
+  replies.preview = { status: 'stale' };
+  click('.actions button:first-child');
+  await wait(10);
+  assert.match(find('.error-line').textContent, /配置已变化/);
+});
+
+test('Codex keeps a live reconnect check through a ready disk status until explicit recovery', async t => {
+  const { find, open, close, click, replies, calls } = await codexMenuFixture(t);
+  open();
+  await wait(10);
+  replies['confirm-sync'] = { status: 'reconnect' };
+  click('.actions button:first-child');
+  await wait(10);
+  click('.actions .primary');
+  await wait(10);
+  const recover = '.actions button:nth-last-child(2)';
+  assert.equal(find(recover).textContent, '核对结果');
+  assert.equal(find(recover).style.display, '');
+  close();
+  replies.account = { mode: 'provider', keyStatus: 'unknown' };
+  replies.status = { status: 'ready', from: 'Provider' };
+  open();
+  await wait(10);
+  assert.match(find('.note-line').textContent, /重连后核对/);
+  assert.equal(find(recover).style.display, '');
+  assert.equal(calls.some(([name]) => name === 'recover'), false);
+  replies.recover = { status: 'recovered', to: 'Provider' };
+  click(recover);
+  await wait(10);
+  assert.deepEqual(calls.filter(([name]) => name === 'recover'), [['recover', undefined]]);
+  assert.equal(find(recover).style.display, 'none');
+  assert.match(find('.note-line').textContent, /已切换至Fixture 网关/);
+});
+
+test('Codex cancels an issued preview exactly once on close or blur', async t => {
+  const { window, open, close, click, replies, calls } = await codexMenuFixture(t);
+  for (const reason of ['close', 'blur']) {
+    open();
+    await wait(10);
+    replies.preview = { ...replies.preview, id: reason };
+    click('.actions button:first-child');
+    await wait(10);
+    if (reason === 'blur') window.dispatchEvent(new window.Event('blur'));
+    close();
+  }
+  assert.deepEqual(calls.filter(([action]) => action === 'cancel'), [['cancel', 'close'], ['cancel', 'blur']]);
+  assert.equal(calls.some(([action]) => action.startsWith('confirm')), false);
+});
+
+test('Codex separates a blocked migration from a verified pending route after a successful switch', async t => {
+  const { find, open, click, replies, calls } = await codexMenuFixture(t);
+  open();
+  await wait(10);
+  click('.actions button:first-child');
+  await wait(10);
+  replies.account = { mode: 'provider', keyStatus: 'valid', hidden: true };
+  replies['thread-info'] = { status: 'ok', canSyncLive: true, totalThreads: 1, mismatchedThreads: 1 };
+  replies['confirm-sync'] = { status: 'committed', to: 'Provider', syncStatus: 'pending' };
+  click('.actions .primary');
+  await wait(10);
+  const recover = '.actions button:nth-last-child(2)';
+  const blocked = find('.error-line').textContent;
+  assert.match(blocked, /旧会话尚未迁移.*待处理.*刷新.*工作台/);
+  assert.doesNotMatch(blocked, /核对结果/);
+  assert.match(find('.note-line').textContent, /已切换至Fixture 网关/);
+  assert.equal(find(recover).style.display, 'none');
+
+  replies['sync-history'] = { status: 'pending' };
+  click('.conversation-toggle');
+  assert.match(find('[data-cca-codex-secondary]').textContent, /迁移 1 条/);
+  click('[data-cca-codex-secondary]');
+  await wait(10);
+  assert.equal(calls.at(-1)[0], 'sync-history');
+  assert.equal(find('.error-line').textContent, blocked);
+  assert.equal(find(recover).style.display, 'none');
+
+  replies.status = { status: 'pending' };
+  click('.actions .refresh');
+  await wait(10);
+  assert.match(find('.note-line').textContent, /切换结果待核对/);
+  assert.equal(find(recover).style.display, '');
+  assert.equal(find('.error-line').textContent, '');
+  assert.equal(calls.some(([action]) => action === 'recover' || action === 'fork'), false);
+});
+
+test('Codex shows the preview destination during both commits and submits the ticket only once', async t => {
+  for (const migrate of [true, false]) {
+    const from = migrate ? 'Official' : 'Provider';
+    const to = migrate ? 'Provider' : 'Official';
+    const target = migrate ? 'Fixture 网关' : '官方订阅';
+    const ticket = 'ticket-' + to;
+    const action = migrate ? 'confirm-sync' : 'confirm';
+    const request = Promise.withResolvers();
+    const { find, click, open, close, calls } = await codexMenuFixture(t, { initial: {
+      account: { mode: from.toLowerCase() },
+      status: { status: 'ready', from },
+      preview: { status: 'preview', from, to, id: ticket },
+      [action]: request.promise,
+    } });
+    const button = find('.actions button:first-child');
+    open();
+    await wait(10);
+    click('.actions button:first-child');
+    await wait(10);
+    assert.equal(button.getAttribute('aria-busy'), 'false');
+    assert.match(find('.note-line').textContent, /迁移旧会话会重启后端/);
+    click(migrate ? '.actions .primary' : '[data-cca-codex-confirm-secondary]');
+    assert.equal(button.style.display, '');
+    assert.equal(button.disabled, true);
+    assert.equal(button.classList.contains('switching'), true);
+    assert.equal(button.getAttribute('aria-busy'), 'true');
+    assert.ok(button.getAttribute('aria-label').includes(target));
+    assert.equal(find('.row .muted').textContent, '目标线路');
+    assert.equal(find('.row .val').textContent, target);
+    assert.equal(find('.badge').getAttribute('data-slot'), from.toLowerCase());
+    assert.equal(find('.actions .primary').style.display, 'none');
+    assert.equal(find('.note-line').textContent, '');
+    click('.actions button:first-child');
+    click('.actions .primary');
+    click('[data-cca-codex-confirm-secondary]');
+    close();
+    open();
+    assert.equal(button.getAttribute('aria-busy'), 'true');
+    assert.deepEqual(calls.filter(([name]) => ['preview', 'confirm', 'confirm-sync', 'cancel'].includes(name)),
+      [['preview', undefined], [action, ticket]]);
+    if (migrate) request.resolve({ status: 'committed-synced', to });
+    else request.reject(new Error('IPC failed'));
+    await wait(10);
+    assert.equal(button.getAttribute('aria-busy'), 'false');
+    assert.equal(button.disabled, false);
+    assert.equal(find('.row .muted').textContent, '当前线路');
+    assert.equal(find('.row .val').textContent, 'Fixture 网关');
+    if (migrate) assert.match(find('.note-line').textContent, /已切换至.*迁移全部旧会话/);
+    else assert.match(find('.error-line').textContent, /线路切换暂不可用/);
+  }
+});
+
+test('Codex communicates a committed route and a failed history migration independently', async t => {
+  const { find, click, open, replies } = await codexMenuFixture(t);
+  open();
+  await wait(10);
+  click('.actions button:first-child');
+  await wait(10);
+  replies.account = { mode: 'provider', keyStatus: 'valid', hidden: true };
+  click('.actions .primary');
+  await wait(10);
+  assert.match(find('.note-line').textContent, /已切换至Fixture 网关/);
+  assert.match(find('.error-line').textContent, /旧会话库.*占用/);
+  assert.equal(find('.badge').getAttribute('data-slot'), 'provider');
+});
+
+test('Codex offers migration only in the switch preview and can leave old conversations untouched', async t => {
+  const { window, find, click, open, replies, calls } = await codexMenuFixture(t);
+  window.location.hash = '#/local/abcd1234';
+  replies['thread-info'] = { status: 'ok', canSyncLive: true, threadActive: true, threadSlot: 'Official' };
+  open();
+  await wait(10);
+  const primary = find('.actions .primary');
+  const secondary = find('[data-cca-codex-confirm-secondary]');
+  assert.equal(primary.style.display, 'none');
+  assert.equal(secondary.style.display, 'none');
+  click('.actions button:first-child');
+  await wait(10);
+  assert.equal(primary.textContent, '切换并迁移旧会话（约 2 秒）');
+  assert.equal(secondary.style.display, '');
+  assert.equal(secondary.textContent, '仅切换线路');
+  assert.match(secondary.title, /免重启.*旧会话保持原线路/);
+  assert.match(find('.note-line').textContent, /重启后端，中断当前回复.*仅切换线路.*免重启/);
+  replies.confirm = { status: 'committed', to: 'Provider' };
+  replies.account = { mode: 'provider', keyStatus: 'valid', hidden: true };
+  replies['thread-info'].mismatchedThreads = 1;
+  click('[data-cca-codex-confirm-secondary]');
+  await wait(10);
+  assert.deepEqual(calls.filter(([action]) => action.startsWith('confirm')), [['confirm', 'ticket']]);
+  assert.equal(secondary.style.display, 'none');
+  assert.match(find('.note-line').textContent, /展开对话详情/);
+  assert.equal(find('.conversation-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(find('.sub-actions').style.display, 'none');
+  click('.conversation-toggle');
+  assert.equal(find('.sub-actions').style.display, 'flex');
+  assert.match(find('[data-cca-codex-secondary]').textContent, /迁移 1 条旧会话到Fixture 网关/);
+  assert.match(find('[data-cca-codex-tertiary]').textContent, /分支当前对话.*免重启/);
+  assert.equal(calls.some(([action]) => ['sync-history', 'fork'].includes(action)), false);
+});
+
+test('Codex does not ask to restart an empty history', async t => {
+  const { find, click, open, replies, calls } = await codexMenuFixture(t);
+  replies['thread-info'] = { status: 'ok', canSyncLive: true, totalThreads: 0, mismatchedThreads: 0 };
+  open();
+  await wait(10);
+  click('.actions button:first-child');
+  await wait(10);
+  assert.equal(find('.choice-title').textContent, '确认切换线路？');
+  assert.equal(find('[data-cca-codex-confirm-secondary]').style.display, 'none');
+  click('.actions .primary');
+  assert.deepEqual(calls.at(-1), ['confirm', 'ticket']);
+});
+
+test('Codex does not offer a restart if migration capability is unknown', async t => {
+  const { find, click, open, replies, calls } = await codexMenuFixture(t);
+  replies['thread-info'] = { status: 'unavailable' };
+  open();
+  await wait(10);
+  click('.actions button:first-child');
+  await wait(10);
+  assert.match(find('.note-line').textContent, /仅切换新会话/);
+  assert.equal(find('.actions .primary').textContent, '确认切换');
+  assert.equal(find('[data-cca-codex-confirm-secondary]').style.display, 'none');
+  click('.actions .primary');
+  assert.deepEqual(calls.at(-1), ['confirm', 'ticket']);
+});
+
+test('Codex popover keeps a fresh balance on open without a duplicate request and clears on blur', async t => {
+  const { Window } = await import('happy-dom');
+  const window = new Window({ url: 'app://-/index.html', width: 1200, height: 720 });
+  const { document } = window;
   t.after(() => window.happyDOM.close());
   document.documentElement.dataset.codexWindowType = 'electron';
-  document.body.innerHTML = `<div data-app-shell-frame data-app-shell-application-menu-bar="true" data-app-shell-sidebar-open="false">
-    <button data-app-shell-sidebar-trigger aria-controls="app-shell-sidebar" aria-expanded="false">Open sidebar</button>
-    <div id="app-shell-sidebar"></div>
-  </div>`;
-  vm.runInNewContext(source, {
-    document, window, MutationObserver: window.MutationObserver, process: { isMainFrame: true },
-    location: { protocol: 'app:', hostname: '-' }, setTimeout, clearTimeout,
-    require: () => ({ ipcRenderer: {
-      invoke: async (...args) => { calls.push(args); },
-      on: (channel, handler) => handlers.set(channel, handler),
-      removeListener: (channel, handler) => {
-        assert.equal(handlers.get(channel), handler);
-        handlers.delete(channel);
-      },
-    }}),
-  });
-  const openMenu = () => handlers.get('cca:codex-account:open')();
-  const topbar = () => document.querySelector('[data-cca-account-topbar]');
-  const footer = () => document.querySelector('[data-cca-account-footer]');
-  const panel = () => document.querySelector('[data-cca-account-portal]');
-  const frame = document.querySelector('[data-app-shell-frame]');
-  const sidebar = document.getElementById('app-shell-sidebar');
-  window.dispatchEvent(new window.Event('DOMContentLoaded'));
-  assert.equal(topbar().previousElementSibling.textContent, 'Open sidebar');
-  assert.equal(panel(), null);
-  topbar().click();
-  assert.equal(panel(), null, 'scripted clicks cannot open the panel');
-  openMenu();
-  const floating = panel();
-  assert.equal(topbar().getAttribute('aria-expanded'), 'true');
-  assert.equal(floating.parentElement, frame);
-  assert.equal(floating.querySelector('[data-cca-account-amount]').textContent, '');
-  assert.equal(document.activeElement.textContent, '刷新余额与密钥状态');
-  openMenu();
-  assert.equal(panel(), floating);
-  assert.equal(document.querySelectorAll('[data-cca-account-portal]').length, 1);
-  assert.deepEqual(calls, [], 'opening an entry starts neither a query nor a switch');
-  frame.setAttribute('data-app-shell-sidebar-open', 'true');
-  sidebar.innerHTML = '<button aria-label="Mode: Codex">Codex</button>';
-  await wait(25);
-  assert.equal(topbar(), null);
-  assert.ok(!floating.isConnected);
-  assert.equal(panel().parentElement, sidebar);
-  openMenu();
-  assert.equal(panel().parentElement, sidebar);
-
-  const nativeFooter = document.createElement('div');
-  nativeFooter.innerHTML = `<div data-native-profile-row><div class="sidebar-item">
-    <div><button aria-label="打开个人资料菜单"></button></div>
-  </div></div>`;
-  sidebar.append(nativeFooter);
-  await wait(25);
-  const profileRow = nativeFooter.querySelector('[data-native-profile-row]');
-  assert.equal(footer().nextElementSibling, profileRow);
-  assert.equal(panel(), null);
-  footer().click();
-  assert.equal(panel(), null, 'scripted clicks cannot open the footer panel');
-  footer().getBoundingClientRect = () => ({top: window.innerHeight - 80});
-  openMenu();
-  const aboveFooter = panel();
-  assert.equal(footer().getAttribute('aria-expanded'), 'true');
-  assert.equal(aboveFooter.parentElement, frame);
-  assert.equal(aboveFooter.style.bottom, '80px');
-  assert.equal(aboveFooter.querySelector('[data-cca-account-amount]').textContent, '');
-  assert.deepEqual(calls, []);
-
-  const replacement = profileRow.cloneNode(true);
-  replacement.querySelector('button').setAttribute('aria-label', 'Open profile menu');
-  profileRow.replaceWith(replacement);
-  await wait(25);
-  assert.ok(!aboveFooter.isConnected);
-  assert.equal(footer().nextElementSibling, replacement);
-  assert.equal(footer().getAttribute('aria-expanded'), 'false');
-  assert.equal(panel(), null);
-  const duplicate = replacement.cloneNode(true);
-  nativeFooter.append(duplicate);
-  await wait(25);
-  assert.equal(footer(), null);
-  assert.equal(panel().parentElement, sidebar);
-  duplicate.remove();
-  await wait(25);
-  assert.equal(footer().nextElementSibling, replacement);
-  assert.equal(panel(), null);
-  sidebar.querySelector('button').textContent = 'ChatGPT';
-  await wait(25);
-  openMenu();
-  assert.equal(panel(), null);
-  assert.equal(footer(), null);
-  window.dispatchEvent(new window.Event('pagehide'));
-  assert.equal(handlers.size, 0);
+  const preload = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
+  const calls = [];
+  const sandbox = {
+    document, window, NodeFilter: window.NodeFilter,
+    MutationObserver: window.MutationObserver, ResizeObserver: window.ResizeObserver,
+    process: { isMainFrame: true }, location: window.location, setTimeout, clearTimeout,
+    require: () => ({ ipcRenderer: { invoke: async (...args) => {
+      calls.push(args);
+      if (args[1] === 'meta') return { brandName: 'Fixture' };
+      if (args[1] === 'account') return { mode: 'provider', keyStatus: 'valid', hidden: false, balanceCny: 56.79 };
+      return { active: true, hidden: false };
+    } } }),
+  };
+  runPortalPreload(preload, sandbox);
+  await wait(30);
+  const shadow = document.getElementById('cca-codex-portal-host').shadowRoot;
+  const toggle = shadow.querySelector('[data-cca-codex-toggle="1"]');
+  const panel = shadow.querySelector('.panel');
+  const balance = shadow.querySelector('.balance-row');
+  const label = toggle.querySelector('.brand-label');
+  assert.equal(label.textContent, 'Fixture');
+  assert.doesNotMatch(toggle.title, /56\.79/);
+  assert.ok(balance.textContent.includes('56.79'));
+  assert.equal(panel.classList.contains('open'), false);
+  const click = new window.MouseEvent('click', { bubbles: true });
+  Object.defineProperty(click, 'isTrusted', { value: true });
+  toggle.dispatchEvent(click);
+  await wait(30);
+  assert.equal(panel.classList.contains('open'), true);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(calls.filter(args => args[1] === 'account').length, 1);
+  assert.ok(balance.textContent.includes('56.79'));
+  assert.equal(shadow.querySelectorAll('.panel').length, 1);
+  window.dispatchEvent(new window.Event('blur'));
+  assert.equal(balance.textContent.includes('56.79'), false);
+  assert.equal(label.textContent, 'Fixture');
+  assert.doesNotMatch(toggle.title + toggle.getAttribute('aria-label'), /56\.79/);
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }));
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(panel.classList.contains('open'), false);
 });

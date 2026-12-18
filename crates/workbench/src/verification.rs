@@ -4,15 +4,33 @@
 
 use crate::operation_guard::OperationPhase;
 use crate::redaction::{sanitize_endpoint_url_for_audit_with_secrets, scrub_known_secrets_in_text};
-use crate::{ErrorCode, WorkbenchError};
+use crate::{ConnectionClient, ErrorCode, WorkbenchError};
 use chrono::Utc;
 use tx_engine::AuditRecord;
 use verifier::evidence::{
-    verify_evidence_controlled, VerificationEstimate, VerificationEvidence, VerificationSelection,
+    verify_evidence_with_auth, VerificationEstimate, VerificationEvidence, VerificationSelection,
 };
 use verifier::{
-    verify_models_controlled, ApiProtocol, ModelsCheckReport, RedirectMode, VerifierError,
+    verify_models_with_auth, ApiProtocol, AuthMode, ModelsCheckReport, RedirectMode, VerifierError,
 };
+
+// Match each client's runtime credentials without changing the wire protocol or
+// issuing extra requests. Manually entered keys use the protocol's default.
+fn verification_auth(
+    client: Option<ConnectionClient>,
+    protocol: ApiProtocol,
+) -> Result<AuthMode, WorkbenchError> {
+    use ConnectionClient::{Antigravity, ClaudeCode, ClaudeDesktop, Codex};
+    match (client, protocol) {
+        (Some(ClaudeCode | ClaudeDesktop), ApiProtocol::Anthropic) => Ok(AuthMode::ClaudeBearer),
+        (None, _)
+        | (Some(Codex | Antigravity), ApiProtocol::OpenAi)
+        | (Some(Antigravity), ApiProtocol::Gemini) => Ok(AuthMode::ProtocolDefault),
+        _ => Err(WorkbenchError::precondition(
+            "核验协议与配置的客户端不匹配，请重新选择配置。",
+        )),
+    }
+}
 
 fn sanitize_verifier_error(err: VerifierError, api_key: &str) -> WorkbenchError {
     let code = match &err {
@@ -48,10 +66,12 @@ pub async fn run_model_verification(
     api_key: String,
     baseline_api_key: Option<String>,
     plan_id: String,
+    client: Option<ConnectionClient>,
     coordinator: &crate::coordinator::OperationCoordinator,
 ) -> Result<VerificationEvidence, WorkbenchError> {
     let target = privacy_redact::SecretString::new(api_key);
     let baseline = privacy_redact::SecretString::new(baseline_api_key.unwrap_or_default());
+    let auth = verification_auth(client, selection.protocol)?;
     let secrets = [
         target.expose_secret().trim(),
         baseline.expose_secret().trim(),
@@ -60,16 +80,22 @@ pub async fn run_model_verification(
         coordinator
             .operation_tracker
             .enter("verify-evidence", "", OperationPhase::Verifying);
-    let report =
-        verify_evidence_controlled(&selection, secrets[0], secrets[1], &plan_id, guard.token())
-            .await
-            .map_err(|error| {
-                let failure = sanitize_verifier_error(error, secrets[0]);
-                WorkbenchError::new(
-                    failure.code,
-                    scrub_known_secrets_in_text(&failure.message, &secrets),
-                )
-            })?;
+    let report = verify_evidence_with_auth(
+        &selection,
+        secrets[0],
+        auth,
+        secrets[1],
+        &plan_id,
+        guard.token(),
+    )
+    .await
+    .map_err(|error| {
+        let failure = sanitize_verifier_error(error, secrets[0]);
+        WorkbenchError::new(
+            failure.code,
+            scrub_known_secrets_in_text(&failure.message, &secrets),
+        )
+    })?;
     guard.transition(OperationPhase::Finishing)?;
     coordinator.audit_store.try_push(AuditRecord {
         timestamp: Utc::now().to_rfc3339(),
@@ -83,10 +109,11 @@ pub async fn run_model_verification(
         backup_path: None,
         files: vec![],
         note: format!(
-            "深度核验完成 {} 个项目，发送 {} / {} 次计划请求。",
+            "深度核验完成 {} 个项目，尝试 {} / {} 次计划请求，收到 {} 次 HTTP 响应。",
             report.probe_reports.len(),
-            report.completed_requests,
-            report.planned_requests
+            report.attempted_requests,
+            report.planned_requests,
+            report.completed_requests
         ),
     })?;
     Ok(report)
@@ -163,7 +190,8 @@ pub async fn verify_endpoint_models(
     protocol: String,
     coordinator: &crate::coordinator::OperationCoordinator,
 ) -> Result<ModelsCheckReport, WorkbenchError> {
-    verify_endpoint_models_with_redirects(base_url, api_key, protocol, false, coordinator).await
+    verify_endpoint_models_with_redirects(base_url, api_key, protocol, false, None, coordinator)
+        .await
 }
 
 pub async fn verify_endpoint_models_with_redirects(
@@ -171,6 +199,7 @@ pub async fn verify_endpoint_models_with_redirects(
     api_key: String,
     protocol: String,
     allow_same_origin_redirects: bool,
+    client: Option<ConnectionClient>,
     coordinator: &crate::coordinator::OperationCoordinator,
 ) -> Result<ModelsCheckReport, WorkbenchError> {
     let secret = privacy_redact::SecretString::new(api_key);
@@ -186,9 +215,11 @@ pub async fn verify_endpoint_models_with_redirects(
     let proto = match protocol.as_str() {
         "anthropic" => ApiProtocol::Anthropic,
         "gemini" => ApiProtocol::Gemini,
-        _ => ApiProtocol::OpenAi,
+        "openai" | "open-ai" => ApiProtocol::OpenAi,
+        _ => return Err(WorkbenchError::precondition("核验协议无效。")),
     };
-    let report = verify_models_controlled(&base_url, api_key, proto, mode, guard.token())
+    let auth = verification_auth(client, proto)?;
+    let report = verify_models_with_auth(&base_url, api_key, proto, auth, mode, guard.token())
         .await
         .map_err(|e| sanitize_verifier_error(e, api_key))?;
     guard.transition(OperationPhase::Finishing)?;
@@ -206,6 +237,34 @@ mod tests {
     use super::*;
     use crate::audit_store::AuditStore;
     use verifier::AuthEvidence;
+
+    #[test]
+    fn verification_matches_the_client_and_keeps_manual_anthropic_keys_separate() {
+        use ApiProtocol::{Anthropic, Gemini, OpenAi};
+        use ConnectionClient::{Antigravity, ClaudeCode, ClaudeDesktop, Codex};
+        for protocol in [OpenAi, Anthropic, Gemini] {
+            assert_eq!(
+                verification_auth(None, protocol).unwrap(),
+                AuthMode::ProtocolDefault
+            );
+            assert_eq!(
+                verification_auth(Some(Codex), protocol).is_ok(),
+                protocol == OpenAi
+            );
+            assert_eq!(
+                verification_auth(Some(Antigravity), protocol).is_ok(),
+                protocol != Anthropic
+            );
+            for client in [ClaudeCode, ClaudeDesktop] {
+                let auth = verification_auth(Some(client), protocol);
+                if protocol == Anthropic {
+                    assert_eq!(auth.unwrap(), AuthMode::ClaudeBearer);
+                } else {
+                    assert!(auth.is_err());
+                }
+            }
+        }
+    }
 
     #[test]
     fn verification_audit_record_scrubs_known_api_key_from_url_path_before_persisting() {

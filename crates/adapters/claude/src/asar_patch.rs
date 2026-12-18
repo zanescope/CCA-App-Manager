@@ -4,25 +4,27 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-#[path = "token_count.rs"]
-mod token_count;
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use asar_core::{parse_asar_bytes, AsarPatchSpec};
 use i18n_pack::js_module_resolver::{
-    extract_imports_bare_packages, is_readonly_js_consumer_candidate, normalize_archive_rel_path,
-    ArchiveModuleIndex, ResolveOutcome,
+    normalize_archive_rel_path, ArchiveModuleIndex, ResolveOutcome,
 };
 pub use i18n_pack::js_patch::JsLiteralPatchStats;
 use i18n_pack::js_patch::{
-    extract_module_loader_hints, patch_js_menu_literals_with_options, prioritize_nm_candidates,
-    scan_over_budget_readonly_imports, visit_js_module_patches, ArchiveAnalysisLimits,
-    ArchiveJsModule, JsPatchOptions, OverBudgetReadonlyScan,
+    patch_js_menu_literals_with_options, ArchiveAnalysisLimits, ArchiveJsModule, ArchiveSource,
+    JsModuleBatch, JsPatchOptions, FULL_LOAD_NM_THRESHOLD,
 };
 use i18n_pack::{lint_pack, LocalizationPack, PackLocale, TargetApp};
 
-use crate::{should_skip_js_replacement, ClaudeError, Result, STRUCTURAL_JS_LITERALS};
+use crate::{should_skip_js_replacement, ClaudeError, Result};
+
+#[path = "reviewed/mod.rs"]
+mod reviewed;
+#[path = "subscription.rs"]
+mod subscription;
+#[path = "token_count.rs"]
+mod token_count;
 
 #[derive(Debug, Clone)]
 pub struct ClaudeDualAsarPatchPlan {
@@ -39,31 +41,23 @@ pub struct ClaudeDualAsarPatchPlan {
     pub pack_sha256: String,
 }
 
+fn claude_js_options() -> JsPatchOptions<'static> {
+    JsPatchOptions {
+        extra_structural_props: &["aria-keyshortcuts"],
+        extra_skip_literal: Some(&should_skip_js_replacement),
+    }
+}
+
 /// Lexically and structurally scan Claude Desktop JS bundles and replace only safe UI string
 /// literals present in `dictionary`, delegating to the shared `i18n_pack::js_patch` engine.
 pub fn patch_claude_js_literals(
     source: &str,
     dictionary: &BTreeMap<String, String>,
 ) -> (JsLiteralPatchStats, String) {
-    let skip_fn = |decoded: &str, preceding_ctx: &str| {
-        STRUCTURAL_JS_LITERALS.contains(&decoded.trim())
-            || should_skip_js_replacement(decoded, preceding_ctx)
-    };
-    patch_js_menu_literals_with_options(
-        source,
-        dictionary,
-        &JsPatchOptions {
-            extra_structural_props: &["aria-keyshortcuts"],
-            extra_skip_literal: Some(&skip_fn),
-        },
-    )
+    patch_js_menu_literals_with_options(source, dictionary, &claude_js_options())
 }
 
-const MAX_READONLY_NM_FILE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_OVER_BUDGET_SCAN_BYTES: usize = 32 * 1024 * 1024;
 const MAX_I18N_JSON_BYTES: usize = 16 * 1024 * 1024;
-const FULL_LOAD_NM_THRESHOLD: usize = 64;
-const MAX_DEMAND_NM_FILES: usize = 256;
 
 fn read_embedded_json_object(
     parsed: &asar_core::ParsedAsar,
@@ -177,6 +171,7 @@ fn patch_claude_language_whitelist(
 struct JsonCatalogPatchArgs<'a> {
     target_rel_path: &'a str,
     sibling_locale_path: Option<&'a str>,
+    localize_hk_shell: bool,
     emit_locale_path: Option<&'a str>,
     pack_json_catalog: &'a BTreeMap<String, String>,
     full_dictionary: &'a BTreeMap<String, String>,
@@ -191,9 +186,57 @@ fn patch_json_i18n_catalog(
     let Some(mut catalog) = read_embedded_json_object(parsed, args.target_rel_path) else {
         return Ok(());
     };
-    let sibling = args
+    let mut sibling = args
         .sibling_locale_path
         .and_then(|p| read_embedded_json_object(parsed, p));
+    // These repeated words originate in the official shell, which takes
+    // priority over the pack. Limit edits to the reviewed IDs and wording.
+    let mut corrected = false;
+    if let Some(messages) = sibling.as_mut() {
+        for (key, value) in messages.iter_mut() {
+            let serde_json::Value::String(text) = value else {
+                continue;
+            };
+            let fixed = match key.as_str() {
+                "4T2oXhoN6K" | "4duD3GQOwb" | "Hi3O8oQmoX" | "wh1rgE0O35" => {
+                    text.replace("資料資料夾", "資料目錄")
+                }
+                "ZGBRnVVCUF" => text
+                    .replace("中斷連接連接器", "中斷與連接器的連線")
+                    .replace("連接連接器", "連線至連接器")
+                    .replace("连接连接器", "连接到连接器"),
+                _ => continue,
+            };
+            if fixed != *text {
+                *text = fixed;
+                corrected = true;
+            }
+        }
+        // HK emits its full merged locale below. For CN/TW keep every
+        // unrelated official shell entry, including any shell-only keys.
+        if corrected && args.emit_locale_path.is_none() {
+            if let Some(path) = args.sibling_locale_path {
+                target.spec.replace_output(
+                    path.to_owned(),
+                    serde_json::to_vec(messages)
+                        .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?,
+                    target.sink,
+                )?;
+                target.patched_entries.push(path.to_owned());
+            }
+        }
+    }
+    // Claude shares zh-Hant between Taiwan and Hong Kong. Localize the
+    // official shell as well as the English fallback on the HK path.
+    if args.localize_hk_shell {
+        for value in sibling.iter_mut().flat_map(|m| m.values_mut()) {
+            if let serde_json::Value::String(text) = value {
+                if let std::borrow::Cow::Owned(hk) = i18n_pack::hong_kong_text(text) {
+                    *text = hk;
+                }
+            }
+        }
+    }
     let mut replaced = 0usize;
     let mut already_localized = 0usize;
 
@@ -289,34 +332,6 @@ fn patch_json_i18n_catalog(
     Ok(())
 }
 
-fn is_js_file_path(relative_path: &str) -> bool {
-    let lower = relative_path.to_ascii_lowercase();
-    lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")
-}
-
-fn is_node_modules_path(relative_path: &str) -> bool {
-    let lower = relative_path.to_ascii_lowercase();
-    lower.starts_with("node_modules/") || lower.contains("/node_modules/")
-}
-
-fn is_package_json_path(relative_path: &str) -> bool {
-    let lower = relative_path.to_ascii_lowercase();
-    lower == "package.json" || lower.ends_with("/package.json")
-}
-
-fn node_modules_package_name(relative_path: &str) -> Option<String> {
-    let norm = relative_path.replace('\\', "/");
-    let after_nm = norm.rsplit_once("node_modules/").map(|(_, rest)| rest)?;
-    let mut segs = after_nm.split('/').filter(|s| !s.is_empty());
-    let first = segs.next()?;
-    if first.starts_with('@') {
-        let second = segs.next()?;
-        Some(format!("{first}/{second}"))
-    } else {
-        Some(first.to_owned())
-    }
-}
-
 type CombinedPatchPlan = (
     AsarPatchSpec,
     JsLiteralPatchStats,
@@ -338,7 +353,9 @@ fn plan_combined_asars(
     let dual = parsed_secondary.is_some();
 
     let mut package_jsons: BTreeMap<String, String> = BTreeMap::new();
-    let mut modules: Vec<ArchiveJsModule> = Vec::new();
+    // Collect identities first. On a cache hit the reader can retire the
+    // source of an unchanged module before reading the next one.
+    let mut pending = Vec::new();
     // Parallel origin tracking: `(is_secondary, original_relative_path)`.
     let mut module_origins: Vec<(bool, String)> = Vec::new();
     // Candidate read-only `node_modules/` files: `(prefixed_path, size, is_secondary, orig_path)`.
@@ -350,163 +367,58 @@ fn plan_combined_asars(
         HashMap::new();
     let mut limits = ArchiveAnalysisLimits::default();
 
-    let mut ingest_archive = |parsed: &asar_core::ParsedAsar,
-                              prefix: &str,
-                              is_secondary: bool|
-     -> Result<()> {
-        for entry in parsed.list_entries()? {
+    let mut ingest_archive = |parsed: &asar_core::ParsedAsar, prefix: &str, is_secondary: bool| {
+        for entry in parsed.entries() {
             let prefixed = if prefix.is_empty() {
                 entry.relative_path.clone()
             } else {
                 format!("{prefix}{}", entry.relative_path)
             };
-            let is_pkg_json = is_package_json_path(&entry.relative_path);
-            let is_patchable_js = is_js_file_path(&entry.relative_path);
-            let is_readonly_js =
-                !is_patchable_js && is_readonly_js_consumer_candidate(&entry.relative_path);
-            if entry.unpacked || entry.is_symlink {
-                let kind = if entry.unpacked {
-                    "unpacked"
-                } else {
-                    "symlink"
-                };
-                if is_pkg_json {
-                    limits.omitted_package_jsons.insert(prefixed.clone());
-                    if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
-                        limits.omitted_readonly_pkgs.insert(pkg);
-                    }
-                    limits
-                        .degraded_reasons
-                        .push(format!("{prefixed}:{kind}_package_json"));
-                } else if is_patchable_js || is_readonly_js {
-                    if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
-                        limits.omitted_readonly_pkgs.insert(pkg);
-                    }
-                    limits.omitted_readonly_paths.insert(prefixed.clone());
-                    limits.degraded_reasons.push(format!("{prefixed}:{kind}"));
-                } else {
+            match limits.classify_source(
+                &prefixed,
+                entry.size,
+                entry.unpacked,
+                entry.is_symlink,
+                || parsed.read_entry_utf8(&entry.relative_path).ok(),
+            ) {
+                ArchiveSource::PackageJson(raw) => {
+                    package_jsons.insert(prefixed, raw);
+                }
+                ArchiveSource::Dependency => nm_candidates.push((
+                    prefixed,
+                    entry.size,
+                    is_secondary,
+                    entry.relative_path.clone(),
+                )),
+                ArchiveSource::Script { read_only } => {
+                    pending.push((
+                        prefixed,
+                        is_secondary,
+                        entry.relative_path.clone(),
+                        read_only,
+                    ));
+                }
+                ArchiveSource::Other => {
                     other_entries.insert(
                         normalize_archive_rel_path(&prefixed),
                         (
                             prefixed,
                             entry.size,
                             is_secondary,
-                            entry.relative_path,
+                            entry.relative_path.clone(),
                             entry.unpacked,
                             entry.is_symlink,
                         ),
                     );
                 }
-                continue;
+                ArchiveSource::Omitted => {}
             }
-            if is_pkg_json {
-                if let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) {
-                    package_jsons.insert(prefixed, raw);
-                } else {
-                    limits.omitted_package_jsons.insert(prefixed.clone());
-                    if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
-                        limits.omitted_readonly_pkgs.insert(pkg);
-                    }
-                    limits
-                        .degraded_reasons
-                        .push(format!("{prefixed}:unreadable_package_json"));
-                }
-                continue;
-            }
-            if !is_patchable_js && !is_readonly_js {
-                other_entries.insert(
-                    normalize_archive_rel_path(&prefixed),
-                    (
-                        prefixed,
-                        entry.size,
-                        is_secondary,
-                        entry.relative_path,
-                        false,
-                        false,
-                    ),
-                );
-                continue;
-            }
-            if is_node_modules_path(&entry.relative_path) {
-                if entry.size <= MAX_READONLY_NM_FILE_BYTES {
-                    nm_candidates.push((prefixed, entry.size, is_secondary, entry.relative_path));
-                } else {
-                    let bounded = (entry.size <= MAX_OVER_BUDGET_SCAN_BYTES)
-                        .then(|| parsed.read_entry_utf8(&entry.relative_path).ok())
-                        .flatten()
-                        .and_then(|raw| match scan_over_budget_readonly_imports(&raw) {
-                            OverBudgetReadonlyScan::BoundedStaticImports(specs) => Some(specs),
-                            OverBudgetReadonlyScan::Unbounded => None,
-                        });
-                    limits.omitted_readonly_paths.insert(prefixed.clone());
-                    if let Some(specs) = bounded {
-                        limits
-                            .bounded_omitted_imports
-                            .insert(prefixed.clone(), specs);
-                        limits
-                            .degraded_reasons
-                            .push(format!("{prefixed}:size_budget_bounded_imports"));
-                    } else {
-                        if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
-                            limits.omitted_readonly_pkgs.insert(pkg);
-                        }
-                        limits
-                            .degraded_reasons
-                            .push(format!("{prefixed}:size_budget_exceeded"));
-                    }
-                }
-                continue;
-            }
-            if is_readonly_js {
-                if entry.size <= MAX_READONLY_NM_FILE_BYTES {
-                    if let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) {
-                        module_origins.push((is_secondary, entry.relative_path));
-                        modules.push(ArchiveJsModule {
-                            relative_path: prefixed,
-                            source: raw,
-                            read_only: true,
-                        });
-                    }
-                } else {
-                    let bounded = (entry.size <= MAX_OVER_BUDGET_SCAN_BYTES)
-                        .then(|| parsed.read_entry_utf8(&entry.relative_path).ok())
-                        .flatten()
-                        .and_then(|raw| match scan_over_budget_readonly_imports(&raw) {
-                            OverBudgetReadonlyScan::BoundedStaticImports(specs) => Some(specs),
-                            OverBudgetReadonlyScan::Unbounded => None,
-                        });
-                    limits.omitted_readonly_paths.insert(prefixed.clone());
-                    if let Some(specs) = bounded {
-                        limits
-                            .bounded_omitted_imports
-                            .insert(prefixed.clone(), specs);
-                        limits
-                            .degraded_reasons
-                            .push(format!("{prefixed}:size_budget_bounded_imports"));
-                    } else {
-                        limits
-                            .degraded_reasons
-                            .push(format!("{prefixed}:size_budget_exceeded"));
-                    }
-                }
-                continue;
-            }
-            let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) else {
-                continue;
-            };
-            module_origins.push((is_secondary, entry.relative_path));
-            modules.push(ArchiveJsModule {
-                relative_path: prefixed,
-                source: raw,
-                read_only: false,
-            });
         }
-        Ok(())
     };
 
-    ingest_archive(&parsed_primary, if dual { "app.asar/" } else { "" }, false)?;
+    ingest_archive(&parsed_primary, if dual { "app.asar/" } else { "" }, false);
     if let Some(ref parsed_sec) = parsed_secondary {
-        ingest_archive(parsed_sec, "ion-dist.asar/", true)?;
+        ingest_archive(parsed_sec, "ion-dist.asar/", true);
     }
 
     let read_nm_entry = |is_sec: bool, orig_rel: &str| -> Option<String> {
@@ -519,190 +431,137 @@ fn plan_combined_asars(
         }
     };
 
+    let js_options = claude_js_options();
+    type KeepSource = fn(&ArchiveJsModule) -> bool;
+    let retain: KeepSource = |m| {
+        !m.read_only
+            && (m.source.contains(CLAUDE_BASE_LANGUAGE_LIST)
+                || token_count::retain(&m.relative_path)
+                || m.relative_path.strip_prefix("app.asar/")
+                    == Some(crate::CLAUDE_MAIN_VIEW_PRELOAD))
+    };
+    let full = nm_candidates.len() <= FULL_LOAD_NM_THRESHOLD;
+    if full {
+        pending.extend(
+            nm_candidates
+                .drain(..)
+                .map(|(path, _, sec, orig)| (path, sec, orig, true)),
+        );
+    }
+    let reader = pending
+        .into_iter()
+        .filter_map(|(relative_path, sec, orig, read_only)| {
+            let Some(source) = read_nm_entry(sec, &orig) else {
+                limits.omit_unreadable_source(&relative_path);
+                return None;
+            };
+            module_origins.push((sec, orig));
+            Some(ArchiveJsModule {
+                relative_path,
+                source,
+                read_only,
+            })
+        });
+    let (mut batch, mut cached_specs) = JsModuleBatch::from_reader(
+        reader,
+        dictionary,
+        &js_options,
+        full && !other_entries.is_empty(),
+        retain,
+    );
+
     // Demand-load `node_modules/` JS files as read-only analysis context, prioritizing each
     // package's `"main"`/`"exports"`/root `index.*` and recording any omitted packages/files so
     // the analyzer fails closed on app exports whenever a referenced package was truncated.
-    if nm_candidates.len() <= FULL_LOAD_NM_THRESHOLD {
-        for (prefixed, _, is_sec, orig_rel) in nm_candidates {
-            if let Some(raw) = read_nm_entry(is_sec, &orig_rel) {
-                module_origins.push((is_sec, orig_rel));
-                modules.push(ArchiveJsModule {
-                    relative_path: prefixed,
-                    source: raw,
-                    read_only: true,
-                });
-            } else {
-                if let Some(pkg) = node_modules_package_name(&orig_rel) {
-                    limits.omitted_readonly_pkgs.insert(pkg);
-                }
-                limits.omitted_readonly_paths.insert(prefixed);
-            }
-        }
-    } else {
+    if !full {
         let mut prioritized_keys: Vec<(String, usize)> = nm_candidates
             .iter()
             .map(|(p, sz, _, _)| (p.clone(), *sz))
             .collect();
-        prioritize_nm_candidates(&mut prioritized_keys, &package_jsons);
         let nm_meta: HashMap<String, (bool, String)> = nm_candidates
             .into_iter()
             .map(|(p, _, is_sec, orig)| (p, (is_sec, orig)))
             .collect();
 
-        let mut wanted_pkgs: HashSet<String> = extract_imports_bare_packages(&package_jsons)
-            .into_iter()
-            .collect();
-        let mut any_dynamic_loader = false;
-        for m in &modules {
-            let hints = extract_module_loader_hints(&m.source);
-            if hints.has_dynamic_loader {
-                any_dynamic_loader = true;
+        let mut wanted_pkgs = HashSet::new();
+        let mut dynamic = false;
+        // The explicit edge pass visits the same module prefix in order.
+        let mut scan = |batch: &mut JsModuleBatch<'_, KeepSource>, idx| {
+            let mut hints = batch.loader_hints(idx);
+            if !other_entries.is_empty() {
+                cached_specs.push(std::mem::take(&mut hints.explicit_specs));
             }
-            for pkg in hints.packages {
-                wanted_pkgs.insert(pkg);
-            }
+            hints
+        };
+        for idx in 0..batch.modules().len() {
+            let hints = scan(&mut batch, idx);
+            dynamic |= hints.has_dynamic_loader;
+            wanted_pkgs.extend(hints.packages);
         }
-        let mut loaded_nm: HashSet<String> = HashSet::new();
-        let mut loaded_count = 0usize;
-        let mut progress = true;
-        while progress && loaded_count < MAX_DEMAND_NM_FILES {
-            progress = false;
-            let mut next_pkgs: Vec<String> = Vec::new();
-            for (prefixed, _) in &prioritized_keys {
-                if loaded_count >= MAX_DEMAND_NM_FILES {
-                    break;
-                }
-                if loaded_nm.contains(prefixed) {
-                    continue;
-                }
-                let Some(pkg) = node_modules_package_name(prefixed) else {
-                    continue;
-                };
-                if !wanted_pkgs.contains(&pkg) {
-                    continue;
-                }
-                loaded_nm.insert(prefixed.clone());
-                let Some((is_sec, orig_rel)) = nm_meta.get(prefixed) else {
-                    continue;
-                };
-                if let Some(raw) = read_nm_entry(*is_sec, orig_rel) {
-                    let hints = extract_module_loader_hints(&raw);
-                    if hints.has_dynamic_loader {
-                        any_dynamic_loader = true;
-                    }
-                    for dep in hints.packages {
-                        if !wanted_pkgs.contains(&dep) {
-                            next_pkgs.push(dep);
-                        }
-                    }
-                    module_origins.push((*is_sec, orig_rel.clone()));
-                    modules.push(ArchiveJsModule {
-                        relative_path: prefixed.clone(),
-                        source: raw,
-                        read_only: true,
-                    });
-                    loaded_count += 1;
-                    progress = true;
-                } else {
-                    limits.omitted_readonly_pkgs.insert(pkg);
-                    limits.omitted_readonly_paths.insert(prefixed.clone());
-                }
-            }
-            for dep in next_pkgs {
-                wanted_pkgs.insert(dep);
-            }
-        }
-        let mut any_unloaded_nm = false;
-        for (prefixed, _) in &prioritized_keys {
-            if !loaded_nm.contains(prefixed) {
-                any_unloaded_nm = true;
-                if let Some(pkg) = node_modules_package_name(prefixed) {
-                    if wanted_pkgs.contains(&pkg) {
-                        limits.omitted_readonly_pkgs.insert(pkg);
-                        limits.omitted_readonly_paths.insert(prefixed.clone());
-                    }
-                }
-            }
-        }
-        if any_dynamic_loader && (any_unloaded_nm || !limits.omitted_readonly_pkgs.is_empty()) {
-            limits.has_unloaded_nm_for_dynamic = true;
-        }
+        limits.load_dependencies(
+            &mut prioritized_keys,
+            &package_jsons,
+            wanted_pkgs,
+            dynamic,
+            |path| {
+                let (is_sec, orig_rel) = nm_meta.get(path)?;
+                let source = read_nm_entry(*is_sec, orig_rel)?;
+                module_origins.push((*is_sec, orig_rel.clone()));
+                let idx = batch.push(ArchiveJsModule {
+                    relative_path: path.to_owned(),
+                    source,
+                    read_only: true,
+                });
+                Some(scan(&mut batch, idx))
+            },
+        );
     }
 
     // Explicit runtime load edges override general non-JS filename filtering: if any loaded JS
     // file explicitly `require()`s or `import`s a packed/unpacked non-JS file (e.g. `.txt`,
     // `.css`, `README`), resolve and load it as read-only context (or record omission/budget).
     if !other_entries.is_empty() {
-        let mut explicit_index = ArchiveModuleIndex::new(false);
-        let mut loaded_norm: HashSet<String> = HashSet::new();
-        for m in &modules {
-            let norm = normalize_archive_rel_path(&m.relative_path);
-            explicit_index.add_file(&norm);
-            loaded_norm.insert(norm);
+        let explicit_index = ArchiveModuleIndex::for_explicit_imports(
+            batch.modules(),
+            &mut other_entries,
+            &package_jsons,
+        );
+        if cached_specs.is_empty() {
+            cached_specs = batch.prefetch_explicit_specs();
         }
-        for norm in other_entries.keys() {
-            explicit_index.add_file(norm);
-        }
-        for (pkg_p, raw) in &package_jsons {
-            explicit_index.add_package_json(pkg_p, raw);
-        }
+        let mut cached_specs = cached_specs.into_iter();
         let mut scan_idx = 0usize;
-        while scan_idx < modules.len() {
-            let dir = normalize_archive_rel_path(&modules[scan_idx].relative_path)
+        while scan_idx < batch.modules().len() && !other_entries.is_empty() {
+            let dir = normalize_archive_rel_path(&batch.modules()[scan_idx].relative_path)
                 .rsplit_once('/')
                 .map(|(d, _)| d.to_owned())
                 .unwrap_or_default();
-            let hints = extract_module_loader_hints(&modules[scan_idx].source);
-            for (spec, is_esm) in hints.explicit_specs {
+            // The small-archive path and transitively loaded non-JS files
+            // have not yet been scanned.
+            let specs = cached_specs
+                .next()
+                .unwrap_or_else(|| batch.loader_hints(scan_idx).explicit_specs);
+            for (spec, is_esm) in specs {
                 if let ResolveOutcome::Found(target) =
                     explicit_index.resolve_specifier(&dir, &spec, is_esm)
                 {
                     let norm_t = normalize_archive_rel_path(&target);
-                    if loaded_norm.contains(&norm_t) {
-                        continue;
-                    }
                     if let Some((prefixed, size, is_sec, orig_rel, unpacked, is_symlink)) =
-                        other_entries.get(&norm_t).cloned()
+                        other_entries.remove(&norm_t)
                     {
-                        loaded_norm.insert(norm_t);
-                        if unpacked || is_symlink {
-                            let kind = if unpacked { "unpacked" } else { "symlink" };
-                            limits.omitted_readonly_paths.insert(prefixed.clone());
-                            limits.degraded_reasons.push(format!("{prefixed}:{kind}"));
-                        } else if size <= MAX_READONLY_NM_FILE_BYTES {
-                            if let Some(raw) = read_nm_entry(is_sec, &orig_rel) {
-                                module_origins.push((is_sec, orig_rel));
-                                modules.push(ArchiveJsModule {
-                                    relative_path: prefixed,
-                                    source: raw,
-                                    read_only: true,
-                                });
-                            } else {
-                                limits.omitted_readonly_paths.insert(prefixed);
-                            }
-                        } else {
-                            let bounded = (size <= MAX_OVER_BUDGET_SCAN_BYTES)
-                                .then(|| read_nm_entry(is_sec, &orig_rel))
-                                .flatten()
-                                .and_then(|raw| match scan_over_budget_readonly_imports(&raw) {
-                                    OverBudgetReadonlyScan::BoundedStaticImports(specs) => {
-                                        Some(specs)
-                                    }
-                                    OverBudgetReadonlyScan::Unbounded => None,
-                                });
-                            limits.omitted_readonly_paths.insert(prefixed.clone());
-                            if let Some(specs) = bounded {
-                                limits
-                                    .bounded_omitted_imports
-                                    .insert(prefixed.clone(), specs);
-                                limits
-                                    .degraded_reasons
-                                    .push(format!("{prefixed}:size_budget_bounded_imports"));
-                            } else {
-                                limits
-                                    .degraded_reasons
-                                    .push(format!("{prefixed}:size_budget_exceeded"));
-                            }
+                        if let Some(source) = limits.read_explicit_source(
+                            &prefixed,
+                            size,
+                            unpacked,
+                            is_symlink,
+                            || read_nm_entry(is_sec, &orig_rel),
+                        ) {
+                            module_origins.push((is_sec, orig_rel));
+                            batch.push(ArchiveJsModule {
+                                relative_path: prefixed,
+                                source,
+                                read_only: true,
+                            });
                         }
                     }
                 }
@@ -711,14 +570,7 @@ fn plan_combined_asars(
         }
     }
 
-    let skip_fn = |decoded: &str, preceding_ctx: &str| {
-        STRUCTURAL_JS_LITERALS.contains(&decoded.trim())
-            || should_skip_js_replacement(decoded, preceding_ctx)
-    };
-    let options = JsPatchOptions {
-        extra_structural_props: &["aria-keyshortcuts"],
-        extra_skip_literal: Some(&skip_fn),
-    };
+    drop(other_entries);
 
     let mut primary_spec = AsarPatchSpec::for_archive(&parsed_primary);
     let mut primary_stats = JsLiteralPatchStats::default();
@@ -731,19 +583,29 @@ fn plan_combined_asars(
     let mut patched_secondary = Vec::new();
 
     let runtime_locale = claude_runtime_locale(locale);
-    let conservative_export_protection = visit_js_module_patches(
-        &modules,
+    let conservative_export_protection = batch.visit_reloading(
         &package_jsons,
-        dictionary,
-        &options,
         &limits,
-        |idx, mut stats, updated| {
-            if modules[idx].read_only {
-                return Ok::<(), ClaudeError>(());
-            }
+        |idx| {
+            let (secondary, path) = &module_origins[idx];
+            let archive = if *secondary {
+                parsed_secondary.as_ref().expect("secondary source")
+            } else {
+                &parsed_primary
+            };
+            Ok(archive.read_entry_utf8(path)?)
+        },
+        |idx| {
+            asar_core::AsarError::ValidationFailed(format!(
+                "JS source changed during analysis: {}",
+                module_origins[idx].1
+            ))
+            .into()
+        },
+        |idx, mut stats, updated, original| {
             let (is_sec, path) = &module_origins[idx];
             let final_body = if *is_sec {
-                let current_src = updated.as_deref().unwrap_or(&modules[idx].source);
+                let current_src = updated.as_deref().or(original).unwrap_or_default();
                 let (wl_rep, wl_already, wl_updated) =
                     patch_claude_language_whitelist(current_src, runtime_locale);
                 stats.replaced_count += wl_rep;
@@ -755,20 +617,19 @@ fn plan_combined_asars(
                 )
                 .or(wl_updated)
                 .or(updated)
-            } else if parsed_secondary.is_some() && path == crate::CLAUDE_MAIN_VIEW_PRELOAD {
-                let source = updated.as_deref().unwrap_or(&modules[idx].source);
-                if source.contains("contextBridge")
-                    && !source.contains("function localizeClaudeTokenCounts(")
-                {
-                    stats.replaced_count += 1;
-                    Some(format!(
-                        "{source}\n;(()=>{{\n{}\n;({}\n)();\n}})();\n",
-                        token_count::FORMATTER,
-                        include_str!("subscription_tokens.js")
-                    ))
-                } else {
-                    updated
-                }
+            } else if dual && path == crate::CLAUDE_MAIN_VIEW_PRELOAD {
+                let source = updated.as_deref().or(original).unwrap_or_default();
+                let originals = parsed_secondary
+                    .as_ref()
+                    .and_then(|archive| archive.read_entry_utf8("i18n/en-US.json").ok());
+                subscription::align(
+                    source,
+                    locale,
+                    pack_json_catalog,
+                    originals.as_deref(),
+                    &mut stats,
+                )?
+                .or(updated)
             } else {
                 updated
             };
@@ -786,10 +647,12 @@ fn plan_combined_asars(
                 entries.push(path.clone());
                 spec.replace_output(path.clone(), body.into_bytes(), sink)?;
             }
-            Ok(())
+            Ok::<(), ClaudeError>(())
         },
     )?;
 
+    drop(module_origins);
+    drop(package_jsons);
     let full_targets: HashSet<&str> = full_dictionary.values().map(String::as_str).collect();
     let official_primary_sibling = format!("resources/i18n/{runtime_locale}.json");
     let mut primary_json_target = JsonCatalogTarget {
@@ -799,12 +662,21 @@ fn plan_combined_asars(
         diagnostics: &mut limits.degraded_reasons,
         sink,
     };
+    let (app_review, ion_review) =
+        reviewed::verify_pair(&parsed_primary, parsed_secondary.as_ref())?;
+    reviewed::apply(
+        app_review,
+        dictionary,
+        pack_json_catalog,
+        &mut primary_json_target,
+    )?;
     patch_json_i18n_catalog(
         &parsed_primary,
         &JsonCatalogPatchArgs {
             target_rel_path: "resources/i18n/en-US.json",
             sibling_locale_path: Some(&official_primary_sibling),
-            emit_locale_path: None,
+            localize_hk_shell: locale == PackLocale::ZhHk,
+            emit_locale_path: (locale == PackLocale::ZhHk).then_some(&official_primary_sibling),
             pack_json_catalog,
             full_dictionary,
             full_targets: &full_targets,
@@ -838,11 +710,18 @@ fn plan_combined_asars(
             sink,
         };
         let ion_locale_path = format!("i18n/{runtime_locale}.json");
+        reviewed::apply(
+            ion_review,
+            dictionary,
+            pack_json_catalog,
+            &mut secondary_json_target,
+        )?;
         patch_json_i18n_catalog(
             parsed_sec,
             &JsonCatalogPatchArgs {
                 target_rel_path: "i18n/en-US.json",
                 sibling_locale_path: None,
+                localize_hk_shell: false,
                 emit_locale_path: Some(&ion_locale_path),
                 pack_json_catalog,
                 full_dictionary,
@@ -856,6 +735,7 @@ fn plan_combined_asars(
             &JsonCatalogPatchArgs {
                 target_rel_path: "i18n/dynamic/en-US.json",
                 sibling_locale_path: None,
+                localize_hk_shell: false,
                 emit_locale_path: Some(&ion_dynamic_locale_path),
                 pack_json_catalog,
                 full_dictionary,
@@ -1030,6 +910,103 @@ mod tests {
     use super::*;
     use asar_core::fixture::AsarFixtureBuilder;
     use i18n_pack::{builtin_pack, PackLocale};
+
+    fn traditional_pack() -> LocalizationPack {
+        let packs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../foundation/i18n-pack/packs");
+        i18n_pack::load_verified_pack_from_dir(&packs, TargetApp::Claude, PackLocale::ZhTw)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn subscription_from_dual_archive_keeps_live_portal() {
+        let mut app = AsarFixtureBuilder::new();
+        let preload = crate::CLAUDE_MAIN_VIEW_PRELOAD;
+        let source = "const x = contextBridge;";
+        app.add_text(preload, source);
+        let (primary, _) = app.build_bytes().unwrap();
+        let mut ion = AsarFixtureBuilder::new();
+        ion.add_text("index.html", "<html></html>");
+        let (secondary, _) = ion.build_bytes().unwrap();
+        let pack = i18n_pack::builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+        let plan = build_claude_asar_patch_plan(&primary, Some(&secondary), &pack).unwrap();
+        let data = plan.primary_spec.replacements[preload]
+            .read_bytes()
+            .unwrap();
+        let planned = std::str::from_utf8(&data).unwrap();
+        assert_eq!(planned.matches("CCA_CLAUDE_SUBSCRIPTION_BEGIN").count(), 1);
+        let footer = format!(
+            "\n{}\nexistingWidget();\n{}",
+            crate::CCA_CLAUDE_PORTAL_BEGIN,
+            crate::CCA_CLAUDE_PORTAL_END
+        );
+        let merge = crate::portal_patch::preserve_live_preload_portal;
+        let live = format!("{source}{footer}");
+        let result = merge(planned, &live).unwrap();
+        assert_eq!(result, format!("{planned}{footer}"));
+        assert_eq!(merge(&result, &result).unwrap(), result);
+        assert_eq!(merge(&result, source).unwrap(), planned);
+        assert!(merge(planned, &format!("{live}\nother();")).is_err());
+    }
+
+    #[test]
+    fn shell_corrections_are_scoped_and_preserve_official_only_labels() {
+        let mut fixture = AsarFixtureBuilder::new();
+        fixture.add_text(
+            "resources/i18n/en-US.json",
+            r#"{"4duD3GQOwb":"Choose Data Folder","ZGBRnVVCUF":"Connect connector"}"#,
+        );
+        fixture.add_text(
+            "resources/i18n/zh-Hant.json",
+            r#"{"4duD3GQOwb":"選擇資料資料夾","ZGBRnVVCUF":"連接連接器","extra":"資料資料夾"}"#,
+        );
+        let (original, _) = fixture.build_bytes().unwrap();
+        let pack = traditional_pack();
+        let plan = build_claude_asar_patch_plan(&original, None, &pack).unwrap();
+        for path in ["resources/i18n/en-US.json", "resources/i18n/zh-Hant.json"] {
+            let bytes = plan.primary_spec.replacements[path].read_bytes().unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["4duD3GQOwb"], "選擇資料目錄");
+            assert_eq!(result["ZGBRnVVCUF"], "連線至連接器");
+            if path.ends_with("zh-Hant.json") {
+                assert_eq!(result["extra"], "資料資料夾");
+            }
+        }
+        let patched = asar_core::patch_asar_with_spec(original, &plan.primary_spec).unwrap();
+        let again = build_claude_asar_patch_plan(&patched.bytes, None, &pack).unwrap();
+        assert!(again.primary_spec.is_empty());
+    }
+
+    #[test]
+    fn hong_kong_shell_localizes_both_paths_and_is_idempotent() {
+        if !PackLocale::ZhHk.is_bundled() {
+            return;
+        }
+        let mut fixture = AsarFixtureBuilder::new();
+        fixture.add_text(
+            "resources/i18n/en-US.json",
+            r#"{"site":"User {name}","network":"Network"}"#,
+        );
+        fixture.add_text(
+            "resources/i18n/zh-Hant.json",
+            r#"{"site":"使用者 {name}","network":"網路"}"#,
+        );
+        let (original, _) = fixture.build_bytes().unwrap();
+        let pack = builtin_pack(TargetApp::Claude, PackLocale::ZhHk).unwrap();
+        let plan = build_claude_asar_patch_plan(&original, None, &pack).unwrap();
+        for path in ["resources/i18n/en-US.json", "resources/i18n/zh-Hant.json"] {
+            let bytes = plan.primary_spec.replacements[path].read_bytes().unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                result,
+                serde_json::json!({"site":"用戶 {name}", "network":"網絡"})
+            );
+        }
+        let patched = asar_core::patch_asar_with_spec(original, &plan.primary_spec).unwrap();
+        let again = build_claude_asar_patch_plan(&patched.bytes, None, &pack).unwrap();
+        assert!(again.primary_spec.is_empty());
+    }
 
     #[test]
     fn claude_js_scanner_protects_icons_roles_keys_comparisons_and_translates_ui_labels() {
@@ -2313,6 +2290,33 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
     }
 
     #[test]
+    fn demand_loaded_packages_preserve_transitive_non_js_key_consumers() {
+        let mut fixture = AsarFixtureBuilder::new();
+        // The unrelated packages force demand loading. The only key consumer
+        // is reached through a package and two explicit non-JS edges.
+        for i in 0..FULL_LOAD_NM_THRESHOLD {
+            fixture.add_text(format!("node_modules/unused-{i}/index.js"), "0;");
+        }
+        fixture.add_text(
+            "main.cjs",
+            "require('reader'); const menu = {label:'New Conversation'};",
+        );
+        fixture.add_text("cfg.cjs", "module.exports={label:'Quit Claude'};");
+        fixture.add_text("node_modules/reader/index.js", "require('./bridge.html');");
+        fixture.add_text("node_modules/reader/bridge.html", "require('./keys.css');");
+        fixture.add_text(
+            "node_modules/reader/keys.css",
+            "const cfg=require('../../cfg.cjs'); const t={'Quit Claude':17}; t[cfg.label];",
+        );
+        let (bytes, _) = fixture.build_bytes().unwrap();
+        let pack = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+        let plan = build_claude_asar_patch_plan(&bytes, None, &pack).unwrap();
+        assert_eq!(plan.patched_primary_entries, ["main.cjs"]);
+        assert_eq!(plan.primary_stats.replaced_count, 1);
+        assert!(plan.primary_stats.skipped_trap_count >= 1);
+    }
+
+    #[test]
     fn r10_claude_resolver_unpacked_interop_cache_and_budget_export_regressions() {
         let pack = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
 
@@ -2789,7 +2793,6 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
 
     #[test]
     fn merges_official_app_i18n_catalogs_and_patches_ion_json_idempotently() {
-        assert_eq!(claude_runtime_locale(PackLocale::ZhHk), "zh-Hant");
         let mut primary = AsarFixtureBuilder::new();
         primary
             .with_package_version("@ant/desktop", "18.35363.2")
@@ -2884,7 +2887,7 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
         );
 
         // Switching to zh-TW cleanly merges official zh-Hant.json!
-        let zh_tw = builtin_pack(TargetApp::Claude, PackLocale::ZhTw).unwrap();
+        let zh_tw = traditional_pack();
         let plan_tw = build_claude_asar_patch_plan(
             &patched_primary.bytes,
             Some(&patched_secondary.bytes),
@@ -2906,6 +2909,8 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
 
     #[test]
     fn patches_claude_language_whitelist_and_keyed_json_catalog_idempotently() {
+        // Claude exposes a script-level catalog for both Traditional Chinese regions.
+        assert_eq!(claude_runtime_locale(PackLocale::ZhHk), "zh-Hant");
         let mut primary = AsarFixtureBuilder::new();
         primary
             .with_package_version("@ant/desktop", "18.35363.2")
@@ -2968,7 +2973,7 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
         assert!(plan2.secondary_spec.as_ref().unwrap().is_empty());
 
         // Switching locale to zh-TW cleanly updates whitelist to zh-Hant and emits i18n/zh-Hant.json!
-        let mut zh_tw = builtin_pack(TargetApp::Claude, PackLocale::ZhTw).unwrap();
+        let mut zh_tw = traditional_pack();
         zh_tw
             .json_catalog
             .insert("customKey1".into(), "專屬前端提示".into());

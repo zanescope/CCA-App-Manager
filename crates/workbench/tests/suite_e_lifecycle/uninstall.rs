@@ -1,5 +1,229 @@
 use super::*;
 
+fn uninstall_fixture(
+    base: &Path,
+    target: &str,
+) -> (OperationCoordinator, String, PathBuf, PathBuf) {
+    let profile = base.join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("config.toml"), b"# preserved\n").unwrap();
+    fs::write(profile.join("state_5.sqlite"), b"history").unwrap();
+    let dest = base.join(target);
+    let archive = base.join("client.zip");
+    build_codex_portable_zip(&archive, "1.0.0", VALID_CODEX_MAIN_JS);
+    let guard = PathGuard::empty();
+    guard.allow_root(base).unwrap();
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "community",
+    )
+    .with_codex_config_path(profile.join("config.toml"));
+    coordinator
+        .install_or_update_codex_portable_from_archive(
+            &archive,
+            &dest,
+            &CodexArchiveInstallOptions {
+                auto_relocalize: false,
+                ..Default::default()
+            },
+            &ConservativeDefaultSignatureVerifier,
+            &StaticProbe(vec![]),
+        )
+        .unwrap();
+    let id = coordinator.list_managed_installations().unwrap()[0]
+        .install_id
+        .clone();
+    (coordinator, id, profile, dest)
+}
+
+#[test]
+fn profile_subtrees_cannot_be_deleted_as_l1_or_l3() {
+    for target in ["profile/sessions", "profile/archived_sessions/copy", "app"] {
+        let base = tempfile::tempdir().unwrap();
+        let (coord, id, profile, dest) = uninstall_fixture(base.path(), target);
+        let cache = [profile.join("state_5.sqlite")];
+        let selection = UninstallSelection {
+            include_l3_caches: target == "app",
+            ..Default::default()
+        };
+        let reject = coord
+            .preview_managed_uninstall(&id, &selection, &cache, &[])
+            .unwrap_err();
+        assert_eq!(reject.code, workbench::ErrorCode::UnsafePath);
+        // Even a caller holding an engine-generated plan cannot bypass host-level protections.
+        let record = installer::get_managed_install(&coord.shared_state, &id)
+            .unwrap()
+            .unwrap();
+        let plan = installer::build_uninstall_plan(
+            &coord.shared_state,
+            &record,
+            &selection,
+            &cache,
+            std::slice::from_ref(&profile),
+        )
+        .unwrap();
+        let reject = coord
+            .execute_managed_uninstall(&id, &plan, &selection, &cache, &[], &StaticProbe(vec![]))
+            .unwrap_err();
+        assert_eq!(reject.code, workbench::ErrorCode::UnsafePath);
+        assert!(dest.join("Codex.exe").exists());
+        assert_eq!(
+            fs::read(profile.join("state_5.sqlite")).unwrap(),
+            b"history"
+        );
+        assert!(
+            installer::inspect_pending_uninstall_plan(&coord.shared_state, &dest)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn legitimate_portable_child_and_known_cache_are_removable_without_history() {
+    for target in ["profile/zh-cn-patched", "profile/custom-copy"] {
+        let base = tempfile::tempdir().unwrap();
+        let (coord, id, profile, dest) = uninstall_fixture(base.path(), target);
+        fs::create_dir(profile.join("Cache")).unwrap();
+        fs::write(profile.join("Cache/data"), b"cache").unwrap();
+        fs::create_dir(profile.join("sessions")).unwrap();
+        fs::write(profile.join("sessions/test.jsonl"), b"dialogue").unwrap();
+        let selection = UninstallSelection {
+            include_l3_caches: true,
+            ..Default::default()
+        };
+        let plan = coord
+            .preview_managed_uninstall(&id, &selection, &[], &[])
+            .unwrap();
+        coord
+            .execute_managed_uninstall(&id, &plan, &selection, &[], &[], &StaticProbe(vec![]))
+            .unwrap();
+        assert!(!dest.exists() && !profile.join("Cache").exists());
+        assert_eq!(
+            fs::read(profile.join("sessions/test.jsonl")).unwrap(),
+            b"dialogue"
+        );
+        assert_eq!(
+            fs::read(profile.join("config.toml")).unwrap(),
+            b"# preserved\n"
+        );
+        assert_eq!(
+            fs::read(profile.join("state_5.sqlite")).unwrap(),
+            b"history"
+        );
+    }
+}
+
+#[test]
+fn interrupted_deletion_must_still_be_authorized_for_the_current_home() {
+    for l4 in [false, true] {
+        let base = tempfile::tempdir().unwrap();
+        let (coord, id, profile, dest) = uninstall_fixture(base.path(), "profile/zh-cn-patched");
+        fs::create_dir(profile.join("Cache")).unwrap();
+        let selection = UninstallSelection {
+            include_l3_caches: !l4,
+            include_l4_user_data: l4,
+            confirm_l4_data_loss: l4,
+            ..Default::default()
+        };
+        let probe = StaticProbe(vec![]);
+        let plan = coord
+            .preview_managed_uninstall(&id, &selection, &[], &[])
+            .unwrap();
+        let crash = coord
+            .execute_managed_uninstall_with_fault(
+                &id,
+                &plan,
+                &selection,
+                &[],
+                &[],
+                &probe,
+                workbench::UninstallFault::BeforeDeleteAfterJournal,
+            )
+            .unwrap_err();
+        assert!(crash.message.contains("BeforeDeleteAfterJournal"));
+        let moved = coord.with_codex_config_path(base.path().join("different/config.toml"));
+        let preview = moved
+            .preview_managed_uninstall(&id, &UninstallSelection::default(), &[], &[])
+            .unwrap_err();
+        assert_eq!(preview.code, workbench::ErrorCode::UnsafePath);
+        let reject = moved
+            .execute_managed_uninstall(&id, &plan, &selection, &[], &[], &probe)
+            .unwrap_err();
+        assert_eq!(reject.code, workbench::ErrorCode::UnsafePath);
+        assert!(dest.join("Codex.exe").exists() && profile.join("Cache").exists());
+        assert_eq!(
+            fs::read(profile.join("state_5.sqlite")).unwrap(),
+            b"history"
+        );
+        assert!(
+            installer::inspect_pending_uninstall_plan(&moved.shared_state, &dest)
+                .unwrap()
+                .is_some()
+        );
+        if !l4 {
+            // Simulate a crash after L1 and the empty cache were removed but
+            // before the deletion phase was persisted. Only the fixture is affected.
+            let root = base.path().canonicalize().unwrap();
+            let source = dest.canonicalize().unwrap();
+            let removed = root.join("removed-copy");
+            assert_eq!(source, root.join("profile/zh-cn-patched"));
+            assert!(removed.starts_with(&root) && !removed.exists());
+            fs::rename(source, &removed).unwrap();
+            fs::remove_dir(profile.join("Cache")).unwrap();
+            let original = moved.with_codex_config_path(profile.join("config.toml"));
+            let resumed = original
+                .preview_managed_uninstall(&id, &selection, &[], &[])
+                .unwrap();
+            original
+                .execute_managed_uninstall(&id, &resumed, &selection, &[], &[], &probe)
+                .unwrap();
+            assert!(!dest.exists());
+            assert!(removed.join("Codex.exe").exists());
+            assert_eq!(
+                fs::read(profile.join("state_5.sqlite")).unwrap(),
+                b"history"
+            );
+        }
+    }
+}
+
+#[test]
+fn client_restarted_after_preflight_blocks_locked_uninstall() {
+    struct Restarting(std::cell::Cell<bool>);
+    impl ProcessProbe for Restarting {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            Ok(if self.0.replace(true) {
+                vec!["Codex.exe".into()]
+            } else {
+                vec![]
+            })
+        }
+    }
+    let base = tempfile::tempdir().unwrap();
+    let (coord, id, profile, dest) = uninstall_fixture(base.path(), "app");
+    let selection = UninstallSelection::default();
+    let plan = coord
+        .preview_managed_uninstall(&id, &selection, &[], &[])
+        .unwrap();
+    let reject = coord
+        .execute_managed_uninstall(&id, &plan, &selection, &[], &[], &Restarting(false.into()))
+        .unwrap_err();
+    assert_eq!(reject.code, workbench::ErrorCode::ProcessRunning);
+    assert!(
+        installer::inspect_pending_uninstall_plan(&coord.shared_state, &dest)
+            .unwrap()
+            .is_none()
+    );
+    assert!(dest.join("Codex.exe").exists());
+    assert_eq!(
+        fs::read(profile.join("state_5.sqlite")).unwrap(),
+        b"history"
+    );
+}
+
 #[test]
 fn suite_e2_codex_portable_zip_install_localize_upgrade_handoff_and_safe_uninstall() {
     let base = fresh_base("handoff");

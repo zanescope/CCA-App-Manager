@@ -180,6 +180,13 @@ fn missing_empty_and_raw_bytes_stay_distinct_and_damaged_or_rebound_snapshots_fa
     assert!(store.items.borrow().is_empty());
 }
 
+#[cfg(not(windows))]
+#[test]
+fn windows_portal_secrets_cannot_report_success_on_other_hosts() {
+    assert!(super::write_antigravity_portal_secret("fixture").is_err());
+    assert!(super::delete_antigravity_portal_secret().is_err());
+}
+
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[test]
 #[ignore = "requires an unlocked native user credential store; uses a unique, disposable application entry"]

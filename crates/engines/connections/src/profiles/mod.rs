@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 mod antigravity;
 mod claude;
 mod codex;
+mod json;
 
 pub(crate) use claude::{
-    desktop_applied_entry_rel_path, displaced_gateway, interrupted_desktop_official, DormantGateway,
+    desktop_applied_entry_rel_path, desktop_gateway_matches, desktop_is_official,
+    displaced_gateway, interrupted_desktop_official, reselected_desktop_baseline, DormantGateway,
 };
 pub(crate) use codex::{codex_live_route, is_official_auth, CodexRoute};
 pub use codex::{official_history_provider, CODEX_PROVIDER_ID};
@@ -39,7 +41,7 @@ impl<'de> Deserialize<'de> for Client {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ProviderProfile {
     pub base_url: String,
     pub model: String,
@@ -73,11 +75,17 @@ impl ProbeRoute {
         match client {
             Client::ClaudeDesktop => self.base_url == base,
             Client::Codex => self.base_url.strip_suffix("/v1") == Some(base),
-            Client::ClaudeCode | Client::Antigravity => false,
+            Client::Antigravity => {
+                let proto = antigravity::normalize_wire_protocol(profile.wire_protocol.as_deref())
+                    .unwrap_or("openai");
+                self.base_url == antigravity::normalize_gateway_url(&profile.base_url, proto)
+            }
+            Client::ClaudeCode => false,
         }
     }
 }
 
+pub(crate) use antigravity::antigravity_probe_route;
 pub(crate) use claude::desktop_probe_route;
 pub(crate) use codex::codex_probe_route;
 
@@ -147,15 +155,10 @@ pub fn provider_with_previous(
     provider_with_dormant_gateway(client, current, profile, api_key, previous, None, None)
 }
 
-pub(crate) fn provider_with_dormant_gateway(
-    client: Client,
-    current: &ProfileFiles,
+pub fn validate_provider_inputs(
     profile: &ProviderProfile,
     api_key: &str,
-    previous: Option<(&ProfileFiles, &str)>,
-    dormant: Option<&DormantGateway>,
-    applied_entry: Option<&[u8]>,
-) -> Result<ProfileFiles, ProfileError> {
+) -> Result<(), ProfileError> {
     endpoint_url(&profile.base_url)?;
     if api_key.trim().is_empty() || api_key.chars().any(char::is_control) {
         return Err(ProfileError::Invalid("api_key"));
@@ -176,6 +179,31 @@ pub(crate) fn provider_with_dormant_gateway(
     if let Some(protocol) = profile.wire_protocol.as_deref() {
         antigravity::normalize_wire_protocol(Some(protocol))?;
     }
+    Ok(())
+}
+
+pub(crate) fn desktop_dormant_provider(
+    current: &ProfileFiles,
+    profile: &ProviderProfile,
+    api_key: &str,
+    previous: Option<(&ProfileFiles, &str)>,
+    dormant: Option<&DormantGateway>,
+    applied_entry: Option<&[u8]>,
+) -> Result<ProfileFiles, ProfileError> {
+    validate_provider_inputs(profile, api_key)?;
+    claude::desktop_dormant_provider(current, profile, api_key, previous, dormant, applied_entry)
+}
+
+pub(crate) fn provider_with_dormant_gateway(
+    client: Client,
+    current: &ProfileFiles,
+    profile: &ProviderProfile,
+    api_key: &str,
+    previous: Option<(&ProfileFiles, &str)>,
+    dormant: Option<&DormantGateway>,
+    applied_entry: Option<&[u8]>,
+) -> Result<ProfileFiles, ProfileError> {
+    validate_provider_inputs(profile, api_key)?;
     match client {
         Client::Codex => codex::provider(current, profile, api_key),
         Client::ClaudeCode => claude::code_provider(current, profile, api_key),
@@ -251,19 +279,15 @@ pub(crate) fn restore(
 }
 
 fn base_url_without_v1(url: &str) -> &str {
-    // Split at the authority so a host literally named "v1" is never trimmed.
-    let path_start = url
-        .find("://")
-        .and_then(|i| url[i + 3..].find('/').map(|j| i + 3 + j));
-    let Some(start) = path_start else { return url };
-    let mut end = url.trim_end_matches('/').len();
-    while url
-        .get(start..end)
-        .is_some_and(|path| path.ends_with("/v1"))
-    {
-        end = url[..end - 3].trim_end_matches('/').len();
+    // Legacy profiles can already contain more than one version suffix.
+    let mut base = url;
+    loop {
+        let stripped = endpoint_policy::without_v1(base);
+        if stripped.len() == base.len() {
+            return base;
+        }
+        base = stripped;
     }
-    &url[..end]
 }
 
 #[cfg(test)]

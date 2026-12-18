@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure Antigravity Desktop detector, ASAR layout validator, and multi-level cache directory finder."
 
 [dependencies]
+endpoint-policy.workspace = true
 ts-rs.workspace = true
 asar-core = { path = "../../foundation/asar-core" }
 i18n-pack = { path = "../../foundation/i18n-pack" }

@@ -354,3 +354,35 @@ fn replay_follows_a_single_archived_id_but_rejects_ambiguous_copies_and_reused_p
     apply(&home, &work, &plan).unwrap();
     assert_eq!(provider(&copy).unwrap(), API);
 }
+
+#[test]
+fn forked_codex_rollout_siblings_sharing_session_id_preview_apply_and_restore_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    let main_rollout = file(
+        &home,
+        "sessions/2026/12/12/rollout-2026-12-12T21-43-27-01a26a7e.jsonl",
+        &basic("01a26a7e", Some("\"openai\"")),
+    );
+    let forked_rollout = file(
+        &home,
+        "sessions/2026/12/12/rollout-2026-12-12T21-48-13-01a26a7e_01a26a82.jsonl",
+        &basic("01a26a7e", None),
+    );
+    let main_before = fs::read(&main_rollout).unwrap();
+    let forked_before = fs::read(&forked_rollout).unwrap();
+
+    let fp = preview(&home, OFFICIAL, API, None).unwrap();
+    let (plan, origin) = prepare(&home, &work, OFFICIAL, API, None).unwrap();
+    assert_eq!(fp, plan.fingerprint());
+    apply(&home, &work, &plan).unwrap();
+    assert_eq!(provider(&main_rollout).unwrap(), API);
+    assert_eq!(provider(&forked_rollout).unwrap(), API);
+
+    let back = tmp.path().join("back");
+    let (return_plan, _) = prepare(&home, &back, API, OFFICIAL, Some(&origin)).unwrap();
+    apply(&home, &back, &return_plan).unwrap();
+    assert_eq!(fs::read(&main_rollout).unwrap(), main_before);
+    assert_eq!(fs::read(&forked_rollout).unwrap(), forked_before);
+}

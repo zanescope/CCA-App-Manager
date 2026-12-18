@@ -1,0 +1,420 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-18",
+  "packVersion": "0.4.4-builtin",
+  "description": "迁移前冻结本机工作区的旧版六份内嵌包和旧构建器输出的九份热更新包，与主库编译结果对照。仅远程清单的发布时间不纳入一致性比较。未向线上发布。",
+  "catalog": {
+    "total": 64961,
+    "byClient": {
+      "antigravity": {
+        "dynamicPatterns": 164,
+        "entries": 9739
+      },
+      "claude": {
+        "entries": 1566,
+        "jsonCatalog": 53164
+      },
+      "codex": {
+        "entries": 252,
+        "pluginMetadata": 13,
+        "jsonCatalog": 63
+      }
+    },
+    "localeRecords": 194883,
+    "selectorAndAnchorRecords": 249
+  },
+  "remote": {
+    "ok": true,
+    "manifest": {
+      "count": 0,
+      "examples": []
+    },
+    "totals": {
+      "entries": 34671,
+      "jsonCatalog": 159681,
+      "dynamicPatterns": 492,
+      "pluginMetadata": 39,
+      "contentSkipSelectors": 237,
+      "preloadAnchors": 12
+    },
+    "files": [
+      {
+        "filename": "antigravity.zh-CN.json",
+        "counts": {
+          "entries": 9739,
+          "jsonCatalog": 0,
+          "dynamicPatterns": 164,
+          "pluginMetadata": 0,
+          "contentSkipSelectors": 79,
+          "preloadAnchors": 4
+        },
+        "changes": {
+          "count": 0,
+          "examples": []
+        },
+        "beforeSha256": "ae3afb3c365ef7eb2586ce88c539116b29d82300509dad3ea1d21a5dbddcce07",
+        "afterSha256": "ae3afb3c365ef7eb2586ce88c539116b29d82300509dad3ea1d21a5dbddcce07",
+        "beforeVerified": true,
+        "afterVerified": true,
+        "ok": true
+      },
+      {
+        "filename": "antigravity.zh-TW.json",
+        "counts": {
+          "entries": 9739,
+          "jsonCatalog": 0,
+          "dynamicPatterns": 164,
+          "pluginMetadata": 0,
+          "contentSkipSelectors": 79,
+          "preloadAnchors": 4
+        },
+        "changes": {
+          "count": 0,
+          "examples": []
+        },
+        "beforeSha256": "8161d6ce5aac0f77fcd513cd81d33f843e6ef21457ee2a0fa88692d2a6dac41d",
+        "afterSha256": "8161d6ce5aac0f77fcd513cd81d33f843e6ef21457ee2a0fa88692d2a6dac41d",
+        "beforeVerified": true,
+        "afterVerified": true,
+        "ok": true
+      },
+      {
+        "filename": "antigravity.zh-HK.json",
+        "counts": {
+          "entries": 9739,
+          "jsonCatalog": 0,
+          "dynamicPatterns": 164,
+          "pluginMetadata": 0,
+          "contentSkipSelectors": 79,
+          "preloadAnchors": 4
+        },
+        "changes": {
+          "count": 0,
+          "examples": []
+        },
+        "beforeSha256": "dd9c8bcff70b66f0256d6117f47b64d0f568922cde4c46ee597120bf8880aabe",
+        "afterSha256": "dd9c8bcff70b66f0256d6117f47b64d0f568922cde4c46ee597120bf8880aabe",
+        "beforeVerified": true,
+        "afterVerified": true,
+        "ok": true
+      },
+      {
+        "filename": "claude.zh-CN.json",
+        "counts": {
+          "entries": 1566,
+          "jsonCatalog": 53164,
+          "dynamicPatterns": 0,
+          "pluginMetadata": 0,
+          "contentSkipSelectors": 0,
+          "preloadAnchors": 0
+        },
+        "changes": {
+          "count": 0,
+          "examples": []
+        },
+        "beforeSha256": "05952a6bcbd044d13222907b3f2301a6f43bd701dc538d623c3786b9acd386ec",
+        "afterSha256": "05952a6bcbd044d13222907b3f2301a6f43bd701dc538d623c3786b9acd386ec",
+        "beforeVerified": true,
+        "afterVerified": true,
+        "ok": true
+      },
+      {
+        "filename": "claude.zh-TW.json",
+        "counts": {
+          "entries": 1566,
+          "jsonCatalog": 53164,
+          "dynamicPatterns": 0,
+          "pluginMetadata": 0,
+          "contentSkipSelectors": 0,
+          "preloadAnchors": 0
+        },
+        "changes": {
+          "count": 0,
+          "examples": []
+        },
+        "beforeSha256": "64586a401774f714a8c7036d6daf10c74889103485af50c9371187513774133c",
+        "afterSha256": "64586a401774f714a8c7036d6daf10c74889103485af50c9371187513774133c",
+        "beforeVerified": true,
+        "afterVerified": true,
+        "ok": true
+      },
+      {
+        "filename": "claude.zh-HK.json",
+        "counts": {
+          "entries": 1566,
+          "jsonCatalog": 53164,
+          "dynamicPatterns": 0,
+          "pluginMetadata": 0,
+          "contentSkipSelectors": 0,
+          "preloadAnchors": 0
+        },
+        "changes": {
+          "count": 0,
+          "examples": []
+        },
+        "beforeSha256": "419c08191beb559c6e29dd89a605a50130df74b81ca8684b35be1b1a5321a11e",
+        "afterSha256": "419c08191beb559c6e29dd89a605a50130df74b81ca8684b35be1b1a5321a11e",
+        "beforeVerified": true,
+        "afterVerified": true,
+        "ok": true
+      },
+      {
+        "filename": "codex.zh-CN.json",
+        "counts": {
+          "entries": 252,
+          "jsonCatalog": 63,
+          "dynamicPatterns": 0,
+          "pluginMetadata": 13,
+          "contentSkipSelectors": 0,
+          "preloadAnchors": 0
+        },
+        "changes": {
+          "count": 0,
+          "examples": []
+        },
+        "beforeSha256": "3bd60a2dc10dd089d1f688cce9de6550ec63d37c24e7851bf28e9b22333ba9a3",
+        "afterSha256": "3bd60a2dc10dd089d1f688cce9de6550ec63d37c24e7851bf28e9b22333ba9a3",
+        "beforeVerified": true,
+        "afterVerified": true,
+        "ok": true
+      },
+      {
+        "filename": "codex.zh-TW.json",
+        "counts": {
+          "entries": 252,
+          "jsonCatalog": 63,
+          "dynamicPatterns": 0,
+          "pluginMetadata": 13,
+          "contentSkipSelectors": 0,
+          "preloadAnchors": 0
+        },
+        "changes": {
+          "count": 0,
+          "examples": []
+        },
+        "beforeSha256": "d026bcd4cb6312791ae567570ef0fc1262901ad4d3e755556d5e52a63f63fe23",
+        "afterSha256": "d026bcd4cb6312791ae567570ef0fc1262901ad4d3e755556d5e52a63f63fe23",
+        "beforeVerified": true,
+        "afterVerified": true,
+        "ok": true
+      },
+      {
+        "filename": "codex.zh-HK.json",
+        "counts": {
+          "entries": 252,
+          "jsonCatalog": 63,
+          "dynamicPatterns": 0,
+          "pluginMetadata": 13,
+          "contentSkipSelectors": 0,
+          "preloadAnchors": 0
+        },
+        "changes": {
+          "count": 0,
+          "examples": []
+        },
+        "beforeSha256": "2f58f5a73aecc289bb60cac169cc1ea9b514631c92205ba9ad936c7500043b5a",
+        "afterSha256": "2f58f5a73aecc289bb60cac169cc1ea9b514631c92205ba9ad936c7500043b5a",
+        "beforeVerified": true,
+        "afterVerified": true,
+        "ok": true
+      }
+    ],
+    "baselineManifestSha256": "5d8e8a5468ddf50c45f2a96efa20c5137d71c8e51e2af663001ffb6aa0dc5ce5",
+    "manifestSha256": "087ec3479f5a2a32164ca593ee19caa47dfaa1884f98a9b713fde45fbe489769",
+    "zipSha256": "e93479e2d2182e79e7322d3d6f28b357b8e728c4aaae61cabb77326d294dfe5e"
+  },
+  "offline": {
+    "baseline": 6,
+    "oldUnchanged": 6,
+    "compiled": 9,
+    "manifestSha": "8ccf52e21bdf9d62a3e531304303a5f0f64ef93aa2190b6d08e3a4a45ded6b0a",
+    "remoteSha": "087ec3479f5a2a32164ca593ee19caa47dfaa1884f98a9b713fde45fbe489769",
+    "files": [
+      {
+        "name": "antigravity.zh-CN.json",
+        "sha256": "95a15796d8d545381c75f44303fb9a947a176fcfb526f91a4b709b22f891f660",
+        "oldIdentical": true,
+        "matchesPublishedContent": true
+      },
+      {
+        "name": "antigravity.zh-HK.json",
+        "sha256": "b6f68e103400744ede746512b3d7912118618ac4f4bc47404862dccfec3c45b8",
+        "oldIdentical": null,
+        "matchesPublishedContent": true
+      },
+      {
+        "name": "antigravity.zh-TW.json",
+        "sha256": "f82482bd476432867c579bd540e049d083653afd47c2397a93f7cbb59675d1f0",
+        "oldIdentical": true,
+        "matchesPublishedContent": true
+      },
+      {
+        "name": "claude.zh-CN.json",
+        "sha256": "a36e934927fdebb9787b3064b983d6828b03b6be6cde36443898b1e327f3e5dd",
+        "oldIdentical": true,
+        "matchesPublishedContent": true
+      },
+      {
+        "name": "claude.zh-HK.json",
+        "sha256": "16b979187e914dc66ac6c3042d15e7c9c90f7f972c38da58479e1af4371f6814",
+        "oldIdentical": null,
+        "matchesPublishedContent": true
+      },
+      {
+        "name": "claude.zh-TW.json",
+        "sha256": "38e564671c0b67cf6bfe240a8d6b2d6d339973d7ee1ff528616bc726fcb44d07",
+        "oldIdentical": true,
+        "matchesPublishedContent": true
+      },
+      {
+        "name": "codex.zh-CN.json",
+        "sha256": "e45422e4a70e45a8078d45d194875f3464a7d464a6fd52b4eaaaf18dfc6fd9b5",
+        "oldIdentical": true,
+        "matchesPublishedContent": true
+      },
+      {
+        "name": "codex.zh-HK.json",
+        "sha256": "71f76a1149ba48fcbe47242f23fec2230414ba4e98d47517d8b913458a5229dd",
+        "oldIdentical": null,
+        "matchesPublishedContent": true
+      },
+      {
+        "name": "codex.zh-TW.json",
+        "sha256": "5cf5573c295423c3f163c56b13da7cff5f345ff08d51334c7a2cbbf4ec4c86ab",
+        "oldIdentical": true,
+        "matchesPublishedContent": true
+      }
+    ],
+    "baselineManifestSha256": "e595670a6e3b605f0db253a84751157baeaf68f3b97b5edd07cd14cbfe0af6db",
+    "description": "旧六包字节保持一致。新增三个独立港繁包。九份离线包与九份紧凑发布包逐项解析后内容相同。"
+  },
+  "patchPlans": {
+    "description": "同一组原版归档生成三地汉化补丁。按客户端、地区、归档、插入或替换路径对比每份待写入文件的 SHA-256。未改写客户端。迁移前的发布构建、迁移后的调试与发布测试结果一致。",
+    "planDigest": "以 UTF-8 编码序列化的紧凑 JSON 数组计算 SHA-256，数组每项为一对路径与文件摘要，按含操作类型的路径升序排列。",
+    "versions": {
+      "antigravity": "2.40.0",
+      "claude": "19.9903.1",
+      "codex": "26.1212.32238"
+    },
+    "ok": true,
+    "archives": [
+      {
+        "name": "antigravity/zh-CN/app",
+        "baselinePlanSha256": "92bb93698bb5d2aa134991f38185e7730a75239219cb0a9b2baeeabbd45fd54e",
+        "compiledPlanSha256": "92bb93698bb5d2aa134991f38185e7730a75239219cb0a9b2baeeabbd45fd54e",
+        "originalSha256": "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+        "plannedFiles": 11,
+        "changed": 0
+      },
+      {
+        "name": "antigravity/zh-TW/app",
+        "baselinePlanSha256": "2e4f56013be7d76a3dc48eaec4db875aa52e7f8a11a28b45dbb2883aba406410",
+        "compiledPlanSha256": "2e4f56013be7d76a3dc48eaec4db875aa52e7f8a11a28b45dbb2883aba406410",
+        "originalSha256": "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+        "plannedFiles": 11,
+        "changed": 0
+      },
+      {
+        "name": "antigravity/zh-HK/app",
+        "baselinePlanSha256": "41ad3a665fbbd8dcd6ef066bfbd8f5fd55611d375ed9914349bac51db4c36f7d",
+        "compiledPlanSha256": "41ad3a665fbbd8dcd6ef066bfbd8f5fd55611d375ed9914349bac51db4c36f7d",
+        "originalSha256": "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+        "plannedFiles": 11,
+        "changed": 0
+      },
+      {
+        "name": "claude/zh-CN/app",
+        "baselinePlanSha256": "b698aa95f0e78c4fd0cecb1e2d04998caf440805f380fbcef7c783e9421a457d",
+        "compiledPlanSha256": "b698aa95f0e78c4fd0cecb1e2d04998caf440805f380fbcef7c783e9421a457d",
+        "originalSha256": "85c7ed7770a4ccd6fe24ce6f4daffc78106717f267ad9fd986f5862fa4162201",
+        "plannedFiles": 16,
+        "changed": 0
+      },
+      {
+        "name": "claude/zh-CN/ion-dist",
+        "baselinePlanSha256": "c18a5ce9e26b42515fad8a3b87bc39d3c9de2de243df1094ca668982c93c5f38",
+        "compiledPlanSha256": "c18a5ce9e26b42515fad8a3b87bc39d3c9de2de243df1094ca668982c93c5f38",
+        "originalSha256": "1677f0f5732ab8b874d5631f8e207e721f4c9b6ccc7e194fa963851dc42fb86a",
+        "plannedFiles": 25,
+        "changed": 0
+      },
+      {
+        "name": "claude/zh-TW/app",
+        "baselinePlanSha256": "af631109814999b563fc95181f37244cbc4beb5f19a031aabc4d00b6580af0fa",
+        "compiledPlanSha256": "af631109814999b563fc95181f37244cbc4beb5f19a031aabc4d00b6580af0fa",
+        "originalSha256": "85c7ed7770a4ccd6fe24ce6f4daffc78106717f267ad9fd986f5862fa4162201",
+        "plannedFiles": 16,
+        "changed": 0
+      },
+      {
+        "name": "claude/zh-TW/ion-dist",
+        "baselinePlanSha256": "e299eee608231f95b6d7e3f90fee27921802102e5774178ef2e81037d9beb9e3",
+        "compiledPlanSha256": "e299eee608231f95b6d7e3f90fee27921802102e5774178ef2e81037d9beb9e3",
+        "originalSha256": "1677f0f5732ab8b874d5631f8e207e721f4c9b6ccc7e194fa963851dc42fb86a",
+        "plannedFiles": 25,
+        "changed": 0
+      },
+      {
+        "name": "claude/zh-HK/app",
+        "baselinePlanSha256": "87fca7eac275f9f74db178beff7f563b69f82310b93609c75a288552acbb156c",
+        "compiledPlanSha256": "87fca7eac275f9f74db178beff7f563b69f82310b93609c75a288552acbb156c",
+        "originalSha256": "85c7ed7770a4ccd6fe24ce6f4daffc78106717f267ad9fd986f5862fa4162201",
+        "plannedFiles": 16,
+        "changed": 0
+      },
+      {
+        "name": "claude/zh-HK/ion-dist",
+        "baselinePlanSha256": "ac37378845b73d3519e59095ea2d06811ff352c390b9e7be7b124d73ac5e3973",
+        "compiledPlanSha256": "ac37378845b73d3519e59095ea2d06811ff352c390b9e7be7b124d73ac5e3973",
+        "originalSha256": "1677f0f5732ab8b874d5631f8e207e721f4c9b6ccc7e194fa963851dc42fb86a",
+        "plannedFiles": 25,
+        "changed": 0
+      },
+      {
+        "name": "codex/zh-CN/app",
+        "baselinePlanSha256": "7a84adeaef1e77278179b95efd553fda38da06caa07115f47c60e9368bd3c9bb",
+        "compiledPlanSha256": "7a84adeaef1e77278179b95efd553fda38da06caa07115f47c60e9368bd3c9bb",
+        "originalSha256": "7d3be15d2ce776023127a77c5856c26540151557aba7dee9ee805e17251725e1",
+        "plannedFiles": 9,
+        "changed": 0
+      },
+      {
+        "name": "codex/zh-TW/app",
+        "baselinePlanSha256": "5f3f46854d95ff43ef7ce6ec05a2577aedfee826357637ef3e15fdfb58da32a7",
+        "compiledPlanSha256": "5f3f46854d95ff43ef7ce6ec05a2577aedfee826357637ef3e15fdfb58da32a7",
+        "originalSha256": "7d3be15d2ce776023127a77c5856c26540151557aba7dee9ee805e17251725e1",
+        "plannedFiles": 9,
+        "changed": 0
+      },
+      {
+        "name": "codex/zh-HK/app",
+        "baselinePlanSha256": "63cd22786431a2582ad93ff2e0c50f8d39d286d5f4996c2dd9fb40e327a101ef",
+        "compiledPlanSha256": "63cd22786431a2582ad93ff2e0c50f8d39d286d5f4996c2dd9fb40e327a101ef",
+        "originalSha256": "7d3be15d2ce776023127a77c5856c26540151557aba7dee9ee805e17251725e1",
+        "plannedFiles": 9,
+        "changed": 0
+      }
+    ],
+    "files": 183,
+    "differences": []
+  },
+  "verification": {
+    "frontendBuild": true,
+    "passedBySuite": {
+      "catalog-validation": 7,
+      "regional-final": 32,
+      "codex-renderer": 1,
+      "codex-usage": 8,
+      "runtime-i18n-pack": 68,
+      "runtime-hot-updates": 2,
+      "runtime-suite-g": 5,
+      "runtime-slim": 2,
+      "archive-before": 4,
+      "archive-new-debug": 4,
+      "archive-after": 4,
+      "dom-edge": 12
+    },
+    "hotUpdate": "本地 HTTP 服务测试旧清单回退、完整九包、同版本修订、低版本保护、摘要校验、损坏拒绝及清除恢复。",
+    "scope": "动态界面验证包括 Antigravity 的 Edge 回归、Codex 原版 WebView 语言模块和用量菜单、Claude 订阅线路测试。未逐页操作已登录的桌面客户端。"
+  }
+}

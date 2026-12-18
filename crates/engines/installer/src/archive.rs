@@ -54,61 +54,69 @@ pub struct MsixManifestIdentity {
     pub has_signature: bool,
 }
 
-fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
-    let bytes = tag.as_bytes();
-    let needle = attr_name.as_bytes();
-    let mut i = 0usize;
-    while i + needle.len() + 2 < bytes.len() {
-        if &bytes[i..i + needle.len()] == needle
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<')
-        {
-            let mut j = i + needle.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let quote = bytes[j];
-                    let start = j + 1;
-                    if let Some(rel_end) = bytes[start..].iter().position(|&b| b == quote) {
-                        let value = tag[start..start + rel_end].trim();
-                        if !value.is_empty() {
-                            return Some(value.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    None
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+struct AppxIdentity {
+    name: Option<String>,
+    version: String,
+    publisher: Option<String>,
 }
 
-fn parse_appx_manifest_identity(xml: &str) -> Result<(String, String, Option<String>)> {
-    let start = xml
-        .find("<Identity")
+fn parse_appx_manifest_identity(xml: &str) -> Result<AppxIdentity> {
+    let doc = roxmltree::Document::parse(xml).map_err(|_| invalid("AppxManifest.xml 格式无效"))?;
+    let package = doc.root_element();
+    if !package.has_tag_name("Package") {
+        return Err(invalid("AppxManifest.xml 根节点不是 Package"));
+    }
+    let mut identities = package.children().filter(|node| {
+        node.has_tag_name("Identity")
+            && node.tag_name().namespace() == package.tag_name().namespace()
+    });
+    let identity = identities
+        .next()
         .ok_or_else(|| invalid("AppxManifest.xml 缺少 <Identity> 节点"))?;
-    let end = xml[start..]
-        .find('>')
-        .map(|rel| start + rel)
-        .ok_or_else(|| invalid("AppxManifest.xml <Identity> 节点格式无效"))?;
-    let tag = &xml[start..=end];
-    let name = extract_xml_attr(tag, "Name")
-        .ok_or_else(|| invalid("AppxManifest.xml <Identity> 缺少 Name 属性"))?;
-    let version = extract_xml_attr(tag, "Version")
-        .ok_or_else(|| invalid("AppxManifest.xml <Identity> 缺少 Version 属性"))?;
-    let publisher = extract_xml_attr(tag, "Publisher");
-    Ok((name, version, publisher))
+    if identities.next().is_some() {
+        return Err(invalid("AppxManifest.xml 包含重复的 <Identity> 节点"));
+    }
+    let attr = |name: &str| {
+        identity
+            .attribute(name)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(AppxIdentity {
+        name: attr("Name"),
+        version: attr("Version")
+            .ok_or_else(|| invalid("AppxManifest.xml <Identity> 缺少 Version 属性"))?,
+        publisher: attr("Publisher"),
+    })
+}
+
+/// Read only the installed package version for discovery. Partial manifests
+/// can provide a version without establishing the package's identity.
+pub fn read_appx_manifest_version(install_root: &Path) -> Option<String> {
+    let path = install_root.join("AppxManifest.xml");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || fs_guard::metadata_is_link(&meta) || meta.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let mut xml = String::new();
+    let bytes = File::open(path)
+        .ok()?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_string(&mut xml)
+        .ok()?;
+    if bytes as u64 > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let version = parse_appx_manifest_identity(&xml).ok()?.version;
+    crate::version::is_dotted_version(&version).then_some(version)
 }
 
 /// Inspect a local `.msix` archive read-only (without unpacking its payload) and extract its
 /// `<Identity Name/Version/Publisher>` from `AppxManifest.xml` along with signature/blockmap presence.
 pub fn inspect_msix_manifest_identity(archive_path: &Path) -> Result<MsixManifestIdentity> {
-    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
     if fs_guard::is_symlink_or_reparse(archive_path)? {
         return Err(InstallerError::UnsafePath(format!(
             "拒绝读取符号链接 MSIX 归档: {}",
@@ -146,6 +154,9 @@ pub fn inspect_msix_manifest_identity(archive_path: &Path) -> Result<MsixManifes
         } else if name.eq_ignore_ascii_case("AppxSignature.p7x") {
             has_signature = true;
         } else if name.eq_ignore_ascii_case("AppxManifest.xml") {
+            if manifest_bytes.is_some() {
+                return Err(invalid("MSIX 包含重复的 AppxManifest.xml"));
+            }
             if header.uncompressed_size_hint() > MAX_MANIFEST_BYTES {
                 return Err(invalid("AppxManifest.xml 体积超过安全上限"));
             }
@@ -176,11 +187,13 @@ pub fn inspect_msix_manifest_identity(archive_path: &Path) -> Result<MsixManifes
         .ok_or_else(|| invalid("安装包不是有效的 MSIX（缺少根目录 AppxManifest.xml）"))?;
     let xml = String::from_utf8(raw_manifest)
         .map_err(|_| invalid("AppxManifest.xml 不是有效的 UTF-8 文本"))?;
-    let (name, version, publisher) = parse_appx_manifest_identity(&xml)?;
+    let identity = parse_appx_manifest_identity(&xml)?;
     Ok(MsixManifestIdentity {
-        name,
-        version,
-        publisher,
+        name: identity
+            .name
+            .ok_or_else(|| invalid("AppxManifest.xml <Identity> 缺少 Name 属性"))?,
+        version: identity.version,
+        publisher: identity.publisher,
         has_blockmap,
         has_signature,
     })
@@ -1030,6 +1043,24 @@ mod tests {
     }
 
     #[test]
+    fn manifest_identity_ignores_comments_nested_and_foreign_elements() {
+        let xml = r#"<Package xmlns="urn:msix" xmlns:other="urn:other">
+            <!-- <Identity Name="comment" Version="99.0"/> -->
+            <Properties><Identity Name="nested" Version="98.0"/></Properties>
+            <other:Identity Name="extension" Version="97.0"/>
+            <Identity Name='App' Version = '1.2.3.4' Publisher='CN=A &amp; B'/>
+        </Package>"#;
+        let id = parse_appx_manifest_identity(xml).unwrap();
+        assert_eq!(id.name.as_deref(), Some("App"));
+        assert_eq!(id.version, "1.2.3.4");
+        assert_eq!(id.publisher.as_deref(), Some("CN=A & B"));
+        assert!(parse_appx_manifest_identity(
+            "<Package><Identity Version='1'/><Identity Version='2'/></Package>"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn inspect_msix_manifest_identity_reads_identity_without_unpacking_payload() {
         let mut files = BTreeMap::new();
         files.insert("[Content_Types].xml".into(), b"<Types/>".to_vec());
@@ -1075,6 +1106,13 @@ mod tests {
         );
         assert!(id.has_blockmap);
         assert!(id.has_signature);
+
+        files.insert("appxmanifest.xml".into(), files["AppxManifest.xml"].clone());
+        fs::write(&msix_path, build_zip_from_files(&files).unwrap()).unwrap();
+        assert!(matches!(
+            inspect_msix_manifest_identity(&msix_path),
+            Err(InstallerError::InvalidArchive(_))
+        ));
 
         let _ = fs::remove_file(&msix_path);
     }

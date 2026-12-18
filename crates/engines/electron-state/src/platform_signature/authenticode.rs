@@ -319,10 +319,19 @@ pub(super) fn powershell_executable() -> std::path::PathBuf {
 pub fn probe_windows_authenticode(
     path: &Path,
 ) -> std::result::Result<AuthenticodeProbeOutput, String> {
+    probe_windows_authenticode_with_timeout(path, std::time::Duration::from_secs(20))
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(windows)]
+pub fn probe_windows_authenticode_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> std::io::Result<AuthenticodeProbeOutput> {
+    use std::io::{Error, ErrorKind};
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::time::Duration;
-    use tx_engine::{run_command_captured, ProcessCaptureConfig};
+    use tx_engine::{run_command_captured, ProcessCaptureConfig, ProcessCaptureError};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = build_windows_authenticode_ps_script(path);
@@ -333,16 +342,26 @@ pub fn probe_windows_authenticode(
         .creation_flags(CREATE_NO_WINDOW);
 
     let cfg = ProcessCaptureConfig::default()
-        .with_total_timeout(Duration::from_secs(20))
+        .with_total_timeout(timeout)
         .with_max_bytes(256 * 1024, 256 * 1024);
-    let output = run_command_captured(&mut cmd, &cfg)
-        .map_err(|err| format!("执行 PowerShell Authenticode 校验失败：{err}"))?;
+    let output = run_command_captured(&mut cmd, &cfg).map_err(|err| {
+        let kind = match err {
+            ProcessCaptureError::TimedOut { .. } | ProcessCaptureError::Stalled { .. } => {
+                ErrorKind::TimedOut
+            }
+            _ => ErrorKind::Other,
+        };
+        Error::new(
+            kind,
+            format!("执行 PowerShell Authenticode 校验失败：{err}"),
+        )
+    })?;
     if !output.success {
         let stderr = output.stderr_text().trim().to_string();
-        return Err(format!("Authenticode 校验命令失败：{stderr}"));
+        return Err(Error::other(format!("Authenticode 校验命令失败：{stderr}")));
     }
     let stdout = output.stdout_text().trim().to_string();
-    parse_authenticode_json(&stdout)
+    parse_authenticode_json(&stdout).map_err(|err| Error::new(ErrorKind::InvalidData, err))
 }
 
 #[cfg(windows)]

@@ -240,7 +240,9 @@ fn suite_e4_pre_creation_lock_race_and_native_installer_lost_exit_status() {
     // Delete the temporary installer file BEFORE restart to prove recovery inspects OS version first!
     fs::remove_file(&installer_exe).unwrap();
 
-    // Restart reconciliation: must inspect actual version (2.0.0) and NEVER invoke installer again!
+    // Return the observed four-part version, retain the requested release in
+    // the managed record, and never invoke the installer a second time.
+    *driver.installed_version.lock().unwrap() = Some("2.0.0.0".into());
     let resolution = run_or_reconcile_native_installer(
         &shared,
         "claude-desktop",
@@ -262,7 +264,7 @@ fn suite_e4_pre_creation_lock_race_and_native_installer_lost_exit_status() {
     assert_eq!(
         resolution,
         NativeInstallResolution::ReconciledAlreadyInstalled {
-            version: "2.0.0".into(),
+            version: "2.0.0.0".into(),
             invoked_installer: false,
         }
     );
@@ -279,6 +281,117 @@ fn suite_e4_pre_creation_lock_race_and_native_installer_lost_exit_status() {
         "2.0.0"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn desktop_handoff_rechecks_only_the_pinned_product_and_never_relaunches() {
+    use installer::native_installer::reconcile_desktop_handoff;
+    struct Handoff(AtomicUsize);
+    impl NativeInstallerDriver for Handoff {
+        fn interactive_handoff(&self) -> bool {
+            true
+        }
+        fn query_installed_version(&self, _: &str) -> installer::Result<Option<String>> {
+            Ok(Some("1.0".into()))
+        }
+        fn run_installer(
+            &self,
+            _: &std::path::Path,
+            _: &str,
+            _: &str,
+        ) -> installer::Result<NativeExecOutcome> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(NativeExecOutcome::LostExitStatus)
+        }
+        fn run_uninstaller(&self, _: &str) -> installer::Result<NativeExecOutcome> {
+            panic!("no uninstall")
+        }
+    }
+    let dir = fresh_temp_dir("macos-handoff");
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let audit = MemoryAuditSink::new();
+    let path = dir.join("official.dmg");
+    fs::write(&path, b"fixture").unwrap();
+    let driver = Handoff(AtomicUsize::new(0));
+    let launch = |expected, tx| {
+        run_or_reconcile_native_installer(
+            &shared,
+            "codex-native",
+            "codex",
+            "codex",
+            expected,
+            &path,
+            &sha256_hex(b"fixture"),
+            ManifestProvenance::TrustedPinnedDigest {
+                source_label: "fixture".into(),
+                manifest_sha256: sha256_hex(b"catalog"),
+            },
+            &driver,
+            tx,
+            "community",
+            &audit,
+        )
+    };
+    assert!(matches!(
+        launch("1.0.0", "same"),
+        Err(InstallerError::PreconditionFailed(_))
+    ));
+    assert!(matches!(
+        launch("2.0", "first-run"),
+        Err(InstallerError::ManualReviewRequired(_))
+    ));
+    let (_, state) = shared
+        .install_dir_for(&shared.base_dir().join("native-products/codex"))
+        .unwrap();
+    let journal = state.join("native-intent.json");
+    let original = fs::read(&journal).unwrap();
+    let mut foreign: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    foreign["productId"] = "claude".into();
+    fs::write(&journal, serde_json::to_vec(&foreign).unwrap()).unwrap();
+    let recheck = |observed: Option<&str>| {
+        reconcile_desktop_handoff(&shared, "codex", "community", &audit, || {
+            Ok(observed.map(str::to_owned))
+        })
+    };
+    assert!(recheck(Some("2.0")).is_err());
+    fs::write(&journal, &original).unwrap();
+    for observed in [None, Some("1.0"), Some("3.0")] {
+        assert_eq!(recheck(observed).unwrap(), None);
+        assert_eq!(fs::read(&journal).unwrap(), original);
+        assert!(get_managed_install(&shared, "codex-native")
+            .unwrap()
+            .is_none());
+    }
+    assert_eq!(driver.0.load(Ordering::SeqCst), 1);
+    // The caller can explicitly retry an unchanged installation after cancelling.
+    assert!(matches!(
+        launch("2.0", "explicit-retry"),
+        Err(InstallerError::ManualReviewRequired(_))
+    ));
+    fs::remove_file(path).unwrap();
+    assert_eq!(recheck(Some("2.0.0")).unwrap().as_deref(), Some("2.0.0"));
+    assert!(!journal.exists());
+    assert_eq!(recheck(Some("2.0")).unwrap(), None);
+    assert_eq!(driver.0.load(Ordering::SeqCst), 2);
+    let forget = |absent| {
+        installer::native_installer::forget_removed_desktop(&shared, "codex", "community", || {
+            Ok(absent)
+        })
+        .unwrap()
+    };
+    forget(false);
+    assert_eq!(
+        get_managed_install(&shared, "codex-native")
+            .unwrap()
+            .unwrap()
+            .version,
+        "2.0"
+    );
+    forget(true);
+    assert!(get_managed_install(&shared, "codex-native")
+        .unwrap()
+        .is_none());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -422,6 +535,7 @@ fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile
     let completed_intent = NativeInstallerIntent {
         schema_version: 1,
         tx_id: "native-done-1".into(),
+        previous_version: None,
         install_id: "claude-p2b".into(),
         app_id: "claude".into(),
         product_id: product_id.into(),
@@ -443,7 +557,7 @@ fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile
 
     // First retry experiences a transient OS query failure -> Completed marker MUST STAY on disk!
     let driver = MockNativeDriver {
-        installed_version: Mutex::new(Some("2.0.0".into())),
+        installed_version: Mutex::new(Some("2.0.0.0".into())),
         invocations: AtomicUsize::new(0),
         fail_next_queries: Mutex::new(1),
         next_outcome: Mutex::new(NativeExecOutcome::Succeeded),
@@ -497,7 +611,7 @@ fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile
     assert_eq!(
         res,
         NativeInstallResolution::ReconciledAlreadyInstalled {
-            version: "2.0.0".into(),
+            version: "2.0.0.0".into(),
             invoked_installer: false,
         }
     );
@@ -828,13 +942,18 @@ fn exit_zero_does_not_certify_an_unchanged_version_or_block_a_manual_retry() {
     let digest = sha256_hex(b"test fixture");
     let audit = MemoryAuditSink::new();
     let driver = CancelledWizard(AtomicUsize::new(0));
-    for tx in ["first-attempt", "user-retry"] {
+    for (tx, expected) in [
+        ("first-attempt", "2.0.0"),
+        ("user-retry", "2.0.0"),
+        ("downgrade", "1.0.0-rc.1"),
+        ("incomparable", "unknown"),
+    ] {
         let result = run_or_reconcile_native_installer(
             &shared,
             "claude-desktop",
             "claude",
             "anthropic.claude",
-            "2.0.0",
+            expected,
             &file,
             &digest,
             ManifestProvenance::UserSuppliedLocal {

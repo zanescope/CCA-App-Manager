@@ -95,6 +95,33 @@ fn locked_policy_uses_exact_normalized_hosts_and_includes_preset_hosts() {
         output.presets[0].sonnet_model.as_deref(),
         Some("sonnet-test")
     );
+    assert!(output.presets[0].clients.is_empty());
+    assert!(output.presets[0].wire_protocol.is_none());
+
+    let mut scoped = locked_source();
+    scoped["presets"][0]["clients"] = json!(["claude-desktop", "claude-code"]);
+    scoped["presets"].as_array_mut().unwrap().push(json!({
+        "id": "ag-genai",
+        "name": "Gemini Route",
+        "group": "Gemini",
+        "clients": ["antigravity"],
+        "baseUrl": "https://alt.example",
+        "model": "gemini-test",
+        "wireProtocol": "genai"
+    }));
+    let scoped_out = compile(Some(&serde_json::to_vec(&scoped).unwrap())).unwrap();
+    assert_eq!(
+        scoped_out.presets[0].clients,
+        vec!["claude-desktop".to_string(), "claude-code".to_string()]
+    );
+    assert_eq!(
+        scoped_out.presets[1].clients,
+        vec!["antigravity".to_string()]
+    );
+    assert_eq!(
+        scoped_out.presets[1].wire_protocol.as_deref(),
+        Some("genai")
+    );
     assert_eq!(
         policy.allowed_hosts,
         ["alt.example", "gateway.example", "xn--fsqu00a.test"]
@@ -173,6 +200,18 @@ fn malformed_or_ambiguous_policies_fail_closed() {
     let mut source = locked_source();
     source["presets"] = json!([source["presets"][0], source["presets"][0]]);
     assert!(compile(Some(&serde_json::to_vec(&source).unwrap())).is_err());
+    for (patch_key, patch_val) in [
+        ("clients", json!(["unknown-client"])),
+        ("clients", json!(["codex", "codex"])),
+        ("wireProtocol", json!("invalid-proto")),
+    ] {
+        let mut bad_preset = locked_source();
+        bad_preset["presets"][0][patch_key] = patch_val;
+        assert!(
+            compile(Some(&serde_json::to_vec(&bad_preset).unwrap())).is_err(),
+            "preset.{patch_key}"
+        );
+    }
     let repeated = br#"{"schemaVersion":2,"flavorId":"f","allowCustomEndpoints":false,"allowCustomEndpoints":true,"alwaysAllowOfficialSubscription":true}"#;
     assert!(compile(Some(repeated)).is_err());
 }

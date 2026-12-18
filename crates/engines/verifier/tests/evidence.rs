@@ -266,6 +266,65 @@ async fn anthropic_thinking_cache_count_and_native_tools_use_native_envelopes() 
 }
 
 #[tokio::test]
+async fn claude_bearer_is_target_only_across_all_layers_without_extra_requests() {
+    let candidate = Mock::start(|request| {
+        assert_eq!(
+            request.headers["authorization"],
+            format!("Bearer {TEST_KEY}")
+        );
+        assert!(!request.headers.contains_key("x-api-key"));
+        assert_eq!(request.headers["anthropic-version"], "2023-06-01");
+        assert_eq!(request.body["model"], "mock-model");
+        assert!(request.body["messages"].is_array());
+        if request.path == "/v1/messages/count_tokens" {
+            return Response::json(json!({"input_tokens":42}));
+        }
+        assert_eq!(request.path, "/v1/messages");
+        Response::json(json!({
+            "content":[{"type":"text","text":"answer"}],
+            "usage":{"input_tokens":42,"output_tokens":2}
+        }))
+    });
+    let baseline = Mock::start(|request| {
+        assert_eq!(request.path, "/v1/messages");
+        assert_eq!(request.headers["x-api-key"], BASE_KEY);
+        assert_eq!(request.headers["anthropic-version"], "2023-06-01");
+        assert!(!request.headers.contains_key("authorization"));
+        Response::json(json!({"content":[{"type":"text","text":"answer"}]}))
+    });
+    let mut options = select(
+        &candidate,
+        ApiProtocol::Anthropic,
+        &[
+            ProbeCheck::TokenCount,
+            ProbeCheck::LongContext,
+            ProbeCheck::Baseline,
+        ],
+    );
+    options.baseline = Some(BaselineTarget {
+        base_url: baseline.endpoint.clone(),
+        model: "reference-model".into(),
+    });
+    let estimate = estimate_verification(&options).unwrap();
+    let report = verifier::evidence::verify_evidence_with_auth(
+        &options,
+        TEST_KEY,
+        verifier::AuthMode::ClaudeBearer,
+        BASE_KEY,
+        &estimate.plan_id,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(candidate.hits.load(Ordering::Acquire), 2 + 3 + 16);
+    assert_eq!(baseline.hits.load(Ordering::Acquire), 16);
+    assert_eq!(report.completed_requests, estimate.max_requests);
+    assert_eq!(report.protocol, ApiProtocol::Anthropic);
+    let projected = serde_json::to_string(&report).unwrap();
+    assert!(!projected.contains(TEST_KEY) && !projected.contains(BASE_KEY));
+}
+
+#[tokio::test]
 async fn responses_and_gemini_count_and_tool_probes_follow_distinct_protocols() {
     for protocol in [ApiProtocol::OpenAi, ApiProtocol::Gemini] {
         let server = Mock::start(move |request| {
@@ -485,6 +544,120 @@ async fn separate_baseline_produces_three_statistical_states() {
                 && !projected.contains("Morning light")
         );
     }
+}
+
+#[tokio::test]
+async fn anthropic_partial_turns_cannot_supply_baseline_samples() {
+    let partial = |_: Request| {
+        Response::json(json!({
+            "stop_reason":"max_tokens", "content":[{"type":"text","text":"x"}]
+        }))
+    };
+    let candidate = Mock::start(partial);
+    let baseline = Mock::start(partial);
+    let mut options = select(&candidate, ApiProtocol::Anthropic, &[ProbeCheck::Baseline]);
+    options.baseline = Some(BaselineTarget {
+        base_url: baseline.endpoint.clone(),
+        model: "control".into(),
+    });
+    let report = execute(&options).await;
+    assert_eq!(
+        (report.attempted_requests, report.completed_requests),
+        (32, 32)
+    );
+    let ProbeDetails::Baseline(stats) = &report.probe_reports[0].detail else {
+        panic!("missing baseline")
+    };
+    assert_eq!(stats.conclusion, BaselineConclusion::InsufficientEvidence);
+    assert_eq!(
+        [
+            stats.candidate_closed_samples,
+            stats.baseline_closed_samples,
+            stats.candidate_open_samples,
+            stats.baseline_open_samples
+        ],
+        [0; 4]
+    );
+    assert!(stats.proportions_p.is_none() && stats.mmd_p.is_none());
+}
+
+#[tokio::test]
+async fn short_credentials_cannot_be_used_as_either_model_name() {
+    let candidate = Mock::start(|_| panic!("unexpected candidate request"));
+    let baseline = Mock::start(|_| panic!("unexpected baseline request"));
+    for (model, control) in [
+        ("QZ", "control"),
+        ("target", "X"),
+        ("X", "control"),
+        ("target", "QZ"),
+    ] {
+        let mut options = select(&candidate, ApiProtocol::OpenAi, &[ProbeCheck::Baseline]);
+        options.model = model.into();
+        options.baseline = Some(BaselineTarget {
+            base_url: baseline.endpoint.clone(),
+            model: control.into(),
+        });
+        let quote = estimate_verification(&options).unwrap();
+        assert!(matches!(
+            verify_evidence_controlled(
+                &options,
+                "X",
+                "QZ",
+                &quote.plan_id,
+                &CancellationToken::new()
+            )
+            .await,
+            Err(VerifierError::InvalidPlan(_))
+        ));
+    }
+    assert_eq!(candidate.hits.load(Ordering::Acquire), 0);
+    assert_eq!(baseline.hits.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn gemini_preview_applies_the_same_model_rules_to_both_routes() {
+    let candidate = Mock::start(|_| panic!("unexpected candidate request"));
+    let baseline = Mock::start(|_| panic!("unexpected baseline request"));
+    let mut options = select(&candidate, ApiProtocol::Gemini, &[ProbeCheck::Baseline]);
+    for invalid in [
+        "foo/bar",
+        "foo:bar",
+        "models/",
+        "models/a/b",
+        "models/a:countTokens",
+    ] {
+        options.model = "models/mock-model".into();
+        options.baseline = Some(BaselineTarget {
+            base_url: baseline.endpoint.clone(),
+            model: invalid.into(),
+        });
+        assert!(estimate_verification(&options).is_err());
+        options.baseline.as_mut().unwrap().model = "mock-model".into();
+        assert_eq!(estimate_verification(&options).unwrap().max_requests, 32);
+        options.model = invalid.into();
+        assert!(estimate_verification(&options).is_err());
+    }
+}
+
+#[tokio::test]
+async fn connection_failures_consume_attempts_without_http_responses() {
+    let candidate = Mock::start(|_| panic!("unexpected request"));
+    let options = select(&candidate, ApiProtocol::OpenAi, &[ProbeCheck::TokenCount]);
+    drop(candidate);
+    let report = execute(&options).await;
+    assert_eq!(
+        (
+            report.planned_requests,
+            report.attempted_requests,
+            report.completed_requests
+        ),
+        (2, 2, 0)
+    );
+    assert_eq!(report.probe_reports[0].verdict, ProbeVerdict::Inconclusive);
+    assert!(report.probe_reports[0]
+        .requests
+        .iter()
+        .all(|r| r.status_code.is_none()));
 }
 
 #[tokio::test]

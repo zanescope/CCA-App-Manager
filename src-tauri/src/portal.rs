@@ -36,6 +36,14 @@ impl PortalClient {
             Self::Antigravity => None,
         }
     }
+
+    pub(crate) fn status_connection(self) -> ConnectionClient {
+        match self {
+            Self::Codex => ConnectionClient::Codex,
+            Self::Claude => ConnectionClient::ClaudeDesktop,
+            Self::Antigravity => ConnectionClient::Antigravity,
+        }
+    }
 }
 
 pub(crate) fn unavailable() -> IpcError {
@@ -78,7 +86,18 @@ fn switch_link(flavor: &BuildFlavor, client: PortalClient, action_id: &str) -> O
     has_switch.then(|| portal_link(flavor, portal, client, action_id))
 }
 
-const PORTAL_PREFIX: &str = "cca://portal?";
+pub(crate) const PORTAL_PREFIX: &str = "cca://portal?";
+pub(crate) const COMPONENT_PREFIX: &str = "cca-portal://portal?";
+
+// Launch Services delivers the manager scheme via RunEvent::Opened. Only
+// Windows and Linux install a separate lightweight component.
+pub(crate) fn host_portal_prefix(macos: bool) -> &'static str {
+    if macos {
+        PORTAL_PREFIX
+    } else {
+        COMPONENT_PREFIX
+    }
+}
 
 fn portal_link(
     flavor: &BuildFlavor,
@@ -181,6 +200,31 @@ pub(crate) fn account_website(
     } else {
         Err(unavailable())
     }
+}
+
+/// Public plugin links. The logo uses the distribution's website, never the
+/// key-dependent account homepage or the first quick link (usually top-up).
+pub(crate) fn plugin_web_actions(
+    flavor: &BuildFlavor,
+    client: PortalClient,
+) -> impl Iterator<Item = (&str, &str, &str)> {
+    let actions = enabled_portal(flavor, client)
+        .into_iter()
+        .flat_map(|portal| &portal.actions)
+        .filter_map(|action| match action {
+            PortalAction::OpenUrl { id, label, url } if id != "homepage" && id != "website" => {
+                Some((id.as_str(), label.as_str(), url.as_str()))
+            }
+            _ => None,
+        });
+    let website = flavor
+        .branding
+        .support_links
+        .iter()
+        .find(|link| link.id == "website")
+        .filter(|link| account_website(flavor, client, &link.url).is_ok())
+        .map(|link| ("website", link.label.as_str(), link.url.as_str()));
+    actions.chain(website)
 }
 
 pub(crate) fn support_url(flavor: &BuildFlavor, id: &str) -> Result<Url, IpcError> {

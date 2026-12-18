@@ -47,6 +47,7 @@ const EXEMPTIONS = {
   answerMarker: ["[data-testid='agent-response']", ".prose", ".markdown-body", "[data-markdown-root]",
     "[data-testid='planner-response-text']", "[data-testid*='planner-response-text']"],
   builtinReadme: [".prose", ".markdown-body", "[data-markdown-root]"],
+  updateNotice: [".prose", ".markdown-body", "[data-markdown-root]"],
   table: ["[data-testid='agent-response']", "[data-testid='planner-response-text']",
     "[data-testid*='planner-response-text']", ".prose", ".markdown-body", "[data-markdown-root]"],
 };
@@ -110,9 +111,13 @@ function readmeLabel(node) {
 }
 const EXIT_LABEL = /(?:^|[·•]\s*)Exited with code -?\d+$/;
 const OUTPUT_TOKENS = "[data-step-index] span.ml-1.flex.items-center.text-sm.text-gray-500";
+const UPDATE_NOTICE = /^(?:Upgrade to (?:Antigravity\b|v?\d)|Antigravity (?:is now available to Google Workspace accounts\.|Backend v?\d)|today to get all of the capabilities!$)/;
 function labelScope(el, text, attr) {
-  if (!attr && /^(?:tokens|\d+)$/.test(text) && el.matches(OUTPUT_TOKENS) && isOutputCount(el)) return "response";
   if (!el?.matches || !el.closest) return "";
+  if (!attr && /^(?:tokens|\d+)$/.test(text) && el.matches(OUTPUT_TOKENS) && isOutputCount(el)) return "response";
+  // Only allow the release notice through the notification's Markdown wrapper.
+  // Message, editor, filename and code protections still apply.
+  if (!attr && UPDATE_NOTICE.test(text) && el.closest("[data-testid='toast-notification']")) return "updateNotice";
   if (attr) {
     const field = fieldLabel(el,attr,text);
     if (field) return field;
@@ -160,9 +165,14 @@ function labelTemplate(key, fields) {
   // Never re-interpret a filename, email, title or key binding as replacement syntax.
   return value.replace(/\{(\w+)\}/g, (token, name) => fields[name] ?? token);
 }
+// Max may also be part of a product name. Accept it as a standalone
+// control or a parenthesized level, never as the last word of a name.
+const EFFORT_SUFFIX = /(^|[ (])(Extra [Hh]igh|XHigh|High|Medium|Low|Minimal|Extra|Max)(\)?)$/;
 function effortLabel(s) {
-  return modelAliases(s).replace(/(^|[ (])(Extra High|XHigh|High|Medium|Low)(\)?)$/, (_, space, level, end) =>
-    space + (CCA_DICT[level] || level) + end);
+  return modelAliases(s).replace(EFFORT_SUFFIX, (match, space, level, end) => {
+    if (level === "Max" && space && !(space === "(" && end === ")")) return match;
+    return space + (CCA_DICT[level] || level) + end;
+  });
 }
 function modelAliases(s) {
   return s.replace(/\bOrchestrator \([^()]{1,46}\)/g, alias => translateValue(alias) || alias);
@@ -170,7 +180,8 @@ function modelAliases(s) {
 function durationLabel(s) {
   const units = { day:"天", d:"天", hour: CCA_TW?"小時":"小时", h:CCA_TW?"小時":"小时",
     minute:CCA_TW?"分鐘":"分钟", m:CCA_TW?"分鐘":"分钟", second:"秒", s:"秒", w:CCA_TW?"週":"周" };
-  return s.replace(/(\d+)\s*(days?|hours?|minutes?|seconds?|[wdhms])\b(?:,?\s*(?=\d))?/g,
+  return s.replace(/less than a minute/g, CCA_TW ? "不到 1 分鐘" : "不到 1 分钟")
+    .replace(/(\d+)\s*(days?|hours?|minutes?|seconds?|[wdhms])\b(?:,?\s*(?:and\s+)?(?=\d))?/g,
     (token, number, unit, offset) => {
       const label = units[unit.length === 1 ? unit : unit.replace(/s$/, "")];
       return number + " " + label + (/\d/.test(s[offset + token.length] || "") ? " " : "");
@@ -314,6 +325,7 @@ function tokenLabel(el, text, attr, node) {
   if (!TOKEN_NUMBER.test(text) || !el.matches("span.tabular-nums,h2 > span.text-muted-foreground")) return null;
   return isTokenBudget(el) ? tokenNumber(text) : null;
 }
+
 // React renders these counters as adjacent Text nodes. Keep every node in place
 // so a count or plural change remains under React's ownership.
 function counterLabel(el, node, text) {
@@ -358,6 +370,17 @@ function standaloneValue(node, source, attr, normal, scope) {
       el.matches("span.tabular-nums,h2 > span.text-muted-foreground") && isTokenBudget(el)) {
     return normal.replace(/[个個] (?=Token\b)/, "");
   }
+  // When Markdown emphasizes the version it owns a separate element. Derive
+  // both fragments from the same pack rule, leaving that element untouched.
+  if (scope === "updateNotice" && !normal) {
+    const tail = "today to get all of the capabilities!";
+    const prefix = "Antigravity is now available to Google Workspace accounts. Upgrade to";
+    if (text === "Upgrade to Antigravity" || text === prefix || text === tail) {
+      const sample = text === "Upgrade to Antigravity" ? text + " 0.0.0" : prefix + " 0.0.0 " + tail;
+      const parts = translateValue(sample)?.split("0.0.0");
+      if (parts?.length === 2) return parts[text === tail ? 1 : 0];
+    }
+  }
   if (scope === "builtinReadme") return readmeLabel(node);
   if (scope === "row" && !attr && /^\d+[smhdw]$/.test(text)) return durationLabel(text).replace(" ","");
   if (scope === "answerMarker") {
@@ -372,7 +395,7 @@ function standaloneValue(node, source, attr, normal, scope) {
       {task:m[1] || m[2] || m[3]});
   }
   if (normal && text.startsWith("Models within this group:")) return modelAliases(normal).replace(/, /g,"、");
-  if (normal && /^(?:You have used some of your |Resets? in )/.test(text)) {
+  if (normal && /^(?:You have (?:used (?:some|all) of|reached) your |Resets? in |Refreshes in )/.test(text)) {
     return durationLabel(normal).replace(/(分钟|分鐘|小时|小時|秒|天|周|週) (?=后重置|後重設)/g, "$1");
   }
   if (attr === "aria-label" && !normal) {
@@ -396,7 +419,7 @@ function standaloneValue(node, source, attr, normal, scope) {
   if (/^\d{1,2}:\d\d\s*[AP]M$/.test(text) && el.closest("[data-testid='schedule-time'],[data-testid='automation-schedule-editor'],[role='option']")) {
     return text.replace(/^(\d{1,2}):(\d\d)\s*([AP])M$/, (_,h,m,a) => String(Number(h)%12+(a==="P"?12:0)).padStart(2,"0")+":"+m);
   }
-  if (/(?:High|Medium|Low)\)?$/.test(text) && el.closest("[data-model],[data-testid='model-selector-orchestrator-model'],[data-testid='sidecar-model-option'],[data-testid='new-sidecar-model']")) {
+  if (EFFORT_SUFFIX.test(text) && el.closest("[data-model],[data-testid='model-selector-orchestrator-model'],[data-testid='sidecar-model-option'],[data-testid='new-sidecar-model']")) {
     const next = effortLabel(text);
     if (next !== text) return source.replace(text, () => next);
   }

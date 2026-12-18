@@ -41,11 +41,8 @@ function labelsFor(locale) {
   const name = "codex." + locale + ".json";
   const pack = JSON.parse(fs.readFileSync(typeof dir === "string" ? path.join(dir, name) : new URL(name, dir)));
   const prefix = "ui.renderer.";
-  const labels = {};
-  for (const id of tokenLabelIDs) {
-    labels[id] = pack.entries.find(e => e.key === prefix + id).target;
-  }
-  return labels;
+  return Object.fromEntries(pack.entries.filter(e => e.key.startsWith(prefix))
+    .map(e => [e.key.slice(prefix.length), e.target]));
 }
 
 function runPreload(locale, labels, contextBridge) {
@@ -173,6 +170,8 @@ test("exercise the three stock locale modules with their actual compressed keys 
   assert.match(component, /Math\.round\(f\.usedTokens\/1e3\)/);
   assert.ok(composer.includes("(0,o.jsx)(l_,{contextUsage:D})"));
   const keys = JSON.parse(gunzipSync(read("assets/locales/keys.71a9de011b4456bd.json.codex-gzip")));
+  assert.equal(keys.filter(k => k.startsWith("quickChat.")).length, 43);
+  assert.ok(!keys.includes("codex.commandMenuTitle.quickChat"));
   t.mock.method(globalThis, "fetch", async name => {
     assert.match(name, /^assets\/locales\/[\w.-]+\.json\.codex-gzip$/);
     return new Response(read(name));
@@ -180,6 +179,7 @@ test("exercise the three stock locale modules with their actual compressed keys 
 
   for (const [locale, digest] of Object.entries(modules)) {
     const labels = labelsFor(locale);
+    assert.equal(Object.keys(labels).length, 101);
     let moduleURL, id;
     const contextBridge = {
       executeInMainWorld({ func, args: [url, key, changes] }) {
@@ -228,5 +228,13 @@ test("exercise the three stock locale modules with their actual compressed keys 
     const actual = exports.default;
     assert.equal(Object.keys(actual).length, keys.length);
     for (const [key, value] of Object.entries(labels)) assert.equal(actual[key], value, key);
+    assert.equal(actual["settings.usage.surface.exec"], "Exec");
+    assert.equal(actual["codex.ambientUsage.menu.heading"], "用量");
+    assert.match(actual["appUpdate.relaunchNotice.titleMinutes"], /# (分钟|分鐘)/);
+    assert.ok(!Object.values(actual).some(t => /點點數|点点数|資料資料夾|電子電子郵件|細節細節|系統系統匣/.test(t)));
+    for (const k of keys.filter(k => k.startsWith("quickChat."))) assert.match(actual[k], /[一-鿿]/u, k);
+    assert.equal(actual["composer.mode.local.reasoning.pro.label"], "Pro");
+    assert.equal(actual["composer.mode.local.reasoning.ultra.label.fixed"], "Ultra");
+    assert.equal(actual["composer.mode.local.reasoning.persistent.label.fixed"], "Persistent");
   }
 });

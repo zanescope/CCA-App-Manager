@@ -65,28 +65,8 @@ impl SignatureVerifier for VerifiedStoreMock {
     }
 }
 
-fn mock_antigravity_238_asar() -> Vec<u8> {
-    let mut builder = AsarFixtureBuilder::new();
-    builder
-        .add_text("package.json", r#"{"main":"dist/main.js"}"#)
-        .add_text(
-            "dist/preload.js",
-            "const electron_1 = require('electron');\nelectron_1.contextBridge.exposeInMainWorld('electronNative', {});\n",
-        )
-        .add_text(
-            "dist/languageServer.js",
-            "async function startLanguageServer() {\n    const env = { ...process.env, ...loginShellEnv };\n}\nasync function startAndMonitorLanguageServer(port, csrf, options = {}) {\n    return startLanguageServer();\n}\nasync function killLanguageServer() {}\n",
-        )
-        .add_text(
-            "dist/main.js",
-            "const electron = require('electron');\nconst path = require('path');\nconst tray_1 = require('./tray');\nconst languageServer_1 = require('./languageServer');\nnew electron.BrowserWindow({ webPreferences: { preload: path.join(__dirname, 'preload.js') } });\n    (0, updater_1.initAutoUpdater)(HEADLESS, settingsService);\n    hasStartedMainApplication = true;\n",
-        )
-        .add_text(
-            "dist/tray.js",
-            "exports.insertTrayMenuItem = insertTrayMenuItem;\nfunction insertTrayMenuItem() {}\n",
-        );
-    builder.build_bytes().unwrap().0
-}
+#[path = "support/antigravity_fixture.rs"]
+mod antigravity_fixture;
 
 #[test]
 fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly() {
@@ -95,7 +75,7 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
     let resources = app_root.join("resources");
     fs::create_dir_all(&resources).unwrap();
     let asar_path = resources.join("app.asar");
-    let original_bytes = mock_antigravity_238_asar();
+    let original_bytes = antigravity_fixture::antigravity_asar("2.38.0");
     fs::write(&asar_path, &original_bytes).unwrap();
     let exe_path = app_root.join("Antigravity.exe");
     fs::write(&exe_path, b"ORIGINAL_ANTIGRAVITY_EXE_BYTES").unwrap();
@@ -118,27 +98,31 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
         guard,
         AuditStore::open(tmp.path().join("audit.jsonl")),
         "locked-test",
-    );
+    )
+    .with_antigravity_route_mirror(true);
 
     // 1. Save gateway route state (OpenAI) -> never persists API keys
-    let route_file = coordinator
-        .save_antigravity_gateway_route_state(
-            Some(&AntigravityGatewayRoute {
-                base_url: "https://gateway.example.com".into(),
-                wire_protocol: AntigravityGatewayWireProtocol::OpenAi,
-                models: vec!["gpt-5".into()],
-                tier_pro: Some("gpt-5".into()),
-                tier_flash: None,
-                tier_flash_lite: None,
-            }),
-            "DemoGW",
-            "vault:ag-gw-key",
-        )
-        .unwrap();
-    let saved_json = fs::read_to_string(&route_file).unwrap();
-    assert!(saved_json.contains("\"slot\": \"provider\""));
-    assert!(saved_json.contains("https://gateway.example.com/v1"));
-    assert!(saved_json.contains("vault:ag-gw-key"));
+    let route_file = coordinator.save_antigravity_gateway_route_state(
+        Some(&AntigravityGatewayRoute {
+            base_url: "https://gateway.example.com".into(),
+            wire_protocol: AntigravityGatewayWireProtocol::OpenAi,
+            models: vec!["gpt-5".into()],
+            tier_pro: Some("gpt-5".into()),
+            tier_flash: None,
+            tier_flash_lite: None,
+        }),
+        "DemoGW",
+        "vault:ag-gw-key",
+    );
+    if cfg!(windows) {
+        let saved_json = fs::read_to_string(route_file.unwrap()).unwrap();
+        assert!(saved_json.contains("\"slot\": \"provider\""));
+        assert!(saved_json.contains("https://gateway.example.com/v1"));
+        assert!(saved_json.contains("vault:ag-gw-key"));
+    } else {
+        assert!(route_file.is_err());
+        assert!(!coordinator.antigravity_portal_route_state_path().exists());
+    }
 
     // 2. Platform gate: in-process portal is Windows-only; non-Windows must refuse cleanly.
     #[cfg(not(windows))]
@@ -414,10 +398,8 @@ fn claude_store_msix_portable_clone_registers_dual_asar_and_localizes() {
     }
 }
 
-#[test]
-fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_restores_cleanly() {
-    let tmp = tempdir().unwrap();
-    let store_src = tmp.path().join("Claude_18.35363.2.0_x64__pzs8sxrjxfjjc");
+fn claude_portal_fixture(base: &Path) -> (OperationCoordinator, std::path::PathBuf) {
+    let store_src = base.join("Claude_18.35363.2.0_x64__pzs8sxrjxfjjc");
     let src_res = store_src.join("app").join("resources");
     fs::create_dir_all(&src_res).unwrap();
     fs::write(
@@ -458,20 +440,117 @@ fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_res
     ]);
     fs::write(store_src.join("app").join("Claude.exe"), &fake_exe).unwrap();
 
-    let dest_portable = tmp.path().join("claude-portable-portal");
     let guard = PathGuard::empty();
-    guard.allow_root(tmp.path()).unwrap();
+    guard.allow_root(base).unwrap();
 
     let coordinator = OperationCoordinator::new(
-        SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        SharedStateRoot::with_base_dir(base.join("state")),
         guard,
-        AuditStore::open(tmp.path().join("audit.jsonl")),
+        AuditStore::open(base.join("audit.jsonl")),
         "locked-test",
     )
     .with_signature_verifiers(
         workbench::SignatureVerifierRegistry::conservative()
             .with_verifier_override("claude", std::sync::Arc::new(VerifiedStoreMock)),
     );
+    (coordinator, store_src)
+}
+
+#[cfg(windows)]
+#[test]
+fn claude_localization_queues_behind_portal_install_and_preserves_both() {
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+    use workbench::OperationPhase;
+
+    let tmp = tempdir().unwrap();
+    let (coordinator, store_src) = claude_portal_fixture(tmp.path());
+    let report = coordinator
+        .prepare_claude_portable_copy(&store_src, Some(&tmp.path().join("portable")), &NoProcesses)
+        .unwrap();
+    let asar = Path::new(&report.primary_asar_path);
+    let target = coordinator
+        .resolve_install_target_from_asar("claude", asar)
+        .unwrap();
+    let ion = target.secondary_asar.as_ref().unwrap();
+    let original_ion = fs::read(ion).unwrap();
+
+    // Pause inside the real commit gate with the install lock held. Never rely on
+    // timing the two worker threads against each other.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let (send, events) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    coordinator
+        .operation_tracker
+        .set_progress_observer(move |op| {
+            if op.operation_kind == "claude-claude-portal-install"
+                && op.phase == OperationPhase::Committing
+            {
+                send.send(op).unwrap();
+                wait.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            } else if op.operation_kind == "claude-localize" {
+                send.send(op).unwrap();
+            }
+        });
+    std::thread::scope(|scope| {
+        let portal = scope.spawn(|| {
+            coordinator.apply_claude_in_process_portal(
+                asar,
+                "Demo Claude",
+                None,
+                true,
+                &NoProcesses,
+            )
+        });
+        assert_eq!(
+            events.recv_timeout(TIMEOUT).unwrap().phase,
+            OperationPhase::Committing
+        );
+        let localization = scope.spawn(|| {
+            coordinator.execute_guarded_claude_localize(
+                &target,
+                &ClaudeLocalizeOptions::default(),
+                "tx-claude-queued",
+                &VerifiedStoreMock,
+                &NoProcesses,
+            )
+        });
+        let queued = events.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(queued.phase, OperationPhase::Queued);
+        assert!(queued.cancellable);
+        assert_eq!(
+            coordinator.operation_snapshot().phase,
+            OperationPhase::Committing
+        );
+        resume.send(()).unwrap();
+        let started = events.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(started.operation_id, queued.operation_id);
+        assert_eq!(started.phase, OperationPhase::Preparing);
+        portal.join().unwrap().unwrap();
+        localization.join().unwrap().unwrap();
+    });
+    assert!(!coordinator.operation_snapshot().busy);
+    assert!(adapter_claude::inspect_claude_portal_installed(asar).unwrap());
+    assert_ne!(fs::read(ion).unwrap(), original_ion);
+}
+
+#[test]
+fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_restores_cleanly() {
+    let tmp = tempdir().unwrap();
+    let (coordinator, store_src) = claude_portal_fixture(tmp.path());
+    let dest_portable = tmp.path().join("claude-portable-portal");
+    let src_res = store_src.join("app").join("resources");
+    #[cfg(not(target_os = "macos"))]
+    let app_asar_bytes = fs::read(src_res.join("app.asar")).unwrap();
+    #[cfg(not(target_os = "macos"))]
+    let fake_exe = fs::read(store_src.join("app").join("Claude.exe")).unwrap();
+    #[cfg(windows)]
+    let ion_asar_bytes = fs::read(src_res.join("ion-dist.asar")).unwrap();
+    #[cfg(windows)]
+    let ion_header_sha = asar_core::open_header(&src_res.join("ion-dist.asar"))
+        .unwrap()
+        .header_sha256();
 
     #[cfg(target_os = "macos")]
     {
@@ -662,7 +741,7 @@ fn probe_cdp_targets(port: u16) -> Option<String> {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "Launches an isolated copy of Antigravity 2.38.0 when CCA_LIVE_TEST_ANTIGRAVITY_ROOT is set"]
+#[ignore = "Launches an isolated copy of Antigravity when CCA_LIVE_TEST_ANTIGRAVITY_ROOT is set"]
 fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
     let stock_root = std::path::PathBuf::from(
         std::env::var("CCA_LIVE_TEST_ANTIGRAVITY_ROOT")
@@ -676,6 +755,12 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
     let exe_path = isolated_root.join("Antigravity.exe");
     let orig_asar_sha = asar_core::parser::file_sha256_hex(&asar_path).unwrap();
     let orig_exe_sha = asar_core::parser::file_sha256_hex(&exe_path).unwrap();
+    let package = asar_core::open_header(&asar_path)
+        .unwrap()
+        .read_entry_utf8("package.json")
+        .unwrap();
+    let package: serde_json::Value = serde_json::from_str(&package).unwrap();
+    let version = package["version"].as_str().unwrap();
 
     let guard = PathGuard::empty();
     guard.allow_root(tmp.path()).unwrap();
@@ -686,7 +771,7 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
             primary_asar: asar_path.clone(),
             secondary_asar: None,
             exe_path: None,
-            explicit_app_version: Some("2.38.0".into()),
+            explicit_app_version: Some(version.into()),
         })
         .unwrap();
 
@@ -697,22 +782,65 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
         "locked-live-test",
     );
 
-    let apply = coordinator
-        .apply_antigravity_in_process_portal(
-            &asar_path,
-            "CCA Live Probe",
-            None,
-            Some("https://portal.example.com".into()),
-            true,
-            &NoProcesses,
-        )
-        .expect("apply_antigravity_in_process_portal must succeed on stock 2.38.0");
+    let install = || {
+        coordinator
+            .apply_antigravity_in_process_portal(
+                &asar_path,
+                "CCA Live Probe",
+                Some("https://gateway.example.com/api/client/balance".into()),
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .expect("apply_antigravity_in_process_portal must succeed on the isolated client")
+    };
+    assert!(!install().already_up_to_date);
+    let first_removal = coordinator
+        .remove_antigravity_in_process_portal(&asar_path, &NoProcesses)
+        .unwrap();
+    assert!(!first_removal.already_clean && !first_removal.preserved_localization);
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&asar_path).unwrap(),
+        orig_asar_sha
+    );
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&exe_path).unwrap(),
+        orig_exe_sha
+    );
+    let apply = install();
+    println!(
+        "PORTAL_REINSTALL antigravity version={} first_restore_exact=true",
+        version
+    );
     assert!(!apply.already_up_to_date);
     assert_eq!(
         asar_core::parser::file_sha256_hex(&exe_path).unwrap(),
         orig_exe_sha,
         "Antigravity.exe must remain 100% untouched"
     );
+
+    let patched = asar_core::open_header(&asar_path).unwrap();
+    let main = patched.read_entry_utf8("dist/main.js").unwrap();
+    // The bootstrap escapes slashes in its JSON literal. Inspect the decoded policy.
+    let (_, config) = main
+        .split_once(
+            "require('./cca-ag-portal.cjs').install({ languageServer: languageServer_1, config: ",
+        )
+        .unwrap();
+    let policy = serde_json::Deserializer::from_str(config)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        policy["balanceEndpointUrl"],
+        "https://gateway.example.com/api/client/balance"
+    );
+    assert_eq!(
+        patched.read_entry_bytes("dist/cca-ag-portal.cjs").unwrap(),
+        include_bytes!("../../adapters/antigravity/src/portal/main.cjs").as_slice()
+    );
+    drop(patched);
 
     let userdata = tmp.path().join("ag-userdata");
     let home = tmp.path().join("ag-home");
@@ -750,6 +878,7 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
             .env("APPDATA", &appdata)
             .env("LOCALAPPDATA", &localappdata)
             .env("USERPROFILE", &home)
+            .env("HOME", &home)
             .env("GEMINI_CLI_HOME", home.join(".gemini"))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -844,17 +973,35 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
     let orig_ion_hash =
         asar_core::integrity::read_embedded_asar_hash_file(&exe_path, "ion-dist.asar").unwrap();
 
-    let apply = coordinator
-        .apply_claude_in_process_portal(
-            &asar_path,
-            "CCA Live Claude",
-            Some("https://portal.example.com".into()),
-            true,
-            &NoProcesses,
-        )
-        .expect(
-            "apply_claude_in_process_portal must succeed on real Claude 18.35363 portable copy",
-        );
+    let install = || {
+        coordinator
+            .apply_claude_in_process_portal(
+                &asar_path,
+                "CCA Live Claude",
+                Some("https://portal.example.com".into()),
+                true,
+                &NoProcesses,
+            )
+            .expect("apply_claude_in_process_portal must succeed on the isolated client")
+    };
+    assert!(!install().already_up_to_date);
+    let first_removal = coordinator
+        .remove_claude_in_process_portal(&asar_path, &NoProcesses)
+        .unwrap();
+    assert!(!first_removal.already_clean && !first_removal.preserved_localization);
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&asar_path).unwrap(),
+        orig_asar_sha
+    );
+    assert_eq!(
+        asar_core::parser::file_sha256_hex(&exe_path).unwrap(),
+        orig_exe_sha
+    );
+    let apply = install();
+    println!(
+        "PORTAL_REINSTALL claude version={} first_restore_exact=true",
+        clone.app_version
+    );
     assert!(!apply.already_up_to_date);
     let patched_header = asar_core::open_header(&asar_path).unwrap().header_sha256();
     assert_eq!(
@@ -886,7 +1033,7 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
     } else {
         let appdata = tmp.path().join("claude-appdata");
         let localappdata = tmp.path().join("claude-localappdata");
-        for d in [&userdata, &appdata, &localappdata] {
+        for d in [&userdata, &appdata, &localappdata, &home] {
             fs::create_dir_all(d).unwrap();
         }
 
@@ -895,6 +1042,8 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
             .env("CLAUDE_USER_DATA_DIR", &userdata)
             .env("APPDATA", &appdata)
             .env("LOCALAPPDATA", &localappdata)
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -959,6 +1108,9 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
 fn live_windows_host_scan_detects_claude_developer_msix_and_verifies_p7x() {
     let dir = tempfile::tempdir().unwrap();
     let shared = SharedStateRoot::with_base_dir(dir.path().join("state"));
+    // The official installer wins by default when both channels are present.
+    // Select the Store channel only in this test's temporary state.
+    workbench::claude_protocol::write_preferred_claude_track(&shared, "store").unwrap();
     let audit = AuditStore::open(dir.path().join("audit.jsonl"));
     let coordinator = OperationCoordinator::new(shared, PathGuard::new(), audit, "community")
         .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
@@ -984,6 +1136,7 @@ fn live_windows_host_scan_detects_claude_developer_msix_and_verifies_p7x() {
         report.claude.notes
     );
     assert_eq!(report.claude.install_kind, "msix-store");
+    assert_eq!(report.claude.install_root, report.claude_msix_install_root);
     assert!(report.claude.app_asar_path.is_some());
     assert!(report.claude.exe_path.is_some());
 
@@ -1070,11 +1223,45 @@ fn claude_portable_sync_upgrades_registered_copy_and_blocks_downgrade_or_unregis
     assert_eq!(err_unreg.code, workbench::ErrorCode::PreconditionFailed);
     assert!(unregistered.join("keep.txt").is_file());
 
+    // A higher MSIX version must not hide a downgrade of the Electron payload.
+    let stale = build_store(tmp.path(), "20.0.0.0", "18.0.0");
+    assert!(coordinator
+        .sync_claude_portable_from_store_root(&stale, &dest_portable, &NoProcesses)
+        .is_err());
+    fs::write(dest_portable.join("extra.txt"), b"user data").unwrap();
+
+    // Simulate an unavailable audit sink after both renames. Recovery must keep
+    // both generations until registration and audit finish, then preserve extras.
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    let failed = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        guard,
+        AuditStore::open(tmp.path().to_path_buf()),
+        "community",
+    );
+    assert!(failed
+        .sync_claude_portable_from_store_root(&store_v2, &dest_portable, &NoProcesses)
+        .is_err());
+    let (_, state_dir) = SharedStateRoot::with_base_dir(tmp.path().join("state"))
+        .install_dir_for(&dest_portable)
+        .unwrap();
+    let marker = state_dir.join("dir-publish.json");
+    let journal = installer::DirPublishJournal::decode(&fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(journal.phase, installer::DirPublishPhase::NewPublished);
+    let old = Path::new(&journal.old_backup_dir);
+    assert_eq!(fs::read(old.join("extra.txt")).unwrap(), b"user data");
+
     // 3. Sync atomically upgrades registered portable copy from v18 -> v19
     let sync_report = coordinator
         .sync_claude_portable_from_store_root(&store_v2, &dest_portable, &NoProcesses)
         .expect("sync must upgrade existing registered Claude portable copy");
     assert_eq!(sync_report.app_version, "19.100.0.0");
+    assert!(!marker.exists() && !old.exists());
+    let preserved = tmp
+        .path()
+        .join(format!("claude-portable-Preserved-Files-{}", journal.tx_id));
+    assert_eq!(fs::read(preserved.join("extra.txt")).unwrap(), b"user data");
     let synced_ver = asar_core::open_header(Path::new(&sync_report.primary_asar_path))
         .unwrap()
         .extract_package_version()
@@ -1086,4 +1273,482 @@ fn claude_portable_sync_upgrades_registered_copy_and_blocks_downgrade_or_unregis
         .sync_claude_portable_from_store_root(&store_v1, &dest_portable, &NoProcesses)
         .expect_err("must refuse downgrading a newer Claude portable copy");
     assert_eq!(err_downgrade.code, workbench::ErrorCode::PreconditionFailed);
+
+    // A different release requested during recovery must also be installed.
+    let store_v3 = build_store(tmp.path(), "20.100.0.0", "20.100.0");
+    let store_v4 = build_store(tmp.path(), "21.100.0.0", "21.100.0");
+    assert!(failed
+        .sync_claude_portable_from_store_root(&store_v3, &dest_portable, &NoProcesses)
+        .is_err());
+    assert!(marker.is_file());
+    let latest = coordinator
+        .sync_claude_portable_from_store_root(&store_v4, &dest_portable, &NoProcesses)
+        .unwrap();
+    assert_eq!(latest.app_version, "21.100.0.0");
+    assert!(!marker.exists());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn claude_portable_clone_registers_managed_uninstall_and_reconciles_legacy_registered_copy() {
+    let tmp = tempdir().unwrap();
+    let store_root = tmp.path().join("store-claude");
+    let res = store_root.join("app").join("resources");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(
+        store_root.join("AppxManifest.xml"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<Package><Identity Name="Claude" Publisher="CN=Anthropic" Version="19.9903.1.0" /></Package>"#,
+    )
+    .unwrap();
+    let mut app_builder = AsarFixtureBuilder::new();
+    app_builder
+        .with_package_version("claude", "19.9903.1")
+        .add_text(
+            "dist/main.js",
+            r#"const menu = [{ label: "Quit Claude" }];"#,
+        );
+    let (app_bytes, app_sha) = app_builder.build_bytes().unwrap();
+    fs::write(res.join("app.asar"), &app_bytes).unwrap();
+    let exe = build_synthetic_electron_exe(&[("app.asar", &app_sha)]);
+    fs::write(store_root.join("app").join("Claude.exe"), &exe).unwrap();
+
+    let dest_portable = tmp.path().join("claude-portable");
+    let shared_dir = tmp.path().join("state");
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir.clone()),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "community",
+    );
+
+    // 1. Fresh Claude portable clone writes owned-files manifest AND registers managed-installs.json
+    let report = coordinator
+        .prepare_claude_portable_copy(&store_root, Some(&dest_portable), &NoProcesses)
+        .unwrap();
+    assert!(
+        dest_portable
+            .join(workbench::OWNED_FILES_MANIFEST_NAME)
+            .is_file(),
+        "Claude portable clone must write cca-owned-files manifest"
+    );
+    let managed = coordinator.list_managed_installations().unwrap();
+    assert_eq!(managed.len(), 1);
+    assert_eq!(managed[0].app_id, "claude");
+    assert_eq!(
+        managed[0].install_method,
+        installer::InstallerKind::PortableZip
+    );
+    assert_eq!(
+        workbench::claude_protocol::read_preferred_claude_track(&SharedStateRoot::with_base_dir(
+            shared_dir.clone()
+        ))
+        .as_deref(),
+        Some("store")
+    );
+
+    // 2. Simulate a pre-existing legacy Claude portable copy present ONLY in registered-installations.json
+    //    (managed-installs.json removed) and verify list -> preview -> execute uninstall all succeed cleanly!
+    let managed_json = shared_dir.join("managed-installs.json");
+    assert!(managed_json.is_file());
+    fs::remove_file(&managed_json).unwrap();
+
+    let reconciled = coordinator.list_managed_installations().unwrap();
+    assert_eq!(
+        reconciled.len(),
+        1,
+        "legacy registered Claude copy must appear in managed uninstall"
+    );
+    assert_eq!(reconciled[0].app_id, "claude");
+    assert_eq!(reconciled[0].version, "19.9903.1");
+    assert!(
+        !managed_json.exists(),
+        "list_managed_installations must remain strictly read-only"
+    );
+
+    let sel = installer::UninstallSelection::default();
+    let plan = coordinator
+        .preview_managed_uninstall(&reconciled[0].install_id, &sel, &[], &[])
+        .unwrap();
+    assert!(
+        plan.items
+            .iter()
+            .any(|i| i.will_remove && i.path == reconciled[0].install_root),
+        "uninstall plan must target Claude portable directory"
+    );
+    let exec = coordinator
+        .execute_managed_uninstall(
+            &reconciled[0].install_id,
+            &plan,
+            &sel,
+            &[],
+            &[],
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(!exec.removed_paths.is_empty());
+    assert!(
+        !Path::new(&report.dest_root).exists(),
+        "portable copy dir must be deleted"
+    );
+    assert!(coordinator.list_managed_installations().unwrap().is_empty());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn claude_portable_lifecycle_syncs_and_restores_host_protocol_and_shortcuts_via_mock_integration() {
+    use std::sync::{Arc, Mutex};
+    use workbench::{ClientProtocolStatus, HostIntegration, ProtocolSyncRequest, ShortcutSyncSpec};
+
+    #[derive(Default)]
+    struct RecordingHost {
+        events: Mutex<Vec<String>>,
+    }
+    impl HostIntegration for RecordingHost {
+        fn probe_protocol(
+            &self,
+            _app: &str,
+            _active_exe: Option<&str>,
+        ) -> Option<ClientProtocolStatus> {
+            None
+        }
+        fn sync_protocol(
+            &self,
+            _shared: &SharedStateRoot,
+            req: &ProtocolSyncRequest,
+        ) -> Result<(), workbench::WorkbenchError> {
+            self.events.lock().unwrap().push(format!(
+                "sync_protocol:{}:{}",
+                req.app,
+                req.target_exe.display()
+            ));
+            Ok(())
+        }
+        fn clear_or_restore_protocol(
+            &self,
+            _shared: &SharedStateRoot,
+            app: &str,
+            removed_root: Option<&Path>,
+            _fallback: Option<&ProtocolSyncRequest>,
+        ) -> Result<(), workbench::WorkbenchError> {
+            self.events.lock().unwrap().push(format!(
+                "clear_protocol:{}:{}",
+                app,
+                removed_root
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ));
+            Ok(())
+        }
+        fn open_default_apps_settings(&self) -> Result<(), workbench::WorkbenchError> {
+            Ok(())
+        }
+        fn sync_shortcuts(
+            &self,
+            _shared: &SharedStateRoot,
+            spec: &ShortcutSyncSpec,
+        ) -> Result<(), workbench::WorkbenchError> {
+            self.events.lock().unwrap().push(format!(
+                "sync_shortcuts:{}:{}",
+                spec.app, spec.is_portable_copy
+            ));
+            Ok(())
+        }
+        fn restore_shortcuts(
+            &self,
+            _shared: &SharedStateRoot,
+            app: &str,
+            owned_root: Option<&Path>,
+        ) -> Result<(), workbench::WorkbenchError> {
+            self.events.lock().unwrap().push(format!(
+                "restore_shortcuts:{}:{}",
+                app,
+                owned_root
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ));
+            Ok(())
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let store_root = tmp.path().join("store-claude");
+    let res = store_root.join("app").join("resources");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(
+        store_root.join("AppxManifest.xml"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<Package><Identity Name="Claude" Publisher="CN=Anthropic" Version="19.9903.1.0" /></Package>"#,
+    )
+    .unwrap();
+    let mut app_builder = AsarFixtureBuilder::new();
+    app_builder
+        .with_package_version("claude", "19.9903.1")
+        .add_text(
+            "dist/main.js",
+            r#"const menu = [{ label: "Quit Claude" }];"#,
+        );
+    let (app_bytes, app_sha) = app_builder.build_bytes().unwrap();
+    fs::write(res.join("app.asar"), &app_bytes).unwrap();
+    let exe = build_synthetic_electron_exe(&[("app.asar", &app_sha)]);
+    fs::write(store_root.join("app").join("Claude.exe"), &exe).unwrap();
+
+    let dest_portable = tmp.path().join("claude-portable");
+    let shared_dir = tmp.path().join("state");
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    let host = Arc::new(RecordingHost::default());
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "community",
+    )
+    .with_host_integration(host.clone());
+
+    let report = coordinator
+        .prepare_claude_portable_copy(&store_root, Some(&dest_portable), &NoProcesses)
+        .unwrap();
+    {
+        let evs = host.events.lock().unwrap();
+        assert!(
+            evs.iter()
+                .any(|e| e.starts_with("sync_protocol:claude:") && e.contains("Claude.exe")),
+            "cloning Claude portable copy must sync protocol via HostIntegration, got: {evs:?}"
+        );
+        assert!(
+            evs.iter().any(|e| e == "sync_shortcuts:claude:true"),
+            "cloning Claude portable copy must sync shortcuts via HostIntegration, got: {evs:?}"
+        );
+    }
+
+    let managed = coordinator.list_managed_installations().unwrap();
+    let sel = installer::UninstallSelection::default();
+    let plan = coordinator
+        .preview_managed_uninstall(&managed[0].install_id, &sel, &[], &[])
+        .unwrap();
+    coordinator
+        .execute_managed_uninstall(&managed[0].install_id, &plan, &sel, &[], &[], &NoProcesses)
+        .unwrap();
+    assert!(!Path::new(&report.dest_root).exists());
+    let evs = host.events.lock().unwrap();
+    assert!(
+        evs.iter().any(|e| e.starts_with("restore_shortcuts:claude:")),
+        "uninstalling Claude portable copy must restore shortcuts via HostIntegration, got: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|e| e.starts_with("clear_protocol:claude:")),
+        "uninstalling Claude portable copy must restore/clear protocol via HostIntegration, got: {evs:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn codex_dynamic_sidebar_coexists_with_localization_in_both_orders() {
+    use workbench::coordinator::CodexLocalizeOptions;
+    use workbench::{AccountSidebarAssets, AccountSidebarPolicy, CodexAccountSidebarAction};
+
+    let tmp = tempdir().unwrap();
+    let portable_root = tmp.path().join("CodexPortable");
+    let resources = portable_root.join("resources");
+    fs::create_dir_all(&resources).unwrap();
+
+    let orig_main_js = r#"const gate={get:(k,d)=>d};const i18n=gate.get("enable_i18n",false);this.executionHostRegistry.add("local",F),this.appServerConnectionRegistry=new tk.Qjw,this.appServerConnectionRegistry.addConnection("local",R);let e6=tm.Menu.buildFromTemplate(e5),e8=e6.getMenuItemById(tf.JzA.edit)?.submenu;console.log(i18n);"#;
+    let orig_preload_js = "(()=>{module.exports={}})();\n//# sourceMappingURL=preload.js.map";
+
+    let mut builder = AsarFixtureBuilder::new();
+    builder
+        .add_text(
+            "package.json",
+            r#"{"version":"26.1209.41427","main":".vite/build/early-bootstrap.js"}"#,
+        )
+        .add_text(".vite/build/early-bootstrap-916-test.js", orig_main_js)
+        .add_text(".vite/build/preload.js", orig_preload_js);
+    let (stock_asar_bytes, stock_hdr_sha) = builder.build_bytes().unwrap();
+
+    let asar_path = resources.join("app.asar");
+    let exe_path = portable_root.join("ChatGPT.exe");
+    fs::write(&asar_path, &stock_asar_bytes).unwrap();
+    let stock_exe_bytes = build_synthetic_electron_exe(&[("app.asar", &stock_hdr_sha)]);
+    fs::write(&exe_path, &stock_exe_bytes).unwrap();
+
+    let shared_dir = tmp.path().join("shared");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let codex_home = tmp.path().join("codex-home");
+    fs::create_dir_all(&codex_home).unwrap();
+    let codex_cfg = codex_home.join("config.toml");
+
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    let target = InstallTargetFiles {
+        app: "codex".into(),
+        install_root: portable_root.clone(),
+        primary_asar: asar_path.clone(),
+        secondary_asar: None,
+        exe_path: Some(exe_path.clone()),
+        explicit_app_version: None,
+    };
+    guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+
+    let coordinator = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(shared_dir.clone()),
+        guard,
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "locked-test",
+    )
+    .with_codex_config_path(codex_cfg.clone());
+
+    // Register as managed portable installation via shared state registry
+    let reg_path = shared_dir.join("registered-installations.json");
+    let reg_json = serde_json::json!({
+        "schemaVersion": 1,
+        "entries": [{
+            "app": "codex",
+            "installRoot": portable_root.display().to_string(),
+            "primaryAsar": asar_path.display().to_string(),
+            "exePath": exe_path.display().to_string(),
+            "registeredAt": "2026-12-15T00:00:00Z"
+        }]
+    });
+    fs::write(&reg_path, serde_json::to_vec_pretty(&reg_json).unwrap()).unwrap();
+
+    let policy = AccountSidebarPolicy::validation_only("https://api.example.com/v1/models", 15)
+        .unwrap()
+        .with_windows_menu();
+    let preload_template = concat!(
+        "const routeSwitchEnabled = false;\n",
+        "const windowsEntrypoints = false;\n",
+        "const webActions = [];\n",
+        "const balanceEnabled = true;\n",
+    );
+    let assets = AccountSidebarAssets {
+        main: b"module.exports = { install() {}, withWindowsMenu(t) { return t; } };",
+        preload: preload_template.as_bytes(),
+        route_switch: None,
+    };
+
+    // Order A: Install sidebar FIRST on unpinned 26.1209.41427
+    let preview1 = coordinator
+        .preview_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Install,
+            Some(&policy),
+        )
+        .unwrap();
+    assert_eq!(preview1.version, "26.1209.41427");
+    coordinator
+        .apply_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Install,
+            &preview1.confirmation,
+            Some((&policy, assets)),
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(adapter_codex::account_portal::has_installed_sidebar_marker(
+        &asar_path
+    ));
+
+    // Localize AFTER sidebar install -> must succeed AND preserve sidebar hooks!
+    let verifier = coordinator.signature_verifier_for("codex");
+    coordinator
+        .execute_guarded_codex_localize(
+            &target,
+            &CodexLocalizeOptions {
+                locale: PackLocale::ZhCn,
+                override_pack_dir: None,
+                force_locale_override: false,
+                patch_config_toml: true,
+            },
+            "tx-codex-coexist-loc",
+            verifier.as_ref(),
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(adapter_codex::account_portal::has_installed_sidebar_marker(
+        &asar_path
+    ));
+    {
+        let parsed = asar_core::open_header(&asar_path).unwrap();
+        let main_js = parsed
+            .read_entry_utf8(".vite/build/early-bootstrap-916-test.js")
+            .unwrap();
+        assert!(
+            main_js.contains(r#"gate.get("enable_i18n", true)"#)
+                || main_js.contains(r#"gate.get("enable_i18n",true)"#)
+        );
+        assert!(main_js.contains("CCA_CODEX_PORTAL_BEGIN"));
+        assert!(main_js.contains("withWindowsMenu"));
+    }
+
+    // Remove sidebar -> must strip ONLY sidebar and PRESERVE localization!
+    let rm_preview = coordinator
+        .preview_codex_account_sidebar(&asar_path, CodexAccountSidebarAction::Remove, None)
+        .unwrap();
+    coordinator
+        .apply_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Remove,
+            &rm_preview.confirmation,
+            None,
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(!adapter_codex::account_portal::has_installed_sidebar_marker(&asar_path));
+    {
+        let parsed = asar_core::open_header(&asar_path).unwrap();
+        let main_js = parsed
+            .read_entry_utf8(".vite/build/early-bootstrap-916-test.js")
+            .unwrap();
+        assert!(
+            main_js.contains(r#"gate.get("enable_i18n", true)"#)
+                || main_js.contains(r#"gate.get("enable_i18n",true)"#)
+        );
+        assert!(!main_js.contains("CCA_CODEX_PORTAL_BEGIN"));
+        let preload_js = parsed.read_entry_utf8(".vite/build/preload.js").unwrap();
+        assert_eq!(preload_js, orig_preload_js);
+        assert_eq!(
+            asar_core::integrity::read_embedded_asar_hash_file(&exe_path, "app.asar").unwrap(),
+            parsed.header_sha256()
+        );
+    }
+
+    // Order B: Re-install sidebar ON TOP OF already-localized Codex!
+    let preview2 = coordinator
+        .preview_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Install,
+            Some(&policy),
+        )
+        .unwrap();
+    assert_eq!(preview2.version, "26.1209.41427");
+    coordinator
+        .apply_codex_account_sidebar(
+            &asar_path,
+            CodexAccountSidebarAction::Install,
+            &preview2.confirmation,
+            Some((&policy, assets)),
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(adapter_codex::account_portal::has_installed_sidebar_marker(
+        &asar_path
+    ));
+
+    // Full restore brings back byte-exact stock app.asar + ChatGPT.exe
+    coordinator
+        .execute_guarded_codex_restore(
+            &target,
+            "tx-codex-coexist-restore",
+            verifier.as_ref(),
+            &NoProcesses,
+        )
+        .unwrap();
+    assert!(!adapter_codex::account_portal::has_installed_sidebar_marker(&asar_path));
+    assert_eq!(fs::read(&asar_path).unwrap(), stock_asar_bytes);
+    assert_eq!(fs::read(&exe_path).unwrap(), stock_exe_bytes);
 }

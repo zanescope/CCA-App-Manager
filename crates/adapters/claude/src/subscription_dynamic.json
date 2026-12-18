@@ -1,0 +1,524 @@
+{
+  "+4tZ44R93C": [
+    "You don’t have a seat on {organizationName}. Assign yourself one on the <link>Members page</link>."
+  ],
+  "+bF2dgUOGb": [
+    "You’ve used {surpassedThresholdFormatted} of <link>your usage</link>",
+    "你已使用<link>你的用量</link>的 {surpassedThresholdFormatted}"
+  ],
+  "+kt/K7MgfU": [
+    "You’ve reached your {period, select, daily {daily } weekly {weekly } monthly {monthly } other {}}spend limit. Your <link>plan usage</link> resets at {time}.",
+    "你已达到{period, select, daily {每日} weekly {每周} monthly {每月} other {}}支出限额。你的 <link>方案用量</link>将于 {time} 重置。",
+    "你已達到{period, select, daily {每日} weekly {每週} monthly {每月} other {}}支出限額。你的 <link>方案用量</link>將於 {time} 重置。"
+  ],
+  "+wUf59GdW4": [
+    "This edit will be reviewed against the tool list captured on {date}. To attach a fresh capture of your server’s current tools instead, reconnect your server in <link>Settings → Connectors</link> first, then return to this page and save your edit."
+  ],
+  "/5hnFfcE7X": [
+    "{count, plural, =1 {To keep a copy of its messages as a file, <link>export your data</link> and download it from the email before you move.} one {To keep a copy of their messages as a file, <link>export your data</link> and download it from the email before you move.} other {To keep a copy of their messages as a file, <link>export your data</link> and download it from the email before you move.}}"
+  ],
+  "/mU9jL8yTA": [
+    "No tools are listed for {connector}. The list comes from your own connection to it, so <link>connect {connector}</link> if you have not."
+  ],
+  "/zvSdSqmoP": [
+    "This offer can only be redeemed with billing in {currencies}. Enter a billing address in a country billed in {count, plural, one {that currency} other {one of these currencies}}, or <link>contact Anthropic support</link>."
+  ],
+  "1pu55bIqxB": [
+    "Only the first {cap, number} skills in {folder} are available in this session. <link>Upload skills</link> to use them everywhere."
+  ],
+  "3gfXiunD0+": [
+    "<continueLink>Continue with {fallbackModelName}</continueLink>, <feedback>send feedback</feedback>, <exemption>apply for verification</exemption>, or <learnMore>learn more</learnMore>."
+  ],
+  "3n3kmpcDyp": [
+    "The security scan found that this skill may {reason}. Only use this skill if you trust the source. <a0>Learn more</a0>"
+  ],
+  "464jLNgZUf": [
+    "Support provided by {helplineName}, not Claude. <link>Learn more</link>",
+    "支持由 {helplineName} 提供，而不是Claude。 <link>了解更多</link>",
+    "支援由 {helplineName} 提供，而不是Claude。 <link>瞭解更多</link>"
+  ],
+  "59bdZRBuz/": [
+    "Your organization doesn’t have any allowed email domains. To add one, select “{button}” in <link>Organization and access</link>"
+  ],
+  "5EWEiS8Af2": [
+    "Scheduled tasks in the cloud is <b>{state, select, on {enabled} other {disabled}}</b>. It follows your organization’s <link>Scheduled tasks</link> setting."
+  ],
+  "5q6uI549gY": [
+    "You’re out of free <link>messages</link> until {time}. Upgrade to Pro to keep editing this doc with Claude."
+  ],
+  "68i54kefL2": [
+    "Only the first {cap, number} skills in {folder} are available in this session. <link>Upload skills to claude.ai</link> to use them everywhere."
+  ],
+  "6dL7SNkAs/": [
+    "Anthropic manages parts of this server’s authentication configuration ({blocks}). To keep those settings intact, authentication can’t be edited here — email <link>{email}</link> to request a change. Everything else on this page stays editable."
+  ],
+  "6h2KEt7KnD": [
+    "Code Review monthly spend limit: {amount}. <link>Manage on Usage</link>"
+  ],
+  "7EpRnG/Kol": [
+    "Remove {overage, plural, one {# address} other {# addresses}} to continue. Need more capacity? <link>Contact sales</link>"
+  ],
+  "7bk+rw5kIs": [
+    "{n, plural, one {# member} other {# members}} won’t be governed by this group’s roles because their role type isn’t Custom. To include them, change their role type on the <a>Members page</a>."
+  ],
+  "8RUEd6u5nK": [
+    "{count, number} selected. <link>Retry loading</link> to enable select-all."
+  ],
+  "98gy+kty50": [
+    "Saved a copy ({what}): <link>{name}</link>"
+  ],
+  "9jWfNkH2gM": [
+    "<continueLink>Continue with {fallbackModelName}</continueLink>, <feedback>send feedback</feedback>, or <learnMore>learn more</learnMore>."
+  ],
+  "ACLhnc62/1": [
+    "Couldn’t check what {name} has shared. Anything they shared keeps working, and you can review it later in <link>Inventory</link>."
+  ],
+  "AMJ+uaES1C": [
+    "No members found in loaded results. <link>Load all {total, number} members</link> to search the full list.",
+    "在加载的结果中找不到成员。 <link>加载所有 {total, number} 成员</link>以搜索完整列表。",
+    "在載入的結果中找不到成員。 <link>載入所有 {total, number} 成員</link>以搜尋完整列表。"
+  ],
+  "ApZ+pPbl3l": [
+    "{access, select, full {Sessions can reach any host.} trusted {Sessions can reach package managers and MCP servers.} none {Sessions cannot reach any external hosts.} custom_pkg_mcp {Sessions can reach package managers, MCP servers, and the domains you allow.} custom_pkg {Sessions can reach package managers and the domains you allow.} custom_mcp {Sessions can reach MCP servers and the domains you allow.} other {Sessions can reach only the domains you allow.}} <link>Learn more</link>"
+  ],
+  "C6g7GlGEWD": [
+    "This skill can’t be used. It didn’t pass the security scan because it {reason}. <a0>Learn more</a0>"
+  ],
+  "CIOx7Xbacw": [
+    "To add a domain, select “{button}” in <link>Organization and access</link>."
+  ],
+  "Cd356bXmAr": [
+    "Need fewer than {minSeats, plural, one {# seat} other {# seats}}? <link>Explore our Team plan</link>"
+  ],
+  "Cz5mvt02M9": [
+    "You’re signed in as {email}. <link>Sign in with a different account</link>",
+    "你已以 {email} 身份登录。<link>使用其他账户登录</link>",
+    "你已以 {email} 身份登入。<link>使用其他帳戶登入</link>"
+  ],
+  "DXnDqHMrV3": [
+    "{reason} <link>Contact sales</link> for more information."
+  ],
+  "DcxKisJJ3D": [
+    "Questions? Reach out to <a>{email}</a>"
+  ],
+  "DfRnvkmvus": [
+    "Send a friend a free week of Claude Design. If they love it and subscribe, you’ll get {rewardAmount} in usage credits to keep building. <termsLink>Terms apply</termsLink>"
+  ],
+  "EMgPS2MUzT": [
+    "{n, plural, one {# member} other {# members}} in the selected groups won’t be governed by this role because their role type isn’t Custom. To include them, change their role type on the <a>Members page</a>."
+  ],
+  "EgWt6CMH3J": [
+    "{count, number} selected. <link>Load all {total, number} members</link> to enable select-all.",
+    "已选择 {count, number} 个。<link>加载全部 {total, number} 位成员</link>以启用全选。",
+    "已選擇 {count, number} 個。<link>載入全部 {total, number} 位成員</link>以啟用全選。"
+  ],
+  "Eomx0ErS/m": [
+    "You are out of free <link>messages</link> until {day} at {time}",
+    "你在 {day} {time} 之前已用完免费<link>消息</link>",
+    "你在 {day} {time} 之前已用完免費<link>訊息</link>"
+  ],
+  "FRGHuq+ZbO": [
+    "Claude isn’t available in your billing country. Nothing was charged. If your billing country in {wallet, select, apple_pay {Apple Pay} other {Google Pay}} is wrong, update it there and try again. See the <link>list of supported regions</link>."
+  ],
+  "FU2RVHcVsb": [
+    "Send a friend a free week of Claude Code. If they love it and subscribe, you’ll get {rewardAmount} in usage credits to keep building. <termsLink>Terms apply</termsLink>"
+  ],
+  "Fk73wwAHuQ": [
+    "You’re out of free <link>messages</link> until tomorrow at {time}. Upgrade to Pro to keep editing this doc with Claude.",
+    "你的免费<link>消息</link>已用完，直到明天 {time}。升级到 Pro 即可继续用 Claude 编辑此文档。",
+    "你的免費<link>訊息</link>已用完，直到明天 {time}。升級到 Pro 即可繼續用 Claude 編輯此文檔。"
+  ],
+  "GB7r/rXYPV": [
+    "<bold>{source}</bold> is not on your organization’s marketplace allowlist (<code>strictKnownMarketplaces</code>). An Owner can edit the list in <link>Claude Code → Managed settings</link>."
+  ],
+  "Gc29hRlX+O": [
+    "Kept on by the app’s configuration. When {egressHosts} is set, commands can reach only the hosts it lists. When it isn’t, they may have no network. Change it and {folders} under Capabilities in <link>Setup</link>."
+  ],
+  "GyMamo1b8s": [
+    "Adds the <link>{marketplaceName} marketplace</link> to your organization. Only this plugin will be enabled."
+  ],
+  "H+wB4AA8Ww": [
+    "Give your team {model} and let them keep working when they hit plan limits. Both draw from usage credits, billed separately from your plan. <link>Learn more</link>"
+  ],
+  "HACRoTB7jj": [
+    "Paying for more than you need? <link>{cta}</link>.",
+    "买的比需要的多？<link>{cta}</link>。",
+    "買的比需要的多？<link>{cta}</link>。"
+  ],
+  "I/A0hIpbXd": [
+    "Send a friend a free week of Claude Cowork. If they love it and subscribe, you’ll get {rewardAmount} in usage credits to keep building. <termsLink>Terms apply</termsLink>"
+  ],
+  "I2RchyV7Zk": [
+    "Your GitHub account or the Claude GitHub App can’t access <bold>{repo}</bold>. Check the name, your own access, and <link>the GitHub App</link>, then try again."
+  ],
+  "IxABwVosNB": [
+    "Please take a look at our <tosLink>Terms of Service</tosLink> and <aupLink>Usage Policy</aupLink> for more information.{br}If you wish to appeal your suspension, please visit our <trustLink>Trust & Safety Center</trustLink>."
+  ],
+  "JGxsdgQ0V5": [
+    "Ranked {rank, number} of {count, number} in <link>Permission policies</link>."
+  ],
+  "JiV8EyVhnR": [
+    "To check for guests, Claude needs a teammate to <link>connect {app}</link>, then host the meeting. You can also ask your admin to allow external guests."
+  ],
+  "Jjdp/Dj9Ft": [
+    "Anthropic PBC | 사업자등록번호 86-1969045 (미국 델라웨어) | 다리오 아모데이{br}통신판매업 신고: 2025-공정-0020호 | 사업자정보확인 | 호스팅제공자: AWS Cloud Services | <termsLink>이용약관</termsLink>{br}주소: 500 Howard Street, San Francisco, California U.S. | 대표전화: 1-415-505-5563 | <emailLink>support@anthropic.com</emailLink>"
+  ],
+  "K9q/jP34Bm": [
+    "Showing the start of {size}. <link>Open the full results</link>"
+  ],
+  "KETdVwkZsQ": [
+    "Remove {overage, plural, one {# address} other {# addresses}} to continue, or <link>request more seats</link>."
+  ],
+  "KEeS7UK0zx": [
+    "Usage limit reached · Resets {time} · <link>limits shared with Claude Code</link>",
+    "已达用量上限 · {time} 重置 · <link>与 Claude Code 共享的限制</link>",
+    "已達用量上限 · {time} 重置 · <link>與 Claude Code 共享的限制</link>",
+    "已達用量限額 · {time} 重置 · <link>與 Claude Code 共享的限制</link>"
+  ],
+  "KKFoVOAz/4": [
+    "Not connected to {machineName} via Remote Control. <link>Learn more</link>"
+  ],
+  "Kho9Fg0zKg": [
+    "You can have up to {maxOrgMembers} members in a team. Large team? <link>Contact Support</link> for help."
+  ],
+  "KwvX1Z8DfF": [
+    "<link>Connect to {github}</link> to access your repositories."
+  ],
+  "LBGkiQmn82": [
+    "You’ve reached <link>your {period, select, daily {daily } weekly {weekly } monthly {monthly } other {}}spend limit</link>. Request more to keep going now.",
+    "你已达到<link>你的{period, select, daily {每日} weekly {每周} monthly {每月} other {}}支出限额</link>。申请更多即可立即继续。",
+    "你已達到<link>你的{period, select, daily {每日} weekly {每週} monthly {每月} other {}}支出限額</link>。申請更多即可立即繼續。"
+  ],
+  "LdQrKDv6Ur": [
+    "You are out of free <link>messages</link> until {time}",
+    "在 {time} 之前，你的免费<link>消息</link>已用完",
+    "在 {time} 之前，你的免費<link>訊息</link>已用完"
+  ],
+  "LmUSjpe3DV": [
+    "Usage credits are valid for {months, plural, one {# month} other {# months}}. <link>Learn more</link>"
+  ],
+  "MGrx/UBIw4": [
+    "Connect a custom connector at {url} in <link>Settings → Connectors</link>, then return to this page."
+  ],
+  "MV/dAsb5T8": [
+    "<link>Upgrade</link> to use Claude in {suiteName}"
+  ],
+  "NSlcp7OHYX": [
+    "You’re out of free <link>messages</link> until {time}. Upgrade to Pro to keep building this deck with Claude."
+  ],
+  "NdZ0pwqIte": [
+    "<link>Connect to {hostname}</link> to access its repositories"
+  ],
+  "NuD43oxnun": [
+    "Claude can’t access {repos}. The Claude GitHub App on {owner} doesn’t include {count, plural, one {this repository} other {these repositories}}. <link>Update the app’s repository access on GitHub</link>, then try again."
+  ],
+  "NyBBEl4Hw5": [
+    "“{name}” is archived. You can unarchive it on the <link>Projects page</link>."
+  ],
+  "OyVcgwvPdC": [
+    "The security scan found that this plugin may {reason}. Only use this plugin if you trust the source. <a0>Learn more</a0>"
+  ],
+  "PDrn69HnqU": [
+    "This plugin can’t be used. It didn’t pass the security scan because it {reason}. <a0>Learn more</a0>"
+  ],
+  "PNZD5c/Tlh": [
+    "{n, number}+ members in the selected groups won’t be governed by this role because their role type isn’t Custom. To include them, change their role type on the <a>Members page</a>.",
+    "所选群组中 {n, number}+ 位成员不会由此角色管理，因为他们的角色类型不是 Custom。要包含他们，请在<a>成员页面</a>更改其角色类型。",
+    "所選群組中 {n, number}+ 位成員不會由此角色管理，因為他們的角色型別不是 Custom。要包含他們，請在<a>成員頁面</a>更改其角色型別。"
+  ],
+  "PghBeaX5qh": [
+    "By clicking ‘Subscribe’, you agree to Anthropic’s <terms>Commercial Terms</terms> including any <serviceTerms>Service Specific Terms</serviceTerms>, and you represent that you are authorized to enter this agreement by Customer. By providing your payment information, you allow Anthropic to charge your card in the amount above now and {billingInterval} until you cancel in accordance with our <cancellation>terms</cancellation>. You can cancel at any time."
+  ],
+  "PjErI1kkbv": [
+    "Your plan includes {count, plural, one {# seat} other {# seats}}. To add more, <link>request more seats</link>."
+  ],
+  "QK0XBbNn5k": [
+    "Client secrets are shared out of band. Email <link>{email}</link> if this client needs one — nothing is collected here."
+  ],
+  "RxMLda7oxZ": [
+    "You’ve reached your {period, select, daily {daily } weekly {weekly } monthly {monthly } other {}}spend limit. Request more to keep going now, or wait until {day} at {time} when your <link>plan usage</link> resets.",
+    "你已达到{period, select, daily {每日} weekly {每周} monthly {每月} other {}}支出上限。如需现在继续，请申请更多额度，或等到 {day} {time} 你的<link>方案用量</link>重置时。",
+    "你已達到{period, select, daily {每日} weekly {每週} monthly {每月} other {}}支出上限。如需現在繼續，請申請更多額度，或等到 {day} {time} 你的<link>方案用量</link>重置時。"
+  ],
+  "RxwS5z2Mkj": [
+    "Claude can’t access {repos}. The Claude GitHub App is suspended on {owner}. <link>See how to fix</link>"
+  ],
+  "SINOsFd8Yc": [
+    "Provided by the <link>{pluginName}</link> plugin"
+  ],
+  "SwWkoknDtp": [
+    "You asked Claude {when}. Claude is no longer working on your request. <link>View the chat</link>"
+  ],
+  "UZTzLNKzmQ": [
+    "This task runs on <b>{name}</b> and your account requires <link>trusted devices</link>. To change its instructions, model, or permissions, use a trusted device or the Claude desktop app on <b>{name}</b>."
+  ],
+  "UhVyYkYiFx": [
+    "Usage limit reached · Resets {day} at {time} · <link>limits shared with Claude Code</link>",
+    "已达用量上限 · 将于 {day} {time} 重置 · <link>与 Claude Code 共享的上限</link>",
+    "已達用量上限 · 將於 {day} {time} 重置 · <link>與 Claude Code 共享的上限</link>",
+    "已達用量限額 · 將於 {day} {time} 重置 · <link>與 Claude Code 共享的上限</link>"
+  ],
+  "Uw1jqpal59": [
+    "Claude’s election info may be outdated. To get reliable, up-to-date voting information, <link>visit {helplineName}</link>."
+  ],
+  "V0qffLL3M0": [
+    "Request sent to your admin. Your <link>plan usage</link> resets {day} at {time}.",
+    "已向你的管理员发送请求。你的<link>方案用量</link>将于 {day} {time} 重置。",
+    "已向你的管理員傳送請求。你的<link>方案用量</link>將於 {day} {time} 重置。"
+  ],
+  "Vg+MLM2SJ/": [
+    "This environment hasn’t picked up the session and may not be set up to run it. <a>Start a new session</a> in “{name}”."
+  ],
+  "VqxWA6B8b1": [
+    "This purchase can’t be completed for your billing country. Nothing was charged. If your billing country in {wallet} is wrong, update it there and try again. Otherwise, <link>contact support</link>."
+  ],
+  "WOd0mPJiOy": [
+    "This task runs on <b>{name}</b> and your organization requires <link>trusted devices</link>. To change its instructions, model, or permissions, use a trusted device or the Claude desktop app on <b>{name}</b>."
+  ],
+  "WPOZOWQQHA": [
+    "Your GitHub organization has an IP allowlist that is blocking Claude’s servers from reaching <bold>{repo}</bold>. Add <link>Claude’s IP ranges</link> to your GitHub allowlist. Each user will still need to connect their own GitHub account."
+  ],
+  "WjT4hxvjD5": [
+    "{count, plural, =1 {“{fileName}” is too large to process. Resize it and add it again.} one {# images are too large to process. Resize them and add them again.} other {# images are too large to process. Resize them and add them again.}} <link>Learn more</link>"
+  ],
+  "ZUT/z9XwXd": [
+    "Billed through {provider}. Projects, sharing, and other Claude.ai features aren’t available. <a>Learn more</a>"
+  ],
+  "ZlvawxNGEr": [
+    "All {total, plural, one {# member is} other {# members are}} selected. <link>Clear selection</link>."
+  ],
+  "ZmK4VE2u96": [
+    "Services you add here are connected through {name}, and {name} holds the access to those accounts — not Anthropic, not Claude. How {name} stores and protects that access is up to {name}. <a>Learn more</a>"
+  ],
+  "a33SZMr/dR": [
+    "You asked Claude {when}. Waiting for Claude’s reply. <link>View the chat</link>"
+  ],
+  "aFAOosKiuA": [
+    "Get these credentials from <a>the {server} OAuth docs</a>."
+  ],
+  "b7ZyEz5tGi": [
+    "{modelName} can’t help with this. <newChat>Start a new session</newChat> to continue. <policyLink>Learn more</policyLink>."
+  ],
+  "ccGmik8Lac": [
+    "Unfortunately, {product} is only available in <link>certain regions</link> right now. We’re working hard to expand to other regions soon."
+  ],
+  "dEMYEp9FUH": [
+    "Claude can’t access {repos}. The Claude GitHub App is suspended on {owner}. <link>Unsuspend it on GitHub</link>, then try again."
+  ],
+  "dMkibwKysD": [
+    "You’re on the Free plan. <link>{keep}</link>"
+  ],
+  "dOyg7JNugw": [
+    "<link>Install the GitHub App on {hostname}</link> to access its private repositories"
+  ],
+  "di/xbtj55R": [
+    "Remove {overage, plural, one {# address} other {# addresses}} to continue. <link>Contact us to increase your limit</link>"
+  ],
+  "dkucOJblFB": [
+    "{added, plural, =0 {No plugins were added.} one {<b># plugin added</b> — <a>view it in Plugins</a>.} other {<b># plugins added</b> — <a>view them in Plugins</a>.}}"
+  ],
+  "dsCvqrK8Cm": [
+    "You asked Claude {when}. Claude is working on it. <link>View the chat</link>"
+  ],
+  "e54g1dtgTa": [
+    "Request sent to your admin. Your <link>plan usage</link> resets at {time}.",
+    "请求已发送给你的管理员。你的<link>套餐用量</link>将于 {time} 重置。",
+    "請求已傳送給你的管理員。你的<link>套餐用量</link>將於 {time} 重置。"
+  ],
+  "e940HSlj+4": [
+    "As informações do Claude sobre eleições podem estar desatualizadas. Consulte o <link>{helplineName}</link>."
+  ],
+  "exLv0N9uDP": [
+    "Your GitHub account or your organization’s GitHub App can’t access <bold>{repo}</bold>. Check the name, your own access, and <link>the GitHub App</link>, then try again."
+  ],
+  "g+ZMhhkflW": [
+    "Connect <orgPluginsLink>org plugins</orgPluginsLink> for {scope, select, channel {this channel} workspace {this workspace} other {all of Slack}}. Plugins from {scope, select, channel {the workspace, all of Slack, and access bundles} workspace {all of Slack and access bundles} other {access bundles}} are inherited automatically."
+  ],
+  "hIH7lU+FoG": [
+    "You’ve reached <link>your {period, select, daily {daily } weekly {weekly } monthly {monthly } other {}}spend limit</link>.",
+    "你已达到<link>{period, select, daily {每日} weekly {每周} monthly {每月} other {}}支出限额</link>。",
+    "你已達到<link>{period, select, daily {每日} weekly {每週} monthly {每月} other {}}支出限額</link>。"
+  ],
+  "hLMFC2cHmv": [
+    "Your {github} connection stopped working. <link>Reconnect {github}</link> to load your repositories."
+  ],
+  "hlybU4sRc2": [
+    "“{value}” is archived on this tag. To use it, restore it in <link>Project tags</link>."
+  ],
+  "iJOwHL7OXp": [
+    "Your message will exceed the <link>maximum image count</link> (each PDF page counts as one image). Try removing images <newChatLink>or starting a new conversation.</newChatLink>{upgradeInstructions}"
+  ],
+  "iwbhOV9rIU": [
+    "Your latest update isn’t live. It didn’t pass the security scan because it {reason}. The previous version is still available. Upload a fixed version to try again. <a0>Learn more</a0>"
+  ],
+  "j4u2Pexxd3": [
+    "You’re out of free <link>messages</link> until tomorrow at {time}. Upgrade to Pro to keep working on this design with Claude.",
+    "你的免费<link>消息</link>已用完，直到明天 {time}。升级到 Pro 即可继续用 Claude 处理此设计。",
+    "你的免費<link>訊息</link>已用完，直到明天 {time}。升級到 Pro 即可繼續用 Claude 處理此設計。"
+  ],
+  "jLFxR/Wzez": [
+    "Questions? Reach out to <a>{email}</a>."
+  ],
+  "k8D2y9ZHtU": [
+    "By clicking ‘{button}’, you agree to Anthropic’s <terms>Commercial Terms</terms> including any <serviceTerms>Service Specific Terms</serviceTerms>, and you represent that you are authorized to enter this agreement by Customer. Usage draws from your prepaid usage credits, subject to the <creditTerms>Credit Terms</creditTerms>. You can cancel anytime; your team retains access until the end of the current billing period."
+  ],
+  "kMze87sFAw": [
+    "The GitHub App installation for this repository is not connected to this Claude organization. {login} has an IP allowlist on GitHub that blocked the check. An owner of {login} needs to allow <link>Claude’s IP ranges</link> on GitHub. Once that’s done, try again."
+  ],
+  "kulNWMZlsP": [
+    "{count, plural, one {# email is not a member} other {# emails are not members}} of your organization. <link>Invite them from the members page</link>, or remove to continue.",
+    "{count, plural, other {# 个邮箱} one {# 个邮箱}}不是你组织的成员。<link>从成员页面邀请他们</link>，或移除后继续。",
+    "{count, plural, other {# 個電子郵件} one {# 個電子郵件}}不是你組織的成員。<link>從成員頁面邀請他們</link>，或移除後繼續。",
+    "{count, plural, other {# 個電郵} one {# 個電郵}}不是你組織的成員。<link>從成員頁面邀請他們</link>，或移除後繼續。"
+  ],
+  "lut/2CyYQw": [
+    "If Claude doesn’t appear in {product}, add it from <link>Microsoft AppSource</link>."
+  ],
+  "m3dcfCchzB": [
+    "Your message will exceed the <link>maximum image count</link> (each PDF page counts as one image). Try uploading {count, plural, one {# document} other {# documents}} with fewer pages, removing images, <newChatLink>or starting a new conversation.</newChatLink>{upgradeInstructions}"
+  ],
+  "mvYtTHDQcX": [
+    "I agree to Anthropic’s <termsLink>Consumer Terms</termsLink> and <aupLink>Acceptable Use Policy</aupLink> and confirm that I am at least {minimumAge} years of age."
+  ],
+  "n7enimetNu": [
+    "{hostname} will be automatically added to Cowork’s <link>network egress allowlist</link>."
+  ],
+  "nG8tqHXrzf": [
+    "Your plan includes {count, plural, one {# seat} other {# seats}}. To add more, <link>contact support</link>."
+  ],
+  "nI7Eachv+U": [
+    "{count, plural, =1 {This file type needs “Create and edit files”, which is turned off: {formats}.} one {These file types need “Create and edit files”, which is turned off: {formats}.} other {These file types need “Create and edit files”, which is turned off: {formats}.}} Turn it on in <link>Settings > Capabilities</link>."
+  ],
+  "nOPEaqIf1W": [
+    "Only Claude accounts in your enterprise can connect supported connectors using an email on your verified domains. Applies to <connectors>{count, plural, one {# connector} other {# connectors}}</connectors>. Contact support to request additional connectors. <link>Learn more</link>"
+  ],
+  "nOiardb5yI": [
+    "Variables, network access and setup script are part of {env}. <link>Edit</link>"
+  ],
+  "nPPc1GgLUU": [
+    "{count, number} selected. <link>Select all {total, plural, one {# member} other {# members}}</link>.",
+    "{count, number}。 <link>全选{total, plural, one {# 成员} other {# 成员}}</link>。",
+    "{count, number}。 <link>全選{total, plural, one {# 成員} other {# 成員}}</link>。"
+  ],
+  "nSfUemnZqY": [
+    "“{value}” is archived. Restore it in <link>Project tags</link> instead?"
+  ],
+  "nXeMjL1z8F": [
+    "By clicking ‘{button}’, you agree to Anthropic’s <terms>Commercial Terms</terms> including any <serviceTerms>Service Specific Terms</serviceTerms>, and you represent that you are authorized to enter this agreement by Customer. By providing your payment information, you allow Anthropic to charge your card {amount, select, shown {in the amount above } other {}}now and {interval, select, year {yearly} month {monthly} other {on each renewal}} until you cancel in accordance with our <cancellation>terms</cancellation>. You can cancel at any time."
+  ],
+  "neuP2Kr6tg": [
+    "Your {productName} plan ends on {date}. You can delete your account after that. <link>Billing</link>",
+    "你的 {productName} 方案将于 {date} 结束。之后你可以删除账户。<link>计费</link>",
+    "你的 {productName} 方案將於 {date} 結束。之後你可以刪除帳號。<link>計費</link>",
+    "你的 {productName} 方案將於 {date} 結束。之後你可以刪除帳戶。<link>計費</link>"
+  ],
+  "okUoZXADeS": [
+    "No tools are listed for {connector}. The list comes from your own connection to it, so <link>connect {connector}</link> if you have not. The tools below are ones that a role has its own setting for. The connector may have others."
+  ],
+  "ormgQaOttQ": [
+    "Repositories from {orgs} are hidden until you <link>reconnect GitHub to authorize SSO</link>."
+  ],
+  "pRRm5g0a53": [
+    "Or <link>update the limit for {name}</link>."
+  ],
+  "ppNSwOLPm2": [
+    "By continuing, you agree to Anthropic’s <termsLink>Consumer Terms</termsLink> and <aupLink>Acceptable Use Policy</aupLink>, acknowledge the <privacyLink>Privacy Policy</privacyLink>, and confirm that you are at least {minimumAge} years of age."
+  ],
+  "ppzmcwDjin": [
+    "Each guest pass is a free week. If they love it and subscribe, you’ll get {rewardAmount} in usage credits. <termsLink>Terms apply</termsLink>"
+  ],
+  "qaaFt0hEBE": [
+    "Opening {product}… Nothing happened? <link>Install from Microsoft AppSource</link> instead.",
+    "正在打开{product}...什么也没发生？ <link>从 Microsoft AppSource 安装</link>。",
+    "正在打開{product}...什麼也沒發生？ <link>從 Microsoft AppSource 安裝</link>。"
+  ],
+  "qfNYlIRRNP": [
+    "{org} can’t be selected because its plan isn’t active. <a>Renew the plan for {orgName}</a> in billing settings to apply with it.",
+    "无法选择 {org}，因为其计划未激活。请在账单设置中<a>续订 {orgName} 的计划</a>以便随之申请。",
+    "無法選擇 {org}，因為其計劃未啟用。請在賬單設定中<a>續訂 {orgName} 的計劃</a>以便隨之申請。",
+    "無法選擇 {org}，因為其計劃未啟用。請在帳單設定中<a>續訂 {orgName} 的計劃</a>以便隨之申請。"
+  ],
+  "qggfLqkEQ4": [
+    "The Claude GitHub App isn’t installed on {upstreamOwner}. <link>Create the PR on GitHub</link> instead."
+  ],
+  "qxYbe/bjoq": [
+    "{handle} isn’t available. Try another or <link>contact support</link>."
+  ],
+  "r8FxJNcE0h": [
+    "<bold>{source}</bold> is on your organization’s marketplace blocklist (<code>blockedMarketplaces</code>). An Owner can edit the list in <link>Claude Code → Managed settings</link>."
+  ],
+  "rGz+Y3W/5y": [
+    "Your message will exceed the <link>length limit</link>. Try shortening your message <newChatLink>or starting a new conversation.</newChatLink>{upgradeInstructions}"
+  ],
+  "sUgKr8rCPX": [
+    "{modelName} can’t help with this. <newChat>Start a new chat</newChat> to continue. <policyLink>Learn more</policyLink>."
+  ],
+  "t7YoytdUoU": [
+    "{product} not loading? Download it and add Claude from <link>Microsoft AppSource</link> instead."
+  ],
+  "t7hPLTpYEP": [
+    "Connected to {machineName} via Remote Control. <link>Learn more</link>"
+  ],
+  "tDlqwYG/Dt": [
+    "You’ve reached your {period, select, daily {daily } weekly {weekly } monthly {monthly } other {}}spend limit. Request more to keep going now, or wait until {time} when your <link>plan usage</link> resets.",
+    "你已达到{period, select, daily {每日} weekly {每周} monthly {每月} other {}}支出限额。请申请更多以立即继续，或等到 {time} 你的<link>套餐用量</link>重置。",
+    "你已達到{period, select, daily {每日} weekly {每週} monthly {每月} other {}}支出限額。請申請更多以立即繼續，或等到 {time} 你的<link>套餐用量</link>重置。"
+  ],
+  "u5LYdzxQ+8": [
+    "Your message will exceed the <link>length limit</link>. Try attaching fewer or smaller files <newChatLink>or starting a new conversation.</newChatLink>{upgradeInstructions}"
+  ],
+  "uHcKqFJ4iE": [
+    "You’re out of free <link>messages</link> until tomorrow at {time}. Upgrade to Pro to keep building this deck with Claude.",
+    "你的免费<link>消息</link>已用完，直到明天 {time}。升级到 Pro 即可继续用 Claude 构建此演示文稿。",
+    "你的免費<link>訊息</link>已用完，直到明天 {time}。升級到 Pro 即可繼續用 Claude 建置此演示文稿。"
+  ],
+  "v8cSYOHhEh": [
+    "You’ve reached your {period, select, daily {daily } weekly {weekly } monthly {monthly } other {}}spend limit. Your <link>plan usage</link> resets {day} at {time}.",
+    "你已达到{period, select, daily {每日} weekly {每周} monthly {每月} other {}}支出限额。你的<link>计划用量</link>将在 {day} {time} 重置。",
+    "你已達到{period, select, daily {每日} weekly {每週} monthly {每月} other {}}支出限額。你的<link>計劃用量</link>將在 {day} {time} 重置。"
+  ],
+  "vcjBGZAWbQ": [
+    "Needs a browser sign-in on {host}. <link>How to sign in</link>"
+  ],
+  "wFM/n2A8Su": [
+    "{added, plural, =0 {No skills were added.} one {<b># skill added</b> — <a>view it in Skills</a>.} other {<b># skills added</b> — <a>view them in Skills</a>.}}"
+  ],
+  "wIXGV70gaq": [
+    "Looking for your personal chats? They’re in your personal account. <link>Move some of your data to {orgName}</link>"
+  ],
+  "wT376v4xdi": [
+    "Claude for desktop requires macOS {minVersion} or later. On macOS {legacyVersion}, <a>download the last compatible version ({appVersion})</a> instead."
+  ],
+  "wsO6V5yWp+": [
+    "Your latest update isn’t live. It didn’t pass the security scan because it {reason}. The current version is still available. To drop this update, go to Contents, choose another version, and select Roll back or Make current. Then try again with a fixed version. <a0>Learn more</a0>"
+  ],
+  "x4eLm30VAK": [
+    "{count, plural, =1 {This file type isn’t supported here: {formats}.} one {These file types aren’t supported here: {formats}.} other {These file types aren’t supported here: {formats}.}} Convert to a supported type, or paste the contents instead. <link>Learn more</link>"
+  ],
+  "xDpRAcQdE9": [
+    "This environment hasn’t picked up the session and may not be set up to run it. <a>Start a new session</a> in “{name}”, an Anthropic-hosted environment."
+  ],
+  "xMaXQdVV/s": [
+    "The Claude GitHub App may not have access to it yet. Ask an admin of {orgName} to add it on the <a>installation settings page</a>. If you recently requested access, it may still be awaiting admin approval."
+  ],
+  "xmwDhsF3cp": [
+    "To delete your account, cancel your {productName} subscription first. <link>Billing</link>"
+  ],
+  "y/F0ReaWJz": [
+    "You’re out of free <link>messages</link> until {time}. Upgrade to Pro to keep working on this design with Claude."
+  ],
+  "yow9BEnNSh": [
+    "Claude can’t access {repo}. <link>Install the Claude GitHub App on this repository</link>, then ask Claude to start the session again."
+  ],
+  "zGzzxhT3BO": [
+    "Have a visual UI MCP App now? Email your carousel images to <link>{email}</link> and we’ll attach them to your listing manually."
+  ],
+  "zaH5vSTcrV": [
+    "Find yours at <a>the {server} docs</a>.",
+    "在 <a>{server} 文档</a>中找到你的。",
+    "在 <a>{server} 文檔</a>中找到你的。"
+  ],
+  "zgW7SeVByL": [
+    "<continueLink>Continue with {fallbackModelName}</continueLink>."
+  ]
+}

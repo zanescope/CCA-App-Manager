@@ -1,15 +1,28 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { useAuditLogs } from "../features/audit/useAuditLogs";
 import { useLifecycle } from "../features/lifecycle/useLifecycle";
 import { useLocalization } from "../features/localization/useLocalization";
 import { useVerification } from "../features/verification/useVerification";
 import { parseStatusBanner } from "../shared/errorCopy";
-import { listenQuitBlocked } from "../shared/ipc";
+import { isTauriRuntime, listenQuitBlocked } from "../shared/ipc";
 
 export interface StatusNoticeOptions {
   persist?: boolean;
   level?: "error" | "warning" | "info";
   scope?: string;
+}
+
+function inferLocalizationScope(message: string): string | undefined {
+  const lower = message.toLowerCase();
+  const hasClaude = lower.includes("claude");
+  const hasCodex = lower.includes("codex");
+  const hasAntigravity = lower.includes("antigravity");
+  const count = Number(hasClaude) + Number(hasCodex) + Number(hasAntigravity);
+  if (count !== 1) return undefined;
+  if (hasClaude) return "claude";
+  if (hasCodex) return "codex";
+  return "antigravity";
 }
 
 // Keep feature state mounted across tab changes, including unfinished verifier inputs.
@@ -26,7 +39,7 @@ export function useWorkbench(privacyMode = false) {
   const statusGeneration = useRef(0);
   const getStatusGeneration = () => statusGeneration.current;
 
-  function publishStatus(source: string, message: string, options?: StatusNoticeOptions) {
+  const publishStatus = useCallback((source: string, message: string, options?: StatusNoticeOptions) => {
     const effectiveSource = options?.scope ? `${source}:${options.scope}` : source;
     statusGeneration.current += 1;
     statusOwnerRef.current = message ? { source: effectiveSource, message } : null;
@@ -39,7 +52,7 @@ export function useWorkbench(privacyMode = false) {
       return message ? [...others, { source: effectiveSource, message, level, persist }] : others;
     });
     setStatusMessage(message);
-  }
+  }, []);
 
   function clearOwnedStatus(source: string, expectedMessage: string) {
     setNotices((previous) => previous.filter((notice) => notice.source !== source || notice.message !== expectedMessage));
@@ -68,8 +81,16 @@ export function useWorkbench(privacyMode = false) {
     refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
   });
   const localization = useLocalization({
-    onStatus: (msg) => publishStatus("localization", msg),
+    compatibilityRevision: lifecycle.compatibility?.report?.revision,
+    onStatus: (msg) => publishStatus("localization", msg, { scope: inferLocalizationScope(msg) }),
+    clearCloseFailure: (client, message) => clearOwnedStatus(`localization:${client}`, message),
     refreshAll: lifecycle.refreshAll,
+    applyClaudeSnapshot: (result) => {
+      if (!lifecycle.applyClaudeSnapshot(result)) return false;
+      // Audit errors have their own notice and must not hold the channel switch open.
+      void audit.refreshAuditLogs(undefined, true);
+      return true;
+    },
     refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
   });
   const verification = useVerification({
@@ -99,6 +120,26 @@ export function useWorkbench(privacyMode = false) {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<string>("cca://antigravity-portal-warning", ({ payload }) => {
+      if (!active || typeof payload !== "string" || !payload.trim()) return;
+      // A successful save, switch or installation publishes its own notice.
+      publishStatus("antigravity-portal", payload.trim(), { level: "warning" });
+    }, { target: "main" }).then((dispose) => {
+      if (active) unlisten = dispose;
+      else dispose();
+    }).catch(() => {
+      // This optional event is unavailable on older desktop runtimes.
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [publishStatus]);
 
   const priority = { error: 0, warning: 1, info: 2 };
   const notifications = [...notices].reverse().sort((a, b) => priority[a.level] - priority[b.level]);

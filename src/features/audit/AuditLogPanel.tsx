@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AuditRecord } from "../../shared/ipc";
+import { cleanDisplayPath } from "../../shared/format";
 import { maskSensitive, maskSensitiveJson, maskUrlOrPathField } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
 import { CheckIcon, CopyIcon } from "../../ui/Icons";
@@ -30,17 +31,17 @@ const ACTION_LABELS: Record<string, string> = {
   localize_antigravity: "汉化 Antigravity",
   backup_asar: "版本备份",
   restore_asar: "还原备份",
-  connection_switch: "切换接口配置",
+  connection_switch: "应用接口配置",
   connection_recover: "恢复接口配置",
   verify_models: "接口核验",
   verify_evidence: "深度核验",
   deep_clean: "残留清理",
-  managed_uninstall: "便携版卸载",
+  managed_uninstall: "便携副本卸载",
   codex_portable_clone: "准备 Codex 运行目录",
   claude_portable_clone: "准备 Claude 运行目录",
   codex_archive_install: "导入 Codex 离线包",
   i18n_pack_sync: "同步远程词库",
-  i18n_pack_clear: "恢复内置词库",
+  i18n_pack_clear: "清除手动词库覆盖",
 };
 
 const PAGE_SIZE = 100;
@@ -56,12 +57,6 @@ function formatAuditTime(timestamp: string): string {
   }
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
-
-function cleanDisplayPath(raw: string): string {
-  if (raw.startsWith("\\\\?\\UNC\\")) return `\\\\${raw.slice(8)}`;
-  if (raw.startsWith("\\\\?\\")) return raw.slice(4);
-  return raw;
 }
 
 export const AuditLogPanel = memo(function AuditLogPanel({

@@ -521,6 +521,13 @@ impl OperationCoordinator {
             session.adapter.kind,
             options.locale,
         )?;
+        let choice = crate::compatibility::Change::language(
+            options.locale,
+            crate::BrandTitleMode::English,
+            options.patch_config_toml,
+            options.override_pack_dir.as_deref(),
+            &pack_source_kind,
+        );
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
@@ -531,6 +538,13 @@ impl OperationCoordinator {
             &asar_core::spooled_replacements(scratch.path()),
         )?;
 
+        if input.path != target.primary_asar {
+            adapter_codex::account_portal::preserve_active_codex_sidebar_in_plan(
+                &target.primary_asar,
+                &mut plan.spec,
+                &asar_core::spooled_replacements(scratch.path()),
+            )?;
+        }
         input.bind(&target.primary_asar, &mut plan.spec)?;
         if plan.spec.is_empty() && input.path != target.primary_asar {
             if plan.i18n_gate.status == adapter_codex::I18nGateStatus::Patched {
@@ -545,7 +559,7 @@ impl OperationCoordinator {
         // binding exact pre-plan SHA-256 hashes to defeat any TOCTOU concurrent config edit!
         let mut extra_writes: Vec<StagedFileWrite> = Vec::new();
         let mut extra_expected_before: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let (locale_status, locale_detail) = if options.patch_config_toml {
+        let (locale_status, mut locale_detail) = if options.patch_config_toml {
             if let Some((cfg_path, patch_path)) = external_codex_files {
                 let current_cfg = Self::read_utf8_with_sha_if_exists(&cfg_path)?;
                 let current_text = current_cfg.as_ref().map(|(t, _)| t.as_str());
@@ -632,7 +646,14 @@ impl OperationCoordinator {
         };
 
         let mut plugin_patched_count = 0usize;
-        if let Some(payload_root) = target.primary_asar.parent().and_then(Path::parent) {
+        if target
+            .install_root
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            // Sealed JSON resources cannot be supplied as generic extra writes to a signed bundle.
+            locale_detail.push_str("。macOS 保留应用包内置插件清单原文。");
+        } else if let Some(payload_root) = target.primary_asar.parent().and_then(Path::parent) {
             let plugin_plans = plan_codex_bundled_plugins(payload_root, &pack.plugin_metadata);
             if !plugin_plans.is_empty() {
                 let plugin_backup_path = self.codex_plugin_backup_path(lock.root_id())?;
@@ -790,6 +811,7 @@ impl OperationCoordinator {
                     block_reason: None,
                     files: vec![],
                 };
+                self.remember_compatibility(&session.target, choice);
                 return Ok(CodexLocalizeResult {
                     patch: VersionedPatchResult {
                         tx_id: tx_id.to_string(),
@@ -834,6 +856,7 @@ impl OperationCoordinator {
         let patch = patch_result?;
         session.enter_finishing()?;
 
+        self.remember_compatibility(&session.target, choice);
         Ok(CodexLocalizeResult {
             patch,
             i18n_gate: plan.i18n_gate,
@@ -1061,6 +1084,7 @@ impl OperationCoordinator {
             }
         }
 
+        self.remember_compatibility(target, crate::compatibility::Change::Reset);
         Ok(CodexRestoreResult {
             journal,
             locale_status,

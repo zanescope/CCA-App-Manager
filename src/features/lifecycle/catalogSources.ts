@@ -20,9 +20,11 @@ export const BUILTIN_GITHUB_MIRROR_PROXIES: ReadonlyArray<{
 
 export const SUPPORTED_CATALOG_PLATFORMS = [
   "windows-x64",
+  "windows-arm64",
   "macos-arm64",
   "macos-x64",
   "linux-x64",
+  "linux-arm64",
 ] as const;
 
 export type CatalogPlatform = (typeof SUPPORTED_CATALOG_PLATFORMS)[number];
@@ -64,16 +66,25 @@ export function isGitHubHostedUrl(raw: string): boolean {
   }
 }
 
-export function resolveI18nPackMirrorPrefix(
+export function downloadSourceLabel(source: DownloadSourceProfile, privacyMode: boolean, index?: number): string {
+  if (!privacyMode || source.kind === "builtin") return source.label;
+  // Flavor labels also contain hosts. Keep choices distinguishable without echoing private names.
+  const kind = source.kind === "custom" ? "自定义源" : "预设源";
+  return index === undefined ? kind : `${kind}（线路 ${index + 1}）`;
+}
+
+export function resolveI18nPackRoute(
   manifestUrl: string,
   activeSource: DownloadSourceProfile | null | undefined,
-): string | null {
+  privacyMode: boolean,
+) {
   const trimmed = manifestUrl.trim();
-  if (!trimmed || !isGitHubHostedUrl(trimmed)) {
-    return null;
-  }
-  const prefix = activeSource?.mirrorPrefix?.trim();
-  return prefix || null;
+  if (!trimmed) return { mirrorPrefix: null, routeLabel: null };
+  if (!isGitHubHostedUrl(trimmed)) return { mirrorPrefix: null, routeLabel: "直连自定义地址" };
+
+  const mirrorPrefix = activeSource?.mirrorPrefix?.trim() || null;
+  const routeLabel = mirrorPrefix && activeSource ? downloadSourceLabel(activeSource, privacyMode) : "GitHub 直连";
+  return { mirrorPrefix, routeLabel };
 }
 
 /**
@@ -93,13 +104,29 @@ export function resolveStandaloneManifestUrl(raw: string): string {
 export function detectCurrentPlatform(scan: AllAppsScanReport | null): CatalogPlatform {
   const os = scan?.os?.toLowerCase() ?? "";
   const arch = scan?.arch?.toLowerCase() ?? "";
-  if (os === "macos" || os === "darwin") {
-    return arch === "aarch64" || arch === "arm64" ? "macos-arm64" : "macos-x64";
+  const family = os === "macos" || os === "darwin" ? "macos" : os === "linux" ? "linux" : "windows";
+  const cpu = arch === "aarch64" || arch === "arm64" ? "arm64" : "x64";
+  return `${family}-${cpu}`;
+}
+
+// The native compatibility verifier only returns a catalog for a valid signed
+// policy. A partial response must never turn into an unpinned download.
+export function signedCatalogSource(url?: string | null, sha256?: string | null): DownloadSourceProfile | null {
+  if (!url || !sha256 || !SHA256_RE.test(sha256)) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    return {
+      id: "signed-compatibility",
+      label: "签名目录",
+      kind: "flavor",
+      manifestUrl: url,
+      expectedManifestSha256: sha256.toLowerCase(),
+      mirrorPrefix: null,
+    };
+  } catch {
+    return null;
   }
-  if (os === "linux") {
-    return "linux-x64";
-  }
-  return "windows-x64";
 }
 
 export function buildDefaultDownloadSources(flavor: BuildFlavor | null): DownloadSourceProfile[] {
@@ -179,6 +206,8 @@ export function loadCustomDownloadSources(): DownloadSourceProfile[] {
         if (typeof item.id !== "string" || !item.id.trim()) return false;
         if (typeof item.label !== "string" || !item.label.trim()) return false;
         if (typeof item.manifestUrl !== "string" || !item.manifestUrl.startsWith("https://")) return false;
+        if (item.expectedManifestSha256 != null &&
+            (typeof item.expectedManifestSha256 !== "string" || !SHA256_RE.test(item.expectedManifestSha256.trim()))) return false;
         if (item.mirrorPrefix != null && (typeof item.mirrorPrefix !== "string" || !item.mirrorPrefix.startsWith("https://"))) {
           return false;
         }
@@ -233,6 +262,19 @@ export function catalogSourceKey(source: DownloadSourceProfile): string {
   return JSON.stringify([source.id, source.manifestUrl, source.mirrorPrefix ?? "", source.expectedManifestSha256?.toLowerCase() ?? ""]);
 }
 
+function validCachedEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const item = entry as Partial<FetchedCatalogManifest["apps"][number]>;
+  return typeof item.actions?.native === "boolean" && typeof item.actions.portable === "boolean" &&
+    typeof item.actions.store === "boolean" &&
+    typeof item.id === "string" && typeof item.platform === "string" &&
+    typeof item.version === "string" && typeof item.sha256 === "string" && SHA256_RE.test(item.sha256) &&
+    typeof item.sizeBytes === "number" && Number.isSafeInteger(item.sizeBytes) && item.sizeBytes > 0 &&
+    Array.isArray(item.sources) && item.sources.length > 0 && item.sources.every(source =>
+      source && typeof source.url === "string" && typeof source.host === "string" &&
+      (source.regionHint == null || typeof source.regionHint === "string") && Number.isFinite(source.priority));
+}
+
 export function loadCachedCatalogManifest(expectedSourceId?: string | null, source?: DownloadSourceProfile): {
   sourceId: string;
   manifest: FetchedCatalogManifest;
@@ -253,9 +295,9 @@ export function loadCachedCatalogManifest(expectedSourceId?: string | null, sour
       !manifest ||
       typeof manifest !== "object" ||
       typeof manifest.manifestSource !== "string" ||
-      typeof manifest.manifestSha256 !== "string" ||
+      typeof manifest.manifestSha256 !== "string" || !SHA256_RE.test(manifest.manifestSha256) ||
       typeof manifest.rawCatalog !== "string" ||
-      !Array.isArray(manifest.apps)
+      !Array.isArray(manifest.apps) || !manifest.apps.every(validCachedEntry)
     ) {
       return null;
     }

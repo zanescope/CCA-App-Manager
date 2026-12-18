@@ -29,7 +29,7 @@ pub use fs_retry::{
     sync_parent, tx_scoped_sibling_path, write_atomic_json, write_synced_bytes,
     WINDOWS_FS_RETRY_DELAYS_MS,
 };
-pub use hash::{file_sha256_hex, sha256_hex};
+pub use hash::{file_sha256_hex, is_sha256_hex, sha256_hex};
 pub use journal::{
     discover_pending_journals_readonly, existing_journal_dir, journal_dir, journal_file_path,
     load_journal_under_lock, preimage_file_path, recover_journal_under_lock,

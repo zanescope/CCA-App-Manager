@@ -544,6 +544,32 @@ fn p1_6_and_p1_7_uninstall_crash_replay_cli_ownership_and_path_crash_recovery() 
     let sel = UninstallSelection::default();
     let plan = build_uninstall_plan(&shared, &tool_rec, &sel, &[], &[]).unwrap();
 
+    // The binary may have been replaced while the user was restarting CCA.
+    let execute = |fault| {
+        execute_uninstall_plan_with_fault(
+            &shared,
+            &plan,
+            &sel,
+            Some(&path_store),
+            None,
+            "cli-recheck",
+            "community",
+            &audit,
+            fault,
+        )
+    };
+    assert!(execute(UninstallFault::BeforeDeleteAfterJournal)
+        .unwrap_err()
+        .to_string()
+        .contains("BeforeDeleteAfterJournal"));
+    fs::write(&installed_tool, b"USER-REPLACEMENT").unwrap();
+    assert!(matches!(
+        execute(UninstallFault::None),
+        Err(InstallerError::PreconditionFailed(_))
+    ));
+    assert_eq!(fs::read(&installed_tool).unwrap(), b"USER-REPLACEMENT");
+    fs::write(&installed_tool, b"TOOL-V1").unwrap();
+
     // Crash 1: after file deletion, BEFORE PATH cleanup!
     let err1 = installer::execute_uninstall_plan_with_fault(
         &shared,
@@ -1009,4 +1035,152 @@ fn l4_pre_delete_guard_runs_strictly_inside_held_install_and_l4_locks() {
     assert!(!state_dir.join("uninstall-tx.json").exists());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn managed_uninstall_fixture(dir: &Path) -> (SharedStateRoot, installer::ManagedInstallRecord) {
+    let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+    let package = dir.join("app.zip");
+    let bytes = zip_from_pairs(&[("App.exe", b"original")]);
+    fs::write(&package, &bytes).unwrap();
+    let sha = sha256_hex(&bytes);
+    publish_portable_zip_install(
+        &shared,
+        "app",
+        "demo",
+        "1.0",
+        &package,
+        &sha,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: package.clone(),
+            manifest_sha256: sha.clone(),
+        },
+        &dir.join("app"),
+        &[],
+        "publish",
+        "community",
+        &MemoryAuditSink::new(),
+        None,
+        DirPublishFault::None,
+    )
+    .unwrap();
+    let record = get_managed_install(&shared, "app").unwrap().unwrap();
+    (shared, record)
+}
+
+#[test]
+fn replay_refuses_an_expanded_deletion_list_or_changed_install_record() {
+    let dir = fresh_temp_dir("replay-scope");
+    let (shared, mut record) = managed_uninstall_fixture(&dir);
+    let audit = MemoryAuditSink::new();
+    let chats = dir.join("sessions");
+    fs::create_dir(&chats).unwrap();
+    fs::write(chats.join("chat.jsonl"), b"retained").unwrap();
+    let selection = UninstallSelection::default();
+    let preview = |r: &installer::ManagedInstallRecord| {
+        build_uninstall_plan(&shared, r, &selection, &[], std::slice::from_ref(&chats))
+    };
+    let plan = preview(&record).unwrap();
+    let run = |fault| {
+        execute_uninstall_plan_with_fault(
+            &shared,
+            &plan,
+            &selection,
+            None,
+            None,
+            "uninstall",
+            "community",
+            &audit,
+            fault,
+        )
+    };
+    assert!(run(UninstallFault::BeforeDeleteAfterJournal)
+        .unwrap_err()
+        .to_string()
+        .contains("BeforeDeleteAfterJournal"));
+    let marker = shared
+        .install_dir_for(&record.install_root)
+        .unwrap()
+        .1
+        .join("uninstall-tx.json");
+    let original = fs::read(&marker).unwrap();
+    let mut journal: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    journal["itemsToDelete"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(chats));
+    fs::write(&marker, serde_json::to_vec(&journal).unwrap()).unwrap();
+    assert!(matches!(
+        run(UninstallFault::None),
+        Err(InstallerError::ManualReviewRequired(_))
+    ));
+    assert!(preview(&record).is_err());
+    fs::write(&marker, &original).unwrap();
+    let staging = marker.with_file_name("portable-staging.json");
+    fs::write(&staging, b"{}").unwrap();
+    assert!(matches!(
+        run(UninstallFault::None),
+        Err(InstallerError::PreconditionFailed(_))
+    ));
+    fs::remove_file(staging).unwrap();
+    record.updated_at.push_str("-changed");
+    installer::upsert_managed_install(&shared, record.clone()).unwrap();
+    assert!(matches!(
+        run(UninstallFault::None),
+        Err(InstallerError::ManualReviewRequired(_))
+    ));
+    assert!(preview(&record).is_err());
+    assert_eq!(fs::read(&marker).unwrap(), original);
+    assert_eq!(fs::read(chats.join("chat.jsonl")).unwrap(), b"retained");
+    assert!(record.install_root.join("App.exe").is_file());
+    assert!(audit.snapshot().is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn uninstall_refuses_unowned_files_and_directory_replacing_shortcut_even_on_resume() {
+    let dir = fresh_temp_dir("ownership-replay");
+    let (shared, mut record) = managed_uninstall_fixture(&dir);
+    let audit = MemoryAuditSink::new();
+    let shortcut = dir.join("App.lnk");
+    fs::write(&shortcut, b"shortcut").unwrap();
+    record.owned_shortcuts.push(shortcut.clone());
+    installer::upsert_managed_install(&shared, record.clone()).unwrap();
+    let selection = UninstallSelection::default();
+    let preview = || build_uninstall_plan(&shared, &record, &selection, &[], &[]);
+    let plan = preview().unwrap();
+    let run = |fault| {
+        execute_uninstall_plan_with_fault(
+            &shared,
+            &plan,
+            &selection,
+            None,
+            None,
+            "uninstall",
+            "community",
+            &audit,
+            fault,
+        )
+    };
+    let chat = record.install_root.join("chat-export.jsonl");
+    fs::write(&chat, b"export").unwrap();
+    assert!(run(UninstallFault::None).is_err());
+    assert!(preview().is_err());
+    assert_eq!(fs::read(&chat).unwrap(), b"export");
+    fs::remove_file(&chat).unwrap();
+    assert!(run(UninstallFault::BeforeDeleteAfterJournal)
+        .unwrap_err()
+        .to_string()
+        .contains("BeforeDeleteAfterJournal"));
+    fs::write(&chat, b"export-2").unwrap();
+    assert!(run(UninstallFault::None).is_err());
+    assert_eq!(fs::read(&chat).unwrap(), b"export-2");
+    fs::remove_file(&chat).unwrap();
+    fs::remove_file(&shortcut).unwrap();
+    fs::create_dir(&shortcut).unwrap();
+    fs::write(shortcut.join("chats.db"), b"keep").unwrap();
+    assert!(run(UninstallFault::None).is_err());
+    assert_eq!(fs::read(shortcut.join("chats.db")).unwrap(), b"keep");
+    assert!(record.install_root.join("App.exe").is_file());
+    assert!(audit.snapshot().is_empty());
+    fs::remove_dir_all(dir).unwrap();
 }

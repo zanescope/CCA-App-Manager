@@ -121,13 +121,14 @@ if (isCodex) {
   const official = buttons.find(button => button.dataset.url.includes('action=switch_official'));
   official.click();
   assert.equal(calls.at(-1).method, 'ui/open-link');
-  assert.match(calls.at(-1).params.url, /^cca-portal:\/\/portal\?flavor=North_1&portal=my-portal&app=claude&action=switch_official$/);
+  const scheme = process.platform === 'darwin' ? 'cca' : 'cca-portal';
+  assert.equal(calls.at(-1).params.url, scheme + '://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official');
   deliver({ id: calls.at(-1).id, result: { isError: true } });
   assert.match(status.textContent, /检查扩展和本机入口组件/);
   const saved = buttons.find(button => button.dataset.url.endsWith('action=switch_saved_provider'));
   saved.click();
   assert.equal(calls.at(-1).method, 'ui/open-link');
-  assert.equal(calls.at(-1).params.url, 'cca-portal://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_saved_provider');
+  assert.equal(calls.at(-1).params.url, scheme + '://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_saved_provider');
   deliver({ id: calls.at(-1).id, result: { isError: true } });
   assert.match(status.textContent, /在本机预览并确认/);
 }

@@ -1,0 +1,102 @@
+{
+  ".vite/build/index.chunk-9_iHhdNy.js": [
+    [10007,"File Access Request"]
+  ],
+  ".vite/build/index.chunk-BuA1dO8b.js": [
+    [23856,"Cowork workspace disk full"],
+    [25484,"Cowork workspace disk full"]
+  ],
+  ".vite/build/index.chunk-CXCQapQa.js": [
+    [44556,"Choose a Claude data folder"]
+  ],
+  ".vite/build/index.chunk-CYSfxSg2.js": [
+    [31942,"App & system info"],
+    [32030,"Deployment mode"],
+    [32104,"OS build and updates"],
+    [32459,"MCP servers"],
+    [32683,"Plugin marketplaces"],
+    [33072,"Organization sharing endpoint"],
+    [33293,"History import"],
+    [33506,"Inference provider status"],
+    [33603,"Model and effort selection"],
+    [33836,"Skill scans"],
+    [34125,"Scheduled tasks"],
+    [34360,"Network reachability"],
+    [34547,"Auto-update status"],
+    [34810,"Main process log"],
+    [34948,"Main process log (other profile)"],
+    [35274,"Main view log"],
+    [35428,"MCP log"],
+    [35532,"MCP server logs"],
+    [35887,"Setup window log"],
+    [36014,"Cowork VM log"],
+    [36134,"Cowork VM service log"],
+    [36251,"Cowork VM guest log"],
+    [36367,"Cowork EDR integration"],
+    [36592,"Claude Code diagnostics log"],
+    [36708,"Built-in MCP incidents"],
+    [36803,"Crashes and errors"],
+    [36906,"Crash report list"]
+  ],
+  ".vite/build/index.chunk-CmU7Ow8c.js": [
+    [277443,"Auto-archive after PR merge or close"],
+    [278107,"Archive inactive sessions"],
+    [278775,"Branch prefix"],
+    [279811,"Permission request notifications"],
+    [280085,"Question notifications"],
+    [280275,"Task complete notifications"],
+    [280479,"Connect new sessions to Remote Control"],
+    [281342,"Output style"]
+  ],
+  ".vite/build/index.chunk-CuEwp1H5.js": [
+    [152085,"Draw attention on notifications"],
+    [152504,"Notification sound"],
+    [153015,"Keep computer awake while Claude works"],
+    [153321,"Keep awake on battery power"],
+    [153572,"Prompt suggestions"],
+    [7143232,"Record Performance Trace"],
+    [7143298,"Record Rendering Trace (rolling)"],
+    [7145277,"Write Main Process Heap Snapshot"],
+    [7145820,"Record Memory Trace (auto-stop)"],
+    [7877166,"Copy file to Claude"],
+    [7975096,"Start Cowork VM"],
+    [7975382,"Show Debug Window"],
+    [7975532,"Hide Debug Window"],
+    [7976000,"Stop Cowork VM"],
+    [8015420,"Headers helper failed"],
+    [8015832,"OAuth not applicable"],
+    [8016952,"Claude.ai sign-in required"],
+    [8017078,"Secure storage unavailable"],
+    [8018355,"Timed out listing tools"],
+    [8023037,"Not in managed configuration"],
+    [8023419,"Nothing to test"],
+    [8023677,"Managed configuration unreadable"],
+    [8025072,"Blocked address"],
+    [8032026,"Account not confirmed"],
+    [8054223,"Paste and Match Style"],
+    [8054916,"Find Next"],
+    [8055118,"Find Previous"],
+    [8087646,"Zoom In (numpad)"],
+    [8087755,"Zoom Out (numpad)"],
+    [8087889,"Actual Size (numpad)"],
+    [8088462,"Open Application Menu"]
+  ],
+  ".vite/build/index.chunk-DAuDycwk.js": [
+    [1027,"Folder access for a scheduled task"],
+    [1463,"Trusted folder"],
+    [2324,"Connected folder moved"]
+  ],
+  ".vite/build/index.chunk-DNeS9kYw.js": [
+    [2907,"Allow access to your folder"]
+  ],
+  ".vite/build/index.chunk-JpBVrjh-.js": [
+    [95474,"Folder access request"]
+  ],
+  ".vite/build/index.chunk-U9XFRoEH.js": [
+    [48443,"Full Screen"]
+  ],
+  ".vite/renderer/local_exec_consent/assets/main-BEikT5lu.js": [
+    [4022,"Open this site to sign in?"],
+    [4681,"Apply settings from your organization?"]
+  ]
+}

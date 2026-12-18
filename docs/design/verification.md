@@ -2,11 +2,25 @@
 
 [架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md)
 
-本文档定义[模型与接口核验引擎](../../crates/engines/verifier)的安全边界与四层检测方案。L0 负责零 Token 的连通性和清单结构核验。M3B 扩展 L1–L3，全部由 Tab 4 发起。
+本文档定义[模型与接口核验引擎](../../crates/engines/verifier)的安全边界与四层检测方案。L0 负责零 Token 的连通性和清单结构核验。M3B 扩展 L1–L3。默认布局从「高级工具 → 模型核验」发起，侧栏布局可直接选择「模型核验」。
+
+## 密钥、配置与结果归属
+
+更改目标或基线的协议、主机或有效端口导致地址换源时，界面清空对应的手填密钥。编辑途中如果无法确认地址仍然同源，也会清空。仅更改同源路径时可保留密钥。改变目标地址或核验协议后，旧预算与旧报告失效，迟到的结果不能重新显示。隐私模式下执行相同检查。
+
+「快捷填入」支持 Claude Desktop、Claude Code、Codex 和 Antigravity。列表携带只在当前进程有效的配置版本标记。原生端持有签名密钥，在读取凭据的同一把配置锁内核对客户端、配置 ID、地址和版本标记。即使新旧密钥显示相同提示，凭据变更后也需要重新选择并预览预算。手填目标和基线与保存配置分开处理。
+
+Claude Code 和 Claude Desktop 的配置预检、已保存目标均按客户端设置使用 `Authorization: Bearer` 和 `anthropic-version`，保留 Anthropic 消息格式。手填 Anthropic 目标和手填基线使用 `x-api-key`。不在鉴权失败时自动换头重试。只支持 `x-api-key` 的接口可在核验页手填。
+
+L0 在联网前拒绝含本次密钥的地址，并在跟随同源重定向前检查跳转目标。L1–L3 还核对两侧模型标识，避免误发另一条线路的密钥。短密钥按完整字段或路径段匹配。
 
 ## M3B 请求预算与验收
 
 用户选择协议、模型和子项后，先查看请求预算。预览在本地生成，显示各项最多请求数、预估输入和最大输出 Token。用户确认后才发送请求。原生端按提交的选项重新计算计划标识，同时限制每项请求数。请求体、响应体和单次等待设有上限。L1–L3 共用 L0 的地址校验与解析固定策略，生成请求禁止重定向和自动重试。目标与基线分别使用各自的请求头。若把任一密钥误填进地址或模型标识，原生端在联网前拒绝执行。报告记录脱敏后的请求目标及结构化证据，开启隐私模式时隐藏地址和模型。
+
+Gemini 的目标和基线均在预览阶段校验，接受单个模型名或 `models/模型名`。预算按尝试次数扣减。结果和审计分别列出请求上限、尝试次数与收到 HTTP 响应的次数。HTTP 错误响应计入响应次数，连接失败不计入。响应次数不能用于推断计费或有效样本数。
+
+Anthropic 返回 `stop_reason` 时，仅采用 `end_turn` 和 `stop_sequence` 的文本。截断、工具请求、拒答等未完成的文本不进入基线统计。未返回此字段的兼容网关仍按文本内容判断。
 
 - **L1** 根据各协议的实际请求与响应结构选择探针。Claude 总输入包含未缓存、写缓存和读缓存三部分。OpenAI Responses 的缓存读数取自输入明细，Gemini 使用原生用量字段。缺少可比数值时标为证据不足。[OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Claude 提示词缓存](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [Gemini 计数接口](https://aistudio.google.com/api-reference/tokens)
 - **L2** 待核验的三处标记每轮重新生成，报告仅记录各位置的命中次数和用量可比次数。支持 32K、128K 和 210K 字符档位。用户预算最多三次长请求。用量以字符数除以四为粗估，在估值的二分之一到两倍之间计为相符。
@@ -14,6 +28,8 @@
 - **套件 D** 同时验证 L0 既有行为、三协议请求结构、缓存总输入、长上下文三个位置、三态统计、预算失效、取消、重定向拦截，以及真实 Tauri 命令参数和审计记录。测试使用本机模拟服务和虚构凭据。
 
 ### Windows 复验
+
+最近一次[模型核验修复与复验](../acceptance/model-verification-retest-2026-12-18.md)单独记录了密钥跨源、配置轮换、截断样本和请求计数等边界用例。
 
 Windows 本机套件 D 已签收。社区版与锁定版均通过 WebView2 整链和严格 Clippy。真实服务商与其他平台待实测。[Windows 套件 D 验收记录](../acceptance/m3b-windows-suite-d.json)
 
@@ -61,7 +77,7 @@ Layer 0 按协议分别构造请求、设置鉴权头、解析模型清单并校
 | 协议适配器 | 请求路径 | 鉴权请求头 | 合法响应结构要求 | 统一输出三维证据 |
 |---|---|---|---|---|
 | **OpenAI 兼容** | `GET <base>/v1/models` | `Authorization: Bearer <key>` | 合法 JSON 对象，无顶层 `error`，`data` 为数组且所有模型项均含非空字符串 `id` | ① `networkReachable`（HTTP 状态、`requestedUrl`、`finalUrl`、`redirectLocation`、`contentType`、响应体完整读取）<br>② `responseSchemaValid`（HTML 登录页、错误 JSON、格式错误或截断体一律判为无效）<br>③ `authEvidence`（`valid-model-list` / `empty-model-list` / `auth-rejected` / `redirect-blocked` / `invalid-payload` / `http-error`；同时明确提示：部分网关对公开模型列表不校检密钥，列表成功不必然证明对话鉴权有效） |
-| **Anthropic 兼容** | `GET <base>/v1/models` | `x-api-key: <key>` + `anthropic-version: 2023-06-01` | 合法 JSON 对象，无顶层 `error` 或 `type: "error"`，`data` 为数组且所有模型项均含非空字符串 `id` | 同上 |
+| **Anthropic 兼容** | `GET <base>/v1/models` | 手填使用 `x-api-key`，已保存的 Claude 线路及配置预检使用 Bearer，均携带 `anthropic-version: 2023-06-01` | 合法 JSON 对象，无顶层 `error` 或 `type: "error"`，`data` 为数组且所有模型项均含非空字符串 `id` | 同上 |
 | **Gemini 原生** | `GET <base>/v1beta/models` | `x-goog-api-key: <key>`（不拼入 URL） | 合法 JSON 对象，无顶层 `error`，`models` 为数组且所有模型项均含非空字符串 `name` | 同上 |
 
 ## 四层检测漏斗与结论边界

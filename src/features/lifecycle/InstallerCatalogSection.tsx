@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
+import { formatBytes } from "../../shared/format";
 import { BusyButton } from "../../shared/BusyButton";
 import type { CatalogArtifactSummary, InstallerKind } from "../../shared/ipc";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
-import type { ClientKey } from "../localization/clientMetadata";
+import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER } from "../localization/clientMetadata";
 import {
   SUPPORTED_CATALOG_PLATFORMS,
   buildDefaultDownloadSources,
+  downloadSourceLabel,
   detectCurrentPlatform,
   extractUrlHost,
   isGitHubHostedUrl,
@@ -20,7 +22,7 @@ import {
   findCachedCatalogArtifact,
   hasNoClientUpdate,
   isCurrentHostPlatform,
-  isDirectlyLaunchableInstaller,
+  catalogInstallActions,
   matchesCatalogDownload,
   NO_UPDATE_LABEL,
   selectPreferredSourceUrl,
@@ -41,47 +43,27 @@ const INSTALLER_KIND_LABELS: Record<InstallerKind, string> = {
   "cli-binary": "独立 CLI",
 };
 
-const APP_DISPLAY_NAMES: Record<string, string> = {
-  "codex-desktop": "Codex Desktop",
-  codex: "Codex Desktop",
-  "codex-cli": "Codex CLI",
-  "claude-desktop": "Claude 桌面端",
-  claude: "Claude 桌面端",
-  "claude-code": "Claude Code",
-  "antigravity-desktop": "Antigravity Desktop",
-  antigravity: "Antigravity Desktop",
-};
-
 const PLATFORM_LABELS: Record<CatalogPlatform, string> = {
   "windows-x64": "Windows x64",
+  "windows-arm64": "Windows ARM64",
   "macos-arm64": "macOS Apple Silicon",
   "macos-x64": "macOS Intel",
   "linux-x64": "Linux x64",
+  "linux-arm64": "Linux ARM64",
 };
 
-function formatAppName(id: string): string {
-  return APP_DISPLAY_NAMES[id.toLowerCase()] ?? id;
-}
-
-function clientForAppId(id: string): ClientKey {
+// CLI entries share the desktop brand but never its install/update permissions.
+function catalogPresentation(id: string) {
   const lower = id.toLowerCase();
-  if (lower.includes("claude")) return "claude";
-  if (lower.includes("antigravity")) return "antigravity";
-  return "codex";
-}
-
-function appSortRank(id: string): number {
-  const lower = id.toLowerCase();
-  if (lower.includes("claude")) return lower.includes("code") ? 1 : 0;
-  if (lower.includes("codex")) return lower.includes("cli") ? 3 : 2;
-  if (lower.includes("antigravity")) return 4;
-  return 5;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (lower === "claude-code") return { client: "claude" as const, name: "Claude Code", rank: 1 };
+  if (lower === "codex-cli") return { client: "codex" as const, name: "Codex CLI", rank: 3 };
+  const client = clientKeyForAppId(id);
+  if (!client) return { client: null, name: id, rank: Infinity };
+  return {
+    client,
+    name: `${CLIENT_DISPLAY_NAMES[client]} Desktop`,
+    rank: CLIENT_ORDER.indexOf(client) * 2,
+  };
 }
 
 export function InstallerCatalogSection({
@@ -105,7 +87,7 @@ export function InstallerCatalogSection({
     selectDownloadSource,
     addCustomDownloadSource,
     removeCustomDownloadSource,
-    handleFetchCatalogManifest,
+    handleCheckClientUpdates,
     handleDownloadCatalogArtifact,
     handleInstallOrUpdateCatalogArtifact,
     handleRevealDownloadedArtifact,
@@ -165,12 +147,13 @@ export function InstallerCatalogSection({
     removeCustomDownloadSource(activeSource.id);
   }
 
-  const visibleApps = useMemo<CatalogArtifactSummary[]>(() => {
+  const visibleApps = useMemo(() => {
     if (!fetchedCatalog) return [];
     return fetchedCatalog.apps
       .filter((app) => app.platform === selectedPlatform)
-      .filter((app) => !filterAppId || app.id.toLowerCase().includes(filterAppId.toLowerCase()))
-      .sort((a, b) => appSortRank(a.id) - appSortRank(b.id) || a.id.localeCompare(b.id));
+      .map((app) => ({ app, ...catalogPresentation(app.id) }))
+      .filter(({ client }) => !filterAppId || client === filterAppId.toLowerCase())
+      .sort((a, b) => a.rank - b.rank || a.app.id.localeCompare(b.app.id));
   }, [fetchedCatalog, selectedPlatform, filterAppId]);
 
   function resolveEntrySourceUrl(app: CatalogArtifactSummary): string | null {
@@ -190,9 +173,9 @@ export function InstallerCatalogSection({
               className="catalog-source-select"
               value={activeSource?.id ?? ""}
               disabled={busyAction}
-              options={allDownloadSources.map((src) => ({
+              options={allDownloadSources.map((src, index) => ({
                 value: src.id,
-                label: privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label,
+                label: downloadSourceLabel(src, privacyMode, index),
               }))}
               onChange={(next) => selectDownloadSource(next)}
             />
@@ -370,16 +353,8 @@ export function InstallerCatalogSection({
             <BusyButton
               busyKey="catalog:Fetch"
               className={fetchedCatalog ? "btn btn-sm" : "btn btn-primary btn-sm"}
-              disabled={(globalBusy ?? busyAction) || !activeSource || !handleFetchCatalogManifest}
-              onAction={async () => {
-                if (!activeSource || !handleFetchCatalogManifest) return;
-                await handleFetchCatalogManifest(activeSource.manifestUrl, {
-                  expectedManifestSha256: activeSource.expectedManifestSha256 ?? null,
-                  mirrorPrefix: activeSource.mirrorPrefix ?? null,
-                  sourceLabel: activeSource.label,
-                  sourceId: activeSource.id,
-                });
-              }}
+              disabled={(globalBusy ?? busyAction) || !activeSource || !handleCheckClientUpdates}
+              onAction={handleCheckClientUpdates}
             >
               检查更新并拉取列表
             </BusyButton>
@@ -407,7 +382,7 @@ export function InstallerCatalogSection({
           </div>
         ) : (
           <div className="stack-xs">
-            {visibleApps.map((app) => {
+            {visibleApps.map(({ app, client, name }) => {
               const itemKey = `${app.id}:${app.version}:${app.platform}`;
               const chosenSourceUrl = resolveEntrySourceUrl(app);
               const savedDownload = downloadedArtifacts?.[itemKey];
@@ -417,13 +392,12 @@ export function InstallerCatalogSection({
                 findCachedCatalogArtifact(app, cachedArtifacts),
                 downloaded?.msixPackageVersion,
               );
-              const downloadedLower = downloaded?.fileName.toLowerCase() ?? "";
               const hostMatches = isCurrentHostPlatform(scan, app.platform);
               const clientKey = clientKeyForAppId(app.id);
               const entryBusy = clientKey ? (busyByClient?.[clientKey] ?? busyAction) : busyAction;
               const updateInfo =
                 hostMatches && clientKey && app.kind === "desktop"
-                  ? clientUpdates?.byClient?.[clientKey]?.remoteEntry?.sha256 === app.sha256
+                  ? clientUpdates?.byClient?.[clientKey]?.remoteEntry === app
                     ? clientUpdates.byClient[clientKey]
                     : evaluateClientUpdate(clientKey, scan, { ...fetchedCatalog, apps: [app] }, detectedPlatform, {
                         cachedArtifacts, managedInstalls: lifecycle.managedInstalls,
@@ -432,44 +406,24 @@ export function InstallerCatalogSection({
               const showNoUpdate = hasNoClientUpdate(updateInfo?.status) &&
                 (updateInfo?.status !== "no-newer-mirror-package" ||
                   updateInfo.remoteEntry?.sha256.toLowerCase() === app.sha256.toLowerCase());
-              const isCodexEntry =
-                hostMatches && scan?.os?.toLowerCase() === "windows" &&
-                clientKey === "codex" &&
-                (app.installerKind === "portable-zip" ||
-                  /\.(?:zip|msix)(?:[?#]|$)/i.test(chosenSourceUrl ?? "") ||
-                  downloadedLower.endsWith(".msix") ||
-                  downloadedLower.endsWith(".zip"));
-              const isCodexPortableCandidate =
-                hostMatches && scan?.os?.toLowerCase() === "windows" &&
-                app.id.toLowerCase().includes("codex") &&
-                !app.id.toLowerCase().includes("cli") &&
-                (app.installerKind === "portable-zip" ||
-                  downloadedLower.endsWith(".msix") ||
-                  downloadedLower.endsWith(".zip"));
-              const platformCanVerify = scan?.os?.toLowerCase() === "windows" || fetchedCatalog.pinned;
-              const canLaunchDirectly = Boolean(
-                platformCanVerify &&
-                downloaded &&
-                  downloaded.exportedPath &&
-                  hostMatches &&
-                  isDirectlyLaunchableInstaller(downloaded.fileName, scan?.os),
-              );
-              const unsupportedArchive = clientKey === "codex" && !isCodexEntry &&
-                (app.installerKind === "portable-zip" || /\.(?:zip|msix)(?:[?#]|$)/i.test(chosenSourceUrl ?? ""));
-              const showDirectUpdatePrimary =
-                hostMatches && platformCanVerify && !unsupportedArchive &&
-                app.kind === "desktop" &&
-                (updateInfo?.status === "update-available" || updateInfo?.status === "not-installed");
+              const preview = catalogInstallActions(app, updateInfo?.status);
+              const actions = catalogInstallActions(app, updateInfo?.status, downloaded);
+              const isCodexEntry = preview.portable;
+              const isCodexPortableCandidate = actions.portable;
+              const canLaunchDirectly = actions.native;
+              const showDirectUpdatePrimary = preview.portable || preview.native || preview.store;
               return (
                 <div key={itemKey} className="catalog-item-card">
                   <div className="row-between">
                     <div className="row-wrap min-w-0">
-                      <span className="client-logo-glyph" aria-hidden="true">
-                        <ClientBrandLogo client={clientForAppId(app.id)} size={16} />
-                      </span>
+                      {client && (
+                        <span className="client-logo-glyph" aria-hidden="true">
+                          <ClientBrandLogo client={client} size={16} />
+                        </span>
+                      )}
                       <div className="min-w-0">
                         <div className="row-wrap">
-                          <strong className="extension-title">{formatAppName(app.id)}</strong>
+                          <strong className="extension-title">{name}</strong>
                           <span className="status-badge status-missing">
                             {version ? `v${version}` : "MSIX 版本待校验"}
                           </span>
@@ -494,15 +448,15 @@ export function InstallerCatalogSection({
                     <div className="card-actions mt-0">
                       {app.sources.length > 1 && (
                         <Select
-                          ariaLabel={`选择 ${formatAppName(app.id)} 节点`}
+                          ariaLabel={`选择 ${name} 节点`}
                           size="sm"
                           className="catalog-node-select"
                           disabled={entryBusy}
-                          value={chosenSourceUrl ?? ""}
-                          options={[...app.sources]
-                            .sort((a, b) => a.priority - b.priority)
-                            .map((src) => ({
-                              value: src.url,
+                          value={String(app.sources.findIndex((src) => src.url === chosenSourceUrl))}
+                          options={app.sources
+                            .map((src, index) => ({
+                              value: String(index),
+                              priority: src.priority,
                               label: `${
                                 src.regionHint?.toLowerCase() === "cn"
                                   ? "CN 镜像"
@@ -512,9 +466,10 @@ export function InstallerCatalogSection({
                                       ? "镜像源"
                                       : "官方源"
                               }${privacyMode ? "" : ` · ${src.host}`}`,
-                            }))}
+                            }))
+                            .sort((a, b) => a.priority - b.priority)}
                           onChange={(next) =>
-                            setSelectedEntrySources((prev) => ({ ...prev, [itemKey]: next }))
+                            setSelectedEntrySources((prev) => ({ ...prev, [itemKey]: app.sources[Number(next)].url }))
                           }
                         />
                       )}
@@ -540,7 +495,7 @@ export function InstallerCatalogSection({
                               ? "一键更新并汉化"
                               : "下载并更新"
                             : isCodexEntry
-                              ? "下载并安装便携版"
+                              ? "下载并安装便携副本"
                               : "下载并安装"}
                         </BusyButton>
                       )}
@@ -580,9 +535,11 @@ export function InstallerCatalogSection({
                         <span className="mono" style={{ marginLeft: 8 }}>
                           {privacyMode ? "文件名已隐藏" : downloaded.fileName}
                         </span>
-                        {hostMatches && !platformCanVerify && (
+                        {hostMatches && !downloaded.actions?.native && !downloaded.actions?.portable && !downloaded.actions?.store && (
                           <div className="inline-tip mt-xxs">
-                            此平台尚未核实发布者，请先核对来源再手动安装。
+                            {scan?.os === "macos" && app.kind === "desktop" && /\.zip$/i.test(downloaded.fileName)
+                              ? "请核对发布者，在访达中解压并将 .app 拖入「应用程序」手动安装，然后重新扫描。"
+                              : "当前平台或来源仅支持下载，请核对发布者后再手动安装。"}
                           </div>
                         )}
                         {!hostMatches && (
@@ -620,7 +577,7 @@ export function InstallerCatalogSection({
                               })
                             }
                           >
-                            {isCodexPortableCandidate ? "系统安装" : "直接运行安装程序"}
+                            {isCodexPortableCandidate ? "系统安装" : scan?.os === "macos" ? "打开安装包" : "直接运行安装程序"}
                           </BusyButton>
                         )}
                         {downloaded.exportedPath && handleRevealDownloadedArtifact && (

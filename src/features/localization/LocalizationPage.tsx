@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useFlavor } from "../../app/FlavorContext";
+import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { BusyButton } from "../../shared/BusyButton";
 import {
   installAntigravityAppPlugin,
@@ -10,15 +11,21 @@ import {
 import { CheckIcon, ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu } from "../../ui/StepMoreMenu";
 import { ConnectionsPage } from "../connections/ConnectionsPage";
+import { resolveConfigPluginOption } from "../connections/configPlugin";
+import type { Client } from "../connections/ProviderFields";
+import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { SourceRouteMenu } from "../lifecycle/SourceRouteMenu";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
+import { ClaudeTrackNotice } from "./ClaudeTrackNotice";
 import { ClientLocalizationCard } from "./ClientLocalizationCard";
 import {
   CLIENT_DISPLAY_NAMES,
   CLIENT_ORDER,
+  currentCompatibility,
   firstDetectedClient,
+  formatClientInstallKind,
   isClientLocalized,
   installedClientVersion,
   needsPortableCopy,
@@ -46,26 +53,10 @@ export interface LocalizationPageProps {
   onBeginImportConfirm?: (id: string) => void;
   onDismissImport?: (id: string) => void;
   onAuditUpdated?: () => void;
+  onConnectionNotice?: (notice: { text: string; error?: boolean; client: string }) => void;
   handleCodexPortableClone?: (sourceRoot: string | null) => Promise<void>;
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
-}
-
-function handleTabListKeyDown<T extends string>(
-  event: KeyboardEvent<HTMLElement>,
-  order: readonly T[],
-  current: T,
-  onSelect: (next: T) => void,
-) {
-  const idx = order.indexOf(current);
-  if (idx < 0) return;
-  let nextIdx: number | null = null;
-  if (event.key === "ArrowRight") nextIdx = (idx + 1) % order.length;
-  else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + order.length) % order.length;
-  else if (event.key === "Home") nextIdx = 0;
-  else if (event.key === "End") nextIdx = order.length - 1;
-  if (nextIdx === null) return;
-  event.preventDefault();
-  onSelect(order[nextIdx]);
+  renderDialogs?: boolean;
 }
 
 export function LocalizationPage({
@@ -81,10 +72,12 @@ export function LocalizationPage({
   onBeginImportConfirm,
   onDismissImport,
   onAuditUpdated,
+  onConnectionNotice,
+  renderDialogs = true,
 }: LocalizationPageProps) {
   const uid = useId();
   const { flavor } = useFlavor();
-  const codexSidebarTitle = useRef<HTMLDivElement>(null);
+  const codexPluginControl = useRef<HTMLSpanElement>(null);
   const codexTabBtn = useRef<HTMLButtonElement>(null);
   const [localSelected, setLocalSelected] = useState<ClientKey | null>(() => (focusCodex ? "codex" : null));
   const [routeMenuOpen, setRouteMenuOpen] = useState(false);
@@ -93,6 +86,12 @@ export function LocalizationPage({
   const [agPluginResult, setAgPluginResult] = useState<AntigravityAppPluginInstallResult | null>(null);
 
   const focusedClient: ClientKey = selectedClient ?? localSelected ?? firstDetectedClient(scan);
+  const compatibility = currentCompatibility(focusedClient, scan, lifecycle?.compatibility?.report);
+
+  function resolvePlugin(clientId: Client) {
+    const plugin = resolveConfigPluginOption(clientId, scan, flavor, actions, codexPluginControl);
+    return plugin && { ...plugin, status: compatibility?.plugin };
+  }
 
   function selectClient(next: ClientKey) {
     setRouteMenuOpen(false);
@@ -112,11 +111,8 @@ export function LocalizationPage({
       } else {
         setLocalSelected("codex");
       }
-      if (codexSidebarTitle.current) {
-        codexSidebarTitle.current.focus();
-      } else {
-        codexTabBtn.current?.focus();
-      }
+      const control = codexPluginControl.current;
+      (control?.querySelector<HTMLInputElement>("input:enabled") ?? control ?? codexTabBtn.current)?.focus();
       onFocusCodexHandled?.();
     }
   }, [focusCodex, onFocusCodexHandled, onSelectClient]);
@@ -178,22 +174,37 @@ export function LocalizationPage({
       scan.codex.detected &&
       scan.codex.installRoot,
   );
+  const canLaunchStoreOriginal = Boolean(
+    (focusedClient === "claude" || focusedClient === "codex") &&
+      scan?.os === "windows" &&
+      (focusedClient === "claude"
+        ? scan.claude.installKind === "msix-store" && scan.claude.detected && scan.claude.installRoot
+        : scan.codex.installKind === "msix-store" && scan.codex.detected && scan.codex.installRoot) &&
+      Boolean(actions.handleLaunchApp),
+  );
+  const storeOriginalRootForMenu: string | null =
+    focusedClient === "claude" && scan?.claude.installKind === "portable"
+      ? (scan.claudeMsixInstallRoot ?? null)
+      : focusedClient === "codex" && scan?.codex.installKind === "portable"
+        ? (scan.codexMsixInstallRoot ?? null)
+        : null;
   const canLaunchClient = Boolean(
     detected &&
       focusedInstallRoot &&
-      (canLaunchCodexPortable || (!needsPortableCopy(focusedClient, scan) && Boolean(actions.handleLaunchApp))),
+      (canLaunchCodexPortable ||
+        canLaunchStoreOriginal ||
+        (!needsPortableCopy(focusedClient, scan) && Boolean(actions.handleLaunchApp))),
   );
 
   const activeSource = lifecycle?.activeDownloadSource;
   const activeSourceLabel = activeSource
-    ? privacyMode && activeSource.kind === "custom"
-      ? `${activeSource.label}（已隐藏）`
-      : activeSource.label
+    ? downloadSourceLabel(activeSource, privacyMode)
     : null;
   const clientName = CLIENT_DISPLAY_NAMES[focusedClient];
   const canInstallOneClick = Boolean(lifecycle?.handleOneClickInstallClient && activeSource);
+  const launchKindLabel = detected ? formatClientInstallKind(focusedClient, scan) : null;
   const launchTitle = canLaunchClient
-    ? `打开 ${clientName}`
+    ? `打开 ${clientName}${launchKindLabel ? `（${launchKindLabel}）` : ""}`
     : !detected
       ? `安装 ${clientName} 后可打开`
       : `请先完成第 2 步生成便携副本`;
@@ -270,7 +281,7 @@ export function LocalizationPage({
         </div>
       </div>
 
-      {/* 3-Step Vertical Task Flow */}
+      {/* 3-Step Vertical Task Flow (identical vertical alignment across all 3 clients) */}
       <div
         id={`${uid}-client-panel`}
         role="tabpanel"
@@ -294,10 +305,12 @@ export function LocalizationPage({
                 {step1Done ? "安装客户端" : needsUpdate ? `更新 ${clientName}` : `安装 ${clientName}`}
               </h3>
               {step1Done && (
-                <span className="step-summary" title={updateInfo?.versionNote ?? undefined}>
+                <span className="step-summary step-summary--truncate" title={updateInfo?.versionNote ?? undefined}>
                   已安装{localVersion ? ` v${localVersion}` : ""}
                   {hasNoClientUpdate(updateInfo?.status) ? ` · ${NO_UPDATE_LABEL}` : ""}
-                  {updateInfo?.inAppVersion ? `（应用内 ${updateInfo.inAppVersion}）` : ""}
+                  {updateInfo?.inAppVersion && updateInfo.inAppVersion !== localVersion
+                    ? `（应用内 ${updateInfo.inAppVersion}）`
+                    : ""}
                 </span>
               )}
               {needsUpdate && (
@@ -332,6 +345,16 @@ export function LocalizationPage({
                   disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
                   onOpenChange={setStep1MenuOpen}
                   items={[
+                    ...(storeOriginalRootForMenu && actions.handleLaunchApp
+                      ? [
+                          {
+                            id: "open-store-original",
+                            label: "打开商店原版",
+                            onSelect: () =>
+                              actions.handleLaunchApp(focusedClient, storeOriginalRootForMenu),
+                          },
+                        ]
+                      : []),
                     {
                       id: "reinstall",
                       label: "重新安装",
@@ -375,6 +398,16 @@ export function LocalizationPage({
                         disabled: !activeSource,
                         onSelect: () => lifecycle.handleCheckClientUpdates(),
                       },
+                      ...(storeOriginalRootForMenu && actions.handleLaunchApp
+                        ? [
+                            {
+                              id: "open-store-original",
+                              label: "打开商店原版",
+                              onSelect: () =>
+                                actions.handleLaunchApp(focusedClient, storeOriginalRootForMenu),
+                            },
+                          ]
+                        : []),
                       {
                         id: "reinstall",
                         label: "重新安装",
@@ -393,6 +426,7 @@ export function LocalizationPage({
         <ClientLocalizationCard
           client={focusedClient}
           scan={scan}
+          compatibility={compatibility}
           actions={actions}
           stepState={step2State}
           onOpenPackUpdater={() => setPackDialogOpen(true)}
@@ -451,11 +485,13 @@ export function LocalizationPage({
               const claudeOnlyCode = Boolean(scan && !desktopInstalled && codeInstalled);
               return (
                 <ConnectionsPage
+                  os={scan?.os}
                   embedded
                   prominent={step3Active}
                   privacyMode={privacyMode}
                   headerPrefix={step3Prefix}
                   headerActions={step3ExtraActions}
+                  resolvePlugin={resolvePlugin}
                   lockedClient={
                     claudeOnlyDesktop
                       ? "claude-desktop"
@@ -473,6 +509,7 @@ export function LocalizationPage({
                   onBeginImportConfirm={onBeginImportConfirm}
                   onDismissImport={onDismissImport}
                   onApplied={onAuditUpdated}
+                  onNotify={onConnectionNotice}
                 />
               );
             }
@@ -480,11 +517,13 @@ export function LocalizationPage({
             if (focusedClient === "codex") {
               return (
                 <ConnectionsPage
+                  os={scan?.os}
                   embedded
                   prominent={step3Active}
                   privacyMode={privacyMode}
                   headerPrefix={step3Prefix}
                   headerActions={step3ExtraActions}
+                  resolvePlugin={resolvePlugin}
                   lockedClient="codex"
                   pendingImport={
                     pendingImport &&
@@ -497,17 +536,20 @@ export function LocalizationPage({
                   onBeginImportConfirm={onBeginImportConfirm}
                   onDismissImport={onDismissImport}
                   onApplied={onAuditUpdated}
+                  onNotify={onConnectionNotice}
                 />
               );
             }
 
             return (
               <ConnectionsPage
+                os={scan?.os}
                 embedded
                 prominent={step3Active}
                 privacyMode={privacyMode}
                 headerPrefix={step3Prefix}
                 headerActions={step3ExtraActions}
+                resolvePlugin={resolvePlugin}
                 lockedClient="antigravity"
                 pendingImport={
                   pendingImport &&
@@ -520,26 +562,29 @@ export function LocalizationPage({
                 onBeginImportConfirm={onBeginImportConfirm}
                 onDismissImport={onDismissImport}
                 onApplied={onAuditUpdated}
+                onNotify={onConnectionNotice}
               />
             );
           })()}
         </section>
 
-        {/* Optional client-specific extensions (flavor-gated portals & Claude Code statusLine) */}
+        {/* CLI-only optional extras (Claude Code statusLine); desktop config plugins live inside Step 3 */}
         <ClientExtensionsBlock
           client={focusedClient}
           scan={scan}
           privacyMode={privacyMode}
           actions={actions}
-          codexSidebarTitleRef={codexSidebarTitle}
+          includeDesktopPortals={false}
         />
       </div>
 
-      <RunningProcessDialog
-        prompt={actions.runningProcessPrompt}
-        onConfirm={actions.confirmCloseAndContinue}
-        onCancel={actions.dismissRunningProcessPrompt}
-      />
+      {renderDialogs && (
+        <RunningProcessDialog
+          prompt={actions.runningProcessPrompt}
+          onConfirm={actions.confirmCloseAndContinue}
+          onCancel={actions.dismissRunningProcessPrompt}
+        />
+      )}
 
       <PackUpdaterDialog
         open={packDialogOpen}
@@ -551,20 +596,24 @@ export function LocalizationPage({
         onClose={() => setPackDialogOpen(false)}
       />
 
-      <UnverifiedVersionDialog
-        prompt={actions.unverifiedVersionPrompt}
-        detectedVersion={
-          actions.unverifiedVersionPrompt?.client === "claude"
-            ? (scan?.claude.appVersion ?? null)
-            : actions.unverifiedVersionPrompt?.client === "codex"
-              ? (scan?.codex.appVersion ?? null)
-              : actions.unverifiedVersionPrompt?.client === "antigravity"
-                ? (scan?.antigravity.appVersion ?? null)
-                : null
-        }
-        onConfirm={actions.confirmAcceptUnverifiedVersion}
-        onCancel={actions.dismissUnverifiedVersionPrompt}
-      />
+      {renderDialogs && (
+        <UnverifiedVersionDialog
+          prompt={actions.unverifiedVersionPrompt}
+          detectedVersion={
+            actions.unverifiedVersionPrompt?.client === "claude"
+              ? (scan?.claude.appVersion ?? null)
+              : actions.unverifiedVersionPrompt?.client === "codex"
+                ? (scan?.codex.appVersion ?? null)
+                : actions.unverifiedVersionPrompt?.client === "antigravity"
+                  ? (scan?.antigravity.appVersion ?? null)
+                  : null
+          }
+          onConfirm={actions.confirmAcceptUnverifiedVersion}
+          onCancel={actions.dismissUnverifiedVersionPrompt}
+        />
+      )}
+
+      <ClaudeTrackNotice client={focusedClient} scan={scan} actions={actions} />
     </div>
   );
 }

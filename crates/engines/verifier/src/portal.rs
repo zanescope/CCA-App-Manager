@@ -1,12 +1,13 @@
 //! Read-only account probes for a provider selected by the native portal policy.
 use std::time::Duration;
 
+use super::http::{auth_headers, is_json, read_body};
 use http_transport::{AddressPolicy, PinnedClients};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde_json::Value;
 use url::Url;
 
-use super::{models_from_json, ApiProtocol};
+use super::{models_from_json, ApiProtocol, AuthMode};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -65,16 +66,12 @@ async fn probe(
     {
         return PortalProbeResult::Unavailable;
     }
-    let bearer = privacy_redact::SecretString::new(format!("Bearer {key}"));
-    let Ok(mut credential) = HeaderValue::from_str(bearer.expose_secret()) else {
+    let Ok(mut headers) = auth_headers(ApiProtocol::OpenAi, key, AuthMode::ProtocolDefault) else {
         return PortalProbeResult::Unavailable;
     };
-    credential.set_sensitive(true);
-    let mut headers = HeaderMap::new();
-    headers.insert(AUTHORIZATION, credential);
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
     tokio::time::timeout(timeout, async {
-        let Ok(mut response) = pool.get(policy, &url, headers, timeout).await else {
+        let Ok(response) = pool.get(policy, &url, headers, timeout).await else {
             return PortalProbeResult::Unavailable;
         };
         let status = response.status().as_u16();
@@ -86,39 +83,14 @@ async fn probe(
             200 | 401 | 403 => {}
             _ => return PortalProbeResult::Unavailable,
         }
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_BODY_BYTES as u64)
-        {
+        match response.headers().get(CONTENT_TYPE) {
+            Some(value) if is_json(value) => {}
+            None if status == 200 => {}
+            _ => return PortalProbeResult::Unavailable,
+        }
+        let Ok(bytes) = read_body(response, MAX_BODY_BYTES).await else {
             return PortalProbeResult::Unavailable;
-        }
-        if let Some(content_type) = response.headers().get(CONTENT_TYPE) {
-            let essence = content_type
-                .to_str()
-                .unwrap_or_default()
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if essence != "application/json"
-                && !(essence.starts_with("application/") && essence.ends_with("+json"))
-            {
-                return PortalProbeResult::Unavailable;
-            }
-        } else if status != 200 {
-            return PortalProbeResult::Unavailable;
-        }
-        let mut bytes = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if chunk.len() <= MAX_BODY_BYTES - bytes.len() => {
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                _ => return PortalProbeResult::Unavailable,
-            }
-        }
+        };
         if status == 200 {
             parse_payload(&bytes, key, kind)
         } else {

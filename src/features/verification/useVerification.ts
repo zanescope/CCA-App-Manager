@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { formatFailureBanner } from "../../shared/errorCopy";
-import { ModelsCheckReport, verifyEndpointModels } from "../../shared/ipc";
+import { ModelsCheckReport, verifyEndpointModels, type VerificationProfileRef } from "../../shared/ipc";
 import { scrubReportEchoedSecret } from "../../shared/privacy";
 
 interface VerificationDependencies {
@@ -16,6 +16,20 @@ export const DEFAULT_VERIFICATION_URLS: Record<VerificationProtocol, string> = {
   anthropic: "https://api.anthropic.com",
   gemini: "https://generativelanguage.googleapis.com",
 };
+
+/** An edit may keep a manual key only if its original HTTP(S) origin is unchanged. */
+export function changesCredentialOrigin(previous: string, next: string): boolean {
+  if (!previous.trim() || previous === next) return false;
+  try {
+    const source = new URL(previous);
+    const target = new URL(next);
+    return !["https:", "http:"].includes(source.protocol) ||
+      target.protocol !== source.protocol || target.origin !== source.origin;
+  } catch {
+    // An incomplete replacement must not bridge two otherwise distinct origins.
+    return true;
+  }
+}
 
 /**
  * Comparison token for re-entered credentials. Clearing the input leaves no raw key in mounted state.
@@ -72,31 +86,30 @@ export function useVerification({
     }
   }
 
+  function invalidateReport() {
+    tracker.requestSeq += 1;
+    tracker.activeKeyDigest = null;
+    setVerifyReport(null);
+    setChecking(false);
+    clearOwnedVerifyError();
+  }
+
   function setProtocol(next: VerificationProtocol) {
-    if (next !== protocol) {
-      const trimmedUrl = baseUrl.trim();
-      if (trimmedUrl === "" || trimmedUrl === DEFAULT_VERIFICATION_URLS[protocol]) {
-        setBaseUrlRaw(DEFAULT_VERIFICATION_URLS[next]);
-        setAllowSameOriginRedirects(false);
-      }
-      tracker.requestSeq += 1;
-      tracker.activeKeyDigest = null;
-      setVerifyReport(null);
-      setChecking(false);
-      clearOwnedVerifyError();
+    if (next === protocol) return;
+    const trimmedUrl = baseUrl.trim();
+    if (!trimmedUrl || trimmedUrl === DEFAULT_VERIFICATION_URLS[protocol]) {
+      setBaseUrl(DEFAULT_VERIFICATION_URLS[next]);
+    } else {
+      invalidateReport();
     }
     setProtocolRaw(next);
   }
 
   function setBaseUrl(next: string) {
-    if (next !== baseUrl) {
-      setAllowSameOriginRedirects(false);
-      tracker.requestSeq += 1;
-      tracker.activeKeyDigest = null;
-      setVerifyReport(null);
-      setChecking(false);
-      clearOwnedVerifyError();
-    }
+    if (next === baseUrl) return;
+    if (changesCredentialOrigin(baseUrl, next)) setApiKeyRaw("");
+    setAllowSameOriginRedirects(false);
+    invalidateReport();
     setBaseUrlRaw(next);
   }
 
@@ -105,17 +118,21 @@ export function useVerification({
     if (trimmed !== "") {
       const nextDigest = fingerprintCredential(next);
       if (tracker.activeKeyDigest !== null && nextDigest !== tracker.activeKeyDigest) {
-        tracker.requestSeq += 1;
-        tracker.activeKeyDigest = null;
-        setVerifyReport(null);
-        setChecking(false);
-        clearOwnedVerifyError();
+        invalidateReport();
       }
     }
     setApiKeyRaw(next);
   }
 
-  async function handleVerifyModels() {
+  function fillEndpoint(next: VerificationProtocol, url: string) {
+    invalidateReport();
+    setAllowSameOriginRedirects(false);
+    setProtocolRaw(next);
+    setBaseUrlRaw(url);
+    setApiKeyRaw("");
+  }
+
+  async function handleVerifyModels(profile?: VerificationProfileRef) {
     const reqSeq = ++tracker.requestSeq;
     const requestKey = apiKey;
     const requestUrl = baseUrl;
@@ -125,7 +142,9 @@ export function useVerification({
     setChecking(true);
     setVerifyReport(null);
     try {
-      const rep = await verifyEndpointModels(requestUrl, requestKey, requestProtocol, allowSameOriginRedirects);
+      const rep = profile
+        ? await verifyEndpointModels(requestUrl, "", requestProtocol, allowSameOriginRedirects, profile)
+        : await verifyEndpointModels(requestUrl, requestKey, requestProtocol, allowSameOriginRedirects);
       if (reqSeq === tracker.requestSeq) {
         clearOwnedVerifyError();
         setVerifyReport(scrubReportEchoedSecret(rep, requestKey));
@@ -162,6 +181,7 @@ export function useVerification({
     checking,
     verifyReport,
     handleVerifyModels,
+    fillEndpoint,
     allowSameOriginRedirects,
     setAllowSameOriginRedirects,
   };

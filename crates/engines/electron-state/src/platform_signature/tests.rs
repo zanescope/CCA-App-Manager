@@ -162,6 +162,32 @@ fn windows_authenticode_accepts_official_openai_opco_exe_and_blocks_wrong_produc
         evaluate_authenticode_report_with_root(&openai_exe, &pin, Some(&chatgpt_dir)),
         CodeSignatureStatus::VerificationFailed { .. }
     ));
+    let mut eoc = openai_exe;
+    for id in ["03", "04"] {
+        eoc.issuer =
+            format!("CN=Microsoft ID Verified CS EOC CA {id}, O=Microsoft Corporation, C=US");
+        assert!(matches!(
+            evaluate_authenticode_report_with_root(&eoc, &pin, Some(&codex_dir)),
+            CodeSignatureStatus::VerifiedOfficial { .. }
+        ));
+        assert!(matches!(
+            evaluate_authenticode_report_with_root(&eoc, &pin, Some(&chatgpt_dir)),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+    }
+    for issuer in [
+        "CN=Microsoft ID Verified CS EOC CA 030, O=Microsoft Corporation, C=US",
+        "CN=Microsoft ID Verified CS EOC CA 03, O=Other, C=US",
+        "CN=Microsoft ID Verified CS EOC CA 040, O=Microsoft Corporation, C=US",
+        "CN=Microsoft ID Verified CS EOC CA 04, O=Other, C=US",
+        "CN=Microsoft ID Verified CS EOC CA 05, O=Microsoft Corporation, C=US",
+    ] {
+        eoc.issuer = issuer.into();
+        assert!(matches!(
+            evaluate_authenticode_report_with_root(&eoc, &pin, Some(&codex_dir)),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -234,7 +260,7 @@ fn windows_authenticode_accepts_official_google_antigravity_exe_and_blocks_wrong
         CodeSignatureStatus::UnsignedOrUnverified
     );
 
-    // 5. macOS gate accepts com.google.antigravity and excludes Antigravity IDE
+    // A Windows publisher profile alone does not establish macOS trust.
     assert!(matches!(
         evaluate_macos_codesign_gate(
             true,
@@ -245,7 +271,7 @@ fn windows_authenticode_accepts_official_google_antigravity_exe_and_blocks_wrong
             "",
             &pin
         ),
-        CodeSignatureStatus::VerifiedOfficial { .. }
+        CodeSignatureStatus::VerificationFailed { .. }
     ));
     assert!(matches!(
         evaluate_macos_codesign_gate(
@@ -261,6 +287,38 @@ fn windows_authenticode_accepts_official_google_antigravity_exe_and_blocks_wrong
     ));
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn macos_requires_pinned_publisher_and_matching_product_on_a_valid_signature() {
+    let codex = OfficialPublisherPin::openai_codex();
+    let id = Some("com.openai.codex");
+    let team = Some("2DC432GLL2");
+    for (valid, actual_team, spctl) in [
+        (false, team, true),
+        (true, Some("OTHER_TEAM"), true),
+        (true, None, true),
+        (true, team, false),
+    ] {
+        assert!(matches!(
+            evaluate_macos_codesign_gate(valid, "", id, actual_team, spctl, "", &codex),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+    }
+    let mut empty = codex.clone();
+    empty.macos_bundle_ids.clear();
+    for pin in [
+        empty,
+        OfficialPublisherPin::anthropic_claude_windows(),
+        OfficialPublisherPin::google_antigravity_windows(),
+    ] {
+        assert!(!pin.has_macos_pin());
+        let id = pin.macos_bundle_ids.first().map(String::as_str);
+        assert!(matches!(
+            evaluate_macos_codesign_gate(true, "", id, team, true, "", &pin),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+    }
 }
 
 #[cfg(windows)]

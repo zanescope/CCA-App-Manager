@@ -271,6 +271,7 @@ impl OperationCoordinator {
         )
         .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
         session.enter_finishing()?;
+        self.remember_compatibility(target, crate::compatibility::Change::Reset);
         Ok(res)
     }
     /// A baseline refusal precedes creating a WAL for this attempt. Later failures belong

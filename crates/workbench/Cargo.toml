@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Runtime-independent application orchestration, safety guards, installation scanning, and durable audit storage."
 
+[features]
+traditional = ["i18n-pack/traditional"]
+
 [dependencies]
 connections = { path = "../engines/connections" }
 fs-guard.workspace = true
@@ -17,28 +20,34 @@ asar-core = { path = "../foundation/asar-core" }
 electron-state = { path = "../engines/electron-state" }
 i18n-pack = { path = "../foundation/i18n-pack" }
 installer = { path = "../engines/installer" }
+plist = "1"
 tx-engine = { path = "../foundation/tx-engine" }
 verifier = { path = "../engines/verifier" }
 chrono.workspace = true
 directories.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
+tokio.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
-
-[dev-dependencies]
-tokio.workspace = true
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_Security_Cryptography", "Win32_Foundation"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSError"] }

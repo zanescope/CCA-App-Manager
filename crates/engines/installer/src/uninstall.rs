@@ -85,6 +85,15 @@ impl Default for UninstallSelection {
 }
 
 impl UninstallSelection {
+    fn includes(&self, tier: UninstallTier) -> bool {
+        match tier {
+            UninstallTier::L1AppBody => true,
+            UninstallTier::L2ToolState => self.include_l2_tool_state,
+            UninstallTier::L3CachesAndTemps => self.include_l3_caches,
+            UninstallTier::L4UserDataAndChats => self.include_l4_user_data,
+        }
+    }
+
     pub fn same_tiers(&self, other: &Self) -> bool {
         self.include_l2_tool_state == other.include_l2_tool_state
             && self.include_l3_caches == other.include_l3_caches
@@ -175,6 +184,92 @@ impl UninstallTxJournal {
     fn is_fully_completed(&self) -> bool {
         self.files_deleted && self.path_cleaned && self.audit_committed && self.post_hook_completed
     }
+
+    // The journal contains redundant execution fields, including a raw list
+    // of recursive removals. Never treat those fields as independent authority.
+    fn validate_replay(&self, shared: &SharedStateRoot, root: &Path) -> Result<()> {
+        let plan = &self.original_plan;
+        let invalid = || {
+            InstallerError::ManualReviewRequired(
+                "卸载恢复记录与原预览或当前安装登记不一致，已中止操作并保留恢复记录。".into(),
+            )
+        };
+        validate_id(&self.tx_id)?;
+        if self.schema_version != 1
+            || self.install_id != plan.install_id
+            || self.app_id != plan.app_id
+            || self.version != plan.version
+            || self.artifact_sha256 != plan.artifact_sha256
+            || self.install_root != plan.install_root
+            || normalize_path_key(root) != normalize_path_key(&plan.install_root)
+            || self.plan_digest != plan.plan_digest
+            || self.plan_digest != compute_plan_digest(plan)?
+            || !self.selection.same_tiers(&plan.effective_selection)
+            || plan
+                .items
+                .iter()
+                .any(|i| i.will_remove != self.selection.includes(i.tier))
+            || self.items_to_delete != removal_paths(plan)
+            || self.preserved_user_data != plan.preserved_user_data
+            || (self.path_cleaned && !self.files_deleted)
+            || (self.audit_committed && !self.path_cleaned)
+            || (self.post_hook_completed && !self.audit_committed)
+        {
+            return Err(invalid());
+        }
+        // After a crash during final marker cleanup there may no longer be a record.
+        let Some(record) = get_managed_install(shared, &self.install_id)? else {
+            return if self.is_fully_completed() {
+                Ok(())
+            } else {
+                Err(invalid())
+            };
+        };
+        let primary = match record.install_method {
+            InstallerKind::CliBinary => record.binary_path.as_ref().ok_or_else(invalid)?,
+            _ => &record.install_root,
+        };
+        let registered_l1 = std::iter::once(primary).chain(&record.owned_shortcuts);
+        let planned_l1 = plan
+            .items
+            .iter()
+            .filter(|i| i.tier == UninstallTier::L1AppBody)
+            .map(|i| &i.path);
+        let (_, state) = shared.install_dir_for(root)?;
+        let allowed_l2 = [shared.backups_dir_for(&state), shared.tx_dir_for(&state)];
+        if record.install_root != plan.install_root
+            || record.app_id != plan.app_id
+            || record.install_method != plan.install_method
+            || record.version != plan.version
+            || record.updated_at != plan.install_updated_at
+            || record.artifact_sha256 != plan.artifact_sha256
+            || record.owned_path_entries != self.owned_path_entries
+            || !registered_l1.eq(planned_l1)
+            || plan
+                .items
+                .iter()
+                .any(|i| i.tier == UninstallTier::L2ToolState && !allowed_l2.contains(&i.path))
+        {
+            return Err(invalid());
+        }
+        if !self.files_deleted {
+            assert_no_preserved_user_data_overlap(&plan.items, &plan.preserved_user_data)?;
+        }
+        Ok(())
+    }
+}
+
+fn removal_paths(plan: &UninstallPlan) -> Vec<PathBuf> {
+    plan.items
+        .iter()
+        .filter(|i| i.will_remove && plan.effective_selection.includes(i.tier))
+        .filter(|i| {
+            !(i.tier == UninstallTier::L1AppBody
+                && plan.install_method == InstallerKind::NativeInstaller
+                && i.path == plan.install_root)
+        })
+        .map(|i| i.path.clone())
+        .collect()
 }
 
 fn uninstall_tx_marker(lock: &TargetLockGuard) -> PathBuf {
@@ -217,6 +312,7 @@ pub fn inspect_pending_uninstall_plan(
     if jrn.is_fully_completed() {
         return Ok(None);
     }
+    jrn.validate_replay(shared, install_root)?;
     let mut plan = jrn.original_plan;
     plan.files_already_deleted = jrn.files_deleted;
     Ok(Some((plan, jrn.selection)))
@@ -256,8 +352,67 @@ fn measure_path_bytes_no_follow(path: &Path) -> u64 {
 
 fn verify_removal_target(path: &Path) -> Result<()> {
     // Keep the transaction path error for invalid roots and the installer error for linked members.
-    tx_engine::checked_path(path)?;
+    if tx_engine::checked_path(path)?.parent().is_none() {
+        return Err(InstallerError::UnsafePath(path.display().to_string()));
+    }
+    // checked_path only inspects the nearest existing ancestor. An existing
+    // cache directory can still be reached through an NTFS junction above it.
+    #[cfg(windows)]
+    if let Some(volume) = path.ancestors().last() {
+        crate::paths::reject_symlink_chain_within(volume, path)?;
+    }
     tx_engine::ensure_tree_has_no_links(path).map_err(tree_error)
+}
+
+fn is_file_target(plan: &UninstallPlan, path: &Path) -> bool {
+    (plan.install_method == InstallerKind::CliBinary || path != plan.install_root)
+        && plan
+            .items
+            .iter()
+            .any(|i| i.tier == UninstallTier::L1AppBody && i.path == path)
+}
+
+fn verify_app_body(plan: &UninstallPlan) -> Result<()> {
+    if plan.install_method == InstallerKind::PortableZip && plan.install_root.try_exists()? {
+        if !plan.install_root.is_dir() || plan.install_root.parent().is_none() {
+            return Err(InstallerError::UnsafePath(
+                plan.install_root.display().to_string(),
+            ));
+        }
+        crate::portable_publish::ensure_no_unowned_files(&plan.install_root, &plan.app_id)?;
+    }
+    for item in plan
+        .items
+        .iter()
+        .filter(|i| i.tier == UninstallTier::L1AppBody)
+    {
+        if is_file_target(plan, &item.path) && item.path.try_exists()? && !item.path.is_file() {
+            return Err(InstallerError::PreconditionFailed(format!(
+                "受管文件 {} 已被目录或其他类型的对象替换，已中止卸载。",
+                item.path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_cli_binary(plan: &UninstallPlan) -> Result<()> {
+    if plan.install_method == InstallerKind::CliBinary {
+        let bin = &plan
+            .items
+            .first()
+            .ok_or_else(|| {
+                InstallerError::PreconditionFailed("安装记录缺少受管命令行程序路径。".into())
+            })?
+            .path;
+        if bin.try_exists()? && !file_sha256_hex(bin)?.eq_ignore_ascii_case(&plan.artifact_sha256) {
+            return Err(InstallerError::PreconditionFailed(format!(
+                "检测到受管 CLI 文件 {} 已被用户或外部程序替换，已保留该文件并中止卸载。",
+                bin.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn tree_error(err: tx_engine::TxError) -> InstallerError {
@@ -359,6 +514,9 @@ pub fn build_uninstall_plan(
             confirm_l4_data_loss: false,
         };
         pending_plan.l4_confirmation_required = pending_sel.include_l4_user_data;
+        if !pending_plan.files_already_deleted {
+            verify_app_body(&pending_plan)?;
+        }
         return Ok(pending_plan);
     }
 
@@ -376,15 +534,16 @@ pub fn build_uninstall_plan(
             });
         }
         InstallerKind::CliBinary => {
-            if let Some(ref bin) = record.binary_path {
-                items.push(UninstallPlanItem {
-                    tier: UninstallTier::L1AppBody,
-                    path: bin.clone(),
-                    description: "受管命令行可执行文件".into(),
-                    bytes: measure_path_bytes_no_follow(bin),
-                    will_remove: true,
-                });
-            }
+            let bin = record.binary_path.as_ref().ok_or_else(|| {
+                InstallerError::PreconditionFailed("安装记录缺少受管命令行程序路径。".into())
+            })?;
+            items.push(UninstallPlanItem {
+                tier: UninstallTier::L1AppBody,
+                path: bin.clone(),
+                description: "受管命令行可执行文件".into(),
+                bytes: measure_path_bytes_no_follow(bin),
+                will_remove: true,
+            });
         }
         InstallerKind::NativeInstaller => {
             items.push(UninstallPlanItem {
@@ -513,7 +672,7 @@ pub fn build_uninstall_plan(
         path_entries_to_remove,
         path_entries_kept_shared,
         total_remove_bytes,
-        l4_confirmation_required: selection.include_l4_user_data && !selection.confirm_l4_data_loss,
+        l4_confirmation_required: selection.include_l4_user_data,
         resuming_interrupted_tx: false,
         files_already_deleted: false,
         effective_selection: UninstallSelection {
@@ -524,6 +683,7 @@ pub fn build_uninstall_plan(
         },
         plan_digest: String::new(),
     };
+    verify_app_body(&plan)?;
     plan.plan_digest = compute_plan_digest(&plan)?;
     Ok(plan)
 }
@@ -554,7 +714,11 @@ fn finalize_uninstall_tx(
             if !path.try_exists()? {
                 continue;
             }
-            tx_engine::remove_tree_no_links(path).map_err(tree_error)?;
+            if is_file_target(&jrn.original_plan, path) {
+                retry_transient_fs(|| fs::remove_file(path))?;
+            } else {
+                tx_engine::remove_tree_no_links(path).map_err(tree_error)?;
+            }
             if !jrn.removed_paths.contains(path) {
                 jrn.removed_paths.push(path.clone());
             }
@@ -679,6 +843,25 @@ fn acquire_l4_deletion_locks(
     Ok(guards)
 }
 
+fn ensure_no_pending_mutation(lock: &TargetLockGuard) -> Result<()> {
+    let state = lock.install_state_dir();
+    let pending = discover_pending_journals_readonly(state)?;
+    if let Some(jrn) = pending.iter().find(|j| j.is_blocking()) {
+        return Err(InstallerError::ManualReviewRequired(format!(
+            "目标目录存在尚未完成恢复或收尾的事务 {}（{:?}），请先完成恢复/收尾后再卸载。",
+            jrn.tx_id, jrn.state
+        )));
+    }
+    if state.join("dir-publish.json").try_exists()?
+        || state.join("portable-staging.json").try_exists()?
+    {
+        return Err(InstallerError::PreconditionFailed(
+            "目标目录存在尚未恢复的更新中断记录，请先完成恢复后再卸载。".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_uninstall_plan(
     shared: &SharedStateRoot,
@@ -764,6 +947,12 @@ pub fn execute_uninstall_plan_with_hooks(
     // P1-B & P1-C: If a previous uninstall attempt crashed, verify exact plan/tier match before replaying!
     if marker.try_exists()? {
         let existing: UninstallTxJournal = serde_json::from_slice(&fs::read(&marker)?)?;
+        if existing.install_id != plan.install_id {
+            return Err(InstallerError::ManualReviewRequired(
+                "目标目录存在其他应用的未完成卸载事务，已拒绝继续。".into(),
+            ));
+        }
+        existing.validate_replay(shared, lock.install_root())?;
         if existing.is_fully_completed() {
             let _ = remove_managed_install(shared, &existing.install_id)?;
             let _ = retry_transient_fs(|| fs::remove_file(&marker));
@@ -773,11 +962,6 @@ pub fn execute_uninstall_plan_with_hooks(
                 preserved_user_data: existing.preserved_user_data,
                 removed_path_entries: existing.removed_path_entries,
             });
-        }
-        if existing.install_id != plan.install_id {
-            return Err(InstallerError::ManualReviewRequired(
-                "目标目录存在其他应用的未完成卸载事务，已拒绝继续。".into(),
-            ));
         }
         let supplied_digest = compute_plan_digest(plan)?;
         if existing.plan_digest != plan.plan_digest
@@ -790,6 +974,7 @@ pub fn execute_uninstall_plan_with_hooks(
             ));
         }
         let _l4_locks = if !existing.files_deleted {
+            ensure_no_pending_mutation(&lock)?;
             let locks = acquire_l4_deletion_locks(
                 shared,
                 &lock,
@@ -800,6 +985,8 @@ pub fn execute_uninstall_plan_with_hooks(
             if let Some(guard) = pre_delete_guard {
                 guard()?;
             }
+            verify_app_body(&existing.original_plan)?;
+            verify_cli_binary(&existing.original_plan)?;
             locks
         } else {
             Vec::new()
@@ -829,23 +1016,7 @@ pub fn execute_uninstall_plan_with_hooks(
         ));
     }
 
-    // P1-4: Block on ANY unresolved OR unfinalized terminal WAL journal and pending `dir-publish.json`!
-    let pending = discover_pending_journals_readonly(lock.install_state_dir())?;
-    if let Some(jrn) = pending.iter().find(|j| j.is_blocking()) {
-        return Err(InstallerError::ManualReviewRequired(format!(
-            "目标目录存在尚未完成恢复或收尾的事务 {}（{:?}），请先完成恢复/收尾后再卸载。",
-            jrn.tx_id, jrn.state
-        )));
-    }
-    if lock
-        .install_state_dir()
-        .join("dir-publish.json")
-        .try_exists()?
-    {
-        return Err(InstallerError::PreconditionFailed(
-            "目标目录存在尚未恢复的更新中断记录，请先完成恢复后再卸载。".into(),
-        ));
-    }
+    ensure_no_pending_mutation(&lock)?;
 
     // P1-E: Recompute live plan strictly inside the lock (binding version + artifact_sha256 + updated_at)!
     let cache_paths: Vec<PathBuf> = plan
@@ -864,7 +1035,10 @@ pub fn execute_uninstall_plan_with_hooks(
     let fresh_plan =
         build_uninstall_plan(shared, &record, selection, &cache_paths, &user_data_paths)?;
     let supplied_digest = compute_plan_digest(plan)?;
-    if plan.plan_digest != supplied_digest || fresh_plan.plan_digest != plan.plan_digest {
+    if !selection.same_tiers(&plan.effective_selection)
+        || plan.plan_digest != supplied_digest
+        || fresh_plan.plan_digest != plan.plan_digest
+    {
         return Err(InstallerError::PreconditionFailed(
             "目标安装内容、版本或所选卸载层级自生成预览以来已发生变化，请重新生成预览清单后再确认卸载。"
                 .into(),
@@ -879,42 +1053,13 @@ pub fn execute_uninstall_plan_with_hooks(
     let _l4_locks = acquire_l4_deletion_locks(shared, &lock, &fresh_plan.items, tx_id, flavor_id)?;
     if let Some(guard) = pre_delete_guard {
         guard()?;
+        verify_app_body(&fresh_plan)?;
     }
 
-    // P1-7: For CLI binary uninstalls, verify the file on disk still matches our installed SHA-256!
-    if record.install_method == InstallerKind::CliBinary {
-        if let Some(ref bin) = record.binary_path {
-            if bin.try_exists()? {
-                let actual_sha = file_sha256_hex(bin)?;
-                if !actual_sha.eq_ignore_ascii_case(&record.artifact_sha256) {
-                    return Err(InstallerError::PreconditionFailed(format!(
-                        "检测到受管 CLI 文件 {} 已被用户或外部程序替换，已保留该文件并中止卸载。",
-                        bin.display()
-                    )));
-                }
-            }
-        }
-    }
+    verify_cli_binary(&fresh_plan)?;
 
     // Pre-validate EVERY path slated for deletion for symlinks / reparse-point escapes BEFORE deleting anything!
-    let tier_allowed = |tier: UninstallTier| match tier {
-        UninstallTier::L1AppBody => true,
-        UninstallTier::L2ToolState => selection.include_l2_tool_state,
-        UninstallTier::L3CachesAndTemps => selection.include_l3_caches,
-        UninstallTier::L4UserDataAndChats => selection.include_l4_user_data,
-    };
-    let items_to_delete: Vec<PathBuf> = fresh_plan
-        .items
-        .iter()
-        .filter(|i| {
-            i.will_remove
-                && tier_allowed(i.tier)
-                && !(i.tier == UninstallTier::L1AppBody
-                    && record.install_method == InstallerKind::NativeInstaller
-                    && normalize_path_key(&i.path) == normalize_path_key(&record.install_root))
-        })
-        .map(|i| i.path.clone())
-        .collect();
+    let items_to_delete = removal_paths(&fresh_plan);
 
     for path in &items_to_delete {
         verify_removal_target(path)?;

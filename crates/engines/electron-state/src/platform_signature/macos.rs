@@ -41,6 +41,11 @@ pub fn evaluate_macos_codesign_gate(
         }
     }
 
+    if !pin.has_macos_pin() {
+        return CodeSignatureStatus::VerificationFailed {
+            reason: "尚未核验此应用的 macOS 发布者 Team ID 或包标识，无法确认官方来源。".into(),
+        };
+    }
     if let Some(ref expected_team) = pin.macos_team_id {
         match team_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(actual) if actual == expected_team => {}
@@ -183,6 +188,7 @@ pub(super) fn verify_macos_bundle(
     let dv_out = run_command_captured(&mut dv_cmd, &cfg).ok();
     let team_id = dv_out
         .as_ref()
+        .filter(|o| o.success && !o.stderr_truncated)
         .and_then(|o| parse_macos_team_identifier(&o.stderr_text()));
 
     try_raise_nofile_soft_limit(32_768);

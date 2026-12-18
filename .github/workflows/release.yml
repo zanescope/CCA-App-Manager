@@ -130,6 +130,14 @@ jobs:
             umask 077
           fi
           npm run tauri:build -- --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" --ci -- --locked
+      - name: Inspect the community app in the read-only macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch=x86_64
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then arch=arm64; fi
+          node scripts/check-macos-bundle.mjs --arch "$arch" "target/${{ matrix.target }}/release/bundle/dmg"/*.dmg
       - name: Verify Linux package permissions & desktop entries
         if: runner.os == 'Linux'
         shell: bash

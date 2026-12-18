@@ -50,6 +50,7 @@ impl InstallMutation {
 }
 
 pub(super) struct GuardedMutationSession<'a, T = InstallTargetFiles> {
+    // Fields drop in declaration order. Release the OS locks before waking the next writer.
     pub(super) locks: GuardedTargetLocks,
     pub(super) phase: OperationPhaseGuard<'a>,
     pub(super) target: T,
@@ -86,6 +87,25 @@ impl Drop for SharedWriteClaim<'_> {
 }
 
 impl OperationCoordinator {
+    /// Use the same identities as TargetLock, including a shared CODEX_HOME
+    /// even when two Codex installations have different installation roots.
+    pub(super) fn enter_install_operation(
+        &self,
+        app: &str,
+        root: &Path,
+        label: &str,
+        tx_id: &str,
+    ) -> Result<OperationPhaseGuard<'_>, WorkbenchError> {
+        let mut targets = vec![tx_engine::canonical_install_root_id(root)?.1];
+        if app == "codex" {
+            if let Some(home) = self.codex_config_path.as_deref().and_then(Path::parent) {
+                targets.push(tx_engine::canonical_install_root_id(home)?.1);
+            }
+        }
+        self.operation_tracker
+            .enter_for_targets(label, tx_id, targets)
+    }
+
     pub(super) fn claim_for_writes<'a, T>(
         &'a self,
         session: &'a GuardedMutationSession<'_, T>,
@@ -120,10 +140,13 @@ impl OperationCoordinator {
             ));
         }
         let adapter = ClientAdapter::for_install(app)?;
-        let phase = self
-            .operation_tracker
-            .enter(label, tx_id, OperationPhase::Preparing);
-        phase.checkpoint()?;
+        let phase = self.enter_install_operation(app, root, label, tx_id)?;
+        // The preceding task may have unregistered the installation while we waited.
+        if phase.was_queued && self.path_guard.writable_app(root)? != app {
+            return Err(WorkbenchError::precondition(
+                "应用与已扫描的安装目录不匹配。",
+            ));
+        }
         let locks = self.acquire_install_and_shared_locks(app, root, tx_id, action)?;
         Ok(GuardedMutationSession {
             locks,
@@ -171,8 +194,13 @@ impl OperationCoordinator {
             InstallMutation::Patch | InstallMutation::AcceptBaseline => action.to_owned(),
             _ => format!("{}-{action}", target.app),
         };
-        let GuardedMutationSession { locks, phase, .. } =
+        let session =
             self.lock_mutation_root(&target.app, &target.install_root, tx_id, &label, action)?;
+        let locks = &session.locks;
+        let phase = &session.phase;
+        if phase.was_queued {
+            self.validate_target_paths(target)?;
+        }
         let lock = &locks.install;
         if matches!(operation, InstallMutation::Localize(_)) {
             tx_engine::require_new_tx_id(lock, tx_id)?;
@@ -182,7 +210,7 @@ impl OperationCoordinator {
         } else {
             "install-wal-finalize".to_owned()
         };
-        self.reconcile_before_install_write(&locks, &finalize_label, Some(probe))?;
+        self.reconcile_before_install_write(locks, &finalize_label, Some(probe))?;
         let uninstall = lock.install_state_dir().join("uninstall-tx.json");
         if uninstall.try_exists()? {
             if fs_guard::is_symlink_or_reparse(&uninstall)? {
@@ -221,7 +249,7 @@ impl OperationCoordinator {
         let target = if adapter.handles_store_publish() {
             let recovery = self.reconcile_all_pending_publishes_under_lock(lock, &target.app)?;
             let changed = recovery.recovered_any;
-            let refreshed = Self::apply_recovered_codex_target(target, recovery);
+            let refreshed = Self::apply_recovered_target(target, recovery);
             if changed {
                 // Recovery can replace a flat Codex.exe target with a nested ChatGPT.exe target.
                 // Reapply the process policy to that published generation before touching it.
@@ -233,29 +261,31 @@ impl OperationCoordinator {
                 InstallMutation::AcceptBaseline | InstallMutation::Patch
             ) {
                 self.try_backfill_legacy_store_provenance_under_lock(
-                    &phase, lock, &refreshed, verifier,
+                    phase, lock, &refreshed, verifier,
                 )?;
             }
             refreshed
         } else {
             target.clone()
         };
-        if adapter.kind == TargetApp::Codex
-            && matches!(
-                operation,
-                InstallMutation::Localize(_) | InstallMutation::Patch
-            )
-            && adapter_codex::account_portal::has_account_sidebar(&target.primary_asar)
-                .is_ok_and(|installed| installed)
-        {
-            return Err(WorkbenchError::precondition(
-                "请先移除 Codex 原侧栏账户入口，再修改同一份资源和启动器。",
-            ));
+        // A signed rule can veto an installation, including the upgrade handoff.
+        // It can never authorize a target, bypass baseline checks or block removal.
+        match operation {
+            InstallMutation::Localize(_) | InstallMutation::Patch => {
+                electron_state::preflight_macos_bundle_write(&target)?;
+                crate::compatibility::enforce(self, &target, false)?;
+            }
+            InstallMutation::CodexSidebarInstall
+            | InstallMutation::ClaudePortalInstall
+            | InstallMutation::AntigravityPortalInstall => {
+                crate::compatibility::enforce(self, &target, true)?;
+            }
+            _ => {}
         }
         phase.checkpoint()?;
         Ok(GuardedMutationSession {
-            locks,
-            phase,
+            locks: session.locks,
+            phase: session.phase,
             target,
             adapter,
         })

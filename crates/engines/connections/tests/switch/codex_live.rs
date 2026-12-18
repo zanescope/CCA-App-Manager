@@ -1,6 +1,181 @@
 use super::*;
 use serde_json::Value;
 
+const THREAD: &str = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab0";
+const OTHER: &str = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab1";
+
+fn thread_fixture() -> (tempfile::TempDir, Fixture, PathBuf) {
+    let (tmp, f) = configured();
+    let file = f.rollout("sessions/one.jsonl", THREAD, "openai");
+    let db = f.db();
+    db.execute_batch("ALTER TABLE threads ADD COLUMN rollout_path TEXT;")
+        .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1, 'openai', 'one', 1, ?2)",
+        params![THREAD, file.to_str().unwrap()],
+    )
+    .unwrap();
+    let commit = prepare(&f.engine(), &f.home, Slot::Provider);
+    app_server_write(&f.home, &commit);
+    f.engine().recover_codex_live(&f.home, None).unwrap();
+    (tmp, f, file)
+}
+
+#[test]
+fn sync_thread_only_changes_the_selected_conversation_in_both_directions() {
+    let (_tmp, f, file) = thread_fixture();
+    let engine = f.engine();
+    let db = f.db();
+    let custom = f.rollout("sessions/custom.jsonl", OTHER, "third-party");
+    db.execute(
+        "INSERT INTO threads VALUES (?1, 'third-party', 'custom', 1, ?2)",
+        params![OTHER, custom.to_str().unwrap()],
+    )
+    .unwrap();
+    let before = fs::read(f.home.join("config.toml")).unwrap();
+    let sync = |slot| engine.sync_codex_thread(&f.home, THREAD, slot);
+    assert!(matches!(
+        sync(Slot::Official),
+        Err(ConnectionError::Conflict)
+    ));
+    assert!(matches!(
+        engine.sync_codex_thread(&f.home, OTHER, Slot::Provider),
+        Err(ConnectionError::Conflict)
+    ));
+    let result = sync(Slot::Provider).unwrap();
+    assert_eq!(result.slot, Slot::Provider);
+    assert_eq!(
+        (result.migrated_databases, result.migrated_rollouts),
+        (1, 1)
+    );
+    assert_file(&f.home.join("config.toml"), &before);
+    f.check_thread(THREAD, CODEX_PROVIDER_ID, "one");
+    assert_jsonl(&file, THREAD, CODEX_PROVIDER_ID);
+    assert!(matches!(
+        sync(Slot::Provider),
+        Err(ConnectionError::Conflict)
+    ));
+    f.check_thread("original", "openai", "original title");
+    assert_jsonl(
+        &f.home.join("sessions/original.jsonl"),
+        "original",
+        "openai",
+    );
+
+    let back = prepare(&engine, &f.home, Slot::Official);
+    assert!(matches!(
+        sync(Slot::Provider),
+        Err(ConnectionError::Pending)
+    ));
+    app_server_write(&f.home, &back);
+    engine.recover_codex_live(&f.home, None).unwrap();
+    assert_eq!(sync(Slot::Official).unwrap().slot, Slot::Official);
+    f.check_thread(THREAD, "openai", "one");
+    assert_jsonl(&file, THREAD, "openai");
+    f.check_thread(OTHER, "third-party", "custom");
+    assert_jsonl(&custom, OTHER, "third-party");
+    assert_file(&f.home.join("auth.json"), AUTH);
+}
+
+#[test]
+fn sync_thread_refuses_missing_or_ambiguous_identity_and_conflicting_metadata() {
+    let (_tmp, f, file) = thread_fixture();
+    let engine = f.engine();
+    let refuse = |id| {
+        assert!(matches!(
+            engine.sync_codex_thread(&f.home, id, Slot::Provider),
+            Err(ConnectionError::Conflict)
+        ));
+        f.check_thread(THREAD, "openai", "one");
+        assert_jsonl(&file, THREAD, "openai");
+        f.check_thread("original", "openai", "original title");
+    };
+    for id in ["", "../original", "original", OTHER] {
+        refuse(id);
+    }
+    let branch = f.rollout("archived_sessions/branch.jsonl", THREAD, CODEX_PROVIDER_ID);
+    refuse(THREAD);
+    assert_jsonl(&branch, THREAD, CODEX_PROVIDER_ID);
+    fs::remove_file(branch).unwrap();
+    let db = f.db();
+    db.execute(
+        "UPDATE threads SET rollout_path='sessions/original.jsonl' WHERE id=?1",
+        [THREAD],
+    )
+    .unwrap();
+    refuse(THREAD);
+    db.execute(
+        "UPDATE threads SET rollout_path=?1 WHERE id=?2",
+        params![file.to_str().unwrap(), THREAD],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE threads SET model_provider='third-party' WHERE id=?1",
+        [THREAD],
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.sync_codex_thread(&f.home, THREAD, Slot::Provider),
+        Err(ConnectionError::Conflict)
+    ));
+    f.check_thread(THREAD, "third-party", "one");
+    assert_jsonl(&file, THREAD, "openai");
+    db.execute(
+        "UPDATE threads SET model_provider='openai' WHERE id=?1",
+        [THREAD],
+    )
+    .unwrap();
+    fs::create_dir_all(f.home.join("sqlite")).unwrap();
+    let duplicate = Connection::open(f.home.join("sqlite/state_5.sqlite")).unwrap();
+    duplicate
+        .execute_batch("CREATE TABLE threads(id TEXT, model_provider TEXT, rollout_path TEXT);")
+        .unwrap();
+    duplicate
+        .execute(
+            "INSERT INTO threads VALUES(?1, 'openai', ?2)",
+            params![THREAD, file.to_str().unwrap()],
+        )
+        .unwrap();
+    refuse(THREAD);
+}
+
+#[test]
+fn sync_thread_does_not_write_when_the_database_is_busy() {
+    let (_tmp, f, file) = thread_fixture();
+    let db = f.db();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(matches!(
+        f.engine()
+            .sync_codex_thread(&f.home, THREAD, Slot::Provider),
+        Err(ConnectionError::Busy)
+    ));
+    db.execute_batch("ROLLBACK").unwrap();
+    f.check_thread(THREAD, "openai", "one");
+    assert_jsonl(&file, THREAD, "openai");
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let work = root.join("connection-codex/sync-work");
+    assert!(fs::read_dir(work).unwrap().next().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_thread_refuses_a_live_writer_but_leaves_unrelated_writers_alone() {
+    let (_tmp, f, file) = thread_fixture();
+    let other = f.home.join("sessions/original.jsonl");
+    let _active = fs::OpenOptions::new().append(true).open(&other).unwrap();
+    let writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    let sync = || {
+        f.engine()
+            .sync_codex_thread(&f.home, THREAD, Slot::Provider)
+    };
+    assert!(matches!(sync(), Err(ConnectionError::Busy)));
+    f.check_thread(THREAD, "openai", "one");
+    drop(writer);
+    assert_eq!(sync().unwrap().slot, Slot::Provider);
+    assert_jsonl(&file, THREAD, CODEX_PROVIDER_ID);
+    assert_jsonl(&other, "original", "openai");
+}
+
 fn configured() -> (tempfile::TempDir, Fixture) {
     let tmp = tempfile::tempdir().unwrap();
     let fixture = Fixture::at(tmp.path());
@@ -10,7 +185,11 @@ fn configured() -> (tempfile::TempDir, Fixture) {
     (tmp, fixture)
 }
 
-fn prepare(engine: &ConnectionEngine<'_>, home: &Path, to: Slot) -> connections::CodexLiveCommit {
+pub(super) fn prepare(
+    engine: &ConnectionEngine<'_>,
+    home: &Path,
+    to: Slot,
+) -> connections::CodexLiveCommit {
     let review = engine.preview_codex_live(home, to).unwrap();
     assert!(!review.synchronize_history);
     assert!(review
@@ -220,4 +399,235 @@ fn settled_marker_can_finish_cleanup_after_the_protected_intent_is_gone() {
     );
     assert!(!engine.status(home, Client::Codex).unwrap().recovery_pending);
     assert!(engine.preview(home, Client::Codex, official()).is_ok());
+}
+
+#[test]
+fn workbench_offline_switch_migrates_bidirectionally_even_after_live_hot_switch() {
+    let (_tmp, fixture) = configured();
+    let home = &fixture.home;
+    let engine = fixture.engine();
+
+    // 1. Hot-switch Official -> Provider inside Codex (stamps CodexLiveV4, leaves history alone)
+    let commit = prepare(&engine, home, Slot::Provider);
+    app_server_write(home, &commit);
+    assert_eq!(
+        engine
+            .recover_codex_live(home, Some(&commit.transaction))
+            .unwrap(),
+        Slot::Provider
+    );
+
+    // 2. While on gateway, user creates a new gateway conversation
+    fixture
+        .db()
+        .execute(
+            "INSERT INTO threads VALUES ('gateway-live',?1,'gateway live chat',1)",
+            [CODEX_PROVIDER_ID],
+        )
+        .unwrap();
+    let live_rollout = fixture.rollout(
+        "sessions/gateway-live.jsonl",
+        "gateway-live",
+        CODEX_PROVIDER_ID,
+    );
+
+    // 3. Close Codex and switch back to Official via Workbench -> MUST migrate gateway sessions to openai
+    let back_preview = engine.preview(home, Client::Codex, official()).unwrap();
+    assert_eq!(
+        (back_preview.from, back_preview.to),
+        (Slot::Provider, Slot::Official)
+    );
+    assert!(back_preview.synchronize_history);
+    assert_eq!(
+        engine
+            .confirm(
+                home,
+                Client::Codex,
+                official(),
+                &back_preview.confirmation,
+                CLOSED
+            )
+            .unwrap(),
+        Slot::Official
+    );
+    fixture.check_thread("original", "openai", "original title");
+    fixture.check_thread("gateway-live", "openai", "gateway live chat");
+    assert_jsonl(&live_rollout, "gateway-live", "openai");
+
+    // 4. Next cycle: Workbench full switch Official -> Provider migrates all openai threads to gateway
+    let fwd_preview = engine
+        .preview(home, Client::Codex, Selection::SavedProvider)
+        .unwrap();
+    assert!(fwd_preview.synchronize_history);
+    assert_eq!(
+        engine
+            .confirm(
+                home,
+                Client::Codex,
+                Selection::SavedProvider,
+                &fwd_preview.confirmation,
+                CLOSED
+            )
+            .unwrap(),
+        Slot::Provider
+    );
+    fixture.check_thread("original", CODEX_PROVIDER_ID, "original title");
+    fixture.check_thread("gateway-live", CODEX_PROVIDER_ID, "gateway live chat");
+    assert_jsonl(&live_rollout, "gateway-live", CODEX_PROVIDER_ID);
+
+    // 5. User creates another session while on gateway, then 5h later switches back to Official
+    fixture
+        .db()
+        .execute(
+            "INSERT INTO threads VALUES ('gateway-full',?1,'gateway full chat',1)",
+            [CODEX_PROVIDER_ID],
+        )
+        .unwrap();
+    let full_rollout = fixture.rollout(
+        "sessions/gateway-full.jsonl",
+        "gateway-full",
+        CODEX_PROVIDER_ID,
+    );
+    let back2 = engine.preview(home, Client::Codex, official()).unwrap();
+    assert!(back2.synchronize_history);
+    assert_eq!(
+        engine
+            .confirm(home, Client::Codex, official(), &back2.confirmation, CLOSED)
+            .unwrap(),
+        Slot::Official
+    );
+    fixture.check_thread("original", "openai", "original title");
+    fixture.check_thread("gateway-live", "openai", "gateway live chat");
+    fixture.check_thread("gateway-full", "openai", "gateway full chat");
+    assert_jsonl(&live_rollout, "gateway-live", "openai");
+    assert_jsonl(&full_rollout, "gateway-full", "openai");
+}
+
+#[test]
+fn codex_live_return_to_official_succeeds_after_in_app_model_change() {
+    let (_tmp, fixture) = configured();
+    let home = &fixture.home;
+    let engine = fixture.engine();
+
+    let to_provider = prepare(&engine, home, Slot::Provider);
+    app_server_write(home, &to_provider);
+    assert_eq!(
+        engine
+            .recover_codex_live(home, Some(&to_provider.transaction))
+            .unwrap(),
+        Slot::Provider
+    );
+
+    // Simulate user picking a different model inside Codex Desktop (e.g. gpt-6.3-astra)
+    let config_path = home.join("config.toml");
+    let live_cfg = fs::read_to_string(&config_path).unwrap();
+    let updated_cfg = live_cfg.replace("third-party", "gpt-6.3-astra");
+    assert_ne!(live_cfg, updated_cfg);
+    fs::write(&config_path, updated_cfg).unwrap();
+
+    // Returning to Official via live switch must NOT fail with Conflict ("stale")
+    let to_official = prepare(&engine, home, Slot::Official);
+    app_server_write(home, &to_official);
+    assert_eq!(
+        engine
+            .recover_codex_live(home, Some(&to_official.transaction))
+            .unwrap(),
+        Slot::Official
+    );
+    let final_cfg = fs::read_to_string(&config_path).unwrap();
+    assert!(!final_cfg.contains("cca_managed"));
+    assert!(!final_cfg.contains("gpt-6.3-astra"));
+}
+
+#[test]
+fn codex_history_summary_and_sync_align_all_sessions_bidirectionally() {
+    let (_tmp, fixture) = configured();
+    let home = &fixture.home;
+    let engine = fixture.engine();
+
+    // Seed two official sessions + one custom-provider session (untouched)
+    fixture
+        .db()
+        .execute(
+            "INSERT INTO threads VALUES ('official-1','openai','chat 1',1)",
+            [],
+        )
+        .unwrap();
+    let r1 = fixture.rollout("sessions/official-1.jsonl", "official-1", "openai");
+    fixture
+        .db()
+        .execute(
+            "INSERT INTO threads VALUES ('custom-1','ollama','local',1)",
+            [],
+        )
+        .unwrap();
+
+    // Hot-switch Official -> Provider without migrating history yet
+    let to_provider = prepare(&engine, home, Slot::Provider);
+    app_server_write(home, &to_provider);
+    assert_eq!(
+        engine
+            .recover_codex_live(home, Some(&to_provider.transaction))
+            .unwrap(),
+        Slot::Provider
+    );
+
+    // Summary must immediately report mismatched official threads (fixture's 'original' + 'official-1')
+    let before_sync = engine.codex_history_summary(home).unwrap();
+    assert_eq!(before_sync.active_slot, Slot::Provider);
+    assert_eq!(before_sync.mismatched_threads, 2);
+    assert_eq!(before_sync.matching_threads, 0);
+
+    // On-demand sync aligns all official sessions to cca_managed (and leaves ollama untouched)
+    let synced = engine.sync_codex_history(home).unwrap();
+    assert_eq!(synced.slot, Slot::Provider);
+    assert_eq!(synced.migrated_databases, 2);
+    assert_eq!(synced.migrated_rollouts, 2);
+    fixture.check_thread("original", CODEX_PROVIDER_ID, "original title");
+    fixture.check_thread("official-1", CODEX_PROVIDER_ID, "chat 1");
+    fixture.check_thread("custom-1", "ollama", "local");
+    assert_jsonl(&r1, "official-1", CODEX_PROVIDER_ID);
+
+    let after_sync = engine.codex_history_summary(home).unwrap();
+    assert_eq!(after_sync.mismatched_threads, 0);
+    assert_eq!(after_sync.matching_threads, 2);
+
+    // Create a new session while on gateway, then hot-switch back to Official
+    fixture
+        .db()
+        .execute(
+            "INSERT INTO threads VALUES ('gateway-2',?1,'chat 2',1)",
+            [CODEX_PROVIDER_ID],
+        )
+        .unwrap();
+    let r2 = fixture.rollout("sessions/gateway-2.jsonl", "gateway-2", CODEX_PROVIDER_ID);
+    let to_official = prepare(&engine, home, Slot::Official);
+    app_server_write(home, &to_official);
+    assert_eq!(
+        engine
+            .recover_codex_live(home, Some(&to_official.transaction))
+            .unwrap(),
+        Slot::Official
+    );
+
+    // All 3 sessions are now mismatched against Official
+    let back_summary = engine.codex_history_summary(home).unwrap();
+    assert_eq!(back_summary.active_slot, Slot::Official);
+    assert_eq!(back_summary.mismatched_threads, 3);
+
+    // On-demand sync moves all 3 back to Official ("openai")
+    let synced_back = engine.sync_codex_history(home).unwrap();
+    assert_eq!(synced_back.slot, Slot::Official);
+    assert_eq!(synced_back.migrated_databases, 3);
+    assert_eq!(synced_back.migrated_rollouts, 3);
+    fixture.check_thread("original", "openai", "original title");
+    fixture.check_thread("official-1", "openai", "chat 1");
+    fixture.check_thread("gateway-2", "openai", "chat 2");
+    fixture.check_thread("custom-1", "ollama", "local");
+    assert_jsonl(&r1, "official-1", "openai");
+    assert_jsonl(&r2, "gateway-2", "openai");
+
+    let final_summary = engine.codex_history_summary(home).unwrap();
+    assert_eq!(final_summary.mismatched_threads, 0);
+    assert_eq!(final_summary.matching_threads, 3);
 }

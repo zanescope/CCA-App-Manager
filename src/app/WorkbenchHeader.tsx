@@ -215,7 +215,7 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
               aria-label={layout === "dock" ? "切换为侧栏布局" : "切换为悬浮顶栏布局"}
               title={
                 layout === "dock"
-                  ? "切换为侧栏布局（应用管理 / 接口配置 / 模型核验 / 日志与词库）"
+                  ? "切换为侧栏布局（应用管理 / 接口配置 / 模型核验 / 操作日志）"
                   : "切换为悬浮顶栏布局（三步引导主流程）"
               }
             >

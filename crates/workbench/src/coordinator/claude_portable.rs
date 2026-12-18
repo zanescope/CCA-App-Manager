@@ -13,9 +13,14 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use fs_guard::is_symlink_or_reparse;
+use installer::portable_publish::{
+    publish_prepared_generation, recover_dir_publish_with_hooks, DirPublishFault,
+    DirPublishJournal, DirPublishPhase, PublishHooks, PublishKind, StoreClonePayload,
+    VerifiedStoreCredential,
+};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
-use tx_engine::{checked_path, create_synced_directories, file_sha256_hex, retry_transient_fs};
+use tx_engine::{checked_path, file_sha256_hex, write_atomic_json};
 
 use super::*;
 
@@ -73,9 +78,38 @@ struct ClaudeLayout {
     secondary_asar: Option<PathBuf>,
 }
 
+#[derive(PartialEq, Eq)]
+struct ClaudeDigests {
+    primary: String,
+    secondary: Option<String>,
+    exe: String,
+}
+
+impl ClaudeLayout {
+    fn digests(&self) -> Result<ClaudeDigests, WorkbenchError> {
+        Ok(ClaudeDigests {
+            primary: file_sha256_hex(&self.primary_asar)?,
+            secondary: self
+                .secondary_asar
+                .as_deref()
+                .map(file_sha256_hex)
+                .transpose()?,
+            exe: file_sha256_hex(&self.exe_path)?,
+        })
+    }
+}
+
 fn resolve_claude_payload_layout(root: &Path) -> Result<ClaudeLayout, WorkbenchError> {
     let candidates = [root.join("app"), root.to_path_buf()];
     for payload in candidates {
+        for dir in [&payload, &payload.join("resources")] {
+            if dir.try_exists()? && is_symlink_or_reparse(dir)? {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "Claude 应用或资源目录为符号链接或重解析点，已拒绝克隆。",
+                ));
+            }
+        }
         let exe = payload.join("Claude.exe");
         let primary = payload.join("resources").join("app.asar");
         if exe.is_file()
@@ -109,37 +143,6 @@ fn resolve_claude_payload_layout(root: &Path) -> Result<ClaudeLayout, WorkbenchE
     )))
 }
 
-fn copy_tree_no_links(src: &Path, dst: &Path) -> Result<usize, WorkbenchError> {
-    create_synced_directories(dst)?;
-    let mut count = 0usize;
-    let mut entries: Vec<PathBuf> = fs::read_dir(src)?
-        .collect::<std::io::Result<Vec<_>>>()?
-        .into_iter()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for entry in entries {
-        if is_symlink_or_reparse(&entry)? {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                format!("拒绝复制符号链接或重解析点：{}", entry.display()),
-            ));
-        }
-        let name = entry
-            .file_name()
-            .ok_or_else(|| WorkbenchError::new(ErrorCode::UnsafePath, "无法解析源文件名"))?;
-        let target = dst.join(name);
-        let meta = fs::metadata(&entry)?;
-        if meta.is_dir() {
-            count += copy_tree_no_links(&entry, &target)?;
-        } else if meta.is_file() {
-            fs::copy(&entry, &target)?;
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
 fn normalize_claude_path_key(raw: &str) -> String {
     let normalized = raw.replace('\\', "/");
     let stripped = normalized.strip_prefix("//?/").unwrap_or(&normalized);
@@ -159,6 +162,8 @@ fn detect_claude_app_version_in_root(root: &Path) -> Option<String> {
     let root_str = root.to_string_lossy().into_owned();
     crate::scan::detect_local_app_version(Some(&primary_str), Some(&root_str))
 }
+
+use crate::download::{InstallStepStatus, PortableHandoff};
 
 impl OperationCoordinator {
     /// Clone a read-only Windows Store MSIX (or installer) Claude Desktop directory into a
@@ -193,14 +198,14 @@ impl OperationCoordinator {
         new_store_version: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
-    ) -> Result<Option<String>, WorkbenchError> {
+    ) -> Result<PortableHandoff, WorkbenchError> {
         let Some(existing_portable) = self
             .load_registered_portable_installations_checked()?
             .into_iter()
             .rev()
             .find(|e| e.app.eq_ignore_ascii_case("claude") && Path::new(&e.install_root).is_dir())
         else {
-            return Ok(None);
+            return Ok(PortableHandoff::default());
         };
         let portable_root = PathBuf::from(&existing_portable.install_root);
         let portable_ver = detect_claude_app_version_in_root(&portable_root);
@@ -212,7 +217,7 @@ impl OperationCoordinator {
             None => false,
         };
         if !needs_sync {
-            return Ok(None);
+            return Ok(PortableHandoff::default());
         }
 
         let portable_target_before = InstallTargetFiles {
@@ -223,18 +228,14 @@ impl OperationCoordinator {
             exe_path: existing_portable.exe_path.as_ref().map(PathBuf::from),
             explicit_app_version: None,
         };
-        let was_localized = portable_target_before.primary_asar.is_file()
-            && self
-                .scan_backup_status(&portable_target_before, sig_verifier)
-                .map(|st| st.is_patched)
-                .unwrap_or(false);
+        let language = self.handoff_language(&portable_target_before, sig_verifier);
 
         let _ = self
             .path_guard
             .register_read_only_root("claude", new_store_root);
         match self.sync_claude_portable_from_store_root(new_store_root, &portable_root, probe) {
             Ok(sync_report) => {
-                if was_localized {
+                if let Some((locale, _)) = language {
                     let synced_target = InstallTargetFiles {
                         app: "claude".into(),
                         install_root: PathBuf::from(&sync_report.dest_root),
@@ -247,14 +248,21 @@ impl OperationCoordinator {
                     let loc_tx_id = tx_engine::next_tx_id("claude-store-handoff-loc");
                     match self.execute_guarded_claude_localize(
                         &synced_target,
-                        &ClaudeLocalizeOptions::default(),
+                        &ClaudeLocalizeOptions {
+                            locale,
+                            override_pack_dir: None,
+                        },
                         &loc_tx_id,
                         sig_verifier,
                         probe,
                     ) {
-                        Ok(_) => Ok(Some(
-                            "同时已同步更新本机既有 Claude 便携副本并重新应用汉化增强。".into(),
-                        )),
+                        Ok(_) => Ok(PortableHandoff {
+                            sync: InstallStepStatus::Completed,
+                            localization: InstallStepStatus::Completed,
+                            note: Some(
+                                "同时已同步更新本机既有 Claude 便携副本并重新应用汉化增强。".into(),
+                            ),
+                        }),
                         Err(err) => {
                             if self
                                 .discover_pending(&synced_target.install_root)?
@@ -263,22 +271,33 @@ impl OperationCoordinator {
                             {
                                 return Err(err);
                             }
-                            Ok(Some(format!(
+                            Ok(PortableHandoff {
+                                sync: InstallStepStatus::Completed,
+                                localization: InstallStepStatus::Failed,
+                                note: Some(format!(
                                 "同时已同步更新本机既有 Claude 便携副本，但自动汉化未完成，可手动点击「一键汉化」重试（{}）。",
                                 err.message
-                            )))
+                            ))})
                         }
                     }
                 } else {
-                    Ok(Some(
-                        "同时已同步更新本机既有 Claude 便携副本，保持两边版本一致。".into(),
-                    ))
+                    Ok(PortableHandoff {
+                        sync: InstallStepStatus::Completed,
+                        note: Some(
+                            "同时已同步更新本机既有 Claude 便携副本，保持两边版本一致。".into(),
+                        ),
+                        ..Default::default()
+                    })
                 }
             }
-            Err(err) => Ok(Some(format!(
-                "微软商店原版已升级，但同步既有 Claude 便携副本未完成：{}",
-                err.message
-            ))),
+            Err(err) => Ok(PortableHandoff {
+                sync: InstallStepStatus::Failed,
+                note: Some(format!(
+                    "微软商店原版已升级，但同步既有 Claude 便携副本未完成：{}",
+                    err.message
+                )),
+                ..Default::default()
+            }),
         }
     }
 
@@ -355,14 +374,95 @@ impl OperationCoordinator {
         };
         self.path_guard.validate_writable_destination(&dest)?;
         let checked_dest = checked_path(&dest)?;
-        if checked_dest == canonical_source || checked_dest.starts_with(&canonical_source) {
+        if installer::path_contains_or_equals(&checked_dest, &canonical_source)
+            || installer::path_contains_or_equals(&canonical_source, &checked_dest)
+        {
             return Err(WorkbenchError::new(
                 ErrorCode::UnsafePath,
-                "目标便携目录不能与源目录重合或位于源目录内部。",
+                "Claude 源目录和便携目录不能重合或相互包含。",
             ));
         }
-        let mut had_previous_install = false;
-        if checked_dest.exists() {
+        let op_action = if allow_managed_upgrade {
+            "claude-portable-sync"
+        } else {
+            "claude-portable-clone"
+        };
+        let tx_id = tx_engine::next_tx_id(op_action);
+        let phase = self.enter_install_operation("claude", &checked_dest, op_action, &tx_id)?;
+        let lock = self.shared_state.try_acquire_lock(
+            &checked_dest,
+            &self.flavor_id,
+            &tx_id,
+            op_action,
+        )?;
+
+        let protected = super::connections::claude_desktop_homes()
+            .into_iter()
+            .chain(super::connections::claude_code_home())
+            .collect::<Vec<_>>();
+        let _parents = installer::portable_publish::lock_publish_parents(
+            &self.shared_state,
+            &lock,
+            protected.iter().map(PathBuf::as_path),
+        )?;
+        self.finalize_terminal_journals_under_lock(&lock, "claude-portable-wal-finalize")?;
+        installer::portable_publish::ensure_directory_publish_ready(&lock, &|| {
+            phase
+                .transition(OperationPhase::Committing)
+                .map_err(|_| installer::InstallerError::Cancelled)
+        })?;
+        // Refuse while target Claude user processes are running in source or destination.
+        // Ignore the WindowsApps LocalSystem `CoworkVMService` on read-only Store sources since
+        // reading Store files and writing into `~/.claude/portable-app` do not collide with it.
+        let proc_report_src = crate::process_guard::check_app_processes_for_installer_launch(
+            "claude",
+            Some(&canonical_source),
+            probe,
+        );
+        if let Some(blocked) = proc_report_src.into_blocking_error() {
+            return Err(blocked);
+        }
+        let proc_report_dst =
+            check_app_processes_for_target_with_probe("claude", Some(&checked_dest), None, probe);
+        if let Some(blocked) = proc_report_dst.into_blocking_error() {
+            return Err(blocked);
+        }
+
+        let marker = lock.install_state_dir().join("dir-publish.json");
+        if marker.try_exists()? {
+            phase.transition(OperationPhase::Committing)?;
+            if let Some(report) = self.recover_claude_publish(&lock)? {
+                // Completing a previous transaction does not prove that this request
+                // installed its selected release, even if the source path was reused.
+                let requested = src_layout.digests()?;
+                if Path::new(&report.source_root) == canonical_source
+                    && report.app_version == app_version
+                    && report.primary_asar_sha256 == requested.primary
+                    && report.secondary_asar_sha256 == requested.secondary
+                    && report.exe_sha256 == requested.exe
+                {
+                    return Ok(report);
+                }
+                if !allow_managed_upgrade {
+                    return Err(WorkbenchError::precondition(
+                        "已恢复上次 Claude 便携副本。本次来源不同，请选择其他目录或更新已登记的副本。",
+                    ));
+                }
+            }
+        }
+        let install_id = format!("claude-portable-{}", &lock.root_id()[..12]);
+        installer::verify_managed_install_binding(
+            &self.shared_state,
+            &install_id,
+            "claude",
+            installer::CatalogAppKind::Desktop,
+            installer::InstallerKind::PortableZip,
+            &checked_dest,
+            None,
+            None,
+        )?;
+        let had_previous_install = checked_dest.try_exists()?;
+        if had_previous_install {
             if !allow_managed_upgrade {
                 return Err(WorkbenchError::precondition(format!(
                     "目标 Claude 便携目录 {} 已存在，请先移除或选择空目录。",
@@ -389,158 +489,242 @@ impl OperationCoordinator {
                     checked_dest.display()
                 )));
             }
-            if let Some(existing_ver) = detect_claude_app_version_in_root(&checked_dest) {
-                if !matches!(
-                    crate::store_upgrade::compare_dotted_versions(&existing_ver, &app_version),
-                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-                ) {
-                    return Err(WorkbenchError::precondition(format!(
-                        "拒绝用 v{app_version} 覆盖更新版本的 Claude 便携副本 v{existing_ver}。"
-                    )));
-                }
+            // Compare the Electron releases on both sides. The MSIX wrapper can have
+            // an unrelated version, including one newer than a downgraded payload.
+            let current = resolve_claude_payload_layout(&checked_dest)?;
+            let version = |layout: &ClaudeLayout| {
+                asar_core::open_header(&layout.primary_asar)
+                    .ok()?
+                    .extract_package_version()
+            };
+            let order = version(&current)
+                .zip(version(&src_layout))
+                .and_then(|(old, new)| installer::compare_dotted_versions(&old, &new));
+            if !matches!(
+                order,
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            ) {
+                return Err(WorkbenchError::precondition(
+                    "Claude 应用版本较低或无法核对，已保留当前便携副本。",
+                ));
             }
-            had_previous_install = true;
         }
 
+        // Verify source Claude.exe embedded PE ASAR integrity hash matches app.asar (and ion-dist.asar).
+        let primary_header_sha = asar_core::open_header(&src_layout.primary_asar)?.header_sha256();
+        {
+            let bytes = fs::read(&src_layout.exe_path)?;
+            for (name, hash) in [
+                ("app.asar", Some(primary_header_sha.clone())),
+                (
+                    "ion-dist.asar",
+                    src_layout
+                        .secondary_asar
+                        .as_deref()
+                        .map(asar_core::open_header)
+                        .transpose()?
+                        .map(|asar| asar.header_sha256()),
+                ),
+            ] {
+                let Some(hash) = hash else { continue };
+                if asar_core::read_embedded_asar_hash_bytes(&bytes, name)
+                    .is_ok_and(|embedded| !embedded.eq_ignore_ascii_case(&hash))
+                {
+                    return Err(WorkbenchError::new(
+                        ErrorCode::IntegrityMismatch,
+                        format!("源目录 Claude.exe 内嵌 {name} 完整性哈希与当前 {name} 不一致，已中止克隆。"),
+                    ));
+                }
+            }
+        }
+        let source_digests = src_layout.digests()?;
+
+        let staging = tx_scoped_sibling_path(&checked_dest, &tx_id, "new");
+        let old = tx_scoped_sibling_path(&checked_dest, &tx_id, "old");
+        let mut journal = DirPublishJournal {
+            schema_version: 2,
+            publish_kind: Some(PublishKind::StoreClone {
+                provenance_payload: StoreClonePayload {
+                    recorded_at: chrono::Utc::now(),
+                    source_root: canonical_source.display().to_string(),
+                    payload_root: src_layout.payload_root.display().to_string(),
+                    header_sha256: primary_header_sha,
+                    exe_sha256: source_digests.exe.clone(),
+                    unpacked_tree_digest: None,
+                    copied_file_count: 0,
+                    verified_credential: verified_blockmap.map(|(blockmap_sha256, publisher)| {
+                        VerifiedStoreCredential {
+                            blockmap_sha256,
+                            publisher,
+                        }
+                    }),
+                },
+            }),
+            tx_id: tx_id.clone(),
+            install_id,
+            app_id: "claude".into(),
+            version: app_version,
+            artifact_sha256: source_digests.primary.clone(),
+            provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                source_path: canonical_source.clone(),
+                manifest_sha256: source_digests.primary.clone(),
+            },
+            phase: DirPublishPhase::Staging,
+            dest_root: checked_dest.display().to_string(),
+            staging_dir: staging.display().to_string(),
+            old_backup_dir: old.display().to_string(),
+            had_previous_install,
+            previous_old_fingerprint: had_previous_install
+                .then(|| installer::compute_dir_tree_fingerprint(&checked_dest))
+                .transpose()?,
+            expected_new_fingerprint: None,
+            record_persisted: false,
+            audit_committed: false,
+            preserved_user_files_dir: None,
+            verified_store_credential: None,
+        };
+        phase.transition(OperationPhase::Committing)?;
+        installer::portable_publish::begin_directory_staging(&lock, &journal)?;
+        let stage = || -> Result<_, WorkbenchError> {
+            let files = super::portable::snapshot_files(&canonical_source)?;
+            super::portable::copy_verified_tree(&canonical_source, &staging, &files, None)?;
+            let count = files.len();
+            if resolve_claude_payload_layout(&staging)?.digests()? != source_digests {
+                return Err(WorkbenchError::new(
+                    ErrorCode::IntegrityMismatch,
+                    "Claude 便携副本复制前后核心文件 SHA-256 不一致，已中止发布。",
+                ));
+            }
+            installer::portable_publish::write_owned_files_manifest(&staging)?;
+            Ok((count, installer::compute_dir_tree_fingerprint(&staging)?))
+        };
+        let (copied_file_count, fingerprint) = match stage() {
+            Ok(result) => result,
+            Err(error) => {
+                // No rename has taken place. Reuse the validated Staging cleanup
+                // and leave the journal intact if cleanup itself cannot complete.
+                self.recover_claude_publish(&lock)?;
+                return Err(error);
+            }
+        };
+        if let Some(PublishKind::StoreClone { provenance_payload }) = &mut journal.publish_kind {
+            provenance_payload.copied_file_count = copied_file_count;
+        }
+        journal.expected_new_fingerprint = Some(fingerprint);
+        write_atomic_json(&marker, &journal, &tx_id)?;
+
+        let report = std::cell::OnceCell::new();
+        let finish =
+            |lk: &TargetLockGuard, jrn: &DirPublishJournal, payload: &StoreClonePayload| {
+                phase
+                    .transition(OperationPhase::Finishing)
+                    .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
+                let result = self
+                    .finalize_claude_publish(lk, jrn, payload, store_provenance_verified)
+                    .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
+                let _ = report.set(result);
+                Ok(())
+            };
+        publish_prepared_generation(
+            &self.shared_state,
+            &lock,
+            journal,
+            false,
+            &self.audit_store,
+            PublishHooks {
+                store_finalize: Some(&finish),
+                ..Default::default()
+            },
+            DirPublishFault::None,
+        )?;
+        report
+            .into_inner()
+            .ok_or_else(|| WorkbenchError::precondition("发布完成后缺少 Claude 便携副本校验报告。"))
+    }
+
+    pub(super) fn recover_claude_publish(
+        &self,
+        lock: &TargetLockGuard,
+    ) -> Result<Option<ClaudePortableCloneReport>, WorkbenchError> {
+        let marker = lock.install_state_dir().join("dir-publish.json");
+        let journal = DirPublishJournal::decode(&fs::read(&marker)?)?;
+        if journal.app_id != "claude"
+            || journal.install_id != format!("claude-portable-{}", &lock.root_id()[..12])
+            || !matches!(journal.publish_kind, Some(PublishKind::StoreClone { .. }))
+        {
+            return Err(WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                "Claude 便携发布记录与当前安装不匹配。",
+            ));
+        }
+        let report = std::cell::OnceCell::new();
+        let finish = |lk: &TargetLockGuard,
+                      jrn: &DirPublishJournal,
+                      payload: &StoreClonePayload| {
+            let result = self
+                .finalize_claude_publish(lk, jrn, payload, payload.verified_credential.is_some())
+                .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
+            let _ = report.set(result);
+            Ok(())
+        };
+        recover_dir_publish_with_hooks(
+            &self.shared_state,
+            lock,
+            &self.audit_store,
+            PublishHooks {
+                store_finalize: Some(&finish),
+                ..Default::default()
+            },
+        )?;
+        Ok(report.into_inner())
+    }
+
+    fn finalize_claude_publish(
+        &self,
+        lock: &TargetLockGuard,
+        journal: &DirPublishJournal,
+        payload: &StoreClonePayload,
+        store_provenance_verified: bool,
+    ) -> Result<ClaudePortableCloneReport, WorkbenchError> {
+        let canonical_dest = lock.install_root().canonicalize()?;
+        let final_layout = resolve_claude_payload_layout(&canonical_dest)?;
+        let ClaudeDigests {
+            primary: staged_primary_sha,
+            secondary: staged_secondary_sha,
+            exe: staged_exe_sha,
+        } = final_layout.digests()?;
+        if staged_primary_sha != journal.artifact_sha256
+            || staged_exe_sha != payload.exe_sha256
+            || payload.copied_file_count == 0
+            || asar_core::open_header(&final_layout.primary_asar)?.header_sha256()
+                != payload.header_sha256
+        {
+            return Err(WorkbenchError::new(
+                ErrorCode::IntegrityMismatch,
+                "Claude 发布文件与原校验记录不一致。",
+            ));
+        }
+        let install_id = journal.install_id.clone();
+        installer::verify_managed_install_binding(
+            &self.shared_state,
+            &install_id,
+            "claude",
+            installer::CatalogAppKind::Desktop,
+            installer::InstallerKind::PortableZip,
+            &canonical_dest,
+            None,
+            None,
+        )?;
+        let app_version = journal.version.clone();
+        let had_previous_install = journal.had_previous_install;
         let op_action = if had_previous_install {
             "claude-portable-sync"
         } else {
             "claude-portable-clone"
         };
-        let tx_id = tx_engine::next_tx_id(op_action);
-        let phase = self
-            .operation_tracker
-            .enter(op_action, &tx_id, OperationPhase::Preparing);
-        phase.checkpoint()?;
-        let lock = self.shared_state.try_acquire_lock(
-            &checked_dest,
-            &self.flavor_id,
-            &tx_id,
-            op_action,
-        )?;
-        if checked_dest.exists() && !allow_managed_upgrade {
-            return Err(WorkbenchError::precondition(format!(
-                "目标 Claude 便携目录 {} 已存在，请先移除或选择空目录。",
-                checked_dest.display()
-            )));
-        }
-
-        // Verify source Claude.exe embedded PE ASAR integrity hash matches app.asar (and ion-dist.asar).
-        let primary_header_sha = asar_core::open_header(&src_layout.primary_asar)?.header_sha256();
-        let exe_bytes = fs::read(&src_layout.exe_path).ok();
-        if let Some(ref bytes) = exe_bytes {
-            if let Ok(embedded_primary) =
-                asar_core::read_embedded_asar_hash_bytes(bytes, "app.asar")
-            {
-                if !embedded_primary.eq_ignore_ascii_case(&primary_header_sha) {
-                    return Err(WorkbenchError::new(
-                        ErrorCode::IntegrityMismatch,
-                        "源目录 Claude.exe 内嵌 app.asar 完整性哈希与当前 app.asar 不一致，已中止克隆。",
-                    ));
-                }
-            }
-            if let Some(ref sec_asar) = src_layout.secondary_asar {
-                let sec_header_sha = asar_core::open_header(sec_asar)?.header_sha256();
-                if let Ok(embedded_sec) =
-                    asar_core::read_embedded_asar_hash_bytes(bytes, "ion-dist.asar")
-                {
-                    if !embedded_sec.eq_ignore_ascii_case(&sec_header_sha) {
-                        return Err(WorkbenchError::new(
-                            ErrorCode::IntegrityMismatch,
-                            "源目录 Claude.exe 内嵌 ion-dist.asar 完整性哈希与当前 ion-dist.asar 不一致，已中止克隆。",
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Refuse while target Claude user processes are running in source or destination.
-        // Ignore the WindowsApps LocalSystem `CoworkVMService` on read-only Store sources since
-        // reading Store files and writing into `~/.claude/portable-app` do not collide with it.
-        let proc_report_src = crate::process_guard::check_app_processes_for_installer_launch(
-            "claude",
-            Some(&canonical_source),
-            probe,
-        );
-        if let Some(blocked) = proc_report_src.into_blocking_error() {
-            return Err(blocked);
-        }
-        let proc_report_dst =
-            check_app_processes_for_target_with_probe("claude", Some(&checked_dest), None, probe);
-        if let Some(blocked) = proc_report_dst.into_blocking_error() {
-            return Err(blocked);
-        }
-
-        let src_primary_sha = file_sha256_hex(&src_layout.primary_asar)?;
-        let src_secondary_sha = src_layout
-            .secondary_asar
-            .as_deref()
-            .map(file_sha256_hex)
-            .transpose()?;
-        let src_exe_sha = file_sha256_hex(&src_layout.exe_path)?;
-
-        let staging = tx_scoped_sibling_path(&checked_dest, &tx_id, "stage");
-        if staging.exists() {
-            retry_transient_fs(|| fs::remove_dir_all(&staging))?;
-        }
-        if let Some(parent) = checked_dest.parent() {
-            create_synced_directories(parent)?;
-        }
-
-        struct StagingCleanup(Option<PathBuf>);
-        impl Drop for StagingCleanup {
-            fn drop(&mut self) {
-                if let Some(dir) = self.0.take() {
-                    let _ = fs::remove_dir_all(dir);
-                }
-            }
-        }
-        let mut staging_guard = StagingCleanup(Some(staging.clone()));
-
-        let copied_file_count = copy_tree_no_links(&canonical_source, &staging)?;
-
-        // Verify staged critical files match source digests before atomic publish.
-        let staged_layout = resolve_claude_payload_layout(&staging)?;
-        let staged_primary_sha = file_sha256_hex(&staged_layout.primary_asar)?;
-        let staged_secondary_sha = staged_layout
-            .secondary_asar
-            .as_deref()
-            .map(file_sha256_hex)
-            .transpose()?;
-        let staged_exe_sha = file_sha256_hex(&staged_layout.exe_path)?;
-        if staged_primary_sha != src_primary_sha
-            || staged_secondary_sha != src_secondary_sha
-            || staged_exe_sha != src_exe_sha
-        {
-            return Err(WorkbenchError::new(
-                ErrorCode::IntegrityMismatch,
-                "Claude 便携副本复制前后核心文件 SHA-256 不一致，已中止发布并清理暂存目录。",
-            ));
-        }
-
-        phase.transition(OperationPhase::Committing)?;
-        let old_backup =
-            had_previous_install.then(|| tx_scoped_sibling_path(&checked_dest, &tx_id, "old"));
-        if let Some(ref old_dir) = old_backup {
-            if old_dir.exists() {
-                retry_transient_fs(|| fs::remove_dir_all(old_dir))?;
-            }
-            retry_transient_fs(|| fs::rename(&checked_dest, old_dir))?;
-        }
-        if let Err(rename_err) = retry_transient_fs(|| fs::rename(&staging, &checked_dest)) {
-            if let Some(ref old_dir) = old_backup {
-                if old_dir.exists() && !checked_dest.exists() {
-                    let _ = retry_transient_fs(|| fs::rename(old_dir, &checked_dest));
-                }
-            }
-            return Err(rename_err.into());
-        }
-        staging_guard.0 = None;
-        if let Some(ref old_dir) = old_backup {
-            let _ = retry_transient_fs(|| fs::remove_dir_all(old_dir));
-        }
-        let final_layout = resolve_claude_payload_layout(&checked_dest)?;
-        let canonical_dest = checked_dest.canonicalize()?;
+        let copied_file_count = payload.copied_file_count;
+        let canonical_source = PathBuf::from(&payload.source_root);
+        let tx_id = journal.tx_id.clone();
         let portable_target = InstallTargetFiles {
             app: "claude".into(),
             install_root: canonical_dest.clone(),
@@ -554,31 +738,65 @@ impl OperationCoordinator {
             explicit_app_version: Some(app_version.clone()),
         };
 
-        phase.transition(OperationPhase::Finishing)?;
-        let recorded_at = chrono::Utc::now().to_rfc3339();
-        if let Some((expected_bm_sha, publisher)) = verified_blockmap {
+        let recorded_at = payload.recorded_at.to_rfc3339();
+        if let Some(credential) = &payload.verified_credential {
             let dst_bm = canonical_dest.join("AppxBlockMap.xml");
-            if dst_bm.is_file() && !is_symlink_or_reparse(&dst_bm)? {
-                let actual_bm_sha = file_sha256_hex(&dst_bm)?;
-                if actual_bm_sha.eq_ignore_ascii_case(&expected_bm_sha) {
-                    electron_state::write_store_provenance(
-                        &lock,
-                        &electron_state::StoreProvenanceRecord {
-                            schema_version: 1,
-                            root_id: lock.root_id().to_string(),
-                            app: "claude".into(),
-                            source_root: canonical_source.display().to_string(),
-                            blockmap_sha256: expected_bm_sha,
-                            verified_publisher: publisher,
-                            recorded_at: recorded_at.clone(),
-                        },
-                    )?;
-                }
+            if is_symlink_or_reparse(&dst_bm)?
+                || file_sha256_hex(&dst_bm)? != credential.blockmap_sha256
+            {
+                return Err(WorkbenchError::new(
+                    ErrorCode::IntegrityMismatch,
+                    "Claude 商店包校验文件已变化。",
+                ));
             }
+            electron_state::write_store_provenance(
+                lock,
+                &electron_state::StoreProvenanceRecord {
+                    schema_version: 1,
+                    root_id: lock.root_id().to_string(),
+                    app: "claude".into(),
+                    source_root: payload.source_root.clone(),
+                    blockmap_sha256: credential.blockmap_sha256.clone(),
+                    verified_publisher: credential.publisher.clone(),
+                    recorded_at: recorded_at.clone(),
+                },
+            )?;
+        } else {
+            electron_state::clear_store_provenance_in_state_dir(lock.install_state_dir())?;
         }
         self.persist_registered_portable_installation_at(&portable_target, &recorded_at)?;
+        installer::upsert_managed_install(
+            &self.shared_state,
+            installer::ManagedInstallRecord {
+                install_id,
+                app_id: "claude".into(),
+                kind: installer::CatalogAppKind::Desktop,
+                scope: "user".into(),
+                install_method: installer::InstallerKind::PortableZip,
+                version: app_version.clone(),
+                artifact_sha256: staged_primary_sha.clone(),
+                install_root: canonical_dest.clone(),
+                binary_path: None,
+                system_product_id: None,
+                owned_shortcuts: Vec::new(),
+                owned_path_entries: Vec::new(),
+                provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                    source_path: canonical_source.clone(),
+                    manifest_sha256: staged_primary_sha.clone(),
+                },
+                installed_at: recorded_at.clone(),
+                updated_at: recorded_at.clone(),
+            },
+        )?;
         self.path_guard
             .register_writable_installation(portable_target.clone())?;
+        let _ = crate::claude_protocol::write_preferred_claude_track(&self.shared_state, "store");
+        let _ = self.sync_client_host_bindings_for_target(
+            "claude",
+            &canonical_dest,
+            portable_target.exe_path.as_deref(),
+            "portable",
+        );
 
         let report = ClaudePortableCloneReport {
             source_root: canonical_source.display().to_string(),
@@ -647,7 +865,6 @@ impl OperationCoordinator {
             ),
         })?;
 
-        drop(lock);
         Ok(report)
     }
 }

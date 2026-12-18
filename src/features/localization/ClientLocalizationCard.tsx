@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
-import type { AllAppsScanReport } from "../../shared/ipc";
+import type { AllAppsScanReport, ClientCompatibility } from "../../shared/ipc";
 import { CheckIcon } from "../../ui/Icons";
 import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
 import {
-  isClientLocalized,
-  needsPortableCopy,
+  isBackupPending,
+  localizationAction,
   type ClientKey,
 } from "./clientMetadata";
 import type { LocalizationController } from "./useLocalization";
@@ -13,6 +13,7 @@ import type { LocalizationController } from "./useLocalization";
 export interface ClientLocalizationCardProps {
   client: ClientKey;
   scan: AllAppsScanReport | null;
+  compatibility?: ClientCompatibility;
   actions: LocalizationController;
   stepState: "active" | "done" | "waiting";
   onOpenPackUpdater?: () => void;
@@ -21,6 +22,7 @@ export interface ClientLocalizationCardProps {
 export function ClientLocalizationCard({
   client,
   scan,
+  compatibility,
   actions,
   stepState,
   onOpenPackUpdater,
@@ -30,83 +32,15 @@ export function ClientLocalizationCard({
   useEffect(() => {
     setMenuOpen(false);
   }, [client]);
+  const { handleRestore } = actions;
   const {
-    handleLocalizeCodex,
-    handleOneClickLocalizeMsixCodex,
-    handleLocalizeClaude,
-    handleOneClickLocalizeMsixClaude,
-    handleLocalizeAntigravity,
-    handleRestore,
-  } = actions;
-
-  const isCodex = client === "codex";
-  const isClaude = client === "claude";
-
-  const detected = isCodex
-    ? Boolean(scan?.codex.detected)
-    : isClaude
-      ? Boolean(scan?.claude.detected)
-      : Boolean(scan?.antigravity.detected);
-
-  const installRoot = isCodex
-    ? (scan?.codex.installRoot ?? null)
-    : isClaude
-      ? (scan?.claude.installRoot ?? null)
-      : (scan?.antigravity.installRoot ?? null);
-
-  const asarPath = isCodex
-    ? (scan?.codex.asarPath ?? null)
-    : isClaude
-      ? (scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-      : (scan?.antigravity.asarPath ?? null);
-
-  const hasBackup = isCodex
-    ? Boolean(scan?.codex.hasBackup)
-    : isClaude
-      ? Boolean(scan?.claude.hasBackup)
-      : Boolean(scan?.antigravity.hasBackup);
-  const isLocalized = isClientLocalized(client, scan);
-
-  const backupPending = Boolean(scan?.backupCheckPending && detected);
-  const autoPortable = needsPortableCopy(client, scan);
-
-  async function runLocalize() {
-    if (isCodex) {
-      if (autoPortable) {
-        await handleOneClickLocalizeMsixCodex?.(installRoot);
-      } else {
-        await handleLocalizeCodex(asarPath, installRoot);
-      }
-      return;
-    }
-    if (isClaude) {
-      if (autoPortable) {
-        await handleOneClickLocalizeMsixClaude?.(installRoot);
-      } else {
-        await handleLocalizeClaude(asarPath, installRoot);
-      }
-      return;
-    }
-    await handleLocalizeAntigravity(asarPath, installRoot);
-  }
-
-  const canLocalize = detected && (autoPortable ? Boolean(installRoot) : Boolean(asarPath));
-  const busyKey = isCodex
-    ? autoPortable
-      ? "codex:CodexPortableClone"
-      : "codex:LocalizeCodex"
-    : isClaude
-      ? autoPortable
-        ? "claude:ClaudePortableClone"
-        : "claude:LocalizeClaude"
-      : "antigravity:LocalizeAntigravity";
-
-  const canRestore =
-    detected &&
-    hasBackup &&
-    isLocalized &&
-    Boolean(asarPath) &&
-    !(isClaude && scan?.claude.installKind === "msix-store");
+    detected, installRoot, asarPath, hasBackup, autoPortable, canLocalize, canRestore, localizationHint, busyKey, runLocalize,
+  } = localizationAction(client, scan, actions, compatibility);
+  const backupPending = isBackupPending(client, scan);
+  const locale = actions.packLocales?.[client];
+  const targetLocale = locale && locale !== "zh-CN"
+    ? <span className="step-summary">下次使用 {locale}</span>
+    : null;
 
   const packMenuItem: StepMoreMenuItem[] = onOpenPackUpdater
     ? [
@@ -124,6 +58,7 @@ export function ClientLocalizationCard({
           {
             id: "relocalize",
             label: "重新汉化",
+            description: localizationHint,
             disabled: !canLocalize,
             onSelect: runLocalize,
           },
@@ -143,6 +78,7 @@ export function ClientLocalizationCard({
             </span>
             <h3 className="step-heading">汉化增强</h3>
             <span className="step-summary">{backupPending ? "校验中…" : "已完成汉化"}</span>
+            {localizationHint ? <span className="inline-tip text-warn">{localizationHint}</span> : targetLocale}
           </div>
           <div className="step-inline-actions">
             {canRestore ? (
@@ -158,6 +94,7 @@ export function ClientLocalizationCard({
                 busyKey={busyKey}
                 className="btn step-inline-btn"
                 disabled={!canLocalize}
+                title={localizationHint}
                 onAction={runLocalize}
               >
                 重新汉化
@@ -189,17 +126,17 @@ export function ClientLocalizationCard({
             2
           </span>
           <h3 className="step-heading">汉化增强</h3>
-          {!detected ? (
+          {localizationHint ? <span className="inline-tip text-warn">{localizationHint}</span> : targetLocale ?? (!detected ? (
             <span className="step-summary">完成第 1 步后可用</span>
           ) : backupPending ? (
             <span className="step-summary">校验备份中…</span>
           ) : hasBackup ? (
             <span className="step-summary">当前为原版，已保留备份</span>
           ) : autoPortable ? (
-            <span className="step-summary">将生成便携副本，不影响原版</span>
+            <span className="step-summary">将创建便携副本，不影响原版</span>
           ) : (
             <span className="step-summary">当前为原版，支持一键还原</span>
-          )}
+          ))}
         </div>
 
         {detected && (
@@ -208,6 +145,7 @@ export function ClientLocalizationCard({
               busyKey={busyKey}
               className="btn btn-primary step-cta-btn"
               disabled={!canLocalize}
+              title={localizationHint}
               onAction={runLocalize}
             >
               一键汉化

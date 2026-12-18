@@ -6,7 +6,7 @@ const { promisify } = require('node:util');
 const execute = promisify(execFile);
 
 const pages = [
-  { field: 'accountStatusUrl', action: 'account_status', platforms: ['win32'],
+  { field: 'accountStatusUrl', action: 'account_status', platforms: ['win32', 'darwin'],
     name: 'open_codex_status_page', title: '打开 Codex 本机状态页',
     description: '按需打开此发行版的 Codex 账户状态窗口。', receipt: 'cca/statusPage' },
   { field: 'officialPreviewUrl', action: 'switch_official', platforms: ['win32', 'darwin', 'linux'],
@@ -18,14 +18,19 @@ const pages = [
 ];
 
 // The package supplies both the route and its identity. The widget cannot supply a destination.
-function fixedUri(catalog, page) {
+function fixedUri(catalog, page, platform) {
   const uri = catalog[page.field];
   if (catalog.client !== 'codex' || typeof uri !== 'string') return null;
-  const match = /^cca-portal:\/\/portal\?flavor=([A-Za-z0-9_-]+)&portal=([A-Za-z0-9_-]{1,64})&app=codex&action=([a-z_]+)$/.exec(uri);
-  if (!match || match[0] !== uri || match[3] !== page.action || match[1].toLowerCase() === 'community') return null;
+  const prefix = platform === 'darwin' ? 'cca://portal?' : 'cca-portal://portal?';
+  // macOS also handles older component catalogues via the manager.
+  const input = uri.startsWith(prefix) ? prefix : 'cca-portal://portal?';
+  if (!uri.startsWith(input)) return null;
+  const query = uri.slice(input.length);
+  const match = /^flavor=([A-Za-z0-9_-]{1,64})&portal=([A-Za-z0-9_-]{1,64})&app=codex&action=([a-z_]+)$/.exec(query);
+  if (!match || match[0] !== query || match[3] !== page.action || match[1].toLowerCase() === 'community') return null;
   const hash = createHash('sha256').update(match[1] + '\0' + match[2]).digest('hex');
   const id = 'cca-portal-' + hash.slice(0, 24);
-  return catalog.bridgeId === id && catalog.name === id + '-sidebar' ? uri : null;
+  return catalog.bridgeId === id && catalog.name === id + '-sidebar' ? prefix + query : null;
 }
 
 async function openSystemUri(uri, platform) {
@@ -58,7 +63,7 @@ function createNavigation(catalog, dispatch = openSystemUri, platform = process.
   let busy = false;
   const routes = [];
   for (const page of pages) {
-    const uri = fixedUri(catalog, page);
+    const uri = fixedUri(catalog, page, platform);
     if (!uri || !page.platforms.includes(platform)) continue;
     let lastDispatch = -Infinity;
     routes.push({

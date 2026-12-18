@@ -36,6 +36,17 @@ pub trait SystemTraceBackend: Send + Sync {
 
     fn run_native_uninstaller(&self, path: &Path, args: &[&str]) -> Result<(), WorkbenchError>;
 
+    fn trash_bundle(
+        &self,
+        _app: TargetApp,
+        _path: &Path,
+        _group: &str,
+    ) -> Result<(), WorkbenchError> {
+        Err(WorkbenchError::precondition(
+            "当前环境不能移动应用，请在 Finder 中移到废纸篓。",
+        ))
+    }
+
     fn inspect_advisories(&self, app: TargetApp) -> Vec<String>;
 }
 
@@ -180,34 +191,9 @@ pub(crate) fn msix_package_matches_app(app: TargetApp, package_full_name: &str) 
     let lower = trimmed.to_ascii_lowercase();
     match app {
         TargetApp::Claude => lower.starts_with("claude_") || lower.starts_with("anthropic.claude_"),
-        TargetApp::Codex => {
-            lower.starts_with("openai.codex_") || lower.starts_with("openai.codexprimaryruntime.")
-        }
+        // Runtime packages have a separate identity and are not the desktop app.
+        TargetApp::Codex => lower.starts_with("openai.codex_"),
         TargetApp::Antigravity => false,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_credential_services(app: TargetApp) -> &'static [(&'static str, &'static str)] {
-    match app {
-        TargetApp::Claude => &[
-            (
-                "Claude Code-credentials",
-                "macOS 钥匙串：Claude Code OAuth 凭据",
-            ),
-            (
-                "Claude Safe Storage",
-                "macOS 钥匙串：Claude Desktop 加密存储密钥",
-            ),
-        ],
-        TargetApp::Codex => &[(
-            "Codex Safe Storage",
-            "macOS 钥匙串：Codex Desktop 加密存储密钥",
-        )],
-        TargetApp::Antigravity => &[(
-            "Antigravity Safe Storage",
-            "macOS 钥匙串：Antigravity Desktop 加密存储密钥",
-        )],
     }
 }
 
@@ -226,6 +212,7 @@ mod win_native {
     const KEY_WRITE: u32 = 0x20006;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_MORE_DATA: i32 = 234;
     const ERROR_NO_MORE_ITEMS: i32 = 259;
 
     const CRED_TYPE_GENERIC: u32 = 1;
@@ -267,6 +254,16 @@ mod win_native {
             value_type: *mut u32,
             data: *mut u8,
             cb_data: *mut u32,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            hkey: Hkey,
+            index: u32,
+            name: *mut u16,
+            ch_name: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            ch_class: *mut u32,
+            last_write_time: *mut core::ffi::c_void,
         ) -> i32;
         fn RegDeleteValueW(hkey: Hkey, value_name: *const u16) -> i32;
         fn RegCloseKey(hkey: Hkey) -> i32;
@@ -382,6 +379,65 @@ mod win_native {
         names.sort();
         names.dedup();
         names
+    }
+
+    pub fn list_installed_msix_full_names() -> Option<Vec<String>> {
+        let wide = to_wide(
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        );
+        let mut handle: Hkey = 0;
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide.as_ptr(), 0, KEY_READ, &mut handle) };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let mut names = Vec::new();
+        let mut saw_any = false;
+        let mut index = 0u32;
+        let mut buf = vec![0u16; 512];
+        loop {
+            let mut len = buf.len() as u32;
+            let res = unsafe {
+                RegEnumKeyExW(
+                    handle,
+                    index,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if res == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if res == ERROR_MORE_DATA {
+                if buf.len() >= 4096 {
+                    index = index.saturating_add(1);
+                    continue;
+                }
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if res != ERROR_SUCCESS {
+                break;
+            }
+            index = index.saturating_add(1);
+            saw_any = true;
+            if len > 0 {
+                let s = OsString::from_wide(&buf[..len as usize])
+                    .to_string_lossy()
+                    .into_owned();
+                if !s.is_empty() {
+                    names.push(s);
+                }
+            }
+        }
+        unsafe {
+            RegCloseKey(handle);
+        }
+        saw_any.then_some(names)
     }
 
     pub fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), WorkbenchError> {
@@ -568,28 +624,9 @@ impl SystemTraceBackend for RealSystemTraceBackend {
                 })
                 .collect()
         }
-        #[cfg(target_os = "macos")]
-        {
-            use std::process::{Command, Stdio};
-            macos_credential_services(app)
-                .iter()
-                .filter(|(service, _)| {
-                    Command::new("/usr/bin/security")
-                        .args(["find-generic-password", "-s", service])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success())
-                })
-                .map(|(service, desc)| SystemTraceEntry {
-                    target: (*service).to_string(),
-                    label: format!("Keychain：{service}"),
-                    detail: (*desc).to_string(),
-                })
-                .collect()
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        // A service name identifies neither an account nor a persistent Keychain item.
+        // Discovery must not trigger unlock prompts or imply the vault is empty.
+        #[cfg(not(windows))]
         {
             let _ = app;
             Vec::new()
@@ -609,22 +646,7 @@ impl SystemTraceBackend for RealSystemTraceBackend {
         }
         #[cfg(target_os = "macos")]
         {
-            use std::process::{Command, Stdio};
-            let status = Command::new("/usr/bin/security")
-                .args(["delete-generic-password", "-s", target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|e| WorkbenchError::new(ErrorCode::Permission, e.to_string()))?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(WorkbenchError::new(
-                    ErrorCode::Permission,
-                    format!("清理 macOS 钥匙串条目 {target} 失败"),
-                ))
-            }
+            Err(WorkbenchError::precondition(super::macos::KEYCHAIN_NOTICE))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
@@ -635,6 +657,24 @@ impl SystemTraceBackend for RealSystemTraceBackend {
     fn list_msix_packages(&self, app: TargetApp) -> Vec<SystemTraceEntry> {
         #[cfg(windows)]
         {
+            if matches!(app, TargetApp::Antigravity) {
+                return Vec::new();
+            }
+            if let Some(all_full_names) = win_native::list_installed_msix_full_names() {
+                let mut entries: Vec<SystemTraceEntry> = all_full_names
+                    .into_iter()
+                    .filter(|full_name| msix_package_matches_app(app, full_name))
+                    .map(|full_name| SystemTraceEntry {
+                        target: full_name.clone(),
+                        label: format!("MSIX 商店包：{full_name}"),
+                        detail: "通过 Windows Remove-AppxPackage 卸载微软商店版应用包".into(),
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.target.cmp(&b.target));
+                entries.dedup_by(|a, b| a.target.eq_ignore_ascii_case(&b.target));
+                return entries;
+            }
+
             use std::os::windows::process::CommandExt;
             use std::process::{Command, Stdio};
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -666,7 +706,7 @@ impl SystemTraceBackend for RealSystemTraceBackend {
                     entries.push(SystemTraceEntry {
                         target: full_name.to_string(),
                         label: format!("MSIX 商店包：{full_name}"),
-                        detail: "通过 Windows Remove-AppxPackage 卸载官方商店版应用包".into(),
+                        detail: "通过 Windows Remove-AppxPackage 卸载微软商店版应用包".into(),
                     });
                 }
             }
@@ -718,6 +758,11 @@ impl SystemTraceBackend for RealSystemTraceBackend {
         {
             Ok(())
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn trash_bundle(&self, app: TargetApp, path: &Path, group: &str) -> Result<(), WorkbenchError> {
+        super::macos::trash(app, path, group)
     }
 
     fn run_native_uninstaller(&self, path: &Path, args: &[&str]) -> Result<(), WorkbenchError> {

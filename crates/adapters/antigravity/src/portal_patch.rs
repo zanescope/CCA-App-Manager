@@ -1,4 +1,4 @@
-//! Zero-plugin Antigravity App (`2.38.0`+) in-process fixed bottom bar, native tray menu,
+//! Zero-plugin Antigravity App (`2.38.0`+) in-process sidebar portal
 //! and in-window `language_server` gateway route-switch ASAR patch planner.
 //!
 //! Design properties:
@@ -7,15 +7,27 @@
 //! - Uses dedicated sentinel markers (`CCA_AG_PORTAL_BEGIN` / `CCA_AG_PORTAL_END`) completely
 //!   orthogonal to localization (`CCA_I18N_BEGIN` / `CCA_I18N_END`), so localization and
 //!   portal compose in either order and remove independently.
-//! - Fails closed if any structural anchor in `dist/preload.js`, `dist/languageServer.js`,
-//!   `dist/main.js`, or `dist/tray.js` is absent or ambiguous.
+//! - Requires `dist/preload.js` and unique structural anchors in `dist/languageServer.js`
+//!   and `dist/main.js`.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use asar_core::{AsarPatchSpec, ParsedAsar};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    Argument, ArrowFunctionBody, BindingPattern, Expression, ObjectPropertyKind, Statement,
+    VariableDeclarationKind,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{AntigravityError, Result};
+
+#[path = "../../shared/balance_helper.rs"]
+mod balance_helper;
+#[path = "../../shared/portal_compat.rs"]
+mod portal_compat;
+pub use portal_compat::PluginProbe;
+use portal_compat::{embedded, parsed_js, unique};
 
 pub const CCA_AG_PORTAL_BEGIN: &str = "/* CCA_AG_PORTAL_BEGIN */";
 pub const CCA_AG_PORTAL_END: &str = "/* CCA_AG_PORTAL_END */";
@@ -24,17 +36,20 @@ pub const PORTAL_MAIN_MODULE_ENTRY: &str = "dist/cca-ag-portal.cjs";
 const PRELOAD_ENTRY: &str = "dist/preload.js";
 const LANGUAGE_SERVER_ENTRY: &str = "dist/languageServer.js";
 const MAIN_ENTRY: &str = "dist/main.js";
-const TRAY_ENTRY: &str = "dist/tray.js";
-
-const LS_ENV_ANCHOR: &str = "const env = { ...process.env, ...loginShellEnv };";
-const LS_START_MONITOR_ANCHOR: &str =
-    "async function startAndMonitorLanguageServer(port, csrf, options = {}) {";
-const MAIN_BOOT_ANCHOR: &str =
-    "(0, updater_1.initAutoUpdater)(HEADLESS, settingsService);\n    hasStartedMainApplication = true;";
-const TRAY_INSERT_ANCHOR: &str = "exports.insertTrayMenuItem = insertTrayMenuItem;";
 
 const PORTAL_MAIN_JS: &str = include_str!("portal/main.cjs");
+const MAIN_STUB: &[u8] = b"'use strict';\nmodule.exports = { install() {} };\n";
+const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
 const PORTAL_PRELOAD_JS: &str = include_str!("portal/preload.js");
+
+/// Allowlisted web action opened via Electron `shell.openExternal` by action ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityPortalWebAction {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+}
 
 /// Non-secret configuration embedded into the Antigravity App portal bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +58,17 @@ pub struct AntigravityPortalConfig {
     pub brand_name: String,
     pub route_state_path: String,
     pub balance_endpoint_url: Option<String>,
+    /// Absolute manager executable path and pinned SHA-256, never sent to the renderer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_helper: Option<(String, String)>,
     pub website_url: Option<String>,
     pub allow_route_switch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge_icon_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<AntigravityPortalWebAction>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,56 +103,202 @@ fn strip_portal_sentinels(source: &str) -> Result<String> {
     Ok(out)
 }
 
-fn inject_after_unique_anchor(
-    entry: &str,
-    source: &str,
-    anchor: &str,
-    payload: &str,
-) -> Result<String> {
-    let clean = strip_portal_sentinels(source)?;
-    let matches: Vec<_> = clean.match_indices(anchor).collect();
-    if matches.len() != 1 {
-        return Err(AntigravityError::PortalAnchorMissing(format!(
-            "{entry} 未能唯一匹配锚点（命中 {} 次）",
-            matches.len()
-        )));
+fn inject(source: &mut String, pos: usize, payload: &str) {
+    source.insert_str(
+        pos,
+        &format!("\n{CCA_AG_PORTAL_BEGIN}\n{payload}\n{CCA_AG_PORTAL_END}"),
+    );
+}
+
+// Resolve the actual CommonJS binding instead of assuming the bundler's "_1"
+// suffix. Keep the two adjacent startup statements as a single unique anchor.
+fn startup(source: &str) -> Result<(usize, String)> {
+    let missing = || AntigravityError::PortalAnchorMissing(MAIN_ENTRY.into());
+    let arena = Allocator::default();
+    let script = parsed_js(&arena, source).ok_or_else(missing)?;
+    let binding = unique(script.program.body.iter().filter_map(|stmt| {
+        let Statement::VariableDeclaration(decl) = stmt else {
+            return None;
+        };
+        let [var] = decl.declarations.as_slice() else {
+            return None;
+        };
+        let BindingPattern::BindingIdentifier(id) = &var.id else {
+            return None;
+        };
+        let Expression::CallExpression(call) = var.init.as_ref()? else {
+            return None;
+        };
+        let [Argument::StringLiteral(path)] = call.arguments.as_slice() else {
+            return None;
+        };
+        (decl.kind == VariableDeclarationKind::Const
+            && !call.optional
+            && matches!(&call.callee, Expression::Identifier(id) if id.name == "require")
+            && matches!(
+                path.value.as_str(),
+                Some("./languageServer" | "./languageServer.js")
+            ))
+        .then(|| id.name.to_string())
+    }))
+    .ok_or_else(missing)?;
+    let tokens = &script.tokens;
+    let at = |i: usize| tokens[i].span().source_text(source);
+    let pos = unique(tokens.windows(11).enumerate().filter_map(|(i, _)| {
+        if at(i) != "initAutoUpdater"
+            || i < 2
+            || at(i - 1) != "."
+            || !tokens[i - 2].kind().is_identifier_name()
+        {
+            return None;
+        }
+        let wrapped =
+            i >= 5 && at(i - 5) == "(" && at(i - 4) == "0" && at(i - 3) == "," && at(i + 1) == ")";
+        let first = if wrapped { i - 5 } else { i - 2 };
+        if first > 0 && !matches!(at(first - 1), ";" | "{" | "}") {
+            return None;
+        }
+        let args = i + if wrapped { 2 } else { 1 };
+        let seq = tokens.get(args..args + 10)?;
+        seq.iter()
+            .map(|t| t.span().source_text(source))
+            .eq([
+                "(",
+                "HEADLESS",
+                ",",
+                "settingsService",
+                ")",
+                ";",
+                "hasStartedMainApplication",
+                "=",
+                "true",
+                ";",
+            ])
+            .then(|| seq[9].end() as usize)
+    }))
+    .ok_or_else(missing)?;
+    Ok((pos, binding))
+}
+
+// Match the actual declaration, including the spread order, not a substring
+// inside a nested function or an unrelated conditional.
+fn environment_declaration(statement: &Statement<'_>) -> Option<usize> {
+    let Statement::VariableDeclaration(decl) = statement else {
+        return None;
+    };
+    let [var] = decl.declarations.as_slice() else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(id) = &var.id else {
+        return None;
+    };
+    let Expression::ObjectExpression(object) = var.init.as_ref()? else {
+        return None;
+    };
+    let [ObjectPropertyKind::SpreadProperty(first), ObjectPropertyKind::SpreadProperty(second)] =
+        object.properties.as_slice()
+    else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(member) = &first.argument else {
+        return None;
+    };
+    (decl.kind == VariableDeclarationKind::Const
+        && id.name == "env"
+        && !member.optional
+        && member.property.name == "env"
+        && matches!(&member.object, Expression::Identifier(id) if id.name == "process")
+        && matches!(&second.argument, Expression::Identifier(id) if id.name == "loginShellEnv"))
+    .then_some(decl.span.end as usize)
+}
+
+// Stock builds create the child process in the executor of a returned
+// Promise. Only that executor and the start function itself are valid scopes.
+fn promise_executor<'a, 'b>(statement: &'a Statement<'b>) -> Option<&'a [Statement<'b>]> {
+    let Statement::ReturnStatement(ret) = statement else {
+        return None;
+    };
+    let Expression::NewExpression(new) = ret.argument.as_ref()? else {
+        return None;
+    };
+    if !matches!(&new.callee, Expression::Identifier(id) if id.name == "Promise") {
+        return None;
     }
-    let insert_pos = matches[0].0 + anchor.len();
-    let wrapped = format!("\n{CCA_AG_PORTAL_BEGIN}\n{payload}\n{CCA_AG_PORTAL_END}");
-    let mut out = String::with_capacity(clean.len() + wrapped.len());
-    out.push_str(&clean[..insert_pos]);
-    out.push_str(&wrapped);
-    out.push_str(&clean[insert_pos..]);
-    Ok(out)
+    let [Argument::ArrowFunctionExpression(executor)] = new.arguments.as_slice() else {
+        return None;
+    };
+    let ArrowFunctionBody::FunctionBody(body) = &executor.body else {
+        return None;
+    };
+    Some(body.statements.as_slice())
+}
+
+fn language_hooks(source: &str) -> Result<(usize, usize)> {
+    let missing = || AntigravityError::PortalAnchorMissing(LANGUAGE_SERVER_ENTRY.into());
+    let arena = Allocator::default();
+    let script = parsed_js(&arena, source).ok_or_else(missing)?;
+    let function = |name: &str| {
+        unique(script.program.body.iter().filter_map(|stmt| {
+            let Statement::FunctionDeclaration(func) = stmt else {
+                return None;
+            };
+            (func.id.as_ref()?.name.as_str() == name).then_some(func)
+        }))
+        .ok_or_else(missing)
+    };
+    let start = function("startLanguageServer")?;
+    let monitor = function("startAndMonitorLanguageServer")?;
+    let stop = function("killLanguageServer")?;
+    if !start.r#async
+        || start.generator
+        || !monitor.r#async
+        || monitor.generator
+        || stop.generator
+        || monitor.params.rest.is_some()
+        || !monitor
+            .params
+            .items
+            .iter()
+            .map(|arg| match &arg.pattern {
+                BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+                _ => "",
+            })
+            .eq(["port", "csrf", "options"])
+    {
+        return Err(missing());
+    }
+    let body = monitor.body.as_ref().ok_or_else(missing)?;
+    let capture = body
+        .directives
+        .last()
+        .map_or(body.span.start + 1, |d| d.span.end) as usize;
+    let statements = &start.body.as_ref().ok_or_else(missing)?.statements;
+    let executors = statements.iter().filter_map(promise_executor).flatten();
+    let env = unique(
+        statements
+            .iter()
+            .chain(executors)
+            .filter_map(environment_declaration),
+    )
+    .ok_or_else(missing)?;
+    Ok((env, capture))
 }
 
 fn patch_language_server(source: &str) -> Result<String> {
-    let clean = strip_portal_sentinels(source)?;
-    let env_matches: Vec<_> = clean.match_indices(LS_ENV_ANCHOR).collect();
-    let mon_matches: Vec<_> = clean.match_indices(LS_START_MONITOR_ANCHOR).collect();
-    if env_matches.len() != 1 || mon_matches.len() != 1 {
-        return Err(AntigravityError::PortalAnchorMissing(format!(
-            "{LANGUAGE_SERVER_ENTRY} 锚点校验失败（env={}, monitor={}）",
-            env_matches.len(),
-            mon_matches.len()
-        )));
-    }
-
+    let mut out = strip_portal_sentinels(source)?;
+    let (env, capture) = language_hooks(&out)?;
     let env_hook = "if (typeof globalThis.__ccaAgPortalApplyLsEnv === 'function') { globalThis.__ccaAgPortalApplyLsEnv(env); }";
-    let with_env =
-        inject_after_unique_anchor(LANGUAGE_SERVER_ENTRY, &clean, LS_ENV_ANCHOR, env_hook)?;
-
-    let mon_pos = with_env
-        .find(LS_START_MONITOR_ANCHOR)
-        .ok_or_else(|| AntigravityError::PortalAnchorMissing(LANGUAGE_SERVER_ENTRY.into()))?
-        + LS_START_MONITOR_ANCHOR.len();
-    let capture_args = format!(
-        "\n{CCA_AG_PORTAL_BEGIN}\nglobalThis.__ccaAgPortalLastLsArgs = {{ port, csrf, options }};\n{CCA_AG_PORTAL_END}"
-    );
-    let mut out = String::with_capacity(with_env.len() + capture_args.len() + 320);
-    out.push_str(&with_env[..mon_pos]);
-    out.push_str(&capture_args);
-    out.push_str(&with_env[mon_pos..]);
+    let mut hooks = [
+        (env, env_hook),
+        (
+            capture,
+            "globalThis.__ccaAgPortalLastLsArgs = { port, csrf, options };",
+        ),
+    ];
+    hooks.sort_unstable_by_key(|(pos, _)| std::cmp::Reverse(*pos));
+    for (pos, payload) in hooks {
+        inject(&mut out, pos, payload);
+    }
     out.push_str(&format!(
         "\n{CCA_AG_PORTAL_BEGIN}\nexports.ccaRestartForRoute = async function ccaRestartForRoute() {{\n  const last = globalThis.__ccaAgPortalLastLsArgs;\n  if (!last) throw new Error('language_server_not_initialized');\n  await killLanguageServer();\n  return startAndMonitorLanguageServer(last.port, last.csrf, last.options);\n}};\n{CCA_AG_PORTAL_END}"
     ));
@@ -165,12 +335,10 @@ pub(super) fn preserve_portal(entry: &str, original: &str, live: &str) -> Result
         })
         .ok_or_else(|| AntigravityError::CorruptSentinelBlock(entry.into()))?;
     if entry == MAIN_ENTRY {
-        inject_after_unique_anchor(
-            entry,
-            &original.replace("\r\n", "\n"),
-            MAIN_BOOT_ANCHOR,
-            payload.trim_matches('\n'),
-        )
+        let mut clean = strip_portal_sentinels(original)?;
+        let (pos, _) = startup(&clean)?;
+        inject(&mut clean, pos, payload.trim_matches('\n'));
+        Ok(clean)
     } else {
         Ok(format!(
             "{}\n{CCA_AG_PORTAL_BEGIN}{payload}{CCA_AG_PORTAL_END}",
@@ -180,33 +348,30 @@ pub(super) fn preserve_portal(entry: &str, original: &str, live: &str) -> Result
 }
 
 fn patch_main(source: &str, config: &AntigravityPortalConfig) -> Result<String> {
-    let clean = strip_portal_sentinels(source)?;
-    let normalized = clean.replace("\r\n", "\n");
-    let matches: Vec<_> = normalized.match_indices(MAIN_BOOT_ANCHOR).collect();
-    if matches.len() != 1 {
-        return Err(AntigravityError::PortalAnchorMissing(format!(
-            "{MAIN_ENTRY} 启动锚点未唯一匹配（命中 {} 次）",
-            matches.len()
-        )));
-    }
+    let mut clean = strip_portal_sentinels(source)?;
+    let (pos, binding) = startup(&clean)?;
     let cfg_json = serde_json::to_string(config)
         .map_err(|e| AntigravityError::InvalidGatewayConfig(e.to_string()))?
         .replace('/', r"\u002f");
     let hook = format!(
-        "require('./cca-ag-portal.cjs').install({{ tray: tray_1, languageServer: languageServer_1, config: {cfg_json} }});"
+        "require('./cca-ag-portal.cjs').install({{ languageServer: {binding}, config: {cfg_json} }});"
     );
-    inject_after_unique_anchor(MAIN_ENTRY, &normalized, MAIN_BOOT_ANCHOR, &hook)
+    inject(&mut clean, pos, &hook);
+    Ok(clean)
 }
 
 fn patch_preload(source: &str) -> Result<String> {
     let clean = strip_portal_sentinels(source)?;
+    if !portal_compat::valid_preload(&clean, true) {
+        return Err(AntigravityError::PortalAnchorMissing(PRELOAD_ENTRY.into()));
+    }
     Ok(format!(
-        "{clean}\n{CCA_AG_PORTAL_BEGIN}\n{PORTAL_PRELOAD_JS}\n{CCA_AG_PORTAL_END}"
+        "{clean}\n{CCA_AG_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{PORTAL_PRELOAD_JS}\n{CCA_AG_PORTAL_END}"
     ))
 }
 
 fn read_text_entry(parsed: &ParsedAsar, rel: &str) -> Result<String> {
-    if parsed.entry(rel).is_none() {
+    if !embedded(parsed, rel) {
         return Err(AntigravityError::PortalAnchorMissing(format!(
             "归档缺少 {rel}"
         )));
@@ -216,8 +381,8 @@ fn read_text_entry(parsed: &ParsedAsar, rel: &str) -> Result<String> {
         .map_err(|_| AntigravityError::PortalAnchorMissing(format!("{rel} 不是有效 UTF-8 文本")))
 }
 
-/// Build an idempotent pure-ASAR patch plan adding the in-process fixed bottom bar,
-/// tray switcher, and in-window `language_server` gateway reload to Antigravity App `2.38.0`+.
+/// Build an idempotent pure-ASAR patch plan adding the sidebar portal and in-window
+/// `language_server` gateway reload to Antigravity App `2.38.0`+.
 /// Preserves any existing `CCA_I18N` localization sentinel block in `dist/preload.js`.
 pub fn build_antigravity_portal_patch_plan(
     asar_bytes: &[u8],
@@ -237,11 +402,7 @@ pub fn plan_antigravity_portal_file(
     plan_antigravity_portal_with(config, sink, || Ok(asar_core::open_header(asar_path)?))
 }
 
-fn plan_antigravity_portal_with(
-    config: &AntigravityPortalConfig,
-    sink: &asar_core::ReplacementSink<'_>,
-    open: impl FnOnce() -> Result<ParsedAsar>,
-) -> Result<AntigravityPortalPatchPlan> {
+fn validate_config(config: &AntigravityPortalConfig) -> Result<()> {
     if config.brand_name.trim().is_empty()
         || config.brand_name.chars().any(char::is_control)
         || contains_portal_sentinel(&config.brand_name)
@@ -254,18 +415,69 @@ fn plan_antigravity_portal_with(
     if let Some(url) = &config.balance_endpoint_url {
         crate::gateway::validate_https_endpoint(url)?;
     }
+    if let Some((exe, digest)) = &config.balance_helper {
+        if !balance_helper::valid(exe, digest) || contains_portal_sentinel(exe) {
+            return Err(AntigravityError::InvalidGatewayConfig(
+                "余额查询需要工作台的绝对路径和小写 SHA-256 摘要。".into(),
+            ));
+        }
+    }
     if let Some(url) = &config.website_url {
         crate::gateway::validate_https_endpoint(url)?;
     }
-
-    let parsed = open()?;
-    let tray_src = read_text_entry(&parsed, TRAY_ENTRY)?;
-    if !tray_src.contains(TRAY_INSERT_ANCHOR) {
-        return Err(AntigravityError::PortalAnchorMissing(format!(
-            "{TRAY_ENTRY} 缺少 insertTrayMenuItem 导出"
-        )));
+    if let Some(icon) = &config.badge_icon_data_url {
+        let valid_prefix = icon.starts_with("data:image/svg+xml;base64,")
+            || icon.starts_with("data:image/png;base64,");
+        if !valid_prefix
+            || icon.len() > 700_000
+            || icon.chars().any(char::is_control)
+            || contains_portal_sentinel(icon)
+        {
+            return Err(AntigravityError::InvalidGatewayConfig(
+                "门户图标必须是安全的内联 SVG/PNG Data URL。".into(),
+            ));
+        }
+    }
+    if let Some(accent) = &config.theme_accent {
+        if accent.len() != 7
+            || !accent.starts_with('#')
+            || !accent[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(AntigravityError::InvalidGatewayConfig(
+                "门户主题色必须是 6 位十六进制颜色值。".into(),
+            ));
+        }
+    }
+    if config.actions.len() > 6 {
+        return Err(AntigravityError::InvalidGatewayConfig(
+            "门户快捷链接数量超出上限（最多 6 项）。".into(),
+        ));
+    }
+    for action in &config.actions {
+        if action.id.trim().is_empty()
+            || action.label.trim().is_empty()
+            || action.id.chars().any(char::is_control)
+            || action.label.chars().any(char::is_control)
+            || contains_portal_sentinel(&action.id)
+            || contains_portal_sentinel(&action.label)
+        {
+            return Err(AntigravityError::InvalidGatewayConfig(
+                "门户快捷链接包含非法标识、标签或保留哨兵标记。".into(),
+            ));
+        }
+        crate::gateway::validate_https_endpoint(&action.url)?;
     }
 
+    Ok(())
+}
+
+fn plan_antigravity_portal_with(
+    config: &AntigravityPortalConfig,
+    sink: &asar_core::ReplacementSink<'_>,
+    open: impl FnOnce() -> Result<ParsedAsar>,
+) -> Result<AntigravityPortalPatchPlan> {
+    validate_config(config)?;
+    let parsed = open()?;
     let preload_orig = read_text_entry(&parsed, PRELOAD_ENTRY)?;
     let ls_orig = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY)?;
     let main_orig = read_text_entry(&parsed, MAIN_ENTRY)?;
@@ -282,7 +494,7 @@ fn plan_antigravity_portal_with(
 
     let already_up_to_date = preload_next == preload_orig
         && ls_next == ls_orig
-        && main_next == main_orig.replace("\r\n", "\n")
+        && main_next == main_orig
         && existing_helper.as_deref() == Some(PORTAL_MAIN_JS.as_bytes());
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
@@ -312,16 +524,93 @@ fn plan_antigravity_portal_with(
     })
 }
 
+/// Validate the live startup and language-server sites, including when a
+/// previous install has left only some of the plugin's files behind.
+pub fn probe_plugin(path: &std::path::Path) -> Result<PluginProbe> {
+    probe_archive(&asar_core::open_header(path)?, None)
+}
+
+/// Compare with the same route state path and helper pin used by the installer.
+pub fn probe_plugin_for_config(
+    path: &std::path::Path,
+    expected: &AntigravityPortalConfig,
+) -> Result<PluginProbe> {
+    probe_archive(&asar_core::open_header(path)?, Some(expected))
+}
+
+fn probe_archive(
+    parsed: &ParsedAsar,
+    expected: Option<&AntigravityPortalConfig>,
+) -> Result<PluginProbe> {
+    if let Some(expected) = expected {
+        validate_config(expected)?;
+    }
+    let preload = read_text_entry(parsed, PRELOAD_ENTRY)?;
+    let ls = read_text_entry(parsed, LANGUAGE_SERVER_ENTRY)?;
+    let main = read_text_entry(parsed, MAIN_ENTRY)?;
+    let next_preload = patch_preload(&preload)?;
+    let next_ls = patch_language_server(&ls)?;
+    let damaged =
+        || AntigravityError::CorruptSentinelBlock("Antigravity 配置插件文件或标记不完整。".into());
+    let installed = main.contains(CCA_AG_PORTAL_BEGIN);
+    for (source, count) in [(&main, 1), (&ls, 3), (&preload, 1)] {
+        let expected = if installed { count } else { 0 };
+        if source.matches(CCA_AG_PORTAL_BEGIN).count() != expected
+            || source.matches(CCA_AG_PORTAL_END).count() != expected
+        {
+            return Err(damaged());
+        }
+    }
+    if !installed {
+        startup(&main)?;
+        if parsed.entry(PORTAL_MAIN_MODULE_ENTRY).is_some()
+            && parsed.read_entry_bytes(PORTAL_MAIN_MODULE_ENTRY)? != MAIN_STUB
+        {
+            return Err(damaged());
+        }
+        return Ok(PluginProbe::default());
+    }
+    let helper = read_text_entry(parsed, PORTAL_MAIN_MODULE_ENTRY)?;
+    if helper.is_empty() || helper.as_bytes() == MAIN_STUB {
+        return Err(damaged());
+    }
+    let config = main
+        .split_once(CCA_AG_PORTAL_BEGIN)
+        .and_then(|(_, s)| s.split_once(CCA_AG_PORTAL_END))
+        .and_then(|(s, _)| {
+            s.trim()
+                .strip_prefix("require('./cca-ag-portal.cjs').install({ languageServer: ")
+        })
+        .and_then(|s| s.split_once(", config: "))
+        .and_then(|(_, s)| s.strip_suffix(" });"))
+        .ok_or_else(damaged)?;
+    let config: AntigravityPortalConfig = serde_json::from_str(config).map_err(|_| damaged())?;
+    validate_config(&config).map_err(|_| damaged())?;
+    let next_main = patch_main(&main, expected.unwrap_or(&config))?;
+    Ok(PluginProbe {
+        installed,
+        outdated: main != next_main
+            || ls != next_ls
+            || preload != next_preload
+            || helper != PORTAL_MAIN_JS,
+    })
+}
+
 /// Inspect whether an Antigravity `app.asar` currently contains active CCA portal sentinels
 /// and/or CCA localization sentinels.
 pub fn inspect_antigravity_portal_state(asar_path: &std::path::Path) -> Result<(bool, bool)> {
     let parsed = asar_core::open_header(asar_path)?;
-    let preload = read_text_entry(&parsed, PRELOAD_ENTRY)?;
-    let ls = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY).unwrap_or_default();
-    let main = read_text_entry(&parsed, MAIN_ENTRY).unwrap_or_default();
+    inspect_antigravity_portal_in_archive(&parsed)
+}
+
+pub fn inspect_antigravity_portal_in_archive(
+    parsed: &asar_core::ParsedAsar,
+) -> Result<(bool, bool)> {
+    let preload = read_text_entry(parsed, PRELOAD_ENTRY)?;
     let has_portal = preload.contains(CCA_AG_PORTAL_BEGIN)
-        || ls.contains(CCA_AG_PORTAL_BEGIN)
-        || main.contains(CCA_AG_PORTAL_BEGIN);
+        || [LANGUAGE_SERVER_ENTRY, MAIN_ENTRY].iter().any(|entry| {
+            read_text_entry(parsed, entry).is_ok_and(|s| s.contains(CCA_AG_PORTAL_BEGIN))
+        });
     let has_i18n = preload.contains(crate::CCA_I18N_BEGIN);
     Ok((has_portal, has_i18n))
 }
@@ -340,14 +629,13 @@ pub fn plan_antigravity_portal_strip_file(
     let (preload_next, ls_next, main_next) =
         strip_antigravity_portal_from_sources(&preload_orig, &ls_orig, &main_orig)?;
 
-    let stub = b"'use strict';\nmodule.exports = { install() {} };\n";
     let helper_exists = parsed.entry(PORTAL_MAIN_MODULE_ENTRY).is_some();
     let helper_already_stub = helper_exists
         && parsed
             .read_entry_bytes(PORTAL_MAIN_MODULE_ENTRY)
             .ok()
             .as_deref()
-            == Some(stub.as_slice());
+            == Some(MAIN_STUB);
 
     let already_up_to_date = preload_next == preload_orig
         && ls_next == ls_orig
@@ -369,7 +657,7 @@ pub fn plan_antigravity_portal_strip_file(
         touched.push(MAIN_ENTRY.into());
     }
     if helper_exists && !helper_already_stub {
-        spec.replace_output(PORTAL_MAIN_MODULE_ENTRY, stub.to_vec(), sink)?;
+        spec.replace_output(PORTAL_MAIN_MODULE_ENTRY, MAIN_STUB.to_vec(), sink)?;
         touched.push(PORTAL_MAIN_MODULE_ENTRY.into());
     }
 
@@ -398,14 +686,23 @@ pub fn strip_antigravity_portal_from_sources(
 mod tests {
     use super::*;
     use asar_core::fixture::AsarFixtureBuilder;
+    const LS_ENV_ANCHOR: &str = "const env = { ...process.env, ...loginShellEnv };";
+    const LS_START_MONITOR_ANCHOR: &str =
+        "async function startAndMonitorLanguageServer(port, csrf, options = {}) {";
+    const MAIN_BOOT_ANCHOR: &str =
+        "(0, updater_1.initAutoUpdater)(HEADLESS, settingsService);\n    hasStartedMainApplication = true;";
 
     fn sample_config() -> AntigravityPortalConfig {
         AntigravityPortalConfig {
             brand_name: "CCA Portal".into(),
             route_state_path: "C:/Users/test/.cca/ag-route.json".into(),
             balance_endpoint_url: Some("https://api.example.com/v1/usage".into()),
+            balance_helper: None,
             website_url: Some("https://portal.example.com".into()),
             allow_route_switch: true,
+            badge_icon_data_url: None,
+            theme_accent: None,
+            actions: Vec::new(),
         }
     }
 
@@ -417,16 +714,51 @@ mod tests {
             "async function startLanguageServer() {{\n    {LS_ENV_ANCHOR}\n}}\n{LS_START_MONITOR_ANCHOR}\n    return startLanguageServer();\n}}\nasync function killLanguageServer() {{}}"
         );
         let main = format!(
-            "const tray_1 = require('./tray');\nconst languageServer_1 = require('./languageServer');\n    {MAIN_BOOT_ANCHOR}\n"
+            "const languageServer_1 = require('./languageServer');\n    {MAIN_BOOT_ANCHOR}\n"
         );
-        let tray = format!("{TRAY_INSERT_ANCHOR}\nfunction insertTrayMenuItem() {{}}\n");
         let mut builder = AsarFixtureBuilder::new();
         builder
             .add_text(PRELOAD_ENTRY, &preload)
             .add_text(LANGUAGE_SERVER_ENTRY, &ls)
-            .add_text(MAIN_ENTRY, &main)
-            .add_text(TRAY_ENTRY, &tray);
+            .add_text(MAIN_ENTRY, &main);
         builder.build_bytes().unwrap().0
+    }
+
+    #[test]
+    fn startup_and_language_server_survive_formatting_but_reject_decoys() {
+        let cfg = sample_config();
+        let boot = "(0, updater_42.initAutoUpdater)(HEADLESS,settingsService);\r\nhasStartedMainApplication=true;";
+        let main = format!("const server_2 = require('./languageServer.js');\r\n{boot}");
+        let patched = patch_main(&main, &cfg).unwrap();
+        assert!(patched.contains("languageServer: server_2, config:"));
+        assert_eq!(strip_portal_sentinels(&patched).unwrap(), main);
+        assert_eq!(patch_main(&patched, &cfg).unwrap(), patched);
+        assert!(patch_main(&format!("{main}{boot}"), &cfg).is_err());
+        assert!(patch_main(&main.replace(boot, &format!("/*{boot}*/")), &cfg).is_err());
+        assert!(patch_main(&main.replace("'./languageServer.js'", "runtime()"), &cfg).is_err());
+        let ls = "async function startLanguageServer(){const env={...process.env,/*shell*/...loginShellEnv};}
+                  async function startAndMonitorLanguageServer(port,csrf,options={}){}
+                  async function killLanguageServer(){}";
+        let patched = patch_language_server(ls).unwrap();
+        assert_eq!(strip_portal_sentinels(&patched).unwrap(), ls);
+        assert!(patch_language_server(&ls.replace("csrf", "unknown")).is_err());
+        assert!(patch_language_server(&ls.replace("...loginShellEnv", "...dynamic()")).is_err());
+        assert!(patch_language_server(&ls.replace("killLanguageServer", "other")).is_err());
+        let declaration = "const env={...process.env,/*shell*/...loginShellEnv};";
+        let promise = ls.replace(
+            declaration,
+            "return new Promise((resolve, reject) => {const env = {...process.env, ...loginShellEnv,};});",
+        );
+        let patched = patch_language_server(&promise).unwrap();
+        assert_eq!(strip_portal_sentinels(&patched).unwrap(), promise);
+        let decoy = ls.replace(
+            declaration,
+            &format!("function unrelated(){{{declaration}}}"),
+        );
+        assert!(patch_language_server(&decoy).is_err());
+        assert!(
+            patch_preload("/* contextBridge.exposeInMainWorld('electronNative', {}) */").is_err()
+        );
     }
 
     #[test]
@@ -437,6 +769,14 @@ mod tests {
             crate::CCA_I18N_END
         );
         let original = mock_antigravity_238_asar(&i18n_tail);
+        assert_eq!(
+            probe_archive(
+                &asar_core::parse_asar_bytes(original.clone()).unwrap(),
+                None
+            )
+            .unwrap(),
+            PluginProbe::default()
+        );
         let cfg = sample_config();
 
         let plan1 = build_antigravity_portal_patch_plan(&original, &cfg).unwrap();
@@ -446,6 +786,13 @@ mod tests {
             .bytes;
 
         let parsed = asar_core::parse_asar_bytes(patched_bytes.clone()).unwrap();
+        assert_eq!(
+            probe_archive(&parsed, Some(&cfg)).unwrap(),
+            PluginProbe {
+                installed: true,
+                outdated: false
+            }
+        );
         let preload_after = parsed.read_entry_utf8(PRELOAD_ENTRY).unwrap();
         assert!(preload_after.contains(crate::CCA_I18N_BEGIN));
         assert!(preload_after.contains(CCA_AG_PORTAL_BEGIN));
@@ -462,6 +809,30 @@ mod tests {
         // Re-applying is idempotent
         let plan2 = build_antigravity_portal_patch_plan(&patched_bytes, &cfg).unwrap();
         assert!(plan2.already_up_to_date);
+        let mut changed = AsarPatchSpec::for_archive(&parsed);
+        changed.replace(
+            PORTAL_MAIN_MODULE_ENTRY,
+            b"module.exports = { install() {} };".to_vec(),
+        );
+        let stale = asar_core::patch_asar_with_spec(patched_bytes.clone(), &changed).unwrap();
+        assert!(
+            probe_archive(
+                &asar_core::parse_asar_bytes(stale.bytes).unwrap(),
+                Some(&cfg)
+            )
+            .unwrap()
+            .outdated
+        );
+        changed.replace(
+            PRELOAD_ENTRY,
+            strip_portal_sentinels(&preload_after).unwrap().into_bytes(),
+        );
+        let partial = asar_core::patch_asar_with_spec(patched_bytes, &changed).unwrap();
+        assert!(probe_archive(
+            &asar_core::parse_asar_bytes(partial.bytes).unwrap(),
+            Some(&cfg)
+        )
+        .is_err());
 
         // Stripping portal leaves i18n intact
         let (stripped_preload, stripped_ls, stripped_main) =
@@ -473,13 +844,69 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_when_anchor_or_tray_export_is_missing() {
+    fn probe_matches_installed_route_path_and_manager_pin_without_writing() {
+        let mut config = sample_config();
+        config.route_state_path = r"C:\Users\test\.cca\ag-route.json".into();
+        config.balance_helper = Some(("C:/manager.exe".into(), "a".repeat(64)));
+        let original = mock_antigravity_238_asar("");
+        let plan = build_antigravity_portal_patch_plan(&original, &config).unwrap();
+        let patched = asar_core::patch_asar_with_spec(original, &plan.spec).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.asar");
+        std::fs::write(&path, &patched.bytes).unwrap();
+        let current = probe_plugin_for_config(&path, &config).unwrap();
+        assert!(current.installed && !current.outdated);
+        assert_eq!(probe_plugin(&path).unwrap(), current);
+        for (exe, digest) in [
+            ("C:/other.exe", "a".repeat(64)),
+            ("C:/manager.exe", "b".repeat(64)),
+        ] {
+            let mut wanted = config.clone();
+            wanted.balance_helper = Some((exe.into(), digest));
+            assert!(probe_plugin_for_config(&path, &wanted).unwrap().outdated);
+        }
+        config.route_state_path = "C:/other/route.json".into();
+        assert!(probe_plugin_for_config(&path, &config).unwrap().outdated);
+        assert_eq!(std::fs::read(&path).unwrap(), patched.bytes);
+    }
+
+    #[test]
+    fn pins_manager_balance_helper_in_main_only() {
+        let original = mock_antigravity_238_asar("");
+        let mut config = sample_config();
+        for (exe, digest) in [
+            ("relative.exe", "a".repeat(64)),
+            ("C:/manager.exe:stream.exe", "a".repeat(64)),
+            ("C:/../manager.exe", "a".repeat(64)),
+            ("C:/manager.exe", "a".repeat(63)),
+            ("C:/manager.exe", "F".repeat(64)),
+        ] {
+            config.balance_helper = Some((exe.into(), digest));
+            assert!(matches!(
+                build_antigravity_portal_patch_plan(&original, &config),
+                Err(AntigravityError::InvalidGatewayConfig(_))
+            ));
+        }
+        config.balance_helper = Some(("C:/manager.exe".into(), "a".repeat(64)));
+        let plan = build_antigravity_portal_patch_plan(&original, &config).unwrap();
+        let patched = asar_core::patch_asar_with_spec(original, &plan.spec).unwrap();
+        let parsed = asar_core::parse_asar_bytes(patched.bytes).unwrap();
+        let main = parsed.read_entry_utf8(MAIN_ENTRY).unwrap();
+        assert!(main.contains("balanceHelper"));
+        assert!(main.contains(&"a".repeat(64)));
+        assert!(!parsed
+            .read_entry_utf8(PRELOAD_ENTRY)
+            .unwrap()
+            .contains("manager.exe"));
+    }
+
+    #[test]
+    fn fails_closed_when_required_anchor_is_missing() {
         let mut builder = AsarFixtureBuilder::new();
         builder
             .add_text(PRELOAD_ENTRY, "console.log(1);")
             .add_text(LANGUAGE_SERVER_ENTRY, "function other() {}")
-            .add_text(MAIN_ENTRY, "hasStartedMainApplication = true;")
-            .add_text(TRAY_ENTRY, "exports.createTray = () => {};");
+            .add_text(MAIN_ENTRY, "hasStartedMainApplication = true;");
         let broken = builder.build_bytes().unwrap().0;
         let err = build_antigravity_portal_patch_plan(&broken, &sample_config()).unwrap_err();
         assert!(matches!(err, AntigravityError::PortalAnchorMissing(_)));
@@ -519,12 +946,6 @@ mod tests {
             l,
             orig_parsed.read_entry_utf8(LANGUAGE_SERVER_ENTRY).unwrap()
         );
-        assert_eq!(
-            m,
-            orig_parsed
-                .read_entry_utf8(MAIN_ENTRY)
-                .unwrap()
-                .replace("\r\n", "\n")
-        );
+        assert_eq!(m, orig_parsed.read_entry_utf8(MAIN_ENTRY).unwrap());
     }
 }

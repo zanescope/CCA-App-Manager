@@ -15,6 +15,7 @@ use workbench::{
 use zeroize::Zeroizing;
 
 use crate::flavor::BuildFlavor;
+mod cc_switch;
 pub mod connection_import;
 use connection_import::{ImportApiKey, ImportDraft, PendingConnectionImport};
 
@@ -24,6 +25,10 @@ const PREVIEW_LIFETIME: Duration = Duration::from_secs(300);
 #[derive(Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 #[ts(rename = "ConnectionRequest")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Flat input-only IPC schema, immediately converted to the boxed selection"
+)]
 pub enum ConnectionRequestWire {
     Official,
     SavedProvider,
@@ -34,6 +39,12 @@ pub enum ConnectionRequestWire {
         #[serde(rename = "apiKey")]
         #[ts(type = "string")]
         api_key: Zeroizing<String>,
+        #[serde(rename = "profileId")]
+        #[ts(optional = nullable)]
+        profile_id: Option<String>,
+        #[serde(rename = "profileName")]
+        #[ts(optional = nullable)]
+        profile_name: Option<String>,
         #[serde(rename = "sonnetModel")]
         #[ts(optional = nullable)]
         sonnet_model: Option<String>,
@@ -68,13 +79,15 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
                 base_url,
                 model,
                 api_key,
+                profile_id,
+                profile_name,
                 sonnet_model,
                 opus_model,
                 haiku_model,
                 subagent_model,
                 wire_protocol,
             } => OwnedSelection::Provider(
-                ProviderProfile {
+                Box::new(ProviderProfile {
                     base_url,
                     model,
                     sonnet_model,
@@ -82,25 +95,70 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
                     haiku_model,
                     subagent_model,
                     wire_protocol,
-                },
+                }),
                 api_key,
+                ProfileIdentity {
+                    id: profile_id,
+                    name: profile_name,
+                },
             ),
         }))
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ProfileIdentity {
+    pub id: Option<String>,
+    pub name: Option<String>,
+}
+
 enum OwnedSelection {
     Official,
     SavedProvider { from_official: bool },
-    Provider(ProviderProfile, Zeroizing<String>),
+    Provider(Box<ProviderProfile>, Zeroizing<String>, ProfileIdentity),
 }
 impl ConnectionRequest {
     pub(crate) fn selection(&self) -> ConnectionSelection<'_> {
         match &self.0 {
             OwnedSelection::Official => ConnectionSelection::Official(OfficialProfile),
             OwnedSelection::SavedProvider { .. } => ConnectionSelection::SavedProvider,
-            OwnedSelection::Provider(profile, key) => ConnectionSelection::Provider(profile, key),
+            OwnedSelection::Provider(profile, key, _) => {
+                ConnectionSelection::Provider(profile, key)
+            }
         }
+    }
+
+    pub(crate) fn profile_identity(&self) -> Option<&ProfileIdentity> {
+        match &self.0 {
+            OwnedSelection::Provider(_, _, identity) => Some(identity),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve_saved_key(
+        &mut self,
+        client: ConnectionClient,
+        coordinator: &workbench::coordinator::OperationCoordinator,
+        policy: &workbench::EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<(), WorkbenchError> {
+        if let OwnedSelection::Provider(profile, key, identity) = &mut self.0 {
+            if key.trim().is_empty() {
+                let id = identity
+                    .id
+                    .as_deref()
+                    .ok_or_else(|| WorkbenchError::precondition("请输入 API 密钥。"))?;
+                *key = coordinator.connection_profile_key(
+                    client,
+                    id,
+                    &profile.base_url,
+                    None,
+                    policy,
+                    vault,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn is_portal_restore(&self) -> bool {
@@ -168,6 +226,7 @@ pub struct ConnectionIpcState {
     pub(crate) vault: Box<dyn CredentialVault>,
     pub(crate) account: crate::portal_account::PortalAccount,
     tickets: Tickets,
+    cc_switch_preference: Option<std::path::PathBuf>,
 }
 
 fn expired() -> IpcError {
@@ -189,6 +248,7 @@ impl ConnectionIpcState {
             flavor,
             vault,
             tickets: Tickets::default(),
+            cc_switch_preference: None,
             account: crate::portal_account::PortalAccount::system(Default::default()),
         }
     }
@@ -210,13 +270,28 @@ impl ConnectionIpcState {
     }
 
     pub(crate) fn enqueue_connection_link(&self, raw: &str) -> Option<String> {
-        if !raw.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cca:")) {
+        let compatible =
+            raw.starts_with("ccswitch://v1/import?") || raw.starts_with("cca://v1/import");
+        if !compatible && !raw.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cca:")) {
             return None;
         }
         let mut queue = self.tickets.lock();
+        let draft = if compatible {
+            if !self.cc_switch_enabled() {
+                return None;
+            }
+            let selected_handler = raw.starts_with("ccswitch://v1/import?")
+                && self.cc_switch_is_default() == Some(true);
+            ImportDraft::from_cc_switch_link(raw, &self.flavor, selected_handler)?
+        } else {
+            ImportDraft::from_link(raw, &self.flavor)
+        };
+        Some(self.enqueue_draft(&mut queue, draft))
+    }
+
+    fn enqueue_draft(&self, queue: &mut Queue, draft: ImportDraft) -> String {
         queue.clear_pending();
         let expires = Instant::now() + PREVIEW_LIFETIME;
-        let draft = ImportDraft::from_link(raw, &self.flavor);
         let id = draft.public.id.clone();
         queue.pending = Some(Pending {
             draft,
@@ -224,7 +299,7 @@ impl ConnectionIpcState {
             receipt: None,
             _cancel_expiry: self.tickets.expiry_timer(expires),
         });
-        Some(id)
+        id
     }
 
     pub(crate) fn pending_import(&self) -> Option<PendingConnectionImport> {
@@ -246,6 +321,27 @@ impl ConnectionIpcState {
             return true;
         }
         false
+    }
+
+    /// Consume only the exact library-only draft the user confirmed. No caller
+    /// can substitute a client, destination, key or existing profile ID.
+    pub(crate) fn take_library_import(
+        &self,
+        id: &str,
+    ) -> Result<(ConnectionClient, ConnectionRequest), IpcError> {
+        let mut queue = self.tickets.lock();
+        if !queue.pending.as_ref().is_some_and(|p| {
+            p.draft.public.id == id
+                && p.draft.public.has_api_key == Some(true)
+                && p.receipt.is_none()
+        }) {
+            return Err(expired());
+        }
+        let draft = queue.pending.take().ok_or_else(expired)?.draft;
+        if !self.cc_switch_enabled() {
+            return Err(expired());
+        }
+        draft.into_library_request().ok_or_else(expired)
     }
 
     pub(crate) fn begin_import(
@@ -311,12 +407,12 @@ impl ConnectionIpcState {
             .ok_or_else(expired)?;
         let (request, _) = ticket.ready.as_ref().ok_or_else(expired)?;
         match &request.0 {
-            OwnedSelection::Provider(profile, key) => {
+            OwnedSelection::Provider(profile, key, _) => {
                 let protocol = match client {
                     ConnectionClient::ClaudeCode | ConnectionClient::ClaudeDesktop => "anthropic",
                     ConnectionClient::Codex => "openai",
                     ConnectionClient::Antigravity => {
-                        if profile.wire_protocol.as_deref() == Some("genai") {
+                        if profile.wire_protocol.as_deref().map(str::trim) == Some("genai") {
                             "gemini"
                         } else {
                             "openai"
@@ -482,6 +578,49 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(tickets.0.lock().unwrap().by_client.is_empty());
+    }
+
+    #[test]
+    fn confirmed_cc_switch_import_is_single_use_and_revocable() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = ConnectionIpcState::production().with_import_preferences(root.path());
+        state.flavor.allow_custom_endpoints = true;
+        state.flavor.allowed_endpoint_hosts = vec!["gateway.test".into()];
+        state.set_cc_switch_enabled(true).unwrap();
+        let stage = || {
+            // Simulate a delivery after the OS has confirmed the user's choice,
+            // without touching the real system associations or credential store.
+            let draft = ImportDraft::from_cc_switch_link(
+                "ccswitch://v1/import?resource=provider&app=codex&endpoint=https%3A%2F%2Fgateway.test%2Fv1&model=demo&apiKey=fixture%2Bkey&enabled=true",
+                &state.flavor,
+                true,
+            ).unwrap();
+            state.enqueue_draft(&mut state.tickets.lock(), draft)
+        };
+        let first = stage();
+        assert!(state.begin_import(&first, None).is_err());
+        let second = stage();
+        assert!(state.take_library_import(&first).is_err());
+        let (client, request) = state.take_library_import(&second).unwrap();
+        assert_eq!(client, ConnectionClient::Codex);
+        let ConnectionSelection::Provider(profile, key) = request.selection() else {
+            panic!("expected provider")
+        };
+        assert_eq!(profile.base_url, "https://gateway.test/v1");
+        assert!(key == "fixture+key");
+        assert!(state.pending_import().is_none());
+        assert!(state.take_library_import(&second).is_err());
+        assert!(state.tickets.lock().by_client.is_empty());
+        let cancelled = stage();
+        assert!(state.discard_import(&cancelled));
+        assert!(state.take_library_import(&cancelled).is_err());
+        let expired = stage();
+        state.tickets.lock().pending.as_mut().unwrap().expires = Instant::now();
+        assert!(state.take_library_import(&expired).is_err());
+        let disabled = stage();
+        state.set_cc_switch_enabled(false).unwrap();
+        assert!(state.take_library_import(&disabled).is_err());
+        assert!(state.pending_import().is_none());
     }
 
     #[test]

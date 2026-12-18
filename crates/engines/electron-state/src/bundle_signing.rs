@@ -14,6 +14,9 @@ use crate::{
     Result,
 };
 pub(crate) use backup::recover_backup_expansion;
+mod policy;
+pub(crate) use policy::{executable_bundle, validate_signature_source};
+pub use policy::{macos_bundle_write_restriction, preflight_macos_bundle_write};
 
 /// The signer only receives an isolated bundle with synchronized ASAR and integrity metadata.
 pub trait PreCommitBundleSigner: Send + Sync {
@@ -23,18 +26,30 @@ pub trait PreCommitBundleSigner: Send + Sync {
     fn applies_to(&self, _bundle: &Path) -> Result<bool> {
         Ok(self.requires_signing())
     }
+    fn verify_source(
+        &self,
+        _target: &InstallTargetFiles,
+        _classification: &crate::BaselineClassification,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn sign_and_verify(&self, staged_bundle: &Path, mode: MacosBundleSyncMode) -> Result<()>;
 }
 
 pub struct PlatformBundleSigner;
 impl PreCommitBundleSigner for PlatformBundleSigner {
     fn requires_signing(&self) -> bool {
-        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        cfg!(target_os = "macos")
     }
     fn applies_to(&self, bundle: &Path) -> Result<bool> {
         // Resource-only bundles have no app executable to ad-hoc sign.
-        if !self.requires_signing() || !bundle.join("Contents/MacOS").try_exists()? {
+        if !self.requires_signing() || !executable_bundle(bundle) {
             return Ok(false);
+        }
+        let bin = bundle.join("Contents/MacOS");
+        reject_linked_members(bundle, &bin)?;
+        if !bin.is_dir() {
+            return Err(refused("macOS 应用包缺少可执行文件目录，已停止写入。"));
         }
         let seal = bundle.join("Contents/_CodeSignature/CodeResources");
         reject_linked_members(bundle, &seal)?;
@@ -45,8 +60,16 @@ impl PreCommitBundleSigner for PlatformBundleSigner {
         }
         Ok(true)
     }
+    fn verify_source(
+        &self,
+        target: &InstallTargetFiles,
+        classification: &crate::BaselineClassification,
+    ) -> Result<()> {
+        preflight_macos_bundle_write(target)?;
+        validate_signature_source(classification)
+    }
     fn sign_and_verify(&self, bundle: &Path, mode: MacosBundleSyncMode) -> Result<()> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(target_os = "macos")]
         {
             fn codesign(bundle: &Path, args: &[&str]) -> Result<tx_engine::ProcessCaptureOutput> {
                 let mut cmd = std::process::Command::new("/usr/bin/codesign");
@@ -82,11 +105,11 @@ impl PreCommitBundleSigner for PlatformBundleSigner {
             }
             Ok(())
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(target_os = "macos"))]
         {
             let _ = (bundle, mode);
             Err(InstallStateError::SignatureFailed(
-                "system signer requires Apple Silicon macOS".into(),
+                "system signer requires macOS".into(),
             ))
         }
     }

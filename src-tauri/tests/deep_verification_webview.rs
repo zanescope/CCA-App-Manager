@@ -1,5 +1,5 @@
-//! The production Tab 4 UI and invoke handler in an isolated Windows WebView2.
-#![cfg(windows)]
+//! Production verification UI in WebView2 or an opt-in WKWebView process.
+#![cfg(any(windows, all(target_os = "macos", feature = "macos-webview-test")))]
 
 #[path = "support/deep_verify_loopback.rs"]
 mod loopback;
@@ -58,7 +58,7 @@ fn click(window: &WebviewWindow, label: &str, exact: bool) {
     let script = format!(
         r#"(() => {{
         const name = {label:?};
-        const button = [...document.querySelectorAll('button')].find(b=>!b.disabled && ({selector}));
+        const button = [...document.querySelectorAll('button')].find(b=>b.getClientRects().length && !b.matches(':disabled') && ({selector}));
         if (button) button.click();
         return !!button;
     }})()"#
@@ -67,37 +67,73 @@ fn click(window: &WebviewWindow, label: &str, exact: bool) {
 }
 
 fn verify(window: &WebviewWindow, endpoint: &str, count: &AtomicUsize) {
-    click(window, "模型核验与审计日志", false);
+    click(window, "高级工具", true);
+    click(window, "模型核验", true);
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let other_url = format!("http://{}/old", other.local_addr().unwrap());
     let key = loopback::KEY;
     let fields = format!(
         r#"(() => {{
-        const inputs = [...document.querySelectorAll('input')];
-        const base = inputs.find(i=>i.placeholder.includes('api.openai.com'));
-        const apiKey = inputs.find(i=>i.type==='password');
+        const base = document.querySelector('input[id$="-base-url"]');
+        const apiKey = document.querySelector('input[id$="-api-key"][type=password]');
         const entry = [...document.querySelectorAll('label')].find(i=>i.textContent.trim()==='模型标识')?.querySelector('input');
-        if(!base || base.disabled || !apiKey || !entry) return false;
+        if([base,apiKey,entry].some(el=>!el?.getClientRects().length || el.matches(':disabled'))) return false;
         const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
-        for(const [el,val] of [[base,{endpoint:?}],[apiKey,{key:?}],[entry,'fixture-model']]){{
+        for(const [el,val] of [[base,{other_url:?}],[apiKey,'old-origin-only'],[entry,'fixture-model']]){{
             set.call(el,val); el.dispatchEvent(new Event('input',{{bubbles:true}}));
         }}
         return true;
     }})()"#
     );
     wait_until(window, &fields);
+    let change = |selector: &str, value: &str| {
+        let edit = format!(
+            r#"(() => {{
+            const el = document.querySelector({selector:?});
+            if (!el || el.matches(':disabled')) return false;
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,{value:?});
+            el.dispatchEvent(new Event('input',{{bubbles:true}}));
+            return true;
+        }})()"#
+        );
+        wait_until(window, &edit);
+    };
+    let base = "input[id$='-base-url']";
+    wait_until(
+        window,
+        "document.querySelector('input[id$=\"-api-key\"]').value==='old-origin-only'",
+    );
+    change(base, endpoint);
+    wait_until(
+        window,
+        r#"document.querySelector('input[id$="-api-key"]').value==='' &&
+        [...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='开始核验' && b.disabled)"#,
+    );
+    change("input[id$='-api-key']", key);
     assert_eq!(evaluate(window, "(()=>{const x=[...document.querySelectorAll('label')].find(l=>l.textContent.includes('Token 计量'));x?.querySelector('input')?.click();return !!x;})()"),true);
     click(window, "查看请求预算", true);
     wait_until(window,"document.querySelector('[aria-label=\"深度核验请求预算\"]')?.textContent.includes('最多 2 次请求')===true");
+    wait_until(
+        window,
+        r#"(() => {
+        const row = document.querySelector('[aria-label="深度核验请求预算"] li')?.textContent;
+        return row?.includes('预估输入 512 Token') && row.includes('输出上限 128 Token');
+    })()"#,
+    );
     assert_eq!(count.load(Ordering::Acquire), 0);
     click(window, "确认预算并核验", true);
     // The workbench itself keeps the window and lets the user navigate during the request.
-    click(window, "接口配置", false);
-    click(window, "模型核验与审计日志", false);
+    click(window, "开始使用", false);
+    wait_until(window, "document.querySelector('nav [aria-current=page]')?.textContent.includes('开始使用')===true");
+    click(window, "高级工具", true);
+    click(window, "模型核验", true);
     wait_until(window,"document.querySelector('[aria-label=\"深度核验结果\"]')?.textContent.includes('生成总输入 63')===true");
     assert_eq!(count.load(Ordering::Acquire), 2);
     assert_eq!(
         evaluate(
             window,
-            "document.querySelector('input[type=password]')?.value??null"
+            r#"document.querySelector('input[id$="-api-key"][type=password]')?.value??null"#
         ),
         ""
     );
@@ -108,15 +144,30 @@ fn verify(window: &WebviewWindow, endpoint: &str, count: &AtomicUsize) {
         ),
         true
     );
+    change(base, &other_url);
+    wait_until(
+        window,
+        r#"!document.querySelector('[aria-label="深度核验结果"]')"#,
+    );
+    assert_eq!(
+        other.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires built frontend and Windows WebView2; run with tauri/custom-protocol"]
-fn windows_tab_four_uses_native_budget_confirmation_and_report() {
+fn windows_verification_uses_native_budget_confirmation_and_report() {
+    run_verification();
+}
+
+pub fn run_verification() {
     assert!(!tauri::is_dev(), "the WebView must load bundled assets");
     let temp = tempfile::tempdir().unwrap();
-    let audit = temp.path().join("audit.jsonl");
-    let shared = temp.path().join("shared");
+    let base = temp.path().canonicalize().unwrap();
+    let audit = base.join("audit.jsonl");
+    let shared = base.join("shared");
     workbench::PrivacyMode::new(&shared).set(false).unwrap();
     let state = AppState {
         coordinator: OperationCoordinator::new(
@@ -127,23 +178,28 @@ fn windows_tab_four_uses_native_budget_confirmation_and_report() {
         ),
         process_probe: Box::new(Stopped),
     };
-    let profile = temp.path().join("webview2");
+    #[cfg(windows)]
+    let profile = base.join("webview2");
     let mut context = tauri::generate_context!();
     context.config_mut().identifier = format!("org.cca.test.verification.p{}", std::process::id());
     context.config_mut().app.windows.clear();
     let (result_tx, result_rx) = mpsc::channel();
-    let app = configure(tauri::Builder::default().any_thread(), state)
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.any_thread();
+    let app = configure(builder, state)
         .setup(move |app| {
-            let window = tauri::WebviewWindowBuilder::new(
+            let builder = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .title("M3B isolated verification")
             .inner_size(1080., 760.)
-            .incognito(true)
-            .data_directory(profile)
-            .build()?;
+            .incognito(true);
+            #[cfg(windows)]
+            let builder = builder.data_directory(profile);
+            let window = builder.build()?;
             let (endpoint, count, server) = loopback::start();
             let count: Arc<AtomicUsize> = count;
             thread::spawn(move || {
@@ -155,7 +211,13 @@ fn windows_tab_four_uses_native_budget_confirmation_and_report() {
                     assert!(!record.contains(loopback::KEY));
                 }));
                 let _ = result_tx.send(result);
+                #[cfg(windows)]
                 let _ = window.close();
+                #[cfg(target_os = "macos")]
+                {
+                    use tauri::Manager;
+                    window.app_handle().exit(0);
+                }
             });
             Ok(())
         })

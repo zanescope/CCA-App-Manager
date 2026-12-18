@@ -1,0 +1,389 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { FlavorProvider } from "../../src/app/FlavorContext";
+import * as ipc from "../../src/shared/ipc";
+import { ClientCompatibilityPanel } from "../../src/features/lifecycle/ClientCompatibilityPanel";
+import { saveCachedCatalogManifest, signedCatalogSource } from "../../src/features/lifecycle/catalogSources";
+import { useLifecycle } from "../../src/features/lifecycle/useLifecycle";
+import { currentCompatibility, localizationAction } from "../../src/features/localization/clientMetadata";
+
+vi.mock("../../src/shared/ipc");
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+const scan = {
+  os: "windows", arch: "x86_64",
+  codex: { detected: true, installRoot: "C:/active", asarPath: "C:/active/app.asar", installKind: "portable", appVersion: "2" },
+  claude: { detected: false },
+  antigravity: { detected: false },
+};
+const client = {
+  app: "codex", version: "2", matchKind: "dynamic", localization: "restored", plugin: "deferred",
+  pluginRevision: 11, message: "请退出客户端",
+};
+const report = {
+  configured: true, syncEnabled: true, autoRestore: true, revision: 12, changed: false, clients: [client],
+};
+const catalog = { catalogUrl: "https://catalog.example.invalid/remote.json", catalogSha256: "F".repeat(64) };
+const notice = vi.fn();
+let root, container, lifecycle;
+
+function App({ privacy = false }) {
+  lifecycle = useLifecycle({
+    onStatus: notice, getStatusGeneration: () => 0, clearOwnedStatus: () => {}, refreshAuditLogs: async () => {},
+  });
+  return <ClientCompatibilityPanel
+    controller={lifecycle.compatibility}
+    scan={lifecycle.scan}
+    privacyMode={privacy}
+  />;
+}
+
+function render(props = {}) {
+  return act(async () => root.render(<App {...props} />));
+}
+function button(label) {
+  return [...container.querySelectorAll("button")].find(b => b.textContent === label);
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.resetAllMocks();
+  container = document.createElement("div");
+  root = createRoot(container);
+  ipc.scanAllApps.mockResolvedValue(scan);
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({});
+  ipc.listCachedCatalogArtifacts.mockResolvedValue([]);
+  ipc.reconcileClientCompatibility.mockResolvedValue(report);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  vi.useRealTimers();
+});
+
+test("a completed scan reconciles once, then refreshes restored state without another reconciliation", async () => {
+  const pending = Promise.withResolvers();
+  ipc.scanAllApps.mockImplementationOnce((_, preview) => {
+    preview({ ...scan, backupCheckPending: true });
+    return pending.promise;
+  }).mockResolvedValue({ ...scan, codex: { ...scan.codex, localized: true } });
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, changed: true });
+  await render();
+  expect(ipc.reconcileClientCompatibility).not.toHaveBeenCalled();
+  await act(async () => pending.resolve(scan));
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(1);
+  expect(ipc.scanAllApps).toHaveBeenCalledTimes(2);
+  expect(lifecycle.scan.codex.localized).toBe(true);
+  expect(container.textContent).toContain("按结构识别");
+  expect(container.textContent).toContain("汉化 · 已恢复");
+  expect(container.textContent).toContain("配置插件 · 等待恢复");
+  expect(container.textContent).toContain("请退出客户端");
+  expect(notice).not.toHaveBeenCalled();
+  await act(async () => lifecycle.refreshAll(true));
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(2);
+  expect(ipc.scanAllApps).toHaveBeenCalledTimes(4);
+});
+
+test("the overview compares all three installations and excludes obsolete or removed client reports", async () => {
+  ipc.scanAllApps.mockResolvedValue({
+    ...scan, claude: { detected: true, appVersion: "3" },
+  });
+  ipc.reconcileClientCompatibility.mockResolvedValue({
+    ...report, clients: [
+      client,
+      { ...client, app: "claude", message: "obsolete result", localization: "blocked" },
+      { ...client, app: "antigravity", message: "removed client" },
+    ],
+  });
+  await render();
+  const rows = [...container.querySelectorAll('[aria-label="客户端兼容性"] li')];
+  expect(rows.map(row => row.getAttribute("aria-label"))).toEqual(["Claude", "Codex", "Antigravity"]);
+  expect(rows[0].textContent).toMatch(/v3.*等待核验/);
+  expect(rows[1].textContent).toMatch(/v2.*插件规则 r11/);
+  expect(rows[2].textContent).toContain("未检测到客户端");
+  expect(container.textContent).not.toMatch(/obsolete result|removed client|汉化 · 受限/);
+});
+
+test("while a check runs the overview keeps its last report and disables conflicting operations", async () => {
+  await render();
+  const next = Promise.withResolvers();
+  ipc.reconcileClientCompatibility.mockReturnValueOnce(next.promise);
+  await act(async () => button("重新检查").click());
+  expect(button("检查中…").disabled).toBe(true);
+  expect(button("立即同步").disabled).toBe(true);
+  expect([...container.querySelectorAll("input")].map(input => input.disabled)).toEqual([true, true]);
+  await act(async () => next.resolve(report));
+  expect(button("重新检查").disabled).toBe(false);
+  expect(button("立即同步").disabled).toBe(false);
+});
+
+const customFlavor = {
+  flavorId: "custom",
+  clientPortal: {
+    clients: { claude: true, codex: true, antigravity: true },
+    codexInProcessSidebar: true, presentations: { codex: "sidebar" },
+  },
+};
+const pluginScan = {
+  ...scan,
+  claude: { detected: true, appAsarPath: "C:/Claude/app.asar", installKind: "portable" },
+  antigravity: { detected: true, asarPath: "C:/Antigravity/app.asar" },
+};
+const pluginSwitches = () => [...container.querySelectorAll('[role="switch"]')];
+
+test("automatic plugin updates default on and persist per client independently from upgrade recovery", async () => {
+  localStorage.setItem("cca.ui.autoInstallPlugin.claude-desktop", "false");
+  ipc.getBuildFlavor.mockResolvedValue(customFlavor);
+  ipc.scanAllApps.mockResolvedValue(pluginScan);
+  const mount = () => act(async () => root.render(<FlavorProvider><App /></FlavorProvider>));
+  await mount();
+  const controls = pluginSwitches();
+  expect(controls.map(input => input.getAttribute("aria-label"))).toEqual([
+    "Claude 插件自动更新", "Codex 插件自动更新", "Antigravity 插件自动更新",
+  ]);
+  expect(controls.map(input => input.checked)).toEqual([false, true, true]);
+  await act(async () => controls[1].click());
+  expect(localStorage.getItem("cca.ui.autoInstallPlugin.codex")).toBe("false");
+  expect(controls.map(input => input.checked)).toEqual([false, false, true]);
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(1);
+  expect(lifecycle.compatibility.report.autoRestore).toBe(true);
+  await act(async () => root.render(null));
+  await mount();
+  expect(pluginSwitches().map(input => input.checked)).toEqual([false, false, true]);
+});
+
+test("unsupported installations and version restrictions keep existing plugin preferences intact", async () => {
+  ipc.getBuildFlavor.mockResolvedValue(customFlavor);
+  ipc.scanAllApps.mockResolvedValue({
+    ...pluginScan, claude: { ...pluginScan.claude, installKind: "msix-store" }, antigravity: { detected: false },
+  });
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, clients: [{ ...client, plugin: "blocked" }] });
+  await act(async () => root.render(<FlavorProvider><App /></FlavorProvider>));
+  expect(pluginSwitches().map(input => input.disabled)).toEqual([true, true]);
+  expect(container.textContent).toContain("商店版请先创建便携副本");
+  expect(container.textContent).toContain("当前版本暂不支持自动更新");
+  expect(localStorage.getItem("cca.ui.autoInstallPlugin.codex")).toBeNull();
+});
+
+test.each([["community", "windows"], ["custom", "macos"]])("no plugin settings for %s on %s", async (flavorId, os) => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...customFlavor, flavorId });
+  ipc.scanAllApps.mockResolvedValue({ ...pluginScan, os });
+  await act(async () => root.render(<FlavorProvider><App /></FlavorProvider>));
+  expect(pluginSwitches()).toHaveLength(0);
+  expect(container.textContent).toContain("恢复与同步");
+});
+
+test("failed discovery and browser preview never start a restore", async () => {
+  ipc.scanAllApps.mockImplementationOnce(async (_, preview) => {
+    preview(scan);
+    throw new Error("discovery failed");
+  }).mockResolvedValueOnce({ ...scan, os: "browser-preview" });
+  await render();
+  await act(async () => lifecycle.refreshAll(true));
+  expect(ipc.reconcileClientCompatibility).not.toHaveBeenCalled();
+  await act(async () => lifecycle.refreshAll(true));
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(1);
+});
+
+test("a slow result for an old install is ignored and repeated scans coalesce", async () => {
+  const pending = Promise.withResolvers();
+  ipc.reconcileClientCompatibility.mockReturnValueOnce(pending.promise);
+  await render();
+  await act(async () => lifecycle.refreshAll(true));
+  await act(async () => lifecycle.refreshAll(true));
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(1);
+  await act(async () => pending.resolve({ ...report, revision: 1, changed: true }));
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(2);
+  expect(lifecycle.compatibility.report.revision).toBe(12);
+  expect(ipc.scanAllApps).toHaveBeenCalledTimes(3);
+});
+
+test("a background restore finishing during a new manual scan never cancels the scan", async () => {
+  const check = Promise.withResolvers(), manual = Promise.withResolvers();
+  ipc.reconcileClientCompatibility.mockReturnValueOnce(check.promise);
+  await render();
+  ipc.scanAllApps.mockReturnValueOnce(manual.promise);
+  await act(async () => { void lifecycle.refreshAll(true); });
+  await act(async () => check.resolve({ ...report, changed: true }));
+  expect(ipc.scanAllApps).toHaveBeenCalledTimes(2);
+  await act(async () => manual.resolve({ ...scan, codex: { ...scan.codex, localized: true } }));
+  expect(lifecycle.scan.codex.localized).toBe(true);
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(2);
+  expect(ipc.scanAllApps).toHaveBeenCalledTimes(2);
+});
+
+test("focus checks have a cooldown, periodic checks resume and listeners detach", async () => {
+  vi.useFakeTimers();
+  await render();
+  const focus = () => window.dispatchEvent(new Event("focus"));
+  await act(async () => { focus(); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(1);
+  await act(async () => { vi.advanceTimersByTime(61_000); focus(); focus(); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(2);
+  await act(async () => { vi.advanceTimersByTime(15 * 60_000); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(3);
+  await act(async () => root.render(null));
+  vi.advanceTimersByTime(30 * 60_000);
+  focus();
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(3);
+});
+
+test("a user may disable both automatic behaviors and still explicitly sync", async () => {
+  let settings = report;
+  ipc.reconcileClientCompatibility.mockImplementation(async options => {
+    settings = { ...settings, ...options };
+    return settings;
+  });
+  await render();
+  const [autoRestore, sync] = container.querySelectorAll("input");
+  await act(async () => autoRestore.click());
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ autoRestore: false });
+  await act(async () => sync.click());
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ syncEnabled: false });
+  await act(async () => lifecycle.refreshAll(true));
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith(undefined);
+  expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
+  expect(ipc.syncRemoteI18nPacks).not.toHaveBeenCalled();
+  await act(async () => button("立即同步").click());
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ forceSync: true });
+  expect(autoRestore.checked).toBe(false);
+  expect(sync.checked).toBe(false);
+});
+
+test("unconfigured builds hide remote actions and failed checks remain retryable without noisy notices", async () => {
+  ipc.reconcileClientCompatibility.mockRejectedValueOnce(new Error("IPC offline"))
+    .mockResolvedValue({ ...report, configured: false, revision: 0 });
+  await render();
+  expect(container.textContent).toContain("兼容性检查未完成");
+  await act(async () => button("重新检查").click());
+  expect(button("立即同步")).toBeUndefined();
+  expect(container.textContent).toContain("未配置远端同步");
+  expect(notice).not.toHaveBeenCalled();
+});
+
+test("privacy mode masks upgrade addresses and diagnostic paths", async () => {
+  ipc.reconcileClientCompatibility.mockResolvedValue({
+    ...report, warning: "无法连接 https://remote.invalid/private", managerUrl: "https://manager.invalid/update",
+    clients: [{ ...client, message: "C:\\Users\\private-user\\app.asar" }],
+  });
+  await render({ privacy: true });
+  expect(container.textContent).not.toMatch(/private-user|remote.invalid|manager.invalid/);
+  expect(button("复制更新地址")).toBeUndefined();
+});
+
+test("dynamic detection leaves localization validation to the planner and exposes a manual update link", async () => {
+  const managerUrl = "https://manager.invalid/new";
+  ipc.reconcileClientCompatibility.mockResolvedValue({
+    ...report, managerUrl, clients: [{ ...client, localization: "available" }],
+  });
+  await render();
+  expect(container.textContent).toContain("汉化 · 应用时校验");
+  const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+  try {
+    expect(write).not.toHaveBeenCalled();
+    await act(async () => button("复制更新地址").click());
+    expect(write).toHaveBeenCalledWith(managerUrl);
+    expect(button("已复制")).toBeDefined();
+  } finally {
+    write.mockRestore();
+  }
+});
+
+test("only a complete HTTPS catalog pin is used, and a pin rotation invalidates the old cache", async () => {
+  expect(signedCatalogSource(catalog.catalogUrl)).toBeNull();
+  expect(signedCatalogSource(catalog.catalogUrl, "invalid")).toBeNull();
+  expect(signedCatalogSource("http://example.invalid", catalog.catalogSha256)).toBeNull();
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, ...catalog });
+  ipc.fetchCatalogManifest.mockResolvedValue({ apps: [], manifestSha256: catalog.catalogSha256 });
+  await render();
+  expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
+  await act(async () => lifecycle.handleCheckClientUpdates());
+  expect(ipc.fetchCatalogManifest).toHaveBeenCalledWith(catalog.catalogUrl, {
+    expectedManifestSha256: catalog.catalogSha256.toLowerCase(), mirrorPrefix: null,
+  });
+  expect(lifecycle.fetchedCatalog).toBeTruthy();
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, ...catalog, catalogSha256: "a".repeat(64) });
+  await act(async () => lifecycle.compatibility.check({ forceSync: true }));
+  expect(lifecycle.fetchedCatalog).toBeNull();
+});
+
+test("the matching offline catalog reappears once native verification supplies the pin", async () => {
+  const source = signedCatalogSource(catalog.catalogUrl, catalog.catalogSha256);
+  const cached = { apps: [], manifestSha256: catalog.catalogSha256, manifestSource: source.manifestUrl, rawCatalog: "{}" };
+  saveCachedCatalogManifest(source.id, cached, source);
+  const pending = Promise.withResolvers();
+  ipc.reconcileClientCompatibility.mockReturnValueOnce(pending.promise);
+  await render();
+  expect(lifecycle.fetchedCatalog).toBeNull();
+  await act(async () => pending.resolve({ ...report, ...catalog }));
+  expect(lifecycle.fetchedCatalog).toEqual(cached);
+  expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
+});
+
+test.each(["custom", "github-mirror-gh-proxy"])("a signed catalog does not override the selected %s source", async id => {
+  localStorage.setItem("cca.ui.catalogSources.v1", JSON.stringify([
+    { id: "custom", label: "Custom", kind: "custom", manifestUrl: "https://example.invalid/catalog.json" },
+  ]));
+  localStorage.setItem("cca.ui.selectedCatalogSource.v1", id);
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, ...catalog });
+  await render();
+  expect(lifecycle.activeDownloadSource.id).toBe(id);
+  expect(lifecycle.allDownloadSources.some(source => source.manifestUrl === catalog.catalogUrl)).toBe(true);
+});
+
+test("automatic portable upgrades use the global setting and local import keeps the user's choice", async () => {
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, autoRestore: false });
+  ipc.importLocalCodexArchive.mockResolvedValue({ relocalizeDetail: "OK" });
+  await render();
+  await act(async () => lifecycle.handleImportCodexArchive({ archivePath: "catalog.zip" }));
+  expect(ipc.importLocalCodexArchive).toHaveBeenLastCalledWith(expect.objectContaining({ autoRelocalize: false }));
+  await act(async () => lifecycle.setArchivePath("manual.zip"));
+  expect(lifecycle.autoRelocalize).toBe(false);
+  await act(async () => lifecycle.setAutoRelocalize(true));
+  await act(async () => lifecycle.handleImportCodexArchive());
+  expect(ipc.importLocalCodexArchive).toHaveBeenLastCalledWith(expect.objectContaining({ autoRelocalize: true }));
+  expect(lifecycle.autoRelocalize).toBe(false);
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(3);
+});
+
+test("declining localization for the current import never requests it, even with global restore enabled", async () => {
+  ipc.importLocalCodexArchive.mockResolvedValue({ relocalizeDetail: "OK" });
+  await render();
+  await act(async () => {
+    lifecycle.setArchivePath("manual.zip");
+    lifecycle.setAutoRelocalize(false);
+  });
+  await act(async () => lifecycle.handleImportCodexArchive());
+  expect(ipc.importLocalCodexArchive).toHaveBeenCalledWith(expect.objectContaining({ autoRelocalize: false }));
+  expect(ipc.localizeCodex).not.toHaveBeenCalled();
+});
+
+test("Store fallback respects a global opt-out even on a previously localized client", async () => {
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, autoRestore: false });
+  ipc.fetchCatalogManifest.mockRejectedValue({ code: "network", message: "offline" });
+  ipc.upgradeCodexMsixStore.mockResolvedValue({ method: "already-up-to-date" });
+  await render();
+  await act(async () => lifecycle.handleUpdateClient("codex"));
+  expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledWith(expect.objectContaining({ autoRelocalize: false }));
+});
+
+test.each(["available", "blocked", "unknown"])("a catalog upgrade never enables localization for an %s client", async localization => {
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, clients: [{ ...client, localization }] });
+  ipc.importLocalCodexArchive.mockResolvedValue({ relocalizeDetail: "OK" });
+  await render();
+  await act(async () => lifecycle.handleImportCodexArchive({ archivePath: "catalog.zip" }));
+  expect(ipc.importLocalCodexArchive).toHaveBeenLastCalledWith(expect.objectContaining({ autoRelocalize: false }));
+});
+
+test.each(["codex", "claude", "antigravity"])("%s restrictions only affect the matching version and feature, and never remove rollback", app => {
+  const installed = { ...scan, [app]: { ...scan.codex, appAsarPath: "app.asar", hasBackup: true, localized: true } };
+  const blocked = { ...client, app, localization: "blocked" };
+  expect(currentCompatibility(app, installed, { ...report, clients: [{ ...blocked, version: "1" }] })).toBeUndefined();
+  const action = localizationAction(app, installed, {}, blocked);
+  expect(action.canLocalize).toBe(false);
+  expect(action.canRestore).toBe(true);
+  expect(localizationAction(app, installed, {}, { ...blocked, localization: "available", plugin: "blocked" }).canLocalize).toBe(true);
+});

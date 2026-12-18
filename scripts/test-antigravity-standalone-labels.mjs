@@ -233,7 +233,7 @@ function mountReviewSamples() {
     ["Untitled"],
     ["What should the agent do on each run? For example: summarize new bugs assigned to me and anything that changed overnight."],
     ["at 9:00 AM"],
-    ["High", "XHigh", "Medium", "Low"],
+    ["High", "XHigh", "Medium", "Low", "Max", "Extra high", "Extra High", "Extra", "Minimal"],
     ["Search customizations..."],
     ["Upload all local (3)"],
     ["Customizations"],
@@ -302,7 +302,9 @@ function mountReviewSamples() {
   });
 }
 
-export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
+export async function checkStandaloneLabels({ send, ev, runtime, locale }) {
+  const traditional = locale !== "zh-CN";
+  const hk = locale === "zh-HK";
   const { targetId } = await send("Target.createTarget", { url: "about:blank" });
   try {
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
@@ -345,69 +347,77 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
       await run("renderUsage(999999,1000000000)");
       assert.match(await read(), /1M \/ 1B Token/);
       assert.match((await readBudgets())[1][0], /1M \/ 1B Token/);
-      console.log("PASS installed 2.40.0 context, budget and tool components", tw ? "zh-TW" : "zh-CN");
+      console.log("PASS installed 2.40.0 context, budget and tool components", locale);
     }
     const samples = await run(`window.reviewSamples.map(({n,source,el,attr}) =>
       [n,source,attr ? el.placeholder : el.textContent])`);
-    assert.equal(samples.length, 61);
+    assert.equal(samples.length, 66);
     for (const [n, source, translated] of samples) {
-      const hint = (tw ? "zh-TW" : "zh-CN") + " group " + n + " " + source;
+      const hint = locale + " group " + n + " " + source;
+      if (n === 30) {
+        const label = {
+          Minimal: traditional ? "極低" : "极低", Low: "低", Medium: "中", High: "高",
+          Extra: "超高", "Extra high": "超高", "Extra High": "超高", XHigh: "超高",
+          Max: traditional ? "極致" : "极致",
+        }[source];
+        assert.equal(translated, "Neon (" + label + ")", hint);
+      }
       assert.match(translated, /[\u3400-\u9fff]/, hint);
       assert.doesNotMatch(translated, /\b(?:High|Medium|Low|XHigh|AM|Orchestrator|hours?|days?|minutes?|questions?|breakdowns?)\b/, hint);
       for (const id of ["docs/", "lib/", "Verify-A", "demo@example.invalid", "Gemini 4 Neon"]) {
         if (source.includes(id)) assert.ok(translated.includes(id), hint);
       }
     }
-    console.log("Verified 61 UI samples in 48 groups", tw ? "zh-TW" : "zh-CN");
+    console.log("Verified 66 UI samples in 48 groups", locale);
     const snapshot = async (spec) => run(`Object.fromEntries(${JSON.stringify(Object.keys(spec))}.map(key=>{
       const [id,attr]=key.split("@"), el=labelById(id);
       return [key,attr ? el.getAttribute(attr) : el.textContent];
     }))`);
     const expected = {
-      tokenPct:"已使用 6%", tokenSummary:"59K / 1M Token", tokenFree:"1B", freeContext:tw?"剩餘":"剩余",
+      tokenPct:"已使用 6%", tokenSummary:"59K / 1M Token", tokenFree:"1B", freeContext:traditional?"剩餘":"剩余",
       tokenBudget:"59K / 1M Token (5.9%)",
       tokenSmall:"9,322", tokenName:"12345", tokenDetail:"(1M Token)",
       tokenTool:"10K", toolOutput:"12.3K Token", tokenRate:"/ 1M Token",
-      "tokenRules@title":tw?"規則占用 1.2B Token":"规则占用 1.2B Token",
+      "tokenRules@title":traditional?"規則占用 1.2B Token":"规则占用 1.2B Token",
       "tokenSkills@title":"技能占用 12.5K Token", userRate:"/ 1M tokens", userCount:"1000M",
-      otherFree:tw?"免費":"免费", priceValue:"12345",
-      projects:tw?"專案清單":"项目列表", userTitle:"Projects", row:"Review", time:tw?"8分鐘":"8分钟",
-      "archive@aria-label":tw?"封存對話":"归档会话", personal:"Projects", "configure@aria-label":tw?"專案設定":"项目配置",
-      "keys@aria-label":tw?"為審查新增快速鍵":"为审查添加快捷键",
-      identity:tw?"以 test@example.invalid 的身分傳送意見回饋":"以 test@example.invalid 的身份发送反馈",
-      questionText:"(Recommended) Review",answer:tw?"（建議） Review":"（推荐） Review",
-      task:tw?"已檢查工作 $& Project":"已检查任务 $& Project",
-      "planList@aria-label":tw?"計畫，共 5 步，已完成 5 步":"计划，共 5 步，已完成 5 步",
-      code:"Exited with code 1",exit:tw?" · 結束代碼 1":" · 退出代码 1",
+      otherFree:traditional?"免費":"免费", priceValue:"12345",
+      projects:hk?"項目清單":traditional?"專案清單":"项目列表", userTitle:"Projects", row:"Review", time:traditional?"8分鐘":"8分钟",
+      "archive@aria-label":traditional?"封存對話":"归档会话", personal:"Projects", "configure@aria-label":hk?"項目設定":traditional?"專案設定":"项目配置",
+      "keys@aria-label":hk?"為審查新增快捷鍵":traditional?"為審查新增快速鍵":"为审查添加快捷键",
+      identity:hk?"以 test@example.invalid 的身份提交意見":traditional?"以 test@example.invalid 的身分傳送意見回饋":"以 test@example.invalid 的身份发送反馈",
+      questionText:"(Recommended) Review",answer:traditional?"（建議） Review":"（推荐） Review",
+      task:traditional?"已檢查工作 $& Project":"已检查任务 $& Project",
+      "planList@aria-label":hk?"計劃，共 5 步，已完成 5 步":traditional?"計畫，共 5 步，已完成 5 步":"计划，共 5 步，已完成 5 步",
+      code:"Exited with code 1",exit:traditional?" · 結束代碼 1":" · 退出代码 1",
       status:"Scan $& 已完成","status@title":"Scan $& 已完成",
-      more:tw?"再顯示 8 項":"再显示 8 项", compact:tw?"壓縮對話":"压缩对话",
-      alias:tw?"協調器（Neon）":"编排器（Neon）",
-      group:tw?"此群組的模型：Gemini 4 Neon、協調器（Carbon）":"本组模型：Gemini 4 Neon、编排器（Carbon）",
-      swarm:tw?"Swarm 外掛":"Swarm 插件",pluginText:"Review",
-      "add@aria-label":tw?"新增 Firebase":"添加 Firebase",
-      drive:tw?"尋找並整理 Google 雲端硬碟中的檔案。可搜尋檔案、整理資料夾、與指定人員共用，以及下載或匯出為 PDF、CSV 或 Markdown。":"查找并整理 Google 云端硬盘中的文件。可搜索文件、整理文件夹、与指定人员共享，以及下载或导出为 PDF、CSV 或 Markdown。",
-      quota:tw?"已使用部分每週額度，將於 6 天 21 小時後全部重設。":"已使用部分每周额度，6 天 21 小时后将全部重置。",
-      reset:tw?"將於 6 天 21 小時後重設":"将在 6 天 21 小时后重置",
-      tools:tw?"已檢視檔案、執行命令並編輯檔案":"已查看文件、执行命令并编辑文件",
-      price:tw?"方案":"套餐方案", command:tw?"任務規劃":"任务规划", "api@placeholder":tw?"輸入 API 金鑰":"输入 API 密钥",
-      "shortcut@placeholder":tw?"搜尋快速鍵...":"搜索快捷键...", "project@placeholder":tw?"搜尋專案":"搜索项目",
-      "fast@placeholder":tw?"搜尋對話...":"搜索会话...", "blocked@placeholder":"Search Projects",
-      resultTime:"3天", side:"Review", "side@aria-label":tw?"發起側邊提問":"发起侧边提问",
-      "panel@aria-label":tw?"側邊提問標題列":"侧边提问标题栏",
-      "address@aria-label":tw?"網址列":"地址栏",
-      "address@placeholder":tw?"輸入網址（例如 http://localhost:8080）":"输入 URL（例如 http://localhost:8080）",
+      more:traditional?"再顯示 8 項":"再显示 8 项", compact:traditional?"壓縮對話":"压缩对话",
+      alias:traditional?"協調器（Neon）":"编排器（Neon）",
+      group:traditional?"此群組的模型：Gemini 4 Neon、協調器（Carbon）":"本组模型：Gemini 4 Neon、编排器（Carbon）",
+      swarm:hk?"Swarm 插件":traditional?"Swarm 外掛":"Swarm 插件",pluginText:"Review",
+      "add@aria-label":traditional?"新增 Firebase":"添加 Firebase",
+      drive:traditional?"尋找並整理 Google 雲端硬碟中的檔案。可搜尋檔案、整理資料夾、與指定人員共用，以及下載或匯出為 PDF、CSV 或 Markdown。":"查找并整理 Google 云端硬盘中的文件。可搜索文件、整理文件夹、与指定人员共享，以及下载或导出为 PDF、CSV 或 Markdown。",
+      quota:traditional?"已使用部分每週額度，將於 6 天 21 小時後全部重設。":"已使用部分每周额度，6 天 21 小时后将全部重置。",
+      reset:traditional?"將於 6 天 21 小時後重設":"将在 6 天 21 小时后重置",
+      tools:hk?"已查看檔案、執行命令並編輯檔案":traditional?"已檢視檔案、執行命令並編輯檔案":"已查看文件、执行命令并编辑文件",
+      price:traditional?"方案":"套餐方案", command:traditional?"任務規劃":"任务规划", "api@placeholder":hk?"輸入 API 密鑰":traditional?"輸入 API 金鑰":"输入 API 密钥",
+      "shortcut@placeholder":hk?"搜尋快捷鍵...":traditional?"搜尋快速鍵...":"搜索快捷键...", "project@placeholder":hk?"搜尋項目":traditional?"搜尋專案":"搜索项目",
+      "fast@placeholder":traditional?"搜尋對話...":"搜索会话...", "blocked@placeholder":"Search Projects",
+      resultTime:"3天", side:"Review", "side@aria-label":traditional?"發起側邊提問":"发起侧边提问",
+      "panel@aria-label":traditional?"側邊提問標題列":"侧边提问标题栏",
+      "address@aria-label":traditional?"網址列":"地址栏",
+      "address@placeholder":traditional?"輸入網址（例如 http://localhost:8080）":"输入 URL（例如 http://localhost:8080）",
       "address@value":"https://example.invalid/Review",
-      details:tw?"顯示 3 項明細":"显示 3 项明细",
-      "feedback@placeholder":tw?"描述您遇到的缺陷...":"请详细描述您遇到的问题或缺陷…",
-      "feedback@aria-label":tw?"描述您遇到的缺陷...":"请详细描述您遇到的问题或缺陷…",
-      work:tw?"耗時 17 秒":"耗时 17 秒", plan:"已完成 5/5 步",
-      "plan@aria-label":tw?"已完成 5/5 步，顯示計畫":"已完成 5/5 步，显示计划",
-      review:tw?"審查":"审查", fileCount:tw?"已變更 2 個檔案":"已更改 2 个文件", op:tw?"已建立":"已创建",
-      filename:"Created", prose:"Review", body:"Worked for 17s", questions:tw?"2 個問題":"2 个问题",
-      diff:tw?"再顯示 27 行":"再显示 27 行", model:"Gemini 4 Neon 高", clock:"09:00",
-      count:tw?"2 個使用中的對話和 4 個已封存的對話":"2 个活跃对话和 4 个已归档对话",
-      upload:tw?"上傳全部本機項目（3 項）":"上传全部本地项（3 项）",folders:tw?"在本機處理 a/$&/, b/":"在本地处理 a/$&/, b/",
-      draft:"Review","draft@aria-label":tw?"訊息輸入框":"消息输入",
+      details:traditional?"顯示 3 項明細":"显示 3 项明细",
+      "feedback@placeholder":traditional?"描述您遇到的缺陷...":"请详细描述您遇到的问题或缺陷…",
+      "feedback@aria-label":traditional?"描述您遇到的缺陷...":"请详细描述您遇到的问题或缺陷…",
+      work:traditional?"耗時 17 秒":"耗时 17 秒", plan:"已完成 5/5 步",
+      "plan@aria-label":hk?"已完成 5/5 步，顯示計劃":traditional?"已完成 5/5 步，顯示計畫":"已完成 5/5 步，显示计划",
+      review:traditional?"審查":"审查", fileCount:traditional?"已變更 2 個檔案":"已更改 2 个文件", op:traditional?"已建立":"已创建",
+      filename:"Created", prose:"Review", body:"Worked for 17s", questions:traditional?"2 個問題":"2 个问题",
+      diff:traditional?"再顯示 27 行":"再显示 27 行", model:"Gemini 4 Neon 高", clock:"09:00",
+      count:traditional?"2 個使用中的對話和 4 個已封存的對話":"2 个活跃对话和 4 个已归档对话",
+      upload:hk?"上載全部本機項目（3 項）":traditional?"上傳全部本機項目（3 項）":"上传全部本地项（3 项）",folders:traditional?"在本機處理 a/$&/, b/":"在本地处理 a/$&/, b/",
+      draft:"Review","draft@aria-label":traditional?"訊息輸入框":"消息输入",
     };
     assert.deepEqual(await snapshot(expected), expected);
     assert.deepEqual(await run('["api","feedback","project"].map(id=>labelById(id).value)'), ["Projects","Review","Find"]);
@@ -420,16 +430,46 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
       labelById("body").append(labelById("review"), labelById("fast"));
       labelById("work").setAttribute("data-cca-no-i18n","");`);
     const after = {
-      more:tw?"再顯示 12 項":"再显示 12 项",
-      "feedback@placeholder":tw?"請描述您希望看到的功能...":"请描述您希望获得的新功能...",
-      "feedback@aria-label":tw?"請描述您希望看到的功能...":"请描述您希望获得的新功能...",
-      diff:tw?"再顯示 1 行":"再显示 1 行",review:"Review","fast@placeholder":"Search for conversations...",work:"Worked for 17s",
+      more:traditional?"再顯示 12 項":"再显示 12 项",
+      "feedback@placeholder":traditional?"請描述您希望看到的功能...":"请描述您希望获得的新功能...",
+      "feedback@aria-label":traditional?"請描述您希望看到的功能...":"请描述您希望获得的新功能...",
+      diff:traditional?"再顯示 1 行":"再显示 1 行",review:"Review","fast@placeholder":"Search for conversations...",work:"Worked for 17s",
     };
     assert.deepEqual(await snapshot(after),after);
     await run('labelById("body").append(labelById("feedback"))');
     assert.deepEqual(await snapshot({"feedback@placeholder":true,"feedback@aria-label":true}), {
       "feedback@placeholder":"Describe the feature you would like to see...", "feedback@aria-label":null,
     });
+    const announcement = "Antigravity is now available to Google Workspace accounts. Upgrade to 2.41.1 today to get all of the capabilities!";
+    const translated = traditional
+      ? "Google Workspace " + (hk ? "帳戶" : "帳號") + "現已可使用 Antigravity。立即升級至 2.41.1，即可使用所有功能！"
+      : "Google Workspace 账号现已可以使用 Antigravity。立即升级到 2.41.1，即可使用全部功能！";
+    for (const markdown of [false, true, false]) {
+      const notice = `<div data-testid="toast-notification" data-notification-tag="upgrade">
+        <div class="${markdown ? "prose" : ""}">
+          <span id="releaseTitle">Upgrade to Antigravity 2.41.1</span>
+          <p id="releaseText">${markdown ? announcement.replace("2.41.1", "<strong>2.41.1</strong>") : announcement}</p>
+          <code id="releaseCode">${announcement}</code>
+        </div>
+        <button data-testid="toast-notification-dismiss" aria-label="Dismiss notification"></button>
+        <button id="releaseAction" data-testid="toast-notification-action">Update now</button>
+        <span id="releasePath" class="font-mono">C:/repo/2.41.1</span>
+      </div>`;
+      await run(`document.body.insertAdjacentHTML("beforeend", ${JSON.stringify(notice)})`);
+      const title = traditional ? "升級至 Antigravity " : "升级到 Antigravity ";
+      assert.deepEqual(await snapshot({releaseTitle:1, releaseText:1, releaseCode:1, releaseAction:1, releasePath:1}), {
+        releaseTitle: title + "2.41.1", releaseText: translated, releaseCode: announcement,
+        releaseAction: "立即更新", releasePath: "C:/repo/2.41.1",
+      });
+      await run(`labelById("releaseTitle").firstChild.data = "Upgrade to Antigravity 3.0.0-rc.2+9";
+        labelById("releaseText").querySelector("strong") ?
+          labelById("releaseText").querySelector("strong").firstChild.data = "3.0.0-rc.2+9" :
+          labelById("releaseText").firstChild.data = ${JSON.stringify(announcement.replace("2.41.1","3.0.0-rc.2+9"))}`);
+      assert.deepEqual(await snapshot({releaseTitle:1,releaseText:1}), {
+        releaseTitle:title + "3.0.0-rc.2+9",releaseText:translated.replace("2.41.1","3.0.0-rc.2+9"),
+      });
+      await run('labelById("releaseTitle").closest("[data-testid=toast-notification]").remove()');
+    }
     await run('labelById("tokenSmall").firstChild.data = "20000"; labelById("tokenTool").firstChild.data = "2000000"');
     assert.deepEqual(await snapshot({tokenSmall:1,tokenTool:1}), {tokenSmall:"20K",tokenTool:"2M"});
     await run(`labelById("tokenSummary").firstChild.data = "1000K";
@@ -438,9 +478,20 @@ export async function checkStandaloneLabels({ send, ev, runtime, tw }) {
       labelById("tokenTool").firstChild.data = "999,950,000";`);
     assert.deepEqual(await snapshot({tokenSummary:1,tokenBudget:1,"tokenRules@title":1,tokenTool:1}), {
       tokenSummary:"1M / 1M Token",tokenBudget:"9,999 / 1M Token (5.9%)",
-      "tokenRules@title":tw?"規則占用 1.5B Token":"规则占用 1.5B Token",tokenTool:"1B",
+      "tokenRules@title":traditional?"規則占用 1.5B Token":"规则占用 1.5B Token",tokenTool:"1B",
     });
-    console.log("PASS Antigravity 2.40 labels, React updates, and protected content",tw?"zh-TW":"zh-CN");
+    await run(`document.body.insertAdjacentHTML("beforeend", '<div role="dialog"><span id="stopItems">Stop 2 items?</span>' +
+      '<p id="recordings">This deletes 3 call recordings (12.5 MB) from your machine. You can’t undo this.</p>' +
+      '<div id="protectedUpdate" data-testid="user-message">Upgrade to Antigravity 2.41.1</div>' +
+      '<div id="unrelated">Upgrade to Antigravity someday</div></div>' +
+      '<div role="tooltip" id="resetLater">You have used all of your 5-hour limit, it will fully refresh in 3 hours and 8 minutes.</div>')`);
+    assert.deepEqual(await snapshot({stopItems:1,recordings:1,protectedUpdate:1,unrelated:1}), {
+      stopItems:traditional?"要停止這 2 個項目嗎？":"要停止这 2 项吗？",
+      recordings:traditional?"將從這部電腦刪除 3 段通話錄音（12.5 MB）。此操作無法復原。":"将从这台电脑中删除 3 段通话录音（12.5 MB）。此操作无法撤销。",
+      protectedUpdate:"Upgrade to Antigravity 2.41.1", unrelated:"Upgrade to Antigravity someday",
+    });
+    assert.match(await run('labelById("resetLater").textContent'), /3 小[时時] 8 分[钟鐘][后後]/);
+    console.log("PASS Antigravity 2.40 labels, release toasts, React updates, and protected content",locale);
   } finally {
     await send("Target.closeTarget", { targetId });
   }

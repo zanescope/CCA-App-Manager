@@ -15,6 +15,9 @@ mod paths;
 pub mod portable_publish;
 pub mod records;
 pub mod uninstall;
+mod version;
+
+pub use version::compare_dotted_versions;
 
 pub use archive::{
     build_zip_from_files, extract_zip_bytes_safely, extract_zip_file_safely,

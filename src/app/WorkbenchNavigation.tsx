@@ -23,9 +23,7 @@ export const WorkbenchNavigation = memo(function WorkbenchNavigation({
   tab,
   setTab,
   updateCount = 0,
-  portalLabel,
 }: WorkbenchNavigationProps) {
-  const hasPortal = Boolean(portalLabel);
   return (
     <nav className="tabs" aria-label="主导航">
       <button
@@ -57,26 +55,11 @@ export const WorkbenchNavigation = memo(function WorkbenchNavigation({
         </span>
       </button>
 
-      {portalLabel && (
-        <button
-          type="button"
-          className={`nav-item ${tab === "portal" ? "active" : ""}`}
-          aria-current={tab === "portal" ? "page" : undefined}
-          title={`${portalLabel}（Ctrl+3）`}
-          onClick={() => setTab("portal")}
-        >
-          <span className="tab-main">
-            <SparklesIcon size={14} />
-            <span>{portalLabel}</span>
-          </span>
-        </button>
-      )}
-
       <button
         type="button"
         className={`nav-item nav-item--quiet ${tab === "advanced" ? "active" : ""}`}
         aria-current={tab === "advanced" ? "page" : undefined}
-        title={`高级工具（Ctrl+${hasPortal ? "4" : "3"}）`}
+        title="高级工具（Ctrl+3）"
         onClick={() => setTab("advanced")}
       >
         <span className="tab-main">
@@ -153,12 +136,12 @@ export const SidebarNavigation = memo(function SidebarNavigation({
         type="button"
         className={`sidebar-tab ${tab === "audit" ? "active" : ""}`}
         aria-current={tab === "audit" ? "page" : undefined}
-        title="日志与词库（Ctrl+4）"
+        title="操作日志（Ctrl+4）"
         onClick={() => setTab("audit")}
       >
         <span className="tab-main">
           <FileTextIcon size={15} />
-          <span>日志与词库</span>
+          <span>操作日志</span>
         </span>
         {auditCount > 0 && <span className="nav-badge">{auditCount > 99 ? "99+" : auditCount}</span>}
       </button>

@@ -230,6 +230,7 @@ test("Tab 1, ConfigHealthBanner, and AuditLogPanel enforce privacy masking and w
   const locSource = [
     fs.readFileSync(path.resolve("src/features/localization/LocalizationPage.tsx"), "utf8"),
     fs.readFileSync(path.resolve("src/features/localization/ClientLocalizationCard.tsx"), "utf8"),
+    fs.readFileSync(path.resolve("src/features/localization/clientMetadata.ts"), "utf8"),
   ].join("\n");
   assert.equal(locSource.includes("handleLocalizeClaude"), true);
   assert.equal(locSource.includes("handleLocalizeAntigravity"), true);

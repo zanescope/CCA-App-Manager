@@ -13,22 +13,28 @@ export function WorkbenchFooter({ branding }: { branding: Branding }) {
   }
   return (
     <footer className="brand-footer">
-      {branding.footerText && <p>{branding.footerText}</p>}
-      {branding.supportLinks.length > 0 && (
-        <nav className="brand-support" aria-label="支持链接">
-          {branding.supportLinks.map((link) => (
-            <BusyButton
-              key={link.id}
-              className="btn btn-sm"
-              busyKey="support-link"
-              onAction={() => open(link.id)}
-            >
-              {link.label}
-            </BusyButton>
-          ))}
-        </nav>
+      <div className="brand-footer-inner">
+        {branding.footerText && <p>{branding.footerText}</p>}
+        {branding.supportLinks.length > 0 && (
+          <nav className="brand-support" aria-label="支持链接">
+            {branding.supportLinks.map((link) => (
+              <BusyButton
+                key={link.id}
+                className="brand-footer-link"
+                busyKey="support-link"
+                onAction={() => open(link.id)}
+              >
+                {link.label}
+              </BusyButton>
+            ))}
+          </nav>
+        )}
+      </div>
+      {failed && (
+        <div className="brand-footer-inner">
+          <p role="alert">未能打开支持链接，请重试。</p>
+        </div>
       )}
-      {failed && <p role="alert">未能打开支持链接，请重试。</p>}
     </footer>
   );
 }

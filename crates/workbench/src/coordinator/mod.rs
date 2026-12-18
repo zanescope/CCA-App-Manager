@@ -137,6 +137,7 @@ mod antigravity_portal;
 mod claude;
 mod claude_portable;
 mod claude_portal;
+pub(crate) use claude_portal::has_coexisting_claude_localization;
 mod claude_statusline;
 mod codex;
 mod codex_account_sidebar;
@@ -156,11 +157,14 @@ pub use antigravity::{
 };
 pub use antigravity_plugin::AntigravityAppPluginInstallResult;
 pub use antigravity_portal::{
-    AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AntigravityPortalRouteState,
+    AntigravityPortalApplyResult, AntigravityPortalExtras, AntigravityPortalRemoveResult,
+    AntigravityPortalRouteState, AntigravityPortalWebAction,
 };
 pub use claude::{ClaudeLocalizeOptions, ClaudeLocalizeResult};
 pub use claude_portable::{default_claude_portable_dir, ClaudePortableCloneReport};
-pub use claude_portal::{ClaudePortalApplyResult, ClaudePortalRemoveResult};
+pub use claude_portal::{
+    ClaudePortalApplyResult, ClaudePortalExtras, ClaudePortalRemoveResult, ClaudePortalWebAction,
+};
 pub use claude_statusline::{ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult};
 pub use codex::{
     CodexLocaleRevertStatus, CodexLocaleUpdateStatus, CodexLocalizeOptions, CodexLocalizeResult,
@@ -209,16 +213,20 @@ impl GuardedTargetLocks {
 }
 
 pub struct OperationCoordinator {
+    pub(crate) compatibility_history_error: std::sync::atomic::AtomicBool,
     pub shared_state: SharedStateRoot,
     pub path_guard: PathGuard,
     pub audit_store: AuditStore,
     pub flavor_id: String,
     pub codex_config_path: Option<PathBuf>,
     pub operation_tracker: OperationStateTracker,
+    antigravity_route_mirror: bool,
+    antigravity_portal_warning: std::sync::OnceLock<Box<dyn Fn(&'static str) + Send + Sync>>,
     pub signature_verifiers: SignatureVerifierRegistry,
     bundle_signer: std::sync::Arc<dyn electron_state::PreCommitBundleSigner>,
     pub(crate) catalog_evidence: crate::installer_trust::CatalogEvidence,
     pub(super) scan_digests: electron_state::ScanDigestCache,
+    pub(crate) host_integration: std::sync::Arc<dyn crate::host_integration::HostIntegration>,
 }
 
 impl OperationCoordinator {
@@ -229,20 +237,38 @@ impl OperationCoordinator {
         flavor_id: impl Into<String>,
     ) -> Self {
         Self {
+            compatibility_history_error: Default::default(),
             shared_state,
             path_guard,
             audit_store,
             flavor_id: flavor_id.into(),
             codex_config_path: None,
             operation_tracker: OperationStateTracker::new(),
+            antigravity_route_mirror: false,
+            antigravity_portal_warning: Default::default(),
             signature_verifiers: SignatureVerifierRegistry::conservative(),
             bundle_signer: std::sync::Arc::new(electron_state::PlatformBundleSigner),
             scan_digests: Default::default(),
             catalog_evidence: Default::default(),
+            host_integration: std::sync::Arc::new(crate::host_integration::NoopHostIntegration),
         }
+    }
+    pub fn with_host_integration(
+        mut self,
+        host_integration: std::sync::Arc<dyn crate::host_integration::HostIntegration>,
+    ) -> Self {
+        self.host_integration = host_integration;
+        self
     }
     pub fn with_codex_config_path(mut self, path: PathBuf) -> Self {
         self.codex_config_path = Some(path);
+        self
+    }
+    /// Only the Windows in-process portal consumes the dedicated gateway mirror.
+    /// The desktop shell supplies this capability from its embedded flavor.
+    pub fn with_antigravity_route_mirror(mut self, enabled: bool) -> Self {
+        self.antigravity_route_mirror =
+            cfg!(windows) && enabled && !self.flavor_id.eq_ignore_ascii_case("community");
         self
     }
     pub fn with_signature_verifiers(mut self, registry: SignatureVerifierRegistry) -> Self {
@@ -397,6 +423,12 @@ impl OperationCoordinator {
         spawner: impl FnOnce(&mut std::process::Command) -> Result<(), WorkbenchError>,
     ) -> Result<adapter_codex::CodexPortableLaunchSpec, WorkbenchError> {
         let spec = self.plan_codex_portable_launch(install_root)?;
+        let _ = self.sync_client_host_bindings_for_target(
+            "codex",
+            &spec.install_root,
+            Some(&spec.exe_path),
+            "portable",
+        );
         let mut cmd = adapter_codex::build_codex_portable_command(&spec);
         spawner(&mut cmd)?;
         let (_, root_id) = tx_engine::canonical_install_root_id(&spec.install_root)?;
@@ -472,7 +504,7 @@ impl OperationCoordinator {
         let working_dir = user_home_dir_for_launch(&canonical_root);
 
         #[cfg(windows)]
-        if adapter.kind == TargetApp::Codex && detected.read_only {
+        if matches!(adapter.kind, TargetApp::Codex | TargetApp::Claude) && detected.read_only {
             if let Some(aumid) = resolve_windows_store_aumid(&canonical_root) {
                 let mut cmd = std::process::Command::new("explorer.exe");
                 cmd.arg(format!("shell:AppsFolder\\{aumid}"))
@@ -560,6 +592,38 @@ impl OperationCoordinator {
             (c, exe)
         };
 
+        #[cfg(not(target_os = "macos"))]
+        if !detected.read_only {
+            let active_kind = match adapter.kind {
+                TargetApp::Claude => {
+                    if self
+                        .load_registered_portable_installations_checked()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|e| {
+                            e.app.eq_ignore_ascii_case("claude")
+                                && crate::claude_protocol::path_is_inside_root(
+                                    &e.install_root,
+                                    &canonical_root,
+                                )
+                        })
+                    {
+                        "portable"
+                    } else {
+                        "official-installer"
+                    }
+                }
+                TargetApp::Antigravity => "windows-user",
+                TargetApp::Codex => "portable",
+            };
+            let _ = self.sync_client_host_bindings_for_target(
+                app,
+                &canonical_root,
+                Some(&launched_path),
+                active_kind,
+            );
+        }
+
         spawner(&mut cmd).map_err(WorkbenchError::unknown)?;
         let (_, root_id) = tx_engine::canonical_install_root_id(&canonical_root)?;
         let _ = self.audit_store.try_push(AuditRecord {
@@ -583,6 +647,413 @@ impl OperationCoordinator {
             install_root: canonical_root.display().to_string(),
             launched_path: launched_path.display().to_string(),
         })
+    }
+
+    /// Best-effort unified protocol + shortcut synchronizer for all 3 clients (`claude`, `codex`,
+    /// `antigravity`). Always routes through `self.host_integration` (no-op in tests, native OS
+    /// Registry/COM in production builds).
+    pub(crate) fn sync_client_host_bindings_for_target(
+        &self,
+        app: &str,
+        install_root: &Path,
+        exe_path: Option<&Path>,
+        install_kind: &str,
+    ) -> Result<Option<PathBuf>, WorkbenchError> {
+        match app {
+            "codex" => {
+                if install_kind == "portable" {
+                    let (launch_exe, icon_exe) = if let Some(bytes) =
+                        self.host_integration.embedded_codex_launcher_bytes()
+                    {
+                        crate::shortcut_manager::ensure_codex_portable_launcher(
+                            install_root,
+                            bytes,
+                        )?
+                    } else if let Some(exe) = exe_path {
+                        (exe.to_path_buf(), exe.to_path_buf())
+                    } else {
+                        return Ok(None);
+                    };
+                    let display_name =
+                        crate::claude_protocol::client_progid_display_name("codex", "portable")
+                            .to_string();
+                    let _ = self.host_integration.sync_protocol(
+                        &self.shared_state,
+                        &crate::host_integration::ProtocolSyncRequest {
+                            app: "codex".into(),
+                            install_root: install_root.to_path_buf(),
+                            target_exe: launch_exe.clone(),
+                            icon_exe: icon_exe.clone(),
+                            display_name: display_name.clone(),
+                        },
+                    );
+                    let _ = self.host_integration.sync_shortcuts(
+                        &self.shared_state,
+                        &crate::shortcut_manager::ShortcutSyncSpec {
+                            app: "codex".into(),
+                            install_root: install_root.to_path_buf(),
+                            launch_exe: launch_exe.clone(),
+                            icon_exe,
+                            description: display_name,
+                            is_portable_copy: true,
+                        },
+                    );
+                    Ok(Some(launch_exe))
+                } else {
+                    let _ = self.host_integration.clear_or_restore_protocol(
+                        &self.shared_state,
+                        "codex",
+                        None,
+                        None,
+                    );
+                    let _ =
+                        self.host_integration
+                            .restore_shortcuts(&self.shared_state, "codex", None);
+                    Ok(None)
+                }
+            }
+            "claude" => {
+                if install_kind == "msix-store" {
+                    let _ = self.host_integration.clear_or_restore_protocol(
+                        &self.shared_state,
+                        "claude",
+                        None,
+                        None,
+                    );
+                    let _ =
+                        self.host_integration
+                            .restore_shortcuts(&self.shared_state, "claude", None);
+                    return Ok(None);
+                }
+                let Some(exe) = exe_path else {
+                    return Ok(None);
+                };
+                let display_name =
+                    crate::claude_protocol::client_progid_display_name("claude", install_kind)
+                        .to_string();
+                let _ = self.host_integration.sync_protocol(
+                    &self.shared_state,
+                    &crate::host_integration::ProtocolSyncRequest {
+                        app: "claude".into(),
+                        install_root: install_root.to_path_buf(),
+                        target_exe: exe.to_path_buf(),
+                        icon_exe: exe.to_path_buf(),
+                        display_name: display_name.clone(),
+                    },
+                );
+                if install_kind == "portable" {
+                    let _ = self.host_integration.sync_shortcuts(
+                        &self.shared_state,
+                        &crate::shortcut_manager::ShortcutSyncSpec {
+                            app: "claude".into(),
+                            install_root: install_root.to_path_buf(),
+                            launch_exe: exe.to_path_buf(),
+                            icon_exe: exe.to_path_buf(),
+                            description: display_name,
+                            is_portable_copy: true,
+                        },
+                    );
+                } else {
+                    // Switching back to Official Claude restores any backed-up official shortcuts
+                    // and removes the CCA-created portable Start Menu shortcut cleanly.
+                    let _ =
+                        self.host_integration
+                            .restore_shortcuts(&self.shared_state, "claude", None);
+                }
+                Ok(Some(exe.to_path_buf()))
+            }
+            "antigravity" => {
+                let Some(exe) = exe_path else {
+                    return Ok(None);
+                };
+                let status = self
+                    .host_integration
+                    .probe_protocol("antigravity", Some(&exe.display().to_string()));
+                if status.as_ref().is_some_and(|s| !s.matches_active_exe) {
+                    let _ = self.host_integration.sync_protocol(
+                        &self.shared_state,
+                        &crate::host_integration::ProtocolSyncRequest {
+                            app: "antigravity".into(),
+                            install_root: install_root.to_path_buf(),
+                            target_exe: exe.to_path_buf(),
+                            icon_exe: exe.to_path_buf(),
+                            display_name: crate::claude_protocol::client_progid_display_name(
+                                "antigravity",
+                                install_kind,
+                            )
+                            .to_string(),
+                        },
+                    );
+                }
+                Ok(Some(exe.to_path_buf()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Unified protocol & track sync command across Claude, Codex, and Antigravity.
+    /// Switches Claude channel (`"official"` vs `"store"`) when requested, synchronizes shortcuts
+    /// and HKCU protocol entries automatically, and optionally opens Windows Default Apps when a
+    /// competing Microsoft Store MSIX package requires one-time OS user confirmation.
+    pub fn sync_client_protocol_handler(
+        &self,
+        app: &str,
+        target_track: Option<&str>,
+        open_system_settings: bool,
+    ) -> Result<crate::ClaudeProtocolApplyResult, WorkbenchError> {
+        let normalized_app = app.trim().to_ascii_lowercase();
+        let spec =
+            crate::claude_protocol::protocol_spec_for_app(&normalized_app).ok_or_else(|| {
+                WorkbenchError::precondition(format!("不支持协议回调同步的客户端：{app}"))
+            })?;
+        let mut claude_snapshot = None;
+        let (active_track, install_kind, install_root_opt, exe_opt) = if normalized_app == "claude"
+        {
+            let requested = target_track
+                .map(crate::claude_protocol::normalize_track)
+                .transpose()?;
+            let saved = crate::claude_protocol::read_preferred_claude_track(&self.shared_state);
+            let snapshot = crate::scan::scan_claude_track(self, requested.or(saved.as_deref()))?;
+            let install = &snapshot.claude;
+            let active = snapshot
+                .claude_install_options
+                .iter()
+                .find(|o| o.active)
+                .map(|o| o.track.clone())
+                .unwrap_or_else(|| {
+                    if install.install_kind == "official-installer" {
+                        "official".into()
+                    } else {
+                        "store".into()
+                    }
+                });
+            if let Some(track) = requested {
+                if !install.detected || track != active {
+                    return Err(WorkbenchError::precondition(
+                        "该 Claude 版本已不可用，请刷新后重新选择。",
+                    ));
+                }
+                if saved.as_deref() != Some(track) {
+                    crate::claude_protocol::write_preferred_claude_track(
+                        &self.shared_state,
+                        track,
+                    )?;
+                }
+            }
+            let binding = (
+                active,
+                install.install_kind.clone(),
+                install.install_root.clone(),
+                install.exe_path.clone(),
+            );
+            claude_snapshot = Some(snapshot);
+            binding
+        } else {
+            let report = crate::scan::scan_all_apps_discovery_only(self)?;
+            match normalized_app.as_str() {
+                "codex" => (
+                    "store".to_string(),
+                    report.codex.install_kind.clone(),
+                    report.codex.install_root.clone(),
+                    report.codex.exe_path.clone(),
+                ),
+                "antigravity" => {
+                    let exe = report
+                        .antigravity
+                        .install_root
+                        .as_deref()
+                        .map(|r| Path::new(r).join("Antigravity.exe"))
+                        .filter(|p| p.is_file())
+                        .map(|p| p.display().to_string());
+                    (
+                        "official".to_string(),
+                        report.antigravity.install_kind.clone(),
+                        report.antigravity.install_root.clone(),
+                        exe,
+                    )
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        let display_name =
+            crate::claude_protocol::client_progid_display_name(&normalized_app, &install_kind)
+                .to_string();
+
+        if install_kind == "msix-store" {
+            let _ = self.host_integration.clear_or_restore_protocol(
+                &self.shared_state,
+                &normalized_app,
+                None,
+                None,
+            );
+            let _ =
+                self.host_integration
+                    .restore_shortcuts(&self.shared_state, &normalized_app, None);
+
+            let status_client = self
+                .host_integration
+                .probe_protocol(&normalized_app, exe_opt.as_deref())
+                .unwrap_or(crate::ClientProtocolStatus {
+                    scheme: spec.scheme.into(),
+                    cca_progid: spec.progid.into(),
+                    registered_command_exe: None,
+                    msix_protocol_present: true,
+                    matches_active_exe: false,
+                    win32_progid_registered: false,
+                    user_choice_progid: None,
+                });
+            let requires_system_default_selection =
+                status_client.user_choice_progid.as_deref() == Some(spec.progid);
+            let opened_system_settings =
+                if open_system_settings && requires_system_default_selection {
+                    self.host_integration.open_default_apps_settings().is_ok()
+                } else {
+                    false
+                };
+            let guidance: String = if requires_system_default_selection {
+                if opened_system_settings {
+                    format!(
+                        "已打开系统默认应用设置：请搜索「{}」并将默认应用切回微软商店原版。",
+                        spec.scheme
+                    )
+                } else {
+                    format!(
+                        "已切换至微软商店版；如需 {}:// 回到商店原版，请在系统默认应用中切回原版。",
+                        spec.scheme
+                    )
+                }
+            } else {
+                "已切换至微软商店版（保留所有版本与历史记录），点击「一键汉化」将自动创建便携副本。"
+                    .into()
+            };
+            let _ = self.audit_store.try_push(AuditRecord {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                app: normalized_app,
+                action: "client-track-sync".into(),
+                root_id: None,
+                tx_id: None,
+                target_path: install_root_opt.unwrap_or_default(),
+                before_sha256: None,
+                after_sha256: None,
+                backup_path: None,
+                files: vec![],
+                note: guidance.clone(),
+            });
+            return Ok(crate::ClaudeProtocolApplyResult {
+                claude_snapshot,
+                active_track,
+                display_name,
+                target_exe: exe_opt,
+                win32_registered: false,
+                requires_system_default_selection,
+                opened_system_settings,
+                status: crate::ClaudeProtocolStatus::from(&status_client),
+                guidance,
+            });
+        }
+
+        let install_root_str = install_root_opt.ok_or_else(|| {
+            WorkbenchError::precondition(format!("未检测到已安装的 {normalized_app} 客户端目录。"))
+        })?;
+        let install_root_path = PathBuf::from(&install_root_str);
+        self.path_guard.validate_allowed(&install_root_path)?;
+
+        let exe_path_buf = exe_opt.as_ref().map(PathBuf::from);
+        if let Some(ref exe) = exe_path_buf {
+            self.path_guard.validate_allowed(exe)?;
+        }
+
+        let bound_exe = self
+            .sync_client_host_bindings_for_target(
+                &normalized_app,
+                &install_root_path,
+                exe_path_buf.as_deref(),
+                &install_kind,
+            )?
+            .or(exe_path_buf)
+            .ok_or_else(|| {
+                WorkbenchError::precondition(format!(
+                    "未检测到可注册 {}:// 协议的 {} 可执行文件。",
+                    spec.scheme, normalized_app
+                ))
+            })?;
+        let bound_exe_str = bound_exe.display().to_string();
+
+        let status_client = self
+            .host_integration
+            .probe_protocol(&normalized_app, Some(&bound_exe_str))
+            .unwrap_or(crate::ClientProtocolStatus {
+                scheme: spec.scheme.into(),
+                cca_progid: spec.progid.into(),
+                registered_command_exe: Some(bound_exe_str.clone()),
+                msix_protocol_present: false,
+                matches_active_exe: true,
+                win32_progid_registered: true,
+                user_choice_progid: None,
+            });
+        let requires_system_default_selection = status_client.msix_protocol_present
+            && status_client.user_choice_progid.as_deref() != Some(spec.progid);
+        let opened_system_settings = if open_system_settings && requires_system_default_selection {
+            self.host_integration.open_default_apps_settings().is_ok()
+        } else {
+            false
+        };
+
+        let guidance = if requires_system_default_selection {
+            if opened_system_settings {
+                format!(
+                    "已打开系统默认应用：请搜索「{}」并选择「{}」确认一次，后续切换版本或升级都会自动跟随。",
+                    spec.scheme, display_name
+                )
+            } else {
+                format!(
+                    "已切换至「{}」并同步快捷方式与协议注册；因系统装有微软商店版，首次请在默认应用中确认一次 {}://。",
+                    display_name, spec.scheme
+                )
+            }
+        } else {
+            format!(
+                "已同步「{}」的快捷方式与 {}:// 登录回调。",
+                display_name, spec.scheme
+            )
+        };
+
+        let _ = self.audit_store.try_push(AuditRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            app: normalized_app,
+            action: "client-protocol-sync".into(),
+            root_id: None,
+            tx_id: None,
+            target_path: bound_exe_str.clone(),
+            before_sha256: None,
+            after_sha256: None,
+            backup_path: None,
+            files: vec![],
+            note: guidance.clone(),
+        });
+
+        Ok(crate::ClaudeProtocolApplyResult {
+            claude_snapshot,
+            active_track,
+            display_name,
+            target_exe: Some(bound_exe_str),
+            win32_registered: true,
+            requires_system_default_selection,
+            opened_system_settings,
+            status: crate::ClaudeProtocolStatus::from(&status_client),
+            guidance,
+        })
+    }
+
+    /// Switch preferred Claude Desktop channel (`"official"` vs `"store"`) and synchronize
+    /// shortcuts & `claude://` OAuth callback routing without deleting any version or history.
+    pub fn configure_claude_protocol_handler(
+        &self,
+        target_track: Option<&str>,
+        open_system_settings: bool,
+    ) -> Result<crate::ClaudeProtocolApplyResult, WorkbenchError> {
+        self.sync_client_protocol_handler("claude", target_track, open_system_settings)
     }
     fn ensure_writable_installation(
         &self,
@@ -673,6 +1144,11 @@ impl OperationCoordinator {
             }
         }
 
+        let _phase_guard = self.operation_tracker.enter(
+            format!("close-app-processes:{app}"),
+            "",
+            OperationPhase::Applying,
+        );
         let report = probe.close_matching_processes(app, &roots, &target_exes)?;
         if !report.closed_processes.is_empty() {
             let primary_root = roots.first();
@@ -748,13 +1224,19 @@ fn resolve_windows_store_aumid(install_root: &Path) -> Option<String> {
         return None;
     }
     let xml = std::fs::read_to_string(&manifest_path).ok()?;
-    let app_id = xml
-        .find("<Application ")
-        .and_then(|start| {
+    let lower_xml = xml.to_ascii_lowercase();
+    let app_id = lower_xml
+        .match_indices("<application")
+        .find_map(|(start, _)| {
+            let next_byte = xml.as_bytes().get(start + "<application".len()).copied()?;
+            if !next_byte.is_ascii_whitespace() {
+                return None;
+            }
             let end = xml[start..].find('>')? + start;
             let tag = &xml[start..=end];
-            let needle = "Id=\"";
-            let pos = tag.find(needle)?;
+            let lower_tag = &lower_xml[start..=end];
+            let needle = "id=\"";
+            let pos = lower_tag.find(needle)?;
             let rest = &tag[pos + needle.len()..];
             let close = rest.find('"')?;
             let id = rest[..close].trim();

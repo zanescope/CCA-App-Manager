@@ -2,6 +2,7 @@ import { useEffect, useId, useRef } from "react";
 import type { AuthEvidence } from "../../shared/ipc";
 
 export interface ConnectionVerifyWarning {
+  commitMode: "save" | "switch";
   clientName: string;
   syncedClientName: string | null;
   providerHost: string | null;
@@ -15,14 +16,14 @@ export interface ConnectionVerifyWarning {
 export interface ConnectionVerifyDialogProps {
   warning: ConnectionVerifyWarning | null;
   privacyMode: boolean;
-  onConfirmSave: () => void;
+  onConfirm: () => void;
   onCancel: () => void;
 }
 
 export function ConnectionVerifyDialog({
   warning,
   privacyMode,
-  onConfirmSave,
+  onConfirm,
   onCancel,
 }: ConnectionVerifyDialogProps) {
   const titleId = useId();
@@ -45,7 +46,8 @@ export function ConnectionVerifyDialog({
   if (!warning) return null;
 
   const { clientName, syncedClientName, providerHost, reason, statusCode, authEvidence, syncWarning, saving } = warning;
-  const targetLabel = syncedClientName ? `${clientName}与 ${syncedClientName}` : clientName;
+  const targetLabel = syncedClientName ? `${clientName} 和 ${syncedClientName}` : clientName;
+  const action = warning.commitMode === "save" ? "保存" : "应用";
   const displayReason =
     privacyMode && authEvidence === "redirect-blocked"
       ? `接口返回 HTTP ${statusCode ?? 302} 重定向（隐私模式已隐藏目标地址），已拦截跳转以防 API 密钥泄露。`
@@ -53,8 +55,8 @@ export function ConnectionVerifyDialog({
   const mayLackModelsEndpoint =
     statusCode === 404 || authEvidence === "invalid-payload" || authEvidence === "empty-model-list";
   const tip = mayLackModelsEndpoint
-    ? "部分中转站未开放 /models 列表接口；如确认接口地址、模型与 API 密钥无误，可点击「仍然保存」。"
-    : "建议先点击「返回修改」核对接口地址、协议与 API 密钥；如确认配置无误，也可点击「仍然保存」。";
+    ? `部分中转站未开放 /models 列表接口。确认接口地址、模型和 API 密钥无误后，可点击「仍然${action}」。`
+    : `建议先点击「返回修改」核对接口地址、协议和 API 密钥。确认配置无误后，可点击「仍然${action}」。`;
 
   return (
     <div
@@ -75,7 +77,7 @@ export function ConnectionVerifyDialog({
         <div className="modal-header">
           <div className="modal-title-group">
             <h2 id={titleId} className="modal-title">
-              接口验证未通过，是否仍要保存？
+              接口验证未通过，是否仍要{action}？
             </h2>
           </div>
           <button
@@ -91,7 +93,9 @@ export function ConnectionVerifyDialog({
 
         <div id={descId} className="modal-body">
           <p className="modal-lead">
-            写入配置前未能验证当前接口与 API 密钥有效，直接保存可能导致 {targetLabel} 无法正常对话。
+            未能确认当前接口和 API 密钥是否有效。{warning.commitMode === "save"
+              ? "保存不会改变当前线路，但以后应用此配置时，"
+              : "如果继续保存并应用此配置，"}{targetLabel} 可能无法正常对话。
           </p>
 
           <div className="modal-process-box">
@@ -107,7 +111,7 @@ export function ConnectionVerifyDialog({
 
           {syncWarning && (
             <p className="inline-tip m-0">
-              {syncedClientName ? `${syncedClientName} 预检未通过（${syncWarning}），仍然保存时仅写入 ${clientName}。` : syncWarning}
+              {syncedClientName ? `${syncedClientName} 预检未通过（${syncWarning}），本次仅为 ${clientName} ${action}配置。` : syncWarning}
             </p>
           )}
 
@@ -129,9 +133,9 @@ export function ConnectionVerifyDialog({
             className="btn btn-primary"
             disabled={saving}
             aria-busy={saving}
-            onClick={onConfirmSave}
+            onClick={onConfirm}
           >
-            {saving ? "正在保存…" : "仍然保存"}
+            {saving ? `正在${action}…` : `仍然${action}`}
           </button>
         </div>
       </div>

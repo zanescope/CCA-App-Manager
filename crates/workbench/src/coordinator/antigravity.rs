@@ -229,6 +229,13 @@ impl OperationCoordinator {
             session.adapter.kind,
             options.locale,
         )?;
+        let choice = crate::compatibility::Change::language(
+            options.locale,
+            options.brand_title_mode,
+            false,
+            options.override_pack_dir.as_deref(),
+            &pack_source_kind,
+        );
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
@@ -345,6 +352,7 @@ impl OperationCoordinator {
                     block_reason: None,
                     files: vec![],
                 };
+                self.remember_compatibility(&session.target, choice);
                 return Ok(AntigravityLocalizeResult {
                     patch: VersionedPatchResult {
                         tx_id: tx_id.to_string(),
@@ -393,6 +401,7 @@ impl OperationCoordinator {
             (vec![], vec![])
         };
 
+        self.remember_compatibility(&session.target, choice);
         Ok(AntigravityLocalizeResult {
             patch,
             preload_entry_path: plan.preload_entry_path,

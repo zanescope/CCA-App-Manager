@@ -1,6 +1,7 @@
+use super::json::{merge_field, object, set, store_restored, Object};
 use super::{base_url_without_v1, file, Client, ProfileError, ProfileFiles, ProviderProfile};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 pub(super) const SETTINGS: &str = "settings.json";
 pub(super) const DESKTOP: &str = "claude_desktop_config.json";
@@ -17,62 +18,6 @@ const ENV: [&str; 8] = [
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "CLAUDE_CODE_SUBAGENT_MODEL",
 ];
-
-type Object = Map<String, Value>;
-fn object(bytes: Option<&[u8]>, path: &'static str) -> Result<Object, ProfileError> {
-    bytes
-        .map(|v| serde_json::from_slice(v).map_err(|_| ProfileError::Invalid(path)))
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
-fn encode(obj: &Object) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec_pretty(obj).expect("serializing a JSON object into memory");
-    bytes.push(b'\n');
-    bytes
-}
-
-fn set(files: &mut ProfileFiles, name: &str, obj: &Object) {
-    files.insert(name.into(), Some(encode(obj)));
-}
-
-fn merge_field(
-    current: &mut Object,
-    name: &str,
-    old: &Object,
-    applied: &Object,
-    path: &'static str,
-) -> Result<(), ProfileError> {
-    if current.get(name) == old.get(name) {
-        return Ok(());
-    }
-    if current.get(name) != applied.get(name) {
-        return Err(ProfileError::Conflict(path));
-    }
-    match old.get(name) {
-        Some(v) => {
-            current.insert(name.into(), v.clone());
-        }
-        None => {
-            current.remove(name);
-        }
-    }
-    Ok(())
-}
-
-fn store_restored(
-    out: &mut ProfileFiles,
-    path: &'static str,
-    original: Option<&[u8]>,
-    restored: &Object,
-) -> Result<(), ProfileError> {
-    if *restored == object(original, path)? {
-        out.insert(path.into(), original.map(<[u8]>::to_vec));
-    } else {
-        set(out, path, restored);
-    }
-    Ok(())
-}
 
 fn env(settings: &Object) -> Result<Object, ProfileError> {
     settings
@@ -196,7 +141,8 @@ fn code_official(
     } else {
         settings.insert("env".into(), Value::Object(vars));
     }
-    store_restored(out, SETTINGS, prior, &settings)
+    store_restored(out, SETTINGS, prior, &old, &settings);
+    Ok(())
 }
 
 fn models(profile: &ProviderProfile) -> Result<Vec<Value>, ProfileError> {
@@ -330,6 +276,101 @@ fn same_gateway(now: &Object, expected: &Object) -> bool {
             .all(|(k, v)| k == key || expected.get(k) == Some(v))
 }
 
+/// The in-app switch updates these selectors without writing CCA's transaction
+/// pointer. A retained gateway file alone does not mean it is in use.
+pub(crate) fn desktop_is_official(
+    live: &ProfileFiles,
+    applied_entry: Option<&[u8]>,
+) -> Result<bool, ProfileError> {
+    let settings = object(file(live, DESKTOP)?, DESKTOP)?;
+    let meta = object(file(live, META)?, META)?;
+    if let Some(id) = meta
+        .get("appliedId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if id == ID {
+            return Ok(false);
+        }
+        if !is_official_desktop_entry(applied_entry)? {
+            // The plugin can select a stock Default entry before its empty
+            // backing file exists. Don't infer Official for an unknown ID.
+            if applied_entry.is_some()
+                || !entries(&meta)?.iter().any(|v| {
+                    v.get("id").and_then(Value::as_str) == Some(id)
+                        && v.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.eq_ignore_ascii_case("Default"))
+                })
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(check_desktop_mode(&settings, &meta, applied_entry).is_ok())
+}
+
+pub(crate) fn desktop_gateway_matches(
+    live: &ProfileFiles,
+    applied: &ProfileFiles,
+) -> Result<bool, ProfileError> {
+    Ok(same_gateway(
+        &object(file(live, GATEWAY)?, GATEWAY)?,
+        &object(file(applied, GATEWAY)?, GATEWAY)?,
+    ))
+}
+
+/// Desktop can reselect the CCA entry itself and re-encode the gateway token
+/// while the workbench still records Official. Treat only that *active* entry
+/// like a running provider. Never accept a changed inactive file or reuse its
+/// token for authentication. Keep its exact bytes for the return to Official.
+pub(crate) fn reselected_desktop_baseline(
+    live: &ProfileFiles,
+    prior: &ProfileFiles,
+    applied: &ProfileFiles,
+) -> Result<Option<ProfileFiles>, ProfileError> {
+    let mut settings = object(file(live, DESKTOP)?, DESKTOP)?;
+    let mut meta = object(file(live, META)?, META)?;
+    if settings.get("deploymentMode").and_then(Value::as_str) != Some("3p")
+        || meta.get("appliedId").and_then(Value::as_str) != Some(ID)
+    {
+        return Ok(None);
+    }
+    let records = entries(&meta)?;
+    let old_records = entries(&object(file(applied, META)?, META)?)?;
+    let mut ours = records.iter().filter(|entry| managed(entry));
+    let mut expected = old_records.iter().filter(|entry| managed(entry));
+    let record = ours.next().ok_or(ProfileError::Conflict(META))?;
+    if expected.next() != Some(record)
+        || ours.next().is_some()
+        || expected.next().is_some()
+        || has_desktop_third_party_keys(&settings)
+        || !desktop_gateway_matches(live, applied)?
+    {
+        return Err(ProfileError::Conflict(GATEWAY));
+    }
+    let old_meta = object(file(prior, META)?, META)?;
+    settings.insert("deploymentMode".into(), "1p".into());
+    if let Some(id) = old_meta
+        .get("appliedId")
+        .and_then(Value::as_str)
+        .filter(|id| {
+            *id != ID
+                && records
+                    .iter()
+                    .any(|entry| entry.get("id").and_then(Value::as_str) == Some(*id))
+        })
+    {
+        meta.insert("appliedId".into(), id.into());
+    } else {
+        meta.remove("appliedId");
+    }
+    let mut baseline = live.clone();
+    set(&mut baseline, DESKTOP, &settings);
+    set(&mut baseline, META, &meta);
+    Ok(Some(baseline))
+}
+
 pub(super) fn desktop_provider(
     current: &ProfileFiles,
     profile: &ProviderProfile,
@@ -337,6 +378,48 @@ pub(super) fn desktop_provider(
     previous: Option<(&ProfileFiles, &str)>,
     dormant: Option<&DormantGateway>,
     applied_entry: Option<&[u8]>,
+) -> Result<ProfileFiles, ProfileError> {
+    desktop_provider_with_mode(
+        current,
+        profile,
+        api_key,
+        previous,
+        dormant,
+        applied_entry,
+        "3p",
+    )
+}
+
+/// Write a dormant CCA-managed 3P profile into `configLibrary/` while keeping
+/// `claude_desktop_config.json` on `"1p"` so the running 1P Claude Desktop does not need
+/// to exit and its in-process portal can immediately switch into 3P on demand.
+pub(super) fn desktop_dormant_provider(
+    current: &ProfileFiles,
+    profile: &ProviderProfile,
+    api_key: &str,
+    previous: Option<(&ProfileFiles, &str)>,
+    dormant: Option<&DormantGateway>,
+    applied_entry: Option<&[u8]>,
+) -> Result<ProfileFiles, ProfileError> {
+    desktop_provider_with_mode(
+        current,
+        profile,
+        api_key,
+        previous,
+        dormant,
+        applied_entry,
+        "1p",
+    )
+}
+
+fn desktop_provider_with_mode(
+    current: &ProfileFiles,
+    profile: &ProviderProfile,
+    api_key: &str,
+    previous: Option<(&ProfileFiles, &str)>,
+    dormant: Option<&DormantGateway>,
+    applied_entry: Option<&[u8]>,
+    deployment_mode: &str,
 ) -> Result<ProfileFiles, ProfileError> {
     let mut settings = object(file(current, DESKTOP)?, DESKTOP)?;
     let mut meta = object(file(current, META)?, META)?;
@@ -369,7 +452,11 @@ pub(super) fn desktop_provider(
         }
         _ => return Err(ProfileError::Conflict(GATEWAY)),
     };
-    check_desktop_mode(&settings, &meta, applied_entry)?;
+    let owned_applied =
+        previous_gateway.is_some() && meta.get("appliedId").and_then(Value::as_str) == Some(ID);
+    if !owned_applied {
+        check_desktop_mode(&settings, &meta, applied_entry)?;
+    }
     // The applied entry controls inference. The separate 3p preference also covers
     // releases that remember the user's last choice at sign-in.
     let gateway = json!({"inferenceProvider":"gateway","deploymentMode":"3p","inferenceCredentialKind":"static","inferenceGatewayBaseUrl":base_url_without_v1(&profile.base_url),
@@ -378,8 +465,29 @@ pub(super) fn desktop_provider(
         entries.push(json!({"id":ID,"name":"CCA"}));
     }
     meta.insert("entries".into(), entries.into());
-    meta.insert("appliedId".into(), ID.into());
-    settings.insert("deploymentMode".into(), "3p".into());
+    if deployment_mode == "3p" {
+        meta.insert("appliedId".into(), ID.into());
+    } else if meta.get("appliedId").and_then(Value::as_str) == Some(ID) {
+        let default_id = meta
+            .get("entries")
+            .and_then(Value::as_array)
+            .and_then(|list| {
+                list.iter().find_map(|entry| {
+                    let id = entry.get("id").and_then(Value::as_str)?;
+                    let name = entry.get("name").and_then(Value::as_str)?;
+                    (id != ID && name.eq_ignore_ascii_case("Default")).then(|| id.to_owned())
+                })
+            });
+        match default_id {
+            Some(id) => {
+                meta.insert("appliedId".into(), id.into());
+            }
+            None => {
+                meta.remove("appliedId");
+            }
+        }
+    }
+    settings.insert("deploymentMode".into(), deployment_mode.into());
     let mut out = current.clone();
     let desired_gateway = gateway.as_object().expect("object literal");
     if !previous_gateway
@@ -548,7 +656,7 @@ pub(crate) fn interrupted_desktop_official(
                 now.insert("entries".into(), list.into());
             }
         }
-        store_restored(&mut out, path, saved, &now)?;
+        store_restored(&mut out, path, saved, &official, &now);
     }
     validate_official_with_entry(Client::ClaudeDesktop, &out, applied_entry)?;
     Ok(out)
@@ -577,17 +685,22 @@ fn desktop_official(
         let prior = file(saved, path)?;
         let current = file(out, path)?;
         let expected = file(applied, path)?;
-        if path == DESKTOP && (current == expected || current == prior) {
+        let old = object(prior, path)?;
+        let prior_stale_3p =
+            path == DESKTOP && old.get(selector).and_then(Value::as_str) == Some("3p");
+        if path == DESKTOP && !prior_stale_3p && (current == expected || current == prior) {
             out.insert(path.into(), prior.map(<[u8]>::to_vec));
             continue;
         }
         if current.is_none() {
             return Err(ProfileError::Conflict(path));
         }
-        let old = object(prior, path)?;
         let after = object(expected, path)?;
         let mut obj = object(current, path)?;
         merge_field(&mut obj, selector, &old, &after, path)?;
+        if prior_stale_3p {
+            obj.insert(selector.into(), "1p".into());
+        }
         if path == META {
             let mut active = entries(&obj)?;
             let expected_entries = entries(&after)?;
@@ -598,6 +711,9 @@ fn desktop_official(
             }
             if !keep_gateway {
                 active.retain(|entry| !managed(entry));
+                if obj.get("appliedId").and_then(Value::as_str) == Some(ID) {
+                    obj.remove("appliedId");
+                }
                 if active.is_empty() && !old.contains_key("entries") {
                     obj.remove("entries");
                 } else {
@@ -605,9 +721,16 @@ fn desktop_official(
                 }
             }
         }
-        store_restored(out, path, prior, &obj)?;
+        store_restored(out, path, prior, &old, &obj);
     }
     Ok(())
+}
+
+fn has_desktop_third_party_keys(obj: &Object) -> bool {
+    obj.keys().any(|key| {
+        let lower = key.to_ascii_lowercase();
+        lower.starts_with("inference") || lower.contains("gateway") || lower.contains("apikey")
+    })
 }
 
 fn is_official_desktop_entry(bytes: Option<&[u8]>) -> Result<bool, ProfileError> {
@@ -622,11 +745,7 @@ fn is_official_desktop_entry(bytes: Option<&[u8]>) -> Result<bool, ProfileError>
     }
     // Stock Claude Desktop creates an empty `{}` "Default" entry in `configLibrary/`.
     // Treat it as official only when it contains zero third-party inference routing keys.
-    let has_third_party_key = entry.keys().any(|key| {
-        let lower = key.to_ascii_lowercase();
-        lower.starts_with("inference") || lower.contains("gateway") || lower.contains("apikey")
-    });
-    Ok(!has_third_party_key)
+    Ok(!has_desktop_third_party_keys(&entry))
 }
 
 fn check_desktop_mode(
@@ -641,6 +760,22 @@ fn check_desktop_mode(
                 .get("appliedId")
                 .is_none_or(|v| v.is_null() || v.as_str() == Some(""));
             if applied_empty || is_official_desktop_entry(applied_entry)? {
+                Ok(())
+            } else {
+                Err(ProfileError::Conflict(DESKTOP))
+            }
+        }
+        Some(Some("3p")) => {
+            // Claude Desktop can persist `"deploymentMode": "3p"` in `claude_desktop_config.json`
+            // while `configLibrary/_meta.json` still points to the stock empty `{}` "Default"
+            // entry (or has no appliedId) with zero third-party routing keys. Allow CCA to adopt
+            // it while still failing closed whenever an external 3P entry or dangling appliedId exists.
+            let applied_empty = meta
+                .get("appliedId")
+                .is_none_or(|v| v.is_null() || v.as_str() == Some(""));
+            if !has_desktop_third_party_keys(settings)
+                && (applied_empty || is_official_desktop_entry(applied_entry)?)
+            {
                 Ok(())
             } else {
                 Err(ProfileError::Conflict(DESKTOP))

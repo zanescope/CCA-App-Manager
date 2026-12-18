@@ -1,10 +1,20 @@
-//! Version-pinned plan for the in-process Windows Codex account sidebar.
+//! Structural plan for the in-process Windows Codex account sidebar.
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use asar_core::{integrity::read_embedded_asar_hash_file, open_header, AsarPatchSpec};
+use asar_core::{
+    integrity::read_embedded_asar_hash_file, open_header, AsarPatchSpec, ParsedAsar,
+    ReplacementSink,
+};
 use serde::Serialize;
 use std::{fs, io::ErrorKind, path::Path};
 use url::{Host, Url};
+
+#[path = "../../shared/balance_helper.rs"]
+mod balance_helper;
+#[path = "../../shared/portal_compat.rs"]
+mod portal_compat;
+pub use portal_compat::PluginProbe;
+use portal_compat::{embedded, parsed_js, unique};
 
 #[derive(Debug)]
 pub struct SidebarBuild {
@@ -13,8 +23,6 @@ pub struct SidebarBuild {
     launcher_sha256: &'static str,
     webview_sha256: Option<&'static str>,
     main: &'static str,
-    local_host: &'static str,
-    windows_menu: Option<(&'static str, &'static str)>,
 }
 
 const LEGACY_VERSION: &str = "26.1120.6357.0";
@@ -25,8 +33,6 @@ const BUILDS: [SidebarBuild; 2] = [
         launcher_sha256: "3faf2e19ac473cffee6b2b27199bd922b5aedeb3c9f5b7c73f2f488f3824bbb3",
         webview_sha256: None,
         main: ".vite/build/early-bootstrap-916-47f4a741fd176386.js",
-        local_host: "oI.n",
-        windows_menu: None,
     },
     SidebarBuild {
         version: "26.1123.13983.0",
@@ -34,11 +40,6 @@ const BUILDS: [SidebarBuild; 2] = [
         launcher_sha256: "3a79fd7b59256a5c82ab449aeb5cb665d075be007621ee62a500b40f9097b612",
         webview_sha256: Some("5609ffc31be92c3fea3193bec625386595bdb74b84c48916c096d6ebe191c578"),
         main: ".vite/build/early-bootstrap-916-77d26895ff826498.js",
-        local_host: "oC.n",
-        windows_menu: Some((
-            "eZ=th.Menu.buildFromTemplate(eQ)",
-            "eZ=th.Menu.buildFromTemplate(require(\"./cca-account-portal.cjs\").withWindowsMenu(eQ,tm.JzA.view))",
-        )),
     },
 ];
 
@@ -51,6 +52,16 @@ const ROUTE_DISABLED: &str = "const routeSwitchEnabled = false;";
 const WINDOWS_ENTRYPOINTS_DISABLED: &str = "const windowsEntrypoints = false;";
 const EMPTY_WEB_ACTIONS: &str = "const webActions = [];";
 const BALANCE_ENABLED: &str = "const balanceEnabled = true;";
+const STUB_CJS_MODULE: &[u8] = b"\"use strict\";\nmodule.exports = {};\n";
+const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
+
+pub const CCA_CODEX_PORTAL_BEGIN: &str = "/* CCA_CODEX_PORTAL_BEGIN */";
+pub const CCA_CODEX_PORTAL_END: &str = "/* CCA_CODEX_PORTAL_END */";
+const CCA_CODEX_PORTAL_ORIG_BEGIN: &str = "/* CCA_CODEX_PORTAL_ORIG */";
+const CCA_CODEX_PORTAL_ORIG_END: &str = "/* CCA_CODEX_PORTAL_ORIG_END */";
+
+pub const CODEX_SIDEBAR_PRELOAD_ENTRY: &str = PRELOAD;
+pub const CODEX_SIDEBAR_OWNED_ENTRIES: &[&str] = &[MARKER, MODULE, ROUTE_MODULE, ROUTE_ADDON];
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +69,8 @@ pub struct AccountSidebarPolicy {
     fixture: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     balance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance_helper: Option<(String, String)>,
     validation: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     balance_cooldown_ms: Option<u64>,
@@ -72,9 +85,15 @@ pub struct AccountSidebarPolicy {
     web_actions: Vec<WebAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     route_switch: Option<RouteSwitchPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brand_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    badge_icon_data_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    theme_accent: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 struct WebAction {
     id: String,
     label: String,
@@ -93,6 +112,7 @@ struct RouteSwitchPolicy {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AccountSidebarBalanceFormat {
     ReportedBalance,
+    CnyUsage,
     UsdKeyBudget,
     UsdKeyLimit,
     Sub2ApiUsage,
@@ -131,10 +151,14 @@ pub enum SidebarError {
     Endpoint,
     #[error("Codex 账户侧栏的网页操作无效。")]
     WebAction,
+    #[error("余额查询需要工作台的绝对路径和小写 SHA-256 摘要。")]
+    BalanceHelper,
     #[error("此 Codex 文件组合与受支持的 Windows 原版摘要不符。")]
     UnsupportedBuild,
-    #[error("Codex 原侧栏注入位置或启动器完整性摘要与固定构建不符。")]
+    #[error("Codex 原侧栏注入位置或启动器完整性摘要与受支持的布局不符。")]
     InvalidLayout,
+    #[error("检测到旧版 Codex 配置插件，请先移除配置插件后再执行此操作。")]
+    LegacySidebarRequiresRemoval,
     #[error(transparent)]
     Asar(#[from] asar_core::AsarError),
     #[error(transparent)]
@@ -214,6 +238,7 @@ impl AccountSidebarPolicy {
         Ok(Self {
             fixture: false,
             balance: balance.as_ref().map(|(url, _)| url.to_string()),
+            balance_helper: None,
             validation: validation.to_string(),
             balance_cooldown_ms: balance.map(|(_, cooldown)| cooldown),
             validation_cooldown_ms: u64::from(validation_cooldown_secs) * 1_000,
@@ -222,6 +247,9 @@ impl AccountSidebarPolicy {
             windows_menu: false,
             web_actions: Vec::new(),
             route_switch: None,
+            brand_name: None,
+            badge_icon_data_url: None,
+            theme_accent: None,
         })
     }
 
@@ -233,6 +261,7 @@ impl AccountSidebarPolicy {
         Ok(Self {
             fixture: true,
             balance: Some(format!("http://127.0.0.1:{port}/balance")),
+            balance_helper: None,
             validation: format!("http://127.0.0.1:{port}/v1/models"),
             balance_cooldown_ms: Some(750),
             validation_cooldown_ms: 750,
@@ -241,6 +270,9 @@ impl AccountSidebarPolicy {
             windows_menu: false,
             web_actions: Vec::new(),
             route_switch: None,
+            brand_name: None,
+            badge_icon_data_url: None,
+            theme_accent: None,
         })
     }
 
@@ -251,7 +283,25 @@ impl AccountSidebarPolicy {
         Ok(policy)
     }
 
+    /// The executable and digest are supplied only by the native installer.
+    pub fn with_balance_helper(mut self, helper: Option<(String, String)>) -> Self {
+        if self.balance.is_some() && !self.fixture {
+            self.balance_helper = helper;
+        }
+        self
+    }
+
+    fn validate_balance_helper(&self) -> Result<(), SidebarError> {
+        if let Some((exe, digest)) = &self.balance_helper {
+            if !balance_helper::valid(exe, digest) {
+                return Err(SidebarError::BalanceHelper);
+            }
+        }
+        Ok(())
+    }
+
     pub fn signature(&self) -> Result<String, SidebarError> {
+        self.validate_balance_helper()?;
         Ok(asar_core::sha256_hex(&serde_json::to_vec(self)?))
     }
 
@@ -266,8 +316,10 @@ impl AccountSidebarPolicy {
     ) -> Result<Self, SidebarError> {
         let mut allowed = Vec::<WebAction>::new();
         for (id, label, url) in actions {
-            if !matches!(id, "homepage" | "balance" | "recharge" | "usage" | "keys")
-                || allowed.iter().any(|action| action.id == id)
+            if !matches!(
+                id,
+                "website" | "homepage" | "balance" | "recharge" | "usage" | "keys"
+            ) || allowed.iter().any(|action| action.id == id)
                 || label.is_empty()
                 || label.len() > 128
                 || label.trim() != label
@@ -298,6 +350,55 @@ impl AccountSidebarPolicy {
             allowed_hosts: allowed_hosts.into_iter().collect(),
         });
         self
+    }
+
+    pub fn with_branding(
+        mut self,
+        brand_name: &str,
+        badge_icon_data_url: Option<&str>,
+        theme_accent: Option<&str>,
+    ) -> Result<Self, SidebarError> {
+        let name = brand_name.trim();
+        if name.is_empty()
+            || name.len() > 128
+            || name.chars().any(char::is_control)
+            || name.contains(CCA_CODEX_PORTAL_BEGIN)
+            || name.contains(CCA_CODEX_PORTAL_END)
+        {
+            return Err(SidebarError::WebAction);
+        }
+        let icon = match badge_icon_data_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let valid = raw.starts_with("data:image/svg+xml;base64,")
+                    || raw.starts_with("data:image/png;base64,");
+                if !valid
+                    || raw.len() > 700_000
+                    || raw.chars().any(char::is_control)
+                    || raw.contains(CCA_CODEX_PORTAL_BEGIN)
+                    || raw.contains(CCA_CODEX_PORTAL_END)
+                {
+                    return Err(SidebarError::WebAction);
+                }
+                Some(raw.to_owned())
+            }
+            None => None,
+        };
+        let accent = match theme_accent.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                if raw.len() != 7
+                    || !raw.starts_with('#')
+                    || !raw[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(SidebarError::WebAction);
+                }
+                Some(raw.to_owned())
+            }
+            None => None,
+        };
+        self.brand_name = Some(name.to_owned());
+        self.badge_icon_data_url = icon;
+        self.theme_accent = accent;
+        Ok(self)
     }
 
     pub fn origin(&self) -> String {
@@ -370,24 +471,78 @@ pub fn sidebar_webview_sha256(archive: &Path) -> Result<Option<String>, SidebarE
     }
 }
 
-pub fn has_account_sidebar(path: &Path) -> Result<bool, SidebarError> {
-    let parsed = open_header(path)?;
-    Ok(parsed.entry(MARKER).is_some() && parsed.entry(MODULE).is_some())
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsMenuAnchor {
+    pub call_anchor: String,
+    pub call_prefix: String,
+    pub template_var: String,
+    pub menu_ids_expr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSidebarLayout {
+    pub version: String,
+    pub main_chunk: String,
+    pub connection_anchor: String,
+    pub local_host_expr: String,
+    pub windows_menu: Option<WindowsMenuAnchor>,
+    pub already_installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledSidebarInfo {
+    pub schema_version: u8,
+    pub version: String,
+    pub main_chunk: Option<String>,
 }
 
 #[derive(serde::Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct InstallMarker<'a> {
+struct InstallMarker {
     schema_version: u8,
-    version: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    main_chunk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed: Option<bool>,
+}
+
+fn read_install_marker(parsed: &ParsedAsar) -> Result<Option<InstallMarker>, SidebarError> {
+    let Some(marker) = parsed.entry(MARKER) else {
+        return Ok(None);
+    };
+    if parsed.entry(MODULE).is_none() {
+        return Ok(None);
+    }
+    if marker.size > 512 || marker.unpacked || marker.is_symlink {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let decoded: InstallMarker = serde_json::from_slice(&parsed.read_entry_bytes(MARKER)?)?;
+    Ok(Some(decoded))
+}
+
+pub fn has_account_sidebar_in_parsed(parsed: &ParsedAsar) -> Result<bool, SidebarError> {
+    let Some(marker) = read_install_marker(parsed)? else {
+        return Ok(false);
+    };
+    Ok(marker.removed != Some(true))
+}
+
+pub fn has_account_sidebar(path: &Path) -> Result<bool, SidebarError> {
+    let parsed = open_header(path)?;
+    has_account_sidebar_in_parsed(&parsed)
 }
 
 fn marker_build(
     marker: &[u8],
     webview: Option<&str>,
 ) -> Result<&'static SidebarBuild, SidebarError> {
-    let marker: InstallMarker<'_> = serde_json::from_slice(marker)?;
-    let version = match (marker.schema_version, marker.version) {
+    let marker: InstallMarker = serde_json::from_slice(marker)?;
+    if marker.removed == Some(true) {
+        return Err(SidebarError::UnsupportedBuild);
+    }
+    let version = match (marker.schema_version, marker.version.as_deref()) {
         (1, None) => LEGACY_VERSION,
         (2, Some(version)) => version,
         _ => return Err(SidebarError::InvalidLayout),
@@ -396,6 +551,14 @@ fn marker_build(
         .iter()
         .find(|build| build.version == version && build.webview_sha256 == webview)
         .ok_or(SidebarError::UnsupportedBuild)
+}
+
+/// Fast check for whether the Codex in-process account sidebar marker is currently active.
+pub fn has_installed_sidebar_marker(archive: &Path) -> bool {
+    let Ok(parsed) = open_header(archive) else {
+        return false;
+    };
+    has_account_sidebar_in_parsed(&parsed).unwrap_or(false)
 }
 
 pub fn installed_sidebar_build(
@@ -409,10 +572,542 @@ pub fn installed_sidebar_build(
     if parsed.entry(MODULE).is_none() {
         return Ok(None);
     }
-    if marker.size > 256 || marker.unpacked || marker.is_symlink {
+    if marker.size > 512 || marker.unpacked || marker.is_symlink {
         return Err(SidebarError::InvalidLayout);
     }
-    marker_build(&parsed.read_entry_bytes(MARKER)?, webview).map(Some)
+    let bytes = parsed.read_entry_bytes(MARKER)?;
+    let decoded: InstallMarker = serde_json::from_slice(&bytes)?;
+    if decoded.removed == Some(true) {
+        return Ok(None);
+    }
+    marker_build(&bytes, webview).map(Some)
+}
+
+pub fn installed_sidebar_info(
+    archive: &Path,
+    webview: Option<&str>,
+) -> Result<Option<InstalledSidebarInfo>, SidebarError> {
+    let parsed = open_header(archive)?;
+    let Some(marker) = read_install_marker(&parsed)? else {
+        return Ok(None);
+    };
+    if marker.removed == Some(true) {
+        return Ok(None);
+    }
+    match marker.schema_version {
+        1 => {
+            if marker.version.is_some() || webview.is_some() {
+                return Err(SidebarError::InvalidLayout);
+            }
+            Ok(Some(InstalledSidebarInfo {
+                schema_version: 1,
+                version: LEGACY_VERSION.to_owned(),
+                main_chunk: Some(BUILDS[0].main.to_owned()),
+            }))
+        }
+        2 => {
+            let version = marker.version.ok_or(SidebarError::InvalidLayout)?;
+            let build = BUILDS
+                .iter()
+                .find(|build| build.version == version && build.webview_sha256 == webview)
+                .ok_or(SidebarError::UnsupportedBuild)?;
+            Ok(Some(InstalledSidebarInfo {
+                schema_version: 2,
+                version: build.version.to_owned(),
+                main_chunk: Some(build.main.to_owned()),
+            }))
+        }
+        3 => {
+            let version = marker.version.ok_or(SidebarError::InvalidLayout)?;
+            let main_chunk = marker.main_chunk.ok_or(SidebarError::InvalidLayout)?;
+            if parsed.entry(&main_chunk).is_none() {
+                return Err(SidebarError::InvalidLayout);
+            }
+            Ok(Some(InstalledSidebarInfo {
+                schema_version: 3,
+                version,
+                main_chunk: Some(main_chunk),
+            }))
+        }
+        _ => Err(SidebarError::InvalidLayout),
+    }
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && is_js_ident_start(bytes[0])
+        && bytes[1..].iter().all(|&b| is_js_ident_continue(b))
+}
+
+fn is_js_member_chain(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    is_js_ident(first) && parts.all(is_js_ident)
+}
+
+fn is_local_host_expr(s: &str) -> bool {
+    if s == "\"local\"" || s == "'local'" {
+        return true;
+    }
+    let Some((obj, prop)) = s.split_once('.') else {
+        return false;
+    };
+    obj != "this" && is_js_ident(obj) && is_js_ident(prop)
+}
+
+/// Remove all inline `CCA_CODEX_PORTAL_BEGIN..END` sentinel blocks from a main-process chunk,
+/// restoring any wrapped `CCA_CODEX_PORTAL_ORIG..ORIG_END` expression byte-for-byte.
+pub fn strip_codex_portal_inline_sentinels(source: &str) -> Result<String, SidebarError> {
+    let mut out = source.to_owned();
+    loop {
+        let start = out.find(CCA_CODEX_PORTAL_BEGIN);
+        let end = out.find(CCA_CODEX_PORTAL_END);
+        match (start, end) {
+            (None, None) => {
+                if out.contains(CCA_CODEX_PORTAL_ORIG_BEGIN)
+                    || out.contains(CCA_CODEX_PORTAL_ORIG_END)
+                {
+                    return Err(SidebarError::InvalidLayout);
+                }
+                return Ok(out);
+            }
+            (Some(s), Some(e)) if s < e => {
+                let inner = &out[s + CCA_CODEX_PORTAL_BEGIN.len()..e];
+                if inner.contains(CCA_CODEX_PORTAL_BEGIN) {
+                    return Err(SidebarError::InvalidLayout);
+                }
+                let replacement = if inner.contains(CCA_CODEX_PORTAL_ORIG_BEGIN)
+                    || inner.contains(CCA_CODEX_PORTAL_ORIG_END)
+                {
+                    if inner.matches(CCA_CODEX_PORTAL_ORIG_BEGIN).count() != 1
+                        || inner.matches(CCA_CODEX_PORTAL_ORIG_END).count() != 1
+                    {
+                        return Err(SidebarError::InvalidLayout);
+                    }
+                    let os = inner
+                        .find(CCA_CODEX_PORTAL_ORIG_BEGIN)
+                        .ok_or(SidebarError::InvalidLayout)?;
+                    let oe = inner
+                        .find(CCA_CODEX_PORTAL_ORIG_END)
+                        .ok_or(SidebarError::InvalidLayout)?;
+                    if os >= oe {
+                        return Err(SidebarError::InvalidLayout);
+                    }
+                    inner[os + CCA_CODEX_PORTAL_ORIG_BEGIN.len()..oe].to_owned()
+                } else {
+                    String::new()
+                };
+                out.replace_range(s..e + CCA_CODEX_PORTAL_END.len(), &replacement);
+            }
+            _ => return Err(SidebarError::InvalidLayout),
+        }
+    }
+}
+
+/// Remove the appended `CCA_CODEX_PORTAL_BEGIN..END` block from `.vite/build/preload.js`,
+/// restoring exact original preload bytes.
+pub fn strip_codex_portal_preload_sentinels(source: &str) -> Result<String, SidebarError> {
+    let mut out = source.to_owned();
+    loop {
+        let start = out.find(CCA_CODEX_PORTAL_BEGIN);
+        let end = out.find(CCA_CODEX_PORTAL_END);
+        match (start, end) {
+            (None, None) => return Ok(out),
+            (Some(s), Some(e)) if s < e => {
+                let inner = &out[s + CCA_CODEX_PORTAL_BEGIN.len()..e];
+                if inner.contains(CCA_CODEX_PORTAL_BEGIN) {
+                    return Err(SidebarError::InvalidLayout);
+                }
+                let remove_start = if s > 0 && out.as_bytes()[s - 1] == b'\n' {
+                    s - 1
+                } else {
+                    s
+                };
+                let mut remove_end = e + CCA_CODEX_PORTAL_END.len();
+                if out.as_bytes().get(remove_end) == Some(&b'\n') {
+                    remove_end += 1;
+                }
+                out.replace_range(remove_start..remove_end, "");
+            }
+            _ => return Err(SidebarError::InvalidLayout),
+        }
+    }
+}
+
+// A comma can delimit a sequence of expressions, but also function arguments
+// or array entries. Adding a call in either of the latter changes semantics.
+fn in_statement_list(tokens: &[oxc_parser::Token], source: &str) -> bool {
+    let mut depth = 0;
+    for token in tokens.iter().rev() {
+        match token.span().source_text(source) {
+            ")" | "]" | "}" => depth += 1,
+            "(" | "[" if depth == 0 => return false,
+            "{" if depth == 0 => return true,
+            "(" | "[" | "{" => depth -= 1,
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+// Lex once per candidate chunk. The inserted connection callback only supports
+// a static local host and an existing identifier, never calls or computed keys.
+fn parse_sidebar_anchors(source: &str) -> Result<Option<SidebarAnchors>, SidebarError> {
+    let arena = oxc_allocator::Allocator::default();
+    let js = parsed_js(&arena, source).ok_or(SidebarError::InvalidLayout)?;
+    let tokens = &js.tokens;
+    let text = |i: usize| tokens[i].span().source_text(source);
+    let mut found = None;
+    for (i, window) in tokens.windows(10).enumerate() {
+        if text(i) != "this"
+            || !window[..6]
+                .iter()
+                .map(|t| t.span().source_text(source))
+                .eq([
+                    "this",
+                    ".",
+                    "appServerConnectionRegistry",
+                    ".",
+                    "addConnection",
+                    "(",
+                ])
+        {
+            continue;
+        }
+        let comma = if text(i + 7) == "." { i + 9 } else { i + 7 };
+        if comma + 2 >= tokens.len()
+            || text(comma) != ","
+            || text(comma + 2) != ")"
+            || !is_js_ident(text(comma + 1))
+        {
+            continue;
+        }
+        let host = tokens[i + 6..comma]
+            .iter()
+            .map(|t| t.span().source_text(source))
+            .collect::<String>();
+        if !is_local_host_expr(&host) {
+            continue;
+        }
+        if (i > 0 && !matches!(text(i - 1), "{" | "}" | ";" | ","))
+            || (comma + 3 < tokens.len() && !matches!(text(comma + 3), "}" | ";" | ","))
+            || !in_statement_list(&tokens[..i], source)
+            || found.is_some()
+        {
+            return Err(SidebarError::InvalidLayout);
+        }
+        let call = &source[tokens[i].start() as usize..tokens[comma + 2].end() as usize];
+        found = Some((call.to_owned(), host));
+    }
+    let Some((connection_anchor, local_host_expr)) = found else {
+        return Ok(None);
+    };
+    // Replacement is by exact bytes. A duplicate in comments must not redirect
+    // the write to an earlier occurrence.
+    if source.matches(&connection_anchor).count() != 1 {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let windows_menu = menu_anchor(source, tokens)?;
+    Ok(Some(SidebarAnchors {
+        connection_anchor,
+        local_host_expr,
+        windows_menu,
+    }))
+}
+
+struct SidebarAnchors {
+    connection_anchor: String,
+    local_host_expr: String,
+    windows_menu: Option<WindowsMenuAnchor>,
+}
+
+fn menu_anchor(
+    source: &str,
+    tokens: &[oxc_parser::Token],
+) -> Result<Option<WindowsMenuAnchor>, SidebarError> {
+    // Bind the application menu to its adjacent edit-submenu lookup. Pop-up
+    // menus in the same bundle use buildFromTemplate too.
+    let text = |i: usize| tokens[i].span().source_text(source);
+    let mut found = None;
+    for (i, window) in tokens.windows(23).enumerate() {
+        if text(i + 6) != "buildFromTemplate"
+            || ![0, 2, 8, 11].iter().all(|&idx| is_js_ident(text(i + idx)))
+            || !window[..17]
+                .iter()
+                .map(|t| t.span().source_text(source))
+                .eq([
+                    text(i),
+                    "=",
+                    text(i + 2),
+                    ".",
+                    "Menu",
+                    ".",
+                    "buildFromTemplate",
+                    "(",
+                    text(i + 8),
+                    ")",
+                    ",",
+                    text(i + 11),
+                    "=",
+                    text(i),
+                    ".",
+                    "getMenuItemById",
+                    "(",
+                ])
+        {
+            continue;
+        }
+        let mut end = i + 17;
+        while end < tokens.len() && (text(end) == "." || is_js_ident(text(end))) {
+            end += 1;
+        }
+        if end < i + 20
+            || end + 2 >= tokens.len()
+            || text(end - 2) != "."
+            || text(end - 1) != "edit"
+            || text(end) != ")"
+            || !matches!(text(end + 1), "?." | ".")
+            || text(end + 2) != "submenu"
+        {
+            continue;
+        }
+        let ids = tokens[i + 17..end - 2]
+            .iter()
+            .map(|t| t.span().source_text(source))
+            .collect::<String>();
+        if !is_js_member_chain(&ids) {
+            continue;
+        }
+        let start = window[0].start() as usize;
+        let open = window[7].end() as usize;
+        let call = &source[start..window[9].end() as usize];
+        if found.is_some() || source.matches(call).count() != 1 {
+            return Err(SidebarError::InvalidLayout);
+        }
+        found = Some(WindowsMenuAnchor {
+            call_anchor: call.to_owned(),
+            call_prefix: source[start..open].to_owned(),
+            template_var: source[open..window[9].start() as usize].to_owned(),
+            menu_ids_expr: ids,
+        });
+    }
+    Ok(found)
+}
+
+pub fn inspect_sidebar_layout_in_parsed(
+    parsed: &ParsedAsar,
+) -> Result<ResolvedSidebarLayout, SidebarError> {
+    if !embedded(parsed, PRELOAD) {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let clean_preload = strip_codex_portal_preload_sentinels(&parsed.read_entry_utf8(PRELOAD)?)?;
+    if !portal_compat::valid_preload(&clean_preload, false) {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let already_installed = has_account_sidebar_in_parsed(parsed)?;
+
+    let mut found = None;
+    for entry in parsed.entries() {
+        let rel = entry.relative_path.as_str();
+        if entry.unpacked
+            || entry.is_symlink
+            || entry.offset.is_none()
+            || !rel.starts_with(".vite/build/")
+            || !(rel.ends_with(".js") || rel.ends_with(".cjs"))
+            || rel == PRELOAD
+            || rel.contains("/cca-")
+        {
+            continue;
+        }
+        let Ok(raw) = parsed.read_entry_utf8(rel) else {
+            continue;
+        };
+        if !raw.contains("appServerConnectionRegistry") || !raw.contains("addConnection") {
+            continue;
+        }
+        let clean = strip_codex_portal_inline_sentinels(&raw)?;
+        let Some(anchors) = parse_sidebar_anchors(&clean)? else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(SidebarError::InvalidLayout);
+        }
+        found = Some((rel.to_owned(), anchors));
+    }
+
+    let Some((main_chunk, anchors)) = found else {
+        return Err(SidebarError::InvalidLayout);
+    };
+    let version = parsed
+        .extract_package_version()
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    Ok(ResolvedSidebarLayout {
+        version,
+        main_chunk,
+        connection_anchor: anchors.connection_anchor,
+        local_host_expr: anchors.local_host_expr,
+        windows_menu: anchors.windows_menu,
+        already_installed,
+    })
+}
+
+pub fn inspect_sidebar_layout(archive: &Path) -> Result<ResolvedSidebarLayout, SidebarError> {
+    let parsed = open_header(archive)?;
+    inspect_sidebar_layout_in_parsed(&parsed)
+}
+
+/// The public build can inspect the layout without embedding opt-in binaries.
+pub fn probe_plugin(path: &Path) -> Result<PluginProbe, SidebarError> {
+    probe_plugin_with_assets(path, None)
+}
+
+pub fn probe_plugin_with_assets(
+    path: &Path,
+    assets: Option<AccountSidebarAssets<'_>>,
+) -> Result<PluginProbe, SidebarError> {
+    probe_archive(&open_header(path)?, assets, None)
+}
+
+/// Check the installed binding as well as the executable assets. The expected
+/// policy comes from the manager, never the installed application.
+pub fn probe_plugin_for_policy(
+    path: &Path,
+    assets: AccountSidebarAssets<'_>,
+    expected: &AccountSidebarPolicy,
+) -> Result<PluginProbe, SidebarError> {
+    probe_archive(&open_header(path)?, Some(assets), Some(expected))
+}
+
+// Only decode the presentation flags needed to reconstruct the deployed
+// preload. Never treat policy data from a client as an installation policy.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledFlags {
+    balance: Option<serde::de::IgnoredAny>,
+    route_switch: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    windows_menu: bool,
+    #[serde(default)]
+    web_actions: Vec<WebAction>,
+}
+
+fn probe_archive(
+    parsed: &ParsedAsar,
+    assets: Option<AccountSidebarAssets<'_>>,
+    policy: Option<&AccountSidebarPolicy>,
+) -> Result<PluginProbe, SidebarError> {
+    if let Some(policy) = policy {
+        policy.validate_balance_helper()?;
+        if policy.route_switch.is_some() != assets.is_some_and(|a| a.route_switch.is_some()) {
+            return Err(SidebarError::InvalidLayout);
+        }
+    }
+    let layout = inspect_sidebar_layout_in_parsed(parsed)?;
+    let main = parsed.read_entry_utf8(&layout.main_chunk)?;
+    let preload = parsed.read_entry_utf8(PRELOAD)?;
+    let marker = read_install_marker(parsed)?;
+    if !layout.already_installed {
+        if main.contains(CCA_CODEX_PORTAL_BEGIN)
+            || preload.contains(CCA_CODEX_PORTAL_BEGIN)
+            || (marker.is_none()
+                && (parsed.entry(MARKER).is_some() || parsed.entry(MODULE).is_some()))
+            || (marker.is_some() && parsed.read_entry_bytes(MODULE)? != STUB_CJS_MODULE)
+        {
+            return Err(SidebarError::InvalidLayout);
+        }
+        return Ok(PluginProbe::default());
+    }
+    let marker = marker.ok_or(SidebarError::InvalidLayout)?;
+    if marker.schema_version < 3 {
+        return Err(SidebarError::LegacySidebarRequiresRemoval);
+    }
+    if marker.schema_version != 3
+        || marker.main_chunk.as_ref() != Some(&layout.main_chunk)
+        || marker.version.is_none()
+        || !embedded(parsed, MODULE)
+        || unique(preload.match_indices(CCA_CODEX_PORTAL_BEGIN)).is_none()
+    {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let module = parsed.read_entry_bytes(MODULE)?;
+    if module.is_empty() || module == STUB_CJS_MODULE {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let binding = connection_prefix(&layout);
+    let raw = unique(main.match_indices(&binding))
+        .and_then(|(pos, _)| main[pos + binding.len()..].split_once(CCA_CODEX_PORTAL_END))
+        .and_then(|(policy, _)| policy.strip_suffix(')'))
+        .ok_or(SidebarError::InvalidLayout)?;
+    let flags: InstalledFlags =
+        serde_json::from_str(raw).map_err(|_| SidebarError::InvalidLayout)?;
+    let menu = layout.windows_menu.as_ref().filter(|_| flags.windows_menu);
+    if main.matches(CCA_CODEX_PORTAL_BEGIN).count() != 1 + usize::from(menu.is_some())
+        || menu.is_some_and(|wm| !main.contains(&menu_replacement(wm)))
+    {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let block = extract_preload_sentinel_block(&preload)?.ok_or(SidebarError::InvalidLayout)?;
+    let route = flags.route_switch.is_some();
+    if route && (!embedded(parsed, ROUTE_MODULE) || !embedded(parsed, ROUTE_ADDON)) {
+        return Err(SidebarError::InvalidLayout);
+    }
+    // The planner serializes the requested policy unchanged, even when the
+    // optional Windows menu anchor is absent from this version of Codex.
+    let policy_changed = match policy {
+        Some(policy) => serde_json::to_string(policy)? != raw,
+        None => false,
+    };
+    let outdated = if let Some(assets) = assets {
+        let expected = preload_block(
+            assets,
+            flags.balance.is_some(),
+            menu.is_some(),
+            &flags.web_actions,
+        )?;
+        let route_changed = match (route, assets.route_switch) {
+            (true, Some((js, native))) => {
+                parsed.read_entry_bytes(ROUTE_MODULE)? != js
+                    || parsed.read_entry_bytes(ROUTE_ADDON)? != native
+            }
+            (false, None) => false,
+            _ => true,
+        };
+        module != assets.main || block != expected || route_changed
+    } else {
+        !block.contains(PORTAL_WIDGET_JS)
+    };
+    Ok(PluginProbe {
+        installed: true,
+        outdated: outdated || policy_changed,
+    })
+}
+
+fn connection_prefix(layout: &ResolvedSidebarLayout) -> String {
+    format!(
+        "{}{CCA_CODEX_PORTAL_BEGIN},require(\"./cca-account-portal.cjs\").install(()=>this.appServerConnectionRegistry.getMaybeConnection({}),",
+        layout.connection_anchor, layout.local_host_expr,
+    )
+}
+
+fn menu_replacement(wm: &WindowsMenuAnchor) -> String {
+    format!(
+        "{prefix}{CCA_CODEX_PORTAL_BEGIN}require(\"./cca-account-portal.cjs\").withWindowsMenu({CCA_CODEX_PORTAL_ORIG_BEGIN}{tpl}{CCA_CODEX_PORTAL_ORIG_END},{ids}.view){CCA_CODEX_PORTAL_END})",
+        prefix = wm.call_prefix,
+        tpl = wm.template_var,
+        ids = wm.menu_ids_expr,
+    )
 }
 
 fn replace_anchor(source: &str, anchor: &str, replacement: &str) -> Result<String, SidebarError> {
@@ -422,67 +1117,30 @@ fn replace_anchor(source: &str, anchor: &str, replacement: &str) -> Result<Strin
     Ok(source.replacen(anchor, replacement, 1))
 }
 
-pub fn plan_account_sidebar(
-    archive: &Path,
-    launcher: &Path,
-    policy: &AccountSidebarPolicy,
+fn preload_block(
     assets: AccountSidebarAssets<'_>,
-) -> Result<AsarPatchSpec, SidebarError> {
-    let webview = sidebar_webview_sha256(archive)?;
-    let build = stock_sidebar_build(
-        &asar_core::file_sha256_hex(archive)?,
-        &asar_core::file_sha256_hex(launcher)?,
-        webview.as_deref(),
-    )?;
-    let parsed = open_header(archive)?;
-    if read_embedded_asar_hash_file(launcher, "app.asar")? != parsed.header_sha256()
-        || parsed.entry(MARKER).is_some()
-        || parsed.entry(MODULE).is_some()
-        || parsed.entry(ROUTE_MODULE).is_some()
-        || parsed.entry(ROUTE_ADDON).is_some()
-        || policy.route_switch.is_some() != assets.route_switch.is_some()
-    {
-        return Err(SidebarError::InvalidLayout);
-    }
-    let mut main = parsed.read_entry_utf8(build.main)?;
-    let host = build.local_host;
-    let anchor = format!("this.appServerConnectionRegistry.addConnection({host},C)");
-    let policy_json = serde_json::to_string(policy)?;
-    let binding = format!(
-        "{anchor},require(\"./cca-account-portal.cjs\").install(()=>this.appServerConnectionRegistry.getMaybeConnection({host}),{policy_json})"
-    );
-    main = replace_anchor(&main, &anchor, &binding)?;
-    if let Some((anchor, replacement)) = build.windows_menu.filter(|_| policy.windows_menu) {
-        main = replace_anchor(&main, anchor, replacement)?;
-    }
-    let mut spec = AsarPatchSpec::new();
-    spec.replace(build.main, main.into_bytes());
-    let mut preload = parsed.read_entry_bytes(PRELOAD)?;
-    preload.extend(b"\n");
+    balance_enabled: bool,
+    windows_menu: bool,
+    web_actions: &[WebAction],
+) -> Result<String, SidebarError> {
     let mut source = std::str::from_utf8(assets.preload)
         .map_err(|_| SidebarError::InvalidLayout)?
         .to_owned();
-    if policy.balance.is_none() {
+    if !balance_enabled {
         source = replace_anchor(&source, BALANCE_ENABLED, "const balanceEnabled = false;")?;
     }
-    if build.windows_menu.is_some() {
+    if windows_menu {
         source = replace_anchor(
             &source,
             WINDOWS_ENTRYPOINTS_DISABLED,
             "const windowsEntrypoints = true;",
         )?;
     }
-    if let Some((module, addon)) = assets.route_switch {
-        if !addon.starts_with(b"MZ") {
-            return Err(SidebarError::InvalidLayout);
-        }
+    if assets.route_switch.is_some() {
         source = replace_anchor(&source, ROUTE_DISABLED, "const routeSwitchEnabled = true;")?;
-        spec.insert(ROUTE_MODULE, module.to_vec());
-        spec.insert(ROUTE_ADDON, addon.to_vec());
     }
-    if !policy.web_actions.is_empty() {
-        let labels = policy
-            .web_actions
+    if !web_actions.is_empty() {
+        let labels = web_actions
             .iter()
             .map(|action| [&action.id, &action.label])
             .collect::<Vec<_>>();
@@ -493,17 +1151,243 @@ pub fn plan_account_sidebar(
             &format!("const webActions = {labels};"),
         )?;
     }
-    preload.extend(source.as_bytes());
-    spec.replace(PRELOAD, preload);
-    spec.insert(MODULE, assets.main.to_vec());
-    spec.insert(
+    Ok(format!(
+        "\n{CCA_CODEX_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{source}\n{CCA_CODEX_PORTAL_END}\n"
+    ))
+}
+
+fn put_entry(parsed: &ParsedAsar, spec: &mut AsarPatchSpec, path: &str, bytes: Vec<u8>) {
+    if parsed.entry(path).is_some() {
+        spec.replace(path, bytes);
+    } else {
+        spec.insert(path, bytes);
+    }
+}
+
+pub fn plan_account_sidebar(
+    archive: &Path,
+    launcher: &Path,
+    policy: &AccountSidebarPolicy,
+    assets: AccountSidebarAssets<'_>,
+) -> Result<AsarPatchSpec, SidebarError> {
+    policy.validate_balance_helper()?;
+    let webview = sidebar_webview_sha256(archive)?;
+    let pinned_version = stock_sidebar_build(
+        &asar_core::file_sha256_hex(archive)?,
+        &asar_core::file_sha256_hex(launcher)?,
+        webview.as_deref(),
+    )
+    .ok()
+    .map(|build| build.version.to_owned());
+
+    let parsed = open_header(archive)?;
+    if read_embedded_asar_hash_file(launcher, "app.asar")? != parsed.header_sha256()
+        || policy.route_switch.is_some() != assets.route_switch.is_some()
+    {
+        return Err(SidebarError::InvalidLayout);
+    }
+    if let Some(marker) = read_install_marker(&parsed)? {
+        if marker.removed != Some(true) && marker.schema_version < 3 {
+            return Err(SidebarError::LegacySidebarRequiresRemoval);
+        }
+    }
+
+    let layout = inspect_sidebar_layout_in_parsed(&parsed)?;
+    let recorded_version = pinned_version.unwrap_or_else(|| layout.version.clone());
+
+    let raw_main = parsed.read_entry_utf8(&layout.main_chunk)?;
+    let mut main = strip_codex_portal_inline_sentinels(&raw_main)?;
+    let policy_json = serde_json::to_string(policy)?;
+    let binding = format!(
+        "{}{policy_json}){CCA_CODEX_PORTAL_END}",
+        connection_prefix(&layout),
+    );
+    main = replace_anchor(&main, &layout.connection_anchor, &binding)?;
+    if let Some(wm) = layout.windows_menu.as_ref().filter(|_| policy.windows_menu) {
+        main = replace_anchor(&main, &wm.call_anchor, &menu_replacement(wm))?;
+    }
+
+    let mut spec = AsarPatchSpec::for_archive(&parsed);
+    spec.replace(&layout.main_chunk, main.into_bytes());
+
+    let raw_preload = parsed.read_entry_utf8(PRELOAD)?;
+    let clean_preload = strip_codex_portal_preload_sentinels(&raw_preload)?;
+    let block = preload_block(
+        assets,
+        policy.balance.is_some(),
+        layout.windows_menu.is_some() && policy.windows_menu,
+        &policy.web_actions,
+    )?;
+    if let Some((module, addon)) = assets.route_switch {
+        if !addon.starts_with(b"MZ") {
+            return Err(SidebarError::InvalidLayout);
+        }
+        put_entry(&parsed, &mut spec, ROUTE_MODULE, module.to_vec());
+        put_entry(&parsed, &mut spec, ROUTE_ADDON, addon.to_vec());
+    } else {
+        if parsed.entry(ROUTE_MODULE).is_some() {
+            spec.replace(ROUTE_MODULE, STUB_CJS_MODULE.to_vec());
+        }
+        if parsed.entry(ROUTE_ADDON).is_some() {
+            spec.replace(ROUTE_ADDON, Vec::new());
+        }
+    }
+    let next_preload = format!("{clean_preload}{block}");
+    spec.replace(PRELOAD, next_preload.into_bytes());
+    put_entry(&parsed, &mut spec, MODULE, assets.main.to_vec());
+    put_entry(
+        &parsed,
+        &mut spec,
         MARKER,
         serde_json::to_vec(&InstallMarker {
-            schema_version: 2,
-            version: Some(build.version),
+            schema_version: 3,
+            version: Some(recorded_version),
+            main_chunk: Some(layout.main_chunk),
+            removed: None,
         })?,
     );
     Ok(spec)
+}
+
+/// Strip ONLY the Codex account sidebar sentinels and neutralize injected sidebar entries while
+/// preserving any coexisting localization edits inside `app.asar`.
+pub fn plan_account_sidebar_strip(archive: &Path) -> Result<AsarPatchSpec, SidebarError> {
+    let parsed = open_header(archive)?;
+    let Some(marker) = read_install_marker(&parsed)? else {
+        return Err(SidebarError::InvalidLayout);
+    };
+    if marker.removed == Some(true) || marker.schema_version < 3 {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let main_chunk = marker.main_chunk.ok_or(SidebarError::InvalidLayout)?;
+    let raw_main = parsed.read_entry_utf8(&main_chunk)?;
+    let clean_main = strip_codex_portal_inline_sentinels(&raw_main)?;
+    let raw_preload = parsed.read_entry_utf8(PRELOAD)?;
+    let clean_preload = strip_codex_portal_preload_sentinels(&raw_preload)?;
+
+    let mut spec = AsarPatchSpec::for_archive(&parsed);
+    if clean_main != raw_main {
+        spec.replace(&main_chunk, clean_main.into_bytes());
+    }
+    if clean_preload != raw_preload {
+        spec.replace(PRELOAD, clean_preload.into_bytes());
+    }
+    spec.replace(MODULE, STUB_CJS_MODULE.to_vec());
+    if parsed.entry(ROUTE_MODULE).is_some() {
+        spec.replace(ROUTE_MODULE, STUB_CJS_MODULE.to_vec());
+    }
+    if parsed.entry(ROUTE_ADDON).is_some() {
+        spec.replace(ROUTE_ADDON, Vec::new());
+    }
+    spec.replace(
+        MARKER,
+        serde_json::to_vec(&InstallMarker {
+            schema_version: 3,
+            version: None,
+            main_chunk: None,
+            removed: Some(true),
+        })?,
+    );
+    Ok(spec)
+}
+
+fn extract_connection_sentinel_block(live_main: &str) -> Result<Option<String>, SidebarError> {
+    const CONN_MARKER: &str =
+        "/* CCA_CODEX_PORTAL_BEGIN */,require(\"./cca-account-portal.cjs\").install(";
+    let Some(start) = live_main.find(CONN_MARKER) else {
+        return Ok(None);
+    };
+    let tail = &live_main[start..];
+    let Some(end_rel) = tail.find(CCA_CODEX_PORTAL_END) else {
+        return Err(SidebarError::InvalidLayout);
+    };
+    Ok(Some(
+        tail[..end_rel + CCA_CODEX_PORTAL_END.len()].to_owned(),
+    ))
+}
+
+fn has_windows_menu_sentinel_block(live_main: &str) -> bool {
+    live_main.contains(
+        "/* CCA_CODEX_PORTAL_BEGIN */require(\"./cca-account-portal.cjs\").withWindowsMenu(",
+    )
+}
+
+fn extract_preload_sentinel_block(live_preload: &str) -> Result<Option<String>, SidebarError> {
+    let Some(start) = live_preload.find(CCA_CODEX_PORTAL_BEGIN) else {
+        return Ok(None);
+    };
+    let Some(end) = live_preload.find(CCA_CODEX_PORTAL_END) else {
+        return Err(SidebarError::InvalidLayout);
+    };
+    if start >= end {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let prefix_start = if start > 0 && live_preload.as_bytes()[start - 1] == b'\n' {
+        start - 1
+    } else {
+        start
+    };
+    let mut suffix_end = end + CCA_CODEX_PORTAL_END.len();
+    if live_preload.as_bytes().get(suffix_end) == Some(&b'\n') {
+        suffix_end += 1;
+    }
+    Ok(Some(live_preload[prefix_start..suffix_end].to_owned()))
+}
+
+/// Preserve an active v3 Codex account sidebar when re-planning localization from the original
+/// English backup archive, so localization and the config plugin cleanly coexist in both orders.
+pub fn preserve_active_codex_sidebar_in_plan(
+    live_asar: &Path,
+    spec: &mut AsarPatchSpec,
+    sink: &ReplacementSink<'_>,
+) -> Result<(), SidebarError> {
+    let live = open_header(live_asar)?;
+    let Some(marker) = read_install_marker(&live)? else {
+        return Ok(());
+    };
+    if marker.removed == Some(true) {
+        return Ok(());
+    }
+    if marker.schema_version < 3 {
+        return Err(SidebarError::LegacySidebarRequiresRemoval);
+    }
+    let main_chunk = marker.main_chunk.ok_or(SidebarError::InvalidLayout)?;
+
+    if let Some(planned_payload) = spec.replacements.get(&main_chunk) {
+        let planned_bytes = planned_payload.read_bytes()?;
+        let mut planned_main =
+            String::from_utf8(planned_bytes).map_err(|_| SidebarError::InvalidLayout)?;
+        planned_main = strip_codex_portal_inline_sentinels(&planned_main)?;
+        let live_main = live.read_entry_utf8(&main_chunk)?;
+        let conn_block =
+            extract_connection_sentinel_block(&live_main)?.ok_or(SidebarError::InvalidLayout)?;
+        let anchors = parse_sidebar_anchors(&planned_main)?.ok_or(SidebarError::InvalidLayout)?;
+        let conn_anchor = anchors.connection_anchor;
+        planned_main = replace_anchor(
+            &planned_main,
+            &conn_anchor,
+            &format!("{conn_anchor}{conn_block}"),
+        )?;
+        if has_windows_menu_sentinel_block(&live_main) {
+            let wm = anchors.windows_menu.ok_or(SidebarError::InvalidLayout)?;
+            planned_main = replace_anchor(&planned_main, &wm.call_anchor, &menu_replacement(&wm))?;
+        }
+        spec.replace_output(main_chunk, planned_main.into_bytes(), sink)?;
+    }
+
+    if let Some(planned_preload_payload) = spec.replacements.get(PRELOAD) {
+        let live_preload = live.read_entry_utf8(PRELOAD)?;
+        if let Some(block) = extract_preload_sentinel_block(&live_preload)? {
+            let planned_bytes = planned_preload_payload.read_bytes()?;
+            let planned_str =
+                String::from_utf8(planned_bytes).map_err(|_| SidebarError::InvalidLayout)?;
+            let clean = strip_codex_portal_preload_sentinels(&planned_str)?;
+            let merged = format!("{clean}{block}");
+            spec.replace_output(PRELOAD, merged.into_bytes(), sink)?;
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -614,6 +1498,45 @@ mod tests {
     }
 
     #[test]
+    fn balance_helper_is_checked_for_review_but_never_embedded_in_fixtures() {
+        let validation = "https://api.example.test/models";
+        let policy = AccountSidebarPolicy::configured(
+            "https://api.example.test/balance",
+            validation,
+            60,
+            18,
+        )
+        .unwrap();
+        let helper = Some((r"C:\工作台 目录\Manager.EXE".into(), "a".repeat(64)));
+        let pinned = policy.clone().with_balance_helper(helper.clone());
+        assert_ne!(pinned.signature().unwrap(), policy.signature().unwrap());
+        for (exe, digest) in [
+            ("manager.exe", "a".repeat(64)),
+            ("C:/fixture/manager.cmd", "a".repeat(64)),
+            ("C:/manager.exe", "A".repeat(64)),
+            ("C:/manager.exe", "a".repeat(63)),
+            ("C:/fixture/\nmanager.exe", "a".repeat(64)),
+        ] {
+            let invalid = policy
+                .clone()
+                .with_balance_helper(Some((exe.into(), digest)));
+            assert!(matches!(
+                invalid.signature(),
+                Err(SidebarError::BalanceHelper)
+            ));
+        }
+        for isolated in [
+            AccountSidebarPolicy::fixture(61913).unwrap(),
+            AccountSidebarPolicy::validation_only(validation, 60).unwrap(),
+        ] {
+            assert!(isolated
+                .with_balance_helper(helper.clone())
+                .balance_helper
+                .is_none());
+        }
+    }
+
+    #[test]
     fn web_actions_bind_the_install_review_to_public_https_destinations() {
         let base = AccountSidebarPolicy::fixture(61913).unwrap();
         let configured = base
@@ -625,6 +1548,7 @@ mod tests {
                     "https://account.example.test/balance",
                 ),
                 ("homepage", "访问官网", "https://account.example.test/"),
+                ("website", "品牌官网", "https://brand.example.test/"),
             ])
             .unwrap();
         assert_ne!(configured.signature().unwrap(), base.signature().unwrap());
@@ -647,5 +1571,213 @@ mod tests {
                 Err(SidebarError::WebAction)
             ));
         }
+    }
+
+    #[test]
+    fn dynamic_anchors_discover_26_1209_and_legacy_layouts_without_pinned_hashes() {
+        let sample_261209 = r#"
+            this.appServerConnectionRegistry.addConnection(t,this.createAndRegisterRemoteConnection(e));
+            this.appServerConnectionRegistry.addConnection(e,r);
+            this.executionHostRegistry.add("local",F),this.appServerConnectionRegistry=new tk.Qjw,this.appServerConnectionRegistry.addConnection("local",R),this.cumberbatchController=new ei0();
+            this.appServerConnectionRegistry.addConnection(this.durableThreadHostConfig.id,e);
+            const popup=tm.Menu.buildFromTemplate(p);
+            let e6=tm.Menu.buildFromTemplate(e5),e8=e6.getMenuItemById(tf.JzA.edit)?.submenu;
+        "#;
+        let modern = parse_sidebar_anchors(sample_261209)
+            .unwrap()
+            .expect("26.1209 local connection anchor");
+        assert_eq!(
+            modern.connection_anchor,
+            r#"this.appServerConnectionRegistry.addConnection("local",R)"#
+        );
+        assert_eq!(modern.local_host_expr, r#""local""#);
+
+        let wm = modern.windows_menu.expect("26.1209 windows menu anchor");
+        assert_eq!(wm.call_anchor, "e6=tm.Menu.buildFromTemplate(e5)");
+        assert_eq!(wm.call_prefix, "e6=tm.Menu.buildFromTemplate(");
+        assert_eq!(wm.template_var, "e5");
+        assert_eq!(wm.menu_ids_expr, "tf.JzA");
+
+        let legacy_261123 = r#"
+            this.appServerConnectionRegistry.addConnection(oC.n,C);
+            eZ=th.Menu.buildFromTemplate(eQ),e1=eZ.getMenuItemById(tm.JzA.edit)?.submenu;
+        "#;
+        let legacy = parse_sidebar_anchors(legacy_261123)
+            .unwrap()
+            .expect("legacy connection anchor");
+        assert_eq!(
+            legacy.connection_anchor,
+            "this.appServerConnectionRegistry.addConnection(oC.n,C)"
+        );
+        assert_eq!(legacy.local_host_expr, "oC.n");
+        let legacy_wm = legacy.windows_menu.expect("legacy menu anchor");
+        assert_eq!(legacy_wm.template_var, "eQ");
+        assert_eq!(legacy_wm.menu_ids_expr, "tm.JzA");
+    }
+
+    #[test]
+    fn discover_static_anchors_across_formatting_and_ignore_non_code() {
+        let connection =
+            "this .appServerConnectionRegistry /* 客户端 */ .addConnection( 'local', R )";
+        let main = format!(
+            "{connection}; let menu = e.Menu.buildFromTemplate( items ), edit = menu.getMenuItemById( names.ids.edit ).submenu;"
+        );
+        let found = parse_sidebar_anchors(&main).unwrap().unwrap();
+        assert_eq!(found.connection_anchor, connection);
+        assert_eq!(found.local_host_expr, "'local'");
+        let menu = found.windows_menu.unwrap();
+        assert_eq!(menu.template_var, " items ");
+        assert_eq!(menu.menu_ids_expr, "names.ids");
+        for decoy in [
+            format!("// {connection}"),
+            format!("const label = \"{connection}\";"),
+            connection.replace("'local'", "getHost()"),
+            connection.replace("R )", "createClient() )"),
+        ] {
+            assert!(parse_sidebar_anchors(&decoy).unwrap().is_none());
+        }
+        for unsafe_source in [
+            format!("if (ready) {connection};"),
+            format!("send(first, {connection}, last);"),
+            format!("const a = [first, {connection}, last];"),
+            format!("// {connection}\n{main}"),
+            format!("{main}\n{connection};"),
+            format!("{main}\nlet broken = ;"),
+        ] {
+            assert!(parse_sidebar_anchors(&unsafe_source).is_err());
+        }
+    }
+
+    #[test]
+    fn probe_distinguishes_stock_current_stale_and_partial_installs() {
+        use asar_core::fixture::AsarFixtureBuilder;
+        const CHUNK: &str = ".vite/build/bootstrap-new.cjs";
+        let archive = |main: &str, preload: &str, installed: bool| {
+            let mut b = AsarFixtureBuilder::new();
+            b.add_text(CHUNK, main).add_text(PRELOAD, preload);
+            if installed {
+                let marker = serde_json::json!({
+                    "schemaVersion": 3,
+                    "version": "26.9999",
+                    "mainChunk": CHUNK,
+                });
+                b.add_text(MODULE, "module.exports={install(){}};")
+                    .add_text(MARKER, marker.to_string());
+            }
+            asar_core::parse_asar_bytes(b.build_bytes().unwrap().0).unwrap()
+        };
+        let assets = AccountSidebarAssets {
+            main: b"module.exports={install(){}};",
+            preload: b"const routeSwitchEnabled = false;",
+            route_switch: None,
+        };
+        let connection = r#"this.appServerConnectionRegistry.addConnection("local",R)"#;
+        let stock = archive(&format!("{connection};"), "void 0;", false);
+        assert_eq!(
+            probe_archive(&stock, None, None).unwrap(),
+            PluginProbe::default()
+        );
+
+        let policy = AccountSidebarPolicy::configured(
+            "https://unit.example/balance",
+            "https://unit.example/models",
+            60,
+            10,
+        )
+        .unwrap()
+        .with_windows_menu()
+        .with_balance_helper(Some(("C:/fixture/manager.exe".into(), "a".repeat(64))));
+        let raw = serde_json::to_string(&policy).unwrap();
+        let main = format!(
+            r#"{connection}{CCA_CODEX_PORTAL_BEGIN},require("./cca-account-portal.cjs").install(()=>this.appServerConnectionRegistry.getMaybeConnection("local"),{raw}){CCA_CODEX_PORTAL_END};"#
+        );
+        let block = format!(
+            "void 0;{}",
+            preload_block(assets, true, false, &[]).unwrap()
+        );
+        let installed = archive(&main, &block, true);
+        assert_eq!(
+            probe_archive(&installed, Some(assets), Some(&policy)).unwrap(),
+            PluginProbe {
+                installed: true,
+                outdated: false
+            }
+        );
+        assert!(
+            !probe_archive(&installed, Some(assets), None)
+                .unwrap()
+                .outdated
+        );
+        for (exe, digest) in [
+            ("C:/fixture/new.exe", "a".repeat(64)),
+            ("C:/fixture/manager.exe", "b".repeat(64)),
+        ] {
+            let wanted = policy
+                .clone()
+                .with_balance_helper(Some((exe.into(), digest)));
+            assert!(
+                probe_archive(&installed, Some(assets), Some(&wanted))
+                    .unwrap()
+                    .outdated
+            );
+        }
+        let update = AccountSidebarAssets {
+            main: b"updated",
+            ..assets
+        };
+        assert!(
+            probe_archive(&installed, Some(update), Some(&policy))
+                .unwrap()
+                .outdated
+        );
+        assert!(probe_archive(&archive(&main, &block, false), None, None).is_err());
+        assert!(probe_archive(&archive(&main, "void 0;", true), None, None).is_err());
+        assert!(probe_archive(
+            &archive(&main.replace("getMaybeConnection", "unknown"), &block, true),
+            None,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sentinel_wrap_and_strip_roundtrip_restores_exact_original_source() {
+        let orig_main = r#"a(),this.appServerConnectionRegistry=new tk.Qjw,this.appServerConnectionRegistry.addConnection("local",R),e6=tm.Menu.buildFromTemplate(e5),e8=e6.getMenuItemById(tf.JzA.edit)?.submenu;"#;
+        let patched_main = format!(
+            r#"a(),this.appServerConnectionRegistry=new tk.Qjw,this.appServerConnectionRegistry.addConnection("local",R){CCA_CODEX_PORTAL_BEGIN},require("./cca-account-portal.cjs").install(()=>this.appServerConnectionRegistry.getMaybeConnection("local"),{{"fixture":true}}){CCA_CODEX_PORTAL_END},e6=tm.Menu.buildFromTemplate({CCA_CODEX_PORTAL_BEGIN}require("./cca-account-portal.cjs").withWindowsMenu({CCA_CODEX_PORTAL_ORIG_BEGIN}e5{CCA_CODEX_PORTAL_ORIG_END},tf.JzA.view){CCA_CODEX_PORTAL_END}),e8=e6.getMenuItemById(tf.JzA.edit)?.submenu;"#
+        );
+        assert_eq!(
+            strip_codex_portal_inline_sentinels(&patched_main).unwrap(),
+            orig_main
+        );
+
+        let orig_preload = "(()=>{module.exports={}})();\n//# sourceMappingURL=preload.js.map";
+        let patched_preload = format!(
+            "{orig_preload}\n{CCA_CODEX_PORTAL_BEGIN}\n;(() => {{}})();\n{CCA_CODEX_PORTAL_END}\n"
+        );
+        assert_eq!(
+            strip_codex_portal_preload_sentinels(&patched_preload).unwrap(),
+            orig_preload
+        );
+    }
+
+    #[test]
+    fn ambiguous_or_corrupted_sentinels_fail_closed() {
+        let dup_conn = r#"
+            this.appServerConnectionRegistry.addConnection("local",R);
+            this.appServerConnectionRegistry.addConnection("local",S);
+        "#;
+        assert!(matches!(
+            parse_sidebar_anchors(dup_conn),
+            Err(SidebarError::InvalidLayout)
+        ));
+        assert!(matches!(
+            strip_codex_portal_inline_sentinels("foo /* CCA_CODEX_PORTAL_BEGIN */ bar"),
+            Err(SidebarError::InvalidLayout)
+        ));
+        assert!(matches!(
+            strip_codex_portal_inline_sentinels("foo /* CCA_CODEX_PORTAL_END */ bar"),
+            Err(SidebarError::InvalidLayout)
+        ));
     }
 }

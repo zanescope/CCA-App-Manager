@@ -20,10 +20,12 @@ mod official_return;
 mod preview;
 mod probe;
 mod profile_text;
+mod provider_library;
 mod storage;
-pub use codex_live::{CodexLiveCommit, CodexLiveEdit};
+pub use codex_live::{CodexHistorySummary, CodexHistorySyncResult, CodexLiveCommit, CodexLiveEdit};
 pub use preview::FieldChange;
 pub use probe::{PortalProbeContext, PortalProbeCredential};
+pub use provider_library::SavedConnectionProfile;
 pub use storage::require_no_pending_switch;
 use storage::*;
 type Result<T> = std::result::Result<T, Error>;
@@ -43,6 +45,25 @@ pub enum Selection<'a> {
     Official(OfficialProfile),
     Provider(&'a ProviderProfile, &'a str),
     SavedProvider,
+}
+
+pub struct ProfileEntry<'a> {
+    pub id: Option<&'a str>,
+    pub name: Option<&'a str>,
+}
+
+pub struct ProfileChoice<'a> {
+    pub selection: Selection<'a>,
+    pub entry: Option<ProfileEntry<'a>>,
+}
+
+impl<'a> From<Selection<'a>> for ProfileChoice<'a> {
+    fn from(selection: Selection<'a>) -> Self {
+        Self {
+            selection,
+            entry: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -96,24 +117,124 @@ pub struct SwitchPreview {
 pub struct ConnectionStatus {
     pub slot: Option<Slot>,
     pub has_saved_provider: bool,
+    #[serde(default)]
+    pub has_staged_provider: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_key_hint: Option<String>,
+    // Only a successful library save identifies the row it published. This is
+    // independent of the active slot and must not persist across status reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub saved_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
     pub recovery_pending: bool,
     pub can_return_official: bool,
 }
 
+fn mask_saved_key_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("sk-") {
+        let chars: Vec<char> = rest.chars().collect();
+        if chars.len() >= 10 {
+            let head: String = chars[..4].iter().collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            return Some(format!("sk-{head}...{tail}"));
+        }
+        if chars.len() >= 6 {
+            let head: String = chars[..2].iter().collect();
+            let tail: String = chars[chars.len() - 2..].iter().collect();
+            return Some(format!("sk-{head}...{tail}"));
+        }
+        return Some("sk-****".to_string());
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() >= 12 {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        return Some(format!("{head}...{tail}"));
+    }
+    Some("****".to_string())
+}
+
 impl ConnectionEngine<'_> {
+    // Restoring the window can start a list refresh and several balance/status
+    // reads together. Wait only for the home lock, never replay vault access,
+    // library settlement or a transaction. Writers still fail fast.
+    fn acquire_read_lock(
+        &self,
+        scope: &Scope,
+        tx: &str,
+        operation: &str,
+    ) -> Result<tx_engine::TargetLockGuard> {
+        let acquire = || {
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, tx, operation)
+        };
+        for delay_ms in [10, 20, 40, 80, 120, 160] {
+            match acquire() {
+                Err(tx_engine::TxError::TargetLocked { .. }) => {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                result => return Ok(result?),
+            }
+        }
+        Ok(acquire()?)
+    }
+
+    fn observed_desktop_slot(&self, scope: &Scope, saved: Option<&Saved>) -> Result<Option<Slot>> {
+        let live = scope.read_profiles()?;
+        let entry = scope.read_desktop_applied_entry(&live)?;
+        if profiles::desktop_is_official(&live, entry.as_deref().map(Vec::as_slice))? {
+            return Ok(Some(Slot::Official));
+        }
+        if let Some(saved) = saved {
+            if matches!(
+                profiles::reselected_desktop_baseline(&live, &saved.official, &saved.applied),
+                Ok(Some(_))
+            ) {
+                return Ok(Some(Slot::Provider));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn status(&self, home: &Path, client: Client) -> Result<ConnectionStatus> {
         let scope = Scope::new(self.shared, home, client)?;
         let unsettled = || ConnectionStatus {
             slot: None,
             has_saved_provider: false,
+            has_staged_provider: false,
+            saved_key_hint: None,
+            saved_profile_id: None,
+            active_model: None,
             recovery_pending: true,
             can_return_official: self.interrupted_provider(&scope).is_ok(),
         };
         if scope.has_pending()? {
             return Ok(unsettled());
         }
+        if read(&scope.publication_path())?.is_some() {
+            let tx = tx_engine::next_tx_id("connection-library");
+            let _lock = self.acquire_read_lock(&scope, &tx, "connection-library")?;
+            self.require_settled_library(&scope)?;
+        }
         let active = scope.active()?;
-        let slot = if active.provider.is_some() {
+        let applied = active
+            .provider
+            .as_deref()
+            .filter(|_| {
+                client == Client::ClaudeDesktop
+                    || active.slot == Slot::Provider
+                    || active.staged_provider.is_none()
+            })
+            .and_then(|id| scope.secret::<Saved>(self.vault, id, "slot").ok());
+        let slot = if client == Client::ClaudeDesktop && active.provider.is_some() {
+            self.observed_desktop_slot(&scope, applied.as_ref())?
+        } else if active.provider.is_some() {
             Some(active.slot)
         } else {
             let current = scope.read_profiles()?;
@@ -133,12 +254,337 @@ impl ConnectionEngine<'_> {
         if scope.has_pending()? {
             return Ok(unsettled());
         }
+        let active_model = applied
+            .as_ref()
+            .filter(|s| slot == Some(Slot::Provider) && self.endpoints.check(&s.profile).is_ok())
+            .map(|s| s.profile.model.clone());
+        let saved_key_hint = if let Some(staged_id) = active.staged_provider.as_deref() {
+            scope
+                .secret::<StagedProvider>(self.vault, staged_id, "staged")
+                .ok()
+                .and_then(|s| mask_saved_key_hint(&s.key))
+        } else {
+            applied.as_ref().and_then(|s| mask_saved_key_hint(&s.key))
+        };
         Ok(ConnectionStatus {
             slot,
-            has_saved_provider: active.provider.is_some(),
+            has_saved_provider: active.provider.is_some() || active.staged_provider.is_some(),
+            has_staged_provider: active.staged_provider.is_some(),
+            saved_key_hint,
+            saved_profile_id: None,
+            active_model,
             recovery_pending: false,
             can_return_official: false,
         })
+    }
+
+    /// Validate provider route inputs and endpoint policy without touching client files or
+    /// requiring the client to be closed. Returns the sanitized public host for display.
+    pub fn stage_provider(
+        &self,
+        profile: &ProviderProfile,
+        api_key: &str,
+    ) -> Result<Option<String>> {
+        self.endpoints.check(profile)?;
+        profiles::validate_provider_inputs(profile, api_key)?;
+        Ok(preview::public_host(&profile.base_url, api_key, None))
+    }
+
+    /// Persist a provider route + API key into the credential vault without modifying live client
+    /// files or requiring the target client to exit.
+    pub fn save_provider(
+        &self,
+        home: &Path,
+        client: Client,
+        profile: &ProviderProfile,
+        api_key: &str,
+    ) -> Result<ConnectionStatus> {
+        self.save_provider_with_entry(home, client, profile, api_key, None)
+    }
+
+    pub fn save_provider_with_entry(
+        &self,
+        home: &Path,
+        client: Client,
+        profile: &ProviderProfile,
+        api_key: &str,
+        entry: Option<ProfileEntry<'_>>,
+    ) -> Result<ConnectionStatus> {
+        let public_host = self.stage_provider(profile, api_key)?;
+        let scope = Scope::new(self.shared, home, client)?;
+        let tx = tx_engine::next_tx_id("connection");
+        let _outer =
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-save")?;
+        scope.require_other_idle()?;
+        self.require_settled_library(&scope)?;
+        let active = scope.active()?;
+        let before = active.clone();
+        let edit = entry
+            .map(|entry| self.plan_library_edit(&scope, entry, profile, api_key, false))
+            .transpose()?;
+        let saved_profile_id = edit.as_ref().map(|edit| edit.id.clone());
+        let saved_status = || {
+            Ok(ConnectionStatus {
+                saved_profile_id,
+                ..self.status(home, client)?
+            })
+        };
+        // A label-only save must not stage a redundant switch.
+        let unchanged = active.slot == Slot::Provider
+            && active
+                .provider
+                .as_deref()
+                .and_then(|id| scope.secret::<Saved>(self.vault, id, "slot").ok())
+                .is_some_and(|saved| saved.profile == *profile && saved.key == api_key);
+        if unchanged && !self.staged_is_pending_edit(&scope, &active)? {
+            self.stage_library(&scope, &tx, &before, &active, edit)?;
+            return saved_status();
+        }
+        let previous_provider = active.provider.clone();
+        let previous_staged = active.staged_provider.clone();
+        let next_active = if unchanged {
+            Active {
+                staged_provider: None,
+                ..active
+            }
+        } else if active.slot == Slot::Official {
+            let old_saved_opt: Option<Saved> = active
+                .provider
+                .as_deref()
+                .map(|old_id| scope.secret(self.vault, old_id, "slot"))
+                .transpose()?;
+            let old_dormant = scope.dormant_gateway(self.vault, &active)?;
+            let mut next_format = active.format;
+            let (mut official, mut applied, origin_hash, last_provider_gateway) =
+                if let Some(old_saved) = &old_saved_opt {
+                    if active.format == Format::DesktopOfficialV3 {
+                        if let Some(old_id) = active.provider.as_deref() {
+                            if let Some(dormant) =
+                                self.vault.get(&scope.key(old_id, "dormant-gateway")?)?
+                            {
+                                self.vault
+                                    .put(&scope.key(&tx, "dormant-gateway")?, dormant.as_slice())?;
+                            }
+                        }
+                    }
+                    (
+                        old_saved.official.clone(),
+                        old_saved.applied.clone(),
+                        old_saved.origin_hash.clone(),
+                        old_saved.last_provider_gateway.clone(),
+                    )
+                } else {
+                    (
+                        ProfileFiles::new(),
+                        ProfileFiles::new(),
+                        String::new(),
+                        None,
+                    )
+                };
+            if client == Client::ClaudeDesktop {
+                if let Ok(live) = scope.read_profiles() {
+                    let applied_entry = scope.read_desktop_applied_entry(&live).ok().flatten();
+                    let prev_ref = old_saved_opt
+                        .as_ref()
+                        .filter(|s| !s.applied.is_empty())
+                        .map(|s| (&s.applied, s.key.as_str()));
+                    if let Ok(dormant_files) = profiles::desktop_dormant_provider(
+                        &live,
+                        profile,
+                        api_key,
+                        prev_ref,
+                        old_dormant.as_ref(),
+                        applied_entry.as_deref().map(Vec::as_slice),
+                    ) {
+                        if scope
+                            .write_profiles_atomic(&live, &dormant_files, &tx)
+                            .is_ok()
+                        {
+                            if let Ok(proof) = profiles::DormantGateway::freeze(&dormant_files) {
+                                if let Ok(encoded) = encode(&proof) {
+                                    let _ = self
+                                        .vault
+                                        .put(&scope.key(&tx, "dormant-gateway")?, &encoded);
+                                    if official.is_empty() {
+                                        official = live;
+                                    }
+                                    applied = dormant_files;
+                                    next_format = Format::DesktopOfficialV3;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let saved = Saved {
+                profile: profile.clone(),
+                key: api_key.to_owned(),
+                official,
+                applied,
+                origin_hash,
+                last_provider_gateway,
+            };
+            scope.put(self.vault, &tx, "slot", &saved)?;
+            Active {
+                format: next_format,
+                slot: Slot::Official,
+                provider: Some(tx.clone()),
+                staged_provider: None,
+            }
+        } else {
+            let staged = StagedProvider {
+                profile: profile.clone(),
+                key: api_key.to_owned(),
+            };
+            scope.put(self.vault, &tx, "staged", &staged)?;
+            Active {
+                staged_provider: Some(tx.clone()),
+                ..active
+            }
+        };
+        tx_engine::create_synced_directories(&scope.dir)?;
+        self.stage_library(&scope, &tx, &before, &next_active, edit)?;
+        tx_engine::write_atomic_json(&scope.dir.join("current.json"), &next_active, &tx)?;
+        if next_active.slot == Slot::Official {
+            if let Some(old_id) = previous_provider.as_deref() {
+                let _ = self.vault.remove(&scope.key(old_id, "slot")?);
+                let _ = self.vault.remove(&scope.key(old_id, "dormant-gateway")?);
+                let _ = self.vault.remove(&scope.key(old_id, "extended-origin")?);
+            }
+        }
+        if let Some(old_staged) = previous_staged.as_deref() {
+            let _ = self.vault.remove(&scope.key(old_staged, "staged")?);
+        }
+        let host_label = public_host.as_deref().unwrap_or("configured-host");
+        let _ = self.audit.append_idempotent(tx_engine::AuditRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            app: "connections".into(),
+            action: "save-provider".into(),
+            root_id: Some(scope.id.clone()),
+            tx_id: Some(tx),
+            target_path: scope.dir.join("current.json").display().to_string(),
+            before_sha256: None,
+            after_sha256: None,
+            backup_path: None,
+            files: vec![],
+            note: format!("已保存 {client:?} 服务商配置到系统凭据库（主机：{host_label}，未改动运行中客户端文件）"),
+        });
+        self.settle_library(&scope, None)?;
+        saved_status()
+    }
+
+    /// Read the active or staged provider profile + API key from the credential vault for
+    /// synchronizing companion in-process portal runtimes (never exposed to renderer IPC).
+    pub fn saved_provider_credentials(
+        &self,
+        home: &Path,
+        client: Client,
+    ) -> Result<Option<(Slot, ProviderProfile, zeroize::Zeroizing<String>)>> {
+        let scope = Scope::new(self.shared, home, client)?;
+        if scope.has_pending()? {
+            return Ok(None);
+        }
+        let active = scope.active()?;
+        if let Some(staged_id) = active.staged_provider.as_deref() {
+            let staged: StagedProvider = scope.secret(self.vault, staged_id, "staged")?;
+            return Ok(Some((
+                active.slot,
+                staged.profile.clone(),
+                zeroize::Zeroizing::new(staged.key.clone()),
+            )));
+        }
+        if let Some(provider_id) = active.provider.as_deref() {
+            let saved: Saved = scope.secret(self.vault, provider_id, "slot")?;
+            return Ok(Some((
+                active.slot,
+                saved.profile.clone(),
+                zeroize::Zeroizing::new(saved.key.clone()),
+            )));
+        }
+        Ok(None)
+    }
+
+    /// One-time migration helper for `ClaudeDesktop` when a provider was saved in the vault on
+    /// `Official` slot before dormant `configLibrary/` synchronization existed. Writes the
+    /// dormant 3P profile while keeping `deploymentMode = "1p"` so the in-process plugin can
+    /// switch without requiring the user to re-enter their API key or close 1P Claude Desktop.
+    pub fn sync_desktop_dormant_provider(&self, home: &Path, client: Client) -> Result<bool> {
+        if client != Client::ClaudeDesktop {
+            return Ok(false);
+        }
+        let scope = Scope::new(self.shared, home, client)?;
+        if scope.has_pending()? {
+            return Ok(false);
+        }
+        let initial = scope.active()?;
+        if initial.slot != Slot::Official
+            || initial.provider.is_none()
+            || initial.format == Format::DesktopOfficialV3
+        {
+            return Ok(false);
+        }
+        let tx = tx_engine::next_tx_id("connection");
+        let _outer = self.shared.try_acquire_lock(
+            &scope.home,
+            self.flavor,
+            &tx,
+            "connection-sync-dormant",
+        )?;
+        scope.require_other_idle()?;
+        self.require_settled_library(&scope)?;
+        let active = scope.active()?;
+        if active.slot != Slot::Official || active.format == Format::DesktopOfficialV3 {
+            return Ok(false);
+        }
+        let Some(old_id) = active.provider.as_deref() else {
+            return Ok(false);
+        };
+        let old_saved: Saved = scope.secret(self.vault, old_id, "slot")?;
+        let live = scope.read_profiles()?;
+        let applied_entry = scope.read_desktop_applied_entry(&live)?;
+        let prev_ref =
+            (!old_saved.applied.is_empty()).then_some((&old_saved.applied, old_saved.key.as_str()));
+        let dormant_files = match profiles::desktop_dormant_provider(
+            &live,
+            &old_saved.profile,
+            &old_saved.key,
+            prev_ref,
+            None,
+            applied_entry.as_deref().map(Vec::as_slice),
+        ) {
+            Ok(files) => files,
+            Err(_) => return Ok(false),
+        };
+        scope.write_profiles_atomic(&live, &dormant_files, &tx)?;
+        let proof = profiles::DormantGateway::freeze(&dormant_files)?;
+        self.vault
+            .put(&scope.key(&tx, "dormant-gateway")?, &encode(&proof)?)?;
+        let saved = Saved {
+            profile: old_saved.profile.clone(),
+            key: old_saved.key.clone(),
+            official: if old_saved.official.is_empty() {
+                live
+            } else {
+                old_saved.official.clone()
+            },
+            applied: dormant_files,
+            origin_hash: old_saved.origin_hash.clone(),
+            last_provider_gateway: old_saved.last_provider_gateway.clone(),
+        };
+        scope.put(self.vault, &tx, "slot", &saved)?;
+        let next_active = Active {
+            format: Format::DesktopOfficialV3,
+            slot: Slot::Official,
+            provider: Some(tx.clone()),
+            staged_provider: active.staged_provider.clone(),
+        };
+        tx_engine::create_synced_directories(&scope.dir)?;
+        tx_engine::write_atomic_json(&scope.dir.join("current.json"), &next_active, &tx)?;
+        let _ = self.vault.remove(&scope.key(old_id, "slot")?);
+        let _ = self.vault.remove(&scope.key(old_id, "dormant-gateway")?);
+        let _ = self.vault.remove(&scope.key(old_id, "extended-origin")?);
+        Ok(true)
     }
 }
 
@@ -155,6 +601,19 @@ struct Active {
     format: Format,
     slot: Slot,
     provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged_provider: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct StagedProvider {
+    profile: ProviderProfile,
+    key: String,
+}
+impl Drop for StagedProvider {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -210,6 +669,8 @@ struct Pending {
     tx: String,
     previous: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_staged: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     supersedes: Option<PriorSwitch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     live: Option<codex_live::Phase>,
@@ -260,7 +721,21 @@ impl ConnectionEngine<'_> {
         };
         let active: Active = scope.active()?;
         let current = scope.read_profiles()?;
-        let saved = if active.slot == Slot::Official && matches!(selection, Selection::Official(_))
+        let desktop_official = if scope.client == Client::ClaudeDesktop
+            && active.provider.is_some()
+            && interrupted.is_none()
+        {
+            let entry = scope.read_desktop_applied_entry(&current)?;
+            Some(profiles::desktop_is_official(
+                &current,
+                entry.as_deref().map(Vec::as_slice),
+            )?)
+        } else {
+            None
+        };
+        let saved = if active.slot == Slot::Official
+            && matches!(selection, Selection::Official(_))
+            && desktop_official != Some(false)
         {
             let applied_entry = scope.read_desktop_applied_entry(&current)?;
             profiles::validate_official_with_entry(
@@ -280,16 +755,18 @@ impl ConnectionEngine<'_> {
             Selection::Official(_) => Slot::Official,
             _ => Slot::Provider,
         };
-        let legacy_history =
-            scope.client == Client::Codex && !live && active.format != Format::CodexLiveV4;
-        let migrate_history = legacy_history && active.slot != to;
-        let origin = if legacy_history && active.slot == Slot::Provider {
+        let migrate_history = scope.client == Client::Codex && !live && active.slot != to;
+        let origin = if scope.client == Client::Codex && !live && active.slot == Slot::Provider {
             let previous = saved.as_ref().ok_or(Error::Invalid)?;
-            scope.read_origin(
-                self.vault,
-                active.provider.as_deref().ok_or(Error::Invalid)?,
-                &previous.origin_hash,
-            )?
+            if previous.origin_hash.is_empty() {
+                HistoryOrigin::default()
+            } else {
+                scope.read_origin(
+                    self.vault,
+                    active.provider.as_deref().ok_or(Error::Invalid)?,
+                    &previous.origin_hash,
+                )?
+            }
         } else {
             HistoryOrigin::default()
         };
@@ -303,7 +780,35 @@ impl ConnectionEngine<'_> {
             None
         };
         let prior_key = prior_slot.as_ref().map(|slot| slot.key.as_str());
-        let official = if active.slot == Slot::Provider {
+        let reselected = if scope.client == Client::ClaudeDesktop
+            && active.slot == Slot::Official
+            && active.format == Format::DesktopOfficialV3
+            && desktop_official == Some(false)
+        {
+            let prior = saved.as_ref().ok_or(Error::Invalid)?;
+            profiles::reselected_desktop_baseline(&current, &prior.official, &prior.applied)?
+        } else {
+            None
+        };
+        let native_active = reselected.is_some();
+        if desktop_official == Some(false)
+            && active.slot == Slot::Official
+            && to == Slot::Official
+            && !native_active
+        {
+            return Err(Error::Conflict);
+        }
+        let native_official = active.slot == Slot::Provider
+            && desktop_official == Some(true)
+            && profiles::desktop_gateway_matches(
+                &current,
+                &saved.as_ref().ok_or(Error::Invalid)?.applied,
+            )?;
+        let official = if let Some(baseline) = reselected {
+            baseline
+        } else if native_official {
+            current.clone()
+        } else if active.slot == Slot::Provider {
             let previous = saved.as_ref().ok_or(Error::Invalid)?;
             let official_entry = scope.read_desktop_applied_entry(&previous.official)?;
             let official_entry = official_entry.as_deref().map(Vec::as_slice);
@@ -330,12 +835,13 @@ impl ConnectionEngine<'_> {
         } else {
             current.clone()
         };
-        let mut dormant_gateway =
-            if scope.client == Client::ClaudeDesktop && active.slot == Slot::Provider {
-                Some(profiles::DormantGateway::freeze(&official)?)
-            } else {
-                None
-            };
+        let mut dormant_gateway = if scope.client == Client::ClaudeDesktop
+            && (active.slot == Slot::Provider || (native_active && to == Slot::Official))
+        {
+            Some(profiles::DormantGateway::freeze(&official)?)
+        } else {
+            None
+        };
         let mut displaced_gateway = if dormant_gateway.is_some() {
             profiles::displaced_gateway(
                 &current,
@@ -346,19 +852,38 @@ impl ConnectionEngine<'_> {
             None
         };
         let mut next = None;
+        let staged_saved = if matches!(selection, Selection::SavedProvider) {
+            active
+                .staged_provider
+                .as_deref()
+                .map(|id| scope.secret::<StagedProvider>(self.vault, id, "staged"))
+                .transpose()?
+        } else {
+            None
+        };
         let desired = if to == Slot::Provider {
             let (profile, key) = match selection {
                 Selection::Provider(p, k) => (p, k),
                 Selection::SavedProvider => {
-                    let v = saved.as_ref().ok_or(Error::Invalid)?;
-                    (&v.profile, v.key.as_str())
+                    if let Some(staged) = staged_saved.as_ref() {
+                        (&staged.profile, staged.key.as_str())
+                    } else {
+                        let v = saved.as_ref().ok_or(Error::Invalid)?;
+                        (&v.profile, v.key.as_str())
+                    }
                 }
                 Selection::Official(_) => unreachable!(),
             };
             self.endpoints.check(profile)?;
             let dormant = if scope.client == Client::ClaudeDesktop && active.slot == Slot::Official
             {
-                scope.dormant_gateway(self.vault, &active)?
+                let proof = scope.dormant_gateway(self.vault, &active)?;
+                // The confirmation digest binds the live preimage again at commit.
+                if native_active && matches!(proof, Some(profiles::DormantGateway::Present(_))) {
+                    Some(profiles::DormantGateway::freeze(&official)?)
+                } else {
+                    proof
+                }
             } else {
                 dormant_gateway.take()
             };
@@ -451,7 +976,13 @@ impl ConnectionEngine<'_> {
         ))?;
         Ok(Planned {
             preview: SwitchPreview {
-                from: active.slot,
+                from: if native_active {
+                    Slot::Provider
+                } else if native_official {
+                    Slot::Official
+                } else {
+                    active.slot
+                },
                 to,
                 files,
                 fields,
@@ -483,11 +1014,11 @@ impl ConnectionEngine<'_> {
     ) -> Result<Slot> {
         self.confirm_with_gate(home, client, selection, confirmation, closed, &|| Ok(()))
     }
-    pub fn confirm_with_gate(
+    pub fn confirm_with_gate<'s>(
         &self,
         home: &Path,
         client: Client,
-        selection: Selection<'_>,
+        choice: impl Into<ProfileChoice<'s>>,
         confirmation: &str,
         closed: &dyn Fn() -> Result<()>,
         commit: &dyn Fn() -> Result<()>,
@@ -498,11 +1029,26 @@ impl ConnectionEngine<'_> {
         let _outer =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-switch")?;
+        if !scope.has_pending()? {
+            self.settle_library(&scope, None)?;
+        }
+        let ProfileChoice { selection, entry } = choice.into();
         let mut planned = self.plan(&scope, selection, false)?;
         if planned.preview.confirmation != confirmation {
             return Err(Error::Conflict);
         }
-        if planned.active.slot == planned.preview.to && planned.current == planned.desired {
+        let edit = match (entry, selection) {
+            (Some(entry), Selection::Provider(profile, key)) => {
+                Some(self.plan_library_edit(&scope, entry, profile, key, true)?)
+            }
+            (Some(_), _) => return Err(Error::Invalid),
+            _ => None,
+        };
+        if planned.active.slot == planned.preview.to
+            && planned.current == planned.desired
+            && planned.active.staged_provider.is_none()
+        {
+            self.stage_library(&scope, &tx, &planned.active, &planned.active, edit)?;
             return Ok(planned.active.slot);
         }
         let supersedes = planned.interrupted.take().map(|p| PriorSwitch {
@@ -518,6 +1064,7 @@ impl ConnectionEngine<'_> {
             supersedes,
             tx: tx.clone(),
             previous: planned.active.provider.clone(),
+            previous_staged: planned.active.staged_provider.clone(),
             live: None,
         };
         let lock = scope.wal_lock(self.flavor, &pending)?;
@@ -543,15 +1090,18 @@ impl ConnectionEngine<'_> {
             let plan_bytes = encode(&plan)?;
             tx_engine::write_synced_bytes(&work.join("plan.json"), &plan_bytes)?;
             let mut result = Active {
-                format: if planned.active.format == Format::CodexLiveV4 {
-                    Format::CodexLiveV4
-                } else if planned.dormant_gateway.is_some() {
+                format: if planned.dormant_gateway.is_some() {
                     Format::DesktopOfficialV3
                 } else {
                     Format::V1
                 },
                 slot: planned.preview.to,
                 provider: planned.active.provider.clone(),
+                staged_provider: if planned.preview.to == Slot::Provider {
+                    None
+                } else {
+                    planned.active.staged_provider.clone()
+                },
             };
             if let Some(mut saved) = planned.saved.take() {
                 let origin_bytes = encode(&origin)?;
@@ -617,6 +1167,7 @@ impl ConnectionEngine<'_> {
                     commit()
                 })
             };
+            self.stage_library(&scope, &tx, &planned.active, &result, edit)?;
             TxRequest::new(&tx, "connections", "switch", self.flavor, &writes)
                 .expected_sources(&expected_sources)
                 .before_commit(&mut gate)
@@ -624,6 +1175,13 @@ impl ConnectionEngine<'_> {
                 .note(&audit_note)
                 .execute(&lock, self.audit)?;
             self.finish_switch(&scope, &lock, &pending, true)?;
+            if scope.client == Client::ClaudeCode && planned.active.slot != result.slot {
+                let _ = crate::claude_history::sanitize_claude_code_thinking_signatures(
+                    &scope.home,
+                    None,
+                    &tx,
+                );
+            }
             Ok(result.slot)
         })();
         // A rejected preparation has no published decision or live effects. Drop only this
@@ -657,6 +1215,7 @@ impl ConnectionEngine<'_> {
                 .try_acquire_lock(&scope.home, self.flavor, &id, "connection-recover")?;
         scope.require_other_idle()?;
         let Some(bytes) = read(&scope.dir.join("pending.json"))? else {
+            self.settle_library(&scope, None)?;
             return Ok(scope.active()?.slot);
         };
         let pending = Pending::parse(&bytes)?;

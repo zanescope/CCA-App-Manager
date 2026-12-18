@@ -1,0 +1,365 @@
+use super::*;
+use crate::{
+    audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot, SignatureVerifierRegistry,
+};
+use electron_state::{CodeSignatureStatus, SignatureVerifier};
+use std::{fs, sync::Arc};
+
+#[path = "../../tests/support/antigravity_fixture.rs"]
+mod fixture;
+
+struct Processes(bool);
+impl ProcessProbe for Processes {
+    fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+        Ok(if self.0 {
+            vec!["Antigravity.exe".into()]
+        } else {
+            vec![]
+        })
+    }
+}
+
+struct Signed;
+impl SignatureVerifier for Signed {
+    fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
+        CodeSignatureStatus::VerifiedOfficial {
+            publisher: "CN=Google LLC".into(),
+        }
+    }
+}
+
+struct Host<'a>(&'a OperationCoordinator);
+impl PluginHost for Host<'_> {
+    fn enabled(&self, app: TargetApp) -> bool {
+        app == TargetApp::Antigravity
+    }
+    fn install(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError> {
+        assert_eq!(app, TargetApp::Antigravity);
+        self.0
+            .apply_antigravity_in_process_portal(
+                path,
+                "Demo Portal",
+                None,
+                None,
+                true,
+                &Processes(false),
+            )
+            .map(|_| ())
+    }
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    coord: OperationCoordinator,
+    target: InstallTargetFiles,
+    state: RunState,
+    feed: CompatibilityFeed,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("Antigravity");
+        fs::create_dir_all(root.join("resources")).unwrap();
+        let path = root.join("resources/app.asar");
+        fs::write(&path, fixture::antigravity_asar("2.38.0")).unwrap();
+        fs::write(root.join("Antigravity.exe"), b"read-only").unwrap();
+        let guard = PathGuard::empty();
+        guard.allow_root(&root).unwrap();
+        let target = InstallTargetFiles {
+            app: "antigravity".into(),
+            install_root: root,
+            primary_asar: path,
+            secondary_asar: None,
+            exe_path: None,
+            explicit_app_version: None,
+        };
+        guard
+            .register_writable_installation(target.clone())
+            .unwrap();
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(base.join("state")),
+            guard,
+            AuditStore::open(base.join("audit.jsonl")),
+            "test",
+        )
+        .with_signature_verifiers(
+            SignatureVerifierRegistry::conservative()
+                .with_verifier_override("antigravity", Arc::new(Signed)),
+        );
+        Self {
+            _temp: dir,
+            coord,
+            target,
+            state: RunState::default(),
+            feed: CompatibilityFeed::default(),
+        }
+    }
+
+    fn upgrade(&self, version: &str) {
+        fs::write(
+            &self.target.primary_asar,
+            fixture::antigravity_asar(version),
+        )
+        .unwrap();
+    }
+
+    fn inspect(&mut self, version: &str, active: bool) -> (bool, ClientCompatibility) {
+        let path = &self.target.primary_asar;
+        let (marked, translated) =
+            adapter_antigravity::inspect_antigravity_portal_state(path).unwrap();
+        let client = Client {
+            app: TargetApp::Antigravity,
+            version: Some(version),
+            kind: "native",
+            path: path.to_str(),
+            localized: translated,
+            backed: marked || translated,
+            marked,
+        };
+        let mut status = ClientCompatibility {
+            app: "antigravity".into(),
+            version: Some(version.into()),
+            match_kind: "unknown".into(),
+            localization: "unknown".into(),
+            plugin: "unknown".into(),
+            plugin_revision: 0,
+            message: None,
+        };
+        let run = Run {
+            coordinator: &self.coord,
+            process: &Processes(active),
+            plugins: &Host(&self.coord),
+            feed: &self.feed,
+            settings: preferences::settings(&self.coord, None, None).unwrap(),
+        };
+        let changed = self
+            .state
+            .check_client(&run, &client, path, &mut status)
+            .unwrap();
+        (changed, status)
+    }
+
+    #[cfg(windows)]
+    fn install(&self) {
+        Host(&self.coord)
+            .install(TargetApp::Antigravity, &self.target.primary_asar)
+            .unwrap();
+    }
+    fn localize(&self) {
+        self.coord
+            .execute_guarded_antigravity_localize(
+                &self.target,
+                &AntigravityLocalizeOptions {
+                    clear_caches: false,
+                    brand_title_mode: BrandTitleMode::Hidden,
+                    ..Default::default()
+                },
+                &tx_engine::next_tx_id("test"),
+                &Signed,
+                &Processes(false),
+            )
+            .unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn signed_upgrade_recovers_both_once_preserves_options_and_uses_new_backup() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.install();
+    assert!(f.coord.portal_has_language(&f.target, Some("2.38.0")));
+    f.upgrade("2.41.1");
+    let original = fs::read(&f.target.primary_asar).unwrap();
+    let (changed, busy) = f.inspect("2.41.1", true);
+    assert!(
+        !changed && busy.plugin == "deferred" && busy.localization == "deferred",
+        "{busy:?}"
+    );
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), original);
+    let (changed, status) = f.inspect("2.41.1", false);
+    assert!(
+        changed && status.localization == "restored" && status.plugin == "restored",
+        "{status:?}"
+    );
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, true)
+    );
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    let history: Intent = preferences::read(&key).unwrap();
+    assert_eq!(history.language.unwrap().brand, BrandTitleMode::Hidden);
+    let backup = f
+        .coord
+        .inspect_baseline(&f.target, &Signed)
+        .unwrap()
+        .active_backup
+        .unwrap();
+    assert_eq!(backup.app_version, "2.41.1");
+    assert_eq!(
+        backup
+            .files
+            .iter()
+            .find(|file| file.role == "primary_asar")
+            .unwrap()
+            .original_sha256,
+        tx_engine::sha256_hex(&original)
+    );
+    let (changed, status) = f.inspect("2.41.1", false);
+    assert!(
+        !changed && status.localization == "installed" && status.plugin == "installed",
+        "{status:?}"
+    );
+    f.coord
+        .execute_guarded_antigravity_restore(
+            &f.target,
+            &tx_engine::next_tx_id("restore"),
+            false,
+            None,
+            &Signed,
+            &Processes(false),
+        )
+        .unwrap();
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), original);
+    f.upgrade("2.42.1");
+    assert!(!f.inspect("2.42.1", false).0);
+}
+
+#[cfg(windows)]
+#[test]
+fn plugin_only_never_opts_into_localization_and_removal_cancels_future_recovery() {
+    let mut f = Fixture::new();
+    f.install();
+    assert!(!f.coord.portal_has_language(&f.target, Some("2.38.0")));
+    f.upgrade("2.40.0");
+    preferences::settings(&f.coord, Some(false), Some(false)).unwrap();
+    let (changed, paused) = f.inspect("2.40.0", false);
+    assert!(
+        !changed && paused.plugin == "deferred" && paused.localization == "available",
+        "{paused:?}"
+    );
+    assert!(
+        !preferences::settings(&f.coord, Some(true), None)
+            .unwrap()
+            .sync_enabled
+    );
+    let (changed, status) = f.inspect("2.40.0", false);
+    assert!(changed && status.plugin == "restored", "{status:?}");
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, false)
+    );
+    f.coord
+        .remove_antigravity_in_process_portal(&f.target.primary_asar, &Processes(false))
+        .unwrap();
+    f.upgrade("2.41.0");
+    assert!(!f.inspect("2.41.0", false).0);
+    assert_eq!(
+        fs::read(&f.target.primary_asar).unwrap(),
+        fixture::antigravity_asar("2.41.0")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn recovery_revalidates_selection_under_lock_and_does_not_leak_into_manual_calls() {
+    let f = Fixture::new();
+    f.install();
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    let previous = preferences::read::<Intent>(&key).unwrap().plugin.unwrap();
+    f.upgrade("2.40.1");
+    let result = recovery::apply(
+        &key,
+        "2.40.1",
+        0,
+        recovery::Feature::Plugin(previous),
+        || {
+            f.coord
+                .remember_compatibility(&f.target, Change::Plugin(false));
+            Host(&f.coord).install(TargetApp::Antigravity, &f.target.primary_asar)
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read(&f.target.primary_asar).unwrap(),
+        fixture::antigravity_asar("2.40.1")
+    );
+    f.install();
+    assert!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar)
+            .unwrap()
+            .0
+    );
+}
+
+#[test]
+fn language_only_upgrade_defers_while_busy_and_recovers_once_without_plugin() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.upgrade("2.41.1");
+    let original = fs::read(&f.target.primary_asar).unwrap();
+    let (changed, busy) = f.inspect("2.41.1", true);
+    assert!(!changed && busy.localization == "deferred");
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), original);
+    let (changed, status) = f.inspect("2.41.1", false);
+    assert!(changed && status.localization == "restored", "{status:?}");
+    if !cfg!(windows) {
+        assert_eq!(status.plugin, "unsupported");
+    }
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (false, true)
+    );
+    let (changed, status) = f.inspect("2.41.1", false);
+    assert!(!changed && status.localization == "installed");
+}
+
+#[test]
+fn archive_rules_stay_bound_after_patching_and_do_not_follow_another_build() {
+    let f = Fixture::new();
+    let original = tx_engine::file_sha256_hex(&f.target.primary_asar).unwrap();
+    let feed = CompatibilityFeed {
+        rules: vec![serde_json::from_value(
+            serde_json::json!({"app":"antigravity","asarSha256":original,"plugin":false}),
+        )
+        .unwrap()],
+        ..Default::default()
+    };
+    let allowed = |version| {
+        Policy::resolve(&f.coord, &feed, &f.target, Some(version))
+            .unwrap()
+            .plugin
+    };
+    assert!(!allowed("2.38.0"));
+    f.localize();
+    assert!(!allowed("2.38.0"));
+    f.upgrade("2.39.0");
+    assert!(allowed("2.39.0"));
+}
+
+#[test]
+fn mismatched_downgraded_untrusted_and_blocked_clients_are_untouched() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.upgrade("2.35.0");
+    assert!(!f.inspect("2.35.0", false).0);
+    f.upgrade("2.40.0");
+    assert!(!f.inspect("2.41.0", false).0);
+    f.feed.configured = true;
+    assert_eq!(f.inspect("2.40.0", false).1.localization, "deferred");
+    f.feed.revision = 10;
+    f.feed.rules.push(
+        serde_json::from_str(r#"{"app":"antigravity","version":"2.40.0","localization":false}"#)
+            .unwrap(),
+    );
+    assert_eq!(f.inspect("2.40.0", false).1.localization, "blocked");
+    f.feed = CompatibilityFeed::default();
+    f.coord.signature_verifiers = SignatureVerifierRegistry::conservative();
+    assert_eq!(f.inspect("2.40.0", false).1.localization, "deferred");
+    assert_eq!(
+        fs::read(&f.target.primary_asar).unwrap(),
+        fixture::antigravity_asar("2.40.0")
+    );
+}

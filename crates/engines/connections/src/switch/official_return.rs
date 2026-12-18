@@ -11,6 +11,9 @@ impl Pending {
         if let Some(id) = &pending.previous {
             valid_revision(id)?;
         }
+        if let Some(id) = &pending.previous_staged {
+            valid_revision(id)?;
+        }
         match (&pending.format, &pending.supersedes, &pending.live) {
             (Format::V1, None, None) | (Format::CodexLiveV4, None, Some(_)) => (),
             (Format::OfficialReturnV2, Some(old), None)
@@ -32,6 +35,7 @@ impl PriorSwitch {
             format: Format::V1,
             tx: self.tx.clone(),
             previous: self.previous.clone(),
+            previous_staged: None,
             supersedes: None,
             live: None,
         }
@@ -238,9 +242,15 @@ impl ConnectionEngine<'_> {
                     "tmp",
                 ))?;
             }
+            // Only the superseding WAL proves why the active cursor differs
+            // from the original target. Settle it while that proof is present.
+            self.settle_library(scope, Some(&old.tx))?;
             scope.clean_resources(self.vault, &prior)?;
         }
         scope.clean_resources(self.vault, request)?;
-        unlink(&marker)
+        unlink(&marker)?;
+        // Client effects are settled. A vault error from here only leaves a
+        // library marker, recoverable by status/list without closing the app.
+        self.settle_library(scope, None)
     }
 }

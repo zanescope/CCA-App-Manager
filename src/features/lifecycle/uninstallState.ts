@@ -48,8 +48,7 @@ export function clearUninstallPreview(prev: UninstallPreviewState): UninstallPre
  *   all tier toggles (including L4 selection and L4 second confirmation) to safe defaults.
  * - Changing L2/L3/L4 selection on the SAME target immediately invalidates `plan` (`plan = null`)
  *   so the confirm button stays disabled until the fresh preview matching the new selection returns.
- * - Toggling ONLY `confirmL4DataLoss` on an already-loaded L4 plan keeps `plan` bound while still
- *   updating confirmation state safely.
+ * - Second confirmation belongs only to a loaded plan. Never send old consent in a new preview.
  */
 export function beginUninstallPreview(
   prev: UninstallPreviewState,
@@ -59,12 +58,7 @@ export function beginUninstallPreview(
   const switchingTarget = prev.selectedInstallId !== installId;
   const effectiveSelection: UninstallSelection = switchingTarget
     ? { ...DEFAULT_UNINSTALL_SELECTION }
-    : {
-        ...(nextSelection ?? prev.selection),
-        confirmL4DataLoss: (nextSelection ?? prev.selection).includeL4UserData
-          ? (nextSelection ?? prev.selection).confirmL4DataLoss
-          : false,
-      };
+    : { ...(nextSelection ?? prev.selection), confirmL4DataLoss: false };
 
   const requestSeq = prev.activeRequestSeq + 1;
   return {
@@ -88,7 +82,7 @@ export function setL4Confirmation(
   prev: UninstallPreviewState,
   confirmed: boolean,
 ): UninstallPreviewState {
-  if (!prev.selection.includeL4UserData) {
+  if (!prev.plan || prev.loading || !prev.selection.includeL4UserData) {
     return prev;
   }
   return {
@@ -117,25 +111,26 @@ export function applyUninstallPreviewResult(
   if (requestSeq !== prev.activeRequestSeq || plan.installId !== prev.selectedInstallId) {
     return prev;
   }
-  const syncedSelection: UninstallSelection = plan.effectiveSelection
-    ? {
-        includeL2ToolState: plan.effectiveSelection.includeL2ToolState,
-        includeL3Caches: plan.effectiveSelection.includeL3Caches,
-        includeL4UserData: plan.effectiveSelection.includeL4UserData,
-        confirmL4DataLoss: plan.resumingInterruptedTx
-          ? false
-          : plan.effectiveSelection.includeL4UserData
-            ? prev.selection.confirmL4DataLoss && !plan.l4ConfirmationRequired
-            : false,
-      }
-    : prev.selection;
+  const scope = plan.effectiveSelection;
+  const unexpectedL4 = !scope?.includeL4UserData && (
+    plan.l4ConfirmationRequired || plan.items.some((item) => item.willRemove && item.tier === "l4-user-data-and-chats")
+  );
+  if (!scope || unexpectedL4 || (!plan.resumingInterruptedTx && !sameUninstallScope(prev.selection, scope))) {
+    return applyUninstallPreviewError(prev, requestSeq, "卸载清单与所选范围不符，请重新预览。");
+  }
   return {
     ...prev,
-    selection: syncedSelection,
+    selection: { ...scope, confirmL4DataLoss: false },
     plan,
     previewError: null,
     loading: false,
   };
+}
+
+function sameUninstallScope(a: UninstallSelection, b: UninstallSelection): boolean {
+  return a.includeL2ToolState === b.includeL2ToolState &&
+    a.includeL3Caches === b.includeL3Caches &&
+    a.includeL4UserData === b.includeL4UserData;
 }
 
 export function applyUninstallPreviewError(
@@ -161,15 +156,8 @@ export function canExecuteUninstall(state: UninstallPreviewState, busyAction: bo
   if (state.plan.installId !== state.selectedInstallId) {
     return false;
   }
-  if (state.plan.effectiveSelection) {
-    const eff = state.plan.effectiveSelection;
-    if (
-      state.selection.includeL2ToolState !== eff.includeL2ToolState ||
-      state.selection.includeL3Caches !== eff.includeL3Caches ||
-      state.selection.includeL4UserData !== eff.includeL4UserData
-    ) {
-      return false;
-    }
+  if (!state.plan.effectiveSelection || !sameUninstallScope(state.selection, state.plan.effectiveSelection)) {
+    return false;
   }
   if (state.selection.includeL4UserData && !state.selection.confirmL4DataLoss) {
     return false;

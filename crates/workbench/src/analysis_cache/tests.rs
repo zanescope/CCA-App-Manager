@@ -1,0 +1,107 @@
+use super::*;
+
+#[test]
+fn rejects_wrong_keys_corruption_and_lock_contention_then_recovers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let store = Store::open(&root).unwrap();
+    let key = [1; 32];
+    let payload = b"private-local-loader-hint".to_vec();
+    store.store(&key, payload.clone());
+    let path = store.path(&key);
+    let ciphertext = fs::read(&path).unwrap();
+    assert!(!ciphertext.windows(payload.len()).any(|s| s == payload));
+    let other = Store::open(&root).unwrap();
+    assert_eq!(other.load(&key).unwrap(), payload);
+    let guard = store.lock().unwrap();
+    assert!(other.load(&key).is_none());
+    other.store(&key, vec![42]);
+    drop(guard);
+    assert_eq!(store.load(&key).unwrap(), payload);
+    fs::copy(&path, store.path(&[2; 32])).unwrap();
+    assert!(store.load(&[2; 32]).is_none());
+    fs::write(&path, &ciphertext[..ciphertext.len() / 2]).unwrap();
+    assert!(store.load(&key).is_none());
+    store.store(&key, vec![7]);
+    assert_eq!(store.load(&key).unwrap(), [7]);
+}
+
+#[test]
+fn expiry_invalid_sizes_and_interrupted_staging_are_cleaned_on_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let store = Store::open(&root).unwrap();
+    let expired = store.path(&[3; 32]);
+    store.store(&[3; 32], vec![7]);
+    File::options()
+        .write(true)
+        .open(&expired)
+        .unwrap()
+        .set_modified(SystemTime::now() - MAX_AGE - Duration::from_secs(10))
+        .unwrap();
+    assert!(store.load(&[3; 32]).is_none());
+    let tmpfile = root.join(format!("{PREFIX}abC123456789.tmp"));
+    let foreign = root.join("unrelated.tmp");
+    let dir = store.path(&[9; 32]);
+    fs::create_dir(&dir).unwrap();
+    fs::write(&tmpfile, b"unfinished").unwrap();
+    fs::write(&foreign, b"keep").unwrap();
+    let too_big = store.path(&[4; 32]);
+    File::create(&too_big)
+        .unwrap()
+        .set_len(MAX_SEALED + 1)
+        .unwrap();
+    assert!(store.load(&[4; 32]).is_none());
+    Store::open(&root).unwrap();
+    assert!(dir.is_dir() && foreign.is_file());
+    assert!(!too_big.exists() && !tmpfile.exists() && !expired.exists());
+}
+
+#[test]
+fn writes_bound_file_count_and_bytes_evicting_the_oldest_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("cache")).unwrap();
+    for idx in 0..MAX_FILES {
+        let file = File::create(store.path(&[idx as u8; 32])).unwrap();
+        file.set_len(1).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(60 - idx as u64))
+            .unwrap();
+    }
+    store.store(&[99; 32], vec![1]);
+    assert!(!store.path(&[0; 32]).exists());
+    assert!(store.path(&[1; 32]).exists());
+    for idx in 1..=4 {
+        let file = File::create(store.path(&[idx; 32])).unwrap();
+        file.set_len(MAX_TOTAL / 4).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(120 - idx as u64))
+            .unwrap();
+    }
+    store.store(&[99; 32], vec![2]);
+    assert!(!store.path(&[1; 32]).exists());
+    assert!(store.path(&[2; 32]).exists());
+    assert_eq!(store.load(&[99; 32]).unwrap(), [2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_linked_or_public_dirs_and_leaves_link_targets_alone() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let store = Store::open(&root).unwrap();
+    let key = [3; 32];
+    let external = tmp.path().join("external");
+    fs::write(&external, b"original").unwrap();
+    symlink(&external, store.path(&key)).unwrap();
+    store.store(&key, vec![1]);
+    assert!(store.load(&key).is_none());
+    assert!(store.path(&key).is_symlink());
+    assert_eq!(fs::read(external).unwrap(), b"original");
+    let alias = tmp.path().join("alias");
+    symlink(&root, &alias).unwrap();
+    assert!(Store::open(&alias).is_err());
+    Store::open(&root.join("nested")).unwrap();
+    assert!(Store::open(&alias.join("nested")).is_err());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(Store::open(&root).is_err());
+}

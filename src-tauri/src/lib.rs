@@ -24,6 +24,12 @@ pub use workbench::{
 use coordinator::OperationCoordinator;
 use tauri::{Emitter, Manager};
 
+#[cfg(cca_codex_portable_launcher)]
+const EMBEDDED_CODEX_LAUNCHER: Option<&[u8]> =
+    Some(include_bytes!(concat!(env!("OUT_DIR"), "/LaunchCodex.exe")));
+#[cfg(not(cca_codex_portable_launcher))]
+const EMBEDDED_CODEX_LAUNCHER: Option<&[u8]> = None;
+
 pub struct AppState {
     pub coordinator: OperationCoordinator,
     pub process_probe: Box<dyn process_guard::ProcessProbe + Send + Sync>,
@@ -33,13 +39,20 @@ impl AppState {
     fn production() -> Result<Self, String> {
         Ok(Self {
             coordinator: {
+                let flavor = flavor::BuildFlavor::embedded();
                 let mut coordinator = OperationCoordinator::new(
                     workbench::SharedStateRoot::default_persistent().map_err(|e| e.to_string())?,
                     path_guard::PathGuard::new(),
                     audit_store::AuditStore::open(audit_store::AuditStore::default_log_path()?),
-                    flavor::BuildFlavor::embedded().flavor_id.clone(),
+                    flavor.flavor_id.clone(),
                 )
-                .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
+                .with_antigravity_route_mirror(
+                    portal::enabled_portal(flavor, portal::PortalClient::Antigravity).is_some(),
+                )
+                .with_signature_verifiers(workbench::SignatureVerifierRegistry::production())
+                .with_host_integration(std::sync::Arc::new(
+                    workbench::SystemHostIntegration::new(EMBEDDED_CODEX_LAUNCHER),
+                ));
                 if let Some(path) = workbench::default_codex_config_path() {
                     coordinator = coordinator.with_codex_config_path(path);
                 }
@@ -76,15 +89,56 @@ pub fn configure_with_connections<R: tauri::Runtime>(
     connections: connections::ConnectionIpcState,
 ) -> tauri::Builder<R> {
     let privacy = workbench::PrivacyMode::new(state.coordinator.shared_state.base_dir());
+    let connections =
+        connections.with_import_preferences(state.coordinator.shared_state.base_dir());
     builder
         .manage(privacy)
         .manage(state)
         .manage(connections)
         .manage(codex_sidebar::CodexSidebarReviews::default())
+        .manage(workbench::compatibility::CompatibilityRuntime::default())
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let embedded = flavor::BuildFlavor::embedded();
+                if !embedded.flavor_id.eq_ignore_ascii_case("community")
+                    && !embedded.branding.app_name.trim().is_empty()
+                {
+                    let _ = window.set_title(&embedded.branding.app_name);
+                }
+                #[cfg(cca_flavor_window_icon)]
+                {
+                    const ICON_BIN: &[u8] =
+                        include_bytes!(concat!(env!("OUT_DIR"), "/flavor-window-icon.bin"));
+                    if ICON_BIN.len() > 8 {
+                        let width = u32::from_le_bytes([
+                            ICON_BIN[0],
+                            ICON_BIN[1],
+                            ICON_BIN[2],
+                            ICON_BIN[3],
+                        ]);
+                        let height = u32::from_le_bytes([
+                            ICON_BIN[4],
+                            ICON_BIN[5],
+                            ICON_BIN[6],
+                            ICON_BIN[7],
+                        ]);
+                        let rgba = &ICON_BIN[8..];
+                        if rgba.len() == (width as usize) * (height as usize) * 4 {
+                            let _ = window.set_icon(tauri::image::Image::new(rgba, width, height));
+                        }
+                    }
+                }
+            }
             if app.try_state::<portal::PortalDesktop>().is_none() {
                 app.manage(portal::PortalDesktop::system(app));
             }
+            let notifications = app.handle().clone();
+            app.state::<AppState>()
+                .coordinator
+                .observe_antigravity_portal_warnings(move |message| {
+                    let _ =
+                        notifications.emit_to("main", "cca://antigravity-portal-warning", message);
+                });
             let handle = app.handle().clone();
             app.state::<AppState>()
                 .coordinator
@@ -105,12 +159,14 @@ pub fn configure_with_connections<R: tauri::Runtime>(
         })
         .invoke_handler(tauri::generate_handler![
             commands::scan_all_apps,
+            commands::reconcile_client_compatibility,
             commands::inspect_asar_summary,
             commands::create_asar_backup,
             commands::restore_asar_backup,
             commands::accept_unverified_version,
             commands::prepare_codex_portable_copy,
             commands::prepare_claude_portable_copy,
+            commands::inspect_config_plugin,
             commands::preview_codex_account_sidebar,
             commands::apply_codex_account_sidebar,
             commands::localize_codex,
@@ -159,6 +215,8 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::remove_claude_in_process_portal,
             commands::apply_claude_code_statusline,
             commands::remove_claude_code_statusline,
+            commands::configure_claude_protocol_handler,
+            commands::sync_client_protocol_handler,
             commands::install_codex_native_mcp_plugin,
             commands::get_build_flavor,
             commands::open_brand_support_link,
@@ -171,12 +229,26 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::export_client_portal_package,
             commands::install_antigravity_app_plugin,
             commands::get_connection_status,
+            commands::stage_connection_provider,
+            commands::list_connection_profiles,
+            commands::balance_window_active,
+            commands::query_profile_balance,
+            commands::delete_connection_profile,
+            commands::save_connection_provider,
             commands::preview_connection_switch,
             commands::verify_connection_preview,
             commands::confirm_connection_switch,
             commands::discard_connection_preview,
             commands::recover_connection_switch,
             commands::get_pending_connection_import,
+            commands::discover_connection_profiles,
+            commands::import_provided_profile,
+            commands::save_pending_connection_profile,
+            commands::get_cc_switch_import_enabled,
+            commands::get_cc_switch_default_status,
+            commands::open_cc_switch_default_apps,
+            commands::set_cc_switch_import_enabled,
+            commands::queue_cc_switch_import,
             commands::preview_connection_import,
             commands::discard_connection_import,
             commands::get_config_health,
@@ -206,7 +278,17 @@ pub fn run() {
         }
     }
     let state = AppState::production().expect("unable to locate persistent CCA state directories");
-    let connections = connections::ConnectionIpcState::production();
+    // Only the manager owns this cache. An unavailable cache must not block startup.
+    workbench::configure_analysis_cache(
+        &state
+            .coordinator
+            .shared_state
+            .base_dir()
+            .join("js-analysis-cache"),
+    );
+    // A cold activation is processed before the builder manages the IPC state.
+    let connections = connections::ConnectionIpcState::production()
+        .with_import_preferences(state.coordinator.shared_state.base_dir());
     let builder = with_desktop_protocol(tauri::Builder::default(), &connections);
     #[cfg(cca_client_portal)]
     let builder = builder.on_page_load(|view, payload| {

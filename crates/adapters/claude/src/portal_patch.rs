@@ -32,11 +32,21 @@ pub const CLAUDE_MAIN_VIEW_PRELOAD: &str = ".vite/build/mainView.js";
 pub const CLAUDE_PORTAL_MAIN_MODULE_ENTRY: &str = ".vite/build/cca-claude-portal-main.cjs";
 pub const CLAUDE_PORTAL_CONFIG_ENTRY: &str = ".vite/build/cca-claude-portal-config.json";
 
-const LAUNCHER_INDEX_PRE_ANCHOR: &str = r#"require("./index.pre.js")"#;
 const TRAY_BUILD_TEMPLATE_MARKER: &str = ".Menu.buildFromTemplate(";
 const APP_MENU_SET_MARKER: &str = "setApplicationMenu";
 const SKIP_WINDOW_BOUNDS_MARKER: &str = "skipWindowBoundsReset";
+#[path = "../../shared/balance_helper.rs"]
+mod balance_helper;
+#[path = "../../shared/portal_compat.rs"]
+mod portal_compat;
+pub use portal_compat::PluginProbe;
+use portal_compat::{embedded, parsed_js, unique};
+
 const PORTAL_MAIN_CJS: &str = include_str!("portal/main.cjs");
+const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
+const PORTAL_PRELOAD_JS: &str = include_str!("portal/preload.js");
+const MAIN_STUB: &[u8] = b"\"use strict\";\nmodule.exports = {};\n";
+const EMPTY_CONFIG: &[u8] = b"{}\n";
 
 fn contains_sentinel_marker(raw: &str) -> bool {
     [
@@ -51,46 +61,29 @@ fn contains_sentinel_marker(raw: &str) -> bool {
     .any(|m| raw.contains(m))
 }
 
-fn is_non_public_ip_literal(host: &str) -> bool {
-    let clean = host.trim_matches(['[', ']']);
-    if clean.eq_ignore_ascii_case("localhost") || clean.to_ascii_lowercase().ends_with(".localhost")
-    {
-        return true;
-    }
-    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                let [a, b, c, _] = v4.octets();
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-                    || v4.is_broadcast()
-                    || (a == 100 && (64..=127).contains(&b))
-                    || (a == 192 && b == 0 && (c == 0 || c == 2))
-                    || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-                    || (a == 203 && b == 0 && c == 113)
-                    || a >= 224
-            }
-            std::net::IpAddr::V6(v6) => {
-                let [a, b, ..] = v6.segments();
-                !((a & 0xe000) == 0x2000
-                    && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
-                    && a != 0x2002
-                    && !(a == 0x3fff && b < 0x1000))
-            }
-        };
-    }
-    false
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudePortalWebAction {
+    pub id: String,
+    pub label: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudePortalConfig {
+    /// Manager executable and SHA-256, only supplied by the native installer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_helper: Option<(String, String)>,
     pub brand_name: String,
     pub website_url: Option<String>,
     pub allow_mode_relaunch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge_icon_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ClaudePortalWebAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,41 +125,7 @@ fn validate_https_website_url(raw: &str) -> Result<String> {
             "门户网址缺少有效主机名或包含不允许的凭据段。".into(),
         ));
     }
-    let host = if let Some(after) = authority.strip_prefix('[') {
-        let Some((ipv6, tail)) = after.split_once(']') else {
-            return Err(ClaudeError::InvalidPack("门户网址 IPv6 格式无效。".into()));
-        };
-        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(ClaudeError::InvalidPack("门户网址 IPv6 地址无效。".into()));
-        }
-        if !tail.is_empty() {
-            let Some(port_s) = tail.strip_prefix(':') else {
-                return Err(ClaudeError::InvalidPack("门户网址端口格式无效。".into()));
-            };
-            if port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
-                return Err(ClaudeError::InvalidPack("门户网址端口超出范围。".into()));
-            }
-        }
-        ipv6
-    } else {
-        let mut parts = authority.split(':');
-        let h = parts.next().unwrap_or("");
-        if let Some(port_s) = parts.next() {
-            if parts.next().is_some() || port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
-                return Err(ClaudeError::InvalidPack("门户网址端口无效。".into()));
-            }
-        }
-        h
-    };
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
-        || is_non_public_ip_literal(host)
-    {
+    if !endpoint_policy::is_public_authority(authority) {
         return Err(ClaudeError::InvalidPack(
             "门户网址主机名无效或非公网地址。".into(),
         ));
@@ -175,6 +134,13 @@ fn validate_https_website_url(raw: &str) -> Result<String> {
 }
 
 fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
+    if let Some((exe, digest)) = &config.balance_helper {
+        if !balance_helper::valid(exe, digest) || contains_sentinel_marker(exe) {
+            return Err(ClaudeError::InvalidPack(
+                "余额查询需要工作台的绝对路径和小写 SHA-256 摘要。".into(),
+            ));
+        }
+    }
     let brand_name = config.brand_name.trim().to_string();
     if brand_name.is_empty()
         || brand_name.chars().any(char::is_control)
@@ -188,14 +154,74 @@ fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
         Some(raw) if !raw.trim().is_empty() => Some(validate_https_website_url(raw)?),
         _ => None,
     };
+    let badge_icon_data_url = match config.badge_icon_data_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            let valid_prefix = trimmed.starts_with("data:image/svg+xml;base64,")
+                || trimmed.starts_with("data:image/png;base64,");
+            if !valid_prefix
+                || trimmed.len() > 700_000
+                || trimmed.chars().any(char::is_control)
+                || contains_sentinel_marker(trimmed)
+            {
+                return Err(ClaudeError::InvalidPack(
+                    "门户图标必须是安全的内联 SVG/PNG Data URL。".into(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        _ => None,
+    };
+    let theme_accent = match config.theme_accent.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if trimmed.len() != 7
+                || !trimmed.starts_with('#')
+                || !trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(ClaudeError::InvalidPack(
+                    "门户主题色必须是 6 位十六进制颜色值。".into(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        _ => None,
+    };
+    if config.actions.len() > 6 {
+        return Err(ClaudeError::InvalidPack(
+            "门户快捷链接数量超出上限（最多 6 项）。".into(),
+        ));
+    }
+    let mut actions = Vec::with_capacity(config.actions.len());
+    for action in &config.actions {
+        let id = action.id.trim().to_string();
+        let label = action.label.trim().to_string();
+        if id.is_empty()
+            || label.is_empty()
+            || id.chars().any(char::is_control)
+            || label.chars().any(char::is_control)
+            || contains_sentinel_marker(&id)
+            || contains_sentinel_marker(&label)
+        {
+            return Err(ClaudeError::InvalidPack(
+                "门户快捷链接包含非法标识、标签或保留哨兵标记。".into(),
+            ));
+        }
+        let url = validate_https_website_url(&action.url)?;
+        actions.push(ClaudePortalWebAction { id, label, url });
+    }
     Ok(ClaudePortalConfig {
+        balance_helper: config.balance_helper.clone(),
         brand_name,
         website_url,
         allow_mode_relaunch: config.allow_mode_relaunch,
+        badge_icon_data_url,
+        theme_accent,
+        actions,
     })
 }
 
-fn strip_claude_portal_sentinels(source: &str) -> Result<String> {
+fn strip_claude_portal_sentinels(source: &str, launcher: bool) -> Result<String> {
     let mut out = source.to_string();
     loop {
         let start = out.find(CCA_CLAUDE_PORTAL_BEGIN);
@@ -205,10 +231,13 @@ fn strip_claude_portal_sentinels(source: &str) -> Result<String> {
             (Some(s), Some(e)) if e >= s => {
                 let mut tail_end = e + CCA_CLAUDE_PORTAL_END.len();
                 let mut remove_start = s;
-                if remove_start > 0 && out.as_bytes()[remove_start - 1] == b'\n' {
-                    remove_start -= 1;
-                } else if tail_end < out.len() && out.as_bytes()[tail_end] == b'\n' {
+                // The launcher inserts a trailing newline. The preload appends
+                // a leading newline. Preserve the client's own line endings.
+                if launcher && out.as_bytes().get(tail_end) == Some(&b'\n') {
                     tail_end += 1;
+                } else if !launcher && remove_start > 0 && out.as_bytes()[remove_start - 1] == b'\n'
+                {
+                    remove_start -= 1;
                 }
                 out.replace_range(remove_start..tail_end, "");
             }
@@ -222,16 +251,38 @@ fn strip_claude_portal_sentinels(source: &str) -> Result<String> {
     Ok(out)
 }
 
+// Only a standalone, top-level require is a safe place to prepend a statement.
+// A string literal, comment or a conditional/nested require is not a launch site.
+fn launcher_position(clean: &str) -> Result<usize> {
+    use oxc_ast::ast::{Argument, Expression, Statement};
+    let missing =
+        || ClaudeError::InvalidPack("launcher.js 未能唯一匹配 index.pre.js 启动入口。".into());
+    let arena = oxc_allocator::Allocator::default();
+    let script = parsed_js(&arena, clean).ok_or_else(missing)?;
+    unique(script.program.body.iter().filter_map(|statement| {
+        let Statement::ExpressionStatement(expr) = statement else {
+            return None;
+        };
+        let Expression::CallExpression(call) = &expr.expression else {
+            return None;
+        };
+        let [Argument::StringLiteral(path)] = call.arguments.as_slice() else {
+            return None;
+        };
+        (!call.optional
+            && matches!(&call.callee, Expression::Identifier(id) if id.name == "require")
+            && matches!(
+                path.value.as_str(),
+                Some("./index.pre.js" | "./index.pre.cjs")
+            ))
+        .then_some(expr.span.start as usize)
+    }))
+    .ok_or_else(missing)
+}
+
 fn patch_launcher(source: &str) -> Result<String> {
-    let clean = strip_claude_portal_sentinels(source)?;
-    let matches: Vec<_> = clean.match_indices(LAUNCHER_INDEX_PRE_ANCHOR).collect();
-    if matches.len() != 1 {
-        return Err(ClaudeError::InvalidPack(format!(
-            "{CLAUDE_LAUNCHER_ENTRY} 未能唯一匹配入口锚点（命中 {} 次）。",
-            matches.len()
-        )));
-    }
-    let pos = matches[0].0;
+    let clean = strip_claude_portal_from_launcher(source)?;
+    let pos = launcher_position(&clean)?;
     let hook = format!(
         "{CCA_CLAUDE_PORTAL_BEGIN}\ntry{{require(\"./cca-claude-portal-main.cjs\")}}catch{{}}\n{CCA_CLAUDE_PORTAL_END}\n"
     );
@@ -242,39 +293,105 @@ fn patch_launcher(source: &str) -> Result<String> {
     Ok(out)
 }
 
+fn patch_preload(source: &str) -> Result<String> {
+    let clean = strip_claude_portal_from_preload(source)?;
+    if !portal_compat::valid_preload(&clean, true) {
+        return Err(ClaudeError::InvalidPack(
+            "mainView.js 缺少 contextBridge 入口特征。".into(),
+        ));
+    }
+    Ok(format!(
+        "{clean}\n{CCA_CLAUDE_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{PORTAL_PRELOAD_JS}\n{CCA_CLAUDE_PORTAL_END}"
+    ))
+}
+
+fn portal_entries(parsed: &ParsedAsar) -> Result<(String, String)> {
+    let read = |path: &str| {
+        if !embedded(parsed, path) {
+            return Err(ClaudeError::InvalidPack(format!("归档缺少内嵌入口 {path}")));
+        }
+        parsed
+            .read_entry_utf8(path)
+            .map_err(|_| ClaudeError::InvalidPack(format!("无法读取 {path}")))
+    };
+    Ok((
+        read(CLAUDE_LAUNCHER_ENTRY)?,
+        read(CLAUDE_MAIN_VIEW_PRELOAD)?,
+    ))
+}
+
+/// Preflight the same mandatory launch and renderer surfaces as the planner.
+/// No optional menu scan, network or process discovery is required.
+pub fn probe_plugin(path: &Path) -> Result<PluginProbe> {
+    probe_archive(&asar_core::open_header(path)?, None)
+}
+
+/// Also check the configuration the current manager would install, including its pin.
+pub fn probe_plugin_for_config(path: &Path, expected: &ClaudePortalConfig) -> Result<PluginProbe> {
+    probe_archive(&asar_core::open_header(path)?, Some(expected))
+}
+
+fn probe_archive(
+    parsed: &ParsedAsar,
+    expected: Option<&ClaudePortalConfig>,
+) -> Result<PluginProbe> {
+    let expected = expected.map(validate_config).transpose()?;
+    let (launcher, preload) = portal_entries(parsed)?;
+    let next_launcher = patch_launcher(&launcher)?;
+    let next_preload = patch_preload(&preload)?;
+    let damaged = || ClaudeError::InvalidPack("Claude 配置插件文件或标记不完整。".into());
+    let installed = launcher.contains(CCA_CLAUDE_PORTAL_BEGIN);
+    if installed != preload.contains(CCA_CLAUDE_PORTAL_BEGIN)
+        || [&launcher, &preload]
+            .iter()
+            .any(|s| s.matches(CCA_CLAUDE_PORTAL_BEGIN).count() > 1)
+    {
+        return Err(damaged());
+    }
+    if !installed
+        && parsed.entry(CLAUDE_PORTAL_MAIN_MODULE_ENTRY).is_none()
+        && parsed.entry(CLAUDE_PORTAL_CONFIG_ENTRY).is_none()
+    {
+        return Ok(PluginProbe::default());
+    }
+    if !embedded(parsed, CLAUDE_PORTAL_MAIN_MODULE_ENTRY)
+        || !embedded(parsed, CLAUDE_PORTAL_CONFIG_ENTRY)
+    {
+        return Err(damaged());
+    }
+    let main = parsed.read_entry_bytes(CLAUDE_PORTAL_MAIN_MODULE_ENTRY)?;
+    let config = parsed.read_entry_bytes(CLAUDE_PORTAL_CONFIG_ENTRY)?;
+    if !installed {
+        return (main == MAIN_STUB && config == EMPTY_CONFIG)
+            .then(PluginProbe::default)
+            .ok_or_else(damaged);
+    }
+    let config: ClaudePortalConfig = serde_json::from_slice(&config).map_err(|_| damaged())?;
+    validate_config(&config).map_err(|_| damaged())?;
+    if main.is_empty() || main == MAIN_STUB || !launcher.contains("./cca-claude-portal-main.cjs") {
+        return Err(damaged());
+    }
+    Ok(PluginProbe {
+        installed,
+        outdated: expected.as_ref().is_some_and(|wanted| wanted != &config)
+            || launcher != next_launcher
+            || preload != next_preload
+            || main != PORTAL_MAIN_CJS.as_bytes(),
+    })
+}
+
 /// Locate `.vite/build/launcher.js`, `.vite/build/mainView.js`, and the unique main-process
 /// chunk inside Claude Desktop `app.asar` containing the system tray (`Reset Window Position` +
 /// `Exit` + `Menu.buildFromTemplate`), `setApplicationMenu`, and `skipWindowBoundsReset` relaunch
 /// logic without hardcoding Vite chunk hashes.
 pub fn inspect_claude_portal_surfaces(parsed: &ParsedAsar) -> Result<ClaudePortalSurfaceReport> {
-    if parsed.entry(CLAUDE_LAUNCHER_ENTRY).is_none() {
-        return Err(ClaudeError::InvalidPack(format!(
-            "归档缺少 {CLAUDE_LAUNCHER_ENTRY}"
-        )));
-    }
-    let launcher = parsed
-        .read_entry_utf8(CLAUDE_LAUNCHER_ENTRY)
-        .map_err(|_| ClaudeError::InvalidPack("无法读取 launcher.js".into()))?;
-    if !launcher.contains(LAUNCHER_INDEX_PRE_ANCHOR) {
-        return Err(ClaudeError::InvalidPack(
-            "launcher.js 缺少 index.pre.js 启动入口特征。".into(),
-        ));
-    }
+    let (launcher, preload) = portal_entries(parsed)?;
+    patch_launcher(&launcher)?;
+    patch_preload(&preload)?;
+    Ok(surface_report(parsed, &launcher, &preload))
+}
 
-    if parsed.entry(CLAUDE_MAIN_VIEW_PRELOAD).is_none() {
-        return Err(ClaudeError::InvalidPack(format!(
-            "归档缺少 {CLAUDE_MAIN_VIEW_PRELOAD}"
-        )));
-    }
-    let preload = parsed
-        .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
-        .map_err(|_| ClaudeError::InvalidPack("无法读取 mainView.js".into()))?;
-    if !preload.contains("contextBridge") {
-        return Err(ClaudeError::InvalidPack(
-            "mainView.js 缺少 contextBridge 入口特征。".into(),
-        ));
-    }
-
+fn surface_report(parsed: &ParsedAsar, launcher: &str, preload: &str) -> ClaudePortalSurfaceReport {
     let mut matched_chunks = Vec::new();
     for entry in parsed.entries() {
         if entry.unpacked || entry.is_symlink {
@@ -295,125 +412,28 @@ pub fn inspect_claude_portal_surfaces(parsed: &ParsedAsar) -> Result<ClaudePorta
         }
     }
 
-    if matched_chunks.len() != 1 {
-        return Err(ClaudeError::InvalidPack(format!(
-            "未能唯一锁定 Claude 主进程托盘/切换块（命中 {} 个）",
-            matched_chunks.len()
-        )));
-    }
-    let (main_process_chunk, has_app_menu_anchor) = matched_chunks.remove(0);
+    let (
+        main_process_chunk,
+        has_tray_anchor,
+        has_app_menu_anchor,
+        has_window_bounds_relaunch_anchor,
+    ) = if matched_chunks.len() == 1 {
+        let (chunk, app_menu) = matched_chunks.remove(0);
+        (chunk, true, app_menu, true)
+    } else {
+        (String::new(), false, false, false)
+    };
 
-    Ok(ClaudePortalSurfaceReport {
+    ClaudePortalSurfaceReport {
         launcher_entry: CLAUDE_LAUNCHER_ENTRY.into(),
         main_view_preload: CLAUDE_MAIN_VIEW_PRELOAD.into(),
         main_process_chunk,
-        has_tray_anchor: true,
+        has_tray_anchor,
         has_app_menu_anchor,
-        has_window_bounds_relaunch_anchor: true,
+        has_window_bounds_relaunch_anchor,
         already_installed: launcher.contains(CCA_CLAUDE_PORTAL_BEGIN)
             || preload.contains(CCA_CLAUDE_PORTAL_BEGIN),
-    })
-}
-
-fn render_preload_footer_snippet(config: &ClaudePortalConfig) -> Result<String> {
-    let brand_json = serde_json::to_string(&config.brand_name)
-        .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?;
-    let allow_relaunch = if config.allow_mode_relaunch {
-        "true"
-    } else {
-        "false"
-    };
-    let has_website = if config.website_url.is_some() {
-        "true"
-    } else {
-        "false"
-    };
-    Ok(format!(
-        r#"(function initCcaClaudeFooter(){{
-if(globalThis.__ccaClaudeFooterMounted)return;
-if(typeof process!=="undefined"&&process.isMainFrame===false)return;
-globalThis.__ccaClaudeFooterMounted=true;
-if(typeof document==="undefined"||typeof window==="undefined")return;
-const proto=window.location&&window.location.protocol;
-const isLocal3p=proto==="app:"||proto==="file:";
-if(!isLocal3p)return;
-let ipc=null;
-try{{ipc=require("electron").ipcRenderer;}}catch{{}}
-const mount=()=>{{
-  if(!document.body||document.getElementById("cca-claude-footer-host"))return;
-  const host=document.createElement("div");
-  host.id="cca-claude-footer-host";
-  host.style.cssText="position:fixed;left:12px;bottom:10px;z-index:2147483000;font-family:system-ui,-apple-system,sans-serif;";
-  const root=host.attachShadow({{mode:"open"}});
-  const wrap=document.createElement("div");
-  wrap.style.cssText="position:relative;display:inline-flex;flex-direction:column;align-items:flex-start;gap:6px;";
-  const panel=document.createElement("div");
-  panel.style.cssText="display:none;min-width:210px;padding:10px;border-radius:10px;background:rgba(24,24,27,0.96);color:#f4f4f5;border:1px solid rgba(255,255,255,0.16);box-shadow:0 8px 24px rgba(0,0,0,0.35);font-size:12px;";
-  const statusLine=document.createElement("div");
-  statusLine.style.cssText="margin-bottom:8px;opacity:0.9;";
-  statusLine.textContent="3P 服务商线路 · ****";
-  panel.appendChild(statusLine);
-  const actions=document.createElement("div");
-  actions.style.cssText="display:flex;flex-direction:column;gap:6px;";
-  if({allow_relaunch}&&ipc&&typeof ipc.invoke==="function"){{
-    const sw1p=document.createElement("button");
-    sw1p.type="button";
-    sw1p.textContent="切回 1P 官方订阅（同窗口重启）";
-    sw1p.style.cssText="padding:5px 8px;border-radius:6px;background:rgba(255,255,255,0.12);color:#fff;border:1px solid rgba(255,255,255,0.16);font-size:12px;cursor:pointer;text-align:left;";
-    sw1p.addEventListener("click",()=>{{void ipc.invoke("cca-claude-portal:switch-mode",{{targetMode:"1p"}});}});
-    actions.appendChild(sw1p);
-  }}
-  if({has_website}&&ipc&&typeof ipc.invoke==="function"){{
-    const webBtn=document.createElement("button");
-    webBtn.type="button";
-    webBtn.textContent="打开门户网站";
-    webBtn.style.cssText="padding:5px 8px;border-radius:6px;background:transparent;color:#e4e4e7;border:1px solid rgba(255,255,255,0.16);font-size:12px;cursor:pointer;text-align:left;";
-    webBtn.addEventListener("click",()=>{{void ipc.invoke("cca-claude-portal:open-website");}});
-    actions.appendChild(webBtn);
-  }}
-  panel.appendChild(actions);
-  const btn=document.createElement("button");
-  btn.type="button";
-  btn.textContent={brand_json}+" · ****";
-  btn.style.cssText="padding:4px 10px;border-radius:999px;background:rgba(24,24,27,0.92);color:#f4f4f5;border:1px solid rgba(255,255,255,0.14);font-size:12px;cursor:pointer;";
-  btn.dataset.ccaAllowRelaunch="{allow_relaunch}";
-  btn.addEventListener("click",()=>{{
-    const open=panel.style.display!=="none";
-    panel.style.display=open?"none":"block";
-    if(!open&&ipc&&typeof ipc.invoke==="function"){{
-      void ipc.invoke("cca-claude-portal:get-state").then((st)=>{{
-        if(st&&typeof st.mode==="string"){{
-          statusLine.textContent=(st.mode==="3p"?"3P 服务商线路":"1P 官方订阅")+" · "+(st.maskedBalance||"****");
-          panel.dataset.ccaMode=st.mode;
-          panel.dataset.ccaAppMenuHooks=String(st.appMenuHookCount||0);
-          panel.dataset.ccaTrayMenuHooks=String(st.trayMenuHookCount||0);
-          panel.dataset.ccaSaved3p=st.hasSaved3pProfile?"1":"0";
-        }}
-      }}).catch(()=>{{}});
-    }}
-  }});
-  wrap.appendChild(panel);
-  wrap.appendChild(btn);
-  root.appendChild(wrap);
-  document.body.appendChild(host);
-  if(ipc&&typeof ipc.invoke==="function"){{
-    const r=host.getBoundingClientRect();
-    void ipc.invoke("cca-claude-portal:get-state",{{footerMounted:true,protocol:String(window.location&&window.location.protocol||""),rect:{{x:r.x,y:r.y,width:r.width,height:r.height}}}}).then((st)=>{{
-      if(st&&typeof st.mode==="string"){{
-        statusLine.textContent=(st.mode==="3p"?"3P 服务商线路":"1P 官方订阅")+" · "+(st.maskedBalance||"****");
-        panel.dataset.ccaMode=st.mode;
-        panel.dataset.ccaAppMenuHooks=String(st.appMenuHookCount||0);
-        panel.dataset.ccaTrayMenuHooks=String(st.trayMenuHookCount||0);
-        panel.dataset.ccaSaved3p=st.hasSaved3pProfile?"1":"0";
-      }}
-    }}).catch(()=>{{}});
-  }}
-}};
-if(document.readyState==="loading"){{document.addEventListener("DOMContentLoaded",mount,{{once:true}});window.addEventListener("load",mount,{{once:true}});}}
-else{{mount();window.addEventListener("load",mount,{{once:true}});}}
-setTimeout(mount,400);setTimeout(mount,1500);
-}})();"#
-    ))
+    }
 }
 
 /// Build an idempotent Windows-only pure-ASAR portal patch plan for Claude Desktop `18.35363+`
@@ -448,20 +468,10 @@ fn plan_claude_portal_with(
     }
     let validated = validate_config(config)?;
     let parsed = open()?;
-    let report = inspect_claude_portal_surfaces(&parsed)?;
-
-    let launcher_orig = parsed
-        .read_entry_utf8(CLAUDE_LAUNCHER_ENTRY)
-        .map_err(|_| ClaudeError::InvalidPack("无法读取 launcher.js".into()))?;
+    let (launcher_orig, preload_orig) = portal_entries(&parsed)?;
     let launcher_next = patch_launcher(&launcher_orig)?;
-
-    let preload_orig = parsed
-        .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
-        .map_err(|_| ClaudeError::InvalidPack("无法读取 mainView.js".into()))?;
-    let clean_preload = strip_claude_portal_sentinels(&preload_orig)?;
-    let snippet = render_preload_footer_snippet(&validated)?;
-    let preload_next =
-        format!("{clean_preload}\n{CCA_CLAUDE_PORTAL_BEGIN}\n{snippet}\n{CCA_CLAUDE_PORTAL_END}");
+    let preload_next = patch_preload(&preload_orig)?;
+    let report = surface_report(&parsed, &launcher_orig, &preload_orig);
 
     let config_bytes = serde_json::to_vec_pretty(&validated)
         .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?;
@@ -526,15 +536,22 @@ fn plan_claude_portal_with(
 /// Inspect whether a Claude `app.asar` currently contains CCA portal sentinels or bundled helper.
 pub fn inspect_claude_portal_installed(asar_path: &Path) -> Result<bool> {
     let parsed = asar_core::open_header(asar_path)?;
+    inspect_claude_portal_in_archive(&parsed)
+}
+
+pub fn inspect_claude_portal_in_archive(parsed: &asar_core::ParsedAsar) -> Result<bool> {
     let has_launcher_sentinel = parsed
         .read_entry_utf8(CLAUDE_LAUNCHER_ENTRY)
         .map(|s| s.contains(CCA_CLAUDE_PORTAL_BEGIN))
         .unwrap_or(false);
+    if has_launcher_sentinel {
+        return Ok(true);
+    }
     let has_preload_sentinel = parsed
         .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
         .map(|s| s.contains(CCA_CLAUDE_PORTAL_BEGIN))
         .unwrap_or(false);
-    Ok(has_launcher_sentinel || has_preload_sentinel)
+    Ok(has_preload_sentinel)
 }
 
 /// Build a strip-only patch plan that removes all `CCA_CLAUDE_PORTAL` sentinels and neutralizes
@@ -560,25 +577,23 @@ pub fn plan_claude_portal_strip_file(
         .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
         .map_err(|_| ClaudeError::InvalidPack("无法读取 mainView.js".into()))?;
 
-    let launcher_next = strip_claude_portal_sentinels(&launcher_orig)?;
-    let preload_next = strip_claude_portal_sentinels(&preload_orig)?;
+    let launcher_next = strip_claude_portal_from_launcher(&launcher_orig)?;
+    let preload_next = strip_claude_portal_from_preload(&preload_orig)?;
 
-    let stub = b"\"use strict\";\nmodule.exports = {};\n";
-    let empty_cfg = b"{}\n";
     let main_mod_exists = parsed.entry(CLAUDE_PORTAL_MAIN_MODULE_ENTRY).is_some();
     let main_mod_is_stub = main_mod_exists
         && parsed
             .read_entry_bytes(CLAUDE_PORTAL_MAIN_MODULE_ENTRY)
             .ok()
             .as_deref()
-            == Some(stub.as_slice());
+            == Some(MAIN_STUB);
     let cfg_exists = parsed.entry(CLAUDE_PORTAL_CONFIG_ENTRY).is_some();
     let cfg_is_empty = cfg_exists
         && parsed
             .read_entry_bytes(CLAUDE_PORTAL_CONFIG_ENTRY)
             .ok()
             .as_deref()
-            == Some(empty_cfg.as_slice());
+            == Some(EMPTY_CONFIG);
 
     let already_up_to_date = launcher_next == launcher_orig
         && preload_next == preload_orig
@@ -596,11 +611,11 @@ pub fn plan_claude_portal_strip_file(
         touched.push(CLAUDE_MAIN_VIEW_PRELOAD.into());
     }
     if main_mod_exists && !main_mod_is_stub {
-        spec.replace_output(CLAUDE_PORTAL_MAIN_MODULE_ENTRY, stub.to_vec(), sink)?;
+        spec.replace_output(CLAUDE_PORTAL_MAIN_MODULE_ENTRY, MAIN_STUB.to_vec(), sink)?;
         touched.push(CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into());
     }
     if cfg_exists && !cfg_is_empty {
-        spec.replace_output(CLAUDE_PORTAL_CONFIG_ENTRY, empty_cfg.to_vec(), sink)?;
+        spec.replace_output(CLAUDE_PORTAL_CONFIG_ENTRY, EMPTY_CONFIG.to_vec(), sink)?;
         touched.push(CLAUDE_PORTAL_CONFIG_ENTRY.into());
     }
 
@@ -613,11 +628,35 @@ pub fn plan_claude_portal_strip_file(
 }
 
 pub fn strip_claude_portal_from_preload(source: &str) -> Result<String> {
-    strip_claude_portal_sentinels(source)
+    strip_claude_portal_sentinels(source, false)
+}
+
+/// A language plan is derived from the authenticated backup. A portal installed
+/// afterwards is owned by the live client, even if the backup has an older one.
+pub fn preserve_live_preload_portal(planned: &str, live: &str) -> Result<String> {
+    let mut clean = strip_claude_portal_from_preload(planned)?;
+    let Some((_, footer)) = live.split_once(CCA_CLAUDE_PORTAL_BEGIN) else {
+        if live.contains(CCA_CLAUDE_PORTAL_END) {
+            return Err(ClaudeError::InvalidPack(
+                "Claude 线路组件缺少起始标记".into(),
+            ));
+        }
+        return Ok(clean);
+    };
+    if footer.contains(CCA_CLAUDE_PORTAL_BEGIN)
+        || footer.matches(CCA_CLAUDE_PORTAL_END).count() != 1
+        || !footer.trim_end().ends_with(CCA_CLAUDE_PORTAL_END)
+    {
+        return Err(ClaudeError::InvalidPack("Claude 线路组件边界异常".into()));
+    }
+    clean.push('\n');
+    clean.push_str(CCA_CLAUDE_PORTAL_BEGIN);
+    clean.push_str(footer);
+    Ok(clean)
 }
 
 pub fn strip_claude_portal_from_launcher(source: &str) -> Result<String> {
-    strip_claude_portal_sentinels(source)
+    strip_claude_portal_sentinels(source, true)
 }
 
 #[cfg(test)]
@@ -644,13 +683,48 @@ mod tests {
     }
 
     #[test]
+    fn identifies_standalone_require_without_dependence_on_quote_style() {
+        let source =
+            "/* require(\"./index.pre.js\") */ require /* changed */ ( './index.pre.js' );";
+        let applied = patch_launcher(source).unwrap();
+        assert_eq!(strip_claude_portal_from_launcher(&applied).unwrap(), source);
+        let next = "'use strict';\r\nrequire('./index.pre.cjs');";
+        let applied = patch_launcher(next).unwrap();
+        assert_eq!(patch_launcher(&applied).unwrap(), applied);
+        assert_eq!(strip_claude_portal_from_launcher(&applied).unwrap(), next);
+        for bad in [
+            "const s = 'require(\"./index.pre.js\")';",
+            "if (ok) require('./index.pre.js');",
+            "require('./index.pre.js'); require(\"./index.pre.js\");",
+            "require(dynamicPath);",
+            "require('./index.pre.js').init();",
+        ] {
+            assert!(patch_launcher(bad).is_err(), "{bad}");
+        }
+        assert!(patch_preload("// contextBridge.exposeInMainWorld('unsafe',{})").is_err());
+    }
+
+    #[test]
     fn discovers_hash_independent_claude_surfaces_and_patches_launcher_and_preload_idempotently() {
         let original = mock_claude_18_asar();
         let cfg = ClaudePortalConfig {
+            balance_helper: Some(("C:/fixture/manager.exe".into(), "a".repeat(64))),
             brand_name: "CCA Claude".into(),
             website_url: Some("https://portal.example.com".into()),
             allow_mode_relaunch: true,
+            badge_icon_data_url: None,
+            theme_accent: None,
+            actions: Vec::new(),
         };
+        for (exe, hash) in [
+            ("manager.exe", "a".repeat(64)),
+            ("C:/fixture/manager.exe", "F".repeat(64)),
+            ("C:/fixture/manager.exe", "g".repeat(64)),
+        ] {
+            let mut invalid = cfg.clone();
+            invalid.balance_helper = Some((exe.into(), hash));
+            assert!(validate_config(&invalid).is_err());
+        }
         #[cfg(target_os = "macos")]
         {
             let err = build_claude_portal_patch_plan(&original, &cfg)
@@ -679,11 +753,60 @@ mod tests {
             let plan2 = build_claude_portal_patch_plan(&patched, &cfg).unwrap();
             assert!(plan2.already_up_to_date);
 
-            let parsed = asar_core::parse_asar_bytes(patched).unwrap();
+            let parsed = asar_core::parse_asar_bytes(patched.clone()).unwrap();
+            assert_eq!(
+                probe_archive(&parsed, None).unwrap(),
+                PluginProbe {
+                    installed: true,
+                    outdated: false
+                }
+            );
+            let mut wanted = cfg.clone();
+            wanted.brand_name = format!("  {}  ", cfg.brand_name);
+            assert!(!probe_archive(&parsed, Some(&wanted)).unwrap().outdated);
+            for (exe, digest) in [
+                ("C:/fixture/new.exe", "a".repeat(64)),
+                ("C:/fixture/manager.exe", "b".repeat(64)),
+            ] {
+                wanted.balance_helper = Some((exe.into(), digest));
+                assert!(probe_archive(&parsed, Some(&wanted)).unwrap().outdated);
+            }
             assert!(parsed.entry(CLAUDE_PORTAL_MAIN_MODULE_ENTRY).is_some());
-            assert!(parsed.entry(CLAUDE_PORTAL_CONFIG_ENTRY).is_some());
+            let mut changed = AsarPatchSpec::for_archive(&parsed);
+            changed.replace(
+                CLAUDE_PORTAL_MAIN_MODULE_ENTRY,
+                b"module.exports = { install() {} };".to_vec(),
+            );
+            let stale = asar_core::patch_asar_with_spec(patched.clone(), &changed).unwrap();
+            assert!(
+                probe_archive(
+                    &asar_core::parse_asar_bytes(stale.bytes).unwrap(),
+                    Some(&cfg)
+                )
+                .unwrap()
+                .outdated
+            );
+            changed.replace(CLAUDE_PORTAL_CONFIG_ENTRY, EMPTY_CONFIG.to_vec());
+            let partial = asar_core::patch_asar_with_spec(patched, &changed).unwrap();
+            assert!(probe_archive(
+                &asar_core::parse_asar_bytes(partial.bytes).unwrap(),
+                Some(&cfg)
+            )
+            .is_err());
+            let saved: ClaudePortalConfig =
+                serde_json::from_str(&parsed.read_entry_utf8(CLAUDE_PORTAL_CONFIG_ENTRY).unwrap())
+                    .unwrap();
+            assert_eq!(saved.balance_helper, cfg.balance_helper);
+            assert!(!parsed
+                .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
+                .unwrap()
+                .contains("C:/fixture/manager.exe"));
 
             let orig_parsed = asar_core::parse_asar_bytes(original).unwrap();
+            assert_eq!(
+                probe_archive(&orig_parsed, Some(&cfg)).unwrap(),
+                PluginProbe::default()
+            );
             let stripped_preload = strip_claude_portal_from_preload(
                 &parsed.read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD).unwrap(),
             )
@@ -714,9 +837,13 @@ mod tests {
             "javascript:alert(1)",
         ] {
             let cfg = ClaudePortalConfig {
+                balance_helper: None,
                 brand_name: "CCA Claude".into(),
                 website_url: Some(bad.into()),
                 allow_mode_relaunch: true,
+                badge_icon_data_url: None,
+                theme_accent: None,
+                actions: Vec::new(),
             };
             assert!(build_claude_portal_patch_plan(&original, &cfg).is_err());
         }
@@ -731,9 +858,13 @@ mod tests {
         let original_exe = std::fs::read(&exe_path).expect("read stock Claude.exe");
 
         let cfg = ClaudePortalConfig {
+            balance_helper: None,
             brand_name: "CCA Claude".into(),
             website_url: Some("https://portal.example.com".into()),
             allow_mode_relaunch: true,
+            badge_icon_data_url: None,
+            theme_accent: None,
+            actions: Vec::new(),
         };
         let plan1 = build_claude_portal_patch_plan(&original_asar, &cfg)
             .expect("stock Claude 18.35363 app.asar must satisfy all surface anchors");

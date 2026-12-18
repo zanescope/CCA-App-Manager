@@ -11,15 +11,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use asar_core::{parse_asar_bytes, AsarPatchSpec, ParsedAsar};
 use i18n_pack::js_module_resolver::{
-    extract_imports_bare_packages, is_readonly_js_consumer_candidate, normalize_archive_rel_path,
-    ArchiveModuleIndex, ResolveOutcome,
+    normalize_archive_rel_path, ArchiveModuleIndex, ResolveOutcome,
 };
 pub use i18n_pack::js_patch::JsLiteralPatchStats;
 use i18n_pack::js_patch::{
     extract_module_loader_hints, patch_enable_i18n_gate_ast, patch_enable_i18n_gate_modules_ast,
-    patch_js_menu_literals_with_options, prioritize_nm_candidates,
-    scan_over_budget_readonly_imports, visit_js_module_patches, ArchiveAnalysisLimits,
-    ArchiveJsModule, JsPatchOptions, OverBudgetReadonlyScan,
+    patch_js_menu_literals_with_options, visit_js_module_patches, ArchiveAnalysisLimits,
+    ArchiveJsModule, ArchiveSource, JsPatchOptions, FULL_LOAD_NM_THRESHOLD,
 };
 use i18n_pack::{lint_pack, LocalizationPack};
 use serde::{Deserialize, Serialize};
@@ -92,39 +90,6 @@ pub fn patch_js_menu_literals(
     patch_js_menu_literals_with_options(source, dictionary, &JsPatchOptions::default())
 }
 
-const MAX_READONLY_NM_FILE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_OVER_BUDGET_SCAN_BYTES: usize = 32 * 1024 * 1024;
-const FULL_LOAD_NM_THRESHOLD: usize = 64;
-const MAX_DEMAND_NM_FILES: usize = 256;
-
-fn is_js_file_path(relative_path: &str) -> bool {
-    let lower = relative_path.to_ascii_lowercase();
-    lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")
-}
-
-fn is_node_modules_path(relative_path: &str) -> bool {
-    let lower = relative_path.to_ascii_lowercase();
-    lower.starts_with("node_modules/") || lower.contains("/node_modules/")
-}
-
-fn is_package_json_path(relative_path: &str) -> bool {
-    let lower = relative_path.to_ascii_lowercase();
-    lower == "package.json" || lower.ends_with("/package.json")
-}
-
-fn node_modules_package_name(relative_path: &str) -> Option<String> {
-    let norm = relative_path.replace('\\', "/");
-    let after_nm = norm.rsplit_once("node_modules/").map(|(_, rest)| rest)?;
-    let mut segs = after_nm.split('/').filter(|s| !s.is_empty());
-    let first = segs.next()?;
-    if first.starts_with('@') {
-        let second = segs.next()?;
-        Some(format!("{first}/{second}"))
-    } else {
-        Some(first.to_owned())
-    }
-}
-
 /// Build a complete, self-checked `AsarPatchSpec` for Codex Desktop `app.asar`:
 /// - Validates `pack` via `i18n_pack::lint_pack`
 /// - Applies `enable_i18n` Statsig gate patching (refusing immediately on any ambiguity)
@@ -181,8 +146,6 @@ fn plan_codex(
     if let Some(plan) = crate::native_menu::reviewed_menu(&parsed, pack, &dictionary, sink)? {
         return Ok(plan);
     }
-    let entries = parsed.list_entries()?;
-
     let mut spec = AsarPatchSpec::for_archive(&parsed);
     let mut patched_entries = Vec::new();
     let mut gate_changed = 0usize;
@@ -196,156 +159,39 @@ fn plan_codex(
     let mut other_entries: HashMap<String, (String, usize, bool, bool)> = HashMap::new();
     let mut limits = ArchiveAnalysisLimits::default();
 
-    for entry in entries {
-        let is_pkg_json = is_package_json_path(&entry.relative_path);
-        let is_patchable_js = is_js_file_path(&entry.relative_path);
-        let is_readonly_js =
-            !is_patchable_js && is_readonly_js_consumer_candidate(&entry.relative_path);
-        if entry.unpacked || entry.is_symlink {
-            let kind = if entry.unpacked {
-                "unpacked"
-            } else {
-                "symlink"
-            };
-            if is_pkg_json {
-                limits
-                    .omitted_package_jsons
-                    .insert(entry.relative_path.clone());
-                if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
-                    limits.omitted_readonly_pkgs.insert(pkg);
+    for entry in parsed.entries() {
+        let path = &entry.relative_path;
+        let read = || parsed.read_entry_utf8(path).ok();
+        match limits.classify_source(path, entry.size, entry.unpacked, entry.is_symlink, read) {
+            ArchiveSource::PackageJson(raw) => {
+                package_jsons.insert(path.clone(), raw);
+            }
+            ArchiveSource::Dependency => nm_candidates.push((path.clone(), entry.size)),
+            ArchiveSource::Script { read_only } => {
+                if let Some(source) = read() {
+                    after_gate_modules.push(ArchiveJsModule {
+                        relative_path: path.clone(),
+                        source,
+                        read_only,
+                    });
+                } else {
+                    limits.omit_unreadable_source(path);
                 }
-                limits
-                    .degraded_reasons
-                    .push(format!("{}:{kind}_package_json", entry.relative_path));
-            } else if is_patchable_js || is_readonly_js {
-                if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
-                    limits.omitted_readonly_pkgs.insert(pkg);
-                }
-                limits
-                    .omitted_readonly_paths
-                    .insert(entry.relative_path.clone());
-                limits
-                    .degraded_reasons
-                    .push(format!("{}:{kind}", entry.relative_path));
-            } else {
+            }
+            ArchiveSource::Other => {
                 other_entries.insert(
-                    normalize_archive_rel_path(&entry.relative_path),
-                    (
-                        entry.relative_path,
-                        entry.size,
-                        entry.unpacked,
-                        entry.is_symlink,
-                    ),
+                    normalize_archive_rel_path(path),
+                    (path.clone(), entry.size, entry.unpacked, entry.is_symlink),
                 );
             }
-            continue;
+            ArchiveSource::Omitted => {}
         }
-        if is_pkg_json {
-            if let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) {
-                package_jsons.insert(entry.relative_path, raw);
-            } else {
-                limits
-                    .omitted_package_jsons
-                    .insert(entry.relative_path.clone());
-                if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
-                    limits.omitted_readonly_pkgs.insert(pkg);
-                }
-                limits
-                    .degraded_reasons
-                    .push(format!("{}:unreadable_package_json", entry.relative_path));
-            }
-            continue;
-        }
-        if !is_patchable_js && !is_readonly_js {
-            other_entries.insert(
-                normalize_archive_rel_path(&entry.relative_path),
-                (entry.relative_path, entry.size, false, false),
-            );
-            continue;
-        }
-        if is_node_modules_path(&entry.relative_path) {
-            if entry.size <= MAX_READONLY_NM_FILE_BYTES {
-                nm_candidates.push((entry.relative_path, entry.size));
-            } else {
-                let bounded = (entry.size <= MAX_OVER_BUDGET_SCAN_BYTES)
-                    .then(|| parsed.read_entry_utf8(&entry.relative_path).ok())
-                    .flatten()
-                    .and_then(|raw| match scan_over_budget_readonly_imports(&raw) {
-                        OverBudgetReadonlyScan::BoundedStaticImports(specs) => Some(specs),
-                        OverBudgetReadonlyScan::Unbounded => None,
-                    });
-                limits
-                    .omitted_readonly_paths
-                    .insert(entry.relative_path.clone());
-                if let Some(specs) = bounded {
-                    limits
-                        .bounded_omitted_imports
-                        .insert(entry.relative_path.clone(), specs);
-                    limits.degraded_reasons.push(format!(
-                        "{}:size_budget_bounded_imports",
-                        entry.relative_path
-                    ));
-                } else {
-                    if let Some(pkg) = node_modules_package_name(&entry.relative_path) {
-                        limits.omitted_readonly_pkgs.insert(pkg);
-                    }
-                    limits
-                        .degraded_reasons
-                        .push(format!("{}:size_budget_exceeded", entry.relative_path));
-                }
-            }
-            continue;
-        }
-        if is_readonly_js {
-            if entry.size <= MAX_READONLY_NM_FILE_BYTES {
-                if let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) {
-                    after_gate_modules.push(ArchiveJsModule {
-                        relative_path: entry.relative_path,
-                        source: raw,
-                        read_only: true,
-                    });
-                }
-            } else {
-                let bounded = (entry.size <= MAX_OVER_BUDGET_SCAN_BYTES)
-                    .then(|| parsed.read_entry_utf8(&entry.relative_path).ok())
-                    .flatten()
-                    .and_then(|raw| match scan_over_budget_readonly_imports(&raw) {
-                        OverBudgetReadonlyScan::BoundedStaticImports(specs) => Some(specs),
-                        OverBudgetReadonlyScan::Unbounded => None,
-                    });
-                limits
-                    .omitted_readonly_paths
-                    .insert(entry.relative_path.clone());
-                if let Some(specs) = bounded {
-                    limits
-                        .bounded_omitted_imports
-                        .insert(entry.relative_path.clone(), specs);
-                    limits.degraded_reasons.push(format!(
-                        "{}:size_budget_bounded_imports",
-                        entry.relative_path
-                    ));
-                } else {
-                    limits
-                        .degraded_reasons
-                        .push(format!("{}:size_budget_exceeded", entry.relative_path));
-                }
-            }
-            continue;
-        }
-        let Ok(raw) = parsed.read_entry_utf8(&entry.relative_path) else {
-            continue;
-        };
-
-        after_gate_modules.push(ArchiveJsModule {
-            relative_path: entry.relative_path,
-            source: raw,
-            read_only: false,
-        });
     }
 
     // Demand-load `node_modules/` JS files as read-only analysis context, prioritizing each
     // package's `"main"`/`"exports"`/root `index.*` and recording any omitted packages/files so
     // the analyzer fails closed on app exports whenever a referenced package was truncated.
+    let mut cached_specs = Vec::new();
     if nm_candidates.len() <= FULL_LOAD_NM_THRESHOLD {
         for (rel_path, _) in nm_candidates {
             if let Ok(raw) = parsed.read_entry_utf8(&rel_path) {
@@ -355,163 +201,78 @@ fn plan_codex(
                     read_only: true,
                 });
             } else {
-                if let Some(pkg) = node_modules_package_name(&rel_path) {
-                    limits.omitted_readonly_pkgs.insert(pkg);
-                }
-                limits.omitted_readonly_paths.insert(rel_path);
+                limits.omit_unreadable_source(&rel_path);
             }
         }
     } else {
-        prioritize_nm_candidates(&mut nm_candidates, &package_jsons);
-        let mut wanted_pkgs: HashSet<String> = extract_imports_bare_packages(&package_jsons)
-            .into_iter()
-            .collect();
-        let mut any_dynamic_loader = false;
+        let mut wanted_pkgs = HashSet::new();
+        let mut dynamic = false;
         for m in &after_gate_modules {
             let hints = extract_module_loader_hints(&m.source);
-            if hints.has_dynamic_loader {
-                any_dynamic_loader = true;
-            }
-            for pkg in hints.packages {
-                wanted_pkgs.insert(pkg);
-            }
-        }
-        let mut loaded_nm: HashSet<String> = HashSet::new();
-        let mut loaded_count = 0usize;
-        let mut progress = true;
-        while progress && loaded_count < MAX_DEMAND_NM_FILES {
-            progress = false;
-            let mut next_pkgs: Vec<String> = Vec::new();
-            for (rel_path, _) in &nm_candidates {
-                if loaded_count >= MAX_DEMAND_NM_FILES {
-                    break;
-                }
-                if loaded_nm.contains(rel_path) {
-                    continue;
-                }
-                let Some(pkg) = node_modules_package_name(rel_path) else {
-                    continue;
-                };
-                if !wanted_pkgs.contains(&pkg) {
-                    continue;
-                }
-                loaded_nm.insert(rel_path.clone());
-                if let Ok(raw) = parsed.read_entry_utf8(rel_path) {
-                    let hints = extract_module_loader_hints(&raw);
-                    if hints.has_dynamic_loader {
-                        any_dynamic_loader = true;
-                    }
-                    for dep in hints.packages {
-                        if !wanted_pkgs.contains(&dep) {
-                            next_pkgs.push(dep);
-                        }
-                    }
-
-                    after_gate_modules.push(ArchiveJsModule {
-                        relative_path: rel_path.clone(),
-                        source: raw,
-                        read_only: true,
-                    });
-                    loaded_count += 1;
-                    progress = true;
-                } else {
-                    limits.omitted_readonly_pkgs.insert(pkg);
-                    limits.omitted_readonly_paths.insert(rel_path.clone());
-                }
-            }
-            for dep in next_pkgs {
-                wanted_pkgs.insert(dep);
+            dynamic |= hints.has_dynamic_loader;
+            wanted_pkgs.extend(hints.packages);
+            if !other_entries.is_empty() {
+                cached_specs.push(hints.explicit_specs);
             }
         }
-        let mut any_unloaded_nm = false;
-        for (rel_path, _) in &nm_candidates {
-            if !loaded_nm.contains(rel_path) {
-                any_unloaded_nm = true;
-                if let Some(pkg) = node_modules_package_name(rel_path) {
-                    if wanted_pkgs.contains(&pkg) {
-                        limits.omitted_readonly_pkgs.insert(pkg);
-                        limits.omitted_readonly_paths.insert(rel_path.clone());
-                    }
+        limits.load_dependencies(
+            &mut nm_candidates,
+            &package_jsons,
+            wanted_pkgs,
+            dynamic,
+            |path| {
+                let source = parsed.read_entry_utf8(path).ok()?;
+                let mut hints = extract_module_loader_hints(&source);
+                if !other_entries.is_empty() {
+                    cached_specs.push(std::mem::take(&mut hints.explicit_specs));
                 }
-            }
-        }
-        if any_dynamic_loader && (any_unloaded_nm || !limits.omitted_readonly_pkgs.is_empty()) {
-            limits.has_unloaded_nm_for_dynamic = true;
-        }
+                after_gate_modules.push(ArchiveJsModule {
+                    relative_path: path.to_owned(),
+                    source,
+                    read_only: true,
+                });
+                Some(hints)
+            },
+        );
     }
 
     // Explicit runtime load edges override general non-JS filename filtering (e.g. `.txt`, `.css`,
     // `README`): resolve and load any explicitly required/imported archive file as read-only context.
     if !other_entries.is_empty() {
-        let mut explicit_index = ArchiveModuleIndex::new(false);
-        let mut loaded_norm: HashSet<String> = HashSet::new();
-        for m in &after_gate_modules {
-            let norm = normalize_archive_rel_path(&m.relative_path);
-            explicit_index.add_file(&norm);
-            loaded_norm.insert(norm);
-        }
-        for norm in other_entries.keys() {
-            explicit_index.add_file(norm);
-        }
-        for (pkg_p, raw) in &package_jsons {
-            explicit_index.add_package_json(pkg_p, raw);
-        }
+        let explicit_index = ArchiveModuleIndex::for_explicit_imports(
+            &after_gate_modules,
+            &mut other_entries,
+            &package_jsons,
+        );
+        let mut cached_specs = cached_specs.into_iter();
         let mut scan_idx = 0usize;
-        while scan_idx < after_gate_modules.len() {
-            let dir = normalize_archive_rel_path(&after_gate_modules[scan_idx].relative_path)
-                .rsplit_once('/')
-                .map(|(d, _)| d.to_owned())
-                .unwrap_or_default();
-            let hints = extract_module_loader_hints(&after_gate_modules[scan_idx].source);
-            for (spec, is_esm) in hints.explicit_specs {
+        while scan_idx < after_gate_modules.len() && !other_entries.is_empty() {
+            let module = &after_gate_modules[scan_idx];
+            let path = normalize_archive_rel_path(&module.relative_path);
+            let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or_default();
+            let specs = cached_specs
+                .next()
+                .unwrap_or_else(|| extract_module_loader_hints(&module.source).explicit_specs);
+            for (spec, is_esm) in specs {
                 if let ResolveOutcome::Found(target) =
-                    explicit_index.resolve_specifier(&dir, &spec, is_esm)
+                    explicit_index.resolve_specifier(dir, &spec, is_esm)
                 {
                     let norm_t = normalize_archive_rel_path(&target);
-                    if loaded_norm.contains(&norm_t) {
-                        continue;
-                    }
                     if let Some((rel_path, size, unpacked, is_symlink)) =
-                        other_entries.get(&norm_t).cloned()
+                        other_entries.remove(&norm_t)
                     {
-                        loaded_norm.insert(norm_t);
-                        if unpacked || is_symlink {
-                            let kind = if unpacked { "unpacked" } else { "symlink" };
-                            limits.omitted_readonly_paths.insert(rel_path.clone());
-                            limits.degraded_reasons.push(format!("{rel_path}:{kind}"));
-                        } else if size <= MAX_READONLY_NM_FILE_BYTES {
-                            if let Ok(raw) = parsed.read_entry_utf8(&rel_path) {
-                                after_gate_modules.push(ArchiveJsModule {
-                                    relative_path: rel_path,
-                                    source: raw,
-                                    read_only: true,
-                                });
-                            } else {
-                                limits.omitted_readonly_paths.insert(rel_path);
-                            }
-                        } else {
-                            let bounded = (size <= MAX_OVER_BUDGET_SCAN_BYTES)
-                                .then(|| parsed.read_entry_utf8(&rel_path).ok())
-                                .flatten()
-                                .and_then(|raw| match scan_over_budget_readonly_imports(&raw) {
-                                    OverBudgetReadonlyScan::BoundedStaticImports(specs) => {
-                                        Some(specs)
-                                    }
-                                    OverBudgetReadonlyScan::Unbounded => None,
-                                });
-                            limits.omitted_readonly_paths.insert(rel_path.clone());
-                            if let Some(specs) = bounded {
-                                limits
-                                    .bounded_omitted_imports
-                                    .insert(rel_path.clone(), specs);
-                                limits
-                                    .degraded_reasons
-                                    .push(format!("{rel_path}:size_budget_bounded_imports"));
-                            } else {
-                                limits
-                                    .degraded_reasons
-                                    .push(format!("{rel_path}:size_budget_exceeded"));
-                            }
+                        if let Some(source) = limits.read_explicit_source(
+                            &rel_path,
+                            size,
+                            unpacked,
+                            is_symlink,
+                            || parsed.read_entry_utf8(&rel_path).ok(),
+                        ) {
+                            after_gate_modules.push(ArchiveJsModule {
+                                relative_path: rel_path,
+                                source,
+                                read_only: true,
+                            });
                         }
                     }
                 }

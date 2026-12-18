@@ -69,7 +69,7 @@ async function main() {
         .map(match => match[1].replaceAll('&amp;', '&'))
         .filter(url => url.startsWith('cca'));
       assert.deepEqual(portalButtons, [
-        'cca-portal://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official',
+        (process.platform === 'darwin' ? 'cca' : 'cca-portal') + '://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official',
       ]);
       assert.ok(!entry.contents[0].text.includes('private.invalid'));
     }

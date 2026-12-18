@@ -2,23 +2,25 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from "re
 import { FlavorProvider, useFlavor } from "./FlavorContext";
 import { WorkbenchFooter } from "./WorkbenchFooter";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
+import { CcSwitchImportWarning } from "../features/connections/CcSwitchImportWarning";
 import { availablePortalClients, ClientPortalPage } from "../features/connections/ClientPortalPage";
-import { ConnectionsPage } from "../features/connections/ConnectionsPage";
 import { OperationProgressBar } from "./OperationProgressBar";
-import { AdvancedToolsPage } from "../features/advanced/AdvancedToolsPage";
+import { AdvancedToolsPage, type AdvancedSectionKey } from "../features/advanced/AdvancedToolsPage";
 import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
-import { LocalizationPage, PackUpdaterCard, type ClientKey } from "../features/localization/LocalizationPage";
+import { LocalizationPage, type ClientKey } from "../features/localization/LocalizationPage";
 import { CLIENT_DISPLAY_NAMES } from "../features/localization/clientMetadata";
 import {
   RunningProcessDialog,
   type RunningProcessPrompt,
 } from "../features/localization/RunningProcessDialog";
+import { UnverifiedVersionDialog } from "../features/localization/UnverifiedVersionDialog";
 import {
   SidebarAppManagementPage,
   type SidebarClientSubTab,
 } from "../features/localization/SidebarAppManagementPage";
 import { VerificationPanel } from "../features/verification/VerificationPanel";
+import { useOptionalBusyStore } from "../shared/BusyButton";
 import { ErrorBoundary } from "../shared/ErrorBoundary";
 import {
   extractRunningProcessNames,
@@ -146,12 +148,12 @@ function accentStyle(accent?: string | null): CSSProperties | undefined {
 
 const SIDEBAR_PAGE_HEADINGS: Record<SidebarTabKey, [string, string]> = {
   localize: ["应用管理", "统一管理 Claude、Codex 与 Antigravity 的安装更新、汉化增强、版本备份与残留清理"],
-  connect: ["接口配置与切换", "在官方订阅与第三方 API 之间安全切换，密钥仅保存在系统凭据库中"],
+  connect: ["接口配置与切换", "安装客户端、汉化并管理网关配置，随时还原原有连接设置"],
   verify: [
     "模型与协议核验",
     "快速检查接口连通性与可用模型，按需验证协议真实性、Token 计量与长上下文（绝不保存 API Key）",
   ],
-  audit: ["操作日志与词库管理", "查看本地操作记录与 SHA-256 校验值、导出脱敏诊断包，以及管理离线或远程中文词库"],
+  audit: ["操作日志", "查看本地操作记录与 SHA-256 校验值，按需导出脱敏诊断包"],
   portal: ["客户端快捷入口", "管理当前发行版提供的客户端快捷入口、账户余额查看与线路切换"],
 };
 
@@ -181,6 +183,7 @@ function Workbench() {
   const [selectedClient, setSelectedClient] = useState<ClientKey | null>(null);
   const [focusCodexSetup, setFocusCodexSetup] = useState(false);
   const [requestedSidebarSubTab, setRequestedSidebarSubTab] = useState<SidebarClientSubTab | null>(null);
+  const [requestedAdvancedSection, setRequestedAdvancedSection] = useState<AdvancedSectionKey | null>(null);
   const [portalEntry, setPortalEntry] = useState<{ id: string; client: PortalClient } | null>(null);
   const scrollRef = useRef<HTMLElement>(null);
 
@@ -196,6 +199,10 @@ function Workbench() {
 
   const handleRequestedSubTabHandled = useCallback(() => {
     setRequestedSidebarSubTab(null);
+  }, []);
+
+  const handleRequestedAdvancedSectionHandled = useCallback(() => {
+    setRequestedAdvancedSection(null);
   }, []);
 
   const openConnections = useCallback((request?: PendingConnectionImport) => {
@@ -219,7 +226,9 @@ function Workbench() {
         request.client === "codex" ? "codex" : request.client === "claude-desktop" ? "claude" : null;
       if (client && portal?.statusEnabled && availablePortalClients(portal).includes(client)) {
         setPortalEntry({ id: request.id, client });
-        setTab("portal");
+        setAdvancedMounted(true);
+        setRequestedAdvancedSection("portal");
+        setTab("advanced");
         setSidebarTab("portal");
       }
     },
@@ -239,11 +248,17 @@ function Workbench() {
       ) {
         connectionImport.dismiss(connectionImport.pending.id);
       }
-      if (next !== "portal") setPortalEntry(null);
+      if (next !== "portal" && next !== "advanced") setPortalEntry(null);
       if (focusCodex) {
         setSelectedClient("codex");
       }
       setFocusCodexSetup(focusCodex);
+      if (next === "portal") {
+        setAdvancedMounted(true);
+        setRequestedAdvancedSection("portal");
+        setTab("advanced");
+        return;
+      }
       if (next === "advanced") setAdvancedMounted(true);
       setTab(next);
     },
@@ -274,8 +289,6 @@ function Workbench() {
     [navigateSidebar],
   );
 
-  const handleOpenAudit = useCallback(() => navigateSidebar("audit"), [navigateSidebar]);
-
   const handleToggleLayout = useCallback(() => {
     if (layout === "dock") {
       if (connectionImport.pending && connectionImport.pending.kind !== "portalStatus") {
@@ -299,7 +312,9 @@ function Workbench() {
     }
 
     if (sidebarTab === "portal" && portalClients.length > 0) {
-      setTab("portal");
+      setAdvancedMounted(true);
+      setRequestedAdvancedSection("portal");
+      setTab("advanced");
     } else if (sidebarTab === "verify" || sidebarTab === "audit") {
       setAdvancedMounted(true);
       setTab("advanced");
@@ -328,6 +343,7 @@ function Workbench() {
     [connectionImport],
   );
 
+  const busyStore = useOptionalBusyStore();
   const privacy = usePrivacyMode();
   const privacyMode = privacy.hidden;
   const workbench = useWorkbench(privacyMode);
@@ -375,30 +391,36 @@ function Workbench() {
   const handleConfirmToastClose = useCallback(async () => {
     const current = toastCloseRef.current;
     if (!current || current.prompt.closing) return;
-    const closingState = {
-      ...current,
-      prompt: { ...current.prompt, closing: true },
-    };
-    toastCloseRef.current = closingState;
-    setToastCloseState(closingState);
-    try {
-      await closeAppProcesses(current.prompt.client, current.prompt.installRoot);
-      toastCloseRef.current = null;
-      setToastCloseState(null);
-      dismissNotice(current.source, current.message);
-      publishNotice(
-        "process-close",
-        `已关闭 ${current.prompt.clientName}，现在可以重试刚才的操作。`,
-      );
-      if (audit.refreshAuditLogs) {
-        void audit.refreshAuditLogs();
+    // Close the modal immediately so the user can operate other tabs/clients
+    // while the target client exits in the background.
+    toastCloseRef.current = null;
+    setToastCloseState(null);
+    dismissNotice(current.source, current.message);
+    const runClose = async () => {
+      try {
+        await closeAppProcesses(current.prompt.client, current.prompt.installRoot);
+        publishNotice(
+          "process-close",
+          `已关闭 ${current.prompt.clientName}，现在可以重试刚才的操作。`,
+          { scope: current.prompt.client },
+        );
+        if (audit.refreshAuditLogs) {
+          void audit.refreshAuditLogs();
+        }
+      } catch (err) {
+        publishNotice(
+          "process-close",
+          formatFailureBanner(`关闭 ${current.prompt.clientName} 失败`, err),
+          { scope: current.prompt.client },
+        );
       }
-    } catch (err) {
-      toastCloseRef.current = null;
-      setToastCloseState(null);
-      publishNotice("process-close", formatFailureBanner(`关闭 ${current.prompt.clientName} 失败`, err));
+    };
+    if (busyStore) {
+      await busyStore.run(`close-app:${current.prompt.client}`, runClose);
+    } else {
+      await runClose();
     }
-  }, [audit, dismissNotice, publishNotice]);
+  }, [audit, busyStore, dismissNotice, publishNotice]);
 
   const handleRescan = useCallback(async () => {
     window.dispatchEvent(new Event("cca:connection-refresh-requested"));
@@ -414,17 +436,44 @@ function Workbench() {
     privacyDisabled: privacy.disabled,
   });
 
-  const detectedCount = [
-    lifecycle.scan?.claude.detected,
-    lifecycle.scan?.codex.detected,
-    lifecycle.scan?.antigravity.detected,
-  ].filter(Boolean).length;
+  const hasPublishNotice = typeof publishNotice === "function";
+  const handleConnectionNotify = useCallback(
+    ({ text, error, client }: { text: string; error?: boolean; client: string }) => {
+      publishNotice?.("connections", text, {
+        level: error ? "error" : "info",
+        scope: client,
+      });
+    },
+    [publishNotice],
+  );
+  const connectionNotify = hasPublishNotice ? handleConnectionNotify : undefined;
 
   const isCustomBrand = Boolean(flavor?.flavorId && flavor.flavorId.toLowerCase() !== "community");
   const appName = branding?.appName ?? "CCA-App-Manager";
   const badgeText = branding?.badgeText ?? "";
   const appSubtitle = branding?.subtitle ?? "";
   const monogram = appName.slice(0, 2).toUpperCase();
+  const setupPage = (
+    <LocalizationPage
+      scan={lifecycle.scan}
+      privacyMode={privacyMode}
+      actions={localization}
+      lifecycle={lifecycle}
+      selectedClient={selectedClient}
+      onSelectClient={handleSelectClient}
+      focusCodex={focusCodexSetup}
+      onFocusCodexHandled={handleFocusCodexHandled}
+      pendingImport={connectionImport.pending}
+      onBeginImportConfirm={connectionImport.beginConfirm}
+      onDismissImport={connectionImport.dismiss}
+      onAuditUpdated={() => {
+        void audit.refreshAuditLogs?.();
+      }}
+      onConnectionNotice={connectionNotify}
+      renderDialogs={false}
+    />
+  );
+
   const [sidebarPageTitle, sidebarPageSubtitle] =
     sidebarTab === "portal" && portal?.displayName
       ? [portal.displayName, SIDEBAR_PAGE_HEADINGS.portal[1]]
@@ -457,6 +506,7 @@ function Workbench() {
 
   const floatingToasts = (
     <div className="toast-stack" aria-label="系统通知" aria-live="polite">
+      <CcSwitchImportWarning />
       <OperationProgressBar />
       {notifications.length > 2 && (
         <div className="toast-clear-row">
@@ -532,10 +582,8 @@ function Workbench() {
                 onToggleTheme={toggleTheme}
               />
               <div className="sidebar-meta">
-                <span>{lifecycle.scan ? `${lifecycle.scan.os} · ${lifecycle.scan.arch}` : "本地离线"}</span>
-                <span className="telemetry-dot">● 无数据上报 · {detectedCount}/3</span>
+                <span className="telemetry-dot">● 无数据上报</span>
               </div>
-              {branding && <WorkbenchFooter branding={branding} />}
             </div>
           </aside>
 
@@ -564,23 +612,13 @@ function Workbench() {
                     onRequestedSubTabHandled={handleRequestedSubTabHandled}
                     focusCodex={focusCodexSetup}
                     onFocusCodexHandled={handleFocusCodexHandled}
-                    onOpenAudit={handleOpenAudit}
                     handleCodexPortableClone={lifecycle.handleCodexPortableClone}
                     handleClaudePortableClone={lifecycle.handleClaudePortableClone}
+                    renderDialogs={false}
                   />
                 )}
 
-                {sidebarTab === "connect" && (
-                  <ConnectionsPage
-                    privacyMode={privacyMode}
-                    pendingImport={connectionImport.pending}
-                    onBeginImportConfirm={connectionImport.beginConfirm}
-                    onDismissImport={connectionImport.dismiss}
-                    onApplied={() => {
-                      void audit.refreshAuditLogs?.();
-                    }}
-                  />
-                )}
+                {sidebarTab === "connect" && setupPage}
 
                 {sidebarTab === "portal" && portal && portalClients.length > 0 && (
                   <ClientPortalPage
@@ -588,6 +626,7 @@ function Workbench() {
                     initialClient={portalEntry?.client}
                     portal={portal}
                     available={portalClients}
+                    scan={lifecycle.scan}
                     privacyMode={privacyMode}
                     canInstallAntigravityApp={
                       lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux"
@@ -600,7 +639,11 @@ function Workbench() {
                       lifecycle.scan?.os === "windows" &&
                       lifecycle.scan.arch === "x86_64"
                     }
-                    onConfigureCodexSidebar={() => navigateSidebar("localize", true)}
+                    onConfigureCodexSidebar={() => navigateSidebar("connect", true)}
+                    onConfigureClient={(target) => {
+                      setSelectedClient(target);
+                      navigateSidebar("connect", target === "codex");
+                    }}
                     onSwitchQueued={connectionImport.refreshPending}
                     onAuditUpdated={() => {
                       void audit.refreshAuditLogs?.();
@@ -614,6 +657,7 @@ function Workbench() {
                     style={{ display: sidebarTab === "verify" ? "block" : "none" }}
                   >
                     <VerificationPanel
+                      active={sidebarTab === "verify"}
                       privacyMode={privacyMode}
                       verification={verification}
                       onAuditUpdated={() => {
@@ -624,125 +668,142 @@ function Workbench() {
                 )}
 
                 {sidebarTab === "audit" && (
-                  <div className="stack-sm">
-                    <PackUpdaterCard
-                      privacyMode={privacyMode}
-                      actions={localization}
-                      activeSource={lifecycle.activeDownloadSource}
-                    />
-                    <AuditLogPanel
-                      auditLogs={audit.auditLogs}
-                      privacyMode={privacyMode}
-                      exportPreview={audit.exportPreview}
-                      onExportAuditLogs={audit.handleExportAuditLogs}
-                      onCollectDiagnostics={audit.handleCollectDiagnostics}
-                    />
-                  </div>
+                  <AuditLogPanel
+                    auditLogs={audit.auditLogs}
+                    privacyMode={privacyMode}
+                    exportPreview={audit.exportPreview}
+                    onExportAuditLogs={audit.handleExportAuditLogs}
+                    onCollectDiagnostics={audit.handleCollectDiagnostics}
+                  />
                 )}
               </div>
             </main>
-          </div>
-        </>
-      ) : (
-        <main className="workspace-scroll" ref={scrollRef}>
-          <WorkbenchHeader
-            privacy={privacy}
-            scanning={Boolean(lifecycle.scanning)}
-            onRescan={handleRescan}
-            tab={tab}
-            setTab={navigate}
-            updateCount={lifecycle.clientUpdates?.availableCount ?? 0}
-            portalLabel={portalClients.length ? portal?.displayName : undefined}
-            layout={layout}
-            onToggleLayout={handleToggleLayout}
-            theme={theme}
-            onToggleTheme={toggleTheme}
-          />
-
-          <div className="workspace-inner">
-            {statusBanners}
-
-            {tab === "start" && (
-              <LocalizationPage
-                scan={lifecycle.scan}
-                privacyMode={privacyMode}
-                actions={localization}
-                lifecycle={lifecycle}
-                selectedClient={selectedClient}
-                onSelectClient={handleSelectClient}
-                focusCodex={focusCodexSetup}
-                onFocusCodexHandled={handleFocusCodexHandled}
-                pendingImport={connectionImport.pending}
-                onBeginImportConfirm={connectionImport.beginConfirm}
-                onDismissImport={connectionImport.dismiss}
-                onAuditUpdated={() => {
-                  void audit.refreshAuditLogs?.();
-                }}
-              />
-            )}
-
-            {tab === "clean" && (
-              <DeepCleanSection privacyMode={privacyMode} lifecycle={lifecycle} />
-            )}
-
-            {tab === "portal" && portal && portalClients.length > 0 && (
-              <ClientPortalPage
-                key={portalEntry?.id}
-                initialClient={portalEntry?.client}
-                portal={portal}
-                available={portalClients}
-                privacyMode={privacyMode}
-                canInstallAntigravityApp={
-                  lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux"
-                }
-                canInstallCodexNativeMcp={Boolean(
-                  lifecycle.scan?.os && lifecycle.scan.os !== "browser-preview",
-                )}
-                canConfigureCodexSidebar={
-                  portal.codexInProcessSidebar &&
-                  lifecycle.scan?.os === "windows" &&
-                  lifecycle.scan.arch === "x86_64"
-                }
-                onConfigureCodexSidebar={() => navigate("start", true)}
-                onSwitchQueued={connectionImport.refreshPending}
-                onAuditUpdated={() => {
-                  void audit.refreshAuditLogs?.();
-                }}
-              />
-            )}
-
-            {advancedMounted && (
-              <div hidden={tab !== "advanced"} style={{ display: tab === "advanced" ? "block" : "none" }}>
-                <AdvancedToolsPage
-                  privacy={privacy}
-                  privacyMode={privacyMode}
-                  lifecycle={lifecycle}
-                  localization={localization}
-                  verification={verification}
-                  audit={audit}
-                />
-              </div>
-            )}
 
             {branding && <WorkbenchFooter branding={branding} />}
           </div>
-        </main>
+        </>
+      ) : (
+        <>
+          <main className="workspace-scroll" ref={scrollRef}>
+            <WorkbenchHeader
+              privacy={privacy}
+              scanning={Boolean(lifecycle.scanning)}
+              onRescan={handleRescan}
+              tab={tab}
+              setTab={navigate}
+              updateCount={lifecycle.clientUpdates?.availableCount ?? 0}
+              layout={layout}
+              onToggleLayout={handleToggleLayout}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+            />
+
+            <div className="workspace-inner">
+              {statusBanners}
+
+              {tab === "start" && setupPage}
+
+              {tab === "clean" && (
+                <DeepCleanSection privacyMode={privacyMode} lifecycle={lifecycle} />
+              )}
+
+              {advancedMounted && (
+                <div hidden={tab !== "advanced"} style={{ display: tab === "advanced" ? "block" : "none" }}>
+                  <AdvancedToolsPage
+                    active={tab === "advanced"}
+                    privacy={privacy}
+                    privacyMode={privacyMode}
+                    lifecycle={lifecycle}
+                    localization={localization}
+                    verification={verification}
+                    audit={audit}
+                    requestedSection={requestedAdvancedSection}
+                    onRequestedSectionHandled={handleRequestedAdvancedSectionHandled}
+                    portalTab={
+                      portal && portalClients.length > 0
+                        ? {
+                            label: portal.displayName,
+                            content: (
+                              <ClientPortalPage
+                                key={portalEntry?.id}
+                                initialClient={portalEntry?.client}
+                                portal={portal}
+                                available={portalClients}
+                                scan={lifecycle.scan}
+                                privacyMode={privacyMode}
+                                canInstallAntigravityApp={
+                                  lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux"
+                                }
+                                canInstallCodexNativeMcp={Boolean(
+                                  lifecycle.scan?.os && lifecycle.scan.os !== "browser-preview",
+                                )}
+                                canConfigureCodexSidebar={
+                                  portal.codexInProcessSidebar &&
+                                  lifecycle.scan?.os === "windows" &&
+                                  lifecycle.scan.arch === "x86_64"
+                                }
+                                onConfigureCodexSidebar={() => navigate("start", true)}
+                                onConfigureClient={(target) => {
+                                  setSelectedClient(target);
+                                  navigate("start", target === "codex");
+                                }}
+                                onSwitchQueued={connectionImport.refreshPending}
+                                onAuditUpdated={() => {
+                                  void audit.refreshAuditLogs?.();
+                                }}
+                              />
+                            ),
+                          }
+                        : null
+                    }
+                  />
+                </div>
+              )}
+            </div>
+          </main>
+
+          {branding && <WorkbenchFooter branding={branding} />}
+        </>
       )}
 
       {floatingToasts}
 
       <RunningProcessDialog
-        prompt={lifecycle.runningProcessPrompt ?? toastCloseState?.prompt ?? null}
+        prompt={
+          lifecycle.runningProcessPrompt ??
+          localization.runningProcessPrompt ??
+          toastCloseState?.prompt ??
+          null
+        }
         onConfirm={
           lifecycle.runningProcessPrompt
             ? lifecycle.confirmCloseAndContinue
-            : handleConfirmToastClose
+            : localization.runningProcessPrompt
+              ? localization.confirmCloseAndContinue
+              : handleConfirmToastClose
         }
         onCancel={
           lifecycle.runningProcessPrompt
             ? lifecycle.dismissRunningProcessPrompt
-            : handleCancelToastClose
+            : localization.runningProcessPrompt
+              ? localization.dismissRunningProcessPrompt
+              : handleCancelToastClose
         }
+      />
+
+      <UnverifiedVersionDialog
+        prompt={localization.unverifiedVersionPrompt}
+        detectedVersion={
+          localization.unverifiedVersionPrompt?.client === "claude"
+            ? (lifecycle.scan?.claude.appVersion ?? null)
+            : localization.unverifiedVersionPrompt?.client === "codex"
+              ? (lifecycle.scan?.codex.appVersion ?? null)
+              : localization.unverifiedVersionPrompt?.client === "antigravity"
+                ? (lifecycle.scan?.antigravity.appVersion ?? null)
+                : null
+        }
+        onConfirm={localization.confirmAcceptUnverifiedVersion}
+        onCancel={localization.dismissUnverifiedVersionPrompt}
       />
     </div>
   );
