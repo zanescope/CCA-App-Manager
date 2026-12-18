@@ -11,15 +11,27 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 // Some legacy portable installations are direct children of the profile.
 // Never treat nested project/session directories as portable installations.
 pub(crate) fn portable_child(app: TargetApp, profile: &Path, path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
     let names: &[&str] = match app {
         TargetApp::Codex => &["Codex.exe", "ChatGPT.exe"],
         TargetApp::Claude => &["Claude.exe"],
         TargetApp::Antigravity => return false,
     };
-    if normalized_key(&profile.to_string_lossy()) != normalized_key(&parent.to_string_lossy()) {
+    // The installation record may use the long Windows path while the profile
+    // uses an 8.3 alias. Check the physical parent and the expanded leaf name
+    // so an alias can never bypass the protected directory list below.
+    if path
+        .parent()
+        .is_none_or(|parent| is_symlink_or_reparse(parent).unwrap_or(true))
+    {
+        return false;
+    }
+    let (Ok(profile), Ok(path)) = (
+        tx_engine::checked_path(profile),
+        tx_engine::checked_path(path),
+    ) else {
+        return false;
+    };
+    if path.parent() != Some(profile.as_path()) {
         return false;
     }
     let name = path

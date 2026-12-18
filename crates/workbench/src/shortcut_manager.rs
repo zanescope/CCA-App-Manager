@@ -627,9 +627,10 @@ mod tests {
         .unwrap();
 
         let desktop_target = win_lnk::read_lnk_target(&desktop_lnk).unwrap();
+        // The Windows shell expands 8.3 aliases when reading a shortcut.
         assert_eq!(
-            normalize_exe_compare_key(&desktop_target),
-            normalize_exe_compare_key(&portable_exe.to_string_lossy())
+            fs::canonicalize(&desktop_target).unwrap(),
+            fs::canonicalize(&portable_exe).unwrap()
         );
         let portable_sm_lnk = programs.join("Claude（便携副本）.lnk");
         assert!(portable_sm_lnk.is_file());
